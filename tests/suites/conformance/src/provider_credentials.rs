@@ -186,6 +186,55 @@ async fn expect_placement(cx: &Context, suffix: &str, placement: &str) -> Result
     Ok(upstream)
 }
 
+/// An endpointless provider exposes a credential placeholder only when the
+/// sandbox policy explicitly binds an endpoint to the provider.
+#[testkit::test]
+async fn endpointless_profile_requires_explicit_credential_binding(cx: &mut Context) -> Result {
+    const KEY: &str = "E2E_ENDPOINTLESS_TOKEN";
+
+    let provider = cx.name("ep");
+    let profile = Profile::new(&provider)
+        .credential(
+            Credential::new("api_token")
+                .env_var(KEY)
+                .required()
+                .auth_style("bearer")
+                .header_name("authorization"),
+        )
+        .to_yaml()?;
+    cx.install_provider(&provider, &profile, &[(KEY, "e2e-token")])
+        .await?;
+
+    let unbound = cx
+        .python_sandbox("epu", policy::base())
+        .providers([&provider])
+        .create_ready()
+        .await?;
+    expect_unset(&unbound, KEY, "without an explicit credential binding").await?;
+
+    let mut bound = policy::base();
+    policy::allow(
+        &mut bound,
+        "endpointless_api",
+        "api.example.com",
+        443,
+        PYTHON_BINARIES,
+    )
+    .rest(Access::Full)
+    .credential_binding(&provider);
+    let sandbox = cx
+        .python_sandbox("epb", bound)
+        .providers([&provider])
+        .create_ready()
+        .await?;
+    let value = sandbox.env_var(KEY).await?;
+    testkit::ensure!(
+        is_placeholder_for(&value, KEY),
+        "expected a placeholder for {KEY} with an explicit credential binding"
+    );
+    Ok(())
+}
+
 /// Fetches the Google Cloud metadata server named by `GCE_METADATA_HOST`
 /// the way Google's SDKs do, and prints what it returned as JSON.
 const METADATA_CLIENT: &str = r#"
