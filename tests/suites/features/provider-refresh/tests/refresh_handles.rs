@@ -11,7 +11,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use host_server_support::{HttpRecorder, Request, Response, TEST_HOST};
-use provider_refresh::{Case, Tokens, check_rotations_and_revocation};
+use provider_refresh::{Case, Environment, Tokens, check_rotations_and_revocation};
 use serde_json::json;
 use testkit::sdk::raw::proto;
 use testkit::{Context, PYTHON_BINARIES};
@@ -56,6 +56,28 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
         path: "/probe",
         binaries: PYTHON_BINARIES,
         probe: probe(&format!("http://{TEST_HOST}:{port}/probe")),
+        environment: Some(Environment {
+            defaults: proto::ProviderProfileEnvironment {
+                config: ["REFRESH_E2E_PROJECT", "REFRESH_E2E_DEFAULT_PROJECT"]
+                    .into_iter()
+                    .map(|key| (key.to_string(), "project".to_string()))
+                    .collect(),
+                fixed: ["REFRESH_E2E_MODE", "REFRESH_E2E_DEFAULT_MODE"]
+                    .into_iter()
+                    .map(|key| (key.to_string(), "native".to_string()))
+                    .collect(),
+            },
+            provider_config: &[("project", "custom-profile-project")],
+            overrides: &[
+                ("REFRESH_E2E_PROJECT", "caller-project"),
+                ("REFRESH_E2E_MODE", ""),
+                (TOKEN_ENV, "caller-token"),
+            ],
+            check: r#"test "$REFRESH_E2E_PROJECT" = caller-project &&
+test "${REFRESH_E2E_MODE+x}" = x && test -z "$REFRESH_E2E_MODE" &&
+test "$REFRESH_E2E_DEFAULT_PROJECT" = custom-profile-project &&
+test "$REFRESH_E2E_DEFAULT_MODE" = native"#,
+        }),
     };
     check_rotations_and_revocation(cx, &case, &tokens, &[&issuer]).await
 }

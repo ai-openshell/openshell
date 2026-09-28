@@ -80,6 +80,16 @@ pub struct Case<'a> {
     /// A shell command that uses the credential from the environment and
     /// prints `ok` when the resource accepts it and `failed` when it doesn't.
     pub probe: String,
+    /// Optional checks for defaults and caller overrides in both launch paths.
+    pub environment: Option<Environment<'a>>,
+}
+
+pub struct Environment<'a> {
+    pub defaults: proto::ProviderProfileEnvironment,
+    pub provider_config: &'a [(&'a str, &'a str)],
+    pub overrides: &'a [(&'a str, &'a str)],
+    /// A shell command that succeeds when all environment values are correct.
+    pub check: &'a str,
 }
 
 /// Install a provider for `case`, configure its refresh and mint a token,
@@ -97,9 +107,19 @@ pub async fn check_rotations_and_revocation(
 ) -> testkit::Result {
     let seen = || format!("the fake saw {}", summary(servers));
     let provider = cx.name(case.name);
-    let profile = profile(&provider, case).to_yaml()?;
-    cx.install_provider(&provider, &profile, &[(case.token_env, BOOTSTRAP_TOKEN)])
-        .await?;
+    let mut profile = profile(&provider, case);
+    if let Some(environment) = &case.environment {
+        profile = profile.environment(environment.defaults.clone());
+    }
+    let profile = profile.to_yaml()?;
+    let credentials = [(case.token_env, BOOTSTRAP_TOKEN)];
+    let mut provider_builder = cx.install_provider(&provider, &profile, &credentials);
+    if let Some(environment) = &case.environment {
+        for (key, value) in environment.provider_config {
+            provider_builder = provider_builder.config(key, value);
+        }
+    }
+    provider_builder.await?;
     let refresh = cx.provider_refresh(&provider, case.token_env);
     let configure = async || {
         refresh
@@ -134,16 +154,40 @@ pub async fn check_rotations_and_revocation(
     .rest(Access::Full)
     .enforce()
     .path(case.path);
-    let sandbox = cx
+    let environment_check = case.environment.as_ref().map_or(":", |env| env.check);
+    let mut sandbox_builder = cx
         // The gateway allows sandbox names of at most 5 characters after the
         // `test-<run-id>-` prefix.
         .sandbox("probe")
         .image(testkit::python_image())
         .providers([provider.as_str()])
         .policy(sandbox_policy)
-        .command(["sh", "-c", &main_process(case.token_env, &case.probe)])
-        .create_ready()
-        .await?;
+        .command([
+            "sh",
+            "-c",
+            &main_process(case.token_env, environment_check, &case.probe),
+        ]);
+    if let Some(environment) = &case.environment {
+        sandbox_builder = sandbox_builder.spec(|spec| {
+            spec.environment.extend(
+                environment
+                    .overrides
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+            );
+        });
+    }
+    let sandbox = sandbox_builder.create_ready().await?;
+
+    if let Some(environment) = &case.environment {
+        let token_env = case.token_env;
+        let exec_check = format!(
+            r#"({}) &&
+case "${token_env}" in openshell:resolve:env:s*_{token_env}) true;; *) false;; esac"#,
+            environment.check
+        );
+        sandbox.exec(["sh", "-c", &exec_check]).await?.success()?;
+    }
 
     let env = sandbox.exec(["env"]).await?.success()?.stdout;
     for (name, value) in case.secret_material {
@@ -268,12 +312,13 @@ fn summary(servers: &[&HttpRecorder]) -> String {
 /// run `probe` whenever `/sandbox/probe-trigger` appears, and write what it
 /// printed to `/sandbox/probe-result`, by rename so a reader never sees it
 /// empty, and its stderr to `/sandbox/probe-error`.
-fn main_process(token_env: &str, probe: &str) -> String {
+fn main_process(token_env: &str, environment_check: &str, probe: &str) -> String {
     format!(
         r#"case "${token_env}" in
   openshell:resolve:env:s*_{token_env}) ;;
   *) echo "{token_env} is not a credential handle" >&2; exit 64 ;;
 esac
+({environment_check}) || exit 65
 while true; do
   if [ -f /sandbox/probe-trigger ]; then
     rm -f /sandbox/probe-trigger

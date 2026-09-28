@@ -95,6 +95,12 @@ impl Profile {
         self
     }
 
+    /// Declare non-secret environment defaults for the workload.
+    pub fn environment(mut self, environment: proto::ProviderProfileEnvironment) -> Self {
+        self.profile.environment = Some(environment);
+        self
+    }
+
     /// Add an endpoint for `host:port` to `endpoints`, configured by
     /// `configure` with [`policy::Endpoint`](crate::policy::Endpoint).
     pub fn endpoint(

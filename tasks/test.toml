@@ -13,6 +13,7 @@ depends = [
   "test:build-env",
   "test:postgres-runner",
   "test:e2e-image-overrides",
+  "test:e2e-provider-profiles",
   "test:qualification-summary",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
@@ -73,6 +74,12 @@ hide = true
 description = "Test E2E gateway and supervisor image override resolution"
 run = "tasks/scripts/test-e2e-image-overrides.sh"
 run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
+hide = true
+
+["test:e2e-provider-profiles"]
+description = "Test E2E provider profile selection and import failures"
+run = "bash tasks/scripts/test-e2e-provider-profiles.sh"
+run_windows = "echo Skipping test:e2e-provider-profiles: Unix E2E wrappers do not apply on Windows."
 hide = true
 
 ["test:qualification-summary"]
