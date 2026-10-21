@@ -38,6 +38,8 @@ enum PreparedHttpPolicy<'a> {
 pub(super) struct RelayContext<'a> {
     request: &'a L7EvalContext,
     policy: PreparedHttpPolicy<'a>,
+    /// Engine that authorized the connection, for the stale-relay close event.
+    engine: &'static str,
 }
 
 /// Non-blocking observation channels attached to an authorized HTTP relay.
@@ -214,6 +216,8 @@ pub(super) fn prepare_http_relay<'a>(
         emit_l7_tunnel_close_after_policy_change(
             &decision.intent.destination.host,
             decision.intent.destination.port,
+            decision.engine,
+            decision.policy_generation,
             error,
         );
     };
@@ -250,6 +254,8 @@ pub(super) fn prepare_http_relay<'a>(
                 emit_l7_tunnel_close_after_policy_change(
                     &decision.intent.destination.host,
                     decision.intent.destination.port,
+                    decision.engine,
+                    decision.policy_generation,
                     error,
                 );
                 return None;
@@ -274,7 +280,11 @@ pub(super) fn prepare_http_relay<'a>(
         }
     };
 
-    Some(RelayContext { request, policy })
+    Some(RelayContext {
+        request,
+        policy,
+        engine: decision.engine,
+    })
 }
 
 /// Pin the generation used by a raw relay so a policy change that affects the
@@ -296,6 +306,8 @@ pub(super) fn prepare_raw_relay(
             emit_l7_tunnel_close_after_policy_change(
                 &decision.intent.destination.host,
                 decision.intent.destination.port,
+                decision.engine,
+                decision.policy_generation,
                 error,
             );
             None
@@ -341,7 +353,7 @@ where
                     upstream,
                     context.request,
                 ) => result,
-                () = close_stale_http_relay(context.request, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
             }
         }
         PreparedHttpPolicy::Inspect { configs, evaluator } => {
@@ -354,7 +366,7 @@ where
                     upstream,
                     context.request,
                 ) => result,
-                () = close_stale_http_relay(context.request, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
             }
         }
         PreparedHttpPolicy::Passthrough {
@@ -369,19 +381,23 @@ where
                     &generation_guard,
                     Some(&middleware),
                 ) => result,
-                () = close_stale_http_relay(context.request, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
             }
         }
     }
 }
 
-async fn close_stale_http_relay(request: &L7EvalContext, guard: &PolicyGenerationGuard) {
+async fn close_stale_http_relay(
+    request: &L7EvalContext,
+    engine: &str,
+    guard: &PolicyGenerationGuard,
+) {
     guard.wait_until_stale().await;
     crate::l7::correlation::record_current_failure(
         crate::l7::correlation::HttpOutcome::PlatformError,
         "policy_reloaded",
     );
-    emit_stale_relay_close(request, guard);
+    emit_stale_relay_close(request, engine, guard);
 }
 
 // Exercise the production single/multiple-route dispatch from L7 fixtures.
@@ -393,7 +409,7 @@ pub async fn relay_inspected_http_stream_for_test<C, U>(
     evaluator: TunnelPolicyEngine,
     // An inspected tunnel selects middleware from `evaluator`'s snapshot;
     // kept so fixtures build the engine and the evaluator the same way.
-    _middleware_engine: &PolicyEngine,
+    middleware_engine: &PolicyEngine,
     request: &L7EvalContext,
 ) -> Result<()>
 where
@@ -409,6 +425,7 @@ where
                 configs,
                 evaluator: Box::new(evaluator),
             },
+            engine: middleware_engine.label(),
         },
     )
     .await
@@ -420,6 +437,7 @@ pub(super) async fn relay_tcp<C, U>(
     upstream: &mut U,
     generation_guard: &PolicyGenerationGuard,
     request: &L7EvalContext,
+    engine: &str,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -430,16 +448,18 @@ where
             result.into_diagnostic()?;
         }
         () = generation_guard.wait_until_stale() => {
-            emit_stale_relay_close(request, generation_guard);
+            emit_stale_relay_close(request, engine, generation_guard);
         }
     }
     Ok(())
 }
 
-fn emit_stale_relay_close(request: &L7EvalContext, guard: &PolicyGenerationGuard) {
+fn emit_stale_relay_close(request: &L7EvalContext, engine: &str, guard: &PolicyGenerationGuard) {
     emit_l7_tunnel_close_after_policy_change(
         &request.host,
         request.port,
+        engine,
+        guard.captured_generation(),
         miette::miette!(
             "policy generation is stale [captured_generation:{} current_generation:{}]",
             guard.captured_generation(),
@@ -713,7 +733,14 @@ mod tests {
         let (_upstream_peer, mut proxy_upstream) = tokio::io::duplex(64);
 
         let relay = tokio::spawn(async move {
-            relay_tcp(&mut proxy_client, &mut proxy_upstream, &guard, &request).await
+            relay_tcp(
+                &mut proxy_client,
+                &mut proxy_upstream,
+                &guard,
+                &request,
+                "opa",
+            )
+            .await
         });
         tokio::task::yield_now().await;
 
@@ -909,7 +936,14 @@ network_policies:
         let (_client_peer, mut proxy_client) = tokio::io::duplex(64);
         let (_upstream_peer, mut proxy_upstream) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            relay_tcp(&mut proxy_client, &mut proxy_upstream, &guard, &request).await
+            relay_tcp(
+                &mut proxy_client,
+                &mut proxy_upstream,
+                &guard,
+                &request,
+                "opa",
+            )
+            .await
         });
         tokio::task::yield_now().await;
 
@@ -959,7 +993,14 @@ network_policies:
         let (mut client_peer, mut proxy_client) = tokio::io::duplex(64);
         let (mut upstream_peer, mut proxy_upstream) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            relay_tcp(&mut proxy_client, &mut proxy_upstream, &guard, &request).await
+            relay_tcp(
+                &mut proxy_client,
+                &mut proxy_upstream,
+                &guard,
+                &request,
+                "opa",
+            )
+            .await
         });
 
         engine

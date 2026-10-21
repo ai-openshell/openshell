@@ -754,6 +754,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires port 80 and an active context",
                 "transparent_tcp_policy_local_invalid_destination",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -778,6 +779,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires a verified workload identity",
                 "transparent_tcp_policy_local_identity_unavailable",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(denial));
             return None;
@@ -807,6 +809,7 @@ async fn preauthorize_transparent_open(
                     &binary_identity,
                     &error.to_string(),
                     "transparent_tcp_mapping_denied",
+                    None,
                 );
                 let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
                 return None;
@@ -824,6 +827,7 @@ async fn preauthorize_transparent_open(
         )
     });
     let mut decision = supplied_authorization.decision;
+    let policy_generation = decision.policy_generation;
     if let NetworkAction::Deny { reason } = &decision.action {
         let (denial, status_detail) = supplied_authorization.denial.map_or(
             (TcpOpenDenial::PolicyDenied, "transparent_tcp_policy_denied"),
@@ -845,6 +849,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
+            Some((decision.engine, policy_generation)),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -873,6 +878,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             &denial.reason,
             "transparent_tcp_destination_denied",
+            Some((decision.engine, decision.policy_generation)),
         );
         let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
         return None;
@@ -914,6 +920,7 @@ async fn preauthorize_transparent_open(
                         &binary_identity,
                         &reason,
                         status_detail,
+                        Some((decision.engine, policy_generation)),
                     );
                     let _ =
                         completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
@@ -948,6 +955,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
+                Some((decision.engine, policy_generation)),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -1133,12 +1141,15 @@ pub(crate) fn connect_destination_outcome_for_test(
     .to_string()
 }
 
+/// `decided_by` names the engine and generation of the egress decision that
+/// denied the open, or is `None` when the open failed before policy evaluation.
 fn emit_staged_transparent_denial(
     destination: SocketAddr,
     mapped_host: Option<&str>,
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<(&str, u64)>,
 ) {
     egress_emit!(build_staged_transparent_denial_event(
         destination,
@@ -1146,6 +1157,7 @@ fn emit_staged_transparent_denial(
         identity,
         reason,
         status_detail,
+        decided_by,
     ));
 }
 
@@ -1155,6 +1167,7 @@ fn build_staged_transparent_denial_event(
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<(&str, u64)>,
 ) -> openshell_ocsf::OcsfEvent {
     let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
         |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
@@ -1178,7 +1191,7 @@ fn build_staged_transparent_denial_event(
         },
     );
     let pid = process.map_or_else(|| "-".to_string(), |process| process.pid.to_string());
-    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
@@ -1187,7 +1200,11 @@ fn build_staged_transparent_denial_event(
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
         .actor_process(egress::actor_process(
             &binary, &pid, &ancestors, &cmdline, process,
-        ))
+        ));
+    if let Some((engine, generation)) = decided_by {
+        builder = builder.firewall_rule_at_generation("-", engine, generation);
+    }
+    builder
         .message(format!("Transparent TCP denied before relay: {reason}"))
         .status_detail(status_detail)
         .build()
@@ -1606,7 +1623,14 @@ async fn handle_transparent_tcp_connection(
         }
     ));
     emit_activity(&activity_tx, false, "transparent_tcp");
-    relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await
+    relay::relay_tcp(
+        &mut client,
+        &mut upstream,
+        &generation_guard,
+        &ctx,
+        decision.engine,
+    )
+    .await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1663,7 +1687,11 @@ fn build_transparent_tcp_allow_ocsf_event(
         ))
         .src_endpoint_addr(audit.workload.ip(), audit.workload.port())
         .actor_process(Process::from_bypass(audit.binary, audit.pid, ""))
-        .firewall_rule(audit.policy_name, audit.engine)
+        .firewall_rule_at_generation(
+            audit.policy_name,
+            audit.engine,
+            audit.authorization_policy_generation,
+        )
         .unmapped("matched_policy", audit.policy_name)
         .unmapped("normalized_domain", audit.normalized_domain)
         .unmapped("logical_destination", logical_destination)
@@ -1824,7 +1852,7 @@ fn emit_transparent_policy_denial(
             .dst_endpoint(Endpoint::from_domain(host, port))
             .src_endpoint_addr(workload.ip(), workload.port())
             .actor_process(Process::from_bypass(&binary, &pid, "-"))
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_at_generation("-", decision.engine, decision.policy_generation)
             .message(format!("Transparent TCP denied {host}:{port}"))
             .status_detail(status_detail)
             .build()
@@ -2237,6 +2265,7 @@ fn build_connect_allow_ocsf_event(
     port: u16,
     actor: &Process,
     policy: &str,
+    policy_generation: u64,
     l7_inspection: bool,
     engine: &str,
 ) -> openshell_ocsf::OcsfEvent {
@@ -2254,7 +2283,7 @@ fn build_connect_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_at_generation(policy, engine, policy_generation)
         .message(format!("{connect_msg} allowed {host}:{port}"))
         .build()
 }
@@ -2268,6 +2297,7 @@ fn build_forward_allow_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
+    policy_generation: u64,
     engine: &str,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -2283,7 +2313,7 @@ fn build_forward_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_at_generation(policy, engine, policy_generation)
         .message(format!("FORWARD allowed {method} {host}:{port}{path}"))
         .build()
 }
@@ -2446,6 +2476,7 @@ fn build_forward_policy_deny_ocsf_event(
     path: &str,
     actor: &Process,
     reason: &str,
+    policy_generation: u64,
     engine: &str,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -2461,7 +2492,7 @@ fn build_forward_policy_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule("-", engine)
+        .firewall_rule_at_generation("-", engine, policy_generation)
         .message(format!("FORWARD denied {method} {host}:{port}{path}"))
         .status_detail(reason)
         .build()
@@ -3100,7 +3131,7 @@ async fn handle_mediated_connection(
             .dst_endpoint(Endpoint::from_domain(&host_lc, port))
             .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
             .actor_process(actor.clone())
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_at_generation("-", decision.engine, decision.policy_generation)
             .message(format!("CONNECT denied {host_lc}:{port}"))
             .status_detail(&deny_reason)
             .build();
@@ -3135,8 +3166,16 @@ async fn handle_mediated_connection(
     let connect_generation_guard = match connect_pin {
         Ok(guard) => guard,
         Err(error) => {
-            reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-                .await?;
+            reject_stale_connect_policy(
+                &mut client,
+                &host_lc,
+                port,
+                activity_tx.as_ref(),
+                decision.engine,
+                decision.policy_generation,
+                error,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -3344,8 +3383,16 @@ async fn handle_mediated_connection(
         decision.policy_generation,
         &connect_generation_guard,
     ) {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.engine,
+            decision.policy_generation,
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3404,6 +3451,8 @@ async fn handle_mediated_connection(
             &host_lc,
             port,
             activity_tx.as_ref(),
+            decision.engine,
+            decision.policy_generation,
             miette::miette!(
                 "policy changed while CONNECT was dialing upstream \
                  [captured_generation:{} current_generation:{}]",
@@ -3425,8 +3474,16 @@ async fn handle_mediated_connection(
         }
     };
     if let Err(error) = connect_generation_guard.ensure_current() {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.engine,
+            decision.policy_generation,
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3445,6 +3502,7 @@ async fn handle_mediated_connection(
         port,
         &actor,
         policy_str,
+        decision.policy_generation,
         should_inspect_l7,
         decision.engine,
     ));
@@ -3464,7 +3522,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3675,7 +3740,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
     }
 
     Ok(())
@@ -4245,19 +4317,43 @@ fn authorize_egress_intent_inner(
     }
 }
 
-fn emit_l7_tunnel_close_after_policy_change(host: &str, port: u16, error: miette::Report) {
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+/// `pinned_generation` is the generation the connection was authorized under,
+/// matching the L7 relay's stale-tunnel close event.
+fn emit_l7_tunnel_close_after_policy_change(
+    host: &str,
+    port: u16,
+    engine: &str,
+    pinned_generation: u64,
+    error: miette::Report,
+) {
+    egress_emit!(build_l7_tunnel_close_after_policy_change_event(
+        host,
+        port,
+        engine,
+        pinned_generation,
+        &error,
+    ));
+}
+
+fn build_l7_tunnel_close_after_policy_change_event(
+    host: &str,
+    port: u16,
+    engine: &str,
+    pinned_generation: u64,
+    error: &miette::Report,
+) -> openshell_ocsf::OcsfEvent {
+    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(Endpoint::from_domain(host, port))
+        .firewall_rule_at_generation("-", engine, pinned_generation)
         .message(format!(
             "L7 tunnel closed before inspection because policy changed: {error}"
         ))
-        .build();
-    egress_emit!(event);
+        .build()
 }
 
 async fn reject_stale_connect_policy<C>(
@@ -4265,6 +4361,8 @@ async fn reject_stale_connect_policy<C>(
     host: &str,
     port: u16,
     activity_tx: Option<&ActivitySender>,
+    engine: &str,
+    pinned_generation: u64,
     error: miette::Report,
 ) -> Result<()>
 where
@@ -4276,7 +4374,7 @@ where
         error = %error,
         "CONNECT rejected because policy changed after L4 authorization"
     );
-    emit_l7_tunnel_close_after_policy_change(host, port, error);
+    emit_l7_tunnel_close_after_policy_change(host, port, engine, pinned_generation, error);
     emit_activity_simple(activity_tx, true, "policy_stale");
     respond(
         client,
@@ -5973,6 +6071,7 @@ async fn handle_forward_proxy_inner(
                     &telemetry_path,
                     &actor,
                     reason,
+                    decision.policy_generation,
                     decision.engine,
                 )],
                 Some(&connect_span),
@@ -6031,7 +6130,13 @@ async fn handle_forward_proxy_inner(
                 error = %e,
                 "Forward proxy rejected request because policy generation changed after L4 decision"
             );
-            emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+            emit_l7_tunnel_close_after_policy_change(
+                &host_lc,
+                port,
+                decision.engine,
+                decision.policy_generation,
+                e,
+            );
             emit_activity_simple(activity_tx, true, "policy_stale");
             respond(
                 client,
@@ -6181,6 +6286,8 @@ async fn handle_forward_proxy_inner(
             emit_l7_tunnel_close_after_policy_change(
                 &host_lc,
                 port,
+                decision.engine,
+                decision.policy_generation,
                 miette::miette!(
                     "policy changed before forward L7 evaluation [expected_generation:{} current_generation:{}]",
                     forward_generation_guard.captured_generation(),
@@ -6219,7 +6326,13 @@ async fn handle_forward_proxy_inner(
                     error = %e,
                     "Forward proxy rejected request because L7 tunnel engine could not be cloned"
                 );
-                emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+                emit_l7_tunnel_close_after_policy_change(
+                    &host_lc,
+                    port,
+                    decision.engine,
+                    decision.policy_generation,
+                    e,
+                );
                 emit_activity_simple(activity_tx, true, "policy_stale");
                 correlation.record_rejection(403, HttpOutcome::Denied, None);
                 respond(
@@ -6612,7 +6725,11 @@ async fn handle_forward_proxy_inner(
                 .dst_endpoint(Endpoint::from_domain(&host_lc, port))
                 .src_endpoint(Endpoint::from_ip(workload_addr.ip(), workload_addr.port()))
                 .actor_process(actor.clone())
-                .firewall_rule(policy_str, engine_type)
+                .firewall_rule_at_generation(
+                    policy_str,
+                    engine_type,
+                    tunnel_engine.captured_generation(),
+                )
                 .message(log_message)
                 .build();
             emit_forward_l7_decision(event, evaluation_error, &connect_span, request_correlation);
@@ -6749,7 +6866,13 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(
+            &host_lc,
+            port,
+            decision.engine,
+            decision.policy_generation,
+            e,
+        );
         emit_activity_simple(activity_tx, true, "policy_stale");
         correlation.record_rejection(403, HttpOutcome::Denied, None);
         respond(
@@ -6772,6 +6895,8 @@ async fn handle_forward_proxy_inner(
         emit_l7_tunnel_close_after_policy_change(
             &host_lc,
             port,
+            decision.engine,
+            decision.policy_generation,
             miette::miette!(
                 "policy changed before forward middleware evaluation [expected_generation:{middleware_expected_generation} current_generation:{generation}]",
             ),
@@ -7230,7 +7355,13 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before relay"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(
+            &host_lc,
+            port,
+            decision.engine,
+            decision.policy_generation,
+            e,
+        );
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
@@ -7326,7 +7457,13 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed during upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(
+            &host_lc,
+            port,
+            decision.engine,
+            decision.policy_generation,
+            e,
+        );
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
@@ -7474,6 +7611,7 @@ async fn handle_forward_proxy_inner(
         &telemetry_path,
         &actor,
         policy_str,
+        decision.policy_generation,
         network_engine.label(),
     ));
     emit_forward_success_activity(activity_tx, l7_activity_pending);
@@ -8029,6 +8167,7 @@ process:
             443,
             &decision.actor_process(),
             "api",
+            decision.policy_generation,
             false,
             "opa",
         );
@@ -10102,6 +10241,25 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     #[test]
+    fn policy_change_close_records_the_pinned_generation() {
+        let event = build_l7_tunnel_close_after_policy_change_event(
+            "api.github.com",
+            443,
+            "opa",
+            1,
+            &miette::miette!(
+                "policy generation is stale [captured_generation:1 current_generation:2]"
+            ),
+        );
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["action"], "Denied");
+        assert_eq!(
+            json["firewall_rule"],
+            serde_json::json!({"name": "-", "type": "opa", "version": "1"})
+        );
+    }
+
+    #[test]
     fn staged_denial_names_the_mapped_host_and_keeps_the_synthetic_address() {
         let (open, _) = staged_curl_open("198.18.0.2:80".parse().unwrap(), 1);
         let mapped = build_staged_transparent_denial_event(
@@ -10110,18 +10268,21 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &open.binary_identity,
             "endpoint blocked.invalid:80 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            Some(("opa", 4)),
         );
         assert_eq!(
             mapped.format_shorthand(),
             format!(
-                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [reason:transparent_tcp_policy_denied]",
+                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]",
                 executable_path("/usr/bin/curl").display()
             )
         );
+        let mapped = serde_json::to_value(mapped).unwrap();
         assert_eq!(
-            serde_json::to_value(mapped).unwrap()["dst_endpoint"],
+            mapped["dst_endpoint"],
             serde_json::json!({"domain": "blocked.invalid", "ip": "198.18.0.2", "port": 80})
         );
+        assert_eq!(mapped["firewall_rule"]["version"], "4");
 
         let unmapped = build_staged_transparent_denial_event(
             "203.0.113.7:443".parse().unwrap(),
@@ -10129,11 +10290,14 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &open.binary_identity,
             "endpoint 203.0.113.7:443 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            None,
         );
+        let unmapped = serde_json::to_value(unmapped).unwrap();
         assert_eq!(
-            serde_json::to_value(unmapped).unwrap()["dst_endpoint"],
+            unmapped["dst_endpoint"],
             serde_json::json!({"ip": "203.0.113.7", "port": 443})
         );
+        assert!(unmapped.get("firewall_rule").is_none());
     }
 
     #[tokio::test]
@@ -13282,11 +13446,13 @@ network_policies:
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash")
                 .with_cmd_line("curl http://api.example.com/v1/models"),
             reason,
+            9,
             "opa",
         );
         let json = event.to_json().unwrap();
 
         assert_eq!(json["status_detail"], reason);
+        assert_eq!(json["firewall_rule"]["version"], "9");
         assert_eq!(json["action"], "Denied");
         assert_eq!(json["disposition"], "Blocked");
     }
@@ -13358,6 +13524,7 @@ network_policies:
         assert!(json["actor"]["process"].get("parent_process").is_none());
         assert_eq!(json["dst_endpoint"]["domain"], "redis.openshell.demo");
         assert_eq!(json["firewall_rule"]["name"], "redis");
+        assert_eq!(json["firewall_rule"]["version"], "7");
         assert_eq!(json["unmapped"]["synthetic_destination"], "198.18.0.7:6379");
         assert_eq!(
             json["unmapped"]["connected_real_destination"],
@@ -13475,6 +13642,7 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
+            3,
             "opa",
         )
         .to_json()
@@ -13487,11 +13655,13 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "policy denied",
+            3,
             "opa",
         )
         .to_json()
         .unwrap();
         for event in [&allowed, &denied] {
+            assert_eq!(event["firewall_rule"]["version"], "3");
             assert_eq!(event["http_request"]["url"]["path"], "/v1/[CREDENTIAL]");
             let serialized = event.to_string();
             assert!(!serialized.contains("API_TOKEN"), "{serialized}");
@@ -13511,6 +13681,7 @@ network_policies:
             &forward_telemetry_path(target),
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
+            3,
             "opa",
         )
         .to_json()
