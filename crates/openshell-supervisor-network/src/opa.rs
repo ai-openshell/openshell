@@ -1110,7 +1110,9 @@ impl OpaEngine {
 
     /// Replace the complete middleware service registry and invalidate
     /// existing tunnels so subsequent requests use the new service set.
-    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
+    /// Install a new middleware registry and return the policy generation it
+    /// activated.
+    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
         // Generation changes serialize through the engine lock so guarded
         // publication cannot overlap any runtime generation transition.
         let engine = self
@@ -1126,7 +1128,7 @@ impl OpaEngine {
             .fetch_add(1, Ordering::AcqRel);
         let generation = self.advance_generation();
         self.record_generation(generation, &engine, self.fail_closed_reason());
-        Ok(())
+        Ok(generation)
     }
 
     /// Publish a new generation of the unchanged policy, so pinned relays wake
@@ -8273,6 +8275,17 @@ network_policies:
             jsonrpc: None,
         };
         assert!(cloned.evaluate_request(&context, &request).unwrap().0);
+    }
+
+    #[test]
+    fn replacing_the_middleware_registry_returns_the_activated_generation() {
+        let engine = test_engine();
+        let before = engine.current_generation();
+        let activated = engine
+            .replace_middleware_registry(MiddlewareRegistry::default())
+            .unwrap();
+        assert_eq!(activated, before + 1);
+        assert_eq!(engine.current_generation(), activated);
     }
 
     #[test]

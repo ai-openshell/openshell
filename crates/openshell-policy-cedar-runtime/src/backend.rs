@@ -96,8 +96,10 @@ impl PolicyBackend for CedarOnlyEngine {
     fn middleware_runner(&self) -> Result<ChainRunner> {
         self.middleware().runner()
     }
-    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
-        self.middleware().replace_registry(registry)
+    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
+        // A registry swap advances the middleware generation, not Cedar's.
+        self.middleware().replace_registry(registry)?;
+        Ok(PolicyBackend::current_generation(self))
     }
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>> {
         self.middleware().snapshot().map(Some)

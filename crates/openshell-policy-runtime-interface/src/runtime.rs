@@ -133,7 +133,10 @@ pub trait PolicyBackend: Send + Sync {
         input: &NetworkInput,
     ) -> Result<(Vec<ChainEntry>, u64)>;
     fn middleware_runner(&self) -> Result<ChainRunner>;
-    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()>;
+    /// Install a new middleware registry and return the policy generation in
+    /// force afterwards. Engines that advance the policy generation on a
+    /// registry change return the generation the change activated.
+    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64>;
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>>;
     fn tunnel_engine(&self, expected: u64) -> Result<TunnelPolicyEngine>;
     fn effective_filesystem(
