@@ -9,8 +9,8 @@
 
 use std::time::Duration;
 
-use testkit::sdk::{SandboxPhase, SandboxRestartPolicy};
-use testkit::{Context, Poll, ResultExt as _, Sandbox, poll_until, with_deadline};
+use testkit::sdk::{SandboxDeleteOptions, SandboxPhase, SandboxRestartPolicy};
+use testkit::{Context, GrpcCode, Poll, ResultExt as _, Sandbox, poll_until, with_deadline};
 
 /// A long-running sandbox becomes ready, runs a command with exec, and is gone
 /// from get and list after delete.
@@ -30,6 +30,66 @@ async fn long_running_exec_delete(cx: &mut Context) -> testkit::Result {
 
     sandbox.delete().await?;
     sandbox.expect_absent().await
+}
+
+/// A conditional delete must not remove a sandbox that replaced the observed one.
+#[testkit::test]
+async fn conditional_delete_preserves_same_name_replacement(cx: &mut Context) -> testkit::Result {
+    let original = cx
+        .sandbox("cd")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    original.delete().await?;
+    let replacement = cx
+        .sandbox("cd")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    testkit::ensure!(replacement.id() != original.id(), "sandbox IDs were reused");
+
+    for allow_missing in [false, true] {
+        let error = cx
+            .client()
+            .delete_sandbox(
+                original.name(),
+                SandboxDeleteOptions {
+                    allow_missing,
+                    expected_sandbox_id: Some(original.id().to_owned()),
+                },
+            )
+            .await
+            .expect_err("conditional delete of the original ID must fail");
+        testkit::ensure!(
+            error
+                .grpc_status()
+                .is_some_and(|status| status.code() == GrpcCode::Aborted)
+                && error.error_details().is_some_and(|details| details
+                    .error_info()
+                    .is_some_and(|info| info.reason == "SANDBOX_IDENTITY_MISMATCH")),
+            "unexpected conditional deletion error: {error}"
+        );
+    }
+    testkit::ensure!(
+        replacement.get().await?.id == replacement.id(),
+        "conditional deletion removed the replacement"
+    );
+
+    let result = cx
+        .client()
+        .delete_sandbox(
+            replacement.name(),
+            SandboxDeleteOptions {
+                allow_missing: false,
+                expected_sandbox_id: Some(replacement.id().to_owned()),
+            },
+        )
+        .await?;
+    testkit::ensure!(
+        result.sandbox_id.as_deref() == Some(replacement.id()),
+        "conditional deletion did not return the replacement ID"
+    );
+    replacement.wait_absent(Duration::from_mins(2)).await
 }
 
 /// Longer than the supervisor's 30s startup recovery deadline.

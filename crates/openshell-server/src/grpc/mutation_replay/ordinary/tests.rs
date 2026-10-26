@@ -12,8 +12,9 @@ use openshell_core::proto::{
     DeletionOutcome, DraftChunkApproval, GetDraftPolicyRequest, NetworkBinary, NetworkEndpoint,
     NetworkPolicyRule, PolicyChunk, ProviderCredentialRefresh, ProviderCredentialRefreshMaterial,
     ProviderCredentialRefreshStrategy, ProviderProfileCategory, ProviderProfileCredential,
-    ProviderProfileImportItem, SandboxPhase, SandboxPolicy, SandboxSpec, ServiceEndpoint,
-    SettingValue, SubmitPolicyAnalysisRequest, WorkspaceMember, WorkspaceRole, setting_value,
+    ProviderProfileImportItem, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxStatus,
+    ServiceEndpoint, SettingValue, SubmitPolicyAnalysisRequest, WorkspaceMember, WorkspaceRole,
+    setting_value,
 };
 use tonic::Code;
 
@@ -106,6 +107,7 @@ pub(in crate::grpc::mutation_replay) async fn exercise_protected_backend(url: &s
             "default".to_string(),
         )),
         allow_missing: true,
+        expected_sandbox_id: None,
         request_id: id(),
     };
     let mut tasks = Vec::new();
@@ -278,6 +280,7 @@ async fn durable_sandbox_mutations_hide_unauthorized_workspaces() {
                 name: "hidden".into(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
                 allow_missing: false,
+                expected_sandbox_id: None,
                 request_id,
             }),
         )
@@ -379,6 +382,65 @@ async fn sandbox_replay_survives_status_churn_but_never_selects_replacement() {
 }
 
 #[tokio::test]
+async fn conditional_sandbox_delete_replays_original_receipt_without_touching_replacement() {
+    let (_directory, state) = protected_state().await;
+    let name = "reused-conditional-delete";
+    let original = Sandbox {
+        metadata: Some(meta(name)),
+        status: Some(SandboxStatus {
+            phase: SandboxPhase::Ready.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.store.put_message(&original).await.unwrap();
+    let request = DeleteSandboxRequest {
+        name: name.into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        expected_sandbox_id: Some(original.object_id().into()),
+        request_id: id(),
+        allow_missing: false,
+    };
+    let deleted = run(&state, authed_request(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.sandbox_id, original.object_id());
+
+    // Simulate the driver watcher completing cleanup before name reuse.
+    state
+        .store
+        .delete(Sandbox::object_type(), original.object_id())
+        .await
+        .unwrap();
+    let replacement = Sandbox {
+        metadata: Some(meta(name)),
+        ..original
+    };
+    state.store.put_message(&replacement).await.unwrap();
+
+    assert_eq!(replay(&state, request.clone()).await, deleted);
+    for expected_sandbox_id in [None, Some(replacement.object_id().into())] {
+        let changed = DeleteSandboxRequest {
+            expected_sandbox_id,
+            ..request.clone()
+        };
+        let error = run(&state, authed_request(changed)).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(reason(&error), "REQUEST_ID_PAYLOAD_MISMATCH");
+    }
+
+    let current = state
+        .store
+        .get_message_by_name::<Sandbox>("default", name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.object_id(), replacement.object_id());
+    assert_eq!(current.status.unwrap().phase(), SandboxPhase::Ready);
+}
+
+#[tokio::test]
 async fn keyed_fingerprints_fail_closed_on_missing_or_rotated_keys() {
     let missing = test_server_state().await;
     let req = DeleteSandboxRequest {
@@ -387,6 +449,7 @@ async fn keyed_fingerprints_fail_closed_on_missing_or_rotated_keys() {
             "default".to_string(),
         )),
         allow_missing: true,
+        expected_sandbox_id: None,
         request_id: id(),
     };
     assert_eq!(
@@ -436,6 +499,7 @@ async fn original_payload_is_identity_and_current_transformation_is_a_replay_gua
             "default".to_string(),
         )),
         allow_missing: true,
+        expected_sandbox_id: None,
         request_id: id(),
     };
     let mut effective = original.clone();

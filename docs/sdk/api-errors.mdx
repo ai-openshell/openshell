@@ -30,6 +30,7 @@ Recognized gateway reasons include the following.
 |---|---|---|
 | `INVALID_ARGUMENT` | `INVALID_ARGUMENT` | Correct the fields listed in `BadRequest`. |
 | `RESOURCE_VERSION_CONFLICT` | `ABORTED` | Read the resource again and construct a new conditional write. `metadata.recovery` is `REFRESH_STATE`; `current_resource_version` is included when known. |
+| `SANDBOX_IDENTITY_MISMATCH` | `ABORTED` | The sandbox name resolves to a different sandbox than `expected_sandbox_id`. The expected sandbox is no longer at that name. Do not retry the deletion without the condition. |
 | `PROFILE_SOURCE_UNAVAILABLE` | `UNAVAILABLE` | Retry a profile snapshot read after at least the supplied delay. |
 | `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | The gateway could not get a database connection within 5 seconds. Retry after at least the supplied delay. |
 | `MUTATION_LOCK_TIMEOUT` | `UNAVAILABLE` | The request waited more than 10 seconds for a concurrent mutation to release a sandbox, workspace, or gateway-wide lock. Retry after at least the supplied delay. The Rust SDK's retrying sandbox-create methods and the CLI retry this reason automatically; see [Sandbox create retry](#sandbox-create-retry). A request that carried a `request_id` leaves its admission unresolved, like any other error, so a retry with that ID returns `REQUEST_OUTCOME_UNCERTAIN`. Observe resource state and reconcile effects before you start a new request with a new ID. |
@@ -373,6 +374,23 @@ the third argument; use `None` to retain name-only behavior.
 `allow_missing` is not request deduplication. A later request by name can delete
 a newly created resource with that name. Do not blindly repeat a timed-out
 deletion when names might be reused.
+
+### Conditional sandbox deletion
+
+Set `expected_sandbox_id` on `DeleteSandbox` to the sandbox ID you previously
+observed, such as `metadata.id` from `GetSandbox` or `CreateSandbox`. The gateway
+deletes the sandbox only if the name still resolves to that ID. If another
+client deleted it and created a same-name replacement, the request fails with
+`SANDBOX_IDENTITY_MISMATCH` and the replacement is not deleted. A missing name
+follows `allow_missing` as usual. An explicitly empty `expected_sandbox_id`
+returns `INVALID_ARGUMENT`. Gateways that predate this field ignore it and
+delete by name.
+
+| Client | Conditional deletion |
+|---|---|
+| CLI | `openshell sandbox delete --id ID`, or `openshell sandbox delete NAME --expected-id ID`. Cleanup after `sandbox create --no-keep` supplies the created sandbox's ID automatically. |
+| TUI | Deleting a sandbox supplies the selected row's ID automatically. |
+| Rust | `client.delete_sandbox(name, SandboxDeleteOptions { expected_sandbox_id: Some(id), ..SandboxDeleteOptions::default() }).await?` |
 
 ### SDK migration for deletion
 

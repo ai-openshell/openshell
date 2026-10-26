@@ -23,6 +23,28 @@ pub struct DeleteOptions {
     pub allow_missing: bool,
 }
 
+/// Options for deleting a sandbox.
+#[derive(Clone, Debug, Default)]
+pub struct SandboxDeleteOptions {
+    /// Treat a missing target as a successful deletion.
+    pub allow_missing: bool,
+    /// Require the sandbox name to resolve to this immutable ID.
+    ///
+    /// A same-name replacement is not deleted; the gateway returns `ABORTED`
+    /// with reason `SANDBOX_IDENTITY_MISMATCH`. Gateways that predate this
+    /// field ignore it and delete by name.
+    pub expected_sandbox_id: Option<String>,
+}
+
+impl From<DeleteOptions> for SandboxDeleteOptions {
+    fn from(opts: DeleteOptions) -> Self {
+        Self {
+            allow_missing: opts.allow_missing,
+            expected_sandbox_id: None,
+        }
+    }
+}
+
 /// Options for resuming a suspended sandbox.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ResumeOptions {
