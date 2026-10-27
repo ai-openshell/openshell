@@ -291,7 +291,15 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let operator = if self.state.config.mtls_auth.operator_enabled {
+        let discovery = peer_identity
+            .as_ref()
+            .filter(|identity| crate::auth::discovery::is_certificate(identity))
+            .and(certificate_sha256.as_ref())
+            .map(|fingerprint| crate::auth::principal::DiscoveryPrincipal {
+                certificate_sha256: fingerprint.clone(),
+                expires_at_ms: certificate_expires_at_ms.unwrap_or(0),
+            });
+        let operator = if discovery.is_none() && self.state.config.mtls_auth.operator_enabled {
             peer_identity
                 .as_ref()
                 .filter(|identity| {
@@ -363,6 +371,10 @@ impl MultiplexService {
         )
         .with_peer_certificate(certificate_sha256.clone())
         .with_operator(operator)
+        .with_discovery(
+            discovery,
+            self.state.config.auth.discovery_grants_file.clone(),
+        )
         .with_connection_source(source)
         .with_logons(self.state.logons.clone());
         let mut grpc_service =
@@ -866,6 +878,13 @@ fn gateway_principal_fields(principal: &Principal) -> BTreeMap<String, String> {
             fields.insert("subject".to_string(), supervisor.identity.subject.clone());
             fields.insert("token_id".to_string(), supervisor.identity.token_id.clone());
         }
+        Principal::Discovery(reader) => {
+            fields.insert("kind".to_string(), "discovery".to_string());
+            fields.insert(
+                "certificate_sha256".to_string(),
+                reader.certificate_sha256.clone(),
+            );
+        }
         Principal::Anonymous => {
             fields.insert("kind".to_string(), "anonymous".to_string());
         }
@@ -1220,6 +1239,8 @@ pub struct AuthGrpcRouter<S> {
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
+    discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+    discovery_grants_file: Option<std::path::PathBuf>,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
 }
@@ -1251,9 +1272,21 @@ impl<S> AuthGrpcRouter<S> {
             mtls_auth_enabled,
             allow_unauthenticated_users,
             operator: None,
+            discovery: None,
+            discovery_grants_file: None,
             connection_source: None,
             logons: audit::Logons::default(),
         }
+    }
+
+    fn with_discovery(
+        mut self,
+        discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+        path: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.discovery = discovery;
+        self.discovery_grants_file = path;
+        self
     }
 
     fn with_operator(mut self, operator: Option<OperatorPrincipal>) -> Self {
@@ -1318,6 +1351,8 @@ where
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
         let operator = self.operator.clone();
+        let discovery = self.discovery.clone();
+        let discovery_grants_file = self.discovery_grants_file.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
         let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
@@ -1337,7 +1372,33 @@ where
                 return inner.ready().await?.call(req).await;
             }
 
-            let principal = if let Some(operator) = operator {
+            let principal = if let Some(reader) = discovery {
+                if req.headers().contains_key(http::header::AUTHORIZATION)
+                    || !crate::auth::discovery::is_method(&path)
+                {
+                    audit::emit_authorization_denial_for(
+                        &path,
+                        &origin(req.headers()),
+                        &Principal::Discovery(reader),
+                        AuthzDenial::MethodNotPermitted,
+                    );
+                    return Ok(status_response(tonic::Status::permission_denied(
+                        "discovery certificates may call only discovery methods without bearer credentials",
+                    )));
+                }
+                if let Err(status) =
+                    crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
+                {
+                    audit::emit_authorization_denial_for(
+                        &path,
+                        &origin(req.headers()),
+                        &Principal::Discovery(reader),
+                        AuthzDenial::MethodNotPermitted,
+                    );
+                    return Ok(status_response(status));
+                }
+                Principal::Discovery(reader)
+            } else if let Some(operator) = operator {
                 if req.headers().contains_key(http::header::AUTHORIZATION) {
                     audit::emit_authentication_failure(
                         &path,
@@ -1429,6 +1490,9 @@ where
                 Some((denial, tonic::Status::permission_denied(message)))
             };
             let denial = match principal {
+                Principal::Discovery(_) if !crate::auth::discovery::is_method(&path) => {
+                    method_denied("discovery method required")
+                }
                 Principal::Operator(_)
                     if !crate::auth::method_authz::is_operator_callable(&path) =>
                 {
@@ -1461,7 +1525,8 @@ where
                         "anonymous callers may not call authenticated methods",
                     )));
                 }
-                Principal::Operator(_)
+                Principal::Discovery(_)
+                | Principal::Operator(_)
                 | Principal::Sandbox(_)
                 | Principal::Peer(_)
                 | Principal::Supervisor(_) => None,
