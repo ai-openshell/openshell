@@ -24,7 +24,7 @@ to the target repository, not their fork. For the authenticated `gh` user:
 
 ```bash
 gh repo view OWNER/REPO --json nameWithOwner,viewerPermission
-gh issue view ISSUE_NUMBER --repo OWNER/REPO --json number,url,labels
+gh issue view ISSUE_NUMBER --repo OWNER/REPO --json number,url,labels,author
 ```
 
 Authors with verified `WRITE`, `MAINTAIN`, or `ADMIN` access may proceed without
