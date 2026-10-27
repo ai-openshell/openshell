@@ -2030,6 +2030,16 @@ check shared session/revocation state every five seconds with a two-second deadl
 and close at credential/session expiry. Session cleanup runs in background without
 requiring another login.
 
+For discovery-only readers, verify the TLS client CA and an `OU=discovery`
+certificate whose lowercase DER SHA-256 fingerprint appears in the
+administrator-managed `openshell.gateway.auth.discovery_grants_file` JSON.
+Missing mappings, duplicate fingerprints, invalid scope combinations, and expired
+certificates fail closed. Verify the projected grant file on every replica;
+propagation precedes the gateway's one-second refresh and bounded collection
+rechecks. Do not replace a discovery identity with an operator certificate.
+Single, finite-set, and all-workspaces discovery require explicit selectors;
+workspace users retain membership checks and cannot request platform scope.
+
 ## Azure PostgreSQL workload identity
 
 When `database_auth = "azure-workload-identity"` is configured, verify the gateway
