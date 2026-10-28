@@ -1392,9 +1392,12 @@ enum GatewayCommands {
     /// edge-authenticated (cloud) gateway and a browser is opened for
     /// authentication.
     ///
-    /// Pass `--remote <ssh-dest>` to register a remote mTLS gateway. Pass
-    /// `--local` to register a local mTLS gateway. In both cases, mTLS
-    /// certificates must already exist in the gateway config directory.
+    /// Pass `--remote <ssh-dest>` to register a remote mTLS gateway; its
+    /// bundle must already exist in the gateway config directory. Pass
+    /// `--local` to register a local mTLS gateway. Local registration imports
+    /// package-managed TLS credentials when available, or uses a complete,
+    /// usable stored bundle otherwise. Use `--preserve-mtls-bundle` for an
+    /// externally managed local bundle.
     ///
     /// An `ssh://` endpoint (e.g., `ssh://user@host:8080`) is shorthand
     /// for `--remote user@host` with the endpoint derived from the URL.
@@ -1414,14 +1417,20 @@ enum GatewayCommands {
         remote: Option<String>,
 
         /// Register a local mTLS gateway running in Docker on this machine.
-        /// With `http://...`, stores a local plaintext registration instead.
+        /// Imports package-managed TLS credentials when available, or uses a
+        /// complete, usable stored bundle otherwise. With `http://...`, stores
+        /// a local plaintext registration instead.
         #[arg(long, conflicts_with = "remote")]
         local: bool,
 
         /// Keep an existing complete mTLS bundle in the gateway config
         /// directory instead of refreshing it from the package-managed TLS
         /// directory. Use this when the bundle is externally managed.
-        #[arg(long, requires = "local")]
+        #[arg(
+            long,
+            requires = "local",
+            conflicts_with_all = ["oidc_issuer", "remote"]
+        )]
         preserve_mtls_bundle: bool,
 
         /// Register as an OIDC-authenticated gateway using the given issuer URL.
@@ -6195,6 +6204,44 @@ mod tests {
                 })
             })
         ));
+    }
+
+    #[test]
+    fn gateway_add_preserve_mtls_bundle_conflicts_with_oidc() {
+        let result = Cli::try_parse_from([
+            "openshell",
+            "gateway",
+            "add",
+            "https://gateway.example.test",
+            "--local",
+            "--preserve-mtls-bundle",
+            "--oidc-issuer",
+            "https://issuer.example.test",
+        ]);
+
+        assert!(
+            result.is_err(),
+            "the mTLS preservation flag must not be silently ignored for OIDC gateways"
+        );
+    }
+
+    #[test]
+    fn gateway_add_preserve_mtls_bundle_conflicts_with_remote() {
+        let result = Cli::try_parse_from([
+            "openshell",
+            "gateway",
+            "add",
+            "https://gateway.example.test",
+            "--local",
+            "--preserve-mtls-bundle",
+            "--remote",
+            "user@gateway.example.test",
+        ]);
+
+        assert!(
+            result.is_err(),
+            "the local mTLS preservation flag must not be accepted with a remote gateway"
+        );
     }
 
     #[test]

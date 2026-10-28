@@ -192,7 +192,7 @@ The `init` service already writes the server, client, and CA certificates to `/v
    docker compose -f deploy/docker/docker-compose.yml up -d
    ```
 
-Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If you registered the plaintext gateway as `local`, run `openshell gateway remove local` first.
+Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If the CLI already has a gateway named `local`, remove it first with `openshell gateway remove local`.
 
 ```shell
 mtls=~/.config/openshell/gateways/local/mtls

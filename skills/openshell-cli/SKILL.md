@@ -1028,6 +1028,8 @@ openshell gateway remove local
 
 `https://` registrations default to edge authentication. Use `gateway login` and `gateway logout` to refresh or clear stored authentication. For an OIDC gateway, supply `--oidc-issuer` and, when needed, `--oidc-client-id`, `--oidc-audience`, and `--oidc-scopes`. If automatic OIDC refresh fails, protected commands stop before sending an RPC and direct the user to run `openshell gateway login <name>`; `openshell status` still reports gateway reachability and authentication separately. For remote mTLS gateways, use `--remote USER@HOST` or an `ssh://` endpoint.
 
+For a package-managed local mTLS gateway, `gateway add --local` refreshes the stored bundle from the package TLS directory. If no package bundle is available, it uses an existing complete, usable local bundle. If the gateway uses an externally managed bundle, pass `--preserve-mtls-bundle` to keep it; a partial or invalid bundle fails without replacement. See [Gateway Authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication#mtls) for bundle locations and container setup.
+
 For one-off automation, `--gateway-endpoint URL` connects directly without stored metadata. Limit `--gateway-insecure` to explicitly trusted development endpoints.
 
 Inspect a Kubernetes deployment:

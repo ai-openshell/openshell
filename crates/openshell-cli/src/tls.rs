@@ -131,9 +131,7 @@ pub struct TlsMaterials {
 
 /// Resolve the TLS cert directory for a known gateway name.
 fn tls_dir_for_gateway(name: &str) -> Option<PathBuf> {
-    let safe_name = sanitize_name(name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
+    openshell_bootstrap::mtls::client_mtls_dir(name).ok()
 }
 
 /// Fallback TLS directory resolution from a server URL.
@@ -158,26 +156,7 @@ fn default_tls_dir(server: &str) -> Option<PathBuf> {
     }
 
     let name = name.unwrap_or_else(|| "openshell".to_string());
-    let safe_name = sanitize_name(&name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
-}
-
-fn sanitize_name(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn xdg_config_dir() -> Result<PathBuf> {
-    openshell_core::paths::xdg_config_dir()
+    openshell_bootstrap::mtls::client_mtls_dir(&name).ok()
 }
 
 pub fn require_tls_materials(server: &str, tls: &TlsOptions) -> Result<TlsMaterials> {
@@ -225,8 +204,11 @@ pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientCon
     let ca_certs = CertificateDer::pem_reader_iter(&mut ca_cursor)
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
         .into_diagnostic()?;
-    for cert in ca_certs {
-        roots.add(cert).into_diagnostic()?;
+    let (valid_ca_count, _) = roots.add_parsable_certificates(ca_certs);
+    if valid_ca_count == 0 {
+        return Err(miette::miette!(
+            "TLS CA PEM contains no usable certificates"
+        ));
     }
 
     let mut cert_cursor = Cursor::new(&materials.cert);
@@ -241,6 +223,24 @@ pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientCon
         .with_root_certificates(roots)
         .with_client_auth_cert(cert_chain, key)
         .into_diagnostic()
+}
+
+/// Validate raw TLS materials using the same Rustls configuration path used
+/// by the CLI client, without exposing the internal material container.
+pub fn validate_rustls_materials(ca: &[u8], cert: &[u8], key: &[u8]) -> Result<()> {
+    let materials = TlsMaterials {
+        ca: ca.to_vec(),
+        cert: cert.to_vec(),
+        key: key.to_vec(),
+    };
+    build_rustls_config(&materials).map(drop)
+}
+
+/// Validate that PEM input contains a private key the CLI TLS client can parse.
+/// This lets callers report malformed key files separately from a certificate
+/// and key pair that parses but cannot be used together.
+pub(crate) fn validate_rustls_private_key(key: &[u8]) -> Result<()> {
+    load_private_key(key).map(drop)
 }
 
 #[derive(Debug)]
@@ -456,5 +456,15 @@ mod tests {
         let config = sdk_client_config("http://127.0.0.1:8080", &TlsOptions::default()).unwrap();
         assert!(config.ca_cert.is_none());
         assert!(config.client_identity.is_none());
+    }
+
+    #[test]
+    fn gateway_tls_path_uses_the_same_name_as_bootstrap_storage() {
+        let gateway_name = "lab+blue";
+        let resolved = super::tls_dir_for_gateway(gateway_name).expect("resolve TLS path");
+        let stored = openshell_bootstrap::mtls::client_mtls_dir(gateway_name)
+            .expect("resolve bootstrap mTLS path");
+
+        assert_eq!(resolved, stored);
     }
 }
