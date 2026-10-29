@@ -13,6 +13,7 @@ repository.workspace = true
 [dependencies]
 h2 = { workspace = true }
 hyper = { workspace = true }
+openshell-crypto = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
@@ -21,7 +22,7 @@ tonic = { workspace = true, features = ["channel", "tls-native-roots"] }
 tower = { workspace = true }
 
 [dev-dependencies]
-openshell-crypto = { workspace = true }
+openshell-crypto = { workspace = true, features = ["aws-lc"] }
 http = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
