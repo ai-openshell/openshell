@@ -84,6 +84,9 @@ async fn open_ws(config: &EdgeTunnel) -> Result<WebSocketStream<MaybeTlsStream<T
 
     debug!(url = %config.ws_url, "opening WebSocket to edge");
 
+    if config.ws_url.starts_with("wss://") {
+        openshell_crypto::tls::ensure_default_provider();
+    }
     let (ws_stream, response) =
         tokio_tungstenite::connect_async(request)
             .await
