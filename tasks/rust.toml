@@ -67,6 +67,7 @@ run = [
   "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/crypto-consumer/Cargo.toml --all",
 ]
 hide = true
 
@@ -87,6 +88,7 @@ run = [
   "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/crypto-consumer/Cargo.toml --all -- --check",
 ]
 hide = true
 
@@ -140,3 +142,7 @@ run = [
 ["test:gateway-service-auth:browser"]
 description = "Run the real-Chrome gateway service login regression (set OPENSHELL_BROWSER_E2E_CHROME)"
 run = "cargo test -p openshell-server --lib gateway_service_auth_real_browser_cross_site_login -- --ignored"
+
+["rust:verify:library-crypto"]
+description = "Verify isolated library backend selection and executable AWS-LC defaults"
+run = "bash tasks/scripts/verify-library-crypto.sh"
