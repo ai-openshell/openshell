@@ -8,6 +8,8 @@ mod diagnostics;
 pub mod headers;
 mod http_hooks;
 mod remote;
+mod request_failure;
+pub use request_failure::HttpRequestFailureKind;
 mod response;
 mod websocket;
 
@@ -679,6 +681,8 @@ pub struct HttpRequestInput {
 
 #[derive(Debug, Clone)]
 pub struct ChainOutcome {
+    /// Failure cause, independent of diagnostic text and explicit denials.
+    pub failure_kind: Option<HttpRequestFailureKind>,
     pub allowed: bool,
     pub reason: String,
     pub body: Vec<u8>,
@@ -710,6 +714,8 @@ pub struct NamespacedFinding {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiddlewareInvocation {
+    /// Failure cause, independent of diagnostic text and explicit denials.
+    pub failure_kind: Option<HttpRequestFailureKind>,
     pub name: String,
     pub implementation: String,
     pub decision: Decision,
@@ -724,7 +730,7 @@ enum OnErrorAction {
     /// `fail_open`: skip this middleware, leaving the request unchanged.
     FailOpen,
     /// `fail_closed`: short-circuit the chain and deny with the given reason.
-    FailClosed(String),
+    FailClosed(String, HttpRequestFailureKind),
 }
 
 /// Apply a middleware entry's `on_error` policy after a failure (service error or
@@ -732,11 +738,13 @@ enum OnErrorAction {
 fn apply_on_error(
     entry: &DescribedChainEntry,
     reason: &str,
+    failure_kind: HttpRequestFailureKind,
     applied: &mut Vec<MiddlewareInvocation>,
 ) -> OnErrorAction {
     match entry.entry.on_error {
         OnError::FailOpen => {
             applied.push(MiddlewareInvocation {
+                failure_kind: Some(failure_kind),
                 name: entry.entry.name.clone(),
                 implementation: entry.entry.implementation.clone(),
                 decision: Decision::Allow,
@@ -747,13 +755,14 @@ fn apply_on_error(
         }
         OnError::FailClosed => {
             applied.push(MiddlewareInvocation {
+                failure_kind: Some(failure_kind),
                 name: entry.entry.name.clone(),
                 implementation: entry.entry.implementation.clone(),
                 decision: Decision::Deny,
                 transformed: false,
                 failed: true,
             });
-            OnErrorAction::FailClosed(format!("middleware_failed: {reason}"))
+            OnErrorAction::FailClosed(format!("middleware_failed: {reason}"), failure_kind)
         }
     }
 }
@@ -784,6 +793,13 @@ enum MiddlewareDispatch {
 }
 
 impl MiddlewareDispatch {
+    fn status_failure_kind(&self, code: tonic::Code) -> HttpRequestFailureKind {
+        match self {
+            Self::InProcess(_) => HttpRequestFailureKind::InProcessService,
+            Self::Grpc(_) => HttpRequestFailureKind::RemoteStatus(code),
+        }
+    }
+
     async fn describe(
         &self,
     ) -> std::result::Result<tonic::Response<MiddlewareManifest>, tonic::Status> {
@@ -904,17 +920,15 @@ enum Unprocessed {
     Fail,
 }
 
-async fn call_with_timeout<T, F, Fut>(
-    timeout: Duration,
-    operation: &'static str,
+/// The outer result tracks the local timer. The inner result preserves the service status.
+async fn call_before_deadline<T, Fut>(
+    deadline: tokio::time::Instant,
     unprocessed: Unprocessed,
-    mut call: F,
-) -> std::result::Result<tonic::Response<T>, tonic::Status>
+    mut call: impl FnMut() -> Fut,
+) -> std::result::Result<std::result::Result<T, tonic::Status>, tokio::time::error::Elapsed>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+    Fut: Future<Output = std::result::Result<T, tonic::Status>>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
     tokio::time::timeout_at(deadline, async {
         match unprocessed {
             Unprocessed::Retry => {
@@ -924,7 +938,23 @@ where
         }
     })
     .await
-    .map_err(|_| tonic::Status::deadline_exceeded(format!("middleware {operation} timed out")))?
+}
+
+async fn call_with_timeout<T, F, Fut>(
+    timeout: Duration,
+    operation: &'static str,
+    unprocessed: Unprocessed,
+    call: F,
+) -> std::result::Result<tonic::Response<T>, tonic::Status>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+{
+    call_before_deadline(tokio::time::Instant::now() + timeout, unprocessed, call)
+        .await
+        .map_err(|_| {
+            tonic::Status::deadline_exceeded(format!("middleware {operation} timed out"))
+        })?
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2150,6 +2180,7 @@ impl ChainRunner {
             .find(|entry| entry.http_hook_version() == Some(HttpHookVersion::Current))
         {
             return Ok(ChainOutcome {
+                failure_kind: Some(HttpRequestFailureKind::InvalidResult),
                 allowed: false,
                 reason: format!("middleware_failed: {MIDDLEWARE_HOOK_VERSIONS_MIXED}"),
                 body: input.body,
@@ -2157,6 +2188,7 @@ impl ChainRunner {
                 findings: Vec::new(),
                 metadata: BTreeMap::new(),
                 applied: vec![MiddlewareInvocation {
+                    failure_kind: Some(HttpRequestFailureKind::InvalidResult),
                     name: entry.entry.name.clone(),
                     implementation: entry.entry.implementation.clone(),
                     decision: Decision::Deny,
@@ -2215,10 +2247,16 @@ impl ChainRunner {
 
         for entry in entries {
             let Some(_binding) = entry.binding.as_ref() else {
-                match apply_on_error(entry, "binding_not_described", &mut applied) {
+                match apply_on_error(
+                    entry,
+                    "binding_not_described",
+                    HttpRequestFailureKind::Unavailable,
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2232,10 +2270,16 @@ impl ChainRunner {
                 }
             };
             if body.len() > entry.max_payload_bytes {
-                match apply_on_error(entry, "request_body_over_capacity", &mut applied) {
+                match apply_on_error(
+                    entry,
+                    "request_body_over_capacity",
+                    HttpRequestFailureKind::Capacity,
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2258,10 +2302,16 @@ impl ChainRunner {
                 &entry.entry.implementation,
             );
             if let Err(reason) = validate_request_view(request) {
-                match apply_on_error(entry, reason, &mut applied) {
+                match apply_on_error(
+                    entry,
+                    reason,
+                    HttpRequestFailureKind::of_platform_reason(reason),
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2277,12 +2327,19 @@ impl ChainRunner {
             let Some(service) = entry.service.as_ref() else {
                 unreachable!("described binding always has a service")
             };
-            let remaining = chain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            let remaining = chain_deadline.saturating_duration_since(now);
             if remaining.is_zero() {
-                match apply_on_error(entry, "middleware_chain_timeout", &mut applied) {
+                match apply_on_error(
+                    entry,
+                    "middleware_chain_timeout",
+                    HttpRequestFailureKind::ChainTimeout,
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2295,9 +2352,8 @@ impl ChainRunner {
                     }
                 }
             }
-            let mut result = match call_with_timeout(
-                entry.timeout.min(remaining),
-                "EvaluateHttpRequest",
+            let evaluated = match call_before_deadline(
+                now + entry.timeout.min(remaining),
                 match entry.on_error() {
                     OnError::FailClosed => Unprocessed::Retry,
                     OnError::FailOpen => Unprocessed::Fail,
@@ -2306,17 +2362,32 @@ impl ChainRunner {
             )
             .await
             {
-                Ok(result) => result.into_inner(),
-                Err(err) => {
-                    let reason = if err.code() == tonic::Code::DeadlineExceeded {
+                Ok(Ok(response)) => Ok(response.into_inner()),
+                Ok(Err(status)) => {
+                    let reason = if status.code() == tonic::Code::DeadlineExceeded {
                         "middleware_timeout".to_string()
                     } else {
-                        service.diagnostic_policy.error_reason(&err)
+                        service.diagnostic_policy.error_reason(&status)
                     };
-                    match apply_on_error(entry, &reason, &mut applied) {
+                    Err((reason, service.service.status_failure_kind(status.code())))
+                }
+                Err(_) => {
+                    let failure_kind = if remaining <= entry.timeout {
+                        HttpRequestFailureKind::ChainTimeout
+                    } else {
+                        HttpRequestFailureKind::StageTimeout
+                    };
+                    Err(("middleware_timeout".to_string(), failure_kind))
+                }
+            };
+            let mut result = match evaluated {
+                Ok(result) => result,
+                Err((reason, failure_kind)) => {
+                    match apply_on_error(entry, &reason, failure_kind, &mut applied) {
                         OnErrorAction::FailOpen => continue,
-                        OnErrorAction::FailClosed(reason) => {
+                        OnErrorAction::FailClosed(reason, failure_kind) => {
                             return Ok(ChainOutcome {
+                                failure_kind: Some(failure_kind),
                                 allowed: false,
                                 reason,
                                 body,
@@ -2332,10 +2403,16 @@ impl ChainRunner {
             };
 
             if let Err(reason) = validate_response_envelope(&result) {
-                match apply_on_error(entry, reason, &mut applied) {
+                match apply_on_error(
+                    entry,
+                    reason,
+                    HttpRequestFailureKind::of_platform_reason(reason),
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2356,10 +2433,16 @@ impl ChainRunner {
             let decision = match Decision::try_from(result.decision) {
                 Ok(decision @ (Decision::Allow | Decision::Deny)) => decision,
                 Ok(Decision::Unspecified) | Err(_) => {
-                    match apply_on_error(entry, "invalid_response_decision", &mut applied) {
+                    match apply_on_error(
+                        entry,
+                        "invalid_response_decision",
+                        HttpRequestFailureKind::InvalidResult,
+                        &mut applied,
+                    ) {
                         OnErrorAction::FailOpen => continue,
-                        OnErrorAction::FailClosed(reason) => {
+                        OnErrorAction::FailClosed(reason, failure_kind) => {
                             return Ok(ChainOutcome {
+                                failure_kind: Some(failure_kind),
                                 allowed: false,
                                 reason,
                                 body,
@@ -2394,6 +2477,7 @@ impl ChainRunner {
                     );
                 }
                 applied.push(MiddlewareInvocation {
+                    failure_kind: None,
                     name: entry.entry.name.clone(),
                     implementation: entry.entry.implementation.clone(),
                     decision,
@@ -2401,6 +2485,7 @@ impl ChainRunner {
                     failed: false,
                 });
                 return Ok(ChainOutcome {
+                    failure_kind: None,
                     allowed: false,
                     reason: middleware_denial_reason(
                         &denial.config_name,
@@ -2416,10 +2501,16 @@ impl ChainRunner {
             }
 
             if result.has_body && result.body.len() > entry.max_payload_bytes {
-                match apply_on_error(entry, "response_body_over_capacity", &mut applied) {
+                match apply_on_error(
+                    entry,
+                    "response_body_over_capacity",
+                    HttpRequestFailureKind::Capacity,
+                    &mut applied,
+                ) {
                     OnErrorAction::FailOpen => continue,
-                    OnErrorAction::FailClosed(reason) => {
+                    OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
+                            failure_kind: Some(failure_kind),
                             allowed: false,
                             reason,
                             body,
@@ -2450,10 +2541,16 @@ impl ChainRunner {
                         let reason = service
                             .diagnostic_policy
                             .header_mutation_error_reason(&error);
-                        match apply_on_error(entry, &reason, &mut applied) {
+                        match apply_on_error(
+                            entry,
+                            &reason,
+                            HttpRequestFailureKind::HeaderMutation,
+                            &mut applied,
+                        ) {
                             OnErrorAction::FailOpen => continue,
-                            OnErrorAction::FailClosed(reason) => {
+                            OnErrorAction::FailClosed(reason, failure_kind) => {
                                 return Ok(ChainOutcome {
+                                    failure_kind: Some(failure_kind),
                                     allowed: false,
                                     reason,
                                     body,
@@ -2493,6 +2590,7 @@ impl ChainRunner {
                 );
             }
             applied.push(MiddlewareInvocation {
+                failure_kind: None,
                 name: entry.entry.name.clone(),
                 implementation: entry.entry.implementation.clone(),
                 decision,
@@ -2507,15 +2605,19 @@ impl ChainRunner {
             if body_transformed
                 && let TransformedBodyPolicy::Reevaluate(validate) = transformed_body_policy
             {
-                let denied = match validate(&body) {
-                    Ok(reason) => reason,
-                    Err(error) => Some(format!(
-                        "transformed_body_policy_evaluation_failed: {}",
-                        safe_reason(&error.to_string())
-                    )),
+                let (denied, failure_kind) = match validate(&body) {
+                    Ok(reason) => (reason, None),
+                    Err(error) => (
+                        Some(format!(
+                            "transformed_body_policy_evaluation_failed: {}",
+                            safe_reason(&error.to_string())
+                        )),
+                        Some(HttpRequestFailureKind::PolicyEvaluation),
+                    ),
                 };
                 if let Some(reason) = denied {
                     return Ok(ChainOutcome {
+                        failure_kind,
                         allowed: false,
                         reason,
                         body,
@@ -2530,6 +2632,7 @@ impl ChainRunner {
         }
 
         Ok(ChainOutcome {
+            failure_kind: None,
             allowed: true,
             reason: String::new(),
             body,
@@ -3180,37 +3283,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fail_open_allows_unavailable_middleware() {
-        let unavailable = ChainEntry {
-            name: "missing".into(),
+    async fn on_error_preserves_the_stage_cause_and_only_fails_the_closed_request() {
+        let runner = builtin_runner();
+        let missing = ChainEntry {
             implementation: "third-party/missing".into(),
-            order: 0,
-            config: prost_types::Struct::default(),
-            on_error: OnError::FailOpen,
+            ..entry("missing", OnError::FailClosed)
         };
-        let outcome = builtin_runner()
-            .evaluate(&[unavailable], input("hello"))
-            .await
-            .expect("evaluate");
-        assert!(outcome.allowed);
-        assert_eq!(outcome.body, b"hello");
-    }
-
-    #[tokio::test]
-    async fn fail_closed_denies_unavailable_middleware() {
-        let unavailable = ChainEntry {
-            name: "missing".into(),
-            implementation: "third-party/missing".into(),
-            order: 0,
-            config: prost_types::Struct::default(),
-            on_error: OnError::FailClosed,
-        };
-        let outcome = builtin_runner()
-            .evaluate(&[unavailable], input("hello"))
-            .await
-            .expect("evaluate");
-        assert!(!outcome.allowed);
-        assert!(outcome.reason.starts_with("middleware_failed:"));
+        for (stage, body, kind, reason) in [
+            (
+                missing,
+                b"hello".as_slice(),
+                HttpRequestFailureKind::Unavailable,
+                "binding_not_described",
+            ),
+            (
+                entry("redact", OnError::FailClosed),
+                &[0xff],
+                HttpRequestFailureKind::InProcessService,
+                "requires UTF-8 request bodies",
+            ),
+        ] {
+            for on_error in [OnError::FailOpen, OnError::FailClosed] {
+                let outcome = runner
+                    .evaluate(
+                        &[ChainEntry {
+                            on_error,
+                            ..stage.clone()
+                        }],
+                        HttpRequestInput {
+                            body: body.to_vec(),
+                            ..input("")
+                        },
+                    )
+                    .await
+                    .expect("evaluate middleware");
+                let allowed = on_error == OnError::FailOpen;
+                assert_eq!(outcome.allowed, allowed);
+                assert_eq!(outcome.body, body);
+                assert_eq!(outcome.failure_kind, (!allowed).then_some(kind));
+                assert_eq!(outcome.applied[0].failure_kind, Some(kind));
+                if !allowed {
+                    assert!(outcome.reason.starts_with("middleware_failed:"));
+                    assert!(outcome.reason.contains(reason));
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3647,6 +3764,10 @@ mod tests {
             .expect("policy evaluator failure should be a chain outcome");
 
         assert!(!outcome.allowed);
+        assert_eq!(
+            outcome.failure_kind,
+            Some(HttpRequestFailureKind::PolicyEvaluation)
+        );
         assert!(
             outcome
                 .reason
@@ -4753,6 +4874,10 @@ mod tests {
             .await
             .expect("operator timeout outcome");
         assert!(!outcome.allowed);
+        assert_eq!(
+            outcome.failure_kind,
+            Some(HttpRequestFailureKind::StageTimeout)
+        );
         assert_eq!(outcome.reason, "middleware_failed: middleware_timeout");
     }
 
@@ -4812,12 +4937,21 @@ mod tests {
             .expect("bind test middleware");
         let address = listener.local_addr().expect("test middleware address");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (fail_requests, failure_enabled) = tokio::sync::watch::channel(false);
         let server = tonic::transport::Server::builder()
-            .add_service(SupervisorMiddlewareServer::new(ScriptedService {
-                manifest_name: "test/middleware".into(),
-                max_body_bytes: 4096,
-                result: allow_result(),
-            }))
+            .add_service(SupervisorMiddlewareServer::with_interceptor(
+                ScriptedService {
+                    manifest_name: "test/middleware".into(),
+                    max_body_bytes: 4096,
+                    result: allow_result(),
+                },
+                move |request: Request<()>| {
+                    if *failure_enabled.borrow() {
+                        return Err(tonic::Status::deadline_exceeded("service deadline"));
+                    }
+                    Ok(request)
+                },
+            ))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = shutdown_rx.await;
             });
@@ -4857,32 +4991,46 @@ mod tests {
             vec![registration.clone()]
         );
 
-        let outcome = ChainRunner::from_registry(registry)
-            .evaluate(
-                &[
-                    ChainEntry {
-                        name: "primary".into(),
-                        implementation: "local-guard-service".into(),
-                        order: 0,
-                        config: prost_types::Struct::default(),
-                        on_error: OnError::FailClosed,
-                    },
-                    ChainEntry {
-                        name: "secondary".into(),
-                        implementation: "secondary-guard-service".into(),
-                        order: 10,
-                        config: prost_types::Struct::default(),
-                        on_error: OnError::FailClosed,
-                    },
-                ],
-                input("hello"),
-            )
+        let runner = ChainRunner::from_registry(registry);
+        let entries = [
+            ChainEntry {
+                name: "primary".into(),
+                implementation: "local-guard-service".into(),
+                order: 0,
+                config: prost_types::Struct::default(),
+                on_error: OnError::FailClosed,
+            },
+            ChainEntry {
+                name: "secondary".into(),
+                implementation: "secondary-guard-service".into(),
+                order: 10,
+                config: prost_types::Struct::default(),
+                on_error: OnError::FailClosed,
+            },
+        ];
+        let outcome = runner
+            .evaluate(&entries, input("hello"))
             .await
             .expect("remote evaluation");
         assert!(outcome.allowed);
         assert_eq!(outcome.applied.len(), 2);
         assert_eq!(outcome.applied[0].implementation, registration.name);
         assert_eq!(outcome.applied[1].implementation, second_registration.name);
+
+        fail_requests.send_replace(true);
+        let failure = runner
+            .evaluate(&entries, input("hello"))
+            .await
+            .expect("remote status");
+        assert!(!failure.allowed);
+        assert_eq!(
+            failure.failure_kind,
+            Some(HttpRequestFailureKind::RemoteStatus(
+                tonic::Code::DeadlineExceeded
+            ))
+        );
+        assert_eq!(failure.applied[0].failure_kind, failure.failure_kind);
+        assert_eq!(failure.reason, "middleware_failed: middleware_timeout");
 
         let _ = shutdown_tx.send(());
         server_task
