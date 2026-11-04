@@ -697,6 +697,9 @@ fn dispatch_notification(
     if syscall == libc::SYS_openat || syscall == libc::SYS_openat2 {
         return queues.provider_files.handle_open(&listener, notification);
     }
+    if syscall == libc::SYS_execve || syscall == libc::SYS_execveat {
+        return crate::process_events::observe_exec(&listener, notification);
+    }
     #[cfg(target_arch = "x86_64")]
     if syscall == libc::SYS_open {
         return queues.provider_files.handle_open(&listener, notification);
@@ -1982,7 +1985,7 @@ mod tests {
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let address: SocketAddr = address.parse().unwrap();
-            let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+            let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
             let broker = NetworkBroker::start_for_test(listener).unwrap();
             let (socket, alias, address, inode) = launcher
                 .execute(move || -> io::Result<_> {
@@ -2032,7 +2035,7 @@ mod tests {
         ) {
             return;
         }
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let broker = NetworkBroker::start_for_test(listener).unwrap();
         let (address, inode, udp) = launcher
             .execute(|| -> io::Result<_> {
@@ -2066,7 +2069,7 @@ mod tests {
     fn source_cloexec_is_independent_of_workload_inheritance() {
         use rustix::io::{FdFlags, fcntl_getfd};
         for close_on_exec in [false, true] {
-            let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+            let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
             let broker = NetworkBroker::start_for_test(listener).unwrap();
             let socket = launcher
                 .execute(move || -> io::Result<OwnedFd> {
@@ -2118,7 +2121,7 @@ mod tests {
     #[test]
     fn provider_files_are_opened_on_demand_and_replaced() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start broker");
         let path = "/run/openshell/providers/acme/client.toml".to_string();
         broker
@@ -2364,7 +2367,7 @@ mod tests {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver.set_nonblocking(true).unwrap();
         let destination = receiver.local_addr().unwrap();
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let _broker = NetworkBroker::start_for_test(listener).unwrap();
         let executable = std::env::current_exe().unwrap();
         let mut child = launcher
@@ -2401,7 +2404,7 @@ mod tests {
             return;
         }
 
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let _broker = NetworkBroker::start_for_test(listener).unwrap();
         let executable = std::env::current_exe().unwrap();
         // The launcher shares the broker's and other tests' descriptor table.
@@ -2471,7 +2474,7 @@ mod tests {
 
     #[test]
     fn metadata_reservation_preserves_other_loopback_and_rejects_udp() {
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let _broker = NetworkBroker::start_for_test(listener).unwrap();
         let local_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = local_server.local_addr().unwrap();
@@ -2493,7 +2496,7 @@ mod tests {
     #[test]
     fn metadata_loopback_connect_is_relayed_to_supervisor() {
         use std::io::{Read as _, Write as _};
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let broker = NetworkBroker::start_for_test(listener).unwrap();
         let client = std::thread::spawn(move || {
             launcher
@@ -2539,7 +2542,7 @@ mod tests {
     #[test]
     fn external_connect_times_out_when_supervisor_retains_the_decision() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_with_decision_timeout(
             listener,
             "127.0.0.1:0".parse().unwrap(),
@@ -2758,7 +2761,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
-            let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+            let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
             let broker = NetworkBroker::start_for_test(listener).unwrap();
             let address = broker.dns_address();
             let child = std::thread::spawn(move || {
@@ -2836,7 +2839,7 @@ mod tests {
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         control.set_nonblocking(true).unwrap();
         let address = control.local_addr().unwrap();
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let _broker = NetworkBroker::start_with_dns_address(
             listener,
             "127.0.0.1:0".parse().unwrap(),
@@ -2898,7 +2901,7 @@ mod tests {
         let path = directory.path().join("service.sock");
         let service = UnixListener::bind(&path).expect("bind Unix service");
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let client = std::thread::spawn(move || {
             launcher
@@ -2919,7 +2922,7 @@ mod tests {
     fn unix_listen_remains_kernel_driven() {
         let directory = tempfile::tempdir().expect("temporary Unix socket directory");
         let path = directory.path().join("service.sock");
-        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start(false).unwrap();
         let _broker = NetworkBroker::start_for_test(listener).unwrap();
         let service = launcher
             .execute(move || UnixListener::bind(path))
@@ -2931,7 +2934,7 @@ mod tests {
     #[test]
     fn native_accept_inherits_loopback_confinement() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let workload = std::thread::spawn(move || {
@@ -2994,7 +2997,7 @@ mod tests {
     #[test]
     fn workload_sockets_are_bound_to_loopback_and_cannot_be_rebound() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let results = launcher
             .execute(|| -> io::Result<Vec<ConfinementObservation>> {
@@ -3028,7 +3031,7 @@ mod tests {
         local.set_nonblocking(true).unwrap();
         let address = local.local_addr().unwrap();
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let error = launcher
             .execute(move || -> io::Result<()> {
@@ -3069,7 +3072,7 @@ mod tests {
         // Independent of the static workload filter: the broker continues
         // only Unix and netlink sockets and creates INET sockets itself.
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let results = launcher
             .execute(|| {
@@ -3153,7 +3156,7 @@ mod tests {
         let service = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = service.local_addr().unwrap();
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let (bind_again, connect_again) = launcher
             .execute(move || -> io::Result<(io::Result<()>, Option<i32>)> {
@@ -3205,7 +3208,7 @@ mod tests {
             return;
         }
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let run_workload = |launcher: &crate::linux::workload_launcher::WorkloadLauncher| {
             let output = launcher
@@ -3250,7 +3253,7 @@ mod tests {
         saturated.listen(0).unwrap();
         let address = saturated.local_addr().unwrap().as_socket().unwrap();
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let (blocking_wait, nonblocking_result) = launcher
             .execute(move || {
@@ -3367,7 +3370,7 @@ mod tests {
     fn nonblocking_workload_connect(address: SocketAddr) -> (u32, Option<i32>) {
         denial_capture();
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         launcher
             .execute(move || {
@@ -3418,7 +3421,7 @@ mod tests {
         // non-loopback peer on a loopback-bound workload listener is therefore
         // a non-workload process in the same network namespace.
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let errors = launcher
             .execute(|| {
@@ -3463,7 +3466,7 @@ mod tests {
     #[test]
     fn external_connect_waits_for_explicit_relay_decision() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let client = std::thread::spawn(move || {
             launcher
@@ -3503,7 +3506,7 @@ mod tests {
     #[test]
     fn denied_external_connect_keeps_socket_unconnected() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let client = std::thread::spawn(move || {
             launcher
@@ -3534,7 +3537,7 @@ mod tests {
     #[test]
     fn udp_dns_normalizes_wildcard_source_for_relay_attribution() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let dns_address = broker.dns_address();
         let client = std::thread::spawn(move || {
@@ -3574,7 +3577,7 @@ mod tests {
         // glibc connects the resolver socket to the nameserver, then sends A
         // and AAAA together with sendmmsg and no destination.
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let dns_address = broker.dns_address();
         let client = std::thread::spawn(move || {
@@ -3640,7 +3643,7 @@ mod tests {
         // IP_PKTINFO. The kernel performs mediated DNS sends, so control data
         // is refused.
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let dns_address = broker.dns_address();
         let errno = launcher
@@ -3676,7 +3679,7 @@ mod tests {
     #[test]
     fn udp_dns_allows_repeated_destination_sends_to_the_pinned_relay() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let dns_address = broker.dns_address();
         let client = std::thread::spawn(move || {
@@ -3727,7 +3730,7 @@ mod tests {
     #[test]
     fn udp_port_zero_route_probes_are_local_and_reusable() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         launcher
             .execute(|| -> io::Result<()> {
@@ -3806,7 +3809,7 @@ mod tests {
     #[test]
     fn tcp_dns_preserves_length_framing() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         let dns_address = broker.dns_address();
         let client = std::thread::spawn(move || {
@@ -4141,7 +4144,7 @@ mod tests {
     /// syscall inside `operation` blocks until the broker answers it.
     fn mediated<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
         launcher.execute(operation).expect("launcher result")
     }
@@ -4311,7 +4314,7 @@ mod tests {
     #[test]
     fn caller_only_scheduling_and_limit_calls_stay_in_the_kernel() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start workload launcher");
         let (notified_tx, notified_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(notification) = listener.receive() {

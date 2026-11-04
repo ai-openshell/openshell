@@ -2781,10 +2781,14 @@ impl BoundaryClient {
         }
         self.backend_supports_suspend
             .store(supports_suspend, Ordering::Release);
+        let supports = |name: &str| {
+            backend
+                .supported_capabilities
+                .iter()
+                .any(|capability| capability == name)
+        };
         self.backend_supports_process_events.store(
-            backend.supported_capabilities.iter().any(|capability| {
-                capability == crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY
-            }),
+            supports(crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY),
             Ordering::Release,
         );
         Ok(())

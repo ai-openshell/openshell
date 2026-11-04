@@ -76,6 +76,9 @@ use tonic::{Code, Request, Status};
 
 pub const COMPUTE_DRIVER_ANNOTATION: &str = "internal.openshell.ai/compute-driver";
 const ISOLATION_BACKEND_ANNOTATION: &str = "internal.openshell.ai/isolation-backend";
+/// Whether the sandbox's runtime stops each exec so it can record it, from
+/// `ocsf_process_exec_enabled` when the sandbox was created.
+const PROCESS_EXEC_EVENTS_ANNOTATION: &str = "internal.openshell.ai/process-exec-events";
 pub const COMPUTE_RUNTIME_IDENTITY_ANNOTATION: &str =
     "internal.openshell.ai/compute-runtime-identity";
 /// Durable intent of an in-flight `Starting` transition that resumes retained
@@ -2132,6 +2135,14 @@ impl ComputeRuntime {
         metadata.annotations.insert(
             ISOLATION_BACKEND_ANNOTATION.into(),
             self.isolation_backend_name().into(),
+        );
+        // Whether the runtime stops each exec is fixed when it starts, so a
+        // sandbox keeps the choice it was created with.
+        let process_exec_events =
+            crate::grpc::policy::process_exec_events_enabled(self.store.as_ref()).await?;
+        metadata.annotations.insert(
+            PROCESS_EXEC_EVENTS_ANNOTATION.into(),
+            process_exec_events.to_string(),
         );
 
         // Strip the staging token from the public sandbox before anything
@@ -7979,6 +7990,12 @@ pub fn driver_sandbox_from_public(
     sandbox: &Sandbox,
     driver_name: &str,
 ) -> Result<DriverSandbox, Box<Status>> {
+    let process_exec_events = sandbox.metadata.as_ref().is_some_and(|metadata| {
+        metadata
+            .annotations
+            .get(PROCESS_EXEC_EVENTS_ANNOTATION)
+            .is_some_and(|value| value == "true")
+    });
     Ok(DriverSandbox {
         id: sandbox.object_id().to_string(),
         name: sandbox.object_name().to_string(),
@@ -7986,7 +8003,12 @@ pub fn driver_sandbox_from_public(
         spec: sandbox
             .spec
             .as_ref()
-            .map(|spec| driver_sandbox_spec_from_public(spec, driver_name))
+            .map(|spec| {
+                driver_sandbox_spec_from_public(spec, driver_name).map(|spec| DriverSandboxSpec {
+                    process_exec_events,
+                    ..spec
+                })
+            })
             .transpose()?,
         status: sandbox
             .status
@@ -8037,6 +8059,7 @@ pub fn driver_sandbox_spec_from_public(
         }),
         launch_authentication: Vec::new(),
         isolation_backend: None,
+        process_exec_events: false,
     })
 }
 
@@ -9954,6 +9977,34 @@ mod tests {
             .and_then(|requirements| requirements.gpu.as_ref())
             .expect("driver GPU requirement should be set");
         assert_eq!(gpu.count, Some(2));
+    }
+
+    #[test]
+    fn driver_sandbox_carries_the_exec_events_chosen_at_creation() {
+        for (annotation, expected) in [(Some("true"), true), (Some("false"), false), (None, false)]
+        {
+            let mut sandbox = Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sandbox-1".to_string(),
+                    name: "sandbox".to_string(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec::default()),
+                ..Default::default()
+            };
+            if let Some(value) = annotation {
+                sandbox.metadata.as_mut().unwrap().annotations.insert(
+                    PROCESS_EXEC_EVENTS_ANNOTATION.to_string(),
+                    value.to_string(),
+                );
+            }
+            let driver = driver_sandbox_from_public(&sandbox, "test-driver").unwrap();
+            assert_eq!(
+                driver.spec.unwrap().process_exec_events,
+                expected,
+                "{annotation:?}"
+            );
+        }
     }
 
     #[test]

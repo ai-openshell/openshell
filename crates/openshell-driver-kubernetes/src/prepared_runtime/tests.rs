@@ -81,6 +81,7 @@ fn spec(
         )
         .unwrap(),
         child_env: HashMap::new(),
+        process_exec_events: false,
     }
 }
 

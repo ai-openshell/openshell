@@ -93,7 +93,7 @@ pub fn run(options: BenchmarkOptions) -> anyhow::Result<Vec<BenchmarkReport>> {
     let mut filtered_runtime = None;
     for layer in options.layers {
         if matches!(layer, Layer::Filtered) && filtered_runtime.is_none() {
-            let (launcher, listener) = workload_launcher::start()?;
+            let (launcher, listener) = workload_launcher::start(true)?;
             let broker = NetworkBroker::start_for_test(listener)?;
             broker.confirm_healthy()?;
             filtered_runtime = Some((launcher, broker));
