@@ -48,7 +48,7 @@ impl WorkloadLauncher {
         self.jobs
             .send(Box::new(move || {
                 let mut reply = PanicReply(Some(result_tx));
-                let result = operation();
+                let result = crate::process_events::runtime_spawn(operation);
                 if let Some(tx) = reply.0.take() {
                     let _ = tx.send(Ok(result));
                 }
@@ -70,8 +70,8 @@ impl WorkloadLauncher {
 }
 
 /// Start the only workload launcher and return its listener to an unfiltered
-/// sandbox thread.
-pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
+/// sandbox thread. Workload execs reach the listener only with `trap_exec`.
+pub fn start(trap_exec: bool) -> io::Result<(WorkloadLauncher, NotificationListener)> {
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<LaunchJob>(64);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let alive = Arc::new(AtomicBool::new(true));
@@ -79,7 +79,7 @@ pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
     thread::Builder::new()
         .name("openshell-workload-launcher".to_string())
         .spawn(move || {
-            match install_workload_listener() {
+            match install_workload_listener(trap_exec) {
                 Ok(listener) => {
                     if ready_tx.send(Ok(listener)).is_err() {
                         thread_alive.store(false, Ordering::Release);
@@ -197,9 +197,81 @@ mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt as _;
 
+    /// Workloads exec through the listener only when the launcher traps exec.
+    #[test]
+    fn exec_reaches_the_listener_only_when_trapped() {
+        use std::os::fd::BorrowedFd;
+        use std::sync::atomic::AtomicUsize;
+
+        for trap_exec in [true, false] {
+            let (launcher, listener) = start(trap_exec).expect("start launcher");
+            let listener = Arc::new(listener);
+            let execs = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let serving = {
+                let (listener, execs, done) = (listener.clone(), execs.clone(), done.clone());
+                thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        // SAFETY: the listener outlives this borrow.
+                        let fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
+                        let mut descriptors =
+                            [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
+                        if nix::poll::poll(&mut descriptors, nix::poll::PollTimeout::from(50_u16))
+                            .unwrap_or(0)
+                            == 0
+                        {
+                            continue;
+                        }
+                        let Ok(notification) = listener.receive() else {
+                            continue;
+                        };
+                        let syscall = i64::from(notification.syscall);
+                        if syscall == libc::SYS_execve || syscall == libc::SYS_execveat {
+                            execs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let _ = listener.respond_continue(notification.id);
+                    }
+                })
+            };
+            let status = launcher
+                .execute(|| Command::new("/bin/true").status())
+                .expect("launcher result")
+                .expect("run /bin/true");
+            done.store(true, Ordering::Release);
+            serving.join().expect("serving thread");
+            assert!(status.success());
+            assert_eq!(
+                execs.load(Ordering::Acquire) > 0,
+                trap_exec,
+                "trap_exec={trap_exec}"
+            );
+        }
+    }
+
     #[test]
     fn one_listener_mediates_launcher_and_inherited_child() {
-        let (launcher, listener) = start().expect("start launcher");
+        let (launcher, listener) = start(true).expect("start launcher");
+        let listener = Arc::new(listener);
+        // The spawn returns once the child's exec completes, so the exec
+        // notification is answered while the launcher is still spawning.
+        let (socket_tx, socket_rx) = mpsc::channel();
+        let serving = listener.clone();
+        thread::spawn(move || {
+            loop {
+                let notification = serving.receive().expect("receive child syscall");
+                let syscall = i64::from(notification.syscall);
+                if syscall == libc::SYS_execve || syscall == libc::SYS_execveat {
+                    serving
+                        .respond_continue(notification.id)
+                        .expect("continue exec");
+                    continue;
+                }
+                let _ = socket_tx.send(notification);
+                if syscall == libc::SYS_socket {
+                    return;
+                }
+            }
+        });
         let executable = std::env::current_exe().expect("test executable");
         let mut child = launcher
             .execute(move || {
@@ -214,7 +286,7 @@ mod tests {
             .expect("launcher result")
             .expect("spawn child");
         let notification = loop {
-            let notification = listener.receive().expect("receive child syscall");
+            let notification = socket_rx.recv().expect("receive child syscall");
             let syscall = i64::from(notification.syscall);
             if syscall == libc::SYS_socket {
                 break notification;
@@ -276,7 +348,7 @@ mod tests {
             return;
         }
 
-        let (launcher, _listener) = start().expect("start launcher");
+        let (launcher, _listener) = start(true).expect("start launcher");
         assert!(launcher.is_alive());
 
         // The launcher thread emits the structured finding, so capture needs a

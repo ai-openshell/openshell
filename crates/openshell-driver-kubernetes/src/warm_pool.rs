@@ -692,6 +692,8 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
+                        // A warm runtime starts before any sandbox claims it.
+                        process_exec_events: false,
                     }
                     .provision_prepared()
                 },

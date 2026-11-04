@@ -455,25 +455,43 @@ impl WireMessage for w::ProcessEventWire {
             sequence: self.sequence,
             process: Some(process_to_proto(&self.process)?),
             executable: self.executable.clone(),
-            event: Some(match self.kind {
+            event: Some(match &self.kind {
                 w::ProcessEventKindWire::Launched => E::Launched(p::ProcessLaunched {}),
                 w::ProcessEventKindWire::Exited(status) => E::Exited(status.to_proto()?),
+                w::ProcessEventKindWire::Executed {
+                    previous_executable,
+                    parent_executable,
+                } => E::Executed(p::ProcessExecuted {
+                    previous_executable: previous_executable.clone(),
+                    parent_executable: parent_executable.clone(),
+                }),
+                w::ProcessEventKindWire::Suppressed { count } => {
+                    E::Suppressed(p::ProcessEventsSuppressed { count: *count })
+                }
             }),
             time: Some(timestamp(u64::try_from(self.time_ms).map_err(invalid)?)?),
         })
     }
     fn from_proto(v: Self::Proto) -> Result<Self, FrameError> {
         use p::process_event::Event as E;
+        let kind = match required(v.event)? {
+            E::Launched(_) => w::ProcessEventKindWire::Launched,
+            E::Exited(status) => {
+                w::ProcessEventKindWire::Exited(w::ExitStatusWire::from_proto(status)?)
+            }
+            E::Executed(executed) => w::ProcessEventKindWire::Executed {
+                previous_executable: executed.previous_executable,
+                parent_executable: executed.parent_executable,
+            },
+            E::Suppressed(suppressed) => w::ProcessEventKindWire::Suppressed {
+                count: suppressed.count,
+            },
+        };
         Ok(Self {
             sequence: v.sequence,
             process: process_from_proto(required(v.process)?)?,
             executable: v.executable,
-            kind: match required(v.event)? {
-                E::Launched(_) => w::ProcessEventKindWire::Launched,
-                E::Exited(status) => {
-                    w::ProcessEventKindWire::Exited(w::ExitStatusWire::from_proto(status)?)
-                }
-            },
+            kind,
             time_ms: i64::try_from(millis(required(v.time)?)?).map_err(invalid)?,
         })
     }
@@ -1102,6 +1120,47 @@ mod tests {
             let decoded = w::RequestEnvelope::from_proto(envelope.to_proto().unwrap()).unwrap();
             assert_eq!(decoded.request, request);
         }
+    }
+
+    #[test]
+    fn exec_and_suppressed_events_round_trip() {
+        let response = w::ResponseEnvelope {
+            request_id: "r".to_string(),
+            response: w::Response::ProcessEvents {
+                events: vec![
+                    w::ProcessEventWire {
+                        sequence: 6,
+                        process: c::ProcessInstance {
+                            pid: 58,
+                            parent_pid: 57,
+                            start_time_ms: 1_793_750_400_300,
+                        },
+                        executable: "/usr/bin/true".to_string(),
+                        kind: w::ProcessEventKindWire::Executed {
+                            previous_executable: "/usr/bin/dash".to_string(),
+                            parent_executable: "/usr/bin/dash".to_string(),
+                        },
+                        time_ms: 1_793_750_400_310,
+                    },
+                    w::ProcessEventWire {
+                        sequence: 7,
+                        process: c::ProcessInstance {
+                            pid: 1,
+                            parent_pid: 0,
+                            start_time_ms: 1_793_750_000_000,
+                        },
+                        executable: "/opt/openshell/bin/openshell-sandbox".to_string(),
+                        kind: w::ProcessEventKindWire::Suppressed { count: 12 },
+                        time_ms: 1_793_750_400_320,
+                    },
+                ],
+                lost: 0,
+            },
+        };
+        assert_eq!(
+            w::ResponseEnvelope::from_proto(response.to_proto().unwrap()).unwrap(),
+            response
+        );
     }
 
     #[test]

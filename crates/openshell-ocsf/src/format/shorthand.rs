@@ -84,11 +84,15 @@ fn truncate_with_ellipsis(text: &str, max: usize) -> String {
 }
 
 fn escape_quoted_field(text: &str) -> String {
+    escape_printable(text).replace('"', "\\\"")
+}
+
+/// Text a workload chooses, such as an executable path, on one printable line.
+fn escape_printable(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
             '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
@@ -240,7 +244,7 @@ impl OcsfEvent {
                     .actor
                     .as_ref()
                     .and_then(|a| a.process.as_ref())
-                    .map(|p| format!("{}({})", p.name, p.pid))
+                    .map(|p| format!("{}({})", escape_printable(&p.name), p.pid))
                     .unwrap_or_default();
                 let dst = e
                     .dst_endpoint
@@ -311,7 +315,7 @@ impl OcsfEvent {
                     .actor
                     .as_ref()
                     .and_then(|a| a.process.as_ref())
-                    .map(|p| format!("{}({})", p.name, p.pid))
+                    .map(|p| format!("{}({})", escape_printable(&p.name), p.pid))
                     .unwrap_or_default();
                 let url_str = e
                     .http_request
@@ -517,7 +521,7 @@ impl OcsfEvent {
 
             Self::ProcessActivity(e) => {
                 let activity = e.base.activity_name.to_uppercase();
-                let proc_str = format!("{}({})", e.process.name, e.process.pid);
+                let proc_str = format!("{}({})", escape_printable(&e.process.name), e.process.pid);
                 let exit_ctx = e
                     .exit_code
                     .map(|c| format!(" [exit:{c}]"))
@@ -526,10 +530,15 @@ impl OcsfEvent {
                     .process
                     .cmd_line
                     .as_ref()
-                    .map(|c| format!(" [cmd:{c}]"))
+                    .map(|c| format!(" [cmd:{}]", escape_printable(c)))
+                    .unwrap_or_default();
+                let count_ctx = e
+                    .base
+                    .count
+                    .map(|c| format!(" [count:{c}]"))
                     .unwrap_or_default();
 
-                format!("PROC:{activity} {sev} {proc_str}{exit_ctx}{cmd_ctx}")
+                format!("PROC:{activity} {sev} {proc_str}{exit_ctx}{cmd_ctx}{count_ctx}")
             }
 
             Self::DetectionFinding(e) => {
@@ -1239,6 +1248,85 @@ mod tests {
 
         let shorthand = event.format_shorthand();
         assert_eq!(shorthand, "PROC:TERMINATE [INFO] python3(42) [exit:0]");
+    }
+
+    /// A workload names its own executables and arguments, so shorthand
+    /// escapes them to one printable line; JSON keeps them as they are.
+    #[test]
+    fn workload_process_names_are_escaped_in_shorthand() {
+        let name = "/tmp/\u{1b}[2Jx\\\nNET:OPEN";
+        let actor = || Some(Actor::process(Process::new(name, 42)));
+        let launch = OcsfEvent::ProcessActivity(ProcessActivityEvent {
+            base: base(1007, "Process Activity", 1, "System Activity", 1, "Launch"),
+            process: Process::new(name, 42).with_cmd_line("x\ty\r"),
+            actor: None,
+            launch_type: Some(LaunchTypeId::Exec),
+            exit_code: None,
+            action: None,
+            disposition: None,
+        });
+        let network = OcsfEvent::NetworkActivity(NetworkActivityEvent {
+            base: base(4001, "Network Activity", 4, "Network Activity", 1, "Open"),
+            src_endpoint: None,
+            dst_endpoint: Some(Endpoint::from_domain("api.example.com", 443)),
+            proxy_endpoint: None,
+            actor: actor(),
+            firewall_rule: None,
+            connection_info: None,
+            action: None,
+            disposition: None,
+            observation_point_id: None,
+            is_src_dst_assignment_known: None,
+        });
+        let http = OcsfEvent::HttpActivity(HttpActivityEvent {
+            base: base(4002, "HTTP Activity", 4, "Network Activity", 3, "Get"),
+            http_request: None,
+            http_response: None,
+            src_endpoint: None,
+            dst_endpoint: None,
+            proxy_endpoint: None,
+            actor: actor(),
+            firewall_rule: None,
+            action: None,
+            disposition: None,
+            observation_point_id: None,
+        });
+
+        let escaped = r"/tmp/\u{1b}[2Jx\\\nNET:OPEN(42)";
+        let launch_shorthand = launch.format_shorthand();
+        assert_eq!(
+            launch_shorthand,
+            format!(r"PROC:LAUNCH [INFO] {escaped} [cmd:x\ty\r]")
+        );
+        for event in [&network, &http] {
+            let shorthand = event.format_shorthand();
+            assert!(shorthand.contains(escaped), "{shorthand}");
+            assert!(!shorthand.chars().any(char::is_control), "{shorthand}");
+        }
+        assert_eq!(
+            serde_json::to_value(&launch).unwrap()["process"]["name"],
+            name
+        );
+    }
+
+    #[test]
+    fn process_activity_shorthand_shows_the_count() {
+        let mut base = base(1007, "Process Activity", 1, "System Activity", 99, "Other");
+        base.set_count(251);
+        let event = OcsfEvent::ProcessActivity(ProcessActivityEvent {
+            base,
+            process: Process::new("openshell-sandbox", 1),
+            actor: None,
+            launch_type: None,
+            exit_code: None,
+            action: None,
+            disposition: None,
+        });
+
+        assert_eq!(
+            event.format_shorthand(),
+            "PROC:OTHER [INFO] openshell-sandbox(1) [count:251]"
+        );
     }
 
     #[test]
