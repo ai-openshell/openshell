@@ -77,7 +77,7 @@ run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not 
 hide = true
 
 ["test:e2e-provider-profiles"]
-description = "Test E2E provider profile selection and import failures"
+description = "Test E2E provider profile batch import and failure handling"
 run = "bash tasks/scripts/test-e2e-provider-profiles.sh"
 run_windows = "echo Skipping test:e2e-provider-profiles: Unix E2E wrappers do not apply on Windows."
 hide = true
