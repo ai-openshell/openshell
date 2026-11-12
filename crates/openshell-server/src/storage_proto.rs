@@ -193,9 +193,6 @@ mod tests {
     // legacy payload decoding. The provider-environment file map and peer
     // configuration notification are public-only. Older supervisors ignore the
     // additive file map while retaining the rest of the response.
-    // ProviderProfile's adapter requirement is removed with its field number
-    // and name reserved. Prior payloads ignore that field while preserving
-    // environment declarations at field 15; storage.v1 remains unchanged.
     // Preparation timing adds two optional timestamps to SandboxProvisioning.
     // Existing rows decode with both absent and retain their active deadline;
     // no stored attempt gains another phase or time budget on upgrade.
@@ -259,11 +256,11 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "a9c0d6a8aa4726b2ac46357dd21d3bdad076cb9aa8422e36118909354e804fca";
+        "7648e6e81c49f72e787f4f6a0ea65a7ccd5eded5e810636f482bceb170663bd9";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "992d5bcda4ea3c098ca7725607e644049fdf858eec539f860f77e19ed5d9f967";
+        "0b7ec2cd0cb26321ab1a02845edc9415958733abed1a3311199cbb8e4a4b1c95";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "54f756fdf95b7aac166ed289c6e50002c4ad6a113db6aa73ba77031aa769d6fd";
     // Encoded with the schema that omitted stable_placeholder. Keep these
