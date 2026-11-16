@@ -76,6 +76,12 @@ Results and logs go to `artifacts/test-results/` by default. See
 [Running suites in a tmachine environment](#running-suites-in-a-tmachine-environment-testsrunner)
 for prerequisites and options.
 
+## Performance benchmarks
+
+See [Docker driver performance benchmark](benchmarks/docker/README.md) for the
+paired Docker/OpenShell workload benchmark (`mise run perf:docker`) and the
+native/filtered seccomp broker microbenchmark (`mise run perf:seccomp`).
+
 ## Rust Tests
 
 Unit tests live inline with `#[cfg(test)] mod tests` blocks. Integration tests
