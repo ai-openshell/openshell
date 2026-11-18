@@ -1731,6 +1731,7 @@ fn build_transparent_tcp_allow_ocsf_event(
             "authorization_policy_generation",
             audit.authorization_policy_generation,
         )
+        .guest_sourced()
         .message(message)
         .status_detail("transparent_tcp_allowed");
     if let Some(destination) = audit.connected_real_destination {
@@ -2311,7 +2312,9 @@ fn build_connect_allow_ocsf_event(
     } else {
         "CONNECT"
     };
-    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    // The acting-process identity is boundary-reported; for an untrusted
+    // guest it is guest data, so the event carries the guest-sourced mark.
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Allowed)
         .disposition(DispositionId::Allowed)
@@ -2336,7 +2339,9 @@ fn build_forward_allow_ocsf_event(
     policy: &str,
     provenance: DecisionProvenance,
 ) -> openshell_ocsf::OcsfEvent {
-    HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    // The acting-process identity is boundary-reported; for an untrusted
+    // guest it is guest data, so the event carries the guest-sourced mark.
+    let mut builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::for_http_method(method))
         .action(ActionId::Allowed)
         .disposition(DispositionId::Allowed)

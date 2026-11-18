@@ -303,6 +303,7 @@ For injected mesh proxies, the experimental administrator-owned
 preserves workload credential isolation. It is disabled by default. See
 [Service meshes](/kubernetes/service-mesh) for the Istio CNI example and ambient
 mode comparison.
+
 The driver also has an experimental `runtime = "kubevirt"` mode that runs each sandbox as a KubeVirt virtual machine instead of a pod, with a per-sandbox egress fence and a purpose-built guest image. The sandbox API and security model are unchanged. See the [KubeVirt runtime settings](/how-it-works/gateways/configuration) and `e2e/kubevirt/README.md` in the source tree for the workflow, guest-image build, and current limits.
 
 <Warning>
