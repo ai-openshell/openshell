@@ -1747,6 +1747,7 @@ where
                 .map_err(&capture_error)?;
             return Ok(());
         };
+        correlation.select_inspector(config.protocol, &ctx.policy_name);
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
             config,
@@ -1954,12 +1955,12 @@ where
             return Ok(());
         }
 
-        let decision_str = match (allowed, config.enforcement) {
-            (_, _) if force_deny => "deny",
-            (true, _) => "allow",
-            (false, EnforcementMode::Audit) => "audit",
-            (false, EnforcementMode::Enforce) => "deny",
-        };
+        let admission = crate::metrics::Outcome::policy(
+            allowed,
+            force_deny || config.enforcement == EnforcementMode::Enforce,
+        );
+        correlation.note_admission(admission);
+        let decision_str = admission.label();
         let engine_type = engine_type_for_protocol(config.protocol);
         let protocol_summary =
             l7_protocol_log_summary(graphql_info.as_ref(), jsonrpc_info.as_ref());
@@ -2734,6 +2735,7 @@ where
             }
         };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.select_inspector(config.protocol, &ctx.policy_name);
         let capture_error = |error| correlation.capture_error(error);
         if !request_authority_matches_endpoint(&req, ctx) {
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
@@ -2826,11 +2828,15 @@ where
                 .any(|l| l.to_ascii_lowercase().starts_with("upgrade:"))
         };
 
-        let decision_str = match (allowed, config.enforcement, is_upgrade_request) {
-            (true, _, true) => "allow_upgrade",
-            (true, _, false) => "allow",
-            (false, EnforcementMode::Audit, _) => "audit",
-            (false, EnforcementMode::Enforce, _) => "deny",
+        let admission = crate::metrics::Outcome::policy(
+            allowed,
+            config.enforcement == EnforcementMode::Enforce,
+        );
+        correlation.note_admission(admission);
+        let decision_str = if allowed && is_upgrade_request {
+            "allow_upgrade"
+        } else {
+            admission.label()
         };
 
         // Log every L7 decision as an OCSF HTTP Activity event.
@@ -3307,6 +3313,7 @@ where
         let req = parsed.request;
         let jsonrpc_info = parsed.info;
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.select_inspector(config.protocol, &ctx.policy_name);
         let capture_error = |error| correlation.capture_error(error);
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
@@ -3405,12 +3412,12 @@ where
             return Ok(());
         }
 
-        let decision_str = match (allowed, config.enforcement) {
-            (_, _) if force_deny => "deny",
-            (true, _) => "allow",
-            (false, EnforcementMode::Audit) => "audit",
-            (false, EnforcementMode::Enforce) => "deny",
-        };
+        let admission = crate::metrics::Outcome::policy(
+            allowed,
+            force_deny || config.enforcement == EnforcementMode::Enforce,
+        );
+        correlation.note_admission(admission);
+        let decision_str = admission.label();
 
         {
             let (action_id, disposition_id, severity) = match decision_str {
@@ -3680,6 +3687,7 @@ where
                 }
             };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.select_inspector(config.protocol, &ctx.policy_name);
         let capture_error = |error| correlation.capture_error(error);
 
         if !request_authority_matches_endpoint(&req, ctx) {
@@ -3783,12 +3791,12 @@ where
             return Ok(());
         }
 
-        let decision_str = match (allowed, config.enforcement) {
-            (_, _) if force_deny => "deny",
-            (true, _) => "allow",
-            (false, EnforcementMode::Audit) => "audit",
-            (false, EnforcementMode::Enforce) => "deny",
-        };
+        let admission = crate::metrics::Outcome::policy(
+            allowed,
+            force_deny || config.enforcement == EnforcementMode::Enforce,
+        );
+        correlation.note_admission(admission);
+        let decision_str = admission.label();
 
         {
             let (action_id, disposition_id, severity) = match decision_str {
@@ -4116,15 +4124,14 @@ pub fn evaluate_l7_request(
         && !jsonrpc.calls.is_empty()
     {
         if jsonrpc.has_response {
-            let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
+            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
             if !allowed {
                 return Ok((false, reason));
             }
         }
         for call in &jsonrpc.calls {
             let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) =
-                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
+            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, &item_request)?;
             if !allowed {
                 return Ok((false, reason));
             }
@@ -4132,7 +4139,7 @@ pub fn evaluate_l7_request(
         return Ok((true, String::new()));
     }
 
-    engine.evaluate_request(&ctx.policy_context(), request)
+    evaluate_l7_request_once(engine, ctx, request)
 }
 
 fn evaluate_jsonrpc_l7_request_for_log(
@@ -4142,7 +4149,7 @@ fn evaluate_jsonrpc_l7_request_for_log(
     jsonrpc: &crate::l7::jsonrpc::JsonRpcRequestInfo,
 ) -> Result<JsonRpcEvaluation> {
     if jsonrpc.has_response {
-        let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
+        let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
         if !allowed || !jsonrpc.is_batch || jsonrpc.calls.is_empty() {
             return Ok(JsonRpcEvaluation {
                 allowed,
@@ -4157,8 +4164,7 @@ fn evaluate_jsonrpc_l7_request_for_log(
         let mut first_denied_reason = None;
         for call in &jsonrpc.calls {
             let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) =
-                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
+            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, &item_request)?;
             if !allowed {
                 if first_denied_reason.is_none() {
                     first_denied_reason = Some(reason);
@@ -4190,7 +4196,7 @@ fn evaluate_jsonrpc_l7_request_for_log(
         });
     }
 
-    let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
+    let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
     Ok(JsonRpcEvaluation {
         allowed,
         reason,
@@ -4418,6 +4424,34 @@ fn admitted_token_grant_owners_once(
     request: &L7RequestInfo,
 ) -> Result<HashSet<String>> {
     engine.admitted_token_grant_owners(&ctx.policy_context(), request)
+}
+
+fn evaluate_l7_request_once(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<(bool, String)> {
+    evaluate_l7_in_scope(crate::metrics::Scope::Request, engine, ctx, request)
+}
+
+pub(super) fn evaluate_l7_in_scope(
+    scope: crate::metrics::Scope,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<(bool, String)> {
+    if engine.is_stale() {
+        return Err(miette!(
+            "L7 tunnel policy generation is stale [captured_generation:{} current_generation:{}]",
+            engine.captured_generation(),
+            engine.current_generation(),
+        ));
+    }
+    crate::metrics::evaluate(
+        scope,
+        || engine.evaluate_request(&ctx.policy_context(), request),
+        |(allowed, _)| *allowed,
+    )
 }
 
 /// Read a request while watching the otherwise idle upstream connection.
