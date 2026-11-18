@@ -32,6 +32,7 @@ pub fn supervisor_otlp(telemetry: Option<&proto::Telemetry>) -> Result<Superviso
         traces: export(telemetry.traces.as_ref())?,
         ocsf: export(telemetry.ocsf.as_ref())?,
         agent: export(telemetry.agent.as_ref())?,
+        metrics: export(telemetry.metrics.as_ref())?,
     })
 }
 
@@ -84,6 +85,10 @@ mod tests {
                 protocol: String::new(),
             }),
             agent: None,
+            metrics: Some(proto::OtlpExport {
+                endpoint: "http://metrics:4318".to_string(),
+                protocol: "http/protobuf".to_string(),
+            }),
             collector: Some(proto::CollectorTls {
                 ca_file: "/etc/ca.pem".to_string(),
                 ..Default::default()
@@ -104,6 +109,13 @@ mod tests {
         );
         assert_eq!(otlp.ocsf.unwrap().protocol, OtlpProtocol::Grpc);
         assert!(otlp.agent.is_none());
+        assert_eq!(
+            otlp.metrics,
+            Some(OtlpExport {
+                endpoint: "http://metrics:4318".to_string(),
+                protocol: OtlpProtocol::HttpProtobuf
+            })
+        );
         assert_eq!(supervisor_otlp(None).unwrap(), SupervisorOtlp::default());
     }
 

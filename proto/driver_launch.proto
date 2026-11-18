@@ -98,6 +98,8 @@ message Telemetry {
   CollectorTls collector = 4;
   // Secret, in OTEL_EXPORTER_OTLP_TRACES_HEADERS format.
   string trace_headers = 5;
+  // Supervisors' egress metrics.
+  OtlpExport metrics = 6;
 }
 
 message OtlpExport {

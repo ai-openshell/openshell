@@ -2334,6 +2334,7 @@ mod tests {
                 }),
                 peer_endpoint: peer_endpoint.to_string(),
                 route_lookups: true,
+                supervisor_metrics: Vec::new(),
             },
         ))
     }
