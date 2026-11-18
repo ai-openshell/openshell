@@ -132,6 +132,38 @@ tests:
             apiGroups: [""]
             resources: ["secrets"]
             verbs: ["get"]
+  - it: grants the KubeVirt runtime rules when the kubevirt runtime is configured
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          runtime: kubevirt
+      server:
+        sandboxNamespace: sandbox-ns
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.namespace
+          value: sandbox-ns
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachineinstances"]
+            verbs: ["get", "list", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
       - contains:
           path: rules
           content:
@@ -147,6 +179,7 @@ tests:
           allow_driver_config: true
           allow_driver_config_image_pull_secrets: true
     asserts:
+            verbs: ["create", "delete", "get", "list", "patch"]
       - contains:
           path: rules
           content:
@@ -189,3 +222,33 @@ tests:
             apiGroups: [""]
             resources: ["secrets"]
             verbs: ["get"]
+            resources: ["persistentvolumeclaims"]
+            verbs: ["create", "delete", "get", "list"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            verbs: ["create", "get", "list", "delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes"]
+            verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+
+  - it: keeps the pod-path rules when the kubevirt runtime is not configured
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes", "sandboxes/status"]
+            verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
