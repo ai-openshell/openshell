@@ -48,6 +48,8 @@ pub(super) struct EndpointDecision {
     pub(super) exact_declared_host: bool,
     /// For a Cedar sandbox, how resolved addresses are checked.
     pub(super) destination_policy: Option<openshell_policy_runtime_interface::DestinationPolicy>,
+    /// Whether this snapshot came from a completed evaluator call.
+    policy_evaluated: bool,
 }
 
 impl Default for EndpointDecision {
@@ -60,6 +62,7 @@ impl Default for EndpointDecision {
             matched_endpoints: Vec::new(),
             exact_declared_host: false,
             destination_policy: None,
+            policy_evaluated: false,
         }
     }
 }
@@ -73,6 +76,10 @@ impl EndpointDecision {
             matched_endpoints: authorization.matched_endpoints.clone(),
             exact_declared_host: authorization.exact_declared_endpoint_host,
             destination_policy: authorization.destination_policy.clone(),
+            // Reaching this method means the policy engine returned an
+            // authorization result; locally synthesized denials use the
+            // default value and remain unattributed in metrics.
+            policy_evaluated: true,
             ..Self::default()
         }
     }
@@ -230,6 +237,22 @@ impl EgressDecision {
             self.process,
         )
     }
+
+    pub(super) fn record_admission(
+        &self,
+        scope: crate::metrics::Scope,
+        outcome: crate::metrics::Outcome,
+        inspection_type: crate::metrics::InspectionType,
+    ) {
+        use crate::metrics::Policy;
+
+        let policy = match &self.action {
+            NetworkAction::Allow { matched_policy } => Policy::from(matched_policy.as_deref()),
+            NetworkAction::Deny { .. } if self.endpoint.policy_evaluated => Policy::NoMatch,
+            NetworkAction::Deny { .. } => Policy::Unattributed,
+        };
+        crate::metrics::decision(scope, outcome, inspection_type, policy);
+    }
 }
 
 pub(super) fn actor_process(
@@ -284,6 +307,7 @@ pub(super) fn dial_span(parent: &tracing::Span) -> tracing::Span {
     tracing::debug_span!(
         parent: parent,
         "supervisor.egress.dial",
+        openshell.egress.result = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     )
 }
@@ -303,6 +327,7 @@ pub(super) fn traced_authorization<T>(
         "supervisor.egress.authorize",
         openshell.policy.decision = tracing::field::Empty,
         openshell.policy.name = tracing::field::Empty,
+        openshell.egress.result = tracing::field::Empty,
     );
     let result = span.in_scope(|| authorize(intent));
     match &decision(&result).action {
