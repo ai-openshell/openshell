@@ -76,11 +76,6 @@ Results and logs go to `artifacts/test-results/` by default. See
 [Running suites in a tmachine environment](#running-suites-in-a-tmachine-environment-testsrunner)
 for prerequisites and options.
 
-## Performance benchmarks
-
-Run `mise run perf:seccomp` for the native/filtered seccomp broker
-microbenchmark.
-
 ## Rust Tests
 
 Unit tests live inline with `#[cfg(test)] mod tests` blocks. Integration tests
