@@ -74,6 +74,11 @@ path = "tests/vm_overlay.rs"
 required-features = ["e2e-vm"]
 
 [[test]]
+name = "vm_privileged"
+path = "tests/vm_privileged.rs"
+required-features = ["e2e-vm"]
+
+[[test]]
 name = "rootfs_tar"
 path = "tests/rootfs_tar.rs"
 required-features = ["e2e-vm"]
