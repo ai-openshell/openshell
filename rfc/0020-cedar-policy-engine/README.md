@@ -6,6 +6,7 @@ links:
   - https://github.com/NVIDIA/OpenShell/issues/4411
   - https://github.com/NVIDIA/OpenShell/issues/4474
   - https://github.com/NVIDIA/OpenShell/issues/4610
+  - https://github.com/NVIDIA/OpenShell/issues/6088
   - https://github.com/NVIDIA/OpenShell/pull/4564
 ---
 
@@ -24,21 +25,26 @@ rest when they are submitted. Settings that configure inspection rather than
 grant access, such as middleware and MCP revisions, are separate fields of
 the policy message, outside the Cedar text.
 
-Two gaps remain while Cedar is development-only. A gateway released before
-Cedar support ignores a Cedar policy and accepts the request as an empty YAML
-policy, under which attached providers open their endpoints. A Cedar sandbox
-created or restarted while a gateway-wide YAML policy is set starts under that
-YAML policy. Both are listed under [Open questions](#open-questions).
+The gateway composes each Cedar sandbox's effective policy from layers: a
+gateway-wide Cedar policy, the sandbox's own policy, permits granted to it
+incrementally, and endpoints denied to it incrementally. It analyzes Cedar
+policies symbolically, for every request the schema admits, and approves a
+proposed grant on its own when the grant falls inside the ceilings an
+operator set for the gateway and the sandbox's workspace. Cedar is available
+in development builds only. One gap remains in mixed deployments: a gateway
+released before Cedar support ignores a Cedar policy and accepts the request
+as an empty YAML policy, under which attached providers open their
+endpoints (see [Open questions](#open-questions)).
 
 The reason is expressiveness that stays analyzable: authors can write
 conditions the YAML structure never anticipated, and every policy remains
-open to the kind of decidable analysis the policy prover gives YAML today
-(see [Motivation](#motivation)). An implementation exists (see
-[Implementation plan](#implementation-plan)).
+open to the kind of decidable analysis the policy prover gives YAML (see
+[Motivation](#motivation)). [Implementation plan](#implementation-plan) lists
+what is implemented and what is planned.
 
 ## Motivation
 
-A sandbox policy today is a YAML document with a fixed structure: filesystem
+A YAML sandbox policy is a document with a fixed structure: filesystem
 paths, process identity, and network rules that pair binaries with endpoints
 and attach request rules to each endpoint. The Rego evaluator
 (`sandbox-policy.rego`) gives that structure its meaning, and the
@@ -56,7 +62,7 @@ field encodes, or temporal conditions such as access that is valid only after
 an approval or only within a window. Each time such a need appears, the only
 way to meet it inside YAML is a new field, new Rego to evaluate it, and a new
 prover model to analyze it, and the three have to be kept in agreement by
-hand. The prover today models filesystem, process, Landlock, L4 connections,
+hand. The prover models filesystem, process, Landlock, L4 connections,
 and REST rules, and reports `unsupported` for GraphQL, MCP, JSON-RPC,
 WebSocket, query parameters, and audit endpoints: the model trails the
 evaluator feature by feature.
@@ -117,26 +123,28 @@ This RFC does not restate Cedar; see:
   its CNCF workspace, and proposed upstream separately.
 - Temporal or history-dependent policies. This RFC adopts Cedar; a
   Dogwood-based proposal for temporal policies would build on it later.
-- Changing the policy prover's YAML model. Extending analysis to Cedar
-  sandboxes is tracked under Open questions.
+- Changing the policy prover's YAML model. Cedar policies are analyzed with
+  Cedar's symbolic compiler at the gateway instead (see
+  [Composing Cedar policies at the gateway](#composing-cedar-policies-at-the-gateway)).
 
 ## Proposal
 
 ### What changes for a policy author
 
-| | YAML today | Cedar |
+| | YAML | Cedar |
 |---|---|---|
 | Policy file | `.yaml`, `.yml`, or any other extension | `.cedar` (any case) |
 | Create | `openshell sandbox create --policy p.yaml` | `openshell sandbox create --policy p.cedar` |
-| Replace on a live sandbox | `openshell policy set` | `openshell policy set` with a `.cedar` file sends a source-only replacement; to keep fields set through the API, use the API (below) |
-| Incremental edits | `openshell policy update`, policy advisor proposals | Not available; replace the whole policy |
+| Replace on a live sandbox | `openshell policy set` | `openshell policy set` with a `.cedar` file replaces the Cedar text and keeps the fields set through the API (below) |
+| Incremental edits | `openshell policy update`, policy advisor proposals | Grant permits with the `AddCedarPermits` operation and deny endpoints with `DenyNetworkRequests`, through the API; each change writes a policy revision, as YAML's incremental edits do (see [Composing Cedar policies at the gateway](#composing-cedar-policies-at-the-gateway)) |
 | Middleware | `network_middlewares:` in the policy | The `network_middlewares` field beside the Cedar text, set through the API; the CLI does not set it yet |
 | Inspection settings (`tls: skip`, MCP revisions, body limits, persisted queries) | Fields on the endpoint | The `endpoint_settings` field, set through the API |
 | `process:` section | Set in the policy | The `process` field, set through the API, same schema and validation |
 | `landlock:` section | Set in the policy | No Cedar form; defaults apply |
 | Attached providers | Grant access to their endpoints and supply credentials | Supply credentials only; your policy must allow the endpoints |
-| Gateway-wide configuration applied to every sandbox (`openshell policy set --global`), policy templates | Supported | YAML only; a Cedar sandbox created or restarted while one is set starts under it (see [Open questions](#open-questions)) |
-| Format of a sandbox | — | Fixed for each supervisor instance, chosen from the policy the gateway delivers at start; recreate to switch |
+| Gateway-wide policy (`openshell policy set --global`) | A YAML policy that replaces every YAML sandbox's policy | A Cedar policy composed with every Cedar sandbox's own policy; the gateway-wide YAML policy never applies to a Cedar sandbox (see [Composing Cedar policies at the gateway](#composing-cedar-policies-at-the-gateway)) |
+| Policy templates | Supported | Not supported |
+| Format of a sandbox | — | Fixed for the sandbox's lifetime; recreate to switch |
 | Gateway and runtime versions | Any | Development builds of both; a gateway without Cedar support rejects a Cedar policy, the gateway withholds a Cedar policy from a runtime that does not advertise support, and a gateway released before Cedar may ignore it (see [Open questions](#open-questions)) |
 | View the policy | `openshell policy get <name> --base` | `openshell policy get <name> --base` prints the Cedar text; `--full --output json` adds middleware, endpoint settings, `process`, and provider credential rules |
 
@@ -152,14 +160,171 @@ meaning dropped. Rejected revisions on a live sandbox follow the gateway's
 
 A policy replacement is the whole policy message, and a `.cedar` file carries
 only the Cedar text. `openshell policy set` with a `.cedar` file therefore
-removes middleware and endpoint settings that were set through the API, and
-the gateway rejects it if the sandbox has a `process` or `landlock` field,
-which cannot change on a live sandbox. To change the Cedar text and keep those
-fields, an API client reads the typed stored policy from
-`GetSandboxPolicyStatus` (`revision.policy`), changes only
+reads the sandbox's current revision and keeps its `landlock`, `process`,
+`network_middlewares`, and `endpoint_settings`, replacing only the Cedar text.
+An API client keeps those fields the same way: it reads the typed stored
+policy from `GetSandboxPolicyStatus` (`revision.policy`), changes only
 `cedar_policy.source`, and sends that `SandboxPolicy` through the
 `UpdateConfig` RPC. The CLI's JSON view is not a substitute: it omits
-`landlock`.
+`landlock`. Grants and denials are kept apart from the stored policy, so a
+replacement leaves them in place.
+
+### Composing Cedar policies at the gateway
+
+The gateway mediates every policy change. Supervisors, their extensions, and
+agents inside a sandbox propose changes, directly, through the CLI, or
+through an MCP server that exposes the gateway's capabilities, and only the
+gateway applies them. Supervisors hold no policy state of their own.
+
+**Layers.** A Cedar sandbox's effective policy is the union of four policy
+sets, composed in this order:
+
+1. the gateway-wide Cedar policy;
+2. the sandbox's own Cedar policy, the one `openshell policy set` replaces;
+3. the sandbox's grants, permits added to it incrementally;
+4. the sandbox's denials, compiled into `forbid` policies.
+
+Cedar evaluates a policy set without regard to order, and a `forbid` in any
+layer overrides a `permit` in any layer, so the union needs no merge rules
+and policies need no ids: the gateway concatenates the layers. It composes
+them when it delivers a sandbox's configuration, as it composes provider
+rules. A change to the sandbox's own policy, its grants, or its denials
+writes a sandbox policy revision, as YAML's incremental edits do, and a
+change to the gateway-wide policy writes a gateway-wide revision. The
+supervisor receives an ordinary Cedar policy. `openshell policy get
+<name> --base` shows the sandbox's own layer, and `--full` shows the
+composed text.
+
+**Gateway-wide Cedar policies.** The gateway holds one gateway-wide policy,
+YAML or Cedar, in the slot `openshell policy set --global` writes; setting
+one replaces the other, and the get, delete, and history commands work for
+both. A gateway-wide Cedar policy carries Cedar text only: middleware,
+endpoint settings, `process`, and Landlock settings stay with each sandbox.
+Its permits give every Cedar sandbox a baseline, and its forbids are
+fleet-wide guardrails no sandbox can remove. Each format's gateway-wide
+policy applies only to sandboxes of that format, so a Cedar sandbox never
+receives the gateway-wide YAML policy, on first launch, on restart, or while
+it runs, and a sandbox's format holds for its lifetime. Unlike a
+gateway-wide YAML policy, which replaces each YAML sandbox's policy and
+refuses its incremental edits and approvals while it is set, a gateway-wide
+Cedar policy leaves each sandbox's own layers editable. Before accepting a
+change, the gateway checks every Cedar sandbox's composed policy, and
+rejects the change, naming the sandboxes, if any would be invalid or would
+lose a filesystem grant.
+
+**Grants and denials.** `UpdateConfig.merge_operations`, which carries
+incremental edits for YAML sandboxes, carries two operations for Cedar
+sandboxes. While Cedar is development-only they are available through the
+API and SDKs, not as CLI flags, following the rule that experimental
+configuration gets no CLI flags. A Cedar sandbox rejects the YAML merge
+operations.
+
+- `AddCedarPermits { source }` grants access. `source` holds one or more
+  `permit` policies; a `forbid` is rejected, since narrowing is what denials
+  are for. Each permit is validated with the checks a submitted policy gets,
+  including that it composes with the other layers into a policy OpenShell
+  can enforce exactly.
+- `DenyNetworkRequests { host, port, binary_path? }` denies an endpoint. It
+  compiles to two `forbid` policies, one for the connection and one for the
+  requests inside it, and overrides every grant that would allow the
+  request: the sandbox's own, a grant, a host glob, a provider's, and the
+  gateway-wide policy's. With a binary, it denies that binary and every
+  process it launches, matched the way permits match a binary: by path, as
+  an ancestor, through a symlink alias, or by glob. Hosts must be literal
+  names or addresses, so the generated text cannot match more than was
+  named.
+
+The gateway stores each grant and each denial as its own record with an id
+the gateway assigns, scoped to the sandbox's id and apart from its policy
+revisions. Grants and denials are listed and removed by those ids. Each
+change writes a revision of the sandbox's policy whose own text is
+unchanged and whose provenance records the request, so the sandbox's
+history, its load status, and waiting for a change to load work as they do
+for YAML. `openshell policy set` keeps grants and denials, deleting the
+sandbox or its workspace deletes them, and a sandbox created later under
+the same name has a new id and starts without them. A sandbox
+holds at most 256 denials and a bounded number of grants, so the composed
+policy stays within the source limits.
+
+A denial differs on purpose from YAML's remove operations, which take out
+only the grant they name, so other grants of the same endpoint keep working.
+A `forbid` cannot remove one clause of a permit, only deny a shape, and
+editing the sandbox's own text would give that layer two authors. Denying is
+what an operator revoking access means, it covers grants the sandbox does
+not own, such as gateway-wide ones, and it can only narrow access. Landlock
+cannot revoke filesystem access from a running process, so denials cover
+the network only, and removing a grant that holds a filesystem permit takes
+effect when the sandbox restarts.
+
+**Symbolic analysis.** The gateway answers questions about Cedar policies
+for every request the schema admits, not for samples, with Cedar's symbolic
+compiler (`cedar-policy-symcc`) and the cvc5 SMT solver. The first question
+is inclusion: does everything one policy set allows, another allow too? An
+answer is either proved or comes with a concrete counterexample request.
+Analysis never sits on the enforcement path. Supervisors decide requests
+with the Cedar engine; the solver runs only when a policy change is
+proposed or checked. Checks are bounded: a fixed number run at once, each
+waits a bounded time for its turn, and the solver is stopped at a time
+limit. A gateway without the solver reports analysis unavailable and
+enforces policy as before.
+
+cvc5 runs as a separate program the gateway starts per check, never as a
+linked library. The gateway image ships it at `/usr/libexec/openshell/cvc5`,
+built from source in the non-GPL configuration: cvc5 (BSD) with CaDiCaL
+(MIT) and SymFPU (BSD) compiled in, without LibPoly or editline, and GMP
+(LGPL-3.0) linked dynamically and shipped unmodified beside it, as glibc
+is. The build fails if the solver links anything else. The project's
+prebuilt static binaries link GMP, glibc, LibPoly, and libedit statically,
+and Debian's package is built with GPL options, so neither is used.
+
+**Ceilings and automatic approval.** A ceiling is a Cedar policy set read as
+an upper bound: its permits mark what may be granted, its forbids carve out
+exceptions, and it grants nothing itself. Automatic approval uses the
+switch YAML uses, `proposal_approval_mode`, where the gateway's setting
+overrides a sandbox's and only `auto` enables it. With `auto`, a grant that
+falls inside every ceiling that applies to the sandbox is approved
+automatically: containment in the ceilings plays the role the prover's "no
+new findings" plays for YAML. Without `auto`, or without a ceiling,
+an operator approves. Ceilings exist at two levels, the gateway and the workspace, the
+tenant boundary every sandbox belongs to. Each is stored as one record keyed
+by scope, and only operators write them. A sandbox's ceiling is the
+intersection of the ceilings above it, checked one at a time, so it is
+never computed. Supervisors are not a level: they are placement and
+high-availability units, and a sandbox can move between pool members.
+
+The check scales with proposals, not with sandboxes or traffic. If a
+sandbox's policy lies inside its ceilings and a new permit does too, the new
+policy does, because a permit adds only the requests it matches. So the
+gateway checks only the proposed permits against each ceiling, at a cost set
+by the proposal's size rather than the policy's. It compiles each ceiling
+once per version, caches answers by ceiling and permit, and decides common
+shapes, such as an exact endpoint a ceiling names, without the solver. A
+check that is busy, times out, or has no solver sends the proposal to a
+human; it never blocks delivery or enforcement.
+
+Lowering a ceiling can leave existing grants outside it. By default the
+gateway flags them for review; a ceiling can instead ask for them to be
+denied automatically, through the denial layer.
+
+**Proposals.** Agents in a Cedar sandbox propose access through the policy
+advisor's draft flow, as on a YAML sandbox. A proposal for a Cedar sandbox
+carries Cedar permit text, which the supervisor writes, rather than a YAML
+rule, and goes through the same lifecycle (pending, approved, rejected,
+edited, undone) and the same approval commands. Approving it adds a grant,
+and undoing it removes the grant.
+
+**Who can change what.**
+
+- A sandbox identity can propose changes only to its own sandbox, and never
+  to the gateway-wide policy or a ceiling.
+- A change that only narrows access, such as a denial or the removal of a
+  grant, can be approved automatically.
+- A change that widens access, such as a grant or the removal of a denial,
+  is approved automatically when `proposal_approval_mode` is `auto` and it
+  falls inside every ceiling that applies, and otherwise by an operator.
+- Every change records its origin (an operator, an MCP caller, or a sandbox
+  acting for an agent) in its provenance and in the OCSF configuration
+  event.
 
 ### How a YAML policy maps to Cedar
 
@@ -461,8 +626,9 @@ when { context.path like("/repos/*/*/rulesets", "/") };
 evaluates the request once per combination of values and allows it only if no
 evaluation is denied and one `permit` allows every evaluation, which is what
 YAML's allow and deny matchers do. More than 4,096 combinations of the values
-of the keys that deciding policies read is denied; keys that only staged
-policies read do not count (see [Audit mode](#audit-mode)).
+of the keys that deciding policies read is a hard rejection, blocked in both
+enforcement modes as a malformed request is; keys that only staged policies
+read do not count (see [Audit mode](#audit-mode)).
 
 #### MCP
 
@@ -684,9 +850,10 @@ enforced. The comparison cannot alter the enforced decision: the query keys a
 staged policy reads do not count toward the 4,096-combination limit of the
 deciding policies, the comparison has its own budget, and an evaluation error
 or an exceeded budget in the comparison skips it and keeps the enforced
-result. In the deciding policies, an exceeded budget is a policy denial, not
-a hard rejection: the request is blocked under enforcement but forwarded and
-logged under audit (see [Open questions](#open-questions)). A staged policy
+result. In the deciding policies, an exceeded budget, like a request field
+over the length cap, is a hard rejection: the engine reports it as one, and
+networking blocks the request in both enforcement modes, as it blocks a
+malformed request, rather than forwarding it on an audit path. A staged policy
 looks like this:
 
 ```cedar
@@ -756,8 +923,9 @@ time, never silently relaxed:
   rejects the rule and Cedar rejects the permit.
 - Conditional or `forbid` filesystem rules; Landlock is a flat allow-list.
 - The `landlock:` section; defaults apply.
-- `openshell policy update`, policy templates, policy advisor proposals, and
-  the gateway-wide configuration set with `openshell policy set --global`.
+- `openshell policy update` and its flags, and policy advisor proposals in
+  YAML form. Grants and denials go through the API.
+- Policy templates.
 - `protocol: sql`; neither format inspects SQL.
 
 ### Parity with YAML
@@ -781,9 +949,7 @@ expectation, so both engines returning the same wrong answer still fails,
 and expectations change only with the behavior they describe; the suite
 never regenerates them. An evaluation error on either side fails a case
 unless the case allows it, and where Cedar rejects a policy shape at load the
-suite asserts the rejection. Porting found two places Cedar was more
-permissive than YAML and one where it was stricter; all three are fixed and
-covered.
+suite asserts the rejection.
 
 The seven recorded differences are deliberate, and Cedar is the stricter
 side in each: `HEAD` under a `GET` rule (list `HEAD`); MCP revisions carried
@@ -791,11 +957,10 @@ in endpoint settings rather than the policy; more than 4,096 query value
 combinations; two private-address cases that YAML admits through
 first-matching-endpoint order or through provider rules granting access,
 which the design rejects; and two cases of `tls: skip` on an inspected
-endpoint, where the Cedar policy inspects instead. Everything a literal
-translation used to allow beyond YAML is now either expressed exactly
-(`context.binary_globs`,
-wildcard-host inspection, audit semantics, GraphQL path authority) or
-rejected at load (`**` touching other characters, a generic message permit on
+endpoint, where the Cedar policy inspects instead. Constructs whose literal
+translation would allow more than YAML are either expressed exactly
+(`context.binary_globs`, wildcard-host inspection, audit semantics, GraphQL
+path authority) or rejected at load (`**` touching other characters, a generic message permit on
 a GraphQL-over-WebSocket path).
 
 ### Why two network actions, and only two
@@ -909,7 +1074,29 @@ symbolic-compiler, and Lean specification support, in `ai-openshell/cedar`,
 **Additive storage.** The three new `SandboxPolicy` fields
 (`cedar_policy`, `provider_credential_rules`, `endpoint_settings`) are
 additive, so gateway storage, revision history, and policy hashing are
-unchanged and stored YAML policies decode exactly as before.
+unchanged and stored YAML policies decode exactly as before. Composition
+adds no `SandboxPolicy` fields: the gateway-wide Cedar policy uses the
+existing gateway-wide slot, and grants and denials are two
+`PolicyMergeOperation` variants whose records the gateway stores apart from
+policy revisions.
+
+**The gateway composes; everything else proposes.** Composing a sandbox's
+effective policy anywhere but the gateway would split the policy the gateway
+records, hashes, and shows from the policy the supervisor enforces, and a
+grant or denial held only by a supervisor would disappear when it restarts.
+So supervisors and their extensions hold no policy state of their own: they
+propose changes, and the gateway authorizes, validates, stores, and composes
+each one into the policy it delivers (see
+[Composing Cedar policies at the gateway](#composing-cedar-policies-at-the-gateway)).
+The supervisor protocol does not change, and the policy that analysis reads
+remains the policy that runs.
+
+**Analysis beside enforcement, never on it.** Symbolic analysis answers
+questions about policies before they change; the Cedar engine decides
+requests. Keeping the solver off the request path means its cost scales
+with proposals rather than traffic, its failures send a proposal to a human
+rather than blocking a request, and a gateway without the solver still
+enforces every policy.
 
 **The gateway decides Cedar support; the runtime negotiates it.** Additive
 fields cut both ways: a gateway that does not know the `cedar_policy` field
@@ -948,89 +1135,35 @@ the tunnels.
 
 ## Implementation plan
 
-The proposal is implemented on `main` in development builds.
-[#5005](https://github.com/NVIDIA/OpenShell/pull/5005), merged as
-`0d495be49`, adds the `experimental` feature bundle for development builds.
-[#5006](https://github.com/NVIDIA/OpenShell/pull/5006), merged as
-`152c59d31`, adds Cedar on top of it, refactoring the original implementation
-branch (`vishwa/cedar-openshell`,
-[#4565](https://github.com/NVIDIA/OpenShell/pull/4565)) along the boundary
-described under [Rollout](#rollout); #4565 is superseded by it.
-[#4991](https://github.com/NVIDIA/OpenShell/pull/4991), which carried the
-Cedar versions of the examples against #4565, was closed without merging.
-The merged change contains the schema and engine crates
-(`openshell-policy-cedar-schema`, `openshell-policy-cedar`), the message
-adapter shared by the gateway and runtime (`openshell-policy-cedar-adapter`),
-the engine-neutral runtime contracts (`openshell-policy-runtime-interface`)
-and the Cedar runtime that implements them
-(`openshell-policy-cedar-runtime`), the proto fields and the supervisor's
-policy capability, gateway and supervisor integration, `endpoint_settings`,
-credentials-only providers with token-grant admission, the
-`tests/policy-conformance` parity suite, the `e2e/cedar` suite, the Cedar
-policies documentation page, and the crate READMEs.
+Cedar is implemented in development builds. Work is tracked in
+[#4474](https://github.com/NVIDIA/OpenShell/issues/4474) and, for composition,
+[#6088](https://github.com/NVIDIA/OpenShell/issues/6088).
 
-A panel review of the pull request found six defects and one documentation
-gap. Five defects are fixed with regression tests:
-host-glob overlap analysis that could allocate memory quadratic in selector
-length; a `resource.protocol` check that also matched other `resource`
-attributes and let a REST permit decide GraphQL requests; a per-tunnel rather
-than sandbox-wide WebSocket budget; staged policies that could change an
-enforced decision through the query budget or an evaluation error; Cedar MCP
-endpoints missing from endpoint status. The documentation gap, public skills
-that round-trip every policy through YAML, is remaining work. The sixth, an older component reading a Cedar
-policy as empty YAML, is fixed toward the runtime by supervisor capability
-negotiation but remains open toward gateways released before Cedar support,
-since clients no longer check gateway support before sending (see
-[Open questions](#open-questions)). The review also recommended splitting
-the change; the pull requests above do that, separating build configuration,
-the Cedar integration, and the examples.
+| Capability | Status |
+|---|---|
+| Cedar policies on sandboxes: schema, engine, runtime contracts, gateway and supervisor integration, `endpoint_settings`, credentials-only providers, the parity suite, and `e2e/cedar` | Implemented |
+| `openshell policy set` keeping the fields set through the API | Implemented |
+| Gateway-wide Cedar policies | In progress |
+| Denials (`DenyNetworkRequests`) | In progress |
+| Symbolic analysis and the cvc5 build in the gateway image | In progress |
+| Grants (`AddCedarPermits`) | Planned |
+| Listing and removing grants and denials | Planned |
+| Gateway and workspace ceilings with automatic approval | Planned |
+| Proposals from sandboxes and the MCP server | Planned |
+| Inclusion checks from the CLI and the MCP server | Planned |
+| A hard rejection, in both enforcement modes, of requests over the query-combination budget or the request-field length cap | In progress |
+| Cedar versions of the examples | In progress |
+| Cedar guidance in the public `openshell-cli` and `generate-sandbox-policy` skills | Planned |
+| CLI support for middleware, endpoint settings, and `process` | Planned |
+| `e2e/cedar` coverage of endpoint settings, `@path`, WebSocket, query parameters, native TCP, `destination_ip`, and `binary_aliases`, which unit and parity tests cover | Planned |
 
-Remaining steps:
-
-- Bring the Cedar versions of the examples from #4991 to `main`.
-- Add Cedar guidance to the public `openshell-cli` and
-  `generate-sandbox-policy` skills. The `openshell-cli` skill exports the
-  policy to `current-policy.yaml` and resubmits it as YAML, which does not
-  round-trip a Cedar policy.
-- Keep `ai-openshell/cedar` moving with the Cedar team: track delimited
-  `like` upstream (cedar-policy/rfcs#115) and bump the pin as features land.
-- Let the CLI set middleware, endpoint settings, and `process` for Cedar
-  sandboxes, and replace the Cedar text while keeping them.
-- Extend `e2e/cedar` to endpoint settings, `@path`, WebSocket, query
-  parameters, native TCP, `destination_ip`, and `binary_aliases`, which
-  today are covered by unit and parity tests.
-- Decide the open questions below that affect the schema before the RFC is
-  accepted, since schema changes after release are breaking for Cedar
-  authors.
-- Extend the policy prover's boundary and proposal checks to Cedar sandboxes
-  through Cedar's symbolic compiler, so a Cedar policy gets at least the
-  checks a YAML policy gets today. `openshell-prover check` reads YAML only.
-
-Verification of #5006: the conformance suite passes on macOS (151 tests,
-with the 3 symlink tests that need Linux ignored), and the Cedar runtime's 76
-tests pass. An offline RPM-style build of the merged tree resolves: the
-vendor archive from `deploy/rpm/create-vendor-archive.sh` carries the
-`ai-openshell/cedar` source mapping, and default and `experimental` gateway
-builds resolve with an empty Cargo home, while the same build without that
-mapping fails. Default builds of the gateway, supervisor, CLI, sandbox, and TUI
-contain no `cedar-policy`, and `experimental` builds of the gateway and
-supervisor resolve `ai-openshell/cedar`. The pull request also reports strict
-Clippy across the affected crates, the TypeScript SDK checks, protobuf
-compatibility checks, and the 37 checks of `e2e/cedar` passing against a
-Docker gateway, including a provider attached through the gateway
-(attachment alone grants no access, an explicit permit injects the
-credential, a denied request never reaches the upstream, and a rotated
-credential reaches it). A Cedar configuration fetched by a runtime without
-support is refused by the gateway, which unit tests cover. On #4565, CI ran
-the `cedar` and `mcp-cedar` end-to-end suites, the Docker, Podman,
-Kubernetes, and VM matrices, and the Windows MSVC lane, all passing. Not yet
-verified against a live gateway: native TCP, WebSocket, address ranges, and
-symlinked binaries beyond what the conformance suite covers.
+The open questions below that affect the schema are decided before the RFC
+is accepted, since schema changes after release are breaking for Cedar
+authors.
 
 ### Rollout
 
-Cedar ships as an opt-in, development-only feature. A review of #4565 asked
-for this, and #5005 and #5006 implemented it:
+Cedar ships as an opt-in, development-only feature:
 
 - One `experimental` feature bundle gates Cedar; there is no Cedar-specific
   feature. `openshell-gateway`, `openshell-server`, `openshell-supervisor`,
@@ -1040,9 +1173,8 @@ for this, and #5005 and #5006 implemented it:
 - Release Dev and branch end-to-end builds set the binary build's
   `experimental` input, which enables the bundle for the gateway and
   supervisor. Pre-release and stable builds do not. Branch checks lint and
-  test with the bundle enabled. Stable binary graphs exclude `cedar-policy`
-  today, verified by per-package checks; whether CI should assert that is an
-  [open question](#open-questions).
+  test with the bundle enabled. Stable binary graphs exclude `cedar-policy`;
+  whether CI should assert that is an [open question](#open-questions).
 - Only a supervisor built with the bundle advertises
   `openshell.policy.cedar.v1`, so a stable supervisor never claims support
   it lacks. A gateway without the bundle rejects Cedar on sandbox create and
@@ -1050,6 +1182,8 @@ for this, and #5005 and #5006 implemented it:
   start them, deliver their configuration, change their policy or providers,
   or show their policy until they are deleted or the gateway returns to a
   development build.
+- The cvc5 solver is built and shipped only with gateways built with the
+  bundle.
 - The Cedar documentation page states that Cedar policies are available only
   in development builds.
 
@@ -1086,9 +1220,16 @@ maintainers to confirm.
   Cedar sandboxes, fails as a refused command or a sandbox that does not
   start. The remaining case is a gateway released before the `cedar_policy`
   field: it ignores the field and would accept the request as an empty YAML
-  policy, under which attached providers open their endpoints. Clients no
-  longer check gateway support before sending, so they do not refuse that
-  case (see [Open questions](#open-questions)).
+  policy, under which attached providers open their endpoints. Clients do
+  not check gateway support before sending, so they do not refuse that case
+  (see [Open questions](#open-questions)).
+- **Denials are stronger than YAML removals.** A denial overrides every
+  grant, and a binary denial covers the processes that binary launches, so
+  it can deny more than an author who expects YAML's remove semantics
+  intends. Symbolic analysis can report the requests a denial adds.
+- **A solver in the gateway image.** cvc5 is a native program the gateway
+  image carries and the project builds from source. A missing or failing
+  solver disables analysis and automatic approval, not enforcement.
 - **Providers do not open access.** Authors used to attaching a provider and
   getting its endpoints must now write the permits. Forgetting the
   `HttpRequest` policy for a credentialed endpoint refuses the connection.
@@ -1139,23 +1280,10 @@ maintainers to confirm.
 
 ## Open questions
 
-- A gateway-wide YAML policy (`openshell policy set --global`) cannot be
-  applied to a running Cedar sandbox, because a sandbox never switches format.
-  Under `fail_closed` the Cedar sandbox is quarantined; under
-  `retain_last_valid` it keeps its own policy. Should the supervisor quarantine
-  regardless of the failure mode, since the operator asked for the global
-  policy to win, and should the gateway warn when Cedar sandboxes exist?
-  The format is fixed only for each supervisor instance. When a Cedar
-  sandbox is created, or starts again, while a global policy is set, the
-  gateway delivers the global policy without reading the stored Cedar
-  policy, and the supervisor chooses Rego from that payload. What should
-  happen on first launch and on restart: should the gateway refuse to start
-  a Cedar sandbox under a global YAML policy, deliver its stored Cedar
-  policy, or compose a gateway-wide Cedar policy with it?
-- When a deciding policy exceeds the query-combination budget or a request
-  field exceeds the engine's length cap, the request is denied like any
-  policy decision, so audit mode forwards it. Should the runtime treat it as
-  a hard rejection in both modes, as it does for malformed requests?
+- A gateway-wide Cedar update is rejected if any Cedar sandbox's composed
+  policy fails validation. On a large fleet, should it instead apply to the
+  sandboxes it validates for and follow `policy_validation_failure_mode` for
+  the rest, as a gateway-wide YAML update does?
 - Should `@protocol` become an attribute of `NetworkEndpoint` instead of an
   annotation?
 - Can Cedar add a narrow "any member matches" form over sets? It would cover
@@ -1175,21 +1303,23 @@ maintainers to confirm.
 - Provider rules are already compiled into Cedar to select token-grant
   owners. Should those generated policies be able to grant access, and should
   `policy get --full` show them so authors can analyze them?
-- Which analyses should run on Cedar sandboxes, and where: the prover's
-  boundary and proposal checks through `cedar symcc`, in the prover CLI, at
-  the gateway, or both?
+- Which analyses beyond inclusion should the gateway offer, and should the
+  prover CLI run the same checks locally against a file?
+- Should ceilings extend to agents, with a sandbox's effective policy as the
+  ceiling for the sub-agents it spawns, and how should that parent and child
+  relation be recorded?
 - Which temporal policies do sandboxes need first (approval-gated calls,
   rate limits, session windows), and how would Dogwood's event history be fed
   from supervisor decisions and OCSF events?
-- Clients no longer check whether a gateway supports Cedar before sending a
-  policy, and the gateway health response no longer reports it. A gateway
+- Clients do not check whether a gateway supports Cedar before sending a
+  policy, and the gateway health response does not report it. A gateway
   released before the `cedar_policy` field ignores it and accepts an empty
   YAML policy, under which attached providers grant access. Should a gateway
   capability that clients check close that case again, or is documenting it
   enough while Cedar is development-only?
 - Load-time analysis warnings, such as an audit-only path beside enforced
-  rules on the same endpoint, are logged by the supervisor but no longer
-  returned to clients. Should an additive response field return them?
+  rules on the same endpoint, are logged by the supervisor but not returned
+  to clients. Should an additive response field return them?
 - Should CI assert that stable binaries exclude `cedar-policy`, for example
   with a `cargo tree -i cedar-policy` check that must fail?
 - What would make Cedar the default rather than an opt-in?
@@ -1218,9 +1348,9 @@ maintainers to confirm.
    [cedar-policy/rfcs#115](https://github.com/cedar-policy/rfcs/pull/115);
    the set-quantifier request:
    [cedar-policy/cedar#2512](https://github.com/cedar-policy/cedar/issues/2512).
-7. OpenShell user documentation for this feature, on the implementation
-   branch `vishwa/cedar-openshell`: `docs/how-it-works/policies/cedar.mdx`;
-   implementation overview: `crates/openshell-policy-cedar/README.md`.
+7. OpenShell user documentation for this feature:
+   `docs/how-it-works/policies/cedar.mdx`; implementation overview:
+   `crates/openshell-policy-cedar/README.md`.
 8. OpenShell policy prover: `docs/how-it-works/policies/prover.mdx` and
    `crates/openshell-prover`.
 9. Dogwood, temporal policies and information providers on Cedar:
