@@ -321,50 +321,90 @@ pub fn write_rootfs_image_file(
     guest_path: &str,
     contents: &[u8],
 ) -> Result<(), String> {
-    ensure_rootfs_image_parent_dirs(image_path, guest_path);
+    let mut batch = RootfsImageBatch::new(image_path);
+    batch.write_file(guest_path, contents)?;
+    batch.commit()
+}
 
-    let tmp_path = temporary_injection_path(image_path);
-    fs::write(&tmp_path, contents).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    let Some(quoted_tmp_path) = debugfs_quote_argument(&tmp_path.to_string_lossy()) else {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "invalid debugfs injection path '{}'",
-            tmp_path.display()
+/// Writes into one ext4 image, run as ONE `debugfs -w -f` process.
+///
+/// Each staged item is exactly the command sequence the single-file helpers
+/// used to run as one `debugfs -w -R` process per command: a `mkdir` per
+/// parent component, `rm` and `write` for a file, `set_inode_field ... mode`
+/// for a mode, `rm` for a removal, in the order they were staged. debugfs
+/// reports a failing command (an existing directory, a missing file) on
+/// stderr and exits 0 in both modes: only an unknown command or a failure to
+/// run debugfs fails the run, so one batch leaves the same disk contents and
+/// the same success or failure as the separate runs did, in one process
+/// instead of about thirty per sandbox launch. A path debugfs cannot take
+/// on one line (a newline, carriage return or NUL in it) is refused when it
+/// is staged, before anything is written. Staged file contents live in
+/// temporary files beside the image until the batch has run or is dropped.
+pub struct RootfsImageBatch {
+    image_path: PathBuf,
+    commands: Vec<String>,
+    staged_files: Vec<PathBuf>,
+}
+
+impl RootfsImageBatch {
+    pub fn new(image_path: &Path) -> Self {
+        Self {
+            image_path: image_path.to_path_buf(),
+            commands: Vec::new(),
+            staged_files: Vec::new(),
+        }
+    }
+
+    /// Replace `guest_path` with `contents`, creating missing parents.
+    pub fn write_file(&mut self, guest_path: &str, contents: &[u8]) -> Result<(), String> {
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        let mut commands = rootfs_image_parent_dir_commands(guest_path)?;
+        let tmp_path = temporary_injection_path(&self.image_path);
+        let quoted_tmp_path = debugfs_quote_argument(&tmp_path.to_string_lossy())
+            .ok_or_else(|| format!("invalid debugfs injection path '{}'", tmp_path.display()))?;
+        fs::write(&tmp_path, contents).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        self.staged_files.push(tmp_path);
+        commands.push(format!("rm {quoted_guest_path}"));
+        commands.push(format!("write {quoted_tmp_path} {quoted_guest_path}"));
+        self.commands.append(&mut commands);
+        Ok(())
+    }
+
+    /// Set the permission bits of the regular file at `guest_path`.
+    pub fn set_file_mode(&mut self, guest_path: &str, mode: u32) -> Result<(), String> {
+        let regular_file_mode = 0o100_000 | (mode & 0o7777);
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        self.commands.push(format!(
+            "set_inode_field {quoted_guest_path} mode 0{regular_file_mode:o}"
         ));
-    };
-    let _ = run_debugfs(image_path, &format!("rm {quoted_guest_path}"));
-    let result = run_debugfs(
-        image_path,
-        &format!("write {quoted_tmp_path} {quoted_guest_path}"),
-    );
-    let _ = fs::remove_file(&tmp_path);
-    result
+        Ok(())
+    }
+
+    /// Remove the file at `guest_path` (nothing happens when it is absent).
+    pub fn remove_file(&mut self, guest_path: &str) -> Result<(), String> {
+        let quoted_guest_path = debugfs_quote_absolute_path(guest_path)
+            .ok_or_else(|| format!("invalid debugfs guest path '{guest_path}'"))?;
+        self.commands.push(format!("rm {quoted_guest_path}"));
+        Ok(())
+    }
+
+    /// Run every staged command in one debugfs process.
+    pub fn commit(self) -> Result<(), String> {
+        if self.commands.is_empty() {
+            return Ok(());
+        }
+        run_debugfs_batch(&self.image_path, &self.commands)
+    }
 }
 
-pub fn remove_rootfs_image_file(image_path: &Path, guest_path: &str) -> Result<(), String> {
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    run_debugfs(image_path, &format!("rm {quoted_guest_path}"))
-}
-
-pub fn set_rootfs_image_file_mode(
-    image_path: &Path,
-    guest_path: &str,
-    mode: u32,
-) -> Result<(), String> {
-    let regular_file_mode = 0o100_000 | (mode & 0o7777);
-    let Some(quoted_guest_path) = debugfs_quote_absolute_path(guest_path) else {
-        return Err(format!("invalid debugfs guest path '{guest_path}'"));
-    };
-    run_debugfs(
-        image_path,
-        &format!("set_inode_field {quoted_guest_path} mode 0{regular_file_mode:o}"),
-    )
+impl Drop for RootfsImageBatch {
+    fn drop(&mut self) {
+        for path in self.staged_files.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Replay the ext4 journal and repair automatically correctable filesystem
@@ -700,9 +740,14 @@ fn format_ext4_image_from_dir(source: &Path, image_path: &Path) -> Result<(), St
     ))
 }
 
-fn ensure_rootfs_image_parent_dirs(image_path: &Path, guest_path: &str) {
+/// The `mkdir` commands for every parent component of `guest_path`, as
+/// the single-file writer always issued them (unquoted, existing ones fail
+/// harmlessly). A component debugfs would read as more than one line is
+/// refused.
+fn rootfs_image_parent_dir_commands(guest_path: &str) -> Result<Vec<String>, String> {
+    let mut commands = Vec::new();
     let Some(parent) = Path::new(guest_path).parent() else {
-        return;
+        return Ok(commands);
     };
     let mut current = String::new();
     for component in parent.components() {
@@ -710,10 +755,14 @@ fn ensure_rootfs_image_parent_dirs(image_path: &Path, guest_path: &str) {
         if part == "/" || part.is_empty() {
             continue;
         }
+        if part.contains(['\0', '\n', '\r']) {
+            return Err(format!("invalid debugfs guest path '{guest_path}'"));
+        }
         current.push('/');
         current.push_str(&part);
-        let _ = run_debugfs(image_path, &format!("mkdir {current}"));
+        commands.push(format!("mkdir {current}"));
     }
+    Ok(commands)
 }
 
 fn normalize_sandbox_owner_in_rootfs_image(source: &Path, image_path: &Path) -> Result<(), String> {
@@ -1002,6 +1051,9 @@ fn run_debugfs_batch_file(image_path: &Path, command_path: &Path) -> Result<(), 
     }
 }
 
+/// One debugfs process per command: what the overlay writes did before
+/// [`RootfsImageBatch`]; the batch tests compare against it.
+#[cfg(test)]
 fn run_debugfs(image_path: &Path, command: &str) -> Result<(), String> {
     let output = e2fs_command("debugfs")?
         .arg("-w")
@@ -1633,6 +1685,178 @@ mod tests {
 
         recover_rootfs_image(&image).expect("recover clean ext4 image");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the overlay writes did before the batch: one debugfs process
+    /// per command, in the same order.
+    enum LegacyOp<'a> {
+        Write(&'a str, &'a [u8]),
+        Mode(&'a str, u32),
+        Remove(&'a str),
+    }
+
+    fn legacy_apply(image: &Path, op: &LegacyOp<'_>) {
+        match op {
+            LegacyOp::Write(guest_path, contents) => {
+                let parent = Path::new(guest_path).parent().unwrap();
+                let mut current = String::new();
+                for component in parent.components() {
+                    let part = component.as_os_str().to_string_lossy();
+                    if part == "/" || part.is_empty() {
+                        continue;
+                    }
+                    current.push('/');
+                    current.push_str(&part);
+                    let _ = run_debugfs(image, &format!("mkdir {current}"));
+                }
+                let tmp = temporary_injection_path(image);
+                fs::write(&tmp, contents).unwrap();
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                let source = debugfs_quote_argument(&tmp.to_string_lossy()).unwrap();
+                let _ = run_debugfs(image, &format!("rm {guest}"));
+                run_debugfs(image, &format!("write {source} {guest}")).unwrap();
+                fs::remove_file(&tmp).unwrap();
+            }
+            LegacyOp::Mode(guest_path, mode) => {
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                let mode = 0o100_000 | (mode & 0o7777);
+                run_debugfs(image, &format!("set_inode_field {guest} mode 0{mode:o}")).unwrap();
+            }
+            LegacyOp::Remove(guest_path) => {
+                let guest = debugfs_quote_absolute_path(guest_path).unwrap();
+                run_debugfs(image, &format!("rm {guest}")).unwrap();
+            }
+        }
+    }
+
+    fn batch_apply(batch: &mut RootfsImageBatch, op: &LegacyOp<'_>) {
+        match op {
+            LegacyOp::Write(guest_path, contents) => batch.write_file(guest_path, contents),
+            LegacyOp::Mode(guest_path, mode) => batch.set_file_mode(guest_path, *mode),
+            LegacyOp::Remove(guest_path) => batch.remove_file(guest_path),
+        }
+        .unwrap();
+    }
+
+    fn debugfs_read(image: &Path, command: &str) -> String {
+        let output = e2fs_command("debugfs")
+            .unwrap()
+            .arg("-R")
+            .arg(command)
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "debugfs {command}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Every entry under `dirs` as debugfs's parseable listing (inode, mode,
+    /// uid, gid, name, size: no timestamps) plus every regular file's bytes.
+    fn image_tree(image: &Path, dirs: &[&str]) -> Vec<String> {
+        let mut tree = Vec::new();
+        for dir in dirs {
+            let listing = debugfs_read(image, &format!("ls -p {dir}"));
+            for line in listing.lines().filter(|line| line.starts_with('/')) {
+                tree.push(format!("{dir} {line}"));
+                let fields: Vec<&str> = line.split('/').collect();
+                if fields.len() > 5 && fields[2].starts_with("100") {
+                    let path = format!("{dir}/{}", fields[5]);
+                    let quoted = debugfs_quote_absolute_path(&path).unwrap();
+                    tree.push(format!(
+                        "{path} = {:?}",
+                        debugfs_read(image, &format!("cat {quoted}"))
+                    ));
+                }
+            }
+        }
+        tree
+    }
+
+    #[test]
+    fn rootfs_image_batch_writes_what_one_debugfs_per_command_wrote() {
+        if e2fs_command("debugfs").is_err() {
+            return;
+        }
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("upper/etc/openshell/init.d")).unwrap();
+        fs::write(source.join("upper/etc/openshell/init.d/stale"), "old\n").unwrap();
+        let legacy = dir.join("legacy.ext4");
+        let batched = dir.join("batched.ext4");
+        create_ext4_image_from_dir_with_size(&source, &legacy, 64 * 1024 * 1024).unwrap();
+        fs::copy(&legacy, &batched).unwrap();
+
+        // The launch's shape: drop-ins (an existing one replaced), a
+        // manifest, credentials 0600 in a new nested directory, a removal,
+        // and the harmless failures (mode or removal of a missing file).
+        let ops = [
+            LegacyOp::Write("/upper/etc/openshell/init.d/stale", b"new\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d/stale", 0o755),
+            LegacyOp::Write("/upper/etc/openshell/init.d/two", b"#!/bin/sh\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d/two", 0o755),
+            LegacyOp::Write("/upper/etc/openshell/init.d.manifest", b"stale\ntwo\n"),
+            LegacyOp::Mode("/upper/etc/openshell/init.d.manifest", 0o644),
+            LegacyOp::Write("/upper/.openshell/boundary/sandbox-g1.key", b"key"),
+            LegacyOp::Mode("/upper/.openshell/boundary/sandbox-g1.key", 0o600),
+            LegacyOp::Write("/upper/.openshell/boundary/with space.json", b"{}"),
+            LegacyOp::Remove("/upper/.openshell/boundary/sandbox-g1.key"),
+            LegacyOp::Write("/upper/.openshell/boundary/sandbox-g1.key", b"key2"),
+            LegacyOp::Remove("/upper/missing"),
+            LegacyOp::Mode("/upper/missing", 0o600),
+        ];
+        for op in &ops {
+            legacy_apply(&legacy, op);
+        }
+        let mut batch = RootfsImageBatch::new(&batched);
+        for op in &ops {
+            batch_apply(&mut batch, op);
+        }
+        batch.commit().expect("one debugfs run");
+
+        let dirs = [
+            "/upper",
+            "/upper/etc/openshell",
+            "/upper/etc/openshell/init.d",
+            "/upper/.openshell",
+            "/upper/.openshell/boundary",
+        ];
+        let expected = image_tree(&legacy, &dirs);
+        assert!(
+            expected
+                .iter()
+                .any(|entry| entry.contains("100755/0/0/stale/4/")),
+            "{expected:#?}"
+        );
+        assert_eq!(image_tree(&batched, &dirs), expected);
+        assert!(
+            fs::read_dir(&dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("inject")),
+            "staged contents are removed after the run"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rootfs_image_batch_refuses_a_path_debugfs_reads_as_two_lines() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("overlay.ext4");
+        let mut batch = RootfsImageBatch::new(&image);
+        batch.write_file("/upper/ok", b"staged").unwrap();
+        assert!(batch.write_file("/upper/a\nrm /etc/x", b"x").is_err());
+        assert!(batch.write_file("/upper/a\nb/file", b"x").is_err());
+        assert!(batch.set_file_mode("/upper/a\rb", 0o600).is_err());
+        assert!(batch.remove_file("relative").is_err());
+        assert_eq!(batch.commands.len(), 3, "only the valid write is staged");
+        drop(batch);
+        assert!(
+            fs::read_dir(&dir).unwrap().next().is_none(),
+            "a dropped batch removes its staged contents"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -19,12 +19,11 @@ use crate::lifecycle::{
     RestoreContext, extension_state_dir,
 };
 use crate::rootfs::{
-    clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
-    ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
-    prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
+    RootfsImageBatch, clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size,
+    create_rootfs_image_from_dir, ext4_image_has_directory, extract_host_supervisor,
+    extract_rootfs_archive_to, prepare_sandbox_rootfs_from_image_root, recover_rootfs_image,
     sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
-    validate_host_supervisor, write_rootfs_image_file,
+    sandbox_guest_user_ids_from_overlay_image, validate_host_supervisor,
 };
 use crate::runtime::VmBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -2053,12 +2052,11 @@ impl VmDriver {
 
         // The mount manifest is always written, even when empty, so an
         // image-supplied manifest in the lowerdir can never drive guest mounts.
-        if let Err(err) = inject_guest_init_dropins(&overlay_disk, &plan.guest_init_dropins)
-            .and_then(|()| {
-                inject_guest_mount_manifest(&overlay_disk, &driver_config.mounts)
-                    .map_err(|error| Status::internal(format!("inject VM mount manifest: {error}")))
-            })
-        {
+        if let Err(err) = prepare_guest_overlay(
+            &overlay_disk,
+            &plan.guest_init_dropins,
+            &driver_config.mounts,
+        ) {
             self.lifecycle_extensions
                 .after_launch_failed(&sandbox, &state_dir, LaunchAbortReason::GuestPrepareFailed)
                 .await;
@@ -7414,17 +7412,15 @@ async fn remove_runtime_generation_material(state_dir: &Path) -> Result<(), Stri
         let generation_for_cleanup = generation.clone();
         tokio::task::spawn_blocking(move || {
             let tls = guest_boundary_tls_paths(&generation_for_cleanup);
+            let mut batch = RootfsImageBatch::new(&overlay);
             for guest_path in [
                 PathBuf::from(guest_boundary_config_path(&generation_for_cleanup)),
                 tls.certificate_chain_path,
                 tls.private_key_path,
             ] {
-                remove_rootfs_image_file(
-                    &overlay,
-                    &overlay_upper_path(&guest_path.to_string_lossy()),
-                )?;
+                batch.remove_file(&overlay_upper_path(&guest_path.to_string_lossy()))?;
             }
-            Ok::<(), String>(())
+            batch.commit()
         })
         .await
         .map_err(|error| format!("guest authentication cleanup task failed: {error}"))??;
@@ -7628,8 +7624,9 @@ fn inject_guest_boundary_bundle(
         .encode()
         .map_err(|error| format!("encode VM boundary configuration: {error}"))?;
     let config_path = overlay_upper_path(guest_path);
-    write_rootfs_image_file(overlay_disk, &config_path, &encoded_config)?;
-    set_rootfs_image_file_mode(overlay_disk, &config_path, 0o600)?;
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    batch.write_file(&config_path, &encoded_config)?;
+    batch.set_file_mode(&config_path, 0o600)?;
     for (guest_path, contents) in [
         (
             tls.certificate_chain_path,
@@ -7638,21 +7635,56 @@ fn inject_guest_boundary_bundle(
         (tls.private_key_path, material.private_key_pem.as_bytes()),
     ] {
         let path = overlay_upper_path(guest_path.to_string_lossy().as_ref());
-        write_rootfs_image_file(overlay_disk, &path, contents)?;
-        set_rootfs_image_file_mode(overlay_disk, &path, 0o600)?;
+        batch.write_file(&path, contents)?;
+        batch.set_file_mode(&path, 0o600)?;
     }
-    Ok(())
+    batch.commit()
 }
 
 fn inject_guest_mount_manifest(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     mounts: &[VmMountConfig],
 ) -> Result<(), String> {
     let manifest = render_mount_manifest(mounts);
     let guest_path = overlay_upper_path("/.openshell/mounts.manifest");
-    write_rootfs_image_file(overlay_disk, &guest_path, manifest.as_bytes())?;
-    set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o644)?;
+    batch.write_file(&guest_path, manifest.as_bytes())?;
+    batch.set_file_mode(&guest_path, 0o644)?;
     Ok(())
+}
+
+/// Write the launch's guest overlay files: the init drop-ins, their
+/// manifest and the mount manifest. Every file is staged first and the
+/// overlay is written by one debugfs run ([`RootfsImageBatch`]), so a
+/// staging failure writes nothing.
+#[allow(clippy::result_large_err)]
+#[tracing::instrument(
+    name = "vm.prepare_guest",
+    skip(dropins, mounts),
+    fields(
+        otel.name = "vm.prepare_guest",
+        otel.status_code = tracing::field::Empty,
+        overlay.path = %overlay_disk.display(),
+        dropin.count = dropins.len(),
+    )
+)]
+fn prepare_guest_overlay(
+    overlay_disk: &Path,
+    dropins: &[GuestInitDropin],
+    mounts: &[VmMountConfig],
+) -> Result<(), Status> {
+    let span_status = openshell_otel::ErrorStatusGuard::current();
+    let mut batch = RootfsImageBatch::new(overlay_disk);
+    let result = inject_guest_init_dropins(&mut batch, dropins)
+        .and_then(|()| {
+            inject_guest_mount_manifest(&mut batch, mounts)
+                .map_err(|error| Status::internal(format!("inject VM mount manifest: {error}")))
+        })
+        .and_then(|()| {
+            batch
+                .commit()
+                .map_err(|error| Status::internal(format!("write VM guest overlay files: {error}")))
+        });
+    span_status.finish(result)
 }
 
 fn guest_boundary_config_path(generation: &str) -> String {
@@ -7671,21 +7703,10 @@ fn guest_boundary_tls_paths(generation: &str) -> SandboxTlsServerConfig {
 }
 
 #[allow(clippy::result_large_err)]
-#[tracing::instrument(
-    name = "vm.prepare_guest",
-    skip(dropins),
-    fields(
-        otel.name = "vm.prepare_guest",
-        otel.status_code = tracing::field::Empty,
-        overlay.path = %overlay_disk.display(),
-        dropin.count = dropins.len(),
-    )
-)]
 fn inject_guest_init_dropins(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
-    let span_status = openshell_otel::ErrorStatusGuard::current();
     validate_guest_init_dropins(dropins).map_err(Status::failed_precondition)?;
 
     // Drop-ins are *executed* in a child shell by run_openshell_init_dropins
@@ -7694,13 +7715,15 @@ fn inject_guest_init_dropins(
     // contract drop-in authors should rely on.
     for dropin in dropins {
         let guest_path = overlay_upper_path(&format!("{GUEST_INIT_DROPIN_DIR}/{}", dropin.name));
-        write_rootfs_image_file(overlay_disk, &guest_path, &dropin.contents).map_err(|err| {
-            Status::internal(format!(
-                "write VM guest init drop-in '{}' failed: {err}",
-                dropin.name
-            ))
-        })?;
-        set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o755).map_err(|err| {
+        batch
+            .write_file(&guest_path, &dropin.contents)
+            .map_err(|err| {
+                Status::internal(format!(
+                    "write VM guest init drop-in '{}' failed: {err}",
+                    dropin.name
+                ))
+            })?;
+        batch.set_file_mode(&guest_path, 0o755).map_err(|err| {
             Status::internal(format!(
                 "set VM guest init drop-in '{}' executable failed: {err}",
                 dropin.name
@@ -7713,8 +7736,7 @@ fn inject_guest_init_dropins(
     // injected — so the guest always fails closed: only names the driver
     // explicitly injected this launch are eligible to run, and a guest
     // image cannot smuggle in extra `init.d` entries.
-    write_guest_init_dropin_manifest(overlay_disk, dropins)?;
-    span_status.finish(Ok(()))
+    write_guest_init_dropin_manifest(batch, dropins)
 }
 
 /// Build the corporate upstream-proxy arguments passed to host control.
@@ -7780,17 +7802,17 @@ fn render_guest_init_dropin_manifest(dropins: &[GuestInitDropin]) -> Vec<u8> {
 
 #[allow(clippy::result_large_err)]
 fn write_guest_init_dropin_manifest(
-    overlay_disk: &Path,
+    batch: &mut RootfsImageBatch,
     dropins: &[GuestInitDropin],
 ) -> Result<(), Status> {
     let guest_path = overlay_upper_path(GUEST_INIT_DROPIN_MANIFEST);
     let contents = render_guest_init_dropin_manifest(dropins);
-    write_rootfs_image_file(overlay_disk, &guest_path, &contents).map_err(|err| {
+    batch.write_file(&guest_path, &contents).map_err(|err| {
         Status::internal(format!(
             "write VM guest init drop-in manifest failed: {err}"
         ))
     })?;
-    set_rootfs_image_file_mode(overlay_disk, &guest_path, 0o644).map_err(|err| {
+    batch.set_file_mode(&guest_path, 0o644).map_err(|err| {
         Status::internal(format!(
             "set VM guest init drop-in manifest mode failed: {err}"
         ))
@@ -9480,7 +9502,7 @@ mod tests {
             );
             let invalid_dropin = GuestInitDropin::new("../invalid", Vec::new());
             assert!(
-                inject_guest_init_dropins(Path::new("/unused"), &[invalid_dropin]).is_err(),
+                prepare_guest_overlay(Path::new("/unused"), &[invalid_dropin], &[]).is_err(),
                 "an invalid drop-in should fail after creating its span"
             );
         }
