@@ -10,8 +10,8 @@ use std::io::BufWriter;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::driver::{DEFAULT_SANDBOX_UID, PREPARED_IMAGE_ROOTFS_DIR};
 
@@ -75,8 +75,122 @@ pub fn extract_host_supervisor(path: &Path) -> Result<(), String> {
     validate_host_supervisor(path)
 }
 
+/// Check the cached host supervisor against the embedded one.
+///
+/// Every sandbox launch asks, and hashing the ~50 MB file each time cost a
+/// launch hundreds of milliseconds of CPU on a host without SHA
+/// instructions. A file this driver process has hashed and found good is
+/// not hashed again while its identity is unchanged: device, inode, size,
+/// mode, mtime and ctime. Any write, chmod, chown, rename or replacement of
+/// the file changes its ctime or inode (the kernel sets ctime; no caller can
+/// set it back), so it is hashed again. The kernel stamps ctime from a
+/// coarse clock, so a rewrite within the same tick as the last change can
+/// keep the same ctime: only a file whose ctime is at least
+/// [`SETTLED_CTIME`] in the past is remembered (git's "racily clean" rule),
+/// and any later change then gets a later ctime. A new driver process
+/// remembers nothing: it hashes once more on its first launch.
 pub fn validate_host_supervisor(path: &Path) -> Result<(), String> {
-    validate_host_supervisor_digest(path, embedded_host_supervisor_digest()?)
+    static VALIDATED: Mutex<Option<ValidatedHostSupervisor>> = Mutex::new(None);
+    validate_host_supervisor_once(
+        path,
+        embedded_host_supervisor_digest()?,
+        &VALIDATED,
+        validate_host_supervisor_digest,
+    )
+}
+
+/// How old a file's ctime must be before its stamp is trusted to change
+/// with its next modification: well above any kernel timestamp tick.
+const SETTLED_CTIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A cached host supervisor that matched `digest` when it had `stamp`.
+#[derive(Clone, PartialEq, Eq)]
+struct ValidatedHostSupervisor {
+    path: PathBuf,
+    stamp: FileStamp,
+    digest: [u8; 32],
+}
+
+/// What identifies one version of a file without reading it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_wraps)]
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mode: metadata.mode(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_metadata: &fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path).ok().as_ref().and_then(Self::of)
+    }
+
+    /// Whether the last change is [`SETTLED_CTIME`] or more in the past.
+    fn settled(&self) -> bool {
+        let (secs, nanos) = self.ctime;
+        let (Ok(secs), Ok(nanos)) = (u64::try_from(secs), u32::try_from(nanos)) else {
+            return false;
+        };
+        let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        std::time::SystemTime::now()
+            .duration_since(ctime)
+            .is_ok_and(|age| age >= SETTLED_CTIME)
+    }
+}
+
+fn validate_host_supervisor_once(
+    path: &Path,
+    expected: [u8; 32],
+    validated: &Mutex<Option<ValidatedHostSupervisor>>,
+    validate: impl Fn(&Path, [u8; 32]) -> Result<(), String>,
+) -> Result<(), String> {
+    let before = FileStamp::read(path);
+    let remembered = |stamp: FileStamp| ValidatedHostSupervisor {
+        path: path.to_path_buf(),
+        stamp,
+        digest: expected,
+    };
+    if let Some(stamp) = before
+        && validated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|known| *known == remembered(stamp))
+    {
+        return Ok(());
+    }
+    let result = validate(path, expected);
+    // Remember only a file that did not change while it was hashed and
+    // whose next change cannot share its ctime.
+    let after = FileStamp::read(path);
+    *validated.lock().unwrap_or_else(PoisonError::into_inner) = match (&result, before, after) {
+        (Ok(()), Some(before), Some(after)) if before == after && before.settled() => {
+            Some(remembered(before))
+        }
+        _ => None,
+    };
+    result
 }
 
 fn validate_host_supervisor_digest(path: &Path, expected: [u8; 32]) -> Result<(), String> {
@@ -1321,6 +1435,84 @@ mod tests {
         assert_eq!(identity.len(), 64, "{identity}");
         assert!(identity.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(identity, sandbox_guest_runtime_identity_of_embedded_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_supervisor_validated_once_per_file_version() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Past the settle time: the file's last change is then remembered.
+        let settle = || std::thread::sleep(SETTLED_CTIME + std::time::Duration::from_millis(100));
+        let directory = tempfile::tempdir().expect("cache directory");
+        let path = directory.path().join("openshell-sandbox");
+        let good = b"trusted supervisor".as_slice();
+        let bad = b"tampered supervisor".as_slice();
+        fs::write(&path, good).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = sha256_bytes(good);
+        let validated = Mutex::new(None);
+        let hashes = AtomicUsize::new(0);
+        let count = |path: &Path, expected| {
+            hashes.fetch_add(1, Ordering::Relaxed);
+            validate_host_supervisor_digest(path, expected)
+        };
+        let check = |path: &Path| validate_host_supervisor_once(path, expected, &validated, count);
+        let hash_count = || hashes.load(Ordering::Relaxed);
+
+        // Just written: a rewrite in the same timestamp tick could keep the
+        // stamp, so it is not remembered yet.
+        check(&path).expect("first launch hashes the cache");
+        check(&path).expect("hashed again");
+        assert_eq!(hash_count(), 2, "a just-changed file is not remembered");
+        settle();
+        check(&path).expect("settled");
+        check(&path).expect("later launch");
+        check(&path).expect("later launch");
+        assert_eq!(hash_count(), 3, "hashed once while unchanged");
+
+        // Rewritten in place (same inode, same size as the good file).
+        let mut same_size = bad[..good.len()].to_vec();
+        same_size[0] = b'X';
+        fs::write(&path, &same_size).unwrap();
+        assert!(
+            check(&path).is_err(),
+            "a rewrite is hashed again and refused"
+        );
+        assert!(check(&path).is_err(), "a refused file is never remembered");
+        assert_eq!(hash_count(), 5);
+
+        // Good again, then replaced by rename (a new inode).
+        fs::write(&path, good).unwrap();
+        settle();
+        check(&path).expect("good content again");
+        let replacement = directory.path().join("replacement");
+        fs::write(&replacement, bad).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(check(&path).is_err(), "a replaced file is hashed again");
+        assert_eq!(hash_count(), 7);
+
+        // Good again, then made non-executable: the mode is part of the stamp.
+        fs::write(&path, good).unwrap();
+        settle();
+        check(&path).expect("good content again");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check(&path).is_err(), "a non-executable cache is refused");
+
+        // A different embedded supervisor (a new driver build) never reuses
+        // the memory of another digest, nor does a new driver process.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        settle();
+        check(&path).expect("good and executable");
+        let before = hash_count();
+        assert!(
+            validate_host_supervisor_once(&path, sha256_bytes(bad), &validated, count).is_err()
+        );
+        let fresh_process = Mutex::new(None);
+        validate_host_supervisor_once(&path, expected, &fresh_process, count)
+            .expect("a new process hashes again");
+        assert_eq!(hash_count(), before + 2);
     }
 
     #[cfg(target_os = "linux")]
