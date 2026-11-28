@@ -5,16 +5,22 @@
 
 use crate::client::{ContainerListEntry, PodmanApiError, PodmanClient, VolumeInspect};
 use crate::config::{PodmanComputeConfig, podman_image_pull_policy};
-use crate::container::{self, LABEL_MANAGED_FILTER, LABEL_SANDBOX_ID, PodmanSandboxDriverConfig};
+use crate::container::{
+    self, LABEL_MANAGED_FILTER, LABEL_PROVIDER_LAUNCH_SPIFFE_ID, LABEL_SANDBOX_ID,
+    PodmanSandboxDriverConfig,
+};
 use crate::watcher::{
     self, LifecycleEventFences, WatchStream, driver_sandbox_from_inspect,
     driver_sandbox_from_list_entry,
 };
 use openshell_core::config::CDI_GPU_DEVICE_ALL;
 use openshell_core::driver_utils::{
+    PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT, PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE,
     SANDBOX_RUNTIME_IMAGE_BINARY_PATH, extract_first_tar_entry, supervisor_image_should_refresh,
-    temp_extract_container_name, validate_linux_elf_binary, write_cache_binary_atomic,
+    temp_extract_container_name, validate_linux_elf_binary, validate_provider_launch_identity,
+    write_cache_binary_atomic,
 };
+use openshell_core::extension_protocol::{COMPUTE_PROVIDER_WORKLOAD_IDENTITY, capabilities_if};
 use openshell_core::gpu::{
     CdiGpuDefaultSelector, CdiGpuInventory, CdiGpuSelectionError, driver_gpu_requirements,
     effective_driver_gpu_count, validate_cdi_gpu_device_request,
@@ -151,6 +157,9 @@ pub struct PodmanComputeDriver {
     gpu_selector: Arc<CdiGpuDefaultSelector>,
     gpu_inventory_refresh: Arc<dyn Fn() -> (CdiGpuInventory, bool) + Send + Sync>,
     lifecycle_event_fences: LifecycleEventFences,
+    /// Whether verified provider workload identity is selected and this
+    /// driver's Workload API socket and supervisor image qualified for it.
+    provider_workload_identity: bool,
     /// Gateway-normalized destination trust held outside untrusted sandbox
     /// specs. Gateway-managed drivers receive the staged bundle from the
     /// gateway; standalone drivers self-source one from the
@@ -181,6 +190,21 @@ impl std::fmt::Debug for PodmanComputeDriver {
 struct ValidatedPodmanSandbox<'a> {
     driver_config: PodmanSandboxDriverConfig,
     gpu_requirements: Option<&'a GpuResourceRequirements>,
+}
+
+/// How a sandbox's supervisor stands to the launch that a start names.
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchSupervisor {
+    /// Running under this launch's label. The start proceeds as it does
+    /// without provider identity.
+    Running,
+    /// Stopped under this launch's label. The start restarts it, and creates
+    /// it again if that fails.
+    Stopped,
+    /// Missing, never started, labeled for another launch or for none, or
+    /// holding destination trust that a stopped pair must refresh. The start
+    /// creates it.
+    Create,
 }
 
 /// Construct and validate a container name from a sandbox.
@@ -560,9 +584,15 @@ fn stage_operator_network_trust_artifact(
 
 impl PodmanComputeDriver {
     /// Create a new driver, verifying the Podman socket is reachable.
+    ///
+    /// `provider_workload_identity_selected` is the gateway's `Configure`
+    /// flag for verified provider workload identity. A standalone driver
+    /// receives no `Configure` and passes `true`, so its configured Workload
+    /// API socket selects the mode.
     pub async fn new(
         mut config: PodmanComputeConfig,
         network_trust: Option<NetworkSupervisorTrustBundle>,
+        provider_workload_identity_selected: bool,
     ) -> Result<Self, PodmanApiError> {
         const MAX_PING_RETRIES: u32 = 5;
         const PING_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -697,7 +727,7 @@ impl PodmanComputeDriver {
             );
         }
 
-        let driver = Self {
+        let mut driver = Self {
             client,
             config,
             gpu_selector: Arc::new(CdiGpuDefaultSelector::new(
@@ -706,9 +736,25 @@ impl PodmanComputeDriver {
             )),
             gpu_inventory_refresh: Arc::new(local_podman_gpu_selector_state),
             lifecycle_event_fences: LifecycleEventFences::default(),
+            provider_workload_identity: false,
             network_trust,
             network_trust_staging,
         };
+        if provider_workload_identity_selected
+            && driver
+                .config
+                .provider_spiffe_workload_api_socket
+                .as_deref()
+                .is_some_and(Path::is_absolute)
+        {
+            match driver.qualify_provider_workload_identity().await {
+                Ok(()) => driver.provider_workload_identity = true,
+                Err(error) => warn!(
+                    %error,
+                    "Podman driver cannot supply verified provider workload identity"
+                ),
+            }
+        }
         let reconciler = driver.clone();
         tokio::spawn(async move {
             loop {
@@ -751,7 +797,10 @@ impl PodmanComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/podman",
                 openshell_core::VERSION,
-                [],
+                capabilities_if(
+                    COMPUTE_PROVIDER_WORKLOAD_IDENTITY,
+                    self.provider_workload_identity,
+                ),
             )),
         })
     }
@@ -1060,6 +1109,94 @@ impl PodmanComputeDriver {
             NETWORK_SUPERVISOR_TRUST_GENERATION_NONE,
             NetworkSupervisorTrustBundle::digest,
         )
+    }
+
+    /// Check what verified provider workload identity needs from this driver:
+    /// a gateway endpoint a supervisor may send workload assertions to, and a
+    /// supervisor image that answers the probe with the Workload API socket
+    /// mounted. Whether a supervisor sees the socket depends on its workload's
+    /// user and groups, so each launch runs the probe again as that user.
+    async fn qualify_provider_workload_identity(&self) -> Result<(), ComputeDriverError> {
+        use openshell_core::grpc_client::{
+            token_grant_gateway_endpoint, validate_attested_token_grant_transport,
+        };
+        token_grant_gateway_endpoint(&self.config.grpc_endpoint)
+            .and_then(|endpoint| validate_attested_token_grant_transport(&endpoint))
+            .map_err(|_| {
+                ComputeDriverError::Precondition(
+                    "verified provider workload identity needs a Podman supervisor gateway \
+                     endpoint using HTTPS or a numeric loopback HTTP address"
+                        .into(),
+                )
+            })?;
+        let image = &self.config.supervisor_image;
+        self.client
+            .pull_image(image, runtime_image_pull_policy(image))
+            .await?;
+        self.probe_provider_supervisor(image, None).await
+    }
+
+    /// Run the supervisor image's probe subcommand in a one-shot container.
+    /// An image that supports verified provider workload identity reports
+    /// whether it sees the Workload API socket; any other exit status means
+    /// the image does not support the mode. Run as a workload's `identity`,
+    /// the probe must also see the socket, as that workload's supervisor will.
+    async fn probe_provider_supervisor(
+        &self,
+        supervisor_image: &str,
+        identity: Option<&openshell_isolation_interface::contract::ResolvedWorkloadIdentity>,
+    ) -> Result<(), ComputeDriverError> {
+        let spec = container::provider_workload_identity_probe_spec(
+            &self.config,
+            supervisor_image,
+            identity,
+        )?;
+        let probe = self.client.create_typed_container(&spec).await?;
+        let status = async {
+            self.client.start_container(&probe).await?;
+            self.client.wait_for_container_exit(&probe).await
+        }
+        .await;
+        if let Err(error) = self.client.remove_container(&probe, 0).await {
+            warn!(container = %probe, %error, "Failed to remove provider identity probe container");
+        }
+        match (status?, identity) {
+            (PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT, _)
+            | (PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE, None) => Ok(()),
+            (PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE, Some(_)) => {
+                Err(ComputeDriverError::Precondition(
+                    "Podman supervisor cannot see the configured Workload API Unix socket".into(),
+                ))
+            }
+            (status, _) => Err(ComputeDriverError::Precondition(format!(
+                "Podman supervisor image {supervisor_image} does not support verified provider \
+                 workload identity (probe exit {status}). Select a matching supervisor image."
+            ))),
+        }
+    }
+
+    /// The launch SPIFFE ID a supervisor started from this bundle is labeled
+    /// with, or `None` when the bundle carries no provider identity. The
+    /// identities must belong to this sandbox and generation.
+    fn provider_launch_spiffe_id<'a>(
+        &self,
+        sandbox_id: &str,
+        generation_id: &str,
+        authentication: &'a openshell_core::jwt::SandboxLaunchAuthentication,
+    ) -> Result<Option<&'a str>, ComputeDriverError> {
+        let supervisor = &authentication.supervisor;
+        if supervisor.provider_spiffe_id.is_none() && supervisor.provider_launch_spiffe_id.is_none()
+        {
+            return Ok(None);
+        }
+        if !self.provider_workload_identity {
+            return Err(ComputeDriverError::Precondition(
+                "Podman driver cannot supply verified provider workload identity".into(),
+            ));
+        }
+        validate_provider_launch_identity(sandbox_id, generation_id, authentication)
+            .map_err(|status| ComputeDriverError::InvalidArgument(status.message().into()))?;
+        Ok(supervisor.provider_launch_spiffe_id.as_deref())
     }
 
     /// Create a sandbox container.
@@ -1538,6 +1675,23 @@ impl PodmanComputeDriver {
                         .and_then(|spec| {
                             decode_launch_authentication(&spec.launch_authentication)
                         })?;
+                    // Label the supervisor for its launch only once the
+                    // bundle's identities are known to be this sandbox's and
+                    // the supervisor's own user can see the Workload API
+                    // socket. A create request carries no generation of its
+                    // own, so the bundle is checked against the one it names.
+                    if let Some(launch_spiffe_id) = self.provider_launch_spiffe_id(
+                        &sandbox.id,
+                        launch_authentication.supervisor.runtime_generation.as_str(),
+                        &launch_authentication,
+                    )? {
+                        self.probe_provider_supervisor(
+                            &runtime_config.supervisor_image,
+                            Some(&identity),
+                        )
+                        .await?;
+                        specs.record_provider_launch(launch_spiffe_id);
+                    }
                     let archives = crate::isolation::bootstrap_archives(
                         crate::isolation::BootstrapArchivesInput {
                             runtime_initiated: true,
@@ -2013,6 +2167,187 @@ impl PodmanComputeDriver {
         Ok(())
     }
 
+    /// How the sandbox's supervisor stands to the launch that a start names.
+    async fn launch_supervisor(
+        &self,
+        sandbox_id: &str,
+        launch_spiffe_id: &str,
+        refresh_trust: bool,
+    ) -> Result<LaunchSupervisor, ComputeDriverError> {
+        let supervisor = crate::isolation::supervisor_name(sandbox_id);
+        let inspect = match self.client.inspect_container(&supervisor).await {
+            Ok(inspect) => inspect,
+            Err(PodmanApiError::NotFound(_)) => return Ok(LaunchSupervisor::Create),
+            Err(error) => return Err(error.into()),
+        };
+        let label = |key: &str| inspect.config.labels.get(key).map(String::as_str);
+        // Podman fixes labels at creation, so only a new supervisor can carry
+        // another launch or the current destination trust.
+        if label(LABEL_PROVIDER_LAUNCH_SPIFFE_ID) != Some(launch_spiffe_id)
+            || (refresh_trust
+                && label(NETWORK_SUPERVISOR_TRUST_GENERATION_KEY)
+                    != Some(self.expected_network_trust_generation()))
+        {
+            return Ok(LaunchSupervisor::Create);
+        }
+        Ok(match inspect.state.status.as_str() {
+            _ if inspect.state.running => LaunchSupervisor::Running,
+            "exited" | "stopped" => LaunchSupervisor::Stopped,
+            // Created but never started: its bootstrap may be missing.
+            _ => LaunchSupervisor::Create,
+        })
+    }
+
+    /// Give a kept, stopped workload a new supervisor that carries the launch
+    /// in this start.
+    ///
+    /// Everything that can fail without changing the pair runs first. Then the
+    /// supervisor under the canonical name is stopped and removed, so a
+    /// sandbox never has two, and the new one is created and started. A
+    /// failure after the removal leaves no supervisor, or one that the next
+    /// start removes here.
+    async fn create_supervisor_for_launch(
+        &self,
+        sandbox_id: &str,
+        workload_id: &str,
+        durable_sandbox: Option<&DriverSandbox>,
+        generation: &str,
+        launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
+        launch_spiffe_id: &str,
+    ) -> Result<(), ComputeDriverError> {
+        let sandbox = durable_sandbox
+            .filter(|sandbox| {
+                sandbox.id == sandbox_id && !sandbox.name.is_empty() && sandbox.spec.is_some()
+            })
+            .ok_or_else(|| {
+                ComputeDriverError::Precondition(
+                    "a durable provisioning snapshot of this sandbox is required to create its \
+                     Podman supervisor"
+                        .into(),
+                )
+            })?;
+        // The kept workload pins its image. Its devices and runtime binary are
+        // already in the container, so neither is selected or extracted again.
+        let image = self
+            .resolve_retained_workload_image(
+                workload_id,
+                container::resolve_image(sandbox, &self.config),
+            )
+            .await?;
+        validate_sandbox_proxy_ca_bundle(&self.config).await?;
+        let host_gateway_ip = self
+            .config
+            .resolved_host_gateway_ip()
+            .map_err(ComputeDriverError::from)?;
+        let identity = self
+            .resolve_workload_identity(sandbox, &image.id, &image.oci_user)
+            .await?;
+        let mut config = self.config.clone();
+        self.client
+            .pull_image(
+                &config.supervisor_image,
+                runtime_image_pull_policy(&config.supervisor_image),
+            )
+            .await?;
+        config.supervisor_image = self
+            .client
+            .inspect_image(&self.config.supervisor_image)
+            .await?
+            .id;
+        self.probe_provider_supervisor(&config.supervisor_image, Some(&identity))
+            .await?;
+        let token_secret = container::token_secret_name(sandbox_id);
+        let token_secret = self
+            .client
+            .secret_exists(&token_secret)
+            .await?
+            .then_some(token_secret);
+        let tls_secrets = self
+            .config
+            .tls_enabled()
+            .then(|| container::tls_secret_names(sandbox_id));
+        let mut specs = container::build_isolation_specs(container::IsolationSpecInput {
+            sandbox,
+            config: &config,
+            token_secret: token_secret.as_deref(),
+            resolver_secret: &container::resolver_secret_name(sandbox_id),
+            gpu_devices: None,
+            image: &image,
+            supervisor_bin: None,
+            tls_secrets: tls_secrets.as_ref(),
+            network_trust: self.network_trust.as_ref(),
+            identity: &identity,
+        })?;
+        specs.record_provider_launch(launch_spiffe_id);
+        let archives =
+            crate::isolation::bootstrap_archives(crate::isolation::BootstrapArchivesInput {
+                runtime_initiated: true,
+                sandbox_id,
+                container_id: workload_id,
+                generation,
+                host_gateway_ip,
+                identity: &identity,
+                allow_extra_supplementary_groups: crate::isolation::userns_preserves_host_groups(
+                    self.config.userns.as_deref(),
+                ),
+                child_env: podman_child_environment(sandbox, &image.environment),
+                launch_authentication,
+            })?;
+        // Fence delayed stop/die events from the previous workload run, as
+        // the in-place start does.
+        let previous = self.client.inspect_container(workload_id).await?;
+        self.lifecycle_event_fences
+            .record_previous_exit(sandbox_id, previous.state.finished_at.as_deref());
+        self.client.verify_isolation_fence(workload_id).await?;
+
+        let supervisor = crate::isolation::supervisor_name(sandbox_id);
+        let gone = |result: Result<(), PodmanApiError>| match result {
+            Ok(()) | Err(PodmanApiError::NotFound(_)) => Ok(()),
+            Err(error) => Err(ComputeDriverError::from(error)),
+        };
+        gone(
+            self.client
+                .stop_container(&supervisor, self.config.stop_timeout_secs)
+                .await,
+        )?;
+        gone(
+            self.client
+                .remove_container_preserving_volumes(&supervisor)
+                .await,
+        )?;
+        // Only a supervisor mounts these secrets and none exists now, so the
+        // new one gets the operator's current proxy credential and gateway CA.
+        create_sandbox_proxy_auth_secret(&self.client, &self.config, sandbox).await?;
+        if let Some(names) = &tls_secrets {
+            create_tls_secrets(&self.client, &self.config, names).await?;
+        }
+        self.client
+            .copy_to_container(
+                workload_id,
+                crate::isolation::CHANNEL_ROOT,
+                archives.channel,
+            )
+            .await?;
+        if let Some(control) = archives.control {
+            self.client
+                .copy_to_container(workload_id, crate::isolation::CONTROL_ROOT, control)
+                .await?;
+        }
+        let supervisor = self
+            .client
+            .create_typed_container(&specs.supervisor)
+            .await?;
+        self.client
+            .copy_to_container(&supervisor, "/", archives.supervisor)
+            .await?;
+        self.client.start_container(workload_id).await?;
+        if let Err(error) = self.client.start_container(&supervisor).await {
+            let _ = self.client.stop_container(workload_id, 0).await;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Start a previously stopped sandbox container.
     #[tracing::instrument(
         name = "podman.start_sandbox",
@@ -2042,6 +2377,12 @@ impl PodmanComputeDriver {
         let launch_authentication = (!encoded_authentication.is_empty())
             .then(|| decode_launch_authentication(encoded_authentication))
             .transpose()?;
+        let provider_launch = match &launch_authentication {
+            Some(authentication) => self
+                .provider_launch_spiffe_id(sandbox_id, generation.as_str(), authentication)?
+                .map(|launch_spiffe_id| (authentication, launch_spiffe_id)),
+            None => None,
+        };
         let container = self
             .find_container(sandbox_id)
             .await?
@@ -2083,6 +2424,33 @@ impl PodmanComputeDriver {
             self.client.stop_container(&container.id, 0).await?;
             self.wait_for_container_stopped(sandbox_id, &container.id)
                 .await?;
+        }
+        // A bundle that names a provider launch needs a supervisor labeled for
+        // it. The launch SPIFFE ID changes with the runtime generation, and a
+        // retry repeats it, so this converges on whatever an earlier attempt
+        // left behind.
+        let mut recreate_if_start_fails = None;
+        if let Some((authentication, launch_spiffe_id)) = provider_launch {
+            match self
+                .launch_supervisor(sandbox_id, launch_spiffe_id, !workload_running)
+                .await?
+            {
+                LaunchSupervisor::Running => {}
+                LaunchSupervisor::Stopped => recreate_if_start_fails = provider_launch,
+                LaunchSupervisor::Create => {
+                    let result = self
+                        .create_supervisor_for_launch(
+                            sandbox_id,
+                            &container.id,
+                            durable_sandbox,
+                            generation.as_str(),
+                            authentication,
+                            launch_spiffe_id,
+                        )
+                        .await;
+                    return span_status.finish(result);
+                }
+            }
         }
         // A user-driven start of a stopped sandbox mints fresh launch
         // credentials. When the trusted supervisor predates the gateway's
@@ -2197,6 +2565,21 @@ impl PodmanComputeDriver {
             Ok(())
         }
         .await;
+        let result = match (result, recreate_if_start_fails) {
+            (Err(error), Some((authentication, launch_spiffe_id))) => {
+                warn!(%sandbox_id, %error, "Could not restart the stopped Podman supervisor; creating it again");
+                self.create_supervisor_for_launch(
+                    sandbox_id,
+                    &container_id,
+                    durable_sandbox,
+                    generation.as_str(),
+                    authentication,
+                    launch_spiffe_id,
+                )
+                .await
+            }
+            (result, _) => result,
+        };
         span_status.finish(result)
     }
 
@@ -2455,6 +2838,7 @@ impl PodmanComputeDriver {
                 (refresh_inventory.clone(), allow_all_default_gpu)
             }),
             lifecycle_event_fences: LifecycleEventFences::default(),
+            provider_workload_identity: false,
             network_trust: None,
             network_trust_staging: None,
         }
@@ -2984,6 +3368,340 @@ mod tests {
             message.contains("openshell-supervisor-rollback-"),
             "error must name the orphaned rollback container: {message}"
         );
+    }
+
+    /// A driver that qualified for verified provider workload identity.
+    fn provider_identity_driver(socket_path: PathBuf) -> PodmanComputeDriver {
+        let mut driver = test_driver(socket_path);
+        driver.config.default_image = "app:test".into();
+        driver.config.provider_spiffe_workload_api_socket = Some("/run/spire/agent.sock".into());
+        driver.provider_workload_identity = true;
+        driver
+    }
+
+    const STABLE_SPIFFE_ID: &str = "spiffe://example.test/gateway/gateway-test/sandbox/sandbox-1";
+
+    /// The launch SPIFFE ID of `sandbox-1` for a runtime generation.
+    fn launch_spiffe_id(generation: &str) -> String {
+        format!("{STABLE_SPIFFE_ID}/launch/{generation}")
+    }
+
+    /// The `generation-1` launch bundle of `sandbox-1`, naming a launch.
+    fn provider_launch_authentication(launch_spiffe_id: &str) -> Vec<u8> {
+        let mut authentication = launch_authentication();
+        authentication.supervisor.provider_spiffe_id = Some(STABLE_SPIFFE_ID.into());
+        authentication.supervisor.provider_launch_spiffe_id = Some(launch_spiffe_id.into());
+        serde_json::to_vec(&authentication).unwrap()
+    }
+
+    /// An inspected supervisor with current destination trust.
+    fn supervisor(status: &str, launch_spiffe_id: Option<&str>) -> StubResponse {
+        let mut labels = serde_json::json!({
+            NETWORK_SUPERVISOR_TRUST_GENERATION_KEY: NETWORK_SUPERVISOR_TRUST_GENERATION_NONE,
+        });
+        if let Some(launch_spiffe_id) = launch_spiffe_id {
+            labels[LABEL_PROVIDER_LAUNCH_SPIFFE_ID] = launch_spiffe_id.into();
+        }
+        StubResponse::new(
+            StatusCode::OK,
+            serde_json::json!({
+                "Id": "sup-1",
+                "Name": "supervisor",
+                "State": {"Status": status, "Running": status == "running"},
+                "Config": {"Labels": labels},
+            })
+            .to_string(),
+        )
+    }
+
+    const STOPPED_WORKLOAD_LIST: &str =
+        r#"[{"Id":"ctr-1","State":"exited","Labels":{"openshell.ai/sandbox-id":"sandbox-1"}}]"#;
+    const STOPPED_WORKLOAD: &str = r#"{"Id":"ctr-1","Name":"sandbox","State":{"Status":"exited","Running":false,"FinishedAt":"2026-08-12T16:39:13Z"},"Config":{"Image":"sha256:sandbox"}}"#;
+
+    /// The requests of `create_supervisor_for_launch`. `secrets` is the
+    /// number of supervisor secrets the driver's settings make it write.
+    fn supervisor_creation_responses(launch_spiffe_id: &str, secrets: usize) -> Vec<StubResponse> {
+        let no_content = || StubResponse::new(StatusCode::NO_CONTENT, "");
+        let not_found = || StubResponse::new(StatusCode::NOT_FOUND, "");
+        let mut responses = vec![
+            // Everything that can fail without changing the pair.
+            StubResponse::new(StatusCode::OK, STOPPED_WORKLOAD), // the kept workload's image
+            image_response("sha256:sandbox"),
+            created_response("identity-reader"),
+            not_found(),                             // reserved hierarchy absent
+            not_found(),                             // optional passwd
+            not_found(),                             // optional group
+            no_content(),                            // remove stopped reader
+            StubResponse::new(StatusCode::OK, "{}"), // supervisor pull
+            image_response("sha256:supervisor"),
+            created_response("probe")
+                .with_json_field("/image", "sha256:supervisor")
+                .with_json_field("/user", "1234:1235")
+                .with_json_field("/command/1", "/spiffe-workload-api/agent.sock"),
+            no_content(),                                        // probe start
+            StubResponse::new(StatusCode::OK, "70"),             // probe sees the socket
+            no_content(),                                        // remove probe
+            not_found(),                                         // no token secret
+            StubResponse::new(StatusCode::OK, STOPPED_WORKLOAD), // event fence
+            fence_response(),
+            // The pair changes from here.
+            no_content(), // stop the supervisor under the canonical name
+            no_content(), // remove it
+        ];
+        responses.extend((0..secrets).map(|_| StubResponse::new(StatusCode::CREATED, "{}")));
+        responses.extend([
+            StubResponse::new(StatusCode::OK, "").with_archive_members(channel_archive_members()),
+            StubResponse::new(StatusCode::OK, "").with_archive_members(&["."]), // control volume
+            created_response("supervisor").with_json_field(
+                "/labels/openshell.ai~1provider-launch-spiffe-id",
+                launch_spiffe_id,
+            ),
+            StubResponse::new(StatusCode::OK, ""), // supervisor archive
+            no_content(),                          // workload start
+            no_content(),                          // supervisor start
+        ]);
+        responses
+    }
+
+    #[tokio::test]
+    async fn start_converges_on_a_supervisor_that_carries_the_launch() {
+        let launch = launch_spiffe_id("generation-1");
+        let authentication = provider_launch_authentication(&launch);
+        let previous = launch_spiffe_id("generation-0");
+        let ok = |body: &'static str| StubResponse::new(StatusCode::OK, body);
+        let not_found = || StubResponse::new(StatusCode::NOT_FOUND, "");
+        // The supervisor is inspected for the launch and again for `main`'s
+        // trust check before `main` restarts the pair in place.
+        let restart = |status: &'static str| {
+            vec![
+                supervisor(status, Some(&launch)),
+                supervisor(status, Some(&launch)),
+                ok(STOPPED_WORKLOAD),
+            ]
+        };
+        let cases: [(&str, Vec<StubResponse>, bool); 7] = [
+            ("no supervisor", vec![not_found()], true),
+            ("this launch, running", restart("running"), false),
+            ("this launch, stopped", restart("exited"), false),
+            (
+                "this launch, stopped, cannot start",
+                restart("exited")
+                    .into_iter()
+                    .chain([
+                        StubResponse::new(StatusCode::NO_CONTENT, ""), // supervisor stop
+                        supervisor("exited", Some(&launch)),
+                        not_found(), // no restart metadata
+                    ])
+                    .collect(),
+                true,
+            ),
+            (
+                "this launch, never started",
+                vec![supervisor("created", Some(&launch))],
+                true,
+            ),
+            (
+                "another launch",
+                vec![supervisor("running", Some(&previous))],
+                true,
+            ),
+            ("no launch", vec![supervisor("exited", None)], true),
+        ];
+        for (case, found, created) in cases {
+            let then = if created {
+                supervisor_creation_responses(&launch, 0)
+            } else {
+                restart_responses()
+            };
+            let (socket, requests, handle) = spawn_podman_stub(
+                "launch-converges",
+                std::iter::once(ok(STOPPED_WORKLOAD_LIST))
+                    .chain(found)
+                    .chain(then)
+                    .collect(),
+            );
+            provider_identity_driver(socket)
+                .start_sandbox(
+                    "sandbox-1",
+                    "generation-1",
+                    &authentication,
+                    Some(&plain_sandbox("sandbox-1", "demo")),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            handle.await.unwrap_or_else(|_| panic!("{case}: stub"));
+            let requests = requests.lock().unwrap();
+            let count = |needle: &str| {
+                requests
+                    .iter()
+                    .filter(|request| request.contains(needle))
+                    .count()
+            };
+            // The stub checks the probe and the new supervisor's label. A kept
+            // workload costs one pull, of the supervisor image, and three
+            // containers: the identity reader, the probe, and the supervisor.
+            assert_eq!(
+                (count("/containers/create"), count("/images/pull")),
+                if created { (3, 1) } else { (0, 0) },
+                "{case}: {requests:?}"
+            );
+            assert_eq!(
+                count("/rename") + count("/volumes/create") + count("/secrets/create"),
+                0,
+                "{case}: only the supervisor changes: {requests:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_start_repairs_a_replacement_that_failed_after_removing_the_supervisor() {
+        let launch = launch_spiffe_id("generation-1");
+        let authentication = provider_launch_authentication(&launch);
+        let durable = plain_sandbox("sandbox-1", "demo");
+        // Proxy credentials and a gateway CA: both reach a supervisor as secrets.
+        let auth_file = write_proxy_auth_file("launch-repair");
+        let ca_file = auth_file.with_extension("ca");
+        fs::write(&ca_file, "gateway CA").unwrap();
+        let driver = |socket| {
+            let mut driver = provider_identity_driver(socket);
+            driver.config.proxy_auth_file = Some(auth_file.to_string_lossy().into_owned());
+            driver.config.proxy_auth_allow_insecure = Some(true);
+            driver.config.guest_tls_ca = Some(ca_file.clone());
+            driver
+        };
+        let ok = |body: &'static str| StubResponse::new(StatusCode::OK, body);
+
+        // The supervisor of the previous launch is removed, then the create fails.
+        let mut failing = supervisor_creation_responses(&launch, 2);
+        failing.truncate(failing.len() - 4);
+        failing.push(StubResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "create failed",
+        ));
+        let (socket, requests, handle) = spawn_podman_stub(
+            "launch-repair-fails",
+            [
+                ok(STOPPED_WORKLOAD_LIST),
+                supervisor("running", Some(&launch_spiffe_id("generation-0"))),
+            ]
+            .into_iter()
+            .chain(failing)
+            .collect(),
+        );
+        driver(socket)
+            .start_sandbox("sandbox-1", "generation-1", &authentication, Some(&durable))
+            .await
+            .expect_err("supervisor create should fail");
+        handle.await.expect("stub should finish");
+        let requests = requests.lock().unwrap().clone();
+        let position = |needle: &str| {
+            requests
+                .iter()
+                .position(|request| request.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle} in {requests:?}"))
+        };
+        // The probe passes before the old supervisor goes, and the secrets
+        // only supervisors mount are rewritten once none exists.
+        let removed = position(&format!(
+            "DELETE {}",
+            api_path("/libpod/containers/openshell-supervisor-sandbox-1")
+        ));
+        assert!(position("/wait?condition=exited") < removed, "{requests:?}");
+        assert!(removed < position("/secrets/create"), "{requests:?}");
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.starts_with("DELETE") && request.contains("/secrets/")),
+            "no secret may be deleted: {requests:?}"
+        );
+
+        // No supervisor is left, so the retry creates one for the same launch.
+        let (socket, _requests, handle) = spawn_podman_stub(
+            "launch-repair-retries",
+            [
+                ok(STOPPED_WORKLOAD_LIST),
+                StubResponse::new(StatusCode::NOT_FOUND, ""),
+            ]
+            .into_iter()
+            .chain(supervisor_creation_responses(&launch, 2))
+            .collect(),
+        );
+        driver(socket)
+            .start_sandbox("sandbox-1", "generation-1", &authentication, Some(&durable))
+            .await
+            .expect("the retry should create the supervisor");
+        handle.await.expect("stub should finish");
+        let _ = fs::remove_file(auth_file);
+        let _ = fs::remove_file(ca_file);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_a_launch_bundle_that_is_not_this_sandbox_launch() {
+        let authentication = provider_launch_authentication(&launch_spiffe_id("generation-1"));
+        let offline = || provider_identity_driver(PathBuf::from("/nonexistent/podman.sock"));
+        for (sandbox_id, generation_id, launch) in [
+            ("sandbox-2", "generation-1", "generation-1"),
+            ("sandbox-1", "generation-2", "generation-1"),
+            ("sandbox-1", "generation-1", "generation-0"),
+        ] {
+            let authentication = provider_launch_authentication(&launch_spiffe_id(launch));
+            let error = offline()
+                .start_sandbox(sandbox_id, generation_id, &authentication, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ComputeDriverError::InvalidArgument(_)),
+                "{sandbox_id} {generation_id} {launch}: {error}"
+            );
+        }
+        // A driver that did not qualify never labels a supervisor.
+        let mut unqualified = offline();
+        unqualified.provider_workload_identity = false;
+        let error = unqualified
+            .start_sandbox("sandbox-1", "generation-1", &authentication, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ComputeDriverError::Precondition(_)),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_probe_qualifies_the_image_and_a_launch_needs_the_socket() {
+        let identity = openshell_isolation_interface::contract::ResolvedWorkloadIdentity::new(
+            1000,
+            1001,
+            vec![],
+            "image".into(),
+            "sha256:image".into(),
+        )
+        .unwrap();
+        // Driver startup probes as the engine's root; a launch probes as the
+        // workload's user and must see the socket.
+        for (exit, launch, passes) in [
+            ("70", false, true),
+            ("71", false, true),
+            ("2", false, false),
+            ("70", true, true),
+            ("71", true, false),
+        ] {
+            let user = if launch { "1000:1001" } else { "0:0" };
+            let (socket, _requests, handle) = spawn_podman_stub(
+                "provider-probe",
+                vec![
+                    created_response("probe").with_json_field("/user", user),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                    StubResponse::new(StatusCode::OK, exit),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                ],
+            );
+            let result = provider_identity_driver(socket)
+                .probe_provider_supervisor("supervisor:test", launch.then_some(&identity))
+                .await;
+            handle.await.expect("stub should finish");
+            assert_eq!(result.is_ok(), passes, "exit {exit}, launch {launch}");
+        }
     }
 
     #[test]

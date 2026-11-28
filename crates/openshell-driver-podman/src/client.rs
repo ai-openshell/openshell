@@ -612,6 +612,17 @@ impl PodmanClient {
         .await
     }
 
+    /// Wait for a started container to exit and return its exit status.
+    pub(crate) async fn wait_for_container_exit(&self, name: &str) -> Result<i32, PodmanApiError> {
+        validate_name(name)?;
+        self.request_json(
+            hyper::Method::POST,
+            &format!("/libpod/containers/{name}/wait?condition=exited"),
+            None,
+        )
+        .await
+    }
+
     /// Stop a container with a grace period in seconds.
     pub async fn stop_container(
         &self,

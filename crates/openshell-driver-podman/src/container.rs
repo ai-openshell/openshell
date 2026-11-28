@@ -41,7 +41,8 @@ fn is_selinux_enabled() -> bool {
 }
 
 pub use openshell_core::driver_utils::{
-    LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE,
+    LABEL_PROVIDER_LAUNCH_SPIFFE_ID, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE,
+    LABEL_SANDBOX_WORKSPACE,
 };
 
 /// Label applied to all managed containers.
@@ -1513,16 +1514,8 @@ fn build_base_spec(
                     options: opts,
                 });
             }
-            if let Some(path) = provider_spiffe_workload_api_socket_mount_source(config) {
-                // No SELinux relabel - the SPIRE agent socket is shared host
-                // infrastructure and must keep its existing SELinux context.
-                let ro = vec!["ro".into(), "rbind".into()];
-                m.push(Mount {
-                    kind: "bind".into(),
-                    source: path.display().to_string(),
-                    destination: PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR.into(),
-                    options: ro,
-                });
+            if let Some(mount) = provider_spiffe_workload_api_socket_mount(config) {
+                m.push(mount);
             }
             m.extend(user_mounts.mounts);
             m
@@ -1592,6 +1585,14 @@ pub struct IsolationSpecs {
 }
 
 impl IsolationSpecs {
+    /// Mark the supervisor with the launch SPIFFE ID from its launch bundle.
+    pub(crate) fn record_provider_launch(&mut self, launch_spiffe_id: &str) {
+        self.supervisor.labels.insert(
+            LABEL_PROVIDER_LAUNCH_SPIFFE_ID.into(),
+            launch_spiffe_id.into(),
+        );
+    }
+
     pub(crate) fn record_resource_identities(
         &mut self,
         identities: &BTreeMap<String, Value>,
@@ -1627,6 +1628,13 @@ pub fn build_isolation_specs(
     workload
         .labels
         .insert(crate::isolation::LABEL_ROLE.into(), "sandbox".into());
+    // Only a supervisor carries a launch SPIFFE ID, and only the one in its
+    // launch bundle. The empty value keeps an image or template label from
+    // passing the workload off as one; a template cannot set the supervisor's.
+    workload
+        .labels
+        .insert(LABEL_PROVIDER_LAUNCH_SPIFFE_ID.into(), String::new());
+    supervisor.labels.remove(LABEL_PROVIDER_LAUNCH_SPIFFE_ID);
     workload.env = BTreeMap::new();
     workload.unsetenv = input
         .image
@@ -1856,6 +1864,61 @@ fn provider_spiffe_workload_api_socket_mount_source(config: &PodmanComputeConfig
         .strip_prefix("unix:")
         .map_or(host_path.as_path(), Path::new);
     host_path.parent()
+}
+
+fn provider_spiffe_workload_api_socket_mount(config: &PodmanComputeConfig) -> Option<Mount> {
+    let source = provider_spiffe_workload_api_socket_mount_source(config)?;
+    // No SELinux relabel - the SPIRE agent socket is shared host
+    // infrastructure and must keep its existing SELinux context.
+    Some(Mount {
+        kind: "bind".into(),
+        source: source.display().to_string(),
+        destination: PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR.into(),
+        options: vec!["ro".into(), "rbind".into()],
+    })
+}
+
+/// A one-shot container that runs the supervisor image's probe subcommand
+/// against the Workload API socket, mounted as a supervisor's is. It runs as
+/// `identity` when given, as that workload's supervisor would, and otherwise
+/// as the engine's root user.
+pub fn provider_workload_identity_probe_spec(
+    config: &PodmanComputeConfig,
+    supervisor_image: &str,
+    identity: Option<&openshell_isolation_interface::contract::ResolvedWorkloadIdentity>,
+) -> Result<Value, ComputeDriverError> {
+    let (Some(socket), Some(mount)) = (
+        provider_spiffe_workload_api_socket_env_value(config),
+        provider_spiffe_workload_api_socket_mount(config),
+    ) else {
+        return Err(ComputeDriverError::Precondition(
+            "verified provider workload identity needs a Workload API Unix socket path".into(),
+        ));
+    };
+    let mut spec = serde_json::json!({
+        "name": format!("openshell-provider-probe-{}", uuid::Uuid::new_v4()),
+        "image": supervisor_image,
+        "entrypoint": ["/openshell-supervisor"],
+        "command": [openshell_core::driver_utils::PROVIDER_WORKLOAD_IDENTITY_PROBE, socket],
+        "mounts": [mount],
+        "user": "0:0",
+        "userns": {"nsmode": "host"},
+        "netns": {"nsmode": "none"},
+        "cap_drop": ["ALL"],
+        "no_new_privileges": true,
+        "read_only_filesystem": true,
+        "healthconfig": {"test": ["NONE"]},
+        "work_dir": "/",
+    });
+    if let Some(identity) = identity {
+        spec["user"] = format!("{}:{}", identity.uid, identity.gid).into();
+        spec["groups"] = identity
+            .supplementary_gids
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
+    Ok(spec)
 }
 
 fn hostadd_entries(config: &PodmanComputeConfig) -> Vec<String> {
@@ -4210,6 +4273,89 @@ mod tests {
                 && m["source"].as_str() == Some("/host")
                 && m["destination"].as_str() == Some(PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR)
         }));
+    }
+
+    #[test]
+    fn only_the_supervisor_carries_its_bundles_launch_spiffe_id() {
+        use openshell_core::proto::compute::v1::DriverSandboxSpec;
+        let mut sandbox = test_sandbox("launch-id", "launch-name");
+        sandbox.spec = Some(DriverSandboxSpec {
+            template: Some(DriverSandboxTemplate {
+                labels: std::iter::once((
+                    LABEL_PROVIDER_LAUNCH_SPIFFE_ID.to_string(),
+                    "spiffe://example.test/spoofed".to_string(),
+                ))
+                .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut config = test_config();
+        config.provider_spiffe_workload_api_socket = Some("/host/spire-agent.sock".into());
+        let identity = openshell_isolation_interface::contract::ResolvedWorkloadIdentity::new(
+            1000,
+            1001,
+            vec![2000],
+            "image".into(),
+            "sha256:image".into(),
+        )
+        .unwrap();
+        let mut specs = build_isolation_specs(IsolationSpecInput {
+            sandbox: &sandbox,
+            config: &config,
+            token_secret: None,
+            resolver_secret: "resolver",
+            gpu_devices: None,
+            image: &ResolvedPodmanImage::new("sha256:image"),
+            supervisor_bin: None,
+            tls_secrets: None,
+            network_trust: None,
+            identity: &identity,
+        })
+        .unwrap();
+        let launch =
+            |spec: &ContainerSpec| spec.labels.get(LABEL_PROVIDER_LAUNCH_SPIFFE_ID).cloned();
+        assert_eq!(launch(&specs.workload).as_deref(), Some(""));
+        assert_eq!(launch(&specs.supervisor), None);
+        specs.record_provider_launch("spiffe://example.test/launch");
+        assert_eq!(launch(&specs.workload).as_deref(), Some(""));
+        assert_eq!(
+            launch(&specs.supervisor).as_deref(),
+            Some("spiffe://example.test/launch")
+        );
+
+        // The probe sees the socket through the supervisor's own mount, as
+        // the supervisor's user.
+        let supervisor = serde_json::to_value(&specs.supervisor).unwrap();
+        let probe =
+            provider_workload_identity_probe_spec(&config, "sha256:supervisor", Some(&identity))
+                .unwrap();
+        let socket_mount = |spec: &Value| {
+            spec["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mount| {
+                    mount["destination"].as_str()
+                        == Some(PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR)
+                })
+                .cloned()
+        };
+        assert!(socket_mount(&probe).is_some());
+        assert_eq!(socket_mount(&probe), socket_mount(&supervisor));
+        for field in ["user", "groups", "userns"] {
+            assert_eq!(probe[field], supervisor[field], "{field}");
+        }
+        assert_eq!(
+            probe["command"],
+            serde_json::json!([
+                openshell_core::driver_utils::PROVIDER_WORKLOAD_IDENTITY_PROBE,
+                "/spiffe-workload-api/spire-agent.sock"
+            ])
+        );
+
+        config.provider_spiffe_workload_api_socket = Some("tcp:127.0.0.1:8081".into());
+        assert!(provider_workload_identity_probe_spec(&config, "sha256:supervisor", None).is_err());
     }
 
     #[test]

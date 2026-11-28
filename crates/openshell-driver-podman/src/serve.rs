@@ -160,9 +160,13 @@ async fn apply_configure(
     )?;
     config.allow_driver_config = admission.allow_driver_config;
     config.resource_admission = admission.resource_admission;
-    let driver = PodmanComputeDriver::new(config, network_trust)
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?;
+    let driver = PodmanComputeDriver::new(
+        config,
+        network_trust,
+        request.verified_provider_workload_identity == Some(true),
+    )
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
     Ok(ComputeDriverService::new(driver))
 }
 

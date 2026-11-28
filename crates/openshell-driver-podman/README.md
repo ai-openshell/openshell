@@ -100,6 +100,58 @@ binary extraction path. `supervisor_image` supplies the dynamically linked
 glibc `/openshell-supervisor` binary outside the workload. Image and request
 environment belong to agent children, never the supervisor process.
 
+## Verified provider workload identity
+
+The driver advertises `openshell.compute.provider-workload-identity` when all
+of these hold at startup:
+
+- The mode is selected. A launched driver needs
+  `verified_provider_workload_identity = true` in `Configure`. A standalone
+  driver receives no `Configure`, so its socket setting selects the mode.
+- `provider_spiffe_workload_api_socket` is an absolute Unix socket path.
+- Supervisors reach the gateway over HTTPS or numeric loopback HTTP.
+- The supervisor image answers the probe. The driver runs
+  `/openshell-supervisor provider-workload-identity-probe <socket>` in a
+  one-shot container with the socket's directory mounted as a supervisor
+  mounts it. Exit 70 (socket visible) and 71 (not visible) both show that the
+  image supports the mode. Any other exit withholds the capability.
+
+Whether a supervisor sees the socket depends on its workload's UID, GID, and
+groups. Create and supervisor replacement therefore run the same probe as that
+user and require exit 70.
+
+When a launch bundle carries provider identities, the driver checks that they
+belong to the sandbox and generation, then labels the supervisor container
+`openshell.ai/provider-launch-spiffe-id=<launch SPIFFE ID>`. The workload
+container carries the label with an empty value, so an image label cannot
+claim a launch. A template cannot set the label on either container.
+
+The launch SPIFFE ID ends in the runtime generation, so it changes when the
+gateway starts a new generation and stays the same across a gateway restart
+and a retry. Podman fixes labels at creation, so a start whose bundle names a
+launch acts on the supervisor it finds:
+
+| Supervisor | Start |
+|---|---|
+| Running, labeled for this launch | Restarts the pair in place, as a start without provider identity does. |
+| Stopped, labeled for this launch | The same. If that fails, creates a new supervisor. |
+| Missing, never started, or labeled for another launch or for none | Creates a new supervisor. |
+| Stopped pair whose supervisor holds stale destination trust | Creates a new supervisor. |
+
+To create one, the driver first does everything that can fail without
+changing the pair. It resolves the kept workload's pinned image and identity,
+pulls and pins the supervisor image, and runs the probe as the workload's
+user. It then stops and removes the supervisor under the canonical name, so a
+sandbox never has two. With no supervisor left to mount them, it rewrites the
+proxy-credential and gateway-CA secrets from the operator's current files,
+then creates and starts the new supervisor. The workload container keeps its
+volumes, devices, and runtime binary: the driver pulls no runtime image,
+extracts no binary, and selects no GPU.
+
+A failure after the removal leaves no supervisor, or one that the next start
+removes, so a retry with the same bundle finishes the job. The driver keeps no
+launch state outside Podman.
+
 ## OCI working directory
 
 OpenShell reads `WORKDIR` from the workload image. If it is unset, `/`, or
@@ -129,7 +181,10 @@ driver-owned volumes and secrets.
 Stop retains both containers, workspace, channel, and secrets. Start restores
 the consumed sandbox bootstrap from a copy in the supervisor's private
 filesystem, verifies the fence, and starts the same pair. A failed supervisor
-start stops the workload. Delete removes the companion first, then the workload,
+start stops the workload. A start for a new provider launch replaces the
+supervisor instead; see
+[Verified provider workload identity](#verified-provider-workload-identity).
+Delete removes the companion first, then the workload,
 channel, workspace, and driver-owned secrets. User-owned volumes are retained.
 Delete keeps a channel, control, or workspace volume whose
 `openshell.ai/sandbox-id` label is missing or names another sandbox, and logs a
@@ -176,4 +231,4 @@ The gateway passes the `[openshell.drivers.podman]` table on stdin and gateway m
 
 `serve` resolves the Podman socket from `OPENSHELL_PODMAN_SOCKET`, `socket_path`, or discovery, and pings it before it binds. The ping gets 20 seconds, so the gateway, which waits 30 seconds for a driver to start, receives the report instead of killing the driver. It exits 69 when Podman is not reachable and 78 when the table is invalid. Until `Configure` succeeds, `ComputeDriver` calls return `UNAVAILABLE` and the driver creates no networks, volumes, or secrets. `preflight` validates the table without contacting Podman.
 
-The gateway port and name, trusted runtime images, and OTLP settings come from `Configure`. Trusted runtime images from the gateway's environment take precedence over the table, as they did when the driver ran in process. The gateway supplies `gateway_port` and the CA, so the table rejects `gateway_port`, `guest_tls_ca` and the admission keys (`allow_driver_config`, `resource_admission`), which the gateway delivers in `Configure`. `grpc_endpoint` remains an optional override, and an `https://` endpoint needs the gateway CA.
+The gateway port and name, trusted runtime images, OTLP settings, and the selection of verified provider workload identity come from `Configure`. Trusted runtime images from the gateway's environment take precedence over the table, as they did when the driver ran in process. The gateway supplies `gateway_port` and the CA, so the table rejects `gateway_port`, `guest_tls_ca` and the admission keys (`allow_driver_config`, `resource_admission`), which the gateway delivers in `Configure`. `grpc_endpoint` remains an optional override, and an `https://` endpoint needs the gateway CA.
