@@ -30,15 +30,21 @@ use openshell_core::config::DEFAULT_STOP_TIMEOUT_SECS;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
     CONDITION_EXITED, CONDITION_RUNTIME_RESTART, CONDITION_WORKSPACE_VALIDATION_FAILED,
-    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME,
-    LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE, SANDBOX_RUNTIME_IMAGE_BINARY_PATH,
+    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_PROVIDER_LAUNCH_SPIFFE_ID, LABEL_SANDBOX_ID,
+    LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE,
+    PROVIDER_WORKLOAD_IDENTITY_PROBE, PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT,
+    PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE, SANDBOX_RUNTIME_IMAGE_BINARY_PATH,
     SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
     extract_first_tar_entry, supervisor_image_should_refresh, temp_extract_container_name,
-    validate_linux_elf_binary,
+    validate_linux_elf_binary, validate_provider_launch_identity,
 };
+use openshell_core::extension_protocol::{COMPUTE_PROVIDER_WORKLOAD_IDENTITY, capabilities_if};
 use openshell_core::gpu::{
     CdiGpuDefaultSelector, CdiGpuInventory, CdiGpuSelectionError, driver_gpu_requirements,
     effective_driver_gpu_count, validate_cdi_device_names, validate_cdi_gpu_device_request,
+};
+use openshell_core::grpc_client::{
+    token_grant_gateway_endpoint, validate_attested_token_grant_transport,
 };
 use openshell_core::progress::{
     PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX, PROGRESS_STEP_STARTING_SANDBOX,
@@ -105,8 +111,8 @@ const SUPERVISOR_HEALTH_INTERVAL_NS: i64 = 30_000_000_000;
 const SUPERVISOR_HEALTH_START_INTERVAL_NS: i64 = 250_000_000;
 const SUPERVISOR_HEALTH_TIMEOUT_NS: i64 = 2_000_000_000;
 const SUPERVISOR_HEALTH_START_PERIOD_NS: i64 = 60_000_000_000;
-const HOST_GATEWAY_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
-const HOST_GATEWAY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const STAGING_SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
+const STAGING_SUPERVISOR_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SANDBOX_BINARY_PATH: &str = "/.openshell/runtime/openshell-sandbox";
 const SUPERVISOR_IMAGE_CONTROL_BINARY_PATH: &str = "/openshell-supervisor";
@@ -281,6 +287,12 @@ pub struct DockerComputeConfig {
     /// Host UNIX socket projected into the supervisor for provider identity.
     pub provider_spiffe_workload_api_socket: Option<PathBuf>,
 
+    /// Whether the gateway selected verified provider workload identity. The
+    /// gateway supplies it through `Configure`; driver TOML cannot set it.
+    /// `None` for a standalone driver, whose socket setting selects the mode.
+    #[serde(skip)]
+    pub verified_provider_workload_identity: Option<bool>,
+
     /// `AppArmor` confinement requested for the workload container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_armor_profile: Option<AppArmorProfile>,
@@ -353,6 +365,7 @@ impl Default for DockerComputeConfig {
             proxy_ca_bundle: None,
             ipv6_egress: SupervisorIpv6EgressConfig::default(),
             provider_spiffe_workload_api_socket: None,
+            verified_provider_workload_identity: None,
             app_armor_profile: None,
         }
     }
@@ -364,6 +377,7 @@ pub(crate) struct DockerGuestTlsPaths {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct DockerDriverRuntimeConfig {
     allow_driver_config: bool,
     resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig,
@@ -391,6 +405,8 @@ struct DockerDriverRuntimeConfig {
     proxy_ca_bundle: Option<PathBuf>,
     ipv6_egress: SupervisorIpv6EgressConfig,
     provider_spiffe_workload_api_socket: Option<PathBuf>,
+    /// The mode is selected and this driver's supervisors qualify for it.
+    provider_workload_identity: bool,
     app_armor_profile: Option<AppArmorProfile>,
     /// Immutable gateway-normalized additional destination trust. This is
     /// deliberately separate from `DockerComputeConfig` and sandbox input.
@@ -420,6 +436,8 @@ struct DockerControlProcess {
     shutdown: Option<oneshot::Sender<()>>,
     intentional_shutdown: Arc<AtomicBool>,
     task: JoinHandle<()>,
+    /// Launch SPIFFE ID on the supervisor container's label, if any.
+    launch_spiffe_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1030,7 +1048,7 @@ impl DockerComputeDriver {
             )
         };
         let guest_tls = docker_guest_tls_paths(&docker_config)?;
-        let driver = Self {
+        let mut driver = Self {
             docker: Arc::new(docker),
             config: DockerDriverRuntimeConfig {
                 default_image: docker_config.default_image.clone(),
@@ -1065,6 +1083,7 @@ impl DockerComputeDriver {
                 provider_spiffe_workload_api_socket: docker_config
                     .provider_spiffe_workload_api_socket
                     .clone(),
+                provider_workload_identity: false,
                 app_armor_profile: docker_config.app_armor_profile.clone(),
                 network_trust,
             },
@@ -1079,6 +1098,13 @@ impl DockerComputeDriver {
             runtime_failures: Arc::new(Mutex::new(HashMap::new())),
             image_update_gates: Arc::new(image_update::Gates::default()),
         };
+
+        driver.config.provider_workload_identity = docker_offers_provider_workload_identity(
+            &driver.docker,
+            &driver.config,
+            docker_config.verified_provider_workload_identity,
+        )
+        .await;
 
         Box::pin(driver.reconcile_runtime_resources_at_startup())
             .await
@@ -1098,6 +1124,14 @@ impl DockerComputeDriver {
     }
 
     fn capabilities(&self) -> GetCapabilitiesResponse {
+        let mut capabilities = capabilities_if(
+            openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION,
+            self.config.workspace_storage == workspace::Storage::Persistent,
+        );
+        capabilities.extend(capabilities_if(
+            COMPUTE_PROVIDER_WORKLOAD_IDENTITY,
+            self.config.provider_workload_identity,
+        ));
         GetCapabilitiesResponse {
             resource_admission_policy: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: self.config.allow_driver_config,
@@ -1128,14 +1162,7 @@ impl DockerComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/docker",
                 openshell_core::VERSION,
-                if self.config.workspace_storage == workspace::Storage::Persistent {
-                    vec![
-                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
-                            .to_string(),
-                    ]
-                } else {
-                    Vec::new()
-                },
+                capabilities,
             )),
         }
     }
@@ -1214,7 +1241,9 @@ impl DockerComputeDriver {
         Ok(())
     }
 
-    fn validate_sandbox_auth(sandbox: &DriverSandbox) -> Result<(), Status> {
+    fn validate_sandbox_auth(
+        sandbox: &DriverSandbox,
+    ) -> Result<openshell_core::jwt::SandboxLaunchAuthentication, Status> {
         let authentication = sandbox
             .spec
             .as_ref()
@@ -1224,7 +1253,7 @@ impl DockerComputeDriver {
                     "docker sandboxes require launch-scoped gateway authentication",
                 )
             })?;
-        decode_docker_launch_authentication(&authentication.launch_authentication).map(|_| ())
+        decode_docker_launch_authentication(&authentication.launch_authentication)
     }
 
     fn validate_gpu_request(
@@ -1627,7 +1656,15 @@ impl DockerComputeDriver {
     async fn create_sandbox_inner(&self, sandbox: &DriverSandbox) -> Result<(), Status> {
         self.verify_network_trust()?;
         let validated = Self::validated_sandbox(sandbox, &self.config)?;
-        Self::validate_sandbox_auth(sandbox)?;
+        Self::validate_sandbox_auth(sandbox).and_then(|authentication| {
+            // Create names its generation only in the launch bundle.
+            docker_provider_launch_spiffe_id(
+                &self.config,
+                &sandbox.id,
+                authentication.supervisor.runtime_generation.as_str(),
+                &authentication,
+            )
+        })?;
         self.validate_user_volume_mounts_available(&validated.driver_config, &sandbox.workspace)
             .await?;
         let _ = self
@@ -2114,6 +2151,19 @@ impl DockerComputeDriver {
         let process = self.control_processes.lock().await.remove(sandbox_id);
         if let Some(process) = process {
             stop_docker_control_process(process).await;
+        }
+    }
+
+    /// Stop the sandbox's supervisor unless it carries `launch_spiffe_id`.
+    async fn stop_control_process_of_other_launch(&self, sandbox_id: &str, launch_spiffe_id: &str) {
+        let carries_launch = self
+            .control_processes
+            .lock()
+            .await
+            .get(sandbox_id)
+            .is_some_and(|process| process.launch_spiffe_id.as_deref() == Some(launch_spiffe_id));
+        if !carries_launch {
+            self.stop_control_process(sandbox_id).await;
         }
     }
 
@@ -2648,6 +2698,17 @@ impl DockerComputeDriver {
             .as_ref()
             .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
             .map_or(sandbox_id, String::as_str);
+        // Check the provider identities before this start changes anything.
+        // A bundle that does not decode is rejected below, where it is used.
+        let launch_spiffe_id = match decode_docker_launch_authentication(launch_authentication) {
+            Ok(authentication) => docker_provider_launch_spiffe_id(
+                &self.config,
+                resolved_sandbox_id,
+                generation.as_str(),
+                &authentication,
+            )?,
+            Err(_) => None,
+        };
         // No destination-trust gating here: the trusted supervisor container
         // is re-created from the gateway's current configuration on every
         // start (see `ensure_control_process_for_container`), so stop/start
@@ -2697,6 +2758,12 @@ impl DockerComputeDriver {
                 launch_authentication,
             )
             .await?;
+        }
+        // A supervisor that outlived the stopped workload carries an older
+        // launch. Stop it, so the supervisor created below carries this one.
+        if let Some(launch_spiffe_id) = &launch_spiffe_id {
+            self.stop_control_process_of_other_launch(resolved_sandbox_id, launch_spiffe_id)
+                .await;
         }
         image_update::validate_committed_boundary(&self.config, resolved_sandbox_id)?;
         let Some(runtime_descriptor) =
@@ -4852,6 +4919,27 @@ fn decode_docker_launch_authentication(
     Ok(authentication)
 }
 
+/// Return the launch SPIFFE ID that the supervisor for this launch bundle
+/// carries. A bundle without provider identities names no launch.
+fn docker_provider_launch_spiffe_id(
+    config: &DockerDriverRuntimeConfig,
+    sandbox_id: &str,
+    generation_id: &str,
+    authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
+) -> Result<Option<String>, Status> {
+    let supervisor = &authentication.supervisor;
+    if supervisor.provider_spiffe_id.is_none() && supervisor.provider_launch_spiffe_id.is_none() {
+        return Ok(None);
+    }
+    if !config.provider_workload_identity {
+        return Err(Status::failed_precondition(
+            "Docker does not offer verified provider workload identity",
+        ));
+    }
+    validate_provider_launch_identity(sandbox_id, generation_id, authentication)?;
+    Ok(supervisor.provider_launch_spiffe_id.clone())
+}
+
 fn gateway_verification_keys(
     keys: &[openshell_core::jwt::SessionVerificationKey],
 ) -> Result<Vec<GatewayVerificationKey>, Status> {
@@ -4999,10 +5087,12 @@ async fn prepare_docker_boundary_files(
     Ok(())
 }
 
+/// Build the supervisor's bundle. Also return the launch SPIFFE ID in its
+/// authentication, which is the launch the supervisor container must carry.
 async fn docker_supervisor_bundle_archive(
     sandbox: &DriverSandbox,
     config: &DockerDriverRuntimeConfig,
-) -> Result<Vec<u8>, Status> {
+) -> Result<(Vec<u8>, Option<String>), Status> {
     let directory = docker_boundary_state_dir(sandbox, config)?;
     let runtime_descriptor = tokio::fs::read(directory.join(RUNTIME_DESCRIPTOR_FILE))
         .await
@@ -5017,6 +5107,11 @@ async fn docker_supervisor_bundle_archive(
             "Docker supervisor requires launch authentication",
         ));
     }
+    // A bundle that does not parse names no launch. The supervisor rejects it.
+    let launch_spiffe_id =
+        serde_json::from_slice::<openshell_core::jwt::SupervisorAuthBundle>(&auth_bundle)
+            .ok()
+            .and_then(|authentication| authentication.provider_launch_spiffe_id);
     let mut archive = tar::Builder::new(Vec::new());
     append_docker_archive_file(
         &mut archive,
@@ -5076,9 +5171,10 @@ async fn docker_supervisor_bundle_archive(
         )?;
     }
     append_docker_proxy_ca_bundle(&mut archive, config.proxy_ca_bundle.as_deref())?;
-    archive
+    let archive = archive
         .into_inner()
-        .map_err(|error| Status::internal(format!("finish Docker supervisor archive: {error}")))
+        .map_err(|error| Status::internal(format!("finish Docker supervisor archive: {error}")))?;
+    Ok((archive, launch_spiffe_id))
 }
 
 fn append_docker_proxy_ca_bundle(
@@ -5401,6 +5497,24 @@ fn docker_auxiliary_container_labels(
     ])
 }
 
+/// Labels of a sandbox's supervisor container. The driver sets all of them.
+/// The launch SPIFFE ID is the one in the supervisor's launch bundle.
+fn docker_supervisor_labels(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+    launch_spiffe_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut labels =
+        docker_auxiliary_container_labels(sandbox, config, LABEL_ISOLATION_ROLE_SUPERVISOR);
+    if let Some(launch_spiffe_id) = launch_spiffe_id {
+        labels.insert(
+            LABEL_PROVIDER_LAUNCH_SPIFFE_ID.to_string(),
+            launch_spiffe_id.to_string(),
+        );
+    }
+    labels
+}
+
 fn docker_supervisor_healthcheck() -> HealthConfig {
     HealthConfig {
         test: Some(vec![
@@ -5658,21 +5772,10 @@ async fn spawn_docker_control_process(
             openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET
         ));
     }
-    let supervisor_archive = docker_supervisor_bundle_archive(sandbox, config).await?;
+    let (supervisor_archive, launch_spiffe_id) =
+        docker_supervisor_bundle_archive(sandbox, config).await?;
     stage_docker_supervisor_bundle(docker, sandbox, config, supervisor_archive).await?;
-    let labels = HashMap::from([
-        (LABEL_MANAGED_BY.to_string(), "openshell".to_string()),
-        (LABEL_SANDBOX_ID.to_string(), sandbox.id.clone()),
-        (LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone()),
-        (
-            LABEL_SANDBOX_NAMESPACE.to_string(),
-            config.sandbox_namespace.clone(),
-        ),
-        (
-            LABEL_ISOLATION_ROLE.to_string(),
-            LABEL_ISOLATION_ROLE_SUPERVISOR.to_string(),
-        ),
-    ]);
+    let labels = docker_supervisor_labels(sandbox, config, launch_spiffe_id.as_deref());
     let mut command = vec![
         "--backend-descriptor-file".to_string(),
         runtime_descriptor_path,
@@ -5734,16 +5837,7 @@ async fn spawn_docker_control_process(
         supervisor_mounts.push(docker_network_trust_supervisor_mount(bundle)?);
     }
     if let Some(socket) = config.provider_spiffe_workload_api_socket.as_ref() {
-        let parent = socket.parent().ok_or_else(|| {
-            Status::failed_precondition("provider SPIFFE socket has no parent directory")
-        })?;
-        supervisor_mounts.push(Mount {
-            target: Some(PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR.to_string()),
-            source: Some(parent.display().to_string()),
-            typ: Some(MountTypeEnum::BIND),
-            read_only: Some(true),
-            ..Default::default()
-        });
+        supervisor_mounts.push(docker_provider_spiffe_socket_mount(socket)?);
     }
     let create = ContainerCreateBody {
         image: Some(config.supervisor_image_id.clone()),
@@ -5864,6 +5958,7 @@ async fn spawn_docker_control_process(
         shutdown: Some(shutdown),
         intentional_shutdown,
         task,
+        launch_spiffe_id,
     };
     if let Err(error) = Box::pin(wait_for_docker_supervisor_ready(
         docker,
@@ -6449,6 +6544,9 @@ fn build_container_create_body_for_image(
         }]
     });
     let mut labels = template.labels.clone();
+    // Only a supervisor carries a launch. An empty create-time value also
+    // overrides the same key in a template or image label.
+    labels.insert(LABEL_PROVIDER_LAUNCH_SPIFFE_ID.to_string(), String::new());
     // Persistence is recorded in protected driver state, never inferred from
     // or published over caller-owned template labels.
     labels.insert(
@@ -7310,11 +7408,24 @@ fn validate_docker_host_gateway_ip(
 }
 
 fn docker_host_gateway_resolver_body(image: &str, namespace: &str) -> ContainerCreateBody {
+    let mut body = docker_staging_supervisor_body(image, namespace, vec!["--help".to_string()]);
+    if let Some(host) = body.host_config.as_mut() {
+        host.extra_hosts = Some(vec![format!("{HOST_OPEN_SHELL_INTERNAL}:host-gateway")]);
+    }
+    body
+}
+
+/// A confined supervisor command that mounts no sandbox resources.
+fn docker_staging_supervisor_body(
+    image: &str,
+    namespace: &str,
+    command: Vec<String>,
+) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image.to_string()),
         user: Some(format!("{SUPERVISOR_UID}:{SUPERVISOR_GID}")),
         entrypoint: Some(vec![SUPERVISOR_IMAGE_CONTROL_BINARY_PATH.to_string()]),
-        cmd: Some(vec!["--help".to_string()]),
+        cmd: Some(command),
         labels: Some(HashMap::from([
             (
                 LABEL_MANAGED_BY.to_string(),
@@ -7328,7 +7439,6 @@ fn docker_host_gateway_resolver_body(image: &str, namespace: &str) -> ContainerC
         ])),
         host_config: Some(HostConfig {
             network_mode: Some("none".to_string()),
-            extra_hosts: Some(vec![format!("{HOST_OPEN_SHELL_INTERNAL}:host-gateway")]),
             cap_drop: Some(vec!["ALL".to_string()]),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             readonly_rootfs: Some(true),
@@ -7381,7 +7491,7 @@ async fn resolve_docker_host_gateway(
     namespace: &str,
 ) -> CoreResult<IpAddr> {
     let name = format!("{}-host-gateway", temp_extract_container_name());
-    let result = tokio::time::timeout(HOST_GATEWAY_RESOLUTION_TIMEOUT, async {
+    let result = tokio::time::timeout(STAGING_SUPERVISOR_TIMEOUT, async {
         docker
             .create_container(
                 Some(
@@ -7424,7 +7534,7 @@ async fn resolve_docker_host_gateway(
 
     // Remove by the unique name even after a timed-out create request.
     let cleanup = tokio::time::timeout(
-        HOST_GATEWAY_CLEANUP_TIMEOUT,
+        STAGING_SUPERVISOR_CLEANUP_TIMEOUT,
         docker.remove_container(
             &name,
             Some(RemoveContainerOptionsBuilder::default().force(true).build()),
@@ -7451,6 +7561,106 @@ async fn resolve_docker_host_gateway(
     let ip = result?;
     cleanup?;
     Ok(ip)
+}
+
+/// Whether this driver offers verified provider workload identity. The mode
+/// must be selected, by the gateway or, for a standalone driver, by the socket
+/// setting. The driver's supervisors must then qualify for it.
+async fn docker_offers_provider_workload_identity(
+    docker: &Docker,
+    config: &DockerDriverRuntimeConfig,
+    gateway_selected: Option<bool>,
+) -> bool {
+    let socket_configured = config.provider_spiffe_workload_api_socket.is_some();
+    if !gateway_selected.unwrap_or(socket_configured) {
+        return false;
+    }
+    let qualified = match validate_docker_provider_grant_transport(config) {
+        Ok(()) => probe_docker_provider_workload_identity(docker, config).await,
+        Err(reason) => Err(reason),
+    };
+    if let Err(reason) = &qualified {
+        warn!(%reason, "Docker cannot offer verified provider workload identity");
+    }
+    qualified.is_ok()
+}
+
+/// Run the supervisor image's probe with the Workload API socket mounted as a
+/// supervisor gets it. An image that predates the mode exits with another status.
+async fn probe_docker_provider_workload_identity(
+    docker: &Docker,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<(), String> {
+    let socket = config
+        .provider_spiffe_workload_api_socket
+        .as_deref()
+        .ok_or("provider_spiffe_workload_api_socket is not configured")?;
+    let projected = openshell_core::driver_utils::projected_provider_spiffe_socket_path(socket)?;
+    let mount = docker_provider_spiffe_socket_mount(socket)
+        .map_err(|status| status.message().to_string())?;
+    let mut body = docker_staging_supervisor_body(
+        &config.supervisor_image_id,
+        &config.sandbox_namespace,
+        vec![PROVIDER_WORKLOAD_IDENTITY_PROBE.to_string(), projected],
+    );
+    if let Some(host) = body.host_config.as_mut() {
+        host.mounts = Some(vec![mount]);
+    }
+    let name = format!("{}-provider-identity", temp_extract_container_name());
+    let exit = tokio::time::timeout(STAGING_SUPERVISOR_TIMEOUT, async {
+        let options = CreateContainerOptionsBuilder::default()
+            .name(name.as_str())
+            .build();
+        docker.create_container(Some(options), body).await?;
+        docker.start_container(&name, None).await?;
+        let mut wait = docker.wait_container(
+            &name,
+            None::<bollard::query_parameters::WaitContainerOptions>,
+        );
+        wait.next().await.transpose()
+    })
+    .await;
+    // Remove by the unique name even after a timed-out create request.
+    // Startup reconciliation removes a staging container that stays behind.
+    let _ = tokio::time::timeout(
+        STAGING_SUPERVISOR_CLEANUP_TIMEOUT,
+        docker.remove_container(
+            &name,
+            Some(RemoveContainerOptionsBuilder::default().force(true).build()),
+        ),
+    )
+    .await;
+    let status = match exit {
+        Ok(Ok(Some(exit))) => exit.status_code,
+        // Bollard reports a nonzero exit status as an error.
+        Ok(Err(BollardError::DockerContainerWaitError { code, .. })) => code,
+        Ok(Ok(None)) => return Err("the supervisor's probe reported no exit status".to_string()),
+        Ok(Err(error)) => return Err(format!("run the supervisor's probe: {error}")),
+        Err(_) => return Err("the supervisor's probe timed out".to_string()),
+    };
+    if status == i64::from(PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT) {
+        Ok(())
+    } else if status == i64::from(PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE) {
+        Err("the supervisor cannot see the configured Workload API Unix socket".to_string())
+    } else {
+        Err(format!(
+            "supervisor image '{}' did not report verified Workload API socket support (exit {status}); select a matching supervisor image",
+            config.supervisor_image_id
+        ))
+    }
+}
+
+fn docker_provider_spiffe_socket_mount(socket: &Path) -> Result<Mount, Status> {
+    let parent = socket.parent().ok_or_else(|| {
+        Status::failed_precondition("provider SPIFFE socket has no parent directory")
+    })?;
+    Ok(Mount {
+        target: Some(PROVIDER_SPIFFE_WORKLOAD_API_SOCKET_MOUNT_DIR.to_string()),
+        source: Some(parent.display().to_string()),
+        typ: Some(MountTypeEnum::BIND),
+        read_only: Some(true),
+        ..Default::default()
+    })
 }
 
 fn docker_supervisor_networking(
@@ -7483,6 +7693,21 @@ fn docker_supervisor_networking(
         }
     }
     Ok((mode, endpoint))
+}
+
+/// A supervisor sends its workload assertions to the gateway only over HTTPS
+/// or plain HTTP to a literal loopback address.
+fn validate_docker_provider_grant_transport(
+    config: &DockerDriverRuntimeConfig,
+) -> Result<(), String> {
+    let (_, endpoint) =
+        docker_supervisor_networking(config).map_err(|status| status.message().to_string())?;
+    token_grant_gateway_endpoint(&endpoint)
+        .and_then(|endpoint| validate_attested_token_grant_transport(&endpoint))
+        .map_err(|_| {
+            "verified provider grants require a supervisor grpc_endpoint with HTTPS or HTTP to a literal loopback address"
+                .to_string()
+        })
 }
 
 pub(crate) fn docker_guest_tls_paths(

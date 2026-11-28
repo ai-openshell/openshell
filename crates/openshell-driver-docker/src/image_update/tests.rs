@@ -230,6 +230,11 @@ impl Fixture {
             .as_mut()
             .unwrap()
             .insert(REVISION_LABEL.into(), self.p().revision.to_string());
+        config
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(LABEL_PROVIDER_LAUNCH_SPIFFE_ID.into(), String::new());
         target.state.as_mut().unwrap().status = Some(ContainerStateStatusEnum::CREATED);
         target
     }
@@ -497,6 +502,8 @@ async fn image_replacement_keeps_native_and_volume_identity_and_publishes_new_ev
     assert_eq!(intent.sandbox_id, fixture.p().sandbox_id);
     assert_eq!(intent.target_container.as_deref(), Some("container-B"));
     assert_eq!(requests[8]["Image"], "sha256:corrected");
+    // An explicit empty value keeps the new image's label off the workload.
+    assert_eq!(requests[8]["Labels"][LABEL_PROVIDER_LAUNCH_SPIFFE_ID], "");
     assert!(
         !requests[8]["Env"]
             .as_array()
@@ -915,6 +922,99 @@ async fn stopped_start_repairs_interrupted_launch_rotation_before_staging() {
         repaired.resource_claims["docker.image_identity"],
         "sha256:corrected"
     );
+}
+
+#[tokio::test]
+async fn start_replaces_only_a_supervisor_of_another_launch() {
+    use crate::tests::test_verified_launch_authentication as launch;
+
+    enum Outcome {
+        Kept,
+        Replaced,
+        Rejected,
+    }
+    use Outcome::{Kept, Rejected, Replaced};
+    // The launch SPIFFE ID names the runtime generation: a retried start
+    // carries the same launch and a later start carries another.
+    let (first, second) = ("generation-1", "generation-2");
+    // (generation the supervisor carries, generation started, the bundle
+    // names this sandbox, outcome)
+    for (carried, started, bundle_names_this_sandbox, outcome) in [
+        (Some(first), first, true, Kept),
+        (Some(first), second, true, Replaced),
+        (None, second, true, Replaced),
+        (Some(first), second, false, Rejected),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.config.provider_workload_identity = true;
+        fixture
+            .call(fixture.apply_replies(), &fixture.request)
+            .await
+            .0
+            .unwrap();
+        let sandbox_id = fixture.p().sandbox_id.clone();
+        let (docker, server) = docker_api(fixture.start_replies(false)).await;
+        let mut driver = test_driver_with_config(fixture.config.clone());
+        driver.docker = Arc::new(docker);
+        // A supervisor that outlived its stopped workload.
+        let (shutdown, stopped) = oneshot::channel();
+        driver.control_processes.lock().await.insert(
+            sandbox_id.clone(),
+            DockerControlProcess {
+                shutdown: Some(shutdown),
+                intentional_shutdown: Arc::default(),
+                task: tokio::spawn(async move {
+                    let _ = stopped.await;
+                }),
+                launch_spiffe_id: carried.and_then(|carried| {
+                    launch(&sandbox_id, carried)
+                        .supervisor
+                        .provider_launch_spiffe_id
+                }),
+            },
+        );
+
+        let authentication = if bundle_names_this_sandbox {
+            launch(&sandbox_id, started)
+        } else {
+            launch("another-sandbox", started)
+        };
+        let error = Box::pin(driver.start_sandbox(
+            &sandbox_id,
+            &fixture.p().name,
+            started,
+            &serde_json::to_vec(&authentication).unwrap(),
+            None,
+        ))
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        let kept = driver
+            .control_processes
+            .lock()
+            .await
+            .contains_key(&sandbox_id);
+        if matches!(outcome, Rejected) {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(kept);
+            // The bundle was never saved, so no supervisor can carry its launch.
+            assert!(!fixture.directory.join(SUPERVISOR_AUTH_BUNDLE_FILE).exists());
+            continue;
+        }
+        // Deliberately omit the workspace-root staging input: reaching this
+        // gate proves the real Start path decided, without a fake workload.
+        assert!(error.message().contains("workspace for restart"), "{error}");
+        assert_eq!(kept, matches!(outcome, Kept));
+        // The supervisor that Start creates next is labeled from the saved bundle.
+        let mut sandbox = test_sandbox();
+        sandbox.id = sandbox_id;
+        let mut config = fixture.config.clone();
+        config.guest_tls = None;
+        let (_, label) = docker_supervisor_bundle_archive(&sandbox, &config)
+            .await
+            .unwrap();
+        assert_eq!(label, authentication.supervisor.provider_launch_spiffe_id);
+    }
 }
 
 #[tokio::test]

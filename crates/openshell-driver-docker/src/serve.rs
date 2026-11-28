@@ -157,13 +157,15 @@ async fn apply_configure(
     let network_trust = openshell_driver_sdk::load_network_trust(request.network_trust.as_ref())?;
     let admission =
         openshell_driver_sdk::admission_from_json(&request.resource_admission_policy_json)?;
-    let (config, bind_address) = driver_config(
+    let (mut config, bind_address) = driver_config(
         settings,
         &gateway,
         request.image_overrides.as_ref(),
         supervisor_otlp,
         &admission,
     )?;
+    config.verified_provider_workload_identity =
+        Some(request.verified_provider_workload_identity == Some(true));
     let driver = DockerComputeDriver::new(bind_address, log_level, &config, network_trust)
         .await
         .map_err(|error| Status::internal(error.to_string()))?;
