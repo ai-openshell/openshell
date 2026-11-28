@@ -58,9 +58,10 @@ struct EndpointRef<'a> {
 /// request-specific metadata) path selectors can match the same request.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
-    let endpoints = policy
-        .network_policies
-        .iter()
+    let mut rules = policy.network_policies.iter().collect::<Vec<_>>();
+    rules.sort_by_key(|(key, _)| *key);
+    let endpoints = rules
+        .into_iter()
         .flat_map(|(key, rule)| {
             let policy_name = if rule.name.is_empty() {
                 key.as_str()
@@ -881,6 +882,31 @@ mod tests {
         right.enforcement = NetworkEnforcementMode::Enforce as i32;
 
         assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
+    }
+
+    #[test]
+    fn conflicts_are_reported_in_policy_key_order() {
+        // Each map gets its own random hasher, so build a fresh one per pass.
+        for _ in 0..32 {
+            let mut zeta = endpoint("example.com", 443);
+            zeta.tls = NetworkTlsMode::Skip as i32;
+            let mut policy = SandboxPolicy::default();
+            for (key, endpoint) in [("zeta", zeta), ("alpha", endpoint("example.com", 443))] {
+                policy.network_policies.insert(
+                    key.to_string(),
+                    NetworkPolicyRule {
+                        name: key.to_string(),
+                        endpoints: vec![endpoint],
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let ambiguities = find_endpoint_ambiguities(&policy);
+            assert_eq!(ambiguities.len(), 1);
+            assert_eq!(ambiguities[0].left_policy, "alpha");
+            assert_eq!(ambiguities[0].right_policy, "zeta");
+        }
     }
 
     #[test]
