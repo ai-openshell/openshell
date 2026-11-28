@@ -264,6 +264,8 @@ impl SandboxSessionJwtAuthority {
                 gateway_expires_at: pair.gateway.expires_at,
                 sandbox_token: pair.sandbox.token,
                 sandbox_expires_at: pair.sandbox.expires_at,
+                provider_spiffe_id: None,
+                provider_launch_spiffe_id: None,
                 ssh_host_private_key: None,
                 traces_otlp_headers: None,
                 ocsf_otlp_headers: None,
@@ -616,6 +618,9 @@ mod tests {
         let first = authority
             .mint_persisted_launch("sandbox-a", &identity)
             .unwrap();
+        // The session authority leaves the provider identities unset.
+        assert!(first.supervisor.provider_spiffe_id.is_none());
+        assert!(first.supervisor.provider_launch_spiffe_id.is_none());
         let mut annotations = std::collections::HashMap::new();
         identity.write(&mut annotations);
         let mut reloaded =
