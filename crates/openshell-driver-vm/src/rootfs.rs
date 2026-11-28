@@ -40,7 +40,20 @@ pub const fn sandbox_guest_init_path() -> &'static str {
 ///
 /// Including this in the image-cache key makes local, uncommitted guest-sandbox
 /// changes invalidate the cache even when the `OpenShell` version is unchanged.
+/// build.rs hashes the same bytes the crate embeds, once per build: every
+/// sandbox launch resolves its root disk in a fresh preparation worker
+/// process, which hashed the embedded blobs again each time.
 pub fn sandbox_guest_runtime_identity() -> String {
+    GUEST_RUNTIME_IDENTITY.to_string()
+}
+
+const GUEST_RUNTIME_IDENTITY: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/guest-runtime-identity"));
+
+/// The identity hashed from the embedded bytes at run time, as it was
+/// before build.rs computed it; the tests hold the two equal.
+#[cfg(test)]
+fn sandbox_guest_runtime_identity_of_embedded_bytes() -> String {
     let mut hasher = Sha256::new();
     hasher.update(SANDBOX);
     hasher.update(VM_INIT);
@@ -1301,6 +1314,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn guest_runtime_identity_built_once_matches_the_embedded_bytes() {
+        let identity = sandbox_guest_runtime_identity();
+        assert_eq!(identity.len(), 64, "{identity}");
+        assert!(identity.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(identity, sandbox_guest_runtime_identity_of_embedded_bytes());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
