@@ -411,6 +411,14 @@ mod tests {
                 "openshell.v1.GetSandboxProviderEnvironmentResponse",
                 "environment",
             ),
+            (
+                "openshell.v1.GetSandboxProviderAccessTokenRequest",
+                "jwt_svid",
+            ),
+            (
+                "openshell.v1.GetSandboxProviderAccessTokenRequest",
+                "launch_jwt_svid",
+            ),
         ] {
             let message = codec.message_descriptor(message_name).unwrap();
             let field = message.get_field_by_name(field_name).unwrap();

@@ -16,6 +16,7 @@ use openshell_core::jwt::{
 };
 use openshell_core::sandbox_env::OtlpProtocol;
 use openshell_isolation_interface::contract::BackendDescriptor;
+use openshell_supervisor_network::run::{ProviderIdentitySource, ProviderWorkloadIdentity};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -497,8 +498,54 @@ fn validate_main_exit_marker(marker: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Exit status of `provider-workload-identity-probe <socket>`.
+fn provider_workload_identity_probe(args: &[String]) -> Result<i32> {
+    use openshell_core::driver_utils::{
+        PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT, PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE,
+        provider_spiffe_socket_visible,
+    };
+
+    match args {
+        [socket] => Ok(if provider_spiffe_socket_visible(Path::new(socket)) {
+            PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT
+        } else {
+            PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE
+        }),
+        _ => Err(miette::miette!(
+            "provider workload identity probe accepts one socket path"
+        )),
+    }
+}
+
+/// Dedicated provider identity mode selected by the launch bundle.
+fn provider_identity_source(
+    auth_bundle: &SupervisorAuthBundle,
+    workload_api_socket: Option<PathBuf>,
+) -> Result<ProviderIdentitySource> {
+    Ok(match &auth_bundle.provider_spiffe_id {
+        Some(spiffe_id) => {
+            let launch_spiffe_id = auth_bundle
+                .provider_launch_spiffe_id
+                .clone()
+                .ok_or_else(|| miette::miette!("missing provider launch SPIFFE ID"))?;
+            ProviderIdentitySource::Gateway(Some(ProviderWorkloadIdentity {
+                workload_api_socket,
+                spiffe_id: spiffe_id.clone(),
+                launch_spiffe_id,
+                launch_audience: auth_bundle.runtime_generation.provider_spiffe_audience(),
+            }))
+        }
+        None => ProviderIdentitySource::WorkloadApi(workload_api_socket),
+    })
+}
+
 fn main() -> Result<()> {
+    use openshell_core::driver_utils::PROVIDER_WORKLOAD_IDENTITY_PROBE;
+
     let raw_args = std::env::args().collect::<Vec<_>>();
+    if raw_args.get(1).map(String::as_str) == Some(PROVIDER_WORKLOAD_IDENTITY_PROBE) {
+        std::process::exit(provider_workload_identity_probe(&raw_args[2..])?);
+    }
     if raw_args.get(1).map(String::as_str) == Some(DEBUG_RPC_SUBCOMMAND) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -698,6 +745,13 @@ fn main() -> Result<()> {
                     .map(openshell_supervisor::app_listener::Config::bind)
                     .transpose()?
                     .map(openshell_supervisor::app_listener::BoundListener::start);
+                let workload_api_socket = std::env::var_os(
+                    openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
+                )
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+                let provider_identity =
+                    provider_identity_source(&auth_bundle, workload_api_socket)?;
                 let config = openshell_supervisor::SandboxInstanceConfig {
                     app_router: app_host
                         .as_ref()
@@ -734,14 +788,7 @@ fn main() -> Result<()> {
                         args.attach_request_timeout_seconds,
                     ),
                     trace_context: openshell_supervisor::trace_context_from_environment(),
-                    provider_identity:
-                        openshell_supervisor_network::run::ProviderIdentitySource::WorkloadApi(
-                            std::env::var_os(
-                                openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
-                            )
-                            .filter(|path| !path.is_empty())
-                            .map(PathBuf::from),
-                        ),
+                    provider_identity,
                     proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles::from_environment(),
                     takeover: None,
                     supervisor_recovery_timeout_secs: None,
@@ -1260,8 +1307,7 @@ mod tests {
             .await;
     }
 
-    #[test]
-    fn each_export_takes_its_own_settings_from_the_launch_bundle() {
+    fn launch_bundle() -> SupervisorAuthBundle {
         use openshell_core::jwt::{
             CredentialEpoch, SecretJwt, SecretOtlpHeaders, SessionRotation, SupervisorAuthBundle,
         };
@@ -1271,7 +1317,7 @@ mod tests {
             ca_pem: Some(ca.to_string()),
             ..OtlpTlsMaterial::default()
         };
-        let bundle = SupervisorAuthBundle {
+        SupervisorAuthBundle {
             session_id: openshell_core::SandboxSessionId::new(),
             runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                 "generation-1",
@@ -1293,7 +1339,60 @@ mod tests {
             traces_otlp_tls: Some(1),
             ocsf_otlp_tls: Some(0),
             agent_otlp_tls: None,
+        }
+    }
+
+    #[test]
+    fn launch_bundle_selects_the_provider_identity_source() {
+        let socket = Some(PathBuf::from("/spiffe-workload-api/agent.sock"));
+        let spiffe_id = "spiffe://example.org/gateway/gw1/sandbox/sb1";
+        let launch_spiffe_id = format!("{spiffe_id}/launch/l1");
+
+        let source = provider_identity_source(&launch_bundle(), socket.clone()).unwrap();
+        assert!(matches!(source, ProviderIdentitySource::WorkloadApi(path) if path == socket));
+
+        let bundle = SupervisorAuthBundle {
+            provider_spiffe_id: Some(spiffe_id.to_owned()),
+            provider_launch_spiffe_id: Some(launch_spiffe_id.clone()),
+            ..launch_bundle()
         };
+        let ProviderIdentitySource::Gateway(Some(identity)) =
+            provider_identity_source(&bundle, socket.clone()).unwrap()
+        else {
+            panic!("both provider IDs select the gateway mode");
+        };
+        assert_eq!(identity.workload_api_socket, socket);
+        assert_eq!(identity.spiffe_id, spiffe_id);
+        assert_eq!(identity.launch_spiffe_id, launch_spiffe_id);
+        assert_eq!(
+            identity.launch_audience,
+            "urn:openshell:provider-grants:launch:generation-1"
+        );
+
+        let bundle = SupervisorAuthBundle {
+            provider_launch_spiffe_id: None,
+            ..bundle
+        };
+        assert!(provider_identity_source(&bundle, socket).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_workload_identity_probe_reports_socket_visibility() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let probe = |path: PathBuf| {
+            provider_workload_identity_probe(&[path.into_os_string().into_string().unwrap()])
+        };
+        assert_eq!(probe(socket).unwrap(), 70);
+        assert_eq!(probe(directory.path().join("missing.sock")).unwrap(), 71);
+        assert!(provider_workload_identity_probe(&[]).is_err());
+    }
+
+    #[test]
+    fn each_export_takes_its_own_settings_from_the_launch_bundle() {
+        let bundle = launch_bundle();
 
         let summary = |settings: ExportSettings<'_>| {
             (

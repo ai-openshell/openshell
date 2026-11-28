@@ -267,6 +267,42 @@ pub fn effective_token_type(token_type: &str) -> &str {
     }
 }
 
+/// The supervisor requests this JWT-SVID audience and the gateway verifies the
+/// same value, so both sides must derive it here.
+pub fn effective_jwt_svid_audience(token_endpoint: &str, jwt_svid_audience: &str) -> String {
+    if jwt_svid_audience.trim().is_empty() {
+        derive_issuer_from_token_endpoint(token_endpoint)
+    } else {
+        jwt_svid_audience.to_string()
+    }
+}
+
+/// Derive the issuer/realm URL from a token endpoint URL.
+///
+/// For Keycloak token endpoints like:
+///   `https://auth.example.com/realms/openshell/protocol/openid-connect/token`
+/// Returns:
+///   `https://auth.example.com/realms/openshell`
+///
+/// This is used as the JWT-SVID audience claim when authenticating to the
+/// authorization server via JWT client assertion (RFC 7523).
+fn derive_issuer_from_token_endpoint(token_endpoint: &str) -> String {
+    // For Keycloak, strip everything after /realms/{realm-name}
+    if let Some(realms_idx) = token_endpoint.find("/realms/") {
+        // Find the next path segment after the realm name
+        let after_realms = &token_endpoint[realms_idx + "/realms/".len()..];
+        if let Some(slash_idx) = after_realms.find('/') {
+            // Return everything up to (but not including) the next slash
+            let realm_end = realms_idx + "/realms/".len() + slash_idx;
+            return token_endpoint[..realm_end].to_string();
+        }
+    }
+
+    // Fallback: if we can't parse it, use the full token endpoint
+    // This works for some OAuth2 servers that accept the token endpoint as aud
+    token_endpoint.to_string()
+}
+
 /// Cache lifetime for a granted access token.
 ///
 /// A configured override is used exactly, including zero to disable caching.
@@ -985,6 +1021,65 @@ mod tests {
         assert!(!request.form.contains_key("audience"));
         assert!(!request.form.contains_key("scope"));
         assert_eq!(request.request_id, None);
+    }
+
+    #[test]
+    fn jwt_svid_audience_is_the_configured_value_or_the_derived_issuer() {
+        const OPENSHELL_REALM: &str =
+            "https://auth.example.com/realms/openshell/protocol/openid-connect/token";
+        const SHORT_REALM: &str = "https://kc.example/realms/a/protocol/openid-connect/token";
+
+        for (case, token_endpoint, issuer) in [
+            (
+                "keycloak realm",
+                OPENSHELL_REALM,
+                "https://auth.example.com/realms/openshell",
+            ),
+            (
+                "another keycloak realm",
+                "https://auth.example.com/realms/production/protocol/openid-connect/token",
+                "https://auth.example.com/realms/production",
+            ),
+            // Fallback: returns the full token endpoint
+            (
+                "non-keycloak fallback",
+                "https://oauth.example.com/token",
+                "https://oauth.example.com/token",
+            ),
+        ] {
+            assert_eq!(
+                derive_issuer_from_token_endpoint(token_endpoint),
+                issuer,
+                "{case}"
+            );
+        }
+
+        for (case, token_endpoint, configured, audience) in [
+            (
+                "explicit override",
+                OPENSHELL_REALM,
+                "spiffe://custom-audience",
+                "spiffe://custom-audience",
+            ),
+            (
+                "empty value",
+                SHORT_REALM,
+                "",
+                "https://kc.example/realms/a",
+            ),
+            (
+                "blank value",
+                SHORT_REALM,
+                "  ",
+                "https://kc.example/realms/a",
+            ),
+        ] {
+            assert_eq!(
+                effective_jwt_svid_audience(token_endpoint, configured),
+                audience,
+                "{case}"
+            );
+        }
     }
 
     #[test]

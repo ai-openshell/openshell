@@ -32,33 +32,38 @@
 //! Each sandbox instance selects one resolver when its networking starts, from
 //! its [`ProviderIdentitySource`]. A token is never served to another sandbox.
 //!
-//! A dedicated supervisor uses a [`SpiffeTokenGrantResolver`], which presents
-//! the supervisor's own identity from a SPIFFE Workload API socket and owns
-//! the instance's token cache and HTTP client. Without a socket, its grants
-//! fail closed with a configuration failure. A shared supervisor uses a
-//! [`GatewayTokenGrantResolver`], which requests only the final provider access
-//! token from the gateway; the gateway owns SPIRE acquisition, exchange, and
-//! caching.
+//! A dedicated supervisor can use a [`SpiffeTokenGrantResolver`] to perform
+//! the exchange with its local SPIFFE identity. Shared supervisors and
+//! dedicated supervisors with provider workload identity use a
+//! [`GatewayTokenGrantResolver`] to obtain the final access token.
+//! The gateway obtains the SPIFFE assertion for shared supervisors and
+//! verifies both assertions supplied by an opted-in dedicated supervisor.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use openshell_core::grpc_client::{GatewayEndpoint, SandboxProviderTokenClient};
+use openshell_core::grpc_client::{
+    GatewayEndpoint, ProviderWorkloadAssertions, SandboxProviderTokenClient,
+};
 use openshell_core::oauth::{
     self, ACCESS_TOKEN_TYPE, OAuthTokenResponse, TokenExchangeParams, TokenGrantClient,
-    TokenGrantParams, effective_client_assertion_type, effective_token_type, token_cache_ttl,
+    TokenGrantParams, effective_client_assertion_type, effective_jwt_svid_audience,
+    effective_token_type, token_cache_ttl,
 };
 use openshell_core::proto::ProviderCredentialTokenGrantType;
 use openshell_core::token_grant_failure::{
-    TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
+    TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage, WORKLOAD_IDENTITY_CALL_TIMEOUT,
 };
-use spiffe::{WorkloadApiClient, WorkloadApiError};
+use spiffe::{JwtSvid, SpiffeId, WorkloadApiClient, WorkloadApiError};
+use tokio::sync::OnceCell;
 
 use crate::l7::token_grant_injection::{TokenGrantRequest, TokenGrantResolver};
+
+const WORKLOAD_ASSERTION_REUSE: Duration = Duration::from_secs(5);
 
 /// Cached access token with expiration metadata.
 #[derive(Clone)]
@@ -112,15 +117,24 @@ pub enum ProviderIdentitySource {
     /// Workload API socket, for a supervisor dedicated to one sandbox.
     /// Without a socket, every grant fails closed.
     WorkloadApi(Option<PathBuf>),
-    /// Request final tokens from the gateway, which owns the sandbox's
-    /// workload identity.
-    Gateway,
+    /// Request final tokens from the gateway. Dedicated supervision supplies
+    /// its own JWT-SVIDs when provider workload identity is enabled.
+    Gateway(Option<ProviderWorkloadIdentity>),
 }
 
 impl Default for ProviderIdentitySource {
     fn default() -> Self {
         Self::WorkloadApi(None)
     }
+}
+
+/// Workload API settings supplied to one dedicated supervisor launch.
+#[derive(Debug)]
+pub struct ProviderWorkloadIdentity {
+    pub workload_api_socket: Option<PathBuf>,
+    pub spiffe_id: String,
+    pub launch_spiffe_id: String,
+    pub launch_audience: String,
 }
 
 /// Provider token grants acquired with this supervisor's SPIFFE identity.
@@ -161,7 +175,11 @@ impl SpiffeTokenGrantResolver {
             .workload_api_socket
             .as_deref()
             .ok_or_else(configuration_failure)?;
-        fetch_jwt_svid_from_socket(socket_path, audience).await
+        connect_workload_api(socket_path)
+            .await?
+            .fetch_jwt_token([audience], None)
+            .await
+            .map_err(workload_api_failure)
     }
 
     /// Obtain an `OAuth2` access token for a provider using JWT client assertion grant.
@@ -286,24 +304,147 @@ impl TokenGrantResolver for SpiffeTokenGrantResolver {
     }
 }
 
-/// Final provider access tokens from the gateway, for a sandbox instance whose
-/// supervisor holds no workload identity of its own.
+/// Final provider access tokens from the gateway.
 ///
-/// It forwards only the credential key and request ID over the instance's
-/// reused authenticated gateway connection and validates the returned token.
-/// The gateway authorizes, acquires, exchanges, and caches on every request;
-/// this resolver holds no cache, SVID, intermediate token, or HTTP client.
+/// The resolver forwards the credential key and, for dedicated workload
+/// identity, two JWT-SVIDs. The gateway verifies both assertions on every
+/// request, including when this resolver reuses a recently fetched pair.
 pub struct GatewayTokenGrantResolver {
     gateway: SandboxProviderTokenClient,
+    workload_identity: Option<ProviderWorkloadIdentity>,
+    workload_api_client: OnceCell<WorkloadApiClient>,
+    cached_assertions: RwLock<Option<CachedWorkloadAssertions>>,
+}
+
+struct CachedWorkloadAssertions {
+    audience: String,
+    reuse_until: Instant,
+    refresh_at_ms: i64,
+    assertions: ProviderWorkloadAssertions,
+}
+
+impl CachedWorkloadAssertions {
+    fn reusable_for(&self, audience: &str, now: Instant, now_ms: i64) -> bool {
+        self.audience == audience && now < self.reuse_until && now_ms < self.refresh_at_ms
+    }
 }
 
 impl GatewayTokenGrantResolver {
     #[must_use]
-    pub fn new(gateway: GatewayEndpoint) -> Self {
+    pub fn new(
+        gateway: GatewayEndpoint,
+        workload_identity: Option<ProviderWorkloadIdentity>,
+    ) -> Self {
         Self {
             gateway: SandboxProviderTokenClient::new(gateway),
+            workload_identity,
+            workload_api_client: OnceCell::new(),
+            cached_assertions: RwLock::new(None),
         }
     }
+
+    async fn fetch_dedicated_assertions(
+        &self,
+        identity: &ProviderWorkloadIdentity,
+        request: &TokenGrantRequest<'_>,
+    ) -> Result<ProviderWorkloadAssertions, TokenGrantFailure> {
+        self.gateway.require_attested_transport()?;
+        let socket = identity
+            .workload_api_socket
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(configuration_failure)?;
+        let spiffe_id =
+            SpiffeId::try_from(identity.spiffe_id.as_str()).map_err(|_| configuration_failure())?;
+        let launch_spiffe_id = SpiffeId::try_from(identity.launch_spiffe_id.as_str())
+            .map_err(|_| configuration_failure())?;
+        let audience =
+            effective_jwt_svid_audience(request.token_endpoint, request.jwt_svid_audience);
+        if spiffe_id == launch_spiffe_id || audience == identity.launch_audience {
+            return Err(configuration_failure());
+        }
+        if let Ok(cache) = self.cached_assertions.read()
+            && let Some(cached) = cache.as_ref()
+            && cached.reusable_for(&audience, Instant::now(), current_time_ms())
+        {
+            return Ok(cached.assertions.clone());
+        }
+        tokio::time::timeout(WORKLOAD_IDENTITY_CALL_TIMEOUT, async {
+            let client = self
+                .workload_api_client
+                .get_or_try_init(|| connect_workload_api(socket))
+                .await?;
+            // Workload API attestation controls entitlement to the SPIFFE ID.
+            let (provider_svid, launch_svid) = tokio::try_join!(
+                client.fetch_jwt_svid([audience.as_str()], Some(&spiffe_id)),
+                client.fetch_jwt_svid([identity.launch_audience.as_str()], Some(&launch_spiffe_id)),
+            )
+            .map_err(workload_api_failure)?;
+            let provider_expiry = workload_assertion_expiry(&provider_svid, &spiffe_id, &audience)?;
+            let launch_expiry = workload_assertion_expiry(
+                &launch_svid,
+                &launch_spiffe_id,
+                &identity.launch_audience,
+            )?;
+            let assertions = ProviderWorkloadAssertions {
+                jwt_svid: provider_svid.token().to_owned(),
+                launch_jwt_svid: launch_svid.token().to_owned(),
+            };
+            if assertion_allows_reuse(&assertions.jwt_svid)
+                && assertion_allows_reuse(&assertions.launch_jwt_svid)
+                && let Ok(mut cache) = self.cached_assertions.write()
+            {
+                *cache = Some(CachedWorkloadAssertions {
+                    audience,
+                    reuse_until: Instant::now() + WORKLOAD_ASSERTION_REUSE,
+                    refresh_at_ms: provider_expiry.min(launch_expiry).saturating_sub(1_000),
+                    assertions: assertions.clone(),
+                });
+            }
+            Ok(assertions)
+        })
+        .await
+        .map_err(|_| {
+            TokenGrantFailure::new(
+                TokenGrantFailureKind::Timeout,
+                TokenGrantStage::WorkloadIdentity,
+            )
+        })?
+    }
+}
+
+// An issuer can add a JWT ID for recipients that require a fresh assertion.
+fn assertion_allows_reuse(token: &str) -> bool {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(payload) = URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&payload)
+        .is_ok_and(|claims| claims.get("jti").is_none())
+}
+
+// Check the response before local reuse. The gateway verifies both signatures.
+fn workload_assertion_expiry(
+    svid: &JwtSvid,
+    expected_id: &SpiffeId,
+    audience: &str,
+) -> Result<i64, TokenGrantFailure> {
+    let expires_at_ms = svid.expiry().unix_timestamp().saturating_mul(1_000);
+    if svid.spiffe_id() == expected_id
+        && svid.audience() == [audience]
+        && expires_at_ms > current_time_ms()
+    {
+        return Ok(expires_at_ms);
+    }
+    Err(TokenGrantFailure::new(
+        TokenGrantFailureKind::WorkloadIdentityRejected,
+        TokenGrantStage::WorkloadIdentity,
+    ))
 }
 
 impl TokenGrantResolver for GatewayTokenGrantResolver {
@@ -312,9 +453,13 @@ impl TokenGrantResolver for GatewayTokenGrantResolver {
         request: TokenGrantRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<String, TokenGrantFailure>> + Send + 'a>> {
         Box::pin(async move {
+            let assertions = match &self.workload_identity {
+                Some(identity) => Some(self.fetch_dedicated_assertions(identity, &request).await?),
+                None => None,
+            };
             let token = self
                 .gateway
-                .get_access_token(request.provider_key, Some(request.request_id))
+                .get_access_token(request.provider_key, assertions, Some(request.request_id))
                 .await?;
             validate_access_token(&token.access_token)?;
             Ok(token.access_token)
@@ -385,24 +530,11 @@ where
     Ok(token_response.access_token)
 }
 
-/// Fetch a JWT-SVID from the SPIRE agent for token grant authentication.
-///
-/// The JWT-SVID is used as the client assertion in the `OAuth2` grant request.
-async fn fetch_jwt_svid_from_socket(
+async fn connect_workload_api(
     socket_path: &std::path::Path,
-    audience: &str,
-) -> Result<String, TokenGrantFailure> {
+) -> Result<WorkloadApiClient, TokenGrantFailure> {
     let endpoint = openshell_spiffe::workload_api_endpoint(socket_path);
-
-    // Connect to SPIRE agent
-    let client = WorkloadApiClient::connect_to(&endpoint)
-        .await
-        .map_err(workload_api_failure)?;
-
-    // Fetch JWT-SVID with token service audience
-    // None = use the sandbox's default SPIFFE ID
-    client
-        .fetch_jwt_token([audience], None)
+    WorkloadApiClient::connect_to(&endpoint)
         .await
         .map_err(workload_api_failure)
 }
@@ -471,40 +603,6 @@ async fn perform_token_exchange(
 }
 
 pub use oauth::validate_access_token;
-
-/// Derive the issuer/realm URL from a token endpoint URL.
-///
-/// For Keycloak token endpoints like:
-///   `https://auth.example.com/realms/openshell/protocol/openid-connect/token`
-/// Returns:
-///   `https://auth.example.com/realms/openshell`
-///
-/// This is used as the JWT-SVID audience claim when authenticating to the
-/// authorization server via JWT client assertion (RFC 7523).
-fn derive_issuer_from_token_endpoint(token_endpoint: &str) -> String {
-    // For Keycloak, strip everything after /realms/{realm-name}
-    if let Some(realms_idx) = token_endpoint.find("/realms/") {
-        // Find the next path segment after the realm name
-        let after_realms = &token_endpoint[realms_idx + "/realms/".len()..];
-        if let Some(slash_idx) = after_realms.find('/') {
-            // Return everything up to (but not including) the next slash
-            let realm_end = realms_idx + "/realms/".len() + slash_idx;
-            return token_endpoint[..realm_end].to_string();
-        }
-    }
-
-    // Fallback: if we can't parse it, use the full token endpoint
-    // This works for some OAuth2 servers that accept the token endpoint as aud
-    token_endpoint.to_string()
-}
-
-fn effective_jwt_svid_audience(token_endpoint: &str, jwt_svid_audience: &str) -> String {
-    if jwt_svid_audience.is_empty() {
-        derive_issuer_from_token_endpoint(token_endpoint)
-    } else {
-        jwt_svid_audience.to_string()
-    }
-}
 
 fn parse_provider_credential_key(key: &str) -> Result<(&str, &str), TokenGrantFailure> {
     openshell_core::dynamic_credential_key::credential_identity(key)
@@ -706,6 +804,69 @@ mod tests {
     use tokio::net::TcpListener;
 
     const TEST_REQUEST_ID: &str = "4f1c2b3a-9d8e-4c7b-a6f5-e4d3c2b1a098";
+
+    #[test]
+    fn assertion_reuse_requires_matching_audience_and_both_lifetimes() {
+        let now = Instant::now();
+        let cached = CachedWorkloadAssertions {
+            audience: "https://issuer.test/token".to_owned(),
+            reuse_until: now + WORKLOAD_ASSERTION_REUSE,
+            refresh_at_ms: 10_000,
+            assertions: ProviderWorkloadAssertions {
+                jwt_svid: "provider-assertion".to_owned(),
+                launch_jwt_svid: "launch-assertion".to_owned(),
+            },
+        };
+        assert!(cached.reusable_for(&cached.audience, now, 9_999));
+        assert!(!cached.reusable_for("https://other.test/token", now, 9_999));
+        assert!(!cached.reusable_for(&cached.audience, now, 10_000));
+        assert!(!cached.reusable_for(&cached.audience, cached.reuse_until, 9_999));
+    }
+
+    fn unsigned_jwt(claims: &str) -> String {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        format!(
+            "{}.{}.signature",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"key"}"#),
+            URL_SAFE_NO_PAD.encode(claims)
+        )
+    }
+
+    #[test]
+    fn assertion_with_a_jwt_id_requires_a_fresh_fetch() {
+        let with_jwt_id = unsigned_jwt(r#"{"exp":100,"jti":"unique"}"#);
+        assert!(assertion_allows_reuse(&unsigned_jwt(r#"{"exp":100}"#)));
+        assert!(!assertion_allows_reuse(&with_jwt_id));
+    }
+
+    #[test]
+    fn workload_assertion_expiry_requires_the_expected_id_one_audience_and_lifetime() {
+        const ID: &str = "spiffe://example.org/gateway/gw1/sandbox/sb1";
+        const OTHER_ID: &str = "spiffe://example.org/gateway/gw1/sandbox/sb2";
+        const AUDIENCE: &str = "https://kc.example/realms/a";
+        const EXPIRY: i64 = 4_102_444_800;
+        let expected_id = SpiffeId::try_from(ID).unwrap();
+        let one_audience = format!(r#"["{AUDIENCE}"]"#);
+        let two_audiences = format!(r#"["{AUDIENCE}","https://other.test"]"#);
+        let rejected = Err(TokenGrantFailureKind::WorkloadIdentityRejected);
+        for (sub, aud, exp, expected) in [
+            (ID, &one_audience, EXPIRY, Ok(EXPIRY * 1_000)),
+            (OTHER_ID, &one_audience, EXPIRY, rejected),
+            (ID, &two_audiences, EXPIRY, rejected),
+            (ID, &one_audience, 1, rejected),
+        ] {
+            let claims = format!(r#"{{"sub":"{sub}","aud":{aud},"exp":{exp}}}"#);
+            let svid = JwtSvid::parse_insecure(&unsigned_jwt(&claims)).unwrap();
+            assert_eq!(
+                workload_assertion_expiry(&svid, &expected_id, AUDIENCE)
+                    .map_err(|failure| failure.kind()),
+                expected,
+                "{claims}"
+            );
+        }
+    }
 
     fn test_http_client() -> TokenGrantClient {
         TokenGrantClient::new().expect("token grant HTTP client")
@@ -1010,40 +1171,6 @@ mod tests {
             assert_eq!(failure.kind(), kind);
             assert_eq!(failure.stage(), TokenGrantStage::WorkloadIdentity);
         }
-    }
-
-    #[test]
-    fn test_derive_issuer_from_keycloak_token_endpoint() {
-        let token_endpoint =
-            "https://auth.example.com/realms/openshell/protocol/openid-connect/token";
-        let issuer = derive_issuer_from_token_endpoint(token_endpoint);
-        assert_eq!(issuer, "https://auth.example.com/realms/openshell");
-    }
-
-    #[test]
-    fn test_derive_issuer_from_https_keycloak_endpoint() {
-        let token_endpoint =
-            "https://auth.example.com/realms/production/protocol/openid-connect/token";
-        let issuer = derive_issuer_from_token_endpoint(token_endpoint);
-        assert_eq!(issuer, "https://auth.example.com/realms/production");
-    }
-
-    #[test]
-    fn test_derive_issuer_fallback_for_non_keycloak() {
-        let token_endpoint = "https://oauth.example.com/token";
-        let issuer = derive_issuer_from_token_endpoint(token_endpoint);
-        // Fallback: returns the full token endpoint
-        assert_eq!(issuer, "https://oauth.example.com/token");
-    }
-
-    #[test]
-    fn effective_jwt_svid_audience_prefers_explicit_override() {
-        let audience = effective_jwt_svid_audience(
-            "https://auth.example.com/realms/openshell/protocol/openid-connect/token",
-            "spiffe://custom-audience",
-        );
-
-        assert_eq!(audience, "spiffe://custom-audience");
     }
 
     #[test]

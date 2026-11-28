@@ -6568,6 +6568,8 @@ pub(super) mod tests {
             let mut request = Request::new(
                 openshell_core::proto::GetSandboxProviderAccessTokenRequest {
                     credential_key: SECRET.to_string(),
+                    jwt_svid: None,
+                    launch_jwt_svid: None,
                 },
             );
             request
