@@ -29,7 +29,8 @@ use futures::{Stream, StreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    COMPUTE_PROVIDER_WORKLOAD_IDENTITY, ExtensionFamily, NegotiatedExtension, gateway_metadata,
+    has_capability, negotiate,
 };
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
@@ -1325,6 +1326,7 @@ pub struct ComputeRuntime {
     image_preparation_timeout_seconds: u32,
     provisioning_repair_window_ms: i64,
     sandbox_updates_enabled: bool,
+    provider_workload_identity: Option<crate::spiffe_broker::SupervisorWorkloadIdentity>,
     update_recovery_sweep: Arc<tokio::sync::Semaphore>,
     update_recovery_backoff: Arc<Mutex<HashMap<String, image_update::UpdateRecoveryBackoff>>>,
     store: Arc<Store>,
@@ -1448,6 +1450,7 @@ impl ComputeRuntime {
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
             sandbox_updates_enabled: false,
+            provider_workload_identity: None,
             update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -1487,6 +1490,40 @@ impl ComputeRuntime {
         self.supervisor_host.as_ref()
     }
 
+    /// Give every launch bundle the sandbox's stable and launch SPIFFE IDs.
+    ///
+    /// # Errors
+    ///
+    /// The mode needs dedicated supervisors and a driver that advertises
+    /// [`COMPUTE_PROVIDER_WORKLOAD_IDENTITY`].
+    pub(crate) fn with_provider_workload_identity(
+        mut self,
+        identity: Option<crate::spiffe_broker::SupervisorWorkloadIdentity>,
+    ) -> Result<Self, String> {
+        if identity.is_some() {
+            if self.supervisor_host.is_some() {
+                return Err("spiffe_workload_identity requires dedicated supervisors".into());
+            }
+            if !has_capability(
+                &self.driver_info.negotiated_extension.supported_capabilities,
+                COMPUTE_PROVIDER_WORKLOAD_IDENTITY,
+            ) {
+                return Err(format!(
+                    "compute driver '{}' did not advertise {COMPUTE_PROVIDER_WORKLOAD_IDENTITY}, required by spiffe_workload_identity; check the running driver's version and Workload API configuration",
+                    self.driver_info.name,
+                ));
+            }
+        }
+        self.provider_workload_identity = identity;
+        Ok(self)
+    }
+
+    pub(crate) fn provider_workload_identity(
+        &self,
+    ) -> Option<&crate::spiffe_broker::SupervisorWorkloadIdentity> {
+        self.provider_workload_identity.as_ref()
+    }
+
     pub(crate) fn configure_ssh_identities(
         &self,
         credentials: crate::credentials::CredentialRuntime,
@@ -1522,11 +1559,32 @@ impl ComputeRuntime {
         let _ = self.supervisor_otlp_tls.set(tls);
     }
 
-    pub(crate) async fn prepare_ssh_identity(
+    /// Add the identities a launch bundle carries besides its session tokens.
+    pub(crate) async fn prepare_launch_identity(
         &self,
         sandbox: &mut Sandbox,
         authentication: &mut openshell_core::jwt::SandboxLaunchAuthentication,
     ) -> Result<(), Status> {
+        if let Some(identity) = self.provider_workload_identity() {
+            // A launch is the runtime generation the bundle was minted for.
+            let spiffe_id = identity
+                .sandbox_spiffe_id(sandbox.object_id())
+                .map_err(Status::failed_precondition)?;
+            let launch_spiffe_id = identity
+                .launch_spiffe_id(
+                    sandbox.object_id(),
+                    &authentication.supervisor.runtime_generation,
+                )
+                .map_err(Status::failed_precondition)?;
+            info!(
+                sandbox_id = sandbox.object_id(),
+                %spiffe_id,
+                %launch_spiffe_id,
+                "Configured sandbox SPIFFE identity for provider grants"
+            );
+            authentication.supervisor.provider_spiffe_id = Some(spiffe_id);
+            authentication.supervisor.provider_launch_spiffe_id = Some(launch_spiffe_id);
+        }
         if let Some(identities) = self.ssh_identities.get() {
             identities.prepare(sandbox, authentication).await?;
         }
@@ -1546,7 +1604,7 @@ impl ComputeRuntime {
         mut authentication: openshell_core::jwt::SandboxLaunchAuthentication,
     ) -> Result<Vec<u8>, Status> {
         let mut with_identity = sandbox.clone();
-        self.prepare_ssh_identity(&mut with_identity, &mut authentication)
+        self.prepare_launch_identity(&mut with_identity, &mut authentication)
             .await?;
         if let Some(headers) = self.supervisor_otlp_headers.get() {
             headers.apply(&mut authentication.supervisor);
@@ -9238,6 +9296,7 @@ pub fn new_test_runtime_with_driver(
         image_preparation_timeout_seconds: 1800,
         provisioning_repair_window_ms: 300_000,
         sandbox_updates_enabled: false,
+        provider_workload_identity: None,
         update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
         update_recovery_backoff: Arc::default(),
         store,
@@ -10582,6 +10641,7 @@ mod tests {
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
             sandbox_updates_enabled: false,
+            provider_workload_identity: None,
             update_recovery_sweep: Arc::new(Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -14382,6 +14442,126 @@ mod tests {
                 "Starting retry claims and settles another operation without rotating identity"
             );
         }
+    }
+
+    fn test_provider_workload_identity() -> crate::spiffe_broker::SupervisorWorkloadIdentity {
+        crate::spiffe_broker::SupervisorWorkloadIdentity::from_settings(
+            Some(&openshell_core::config::SpiffeWorkloadIdentityConfig {
+                spiffe_id_prefix: "spiffe://test.example/openshell".into(),
+                workload_api_socket_path: "/run/spire/agent.sock".into(),
+            }),
+            Some(&openshell_core::config::GatewayJwtConfig {
+                // The gateway ID of `test_session_authority`.
+                gateway_id: "test-gateway".into(),
+                ttl_secs: std::num::NonZeroU64::new(300),
+                signing_key_path: PathBuf::default(),
+                public_key_path: PathBuf::default(),
+                kid_path: PathBuf::default(),
+            }),
+            false,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn provider_workload_identity_requires_the_driver_capability() {
+        let identity = test_provider_workload_identity();
+        let runtime = test_runtime(ControlledDriver::new()).await;
+
+        let error = runtime
+            .clone()
+            .with_provider_workload_identity(Some(identity.clone()))
+            .unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "did not advertise {COMPUTE_PROVIDER_WORKLOAD_IDENTITY}"
+            )),
+            "{error}"
+        );
+        // The capability is required only when the mode is configured.
+        let unselected = runtime
+            .clone()
+            .with_provider_workload_identity(None)
+            .unwrap();
+        assert!(unselected.provider_workload_identity().is_none());
+
+        let mut capable = runtime;
+        capable
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(COMPUTE_PROVIDER_WORKLOAD_IDENTITY.to_string());
+        let selected = capable
+            .with_provider_workload_identity(Some(identity))
+            .unwrap();
+        assert!(selected.provider_workload_identity().is_some());
+    }
+
+    /// A bundle's launch ID is the stable ID plus the persisted generation, so
+    /// a retried start names the same launch and a new start a new one.
+    #[tokio::test]
+    async fn start_bundles_name_the_launch_of_the_persisted_generation() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        let identity = test_provider_workload_identity();
+        runtime.provider_workload_identity = Some(identity.clone());
+        let sandbox = sandbox_record("sb-launch", "sandbox-launch", SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let authority = test_session_authority();
+        let stable = identity.sandbox_spiffe_id(sandbox.object_id()).unwrap();
+
+        let mut launches = Vec::new();
+        // A start, its retry while `Starting`, and a start after a stop.
+        for stop_first in [false, false, true] {
+            if stop_first {
+                runtime
+                    .store
+                    .update_message_cas::<Sandbox, _>(sandbox.object_id(), 0, |sandbox| {
+                        sandbox.set_phase(SandboxPhase::Stopped as i32);
+                    })
+                    .await
+                    .unwrap();
+            }
+            runtime
+                .start_sandbox_authenticated(
+                    sandbox.object_workspace(),
+                    sandbox.object_name(),
+                    Some(&authority),
+                )
+                .await
+                .unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            let generation = sandbox_runtime_generation(&stored).unwrap();
+            let encoded = driver.start_authentications().pop().unwrap();
+            let authentication: openshell_core::jwt::SandboxLaunchAuthentication =
+                serde_json::from_slice(&encoded).unwrap();
+            let supervisor = &authentication.supervisor;
+            assert_eq!(supervisor.provider_spiffe_id.as_ref(), Some(&stable));
+            assert_eq!(
+                supervisor.provider_launch_spiffe_id,
+                Some(format!("{stable}/launch/{}", generation.as_str()))
+            );
+            // A driver accepts the bundle for this sandbox and generation only.
+            let validate = |sandbox_id, generation_id| {
+                openshell_core::driver_utils::validate_provider_launch_identity(
+                    sandbox_id,
+                    generation_id,
+                    &authentication,
+                )
+            };
+            validate(sandbox.object_id(), generation.as_str()).unwrap();
+            validate("another-sandbox", generation.as_str()).unwrap_err();
+            validate(sandbox.object_id(), "another-generation").unwrap_err();
+            launches.push(supervisor.provider_launch_spiffe_id.clone());
+        }
+        assert_eq!(launches[0], launches[1]);
+        assert_ne!(launches[1], launches[2]);
     }
 
     #[tokio::test]
