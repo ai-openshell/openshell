@@ -260,6 +260,7 @@ const START_PHASE_CAS_RETRY_LIMIT: usize = 3;
 /// which every HA replica applies without the per-replica lifecycle gate.
 const STOP_PHASE_CAS_RETRY_LIMIT: usize = 5;
 const SUPERVISOR_SESSION_CAS_RETRY_LIMIT: usize = 3;
+const WATCH_UPDATE_CAS_RETRY_LIMIT: usize = 3;
 
 /// Serializes request-side lifecycle mutations for the same stable sandbox ID.
 ///
@@ -6041,7 +6042,33 @@ impl ComputeRuntime {
         Ok(())
     }
 
-    async fn apply_sandbox_update(&self, mut incoming: DriverSandbox) -> Result<(), String> {
+    async fn apply_sandbox_update(&self, incoming: DriverSandbox) -> Result<(), String> {
+        // A concurrent write to the record fails the CAS. Drivers without
+        // periodic snapshots would not re-emit this one, so redo the whole
+        // read and revalidation instead of dropping it.
+        for attempt in 1..=WATCH_UPDATE_CAS_RETRY_LIMIT {
+            if Box::pin(self.apply_sandbox_update_once(incoming.clone())).await? {
+                return Ok(());
+            }
+            if attempt < WATCH_UPDATE_CAS_RETRY_LIMIT {
+                info!(
+                    sandbox_id = %incoming.id,
+                    attempt,
+                    "Sandbox update lost a concurrent write; retrying"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        warn!(
+            sandbox_id = %incoming.id,
+            sandbox_name = %incoming.name,
+            "Sandbox update kept losing concurrent writes; leaving it to reconciliation"
+        );
+        Ok(())
+    }
+
+    /// Returns `false` when the write lost a CAS race and should be redone.
+    async fn apply_sandbox_update_once(&self, mut incoming: DriverSandbox) -> Result<bool, String> {
         let guard = self.lock_sandbox_local(&incoming.id).await;
         let mut existing = self
             .store
@@ -6111,7 +6138,7 @@ impl ComputeRuntime {
                     sandbox_id = %incoming.id,
                     "Could not validate driver snapshot against current runtime; retaining current sandbox state"
                 );
-                return Ok(());
+                return Ok(true);
             }
             Ok(Some(_) | None) | Err(_) => {}
         }
@@ -6123,7 +6150,7 @@ impl ComputeRuntime {
         &self,
         incoming: DriverSandbox,
         existing_record: Option<ObjectRecord>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(existing_record) = existing_record else {
             // The gateway store is authoritative. API creation persists the
             // complete row before asking the driver to create its resource, so
@@ -6133,7 +6160,7 @@ impl ComputeRuntime {
                 sandbox_name = %incoming.name,
                 "Ignoring driver snapshot for sandbox absent from gateway store"
             );
-            return Ok(());
+            return Ok(true);
         };
         let existing = decode_sandbox_record(&existing_record)?;
 
@@ -6142,7 +6169,7 @@ impl ComputeRuntime {
         {
             // Ordinary driver snapshots cannot recover or regress a durable
             // deletion. Delete-failure recovery is explicit and version-bound.
-            return Ok(());
+            return Ok(true);
         }
 
         let existing_phase =
@@ -6152,39 +6179,30 @@ impl ComputeRuntime {
     }
 
     // Subsequent driver snapshot for an existing sandbox: apply a single-attempt CAS update.
-    // On conflict the next watch event will naturally retry.
+    // Returns `false` on a version conflict so the caller can re-read and retry.
     async fn update_sandbox_record(
         &self,
         incoming: DriverSandbox,
         expected_resource_version: u64,
         existing_phase: SandboxPhase,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let session_connected = self.supervisor_session_ready(&incoming.id).await?;
-        let sandbox = self
+        let sandbox = match self
             .store
-            .update_message_cas::<Sandbox, _>(
-                &incoming.id,
-                expected_resource_version,
-                |sandbox| {
-                    apply_driver_snapshot(
-                        sandbox,
-                        &incoming,
-                        session_connected,
-                        self.driver_info.driver_reports_runtime_readiness,
-                    );
-                },
-            )
+            .update_message_cas::<Sandbox, _>(&incoming.id, expected_resource_version, |sandbox| {
+                apply_driver_snapshot(
+                    sandbox,
+                    &incoming,
+                    session_connected,
+                    self.driver_info.driver_reports_runtime_readiness,
+                );
+            })
             .await
-            .map_err(|e| match e {
-                crate::persistence::PersistenceError::Conflict {
-                    current_resource_version,
-                } => format!(
-                    "concurrent modification detected during sandbox reconciliation (current resource_version: {})",
-                    current_resource_version
-                        .map_or_else(|| "unknown".to_string(), |v| v.to_string())
-                ),
-                other => other.to_string(),
-            })?;
+        {
+            Ok(sandbox) => sandbox,
+            Err(crate::persistence::PersistenceError::Conflict { .. }) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
 
         self.sandbox_index.update_from_sandbox(&sandbox);
         self.sandbox_watch_bus.notify(sandbox.object_id());
@@ -6193,7 +6211,7 @@ impl ComputeRuntime {
         {
             self.cleanup_stopped_sandbox_sessions(&sandbox).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn supervisor_session_connected(
@@ -7147,8 +7165,10 @@ impl ComputeRuntime {
             return Ok(());
         }
 
+        // A lost CAS means a newer write landed; the next sweep covers it.
         self.apply_sandbox_update_locked(current, Some(existing))
             .await
+            .map(|_applied| ())
     }
 
     async fn prune_missing_sandbox(
@@ -7214,7 +7234,8 @@ impl ComputeRuntime {
         if let Some(current) = current {
             return self
                 .apply_sandbox_update_locked(current, Some(current_record))
-                .await;
+                .await
+                .map(|_applied| ());
         }
 
         let sandbox = decode_sandbox_record(&current_record)?;
@@ -18058,6 +18079,100 @@ mod tests {
         })
         .await
         .expect("the successful retry must reclaim driver-owned resources");
+    }
+
+    /// Makes the first `drops` CAS writes to `sb-race` lose to a concurrent
+    /// write. Returns the pool and the table counting the dropped writes.
+    async fn drop_sandbox_cas_writes(runtime: &mut ComputeRuntime, drops: i64) -> sqlx::SqlitePool {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database_url = format!("sqlite://{}", directory.keep().join("gateway.db").display());
+        runtime.store = Arc::new(Store::connect(&database_url).await.expect("connect store"));
+        let pool = sqlx::SqlitePool::connect(&database_url)
+            .await
+            .expect("connect conflict injector");
+        sqlx::query("CREATE TABLE injected_conflicts (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .expect("create conflict marker table");
+        sqlx::query("CREATE TABLE conflict_limit (drops INTEGER)")
+            .execute(&pool)
+            .await
+            .expect("create conflict limit table");
+        sqlx::query("INSERT INTO conflict_limit (drops) VALUES (?)")
+            .bind(drops)
+            .execute(&pool)
+            .await
+            .expect("set conflict limit");
+        sqlx::query(
+            "CREATE TRIGGER inject_replica_write \
+             BEFORE UPDATE ON objects \
+             WHEN OLD.object_type = 'sandbox' AND OLD.id = 'sb-race' \
+               AND (SELECT COUNT(*) FROM injected_conflicts) < (SELECT drops FROM conflict_limit) \
+             BEGIN \
+               INSERT INTO injected_conflicts (id) VALUES (NULL); \
+               SELECT RAISE(IGNORE); \
+             END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install conflict trigger");
+        pool
+    }
+
+    async fn dropped_cas_writes(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM injected_conflicts")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn stored_ready_condition(runtime: &ComputeRuntime) -> bool {
+        runtime
+            .store
+            .get_message::<Sandbox>("sb-race")
+            .await
+            .unwrap()
+            .and_then(|sandbox| sandbox.status)
+            .is_some_and(|status| status.conditions.iter().any(|c| c.r#type == "Ready"))
+    }
+
+    /// A concurrent write during creation must not drop the driver snapshot,
+    /// because drivers without periodic snapshots would not re-emit it.
+    #[tokio::test]
+    async fn watch_update_retries_after_concurrent_write() {
+        let mut runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let pool = drop_sandbox_cas_writes(&mut runtime, 1).await;
+        let sandbox = sandbox_record("sb-race", "race", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        runtime
+            .apply_sandbox_update(ready_driver_sandbox("sb-race", "race"))
+            .await
+            .unwrap();
+
+        assert_eq!(dropped_cas_writes(&pool).await, 1);
+        pool.close().await;
+        assert!(stored_ready_condition(&runtime).await);
+    }
+
+    #[tokio::test]
+    async fn watch_update_gives_up_after_the_retry_limit() {
+        let mut runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let pool = drop_sandbox_cas_writes(&mut runtime, i64::MAX).await;
+        let sandbox = sandbox_record("sb-race", "race", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        runtime
+            .apply_sandbox_update(ready_driver_sandbox("sb-race", "race"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dropped_cas_writes(&pool).await,
+            i64::try_from(WATCH_UPDATE_CAS_RETRY_LIMIT).unwrap()
+        );
+        pool.close().await;
+        assert!(!stored_ready_condition(&runtime).await);
     }
 
     /// Driver watch events arrive on a background stream, so the store writes
