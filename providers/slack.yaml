@@ -19,14 +19,17 @@
 #                    it stays at the gateway and is never injected. Slack access
 #                    tokens live 43200 s and refresh tokens are single use, so
 #                    only the gateway should refresh them.
-# Endpoint access:   slack.com:443 read-only (GET/HEAD/OPTIONS). Slack's read
-#                    methods accept GET with query-string arguments; the token
-#                    travels in the injected authorization header, never as a
-#                    query parameter. Writes such as chat.postMessage need an
-#                    explicit `rules` entry or a copy with `access: read-write`.
+# Endpoint access:   slack.com:443, an explicit list of read methods under
+#                    /api/ (GET), plus POST for auth.test. Slack accepts GET on
+#                    most Web API methods, including write and revocation
+#                    methods such as auth.revoke, so a GET-everything preset
+#                    would let one sandbox revoke the token shared by every
+#                    workload on this provider. Add a rule per method your
+#                    workload needs; the token travels in the injected
+#                    authorization header, never as a query parameter.
 # Smoke test:        openshell sandbox create --provider <name> -- \
-#                      curl -s https://slack.com/api/auth.test \
-#                        -H "Authorization: Bearer $SLACK_USER_TOKEN"
+#                      sh -c 'curl -s -X POST https://slack.com/api/auth.test \
+#                        -H "Authorization: Bearer $SLACK_USER_TOKEN"'
 
 id: slack
 display_name: Slack
@@ -69,13 +72,26 @@ discovery:
   credentials: [user_token]
 
 endpoints:
-  # Slack's read methods accept GET, so the read-only preset covers reads
-  # while keeping write methods denied until a policy explicitly allows them.
+  # Slack accepts GET on most Web API methods, including writes and
+  # auth.revoke, so the read-only preset (GET on every path) is not
+  # read-only here. List each method explicitly; anything not listed,
+  # including every write method, stays denied until a policy allows it.
   - host: slack.com
     port: 443
     protocol: rest
-    access: read-only
     enforcement: enforce
+    rules:
+      - allow: { method: POST, path: /api/auth.test }
+      - allow: { method: GET, path: /api/auth.test }
+      - allow: { method: GET, path: /api/conversations.list }
+      - allow: { method: GET, path: /api/conversations.info }
+      - allow: { method: GET, path: /api/conversations.history }
+      - allow: { method: GET, path: /api/conversations.replies }
+      - allow: { method: GET, path: /api/conversations.members }
+      - allow: { method: GET, path: /api/users.list }
+      - allow: { method: GET, path: /api/users.info }
+      - allow: { method: GET, path: /api/users.conversations }
+      - allow: { method: GET, path: /api/team.info }
 
 binaries:
   - /usr/bin/curl

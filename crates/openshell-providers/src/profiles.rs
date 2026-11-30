@@ -4425,6 +4425,35 @@ endpoints:
     }
 
     #[test]
+    fn slack_profile_allows_only_explicit_methods() {
+        // Slack accepts GET on most Web API methods, including auth.revoke,
+        // so the example must not use an access preset or a wildcard path.
+        let profile = example_profile("slack");
+        assert_eq!(profile.endpoints.len(), 1);
+        let endpoint = &profile.endpoints[0];
+        assert_eq!(endpoint.host, "slack.com");
+        assert!(endpoint.access.is_empty(), "no access preset");
+        let allows = endpoint
+            .rules
+            .as_ref()
+            .expect("slack endpoint should list explicit rules")
+            .iter()
+            .map(|rule| rule.allow.as_ref().expect("allow rule"))
+            .map(|allow| (allow.method.as_str(), allow.path.as_str()))
+            .collect::<Vec<_>>();
+        assert!(allows.contains(&("POST", "/api/auth.test")));
+        for (method, path) in &allows {
+            assert!(
+                *method == "GET" || (*method, *path) == ("POST", "/api/auth.test"),
+                "{method} {path}"
+            );
+            assert!(path.starts_with("/api/"), "{path}");
+            assert!(!path.contains('*'), "{path}");
+            assert_ne!(*path, "/api/auth.revoke");
+        }
+    }
+
+    #[test]
     fn adc_credential_returns_none_for_profiles_without_adc() {
         let profile = example_profile("github");
         assert!(profile.adc_credential().is_none());
