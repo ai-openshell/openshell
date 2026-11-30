@@ -96,7 +96,6 @@ pub async fn start_boundary_access(
     host_key: Option<russh::keys::PrivateKey>,
     gateway_home: Option<tokio::sync::watch::Receiver<Option<String>>>,
     app_installations: Option<openshell_core::app_listener::InstallationSource>,
-    untrusted_guest: bool,
 ) -> Result<BoundaryAccess> {
     let instance_id = uuid::Uuid::new_v4().to_string();
     let terminating = Arc::new(AtomicBool::new(false));
@@ -114,7 +113,6 @@ pub async fn start_boundary_access(
         port_forward.clone(),
         main_session.clone(),
         host_key,
-        untrusted_guest,
     )
     .await?;
 
@@ -156,10 +154,6 @@ pub async fn start_boundary_access(
 
 /// The optional SSH adapter is the only platform-specific access component.
 #[cfg(unix)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the SSH server setup mirrors the supervisor's access-plane parameters"
-)]
 async fn start_optional_ssh(
     socket_path: Option<std::path::PathBuf>,
     shared_socket: bool,
@@ -168,7 +162,6 @@ async fn start_optional_ssh(
     port_forward: Arc<BoundaryLoopbackConnector>,
     main_session: Arc<crate::main_session::MainSession>,
     host_key: Option<russh::keys::PrivateKey>,
-    untrusted_guest: bool,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(socket_path) = socket_path else {
         return Ok(None);
@@ -185,7 +178,6 @@ async fn start_optional_ssh(
             boundary_exec,
             Some(main_session),
             host_key,
-            untrusted_guest,
         )
         .await
         {
@@ -218,10 +210,6 @@ async fn start_optional_ssh(
 }
 
 #[cfg(not(unix))]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the SSH server setup mirrors the supervisor's access-plane parameters"
-)]
 async fn start_optional_ssh(
     socket_path: Option<std::path::PathBuf>,
     _shared_socket: bool,
@@ -395,7 +383,6 @@ mod tests {
             None,
             None,
             None,
-            false,
         )
         .await
         .expect("access without SSH is portable");
@@ -440,7 +427,6 @@ mod tests {
             None,
             None,
             None,
-            false,
         )
         .await;
         assert!(

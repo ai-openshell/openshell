@@ -160,27 +160,29 @@ impl NativeLinuxSandboxAuditEvidence {
             ))
         }
     }
+}
 
-    /// Validate the evidence an untrusted guest reports: only what is
-    /// still meaningful. The boundary honestly reports no
-    /// seccomp/Landlock/`no_new_privs` evidence because none are enforced
-    /// for an untrusted guest — the security boundary is outside the
-    /// guest. The kernel release and architecture must still be present
-    /// (the boundary measured them from the host kernel). Everything
-    /// the guest reports after start is advisory and is never treated as
-    /// proof of enforcement.
-    pub fn validate_untrusted_guest(&self) -> Result<(), BackendError> {
-        let present = !self.native_architecture.is_empty() && !self.kernel_release.is_empty();
-        if present {
-            Ok(())
-        } else {
-            Err(BackendError::Confirm(
-                "privileged audit evidence is incomplete: kernel release and \
-                 architecture are required"
-                    .to_string(),
-            ))
-        }
-    }
+// ---------------------------------------------------------------------------
+// VM-guest claim markers
+// ---------------------------------------------------------------------------
+
+/// Resource-claim key marking a libkrun VM guest generation (emitted by
+/// `openshell-driver-vm`).
+pub const VM_GENERATION_CLAIM: &str = "vm.generation";
+
+/// Resource-claim key naming the `KubeVirt` guest generation (rendered by the
+/// Kubernetes driver's kubevirt runtime).
+pub const KUBEVIRT_GENERATION_CLAIM: &str = "kubevirt.generation";
+
+/// Whether the boundary's resource claims mark it as a VM guest (libkrun or
+/// `KubeVirt`).
+///
+/// VM guests get VM policy-identity semantics: the `run_as_user`/
+/// `run_as_group` policy selectors must be `sandbox` or the resolved guest
+/// uid/gid, not arbitrary account lookups.
+pub fn is_vm_guest(resource_claims: &std::collections::BTreeMap<String, String>) -> bool {
+    resource_claims.contains_key(VM_GENERATION_CLAIM)
+        || resource_claims.contains_key(KUBEVIRT_GENERATION_CLAIM)
 }
 
 /// Ephemeral identity of the supervisor process that owns one sandbox runtime.
@@ -2025,103 +2027,41 @@ mod tests {
             Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp)
         );
     }
-}
 
-// ---------------------------------------------------------------------------
-// VM-guest claim markers
-// ---------------------------------------------------------------------------
-
-/// Resource-claim key marking a libkrun VM guest generation (emitted by
-/// `openshell-driver-vm`).
-pub const VM_GENERATION_CLAIM: &str = "vm.generation";
-
-/// Resource-claim key marking a `KubeVirt` VM guest generation (emitted by
-/// the Kubernetes driver's kubevirt runtime).
-pub const KUBEVIRT_GENERATION_CLAIM: &str = "kubevirt.generation";
-
-/// Whether the boundary's resource claims mark it as a VM guest (libkrun or
-/// `KubeVirt`).
-///
-/// VM guests get VM policy-identity semantics: the `run_as_user`/
-/// `run_as_group` policy selectors must be `sandbox` or the resolved guest
-/// uid/gid, not arbitrary account lookups.
-pub fn is_vm_guest(resource_claims: &std::collections::BTreeMap<String, String>) -> bool {
-    resource_claims.contains_key(VM_GENERATION_CLAIM)
-        || resource_claims.contains_key(KUBEVIRT_GENERATION_CLAIM)
-}
-
-/// Whether the trusted launch descriptor's resource claims mark the
-/// boundary as an untrusted `KubeVirt` guest.
-///
-/// Every `KubeVirt` guest runs its workload as root and its in-guest
-/// boundary is untrusted: the guest, including the boundary program, is
-/// untrusted as soon as a workload executes, so the supervisor must not
-/// trust boundary reports (image policy, binary identity, enforcement
-/// evidence) from it. The claim is read only from the TRUSTED descriptor,
-/// never from boundary reports. libkrun VM guests (`vm.generation`) keep
-/// the trusted-boundary model.
-pub fn is_kubevirt_guest(resource_claims: &std::collections::BTreeMap<String, String>) -> bool {
-    resource_claims.contains_key(KUBEVIRT_GENERATION_CLAIM)
-}
-
-#[cfg(test)]
-mod vm_guest_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn claims(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
         pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
             .collect()
     }
 
     #[test]
-    fn is_kubevirt_guest_keys_on_the_generation_claim() {
-        // Fail closed: only the kubevirt generation claim marks the
-        // untrusted guest class; libkrun guests and unmarked boundaries
-        // keep the trusted-boundary model.
-        assert!(is_kubevirt_guest(&claims(&[("kubevirt.generation", "g1")])));
-        assert!(!is_kubevirt_guest(&claims(&[("vm.generation", "g1")])));
-        assert!(!is_kubevirt_guest(&claims(&[])));
+    fn is_vm_guest_accepts_a_libkrun_vm_generation_claim() {
+        assert!(is_vm_guest(&claims(&[(VM_GENERATION_CLAIM, "g1")])));
     }
 
     #[test]
-    fn is_vm_guest_accepts_vm_generation_claim() {
-        assert!(is_vm_guest(&claims(&[("vm.generation", "g1")])));
+    fn is_vm_guest_accepts_a_kubevirt_generation_claim() {
+        assert!(is_vm_guest(&claims(&[(KUBEVIRT_GENERATION_CLAIM, "g1")])));
     }
 
     #[test]
-    fn is_vm_guest_accepts_kubevirt_generation_claim() {
-        assert!(is_vm_guest(&claims(&[("kubevirt.generation", "g1")])));
-    }
-
-    #[test]
-    fn is_vm_guest_rejects_no_marker() {
+    fn is_vm_guest_rejects_an_unmarked_boundary() {
         assert!(!is_vm_guest(&claims(&[(
             "kubernetes.workload_pod_uid",
-            "x"
+            "pod-uid"
         )])));
-        assert!(!is_vm_guest(&BTreeMap::new()));
-    }
-
-    #[test]
-    fn is_vm_guest_accepts_both_markers() {
-        assert!(is_vm_guest(&claims(&[
-            ("vm.generation", "g1"),
-            ("kubevirt.generation", "g2")
-        ])));
+        assert!(!is_vm_guest(&std::collections::BTreeMap::new()));
     }
 }
 
 /// Whether a runtime descriptor matches the provisioned boundary config.
 ///
-/// Compares every identity field: `boundary_id`, `generation`,
-/// `session_id`, `workload_identity`, `resource_claims`, and
-/// `provisioning_evidence`. This is the consistency check the boundary
-/// runs at open (via `isolation_protocol::validate_open`); drivers and
-/// tests use the same function so the comparison cannot drift between
-/// implementations.
+/// Compares every identity field: `boundary_id`, `generation`, `session_id`,
+/// `workload_identity`, `resource_claims`, and `provisioning_evidence`. This
+/// is the consistency check the boundary runs at open (via
+/// `isolation_protocol::validate_open`); drivers and tests use the same
+/// function so the comparison cannot drift between implementations.
 pub fn descriptor_matches_config(
     descriptor: &SandboxRuntimeDescriptor,
     config: &BoundaryConfig,

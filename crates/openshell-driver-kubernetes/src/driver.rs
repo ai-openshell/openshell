@@ -5812,7 +5812,7 @@ impl KubernetesComputeDriver {
     /// pod in the sandbox namespace, so isolation never depends on a
     /// per-sandbox object's lifecycle. The per-sandbox fence and control
     /// policy only add allowances on top of it. The policy selects every
-    /// virt-launcher pod in the namespace — the `PoC`'s sandbox namespaces
+    /// virt-launcher pod in the namespace — the driver's sandbox namespaces
     /// are OpenShell-managed — including VMs other than this driver's.
     async fn ensure_kubevirt_launcher_isolation(
         &self,
@@ -7211,11 +7211,11 @@ impl KubernetesComputeDriver {
                 .map(|shared| shared.config().clone()),
         };
         let mut reconcile_tick = tokio::time::interval(FENCE_RECONCILE_INTERVAL);
-        // R3: a root workload whose generation ended terminally keeps
-        // executing unsupervised (fenced, but burning CPU and writing the
-        // workspace PVC) while the user sees Error — the watch halts the
-        // VM (runStrategy Halted, a trusted control-plane action) when a
-        // root-mode sandbox reaches SupervisorFailed (which covers the
+        // R3: a guest whose generation ended terminally keeps executing
+        // unsupervised (fenced, but burning CPU and writing the workspace
+        // PVC) while the user sees Error — the watch halts the VM
+        // (runStrategy Halted, a trusted control-plane action) when a
+        // sandbox reaches SupervisorFailed (which covers the
         // reset-detection path).
         tokio::spawn(async move {
             async fn emit(
@@ -7248,9 +7248,9 @@ impl KubernetesComputeDriver {
                 ) else {
                     return true;
                 };
-                // R3: halt the VM when a root-mode generation ended while
-                // the guest keeps running (SupervisorFailed with a live
-                // VMI — the P1/P2 reset-detection outcome). Already-halted
+                // R3: halt the VM when a generation ended while the
+                // guest keeps running (SupervisorFailed with a live VMI —
+                // the P1/P2 reset-detection outcome). Already-halted
                 // VMs and terminal VM failures (the guest is dead) are
                 // skipped.
                 if supervisor_failure.is_some() {
@@ -7282,14 +7282,14 @@ impl KubernetesComputeDriver {
                             Ok(_) => {
                                 warn!(
                                     sandbox = %kube_name,
-                                    "halted root-workload VM after terminal generation end (R3)"
+                                    "halted VM after terminal generation end (R3)"
                                 );
                             }
                             Err(error) => {
                                 warn!(
                                     sandbox = %kube_name,
                                     %error,
-                                    "could not halt root-workload VM after terminal generation end (R3)"
+                                    "could not halt VM after terminal generation end (R3)"
                                 );
                             }
                         }
@@ -7368,10 +7368,9 @@ impl KubernetesComputeDriver {
                             }
                             // Re-emit the paired VM snapshot with the new
                             // phase so terminal VMI states surface promptly.
-                            // PoC note: this re-GETs the VM inside the
-                            // select loop for every VMI event — a plain GET
-                            // per phase change, not a watch join. Fine at
-                            // PoC scale; a shared snapshot cache is the
+                            // This re-GETs the VM inside the select loop for
+                            // every VMI event — a plain GET per phase change,
+                            // not a watch join. A shared snapshot cache is the
                             // follow-up if VMI churn ever matters.
                             if let Some(name) = obj.metadata.name.clone() {
                                 let vm_api = crate::kubevirt::virtual_machine_api(

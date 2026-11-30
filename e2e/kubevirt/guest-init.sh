@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# KubeVirt guest init for OpenShell sandboxes (proof of concept).
+# KubeVirt guest init for OpenShell sandboxes.
 #
 # Runs as PID 1 (kernel arg init=/opt/openshell/init inside the purpose-built
 # containerDisk from e2e/kubevirt/build-guest-image.sh). Modeled on the libkrun
@@ -41,7 +41,7 @@ export TERM=xterm
 BOOT_START=$(date +%s 2>/dev/null || echo 0)
 ts() {
     now=$(date +%s 2>/dev/null || echo 0)
-    echo "[kvpoc-init $((now - BOOT_START))s] $*"
+    echo "[openshell-guest-init $((now - BOOT_START))s] $*"
 }
 
 mount_fs() {
@@ -241,15 +241,14 @@ main() {
         fi
         ts "environment verified clean (no B64 or token vars)"
         # Run the boundary as a child (not exec) so PID 1 can power off on
-        # exit (see the wait + poweroff below). Every KubeVirt guest is
-        # the untrusted root-workload class: the workload runs as uid 0
-        # and the boundary launches in privileged mode (in-guest
-        # enforcement is meaningless against root — the fence, the
-        # supervisor's policy, and the driver's checks are the boundary).
-        # The identity must be exactly 0/0; anything else is a tampered
-        # or mismatched payload.
-        if [ "${launch_uid}" != "0" ] || [ "${launch_gid}" != "0" ]; then
-            ts "FATAL: KubeVirt guests run as root; payload identity ${launch_uid}:${launch_gid} is invalid"
+        # exit (see the wait + poweroff below). The guest boots OpenShell's
+        # capability-free boundary: the workload runs as the guest image's
+        # unprivileged account and keeps the full in-guest posture
+        # (capability drop, no_new_privs, Landlock, seccomp) on top of the
+        # per-sandbox egress fence. A zero identity is never a valid guest
+        # payload — PID 1 is the only root process in the guest.
+        if [ "${launch_uid}" = "0" ] || [ "${launch_gid}" = "0" ]; then
+            ts "FATAL: the guest workload identity must be nonzero; payload identity ${launch_uid}:${launch_gid} is invalid"
             return 1
         fi
         # The boundary binary comes from the initramfs bind path when
@@ -263,8 +262,10 @@ main() {
             BOUNDARY_BIN=/run/openshell/openshell-sandbox
             ts "boundary from the verified trusted path (${BOUNDARY_BIN})"
         fi
-        ts "launching privileged (root-workload) boundary"
-        "${BOUNDARY_BIN}" launch-privileged \
+        ts "launching capability-free boundary as ${launch_uid}:${launch_gid}"
+        # shellcheck disable=SC2086
+        "${BOUNDARY_BIN}" launch-capability-free \
+            "${launch_uid}" "${launch_gid}" \
             /.openshell/state/bootstrap/boundary.json &
         SANDBOX_PID=$!
     else

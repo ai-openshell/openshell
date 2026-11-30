@@ -171,7 +171,7 @@ pub enum KubernetesRuntimeMode {
     #[default]
     Pod,
     /// Provision sandboxes as `kubevirt.io/v1` `VirtualMachine` objects
-    /// reconciled by the `KubeVirt` controller (proof of concept).
+    /// reconciled by the `KubeVirt` controller.
     #[serde(rename = "kubevirt", alias = "kube-virt")]
     KubeVirt,
 }
@@ -187,7 +187,7 @@ impl std::fmt::Display for KubernetesRuntimeMode {
 
 /// How the guest workload runs.
 ///
-/// `KubeVirt` runtime mode settings (proof of concept).
+/// `KubeVirt` runtime mode settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubeVirtConfig {
@@ -531,7 +531,7 @@ pub struct KubernetesComputeConfig {
     pub sandbox_gid: Option<u32>,
     /// Runtime substrate the driver provisions sandboxes on. Defaults to
     /// `pod` (Agent Sandbox CRs). `kubevirt` creates `KubeVirt`
-    /// `VirtualMachine` objects directly (proof of concept).
+    /// `VirtualMachine` objects directly.
     pub runtime: KubernetesRuntimeMode,
     /// `KubeVirt` settings, used only when `runtime = "kubevirt"`.
     pub kubevirt: KubeVirtConfig,
@@ -757,24 +757,18 @@ impl KubernetesComputeConfig {
         )
     }
 
-    /// Validate the `KubeVirt` runtime mode configuration (`PoC` constraints).
+    /// Validate the `KubeVirt` runtime mode configuration.
     ///
-    /// The `KubeVirt` runtime supports the same supervisor topologies as the
-    /// pod path: the default is a dedicated supervisor Pod per sandbox
-    /// (`supervisor_topology` unset), and `supervisor_topology = "gateway"`
-    /// places each generation on the gateway's shared supervisor. Which
-    /// objects the driver provisions differs per topology, but the topology
-    /// rules themselves (`gateway` requires `shared_supervisor`; `workspace`
-    /// is not implemented) are enforced by [`Self::validate_supervisor_topology`]
-    /// for both runtimes, so they are not repeated here.
+    /// The `KubeVirt` runtime supports one supervisor topology: a dedicated
+    /// supervisor Pod per sandbox, which is what an unset
+    /// `supervisor_topology` selects. The gateway-shared supervisor is
+    /// refused: it has never run against a KubeVirt guest, and the mode is
+    /// not a place to start.
     ///
-    /// `grpc_endpoint` is required for the dedicated topology — its
-    /// supervisor Pod must reach the gateway, exactly as the pod path's
-    /// supervisor Pods do — but not for the shared topology, whose guest
-    /// never learns the gateway endpoint (the boundary resolves the shared
-    /// supervisor's Service through the API). Any scheme is accepted: a
-    /// dedicated supervisor carries client TLS material, so an `https://`
-    /// endpoint (the TLS demo's shape) is as valid as an `http://` one.
+    /// `grpc_endpoint` is therefore required — the dedicated supervisor Pod
+    /// must reach the gateway, exactly as the pod path's supervisor Pods do.
+    /// Any scheme is accepted: a dedicated supervisor carries client TLS
+    /// material, so an `https://` endpoint is as valid as an `http://` one.
     pub fn validate_kubevirt_config(&self) -> Result<(), String> {
         if self.runtime != KubernetesRuntimeMode::KubeVirt {
             return Ok(());
@@ -809,10 +803,9 @@ impl KubernetesComputeConfig {
                 self.workspace_mode
             ));
         }
-        // Every KubeVirt guest runs its workload as root and its boundary
-        // is untrusted, so the dedicated supervisor is required: a shared
-        // supervisor would let a parser bug reached by a hostile root guest
-        // cross tenants.
+        // One supervisor per sandbox: the gateway-shared supervisor has
+        // never run against a KubeVirt guest, and only the dedicated Pod has
+        // ever been exercised end to end.
         if self.supervisor_topology.is_some() {
             return Err(
                 "kubevirt runtime requires the dedicated supervisor topology \
