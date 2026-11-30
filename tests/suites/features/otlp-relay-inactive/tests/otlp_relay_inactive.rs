@@ -46,6 +46,10 @@ async fn relay_is_inert_without_collector(cx: &mut Context) -> testkit::Result {
         .await?;
     let output = run.success()?.output();
     testkit::ensure!(
+        !output.contains("ENDPOINT http"),
+        "this gateway has the agent trace relay enabled; this suite needs a gateway without it:\n{output}"
+    );
+    testkit::ensure!(
         output.contains("ENDPOINT unset"),
         "a relay endpoint was injected while the relay is inactive:\n{output}"
     );
