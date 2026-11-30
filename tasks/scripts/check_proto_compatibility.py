@@ -5,11 +5,13 @@
 
 import argparse
 import io
+import json
 import os
 import subprocess
 import sys
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from release import _parse_prerelease_tag, _parse_semver_tag
@@ -21,7 +23,43 @@ def git(*args: str) -> str:
     ).stdout.strip()
 
 
-def train_policy(ref: str, release: str | None) -> tuple[str, str, bool]:
+NONE = "none"
+PATCH = "patch"
+MINOR = "minor"
+
+
+@dataclass(frozen=True)
+class TrainPolicy:
+    """Protobuf change policy for the active release train.
+
+    - ``none``: no pre-release train is active. Additive changes may merge so a
+      ``feat:`` change can start the next minor train; breaking changes are
+      forbidden.
+    - ``patch``: a patch train or patch tag. ``proto/`` is frozen: neither
+      breaking nor additive descriptor changes are allowed.
+    - ``minor``: a minor (or major) train or tag. Additive changes are allowed,
+      and breaking changes are reported as warnings during ``0.x``.
+    """
+
+    baseline: str
+    description: str
+    kind: str
+
+    @property
+    def allows_breaks(self) -> bool:
+        return self.kind == MINOR
+
+    @property
+    def allows_additions(self) -> bool:
+        return self.kind != PATCH
+
+
+def train_kind(version: tuple[int, int, int], previous: tuple[int, int, int]) -> str:
+    """Classify a release newer than the latest stable release."""
+    return MINOR if version[:2] > previous[:2] else PATCH
+
+
+def train_policy(ref: str, release: str | None) -> TrainPolicy:
     tags = git("tag", "--merged", ref, "--list", "v*").splitlines()
     stable = sorted(
         (version, tag)
@@ -33,7 +71,7 @@ def train_policy(ref: str, release: str | None) -> tuple[str, str, bool]:
             (version, tag) for tag in tags if (version := _parse_prerelease_tag(tag))
         )
         if not prereleases or (stable and prereleases[-1][0][:3] <= stable[-1][0]):
-            return "", "none", False
+            return TrainPolicy("", NONE, NONE)
         release = prereleases[-1][1]
 
     if not stable:
@@ -46,8 +84,56 @@ def train_policy(ref: str, release: str | None) -> tuple[str, str, bool]:
     if version <= previous:
         raise ValueError(f"Release {release} must be newer than stable {baseline}.")
     train = "v" + ".".join(map(str, version))
-    allows_breaks = version[:2] > previous[:2]
-    return baseline, f"{train} (latest stable: {baseline})", allows_breaks
+    kind = train_kind(version, previous)
+    return TrainPolicy(baseline, f"{train} {kind} (latest stable: {baseline})", kind)
+
+
+def definitions(image: dict) -> set[str]:
+    """Wire-relevant definitions in a ``buf build`` JSON image.
+
+    Fields and enum values are keyed by number, so a rename is not an
+    addition. Removals are left to ``buf breaking``.
+    """
+    found: set[str] = set()
+
+    def add_enum(prefix: str, enum: dict) -> None:
+        name = f"{prefix}.{enum['name']}" if prefix else enum["name"]
+        found.add(f"enum {name}")
+        for value in enum.get("value", []):
+            found.add(f"enum value {name}={value.get('number', 0)}")
+
+    def add_message(prefix: str, message: dict) -> None:
+        name = f"{prefix}.{message['name']}" if prefix else message["name"]
+        found.add(f"message {name}")
+        for field in message.get("field", []):
+            found.add(f"field {name}#{field['number']}")
+        for extension in message.get("extension", []):
+            found.add(f"extension {extension['extendee']}#{extension['number']}")
+        for nested in message.get("nestedType", []):
+            add_message(name, nested)
+        for enum in message.get("enumType", []):
+            add_enum(name, enum)
+
+    for file in image.get("file", []):
+        package = file.get("package", "")
+        for message in file.get("messageType", []):
+            add_message(package, message)
+        for enum in file.get("enumType", []):
+            add_enum(package, enum)
+        for extension in file.get("extension", []):
+            found.add(f"extension {extension['extendee']}#{extension['number']}")
+        for service in file.get("service", []):
+            service_name = (
+                f"{package}.{service['name']}" if package else service["name"]
+            )
+            found.add(f"service {service_name}")
+            for method in service.get("method", []):
+                found.add(f"rpc {service_name}/{method['name']}")
+    return found
+
+
+def added_definitions(before: dict, after: dict) -> list[str]:
+    return sorted(definitions(after) - definitions(before))
 
 
 def export_proto(ref: str, destination: Path) -> None:
@@ -58,7 +144,28 @@ def export_proto(ref: str, destination: Path) -> None:
         snapshot.extractall(destination, filter="data")
 
 
-def compare(candidate: str, baseline: str, allows_breaks: bool) -> int:
+def build_image(snapshot: Path, error_format: str) -> dict:
+    """Build ``proto/`` into a JSON descriptor image without source info."""
+    output = snapshot / "image.json"
+    subprocess.run(
+        [
+            "buf",
+            "build",
+            "proto",
+            "--exclude-imports",
+            "--exclude-source-info",
+            "--error-format",
+            error_format,
+            "-o",
+            str(output),
+        ],
+        cwd=snapshot,
+        check=True,
+    )
+    return json.loads(output.read_text())
+
+
+def compare(candidate: str, baseline: str, policy: TrainPolicy) -> int:
     with tempfile.TemporaryDirectory(prefix="openshell-proto-") as directory:
         root = Path(directory)
         export_proto(baseline, root / "before")
@@ -68,20 +175,22 @@ def compare(candidate: str, baseline: str, allows_breaks: bool) -> int:
         )
         # Buf also returns 100 for compiler diagnostics. Validate both snapshots
         # before treating that status from `breaking` as an allowed API change.
-        for snapshot in ("before", "after"):
-            subprocess.run(
-                [
-                    "buf",
-                    "build",
-                    "proto",
-                    "--error-format",
-                    error_format,
-                    "-o",
-                    os.devnull,
-                ],
-                cwd=root / snapshot,
-                check=True,
-            )
+        images = {
+            snapshot: build_image(root / snapshot, error_format)
+            for snapshot in ("before", "after")
+        }
+        frozen = 0
+        if not policy.allows_additions:
+            additions = added_definitions(images["before"], images["after"])
+            prefix = "::error ::" if error_format == "github-actions" else ""
+            for addition in additions:
+                print(f"{prefix}Patch train freezes proto/: added {addition}")
+            if additions:
+                print(
+                    "Additive protobuf changes belong in a minor train; merge them "
+                    "after this patch release or start the next minor train."
+                )
+                frozen = 1
         result = subprocess.run(
             [
                 "buf",
@@ -100,14 +209,14 @@ def compare(candidate: str, baseline: str, allows_breaks: bool) -> int:
             check=False,
         )
         diagnostics = result.stdout + result.stderr
-        if result.returncode == 100 and allows_breaks:
+        if result.returncode == 100 and policy.allows_breaks:
             print(diagnostics.replace("::error ", "::warning "), end="")
             print(
                 "Breaking changes allowed by the version increment; review migration guidance."
             )
-            return 0
+            return frozen
         print(diagnostics, end="")
-        return result.returncode
+        return result.returncode or frozen
 
 
 def main() -> int:
@@ -121,17 +230,19 @@ def main() -> int:
         "rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}"
     )
     release = ref.removeprefix("refs/tags/") if ref.startswith("refs/tags/") else None
-    stable, train, allows_breaks = train_policy(candidate, release)
-    baseline = f"refs/tags/{stable}" if release else candidate
+    policy = train_policy(candidate, release)
+    baseline = f"refs/tags/{policy.baseline}" if release else candidate
     if not release:
         # merge-tree writes only Git objects, leaving HEAD and the worktree
         # intact. Target-only additions are therefore not mistaken for deletions.
         candidate = git("merge-tree", "--write-tree", baseline, "HEAD").splitlines()[0]
     print(
-        f"Train: {train}; breaking changes {'allowed' if allows_breaks else 'forbidden'}"
+        f"Train: {policy.description}; "
+        f"additive changes {'allowed' if policy.allows_additions else 'forbidden'}; "
+        f"breaking changes {'allowed' if policy.allows_breaks else 'forbidden'}"
     )
     print(f"Comparing {candidate} against {baseline}", flush=True)
-    return compare(candidate, baseline, allows_breaks)
+    return compare(candidate, baseline, policy)
 
 
 if __name__ == "__main__":
