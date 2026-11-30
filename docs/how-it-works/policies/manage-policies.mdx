@@ -71,8 +71,8 @@ does not fall back to the default policy.
 A sandbox's policy has two views. The base policy is the policy you set for the
 sandbox. The effective policy is the base policy plus any rules that attached
 providers add, and the sandbox enforces it once the latest revision loads. While
-a global policy is active, both views show the global policy. `--base` shows the
-base policy, and `--full` shows the effective policy:
+a global YAML policy is active, both views of a YAML sandbox show the global
+policy. `--base` shows the base policy, and `--full` shows the effective policy:
 
 ```shell
 openshell policy get my-sandbox --base
@@ -332,9 +332,11 @@ filesystem and process changes still apply.
 ## Apply a Global Policy
 
 A gateway administrator can apply one policy to every sandbox on the gateway.
-The global policy replaces each sandbox's policy and blocks sandbox policy
-changes until you delete it. These commands require the platform administrator
-role:
+A global YAML policy replaces each YAML sandbox's policy and blocks sandbox
+policy changes until you delete it. A global Cedar policy applies to Cedar
+sandboxes instead, combined with each sandbox's own policy; refer to
+[Write Sandbox Policies in Cedar](/how-it-works/policies/cedar#gateway-wide-cedar-policy). These
+commands require the platform administrator role:
 
 | Task | Command |
 |---|---|

@@ -50,6 +50,20 @@ The CLI sends the file's text to the gateway, which validates it and rejects an 
 
 The CLI does not currently configure middleware, endpoint settings, or a custom process identity for Cedar policies. When one of these, or Landlock compatibility, is set through the policy API, `openshell policy set` with a Cedar file keeps it and replaces only the Cedar source. YAML policies retain their existing configuration sections.
 
+## Gateway-Wide Cedar Policy
+
+Set a Cedar policy that applies to every Cedar sandbox:
+
+```shell
+openshell policy set --global --policy ./fleet.cedar
+```
+
+The gateway combines it with each Cedar sandbox's own policy, so its permits give every Cedar sandbox a baseline and its `forbid` policies act as guardrails no sandbox policy can override. A gateway-wide Cedar policy holds Cedar text only; middleware, endpoint settings, and process identity stay with each sandbox.
+
+The gateway holds one gateway-wide policy, YAML or Cedar, and setting one replaces the other. A gateway-wide Cedar policy does not apply to YAML sandboxes, and a gateway-wide YAML policy does not apply to Cedar sandboxes, so a Cedar sandbox keeps its own policy when it starts or restarts. Remove it with `openshell policy delete --global`.
+
+The gateway rejects a gateway-wide change that would make any Cedar sandbox's combined policy invalid, or that would remove a filesystem grant from a sandbox, and names the sandboxes affected.
+
 ## Policy Model
 
 Every policy is evaluated against a fixed schema in the `Sandbox` namespace. The principal is always a `Sandbox::Process`. Sandbox identity attributes are not yet available to policies: every request carries the same placeholder `user` and `group`, so OpenShell rejects a policy that reads `principal.user` or `principal.group`. Every request is also evaluated as the same placeholder process, so OpenShell rejects a policy that tests which process the principal is, such as `principal == Sandbox::Process::"..."` or `principal in ...` in its scope or conditions. Write `principal` or `principal is Sandbox::Process`.
@@ -450,7 +464,6 @@ when { context.method == "GET" };
 ## Limitations
 
 - A sandbox cannot switch between YAML and Cedar after creation. Recreate the sandbox to change formats.
-- Global policies must be YAML.
 - Incremental `openshell policy update` merges are not available for Cedar policies. Use `openshell policy set` with the full policy.
 - Policy templates are not supported.
 - A policy cannot nest brackets more than 64 deep or chain more than 1,024 operators in one policy. Replace a long `||` chain with a set literal such as `["a", "b"].contains(context.path)`, or split the policy.
