@@ -65,8 +65,10 @@ not a tenant isolation boundary.
 
 ## Standalone mode
 
-When you start `openshell-driver-kubernetes` directly, pass `--bind-socket PATH`
-to listen on a private Unix socket. If you used the default TCP listener for
+When you start `openshell-driver-kubernetes` directly, use a directory dedicated to the driver,
+for example `--bind-socket "$XDG_RUNTIME_DIR/openshell-kubernetes/driver.sock"`.
+The driver sets the socket's parent directory to mode `0700`, even if it already exists.
+If you used the default TCP listener for
 local development, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
 
 ## Runtime Model
