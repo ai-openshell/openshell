@@ -475,16 +475,22 @@ impl MxcComputeBackend {
             resource_capabilities: None,
             rootfs_tar_staging_dir: String::new(),
             rootfs_tar_max_bytes: 0,
+            proxy_filesystem_baseline: None,
             extension: Some(openshell_core::extension_protocol::extension_metadata(
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/mxc",
                 openshell_core::VERSION,
-                [],
+                [
+                    openshell_core::extension_protocol::COMPUTE_INGRESS_ADMISSION.to_string(),
+                    openshell_core::extension_protocol::COMPUTE_RESOURCE_CONTRACT.to_string(),
+                ],
             )),
         }
     }
 
     fn validate_sandbox_fields(sandbox: &DriverSandbox) -> Result<(), tonic::Status> {
+        openshell_core::resource_contract::validate_request(sandbox, None, true)
+            .map_err(tonic::Status::failed_precondition)?;
         if let Some(spec) = &sandbox.spec {
             if effective_driver_gpu_count(driver_gpu_requirements(
                 spec.resource_requirements.as_ref(),

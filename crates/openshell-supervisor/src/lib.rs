@@ -44,6 +44,8 @@ use std::time::Duration;
 use tracing::{Instrument as _, debug, info, warn};
 
 use openshell_core::PolicyValidationFailureMode;
+use openshell_core::backend_startup::{BackendStartupStage, backend_startup_diagnostic};
+use openshell_core::filesystem_baseline::FilesystemBaseline;
 use openshell_supervisor_control::RegistrationTraceContext;
 
 use openshell_ocsf::{
@@ -1261,6 +1263,7 @@ pub async fn run_sandbox_instance(
         Some(image_discovery),
         &RemoteStartupGateway {
             gateway: gateway.clone(),
+            proxy_filesystem_baseline: selected_backend.proxy_filesystem_baseline().cloned(),
         },
     )
     .instrument(tracing::info_span!(parent: &startup, "supervisor.policy.load"))
@@ -1372,7 +1375,7 @@ pub async fn run_sandbox_instance(
     // supervisor-owned handles shared with the backend.
     let admitted_backend_name = selected_backend.backend_name().to_string();
     let ca_file_paths = Arc::new(std::sync::Mutex::new(None));
-    let (bound, proxy_listener) = selected_backend
+    let attached = selected_backend
         .attach(
             backend_setup::BackendServices {
                 ca_file_paths: ca_file_paths.clone(),
@@ -1393,7 +1396,22 @@ pub async fn run_sandbox_instance(
             },
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.boundary.attach"))
-        .await?;
+        .await;
+    let (bound, proxy_listener) = match attached {
+        Ok(attached) => attached,
+        Err(error) => {
+            if let (Some(sandbox_id), Some(gateway)) = (sandbox_id.as_deref(), gateway.as_ref()) {
+                Box::pin(report_backend_startup_failure(
+                    gateway,
+                    sandbox_id,
+                    &loaded_policy_origin,
+                    &error,
+                ))
+                .await;
+            }
+            return Err(error);
+        }
+    };
     info!(backend = %admitted_backend_name, "Isolation boundary attached");
     let remote_boundary = (bound, admitted_backend_name, ca_file_paths);
 
@@ -1471,11 +1489,27 @@ pub async fn run_sandbox_instance(
     let adopts_running_agent = remote_boundary.0.adopts_running_agent();
     let (bound, backend_name, ca_file_paths) = remote_boundary;
     let confirm = Box::pin(async {
-        let ready = bound
+        let ready = match bound
             .confirm()
             .instrument(tracing::info_span!(parent: &startup, "supervisor.boundary.confirm"))
             .await
-            .map_err(|error| miette::miette!(error.to_string()))?;
+        {
+            Ok(ready) => ready,
+            Err(error) => {
+                let error = backend_setup::startup_error(BackendStartupStage::Confirm, error);
+                if let (Some(sandbox_id), Some(gateway)) = (sandbox_id.as_deref(), gateway.as_ref())
+                {
+                    report_backend_startup_failure(
+                        gateway,
+                        sandbox_id,
+                        &loaded_policy_origin,
+                        &error,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        };
         info!(backend = %backend_name, "Isolation boundary enforcement confirmed");
         Ok::<_, miette::Report>(ready)
     });
@@ -2287,80 +2321,32 @@ fn proxy_baseline_paths() -> (Vec<String>, Vec<String>) {
     )
 }
 
-fn enrich_proto_baseline_paths_with<F>(
-    proto: &mut openshell_core::proto::SandboxPolicy,
-    ro: &[String],
-    rw: &[String],
-    path_exists: F,
-) -> bool
-where
-    F: Fn(&str) -> bool,
-{
-    if ro.is_empty() && rw.is_empty() {
-        return false;
-    }
-
-    let fs = proto
-        .filesystem
-        .get_or_insert_with(|| openshell_core::proto::FilesystemPolicy {
-            include_workdir: true,
-            ..Default::default()
-        });
-
-    let mut modified = false;
-    for path in ro {
-        if !fs.read_only.iter().any(|p| p == path) && !fs.read_write.iter().any(|p| p == path) {
-            if !path_exists(path) {
-                debug!(
-                    path,
-                    "Baseline read-only path does not exist, skipping enrichment"
-                );
-                continue;
-            }
-            fs.read_only.push(path.clone());
-            modified = true;
-        }
-    }
-    for path in rw {
-        if fs.read_write.iter().any(|p| p == path) {
-            continue;
-        }
-        if !path_exists(path) {
-            debug!(
-                path,
-                "Baseline read-write path does not exist, skipping enrichment"
-            );
-            continue;
-        }
-        if fs.read_only.iter().any(|p| p == path) {
-            continue;
-        }
-        fs.read_write.push(path.clone());
-        modified = true;
-    }
-
-    modified
-}
-
 /// Ensure a proto `SandboxPolicy` includes the baseline filesystem paths
 /// required by proxy-mode sandboxes. Paths are only added if
 /// missing; user-specified paths are never removed.
 ///
 /// Returns `true` if the policy was modified (caller may want to sync back).
-fn enrich_proto_baseline_paths(proto: &mut openshell_core::proto::SandboxPolicy) -> bool {
+fn enrich_proto_baseline_paths(
+    proto: &mut openshell_core::proto::SandboxPolicy,
+    baseline: Option<&FilesystemBaseline>,
+) -> bool {
     if proto.network_policies.is_empty() {
         return false;
     }
-    let (ro, rw) = proxy_baseline_paths();
-
-    // Baseline paths are system-injected, not user-specified.  Skip paths
-    // that do not exist in this container image to avoid noisy warnings from
-    // Landlock and, more critically, to prevent a single missing baseline
-    // path from abandoning the entire Landlock ruleset under best-effort
-    // mode (see issue #664).
-    let modified = enrich_proto_baseline_paths_with(proto, &ro, &rw, |path| {
-        std::path::Path::new(path).exists()
-    });
+    let modified = if let Some(baseline) = baseline {
+        // Backend-advertised paths belong to the workload namespace, not this
+        // supervisor's host filesystem. They are unconditional prerequisites.
+        baseline.enrich(proto, |_| true)
+    } else {
+        // Legacy Linux image defaults retain existence filtering: a missing
+        // path must not cause Landlock to abandon the ruleset (issue #664).
+        let (read_only, read_write) = proxy_baseline_paths();
+        FilesystemBaseline {
+            read_only,
+            read_write,
+        }
+        .enrich(proto, |path| std::path::Path::new(path).exists())
+    };
 
     if modified {
         ocsf_emit!(
@@ -2396,17 +2382,22 @@ fn proto_sync_payload_for_enriched_policy(
 /// Ensure a `SandboxPolicy` (Rust type) includes the baseline filesystem
 /// paths required by proxy-mode sandboxes. Used for the
 /// local-file code path where no proto is available.
-fn enrich_sandbox_baseline_paths(policy: &mut SandboxPolicy) {
+fn enrich_sandbox_baseline_paths(
+    policy: &mut SandboxPolicy,
+    baseline: Option<&FilesystemBaseline>,
+) {
     if !matches!(policy.network.mode, NetworkMode::Proxy) {
         return;
     }
-    let (ro, rw) = proxy_baseline_paths();
+    let (ro, rw) = baseline.map_or_else(proxy_baseline_paths, |baseline| {
+        (baseline.read_only.clone(), baseline.read_write.clone())
+    });
 
     let mut modified = false;
     for path in &ro {
         let p = std::path::PathBuf::from(path);
         if !policy.filesystem.read_only.contains(&p) && !policy.filesystem.read_write.contains(&p) {
-            if !p.exists() {
+            if baseline.is_none() && !p.exists() {
                 debug!(
                     path,
                     "Baseline read-only path does not exist, skipping enrichment"
@@ -2422,7 +2413,7 @@ fn enrich_sandbox_baseline_paths(policy: &mut SandboxPolicy) {
         if policy.filesystem.read_only.contains(&p) || policy.filesystem.read_write.contains(&p) {
             continue;
         }
-        if !p.exists() {
+        if baseline.is_none() && !p.exists() {
             debug!(
                 path,
                 "Baseline read-write path does not exist, skipping enrichment"
@@ -2507,7 +2498,7 @@ mod baseline_tests {
             },
         );
 
-        enrich_proto_baseline_paths(&mut policy);
+        enrich_proto_baseline_paths(&mut policy, None);
 
         let filesystem = policy.filesystem.expect("filesystem policy");
         assert!(filesystem.read_only.contains(&"/proc".to_string()));
@@ -2621,7 +2612,7 @@ mod baseline_tests {
         );
         let original = policy.clone();
 
-        let enriched = enrich_proto_baseline_paths(&mut policy);
+        let enriched = enrich_proto_baseline_paths(&mut policy, None);
 
         assert!(!enriched);
         assert_eq!(policy, original);
@@ -2645,7 +2636,7 @@ mod baseline_tests {
             process: ProcessPolicy::default(),
         };
 
-        enrich_sandbox_baseline_paths(&mut policy);
+        enrich_sandbox_baseline_paths(&mut policy, None);
 
         assert!(
             policy.filesystem.read_only.contains(&PathBuf::from("/tmp")),
@@ -2658,6 +2649,57 @@ mod baseline_tests {
                 .contains(&PathBuf::from("/tmp")),
             "baseline enrichment must not promote explicit read_only /tmp to read_write"
         );
+    }
+
+    #[test]
+    fn selected_backend_baseline_replaces_linux_defaults_in_both_policy_formats() {
+        let baseline = FilesystemBaseline {
+            read_only: vec!["/platform-runtime-not-on-host".into()],
+            read_write: vec!["/explicit-read-only".into()],
+        };
+        for baseline in [baseline, FilesystemBaseline::default()] {
+            baseline.validate().unwrap();
+            let mut proto = openshell_policy::restrictive_default_policy();
+            proto.filesystem = Some(openshell_core::proto::FilesystemPolicy {
+                read_only: vec!["/explicit-read-only".into()],
+                ..Default::default()
+            });
+            proto.network_policies.insert(
+                "proxy".into(),
+                openshell_core::proto::NetworkPolicyRule::default(),
+            );
+            enrich_proto_baseline_paths(&mut proto, Some(&baseline));
+            let filesystem = proto.filesystem.unwrap();
+            let mut expected = vec!["/explicit-read-only".to_string()];
+            expected.extend(baseline.read_only.iter().cloned());
+            assert_eq!(filesystem.read_only, expected);
+            assert!(filesystem.read_write.is_empty());
+
+            let mut local = SandboxPolicy {
+                version: 1,
+                filesystem: FilesystemPolicy {
+                    read_only: vec!["/explicit-read-only".into()],
+                    read_write: vec![],
+                    include_workdir: false,
+                },
+                network: NetworkPolicy {
+                    mode: NetworkMode::Proxy,
+                    proxy: None,
+                },
+                landlock: LandlockPolicy::default(),
+                process: ProcessPolicy::default(),
+            };
+            enrich_sandbox_baseline_paths(&mut local, Some(&baseline));
+            assert_eq!(
+                local.filesystem.read_only,
+                expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+            );
+            assert!(local.filesystem.read_write.is_empty());
+            local.network.mode = NetworkMode::Block;
+            let original = local.filesystem.read_only.clone();
+            enrich_sandbox_baseline_paths(&mut local, Some(&baseline));
+            assert_eq!(local.filesystem.read_only, original);
+        }
     }
 }
 
@@ -2736,6 +2778,9 @@ where
 }
 
 trait StartupGateway: Send + Sync {
+    fn proxy_filesystem_baseline(&self) -> Option<FilesystemBaseline> {
+        None
+    }
     fn snapshot(
         &self,
         sandbox: &str,
@@ -2762,6 +2807,7 @@ trait StartupGateway: Send + Sync {
 
 struct RemoteStartupGateway {
     gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+    proxy_filesystem_baseline: Option<FilesystemBaseline>,
 }
 
 impl RemoteStartupGateway {
@@ -2773,6 +2819,9 @@ impl RemoteStartupGateway {
 }
 
 impl StartupGateway for RemoteStartupGateway {
+    fn proxy_filesystem_baseline(&self) -> Option<FilesystemBaseline> {
+        self.proxy_filesystem_baseline.clone()
+    }
     async fn snapshot(
         &self,
         sandbox: &str,
@@ -2940,6 +2989,7 @@ async fn load_policy(
         None,
         &RemoteStartupGateway {
             gateway: openshell_gateway,
+            proxy_filesystem_baseline: None,
         },
     )
     .await
@@ -2962,6 +3012,12 @@ async fn load_policy_with_gateway(
     gateway: &impl StartupGateway,
 ) -> Result<LoadedPolicy> {
     use openshell_core::proto::ConfigurationAdmissionState;
+    let proxy_baseline = gateway.proxy_filesystem_baseline();
+    if let Some(baseline) = &proxy_baseline {
+        baseline
+            .validate()
+            .map_err(|error| miette::miette!(error))?;
+    }
     // File mode: load OPA engine from rego rules + YAML data (dev override)
     if let (Some(policy_file), Some(data_file)) = (&policy_rules, &policy_data) {
         if sandbox_id.is_some() && openshell_gateway.is_some() {
@@ -3015,7 +3071,7 @@ async fn load_policy_with_gateway(
             landlock: config.landlock,
             process: config.process,
         };
-        enrich_sandbox_baseline_paths(&mut policy);
+        enrich_sandbox_baseline_paths(&mut policy, proxy_baseline.as_ref());
         // File mode has no operator-registered middleware to connect.
         return Ok(LoadedPolicy {
             policy,
@@ -3064,6 +3120,7 @@ async fn load_policy_with_gateway(
             reconciliation_attempts += 1;
             let mut snapshot =
                 grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+            let mut written_at_startup = false;
 
             if snapshot.policy.is_none() && !snapshot.configuration_error.is_empty() {
                 reject_startup_configuration(
@@ -3105,7 +3162,7 @@ async fn load_policy_with_gateway(
                 };
                 // Enrich before syncing so the gateway baseline includes
                 // baseline paths from the start.
-                enrich_proto_baseline_paths(&mut discovered);
+                enrich_proto_baseline_paths(&mut discovered, proxy_baseline.as_ref());
                 strip_proto_provider_policy_entries(&mut discovered);
                 // Sync and re-fetch over a single connection to avoid extra
                 // TLS handshakes.
@@ -3115,7 +3172,10 @@ async fn load_policy_with_gateway(
                 })
                 .await;
                 snapshot = match synced {
-                    Ok(synced) => synced,
+                    Ok(synced) => {
+                        written_at_startup |= synced.version != snapshot.version;
+                        synced
+                    }
                     Err(error) => {
                         // The gateway stored nothing, so report the rejection
                         // against the snapshot this upload was built from and
@@ -3169,8 +3229,8 @@ async fn load_policy_with_gateway(
             // A Cedar-authored policy's Landlock grants come from the Cedar
             // text, not `filesystem`, so its baseline paths are added after
             // extraction in `prepare_startup_configuration` instead.
-            let enriched =
-                !proto_policy.is_cedar() && enrich_proto_baseline_paths(&mut proto_policy);
+            let enriched = !proto_policy.is_cedar()
+                && enrich_proto_baseline_paths(&mut proto_policy, proxy_baseline.as_ref());
             let sync_policy = proto_sync_payload_for_enriched_policy(&proto_policy, enriched)
                 .filter(|_| snapshot.policy_source == openshell_core::proto::PolicySource::Sandbox);
             if let Some(sync_policy) = sync_policy {
@@ -3179,7 +3239,10 @@ async fn load_policy_with_gateway(
                 })
                 .await;
                 let canonical = match synced {
-                    Ok(canonical) => canonical,
+                    Ok(canonical) => {
+                        written_at_startup |= canonical.version != snapshot.version;
+                        canonical
+                    }
                     Err(error) => {
                         // The stored policy is unchanged, so report the
                         // rejection against the snapshot it was read from and
@@ -3268,7 +3331,12 @@ async fn load_policy_with_gateway(
             }
             debug!("Creating policy engine from proto policy data");
             let (engine, policy, captured_provider_credentials) =
-                match prepare_startup_configuration(&snapshot, &proto_policy, &provider) {
+                match prepare_startup_configuration(
+                    &snapshot,
+                    &proto_policy,
+                    &provider,
+                    proxy_baseline.as_ref(),
+                ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         report_initial_policy_failure(
@@ -3396,6 +3464,7 @@ async fn load_policy_with_gateway(
                 origin: LoadedPolicyOrigin::Gateway {
                     revision: loaded_policy_revision,
                     has_last_valid_policy,
+                    written_at_startup,
                 },
                 agent_proposals_enabled: agent_proposals_enabled_from_settings(&snapshot.settings),
                 extension_authentication_enabled: snapshot.extension_authentication_enabled,
@@ -3452,6 +3521,7 @@ fn prepare_startup_configuration(
     snapshot: &openshell_core::grpc_client::SettingsPollResult,
     policy: &openshell_core::proto::SandboxPolicy,
     provider: &openshell_core::grpc_client::ProviderEnvironmentResult,
+    proxy_baseline: Option<&FilesystemBaseline>,
 ) -> Result<(PolicyEngine, SandboxPolicy, ProviderCredentialState)> {
     if !snapshot.configuration_admitted {
         return Err(miette::miette!(
@@ -3481,7 +3551,7 @@ fn prepare_startup_configuration(
     // rules (`enrich_proto_baseline_paths`), and derived grants get it only
     // when the policy can permit `NetworkConnect`.
     if filesystem.needs_proxy_baseline {
-        enrich_sandbox_baseline_paths(&mut process_policy);
+        enrich_sandbox_baseline_paths(&mut process_policy, proxy_baseline);
     }
     let credentials = prepare_provider_environment(provider)?;
     Ok((engine, process_policy, credentials))
@@ -3845,6 +3915,9 @@ enum LoadedPolicyOrigin {
     Gateway {
         revision: Option<LoadedPolicyRevision>,
         has_last_valid_policy: bool,
+        /// This start wrote `revision` to the gateway, so it is the
+        /// supervisor's own revision to fail if the backend refuses it.
+        written_at_startup: bool,
     },
 }
 
@@ -4337,6 +4410,96 @@ fn enqueue_policy_status(sender: &UnboundedSender<PolicyStatusUpdate>, update: P
             "Policy status reporter unavailable during shutdown"
         );
     }
+}
+
+/// Report a classified backend failure before the workload has started.
+fn backend_startup_failure_report(
+    sandbox_id: &str,
+    origin: &LoadedPolicyOrigin,
+    error: &miette::Report,
+) -> Option<openshell_core::proto::ReportSandboxConfigurationRequest> {
+    let LoadedPolicyOrigin::Gateway {
+        revision: Some(revision),
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    let code = error.code()?.to_string();
+    if backend_startup_diagnostic(&code).is_none() && !backend_setup::is_backend_refusal(error) {
+        return None;
+    }
+    Some(openshell_core::proto::ReportSandboxConfigurationRequest {
+        sandbox_id: sandbox_id.to_string(),
+        admission: Some(openshell_core::proto::SandboxConfigurationAdmission {
+            instance_id: revision.admission_instance_id.clone()?,
+            state: openshell_core::proto::ConfigurationAdmissionState::Rejected.into(),
+            policy_version: revision.version,
+            policy_hash: revision.policy_hash.clone(),
+            config_revision: revision.config_revision,
+            provider_env_revision: revision.provider_env_revision,
+            // Carry only a bounded machine code, never backend diagnostics.
+            error: code,
+        }),
+        expected_instance_id: String::new(),
+        refused_before_start: true,
+    })
+}
+
+/// Report a pre-start failure without replacing the original error. The entire
+/// best-effort operation, including any policy-history report, has one deadline.
+async fn report_backend_startup_failure(
+    gateway: &openshell_core::grpc_client::GatewayEndpoint,
+    sandbox_id: &str,
+    origin: &LoadedPolicyOrigin,
+    error: &miette::Report,
+) {
+    let Some(request) = backend_startup_failure_report(sandbox_id, origin, error) else {
+        return;
+    };
+    let code = request
+        .admission
+        .as_ref()
+        .map_or("", |admission| admission.error.as_str());
+    let safe_message = backend_startup_diagnostic(code).unwrap_or_else(|| {
+        "The isolation backend refused the admitted configuration before workload execution"
+            .to_string()
+    });
+    let operation = async {
+        if let Err(report_error) =
+            openshell_core::grpc_client::report_sandbox_configuration_request(gateway, request)
+                .await
+        {
+            warn!(error = %report_error, "Failed to report the isolation backend failure");
+        }
+        if let Some(revision) = refused_startup_revision(origin, error) {
+            let safe_error = miette::miette!(safe_message);
+            report_initial_policy_failure(gateway, sandbox_id, Some(revision), &safe_error).await;
+        }
+        Ok(())
+    };
+    if let Err(report_error) = grpc_attempt("Backend startup failure reports", operation).await {
+        warn!(error = %report_error, "Backend startup failure reporting did not complete");
+    }
+}
+
+/// The revision this start wrote that the backend refused at Attach, if any.
+///
+/// Only a refusal marks it: `Unavailable` can succeed on the next start, and a
+/// revision the user wrote stays as it was.
+fn refused_startup_revision<'a>(
+    origin: &'a LoadedPolicyOrigin,
+    error: &miette::Report,
+) -> Option<&'a LoadedPolicyRevision> {
+    let LoadedPolicyOrigin::Gateway {
+        revision: Some(revision),
+        written_at_startup: true,
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    backend_setup::is_backend_refusal(error).then_some(revision)
 }
 
 /// Best-effort `FAILED` acknowledgement when initial policy construction or
@@ -5509,7 +5672,7 @@ network_policies:
     async fn startup_rejects_vm_identity_until_matching_policy_is_available() {
         use openshell_core::proto::{ConfigurationAdmissionState, PolicySource};
         let mut policy = proto_policy_fixture();
-        enrich_proto_baseline_paths(&mut policy);
+        enrich_proto_baseline_paths(&mut policy, None);
         policy.process = Some(openshell_core::proto::ProcessPolicy {
             run_as_user: "10000".into(),
             run_as_group: "1001".into(),
@@ -5652,7 +5815,7 @@ network_policies:
     async fn startup_pending_gateway_calls_exhaust_their_budgets() {
         for pending_snapshot in [true, false] {
             let mut policy = proto_policy_fixture();
-            enrich_proto_baseline_paths(&mut policy);
+            enrich_proto_baseline_paths(&mut policy, None);
             let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
             let gateway = TestStartupGateway {
                 desired: Arc::new(std::sync::Mutex::new(settings_poll_result(
@@ -5777,7 +5940,7 @@ network_policies:
     async fn startup_waits_for_repair_and_retries_stale_activation_before_returning() {
         use openshell_core::proto::{ConfigurationAdmissionState, PolicySource};
         let mut policy = proto_policy_fixture();
-        enrich_proto_baseline_paths(&mut policy);
+        enrich_proto_baseline_paths(&mut policy, None);
         let mut rejected = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
         rejected.configuration_admitted = false;
         let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
@@ -6226,7 +6389,7 @@ network_policies:
         // paths, so startup writes an enriched copy back. The repaired policy
         // already carries those paths and needs no write-back.
         let mut repaired = proto_tcp_policy_fixture();
-        assert!(enrich_proto_baseline_paths(&mut repaired));
+        assert!(enrich_proto_baseline_paths(&mut repaired, None));
         assert_refused_startup_write_waits_for_repair(
             settings_poll_result(
                 Some(proto_tcp_policy_fixture()),
@@ -6354,7 +6517,7 @@ network_policies:
     #[tokio::test(start_paused = true)]
     async fn startup_policy_write_refusal_baseline_repair_before_report_refetches() {
         let mut repaired = proto_tcp_policy_fixture();
-        assert!(enrich_proto_baseline_paths(&mut repaired));
+        assert!(enrich_proto_baseline_paths(&mut repaired, None));
         Box::pin(assert_startup_repair_before_rejection_refetches(
             settings_poll_result(
                 Some(proto_tcp_policy_fixture()),
@@ -6500,7 +6663,7 @@ network_policies:
     async fn startup_policy_write_refusal_write_back_outlasts_the_attempt_limit() {
         // The same limit applies to a refused baseline-path write-back.
         let mut repaired = proto_tcp_policy_fixture();
-        assert!(enrich_proto_baseline_paths(&mut repaired));
+        assert!(enrich_proto_baseline_paths(&mut repaired, None));
         assert_refused_startup_write_waits_for_repair(
             settings_poll_result(
                 Some(proto_tcp_policy_fixture()),
@@ -6597,7 +6760,7 @@ network_policies:
         global.global_policy_version = 1;
         let global_generation = report_generation(&global);
         let mut enriched = proto_tcp_policy_fixture();
-        assert!(enrich_proto_baseline_paths(&mut enriched));
+        assert!(enrich_proto_baseline_paths(&mut enriched, None));
         let (calls, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let gateway = WriteRefusingStartupGateway {
             desired: Arc::new(std::sync::Mutex::new(global)),
@@ -6663,6 +6826,180 @@ network_policies:
             panic!("startup must bind the global policy to its gateway revision");
         };
         assert_eq!(revision.policy_source, PolicySource::Global);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_marks_only_the_revision_it_wrote() {
+        use openshell_core::proto::PolicySource;
+
+        for (needs_baseline_paths, written) in [(true, true), (false, false)] {
+            let mut policy = proto_tcp_policy_fixture();
+            if !needs_baseline_paths {
+                assert!(enrich_proto_baseline_paths(&mut policy, None));
+            }
+            let (calls, _observed) = tokio::sync::mpsc::unbounded_channel();
+            let gateway = WriteRefusingStartupGateway {
+                desired: Arc::new(std::sync::Mutex::new(settings_poll_result(
+                    Some(policy),
+                    1,
+                    PolicySource::Sandbox,
+                ))),
+                refusals: Arc::default(),
+                repair_after_refusal: None,
+                rejection_report_errors: Arc::default(),
+                calls,
+            };
+            let bundle = load_policy_with_gateway(
+                Some("sandbox-id".to_string()),
+                Some("sandbox".to_string()),
+                Some(test_gateway()),
+                None,
+                None,
+                &openshell_extension_core::ExtensionCredentialStore::new(),
+                LocalPolicyIdentity::Required,
+                None,
+                Some(ImagePolicyDiscovery::Missing),
+                &gateway,
+            )
+            .await
+            .expect("startup must accept the policy");
+            let LoadedPolicyOrigin::Gateway {
+                revision: Some(revision),
+                written_at_startup,
+                ..
+            } = bundle.origin
+            else {
+                panic!("startup must bind the policy to its gateway revision");
+            };
+            assert_eq!(written_at_startup, written);
+            assert_eq!(revision.version, if written { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn attach_refusal_reports_the_accepted_generation_as_refused() {
+        use openshell_core::proto::ConfigurationAdmissionState;
+        use openshell_isolation_interface::contract::BackendError;
+
+        let mut revision = LoadedPolicyRevision::from_snapshot(&settings_poll_result(
+            Some(proto_policy_fixture()),
+            3,
+            openshell_core::proto::PolicySource::Sandbox,
+        ));
+        revision.admission_instance_id = Some("instance-1".to_string());
+        let origin = |revision: &LoadedPolicyRevision| LoadedPolicyOrigin::Gateway {
+            revision: Some(revision.clone()),
+            has_last_valid_policy: true,
+            written_at_startup: false,
+        };
+        let refusal = miette::miette!(code = backend_setup::ATTACH_REFUSED, "refused");
+
+        let request = backend_startup_failure_report("sandbox-id", &origin(&revision), &refusal)
+            .expect("a refusal of the accepted generation is reported");
+        assert!(request.refused_before_start);
+        let admission = request.admission.unwrap();
+        assert_eq!(
+            admission.state,
+            i32::from(ConfigurationAdmissionState::Rejected)
+        );
+        assert_eq!(
+            (
+                admission.instance_id.as_str(),
+                admission.policy_version,
+                admission.policy_hash.as_str(),
+                admission.config_revision,
+                admission.provider_env_revision,
+            ),
+            (
+                "instance-1",
+                revision.version,
+                revision.policy_hash.as_str(),
+                revision.config_revision,
+                revision.provider_env_revision,
+            )
+        );
+
+        for (stage, failure) in [
+            (
+                BackendStartupStage::Build,
+                BackendError::Descriptor("secret launch payload".into()),
+            ),
+            (
+                BackendStartupStage::Attach,
+                BackendError::Unavailable("secret endpoint".into()),
+            ),
+            (
+                BackendStartupStage::Confirm,
+                BackendError::Denied("secret policy".into()),
+            ),
+        ] {
+            let error = backend_setup::startup_error(stage, failure);
+            let request = backend_startup_failure_report("sandbox-id", &origin(&revision), &error)
+                .expect("classified startup failures must be reported");
+            let code = request.admission.unwrap().error;
+            assert!(code.starts_with(&format!("openshell.backend.{}.", stage.code())));
+            assert!(!code.contains("secret"));
+            assert!(backend_startup_diagnostic(&code).is_some());
+        }
+
+        let transient = miette::miette!("unavailable");
+        assert!(
+            backend_startup_failure_report("sandbox-id", &origin(&revision), &transient).is_none()
+        );
+        assert!(
+            backend_startup_failure_report(
+                "sandbox-id",
+                &LoadedPolicyOrigin::LocalOverride,
+                &refusal
+            )
+            .is_none()
+        );
+        revision.admission_instance_id = None;
+        assert!(
+            backend_startup_failure_report("sandbox-id", &origin(&revision), &refusal).is_none()
+        );
+    }
+
+    #[test]
+    fn attach_refusal_fails_only_the_revision_this_start_wrote() {
+        use openshell_isolation_interface::contract::BackendError;
+
+        let revision = LoadedPolicyRevision::from_snapshot(&settings_poll_result(
+            Some(proto_policy_fixture()),
+            3,
+            openshell_core::proto::PolicySource::Sandbox,
+        ));
+        let origin = |written_at_startup| LoadedPolicyOrigin::Gateway {
+            revision: Some(revision.clone()),
+            has_last_valid_policy: true,
+            written_at_startup,
+        };
+        let refusal = miette::miette!(code = backend_setup::ATTACH_REFUSED, "refused");
+        let transient = miette::miette!("unavailable");
+
+        assert_eq!(
+            refused_startup_revision(&origin(true), &refusal).map(|revision| revision.version),
+            Some(3)
+        );
+        assert!(refused_startup_revision(&origin(true), &transient).is_none());
+        assert!(refused_startup_revision(&origin(false), &refusal).is_none());
+        assert!(refused_startup_revision(&LoadedPolicyOrigin::LocalOverride, &refusal).is_none());
+        for (failure, refused) in [
+            (BackendError::Denied("policy rejected".into()), true),
+            (BackendError::Attach("attachment refused".into()), true),
+            (
+                BackendError::Unavailable("retry after cleanup".into()),
+                false,
+            ),
+            (BackendError::Confirm("confirmation failed".into()), false),
+            (BackendError::Process("process failed".into()), false),
+        ] {
+            let error = backend_setup::startup_error(BackendStartupStage::Attach, failure);
+            assert_eq!(
+                refused_startup_revision(&origin(true), &error).is_some(),
+                refused
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6798,9 +7135,11 @@ network_policies:
             openshell_core::proto::PolicySource::Sandbox,
         );
         snapshot.provider_env_revision = 10;
-        assert!(prepare_startup_configuration(&snapshot, &policy, &startup_provider(11)).is_err());
+        assert!(
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(11), None).is_err()
+        );
         let (_, _, credentials) =
-            prepare_startup_configuration(&snapshot, &policy, &startup_provider(10))
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(10), None)
                 .expect("matching generation is admitted");
         assert_eq!(credentials.revision(), 10);
     }
@@ -6843,8 +7182,9 @@ network_policies:
             provider
                 .non_secret_environment_keys
                 .push("PROJECT_ID".to_string());
-            let (_, _, credentials) = prepare_startup_configuration(&snapshot, &policy, &provider)
-                .expect("withheld credentials preserve fail-closed startup");
+            let (_, _, credentials) =
+                prepare_startup_configuration(&snapshot, &policy, &provider, None)
+                    .expect("withheld credentials preserve fail-closed startup");
             assert_eq!(credentials.revision(), 10);
             assert!(credentials.snapshot().child_env.contains_key("PROJECT_ID"));
         }
@@ -6861,7 +7201,7 @@ network_policies:
         let mut provider = startup_provider(0);
         provider.readiness_reason = ProviderReadinessReason::CredentialInstallFailed;
 
-        assert!(prepare_startup_configuration(&snapshot, &policy, &provider).is_err());
+        assert!(prepare_startup_configuration(&snapshot, &policy, &provider, None).is_err());
     }
 
     #[test]
@@ -6875,11 +7215,13 @@ network_policies:
         for _restart in 0..2 {
             snapshot.configuration_admitted = false;
             assert!(
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_err()
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None)
+                    .is_err()
             );
             snapshot.configuration_admitted = true;
             assert!(
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_ok()
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None)
+                    .is_ok()
             );
         }
     }
@@ -6899,7 +7241,9 @@ network_policies:
             1,
             openshell_core::proto::PolicySource::Sandbox,
         );
-        assert!(prepare_startup_configuration(&snapshot, &policy, &startup_provider(0)).is_err());
+        assert!(
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None).is_err()
+        );
     }
 
     fn proto_provenance_policy_fixture() -> openshell_core::proto::SandboxPolicy {
@@ -7495,7 +7839,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             openshell_core::proto::PolicySource::Sandbox,
         );
         let (engine, _, _) =
-            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None)
                 .expect("Cedar startup configuration");
         assert_eq!(engine.label(), "cedar");
     }
@@ -7510,7 +7854,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             1,
             openshell_core::proto::PolicySource::Sandbox,
         );
-        let error = prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+        let error = prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None)
             .expect_err("Cedar policy is unsupported");
         assert!(
             error
@@ -7537,7 +7881,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 openshell_core::proto::PolicySource::Sandbox,
             );
             let (_, process_policy, _) =
-                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0), None)
                     .expect("Cedar startup configuration");
             process_policy.filesystem
         };
@@ -7865,6 +8209,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 &LoadedPolicyOrigin::Gateway {
                     revision: Some(loaded),
                     has_last_valid_policy: true,
+                    written_at_startup: false,
                 },
                 &canonical,
             ),
@@ -7897,6 +8242,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
         let origin = LoadedPolicyOrigin::Gateway {
             revision: None,
             has_last_valid_policy: true,
+            written_at_startup: false,
         };
 
         assert_eq!(
@@ -8004,6 +8350,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             &LoadedPolicyOrigin::Gateway {
                 revision: None,
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             true,
             true

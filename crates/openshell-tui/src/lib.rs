@@ -1415,6 +1415,7 @@ fn spawn_create_sandbox(
             await_main_process_attachment: false,
             workload_template: String::new(),
             service_exposures: Vec::new(),
+            forward_ports: Vec::new(),
         };
 
         let created =

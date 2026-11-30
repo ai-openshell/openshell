@@ -166,6 +166,7 @@ wrappers = [
     "oauth2",
     "oci-client",
     "openshell-core",
+    "openshell-driver-appsandbox", # Native launch and executable integrity digests.
     "openshell-driver-docker",
     "openshell-driver-kubernetes",
     "openshell-driver-kubernetes-secrets",

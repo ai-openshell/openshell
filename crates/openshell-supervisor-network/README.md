@@ -150,3 +150,10 @@ into production networking code.
 
 Cross-backend conformance scenarios live in `tests/policy-conformance`.
 Its engine-neutral networking probes are exposed only by `test-support`.
+
+## Direct proxy support
+
+Isolation backends can reuse the supervisor's explicit proxy with a reserved
+listener and per-connection executable identity. The supervisor enforces
+network policy while the backend's launcher retains its socket reservation
+through sandbox cleanup. Attribution failures deny the request.
