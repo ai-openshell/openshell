@@ -2297,6 +2297,81 @@ mod tests {
         interceptor_task.abort();
     }
 
+    /// A newer restriction nested inside a policy, as a newer CLI or supervisor
+    /// would send it to the policy-bearing RPCs.
+    fn policy_with_newer_restriction() -> Vec<u8> {
+        let rule = policy_with_newer_restriction_rule();
+        // SandboxPolicy.network_policies (tag 5) entry: key 1, value 2.
+        let mut entry = Vec::new();
+        prost::encoding::string::encode(1, &"github".to_string(), &mut entry);
+        prost::encoding::bytes::encode(2, &rule, &mut entry);
+        let mut policy = openshell_core::proto::SandboxPolicy::default().encode_to_vec();
+        prost::encoding::bytes::encode(5, &entry, &mut policy);
+        policy
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_rejects_newer_policy_restrictions() {
+        use openshell_core::proto::{
+            PolicyChunk, SubmitPolicyAnalysisRequest, UpdateConfigRequest,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), Arc::new(Mutex::new(None))),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let policy = policy_with_newer_restriction();
+
+        // UpdateConfig is dual-authenticated, so sandbox callers are checked too.
+        let mut update = UpdateConfigRequest::default().encode_to_vec();
+        prost::encoding::bytes::encode(2, &policy, &mut update);
+
+        // SubmitPolicyAnalysis is sandbox-authenticated, but its proposed rule
+        // reaches a policy type, so it is strict during 0.x.
+        let mut chunk = PolicyChunk {
+            rule_name: "github".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::bytes::encode(4, &policy_with_newer_restriction_rule(), &mut chunk);
+        let mut submit = SubmitPolicyAnalysisRequest::default().encode_to_vec();
+        prost::encoding::bytes::encode(2, &chunk, &mut submit);
+
+        for (path, body, field) in [
+            (
+                "/openshell.v1.OpenShell/UpdateConfig",
+                update,
+                "policy.network_policies[*]#900",
+            ),
+            (
+                "/openshell.v1.OpenShell/SubmitPolicyAnalysis",
+                submit,
+                "proposed_chunks[0].proposed_rule#900",
+            ),
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .body(boxed_body_from_bytes(grpc_frame(&body)))
+                .unwrap();
+            let response = service.ready().await.unwrap().call(request).await.unwrap();
+            assert_unknown_field_status(&status_from_response(&response), field);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A `NetworkPolicyRule` carrying a restriction this build does not know.
+    fn policy_with_newer_restriction_rule() -> Vec<u8> {
+        with_unknown_field(
+            openshell_core::proto::NetworkPolicyRule {
+                name: "github".to_string(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            900,
+        )
+    }
+
     #[tokio::test]
     async fn ingress_validation_exempts_internal_runtime_rpcs() {
         let calls = Arc::new(AtomicUsize::new(0));
