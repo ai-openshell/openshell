@@ -141,6 +141,8 @@ TCP-listener shortcut. Watch reconciliation and supervisor exit/removal events
 stop a running workload whose companion is unavailable. The gateway also
 requires the authenticated supervisor session before publishing Ready.
 
+Within one driver process, paired restarts and workload inspections share a lock keyed by workload container ID. Inspection obtains fresh workload and supervisor snapshots while holding the lock and retains it through any containment request. The lock prevents inspections from spanning a paired restart. Startup and inspection retain the lock after caller cancellation until their Podman requests complete or reach the existing API timeouts. The lock does not coordinate separate driver processes or direct Podman commands.
+
 ## Mounts, GPUs, and configuration
 
 User `bind`, `volume`, `tmpfs`, and `image` mounts and CDI GPU selection remain

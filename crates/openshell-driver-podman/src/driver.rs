@@ -2195,22 +2195,34 @@ impl PodmanComputeDriver {
 
     /// Start a stopped workload and then its supervisor.
     ///
-    /// The supervisor still reports the previous run's exit until its own
-    /// start returns. The pair-start guard keeps the watcher from treating
-    /// that window as a lost supervisor and killing the new workload.
+    /// Serialize with inspection through both starts and failure cleanup.
+    /// The task retains the lock if the caller cancels an accepted start.
     async fn start_stopped_pair(
         &self,
         sandbox_id: &str,
         container_id: &str,
         supervisor: &str,
     ) -> Result<(), ComputeDriverError> {
-        let _pair_start = self.lifecycle_event_fences.begin_pair_start(sandbox_id);
-        self.client.start_container(container_id).await?;
-        if let Err(error) = self.client.start_container(supervisor).await {
-            let _ = self.client.stop_container(container_id, 0).await;
-            return Err(error.into());
-        }
-        Ok(())
+        let pair = self.lifecycle_event_fences.lock_pair(container_id).await;
+        let client = self.client.clone();
+        let container_id = container_id.to_string();
+        let supervisor = supervisor.to_string();
+        tokio::spawn(
+            async move {
+                let _pair = pair;
+                client.start_container(&container_id).await?;
+                if let Err(error) = client.start_container(&supervisor).await {
+                    let _ = client.stop_container(&container_id, 0).await;
+                    return Err(ComputeDriverError::from(error));
+                }
+                Ok(())
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(|error| {
+            ComputeDriverError::Message(format!("start Podman sandbox {sandbox_id}: {error}"))
+        })?
     }
 
     /// Delete a sandbox container and its workspace volume.
@@ -2710,6 +2722,247 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct PairTestState {
+        supervisor_start_received: tokio::sync::Notify,
+        allow_supervisor_start: tokio::sync::Notify,
+        supervisor_inspected: tokio::sync::Notify,
+        allow_inspection_response: tokio::sync::Notify,
+        workload_stop_received: tokio::sync::Notify,
+        allow_workload_stop: tokio::sync::Notify,
+        pause_inspection: std::sync::atomic::AtomicBool,
+        pause_stop: std::sync::atomic::AtomicBool,
+        fail_supervisor_start: std::sync::atomic::AtomicBool,
+        workload_started: std::sync::atomic::AtomicBool,
+        workload_running: std::sync::atomic::AtomicBool,
+        supervisor_running: std::sync::atomic::AtomicBool,
+    }
+
+    fn pair_test_driver(
+        state: &Arc<PairTestState>,
+    ) -> (PodmanComputeDriver, PathBuf, tokio::task::JoinHandle<()>) {
+        use crate::test_utils::spawn_podman_handler;
+        use http_body_util::Full;
+        use hyper::body::Bytes;
+        use std::sync::atomic::Ordering;
+
+        let (path, server) = spawn_podman_handler("pair-race", {
+            let state = state.clone();
+            move |request| {
+                let state = state.clone();
+                async move {
+                    let endpoint = request.uri().path();
+                    let (status, body) = if endpoint.ends_with("/containers/workload/start") {
+                        state.workload_started.store(true, Ordering::SeqCst);
+                        state.workload_running.store(true, Ordering::SeqCst);
+                        (StatusCode::NO_CONTENT, String::new())
+                    } else if endpoint.ends_with("/start") {
+                        state.supervisor_start_received.notify_one();
+                        state.allow_supervisor_start.notified().await;
+                        if state.fail_supervisor_start.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "supervisor start failed".into(),
+                            )
+                        } else {
+                            state.supervisor_running.store(true, Ordering::SeqCst);
+                            (StatusCode::NO_CONTENT, String::new())
+                        }
+                    } else if endpoint.ends_with("/stop") {
+                        state.workload_stop_received.notify_one();
+                        if state.pause_stop.load(Ordering::SeqCst) {
+                            state.allow_workload_stop.notified().await;
+                        }
+                        state.workload_running.store(false, Ordering::SeqCst);
+                        (StatusCode::NO_CONTENT, String::new())
+                    } else if endpoint.ends_with("/logs") {
+                        (StatusCode::OK, String::new())
+                    } else if endpoint.ends_with("/containers/workload/json") {
+                        let running = state.workload_running.load(Ordering::SeqCst);
+                        let status = if running { "running" } else { "exited" };
+                        (
+                            StatusCode::OK,
+                            format!(
+                                r#"{{"Id":"workload","Name":"workload","State":{{"Status":"{status}","Running":{running}}},"Config":{{"Labels":{{"openshell.ai/sandbox-id":"test","openshell.ai/isolation-role":"sandbox"}}}}}}"#
+                            ),
+                        )
+                    } else {
+                        assert!(
+                            endpoint.ends_with("/json"),
+                            "unexpected request: {endpoint}"
+                        );
+                        let running = state.supervisor_running.load(Ordering::SeqCst);
+                        state.supervisor_inspected.notify_one();
+                        if !running && state.pause_inspection.load(Ordering::SeqCst) {
+                            state.allow_inspection_response.notified().await;
+                        }
+                        let status = if running { "running" } else { "exited" };
+                        (
+                            StatusCode::OK,
+                            format!(
+                                r#"{{"Id":"supervisor","Name":"supervisor","State":{{"Status":"{status}","Running":{running}}},"Config":{{}}}}"#
+                            ),
+                        )
+                    };
+                    hyper::Response::builder()
+                        .status(status)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap()
+                }
+            }
+        });
+        let driver = PodmanComputeDriver::for_tests(PodmanComputeConfig {
+            socket_path: Some(path.clone()),
+            ..Default::default()
+        });
+        (driver, path, server)
+    }
+
+    #[tokio::test]
+    async fn delayed_supervisor_inspection_cannot_stop_a_restarted_workload() {
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(PairTestState::default());
+        state.pause_inspection.store(true, Ordering::SeqCst);
+        let (driver, path, server) = pair_test_driver(&state);
+        let start = driver.start_stopped_pair("test", "workload", "supervisor");
+        tokio::pin!(start);
+        tokio::select! {
+            () = state.supervisor_start_received.notified() => {},
+            result = &mut start => panic!("start finished before supervisor was released: {result:?}"),
+        }
+        let inspect =
+            watcher::inspect_workload(&driver.client, "workload", &driver.lifecycle_event_fences);
+        tokio::pin!(inspect);
+        tokio::select! {
+            () = state.supervisor_inspected.notified() => {},
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            result = &mut inspect => panic!("inspection finished during pair start: {result:?}"),
+        }
+        state.allow_supervisor_start.notify_one();
+        start.await.unwrap();
+        state.allow_inspection_response.notify_one();
+        let inspected = inspect.await.unwrap();
+        server.abort();
+        let _ = fs::remove_file(path);
+        assert!(
+            inspected.state.running,
+            "stale supervisor inspection stopped the restarted workload"
+        );
+        assert!(state.workload_running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn pair_start_waits_for_inspection_and_containment() {
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(PairTestState::default());
+        state.workload_running.store(true, Ordering::SeqCst);
+        state.pause_inspection.store(true, Ordering::SeqCst);
+        let (driver, path, server) = pair_test_driver(&state);
+        let inspect =
+            watcher::inspect_workload(&driver.client, "workload", &driver.lifecycle_event_fences);
+        tokio::pin!(inspect);
+        tokio::select! {
+            () = state.supervisor_inspected.notified() => {},
+            result = &mut inspect => panic!("inspection finished before release: {result:?}"),
+        }
+        let start = driver.start_stopped_pair("test", "workload", "supervisor");
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut start)
+                .await
+                .is_err()
+        );
+        assert!(!state.workload_started.load(Ordering::SeqCst));
+        state.allow_inspection_response.notify_one();
+        assert!(!inspect.await.unwrap().state.running);
+        state.allow_supervisor_start.notify_one();
+        start.await.unwrap();
+        assert!(state.workload_running.load(Ordering::SeqCst));
+        assert!(state.supervisor_running.load(Ordering::SeqCst));
+        server.abort();
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pair_start_finishes_before_inspection() {
+        use std::sync::atomic::Ordering;
+
+        for fail_start in [false, true] {
+            let state = Arc::new(PairTestState::default());
+            state
+                .fail_supervisor_start
+                .store(fail_start, Ordering::SeqCst);
+            let (driver, path, server) = pair_test_driver(&state);
+            let start = tokio::spawn({
+                let driver = driver.clone();
+                async move {
+                    driver
+                        .start_stopped_pair("test", "workload", "supervisor")
+                        .await
+                }
+            });
+            state.supervisor_start_received.notified().await;
+            start.abort();
+            assert!(start.await.unwrap_err().is_cancelled());
+            let inspect = watcher::inspect_workload(
+                &driver.client,
+                "workload",
+                &driver.lifecycle_event_fences,
+            );
+            tokio::pin!(inspect);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut inspect)
+                    .await
+                    .is_err()
+            );
+            state.allow_supervisor_start.notify_one();
+            assert_eq!(inspect.await.unwrap().state.running, !fail_start);
+            assert_eq!(state.workload_running.load(Ordering::SeqCst), !fail_start);
+            server.abort();
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_inspection_finishes_containment_before_pair_start() {
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(PairTestState::default());
+        state.workload_running.store(true, Ordering::SeqCst);
+        state.pause_stop.store(true, Ordering::SeqCst);
+        let (driver, path, server) = pair_test_driver(&state);
+        let inspect = tokio::spawn({
+            let driver = driver.clone();
+            async move {
+                watcher::inspect_workload(
+                    &driver.client,
+                    "workload",
+                    &driver.lifecycle_event_fences,
+                )
+                .await
+            }
+        });
+        state.workload_stop_received.notified().await;
+        inspect.abort();
+        assert!(inspect.await.unwrap_err().is_cancelled());
+        let start = driver.start_stopped_pair("test", "workload", "supervisor");
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut start)
+                .await
+                .is_err()
+        );
+        assert!(!state.workload_started.load(Ordering::SeqCst));
+        state.allow_workload_stop.notify_one();
+        state.allow_supervisor_start.notify_one();
+        start.await.unwrap();
+        assert!(state.workload_running.load(Ordering::SeqCst));
+        server.abort();
+        let _ = fs::remove_file(path);
+    }
 
     fn launch_authentication() -> SandboxLaunchAuthentication {
         SandboxLaunchAuthentication {

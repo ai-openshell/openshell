@@ -11,10 +11,45 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixListener;
+
+pub fn spawn_podman_handler<F, Fut>(
+    test_name: &str,
+    handler: F,
+) -> (PathBuf, tokio::task::JoinHandle<()>)
+where
+    F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = hyper::Response<Full<Bytes>>> + Send + 'static,
+{
+    let path = unique_socket_path(test_name);
+    let listener = UnixListener::bind(&path).expect("test socket should bind");
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.expect("test stub should accept");
+            let handler = handler.clone();
+            connections.spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |request| {
+                            let response = handler(request);
+                            async move { Ok::<_, Infallible>(response.await) }
+                        }),
+                    )
+                    .await;
+            });
+            while let Some(result) = connections.try_join_next() {
+                result.expect("stub connection should not panic");
+            }
+        }
+    });
+    (path, task)
+}
 
 /// A canned HTTP response for the Podman stub server.
 #[derive(Clone)]

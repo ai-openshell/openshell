@@ -16,12 +16,12 @@ use openshell_core::proto::compute::v1::{
     DriverCondition, DriverSandbox, DriverSandboxStatus, WatchSandboxesDeletedEvent,
     WatchSandboxesEvent, WatchSandboxesSandboxEvent, watch_sandboxes_event,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, info, warn};
+use tracing::{Instrument as _, debug, info, warn};
 
 // Condition reason constants shared across event-building paths.
 const CONDITION_RUNNING: &str = "ContainerRunning";
@@ -35,6 +35,8 @@ use openshell_core::driver_utils::{
 pub type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, ComputeDriverError>> + Send>>;
 
+type PairOperations = Mutex<HashMap<String, Weak<AsyncMutex<()>>>>;
+
 /// Per-sandbox lifecycle state that fences state changes from an earlier run.
 ///
 /// Podman can deliver a container's `die` or `stop` event after the stop API
@@ -42,29 +44,12 @@ pub type WatchStream =
 /// for that delayed event can report the previous exit and incorrectly regress
 /// the sandbox from `Starting` to `Error`.
 ///
-/// A restart also starts the workload before its supervisor. Until the
-/// supervisor start returns, the supervisor still reports the exit from the
-/// previous run, which must not be mistaken for a lost supervisor.
+/// Pair startup and inspection share a workload-container-ID lock so an old
+/// supervisor snapshot cannot stop a workload from a completed restart.
 #[derive(Clone, Debug, Default)]
 pub struct LifecycleEventFences {
     previous_finished_at: Arc<Mutex<HashMap<String, String>>>,
-    starting_pairs: Arc<Mutex<HashSet<String>>>,
-}
-
-/// Marks a sandbox's workload and supervisor start as in progress until dropped.
-#[must_use = "the start window closes when the guard is dropped"]
-pub struct PairStartGuard {
-    starting_pairs: Arc<Mutex<HashSet<String>>>,
-    sandbox_id: String,
-}
-
-impl Drop for PairStartGuard {
-    fn drop(&mut self) {
-        self.starting_pairs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.sandbox_id);
-    }
+    pair_operations: Arc<PairOperations>,
 }
 
 impl LifecycleEventFences {
@@ -90,26 +75,23 @@ impl LifecycleEventFences {
             .remove(sandbox_id);
     }
 
-    /// Mark the window in which this driver has started, or is about to
-    /// start, a restarted workload before its supervisor. While the guard is
-    /// held, a running workload whose supervisor is not yet running reports
-    /// as starting instead of being contained.
-    pub fn begin_pair_start(&self, sandbox_id: &str) -> PairStartGuard {
-        self.starting_pairs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(sandbox_id.to_string());
-        PairStartGuard {
-            starting_pairs: Arc::clone(&self.starting_pairs),
-            sandbox_id: sandbox_id.to_string(),
-        }
-    }
-
-    fn pair_start_in_progress(&self, sandbox_id: &str) -> bool {
-        self.starting_pairs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(sandbox_id)
+    pub async fn lock_pair(&self, container_id: &str) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut operations = self
+                .pair_operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            operations.retain(|_, gate| gate.strong_count() > 0);
+            operations
+                .get(container_id)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let gate = Arc::new(AsyncMutex::new(()));
+                    operations.insert(container_id.to_string(), Arc::downgrade(&gate));
+                    gate
+                })
+        };
+        gate.lock_owned().await
     }
 
     fn matches_previous_exit(
@@ -420,6 +402,26 @@ pub async fn inspect_workload(
     id: &str,
     lifecycle_event_fences: &LifecycleEventFences,
 ) -> Result<ContainerInspect, PodmanApiError> {
+    let pair = lifecycle_event_fences.lock_pair(id).await;
+    let client = client.clone();
+    let id = id.to_string();
+    // Inspection can stop a workload. Keep its lock until that request and
+    // the final snapshot finish, even if the watch/get/list caller cancels.
+    tokio::spawn(
+        async move {
+            let _pair = pair;
+            inspect_workload_locked(&client, &id).await
+        }
+        .in_current_span(),
+    )
+    .await
+    .map_err(|error| PodmanApiError::Connection(format!("inspect Podman pair task: {error}")))?
+}
+
+async fn inspect_workload_locked(
+    client: &PodmanClient,
+    id: &str,
+) -> Result<ContainerInspect, PodmanApiError> {
     let mut workload = client.inspect_container(id).await?;
     if workload
         .config
@@ -448,15 +450,6 @@ pub async fn inspect_workload(
                 if supervisor.state.status == "configured"
                     || supervisor.state.status == "created" =>
             {
-                workload.state.health = Some(HealthState {
-                    status: "starting".into(),
-                });
-            }
-            // A restart starts the workload before the supervisor, which
-            // still reports the previous run's exit until its own start
-            // returns. The driver contains the workload itself if that start
-            // fails.
-            Ok(_) if lifecycle_event_fences.pair_start_in_progress(sandbox_id) => {
                 workload.state.health = Some(HealthState {
                     status: "starting".into(),
                 });
@@ -757,28 +750,31 @@ mod tests {
     const PREVIOUS_RUN_SUPERVISOR: &str = r#"{"Id":"supervisor","Name":"supervisor","State":{"Status":"exited","Running":false,"ExitCode":0,"FinishedAt":"2026-11-26T00:32:12.2Z"},"Config":{}}"#;
 
     #[tokio::test]
-    async fn restarted_workload_is_not_contained_before_supervisor_start() {
+    async fn inspection_waits_until_pair_start_finishes() {
         use crate::test_utils::{StubResponse, spawn_podman_stub};
         use hyper::StatusCode;
         let (path, requests, handle) = spawn_podman_stub(
             "restart-window",
             vec![
                 StubResponse::new(StatusCode::OK, RUNNING_WORKLOAD),
-                StubResponse::new(StatusCode::OK, PREVIOUS_RUN_SUPERVISOR),
+                StubResponse::new(
+                    StatusCode::OK,
+                    r#"{"Id":"supervisor","Name":"supervisor","State":{"Status":"running","Running":true},"Config":{}}"#,
+                ),
             ],
         );
         let client = PodmanClient::new(path.clone());
         let fences = LifecycleEventFences::default();
-        let pair_start = fences.begin_pair_start("test");
-        let inspected = inspect_workload(&client, "workload", &fences)
-            .await
-            .unwrap();
+        let pair_start = fences.lock_pair("workload").await;
+        let inspection = inspect_workload(&client, "workload", &fences);
+        tokio::pin!(inspection);
+        assert!(futures::poll!(&mut inspection).is_pending());
+        assert!(requests.lock().unwrap().is_empty());
+        drop(pair_start);
+        let inspected = inspection.await.unwrap();
         assert!(inspected.state.running);
-        assert_eq!(inspected.state.health.unwrap().status, "starting");
         handle.await.unwrap();
         assert_eq!(requests.lock().unwrap().len(), 2);
-        drop(pair_start);
-        assert!(!fences.pair_start_in_progress("test"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -801,7 +797,7 @@ mod tests {
         let client = PodmanClient::new(path.clone());
         let fences = LifecycleEventFences::default();
         // A start of another sandbox must not suppress containment here.
-        let _other_start = fences.begin_pair_start("other");
+        let _other_start = fences.lock_pair("other").await;
         let inspected = inspect_workload(&client, "workload", &fences)
             .await
             .unwrap();
