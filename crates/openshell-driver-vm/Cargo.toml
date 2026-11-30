@@ -66,6 +66,10 @@ sha2 = { version = "0.10", optional = true }
 toml = { workspace = true, optional = true }
 zstd = { version = "0.14", optional = true }
 
+[build-dependencies]
+# The guest runtime identity is hashed once, at build time (build.rs).
+sha2 = { workspace = true }
+
 [features]
 default = ["compute-driver", "telemetry"]
 ## Build the standalone compute driver and its host runtime implementation.
