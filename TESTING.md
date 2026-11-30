@@ -52,6 +52,18 @@ mise run test:rust     # cargo test --workspace
 
 Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
 
+### TCP ports in tests
+
+Let test servers bind port `0` and keep the resulting listener alive. Binding a
+temporary listener, reading its port, and dropping it lets a parallel test claim
+the port before the test uses it.
+
+For a generic connection failure, use destination `127.0.0.1:0`: port zero cannot
+host a TCP listener. The error kind differs by OS, so do not assert a specific
+refusal error. For handshake or acquisition timeouts, keep a listener bound and
+never serve its connections. When a separate process must bind a selected port,
+retry only bind collisions with a fresh port and a bounded attempt count.
+
 ### PostgreSQL-backed tests
 
 Tests that need a real PostgreSQL server, such as advisory-lock concurrency
@@ -290,8 +302,8 @@ suite, with a name that says what the suite tests.
 `tests/suites/features/keycloak-provider-refresh` is the example to copy.
 
 1. Add a crate under `tests/suites/features/<name>` that depends on
-   `openshell-testkit`, and add it to `members` in
-   `tests/suites/features/Cargo.toml`.
+   `openshell-testkit`. The workspace picks up every directory under
+   `tests/suites/features`, so the crate needs no `members` entry.
 2. Write the tests in `tests/*.rs` as `#[testkit::test]` functions and use
    [testkit's harness](tests/testkit/README.md#unsupported-tests) so the suite
    can skip unsupported tests per environment.
@@ -329,7 +341,9 @@ service.
   clients there from the variables. A missing variable fails the test; it
   never skips it.
 - **Documentation.** Document the variables in the fixture's module docs, so
-  anyone can run the suite against their own deployment by setting them.
+  anyone can run the suite against their own deployment by setting them, and
+  add a row for each to the
+  [environment contract table](tests/support/README.md#environment-contract).
 
 The Keycloak fixture is `tests/support/keycloak`. Run the suite that uses it
 with:
@@ -639,11 +653,27 @@ nix run .#openshell-test-runner -- run \
 
 #### Gateway overrides in an environment
 
-An environment overrides gateway settings by writing the tables to change to
-`/etc/openshell-test/gateway-overrides.toml` in a playbook that runs before the
-installer. The file holds whole tables, such as `[openshell.gateway]` or
-`[openshell.drivers.podman]`, and is not a complete configuration. Each
-installer applies it to the gateway's own file:
+An environment overrides gateway settings with the `gateway_overrides` role,
+which takes a name and the tables to change, such as `[openshell.gateway]` or
+`[openshell.drivers.podman]`:
+
+```yaml
+- name: Push configuration to supervisors
+  ansible.builtin.include_role:
+    name: gateway_overrides
+  vars:
+    gateway_overrides_name: config-push
+    gateway_overrides_content: |
+      [openshell.gateway]
+      config_delivery_mode = "push"
+```
+
+The role writes each name as its own marked block in
+`/etc/openshell-test/gateway-overrides.toml`, so writers keep each other's
+settings, and `gateway_overrides_state: absent` removes a name's block.
+Two blocks must not declare the same table. Don't write the file
+directly. The file is not a complete configuration. Each installer applies it
+to the gateway's own file:
 
 - `binaries` applies it to the `/etc/openshell/gateway.toml` it generates.
 - `deb` and `rpm` apply it to the service user's
@@ -706,6 +736,13 @@ the host's outbound address when it arrived on loopback from a host-network
 supervisor. The address must be one the supervisor lets an IP literal reach.
 Rootless Podman's is link-local and always blocked, so CI runs the suite on
 Docker rootful, Podman rootful, and the `k3s` and `k3s-ha` installers.
+
+The `policy-dns-ipv6` feature suite (`tests/suites/features/policy-dns-ipv6`)
+checks that policy DNS answers AAAA queries with a synthetic address that
+reaches only the policy endpoint's server. CI runs it on `ubuntu-k3s-ipv6`, an
+IPv6-only cluster where sandboxes have no IPv4 route, so the default
+`policy_dns_ipv6_egress = "auto"` turns on. The K3s installers set
+`server.hostGatewayIP` to the node's IPv6 address there.
 
 The `connect-ssh-supervision` feature suite
 (`tests/suites/features/connect-ssh-supervision`) checks how `sandbox connect`
@@ -832,8 +869,8 @@ branch CLI needs a newer feature, pin the SHA of your branch's base instead.
 Confirm a tag exists before relying on it (set `TAG` to the tag you plan to use):
 
 ```shell
-TAG=0.0.115
-skopeo inspect "docker://ghcr.io/nvidia/openshell/gateway:${TAG}"
+TAG=0.1.10
+skopeo inspect "docker://quay.io/ai-openshell/gateway:${TAG}"
 ```
 
 `IMAGE_TAG` sets the default tag for the gateway/supervisor image pair; the CLI
