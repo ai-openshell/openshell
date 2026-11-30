@@ -23,6 +23,30 @@ let
     OVMF = firmwarePkgs.OVMF;
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  # The cargo-nextest release the guests run test archives with. The host
+  # fetches it (or substitutes it from the binary cache) and the setup copies it
+  # in, so guests don't download it from GitHub, whose release-asset redirects
+  # intermittently fail.
+  nextestVersion = "0.9.143";
+  nextestReleases = {
+    aarch64 = {
+      triple = "aarch64-unknown-linux-musl";
+      sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
+    };
+    x86_64 = {
+      triple = "x86_64-unknown-linux-musl";
+      sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
+    };
+  };
+  nextestRelease = nextestReleases.${if isAarch64 then "aarch64" else "x86_64"};
+  cargoNextestArchive = pkgs.fetchurl {
+    url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/cargo-nextest-${nextestVersion}-${nextestRelease.triple}.tar.gz";
+    inherit (nextestRelease) sha256;
+  };
+  # Inputs every environment's setup reads.
+  setupInputs = {
+    cargo_nextest_archive = "${cargoNextestArchive}";
+  };
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
@@ -93,7 +117,8 @@ let
         inherit (parent) use_galaxy;
         playbooks = parent.playbooks ++ setup.playbooks;
         inputs =
-          (if parent ? driver then { environment_driver = parent.driver; } else { })
+          setupInputs
+          // (if parent ? driver then { environment_driver = parent.driver; } else { })
           // (setup.inputs or { });
       };
     };
@@ -159,6 +184,7 @@ let
         inherit (base) machine;
         setup = {
           inherit (base) use_galaxy playbooks;
+          inputs = setupInputs;
         };
       }) bases
       ++ featureEnvironments
