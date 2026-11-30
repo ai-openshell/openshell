@@ -173,9 +173,9 @@ All work in the factory is either waiting for a human or an agent to drive the n
 
 The labels are chosen to follow the triage labels in Matt Pocock's skills as they're both popular and unambiguously named.
 
-<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
+### Agents
 
-### Agent contract
+#### Agent contract
 
 Every agent declares:
 
@@ -188,19 +188,29 @@ Every agent declares:
 | Outputs | A defined result, plus provenance metadata on anything it writes |
 | Metrics | What it emits so maintainers can observe and tune the fleet |
 
-A deterministic precheck wraps every agent and answers three questions: should this agent run, does it have what it needs to run, and is another run already doing this work. A skipped run starts no model session. The labeler already works this way.
+#### Agent workflow
+
+A deterministic precheck wraps every agent and answers three questions:
+
+1. Should this agent run?
+2. Does it have what it needs to run?
+3. Is another run already doing this work?
+
+A skipped run starts no model session.
 
 ```mermaid
 flowchart LR
   trig[trigger] --> pre{precheck}
   pre -->|skip| rec[record skip]
   pre -->|run| box[OpenShell sandbox]
-  box --> work[agent work, within limits]
-  work --> out[outputs and provenance]
-  work --> tel[telemetry]
+  box --> work[agent work, within iteration limits]
+  work -.-> out[outputs and provenance]
+  work -.-> tel[telemetry]
 ```
 
-Limits are iteration caps, such as a maximum number of CI retry rounds.
+The [labeler agent](../../.agents/agents/labeler/) is a good reference for this.
+
+#### Agent packaging
 
 Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. The packaging RFC generalizes that shape and defines how it expresses the contract above.
 
@@ -212,15 +222,15 @@ The event delivery RFC decides who provides this layer. GitHub Actions remains o
 
 ### Supporting components
 
-Below the orchestration layer, the factory incorporates NVIDIA's open source agent components where it needs them, and chooses another option only where it is superior. Where a component falls short, the project records the gap and raises it with the owning project.
+Below the orchestration layer, the factory incorporates open source agent components where it needs them, and chooses another option only where it is superior. Where a component falls short, the project records the gap and raises it with the owning project.
 
-| Layer | Component | Status |
+| Layer | Possible Components | Status |
 |---|---|---|
 | Sandbox | OpenShell | Fixed by this RFC |
-| Harness abstraction | NeMo Fabric | To evaluate |
-| Telemetry | OpenShell OTel and OCSF streams, with NeMo Relay for harness sessions | To evaluate |
-| Evals | NeMo Helix | To evaluate |
-| Model routing | NeMo Switchyard | To evaluate |
+| Harness abstraction | NeMo Fabric, Agent Client Protocol (ACP), or a thin adapter over each harness's headless CLI | To evaluate |
+| Telemetry | OpenShell OTel and OCSF streams, with NeMo Relay, Langfuse, or Arize Phoenix for harness sessions | To evaluate |
+| Evals | NeMo Helix, Inspect AI, or promptfoo | To evaluate |
+| Model routing | NeMo Switchyard, LiteLLM, or Envoy AI Gateway | To evaluate |
 
 ### Risk and supervision
 
@@ -229,8 +239,8 @@ Three supervision modes match three levels of risk.
 | Mode | Low risk | Medium risk | High risk |
 |---|---|---|---|
 | Unsupervised | Allowed | Not allowed | Not allowed |
-| Unsupervised, then reviewed | Not needed | Allowed | Not allowed |
-| Paired with a human, then reviewed | Not needed | Allowed, discouraged | Required |
+| Unsupervised, then reviewed | Not needed | Required | Not allowed |
+| Paired with a human, then reviewed | Not needed | Allowed | Required |
 
 An assessor scores risk before Implementation starts and again when a change widens. Inputs to the score:
 
@@ -239,13 +249,15 @@ An assessor scores risk before Implementation starts and again when a change wid
 - Complexity and dependencies.
 - Expanding range of affected functionality. A change that widens triggers deeper review.
 
-The score sets the label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs factory agents from a local session.
+The score sets the label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs agents, factory or otherwise, from a local session.
 
-Decomposition is the main way to shift work to agents. Splitting high-risk work into pieces that an agent completes and verifies one at a time drops it into the unsupervised-then-reviewed lane.
+Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work.
+
+<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
 
 #### Design review
 
-Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec. High-risk work is paired, so a human shapes the design directly.
+Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human shapes the design and implementation directly.
 
 A human reviews every spec. The question is when: before the build starts, or together with the implementation in the PR.
 
