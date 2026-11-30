@@ -920,14 +920,15 @@ const ISSUER_INVALID_GRANT_ERRORS: &[&str] = &[
 ];
 const ISSUER_INVALID_CLIENT_ERRORS: &[&str] = &["invalid_client_id", "bad_client_secret"];
 const ISSUER_UNSUPPORTED_GRANT_TYPE_ERRORS: &[&str] = &["invalid_grant_type"];
-const ISSUER_RETRYABLE_ERRORS: &[&str] = &[
-    "ratelimited",
-    "accesslimited",
-    "request_timeout",
-    "service_unavailable",
-    "internal_error",
-    "fatal_error",
-];
+/// The issuer restricts the token endpoint on the caller's network. Retrying
+/// from the same gateway cannot succeed, so this is a configuration problem.
+const ISSUER_NETWORK_RESTRICTED_ERRORS: &[&str] = &["accesslimited"];
+/// The issuer documents that part of the operation may have succeeded before
+/// these errors were raised, so a single-use refresh token may already be
+/// spent. A user grant takes the uncertain-exchange path instead of resending
+/// the token.
+const ISSUER_POSSIBLE_PARTIAL_SUCCESS_ERRORS: &[&str] = &["internal_error", "fatal_error"];
+const ISSUER_RETRYABLE_ERRORS: &[&str] = &["ratelimited", "request_timeout", "service_unavailable"];
 
 fn known_issuer_error(names: &'static [&'static str], error: &str) -> Option<&'static str> {
     names.iter().copied().find(|name| *name == error)
@@ -935,10 +936,17 @@ fn known_issuer_error(names: &'static [&'static str], error: &str) -> Option<&'s
 
 fn classify_issuer_token_error(error: &str, grant_kind: OAuthGrantKind) -> Option<RefreshFailure> {
     if let Some(name) = known_issuer_error(ISSUER_INVALID_GRANT_ERRORS, error) {
+        // Slack also answers `invalid_auth` when the request comes from an IP
+        // address the workspace does not allow; reauthorizing cannot fix that.
+        let network_hint = if name == "invalid_auth" {
+            "; if the workspace restricts API access by IP address, allow the gateway's egress address"
+        } else {
+            ""
+        };
         return Some(if grant_kind == OAuthGrantKind::UserRefreshToken {
             RefreshFailure::reauthorize(
                 Status::failed_precondition(format!(
-                    "OAuth refresh grant is no longer usable ({name}); user reauthorization is required"
+                    "OAuth refresh grant is no longer usable ({name}); user reauthorization is required{network_hint}"
                 )),
                 "oauth_invalid_grant",
                 Some(name),
@@ -946,7 +954,7 @@ fn classify_issuer_token_error(error: &str, grant_kind: OAuthGrantKind) -> Optio
         } else {
             RefreshFailure::fix_configuration_with_subtype(
                 Status::failed_precondition(format!(
-                    "OAuth token endpoint rejected the non-interactive grant ({name})"
+                    "OAuth token endpoint rejected the non-interactive grant ({name}){network_hint}"
                 )),
                 "oauth_invalid_grant",
                 name,
@@ -969,6 +977,32 @@ fn classify_issuer_token_error(error: &str, grant_kind: OAuthGrantKind) -> Optio
             )),
             "oauth_unsupported_grant_type",
             name,
+        ));
+    }
+    if let Some(name) = known_issuer_error(ISSUER_NETWORK_RESTRICTED_ERRORS, error) {
+        return Some(RefreshFailure::fix_configuration_with_subtype(
+            Status::failed_precondition(format!(
+                "OAuth token endpoint restricts access from the gateway's network ({name}); \
+                 allow the gateway's egress address in the issuer's network policy"
+            )),
+            "oauth_access_denied",
+            name,
+        ));
+    }
+    if let Some(name) = known_issuer_error(ISSUER_POSSIBLE_PARTIAL_SUCCESS_ERRORS, error) {
+        if grant_kind == OAuthGrantKind::UserRefreshToken {
+            return Some(RefreshFailure::reauthorize(
+                Status::failed_precondition(format!(
+                    "refresh token exchange failed after possible partial success ({name}); \
+                     reauthorize the grant"
+                )),
+                "oauth_refresh_exchange_uncertain",
+                Some(name),
+            ));
+        }
+        return Some(RefreshFailure::retryable(
+            Status::unavailable("OAuth token endpoint reported a temporary failure"),
+            "oauth_token_endpoint_retryable",
         ));
     }
     if ISSUER_RETRYABLE_ERRORS.contains(&error) {
@@ -1741,6 +1775,91 @@ mod tests {
             assert_eq!(failure.retry_schedule, RefreshRetrySchedule::Short);
             assert_eq!(failure.status.code(), Code::Unavailable);
         }
+    }
+
+    #[tokio::test]
+    async fn http_200_partial_success_errors_are_uncertain_for_user_grants() {
+        // `ratelimited` is a refusal: the refresh token was not consumed, so
+        // retrying is safe. `internal_error` and `fatal_error` may follow
+        // partial success, so the single-use refresh token may be spent.
+        for name in ["internal_error", "fatal_error"] {
+            let user_failure = request_token_with_200_body(
+                serde_json::json!({ "ok": false, "error": name }),
+                OAuthGrantKind::UserRefreshToken,
+            )
+            .await;
+            assert_eq!(
+                user_failure.recovery_action,
+                ProviderCredentialRefreshRecoveryAction::Reauthorize,
+                "{name}"
+            );
+            assert_eq!(
+                user_failure.failure_code,
+                "oauth_refresh_exchange_uncertain"
+            );
+            assert_eq!(user_failure.provider_error_subtype, Some(name));
+            assert_eq!(user_failure.retry_schedule, RefreshRetrySchedule::Parked);
+
+            let service_failure = request_token_with_200_body(
+                serde_json::json!({ "ok": false, "error": name }),
+                OAuthGrantKind::NonInteractive,
+            )
+            .await;
+            assert_eq!(
+                service_failure.recovery_action,
+                ProviderCredentialRefreshRecoveryAction::Retry,
+                "{name}"
+            );
+            assert_eq!(
+                service_failure.failure_code,
+                "oauth_token_endpoint_retryable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_accesslimited_is_a_network_configuration_problem() {
+        for grant_kind in [
+            OAuthGrantKind::UserRefreshToken,
+            OAuthGrantKind::NonInteractive,
+        ] {
+            let failure = request_token_with_200_body(
+                serde_json::json!({ "ok": false, "error": "accesslimited" }),
+                grant_kind,
+            )
+            .await;
+            assert_eq!(
+                failure.recovery_action,
+                ProviderCredentialRefreshRecoveryAction::FixConfiguration
+            );
+            assert_eq!(failure.failure_code, "oauth_access_denied");
+            assert_eq!(failure.provider_error_subtype, Some("accesslimited"));
+            assert_eq!(failure.retry_schedule, RefreshRetrySchedule::Configuration);
+            assert!(failure.status.message().contains("network"));
+        }
+    }
+
+    #[test]
+    fn issuer_invalid_auth_mentions_network_restrictions() {
+        for grant_kind in [
+            OAuthGrantKind::UserRefreshToken,
+            OAuthGrantKind::NonInteractive,
+        ] {
+            let failure = classify_oauth_token_error(
+                reqwest::StatusCode::OK,
+                br#"{"ok":false,"error":"invalid_auth"}"#,
+                grant_kind,
+            );
+            assert_eq!(failure.failure_code, "oauth_invalid_grant");
+            assert!(failure.status.message().contains("IP address"));
+        }
+
+        let failure = classify_oauth_token_error(
+            reqwest::StatusCode::OK,
+            br#"{"ok":false,"error":"token_revoked"}"#,
+            OAuthGrantKind::UserRefreshToken,
+        );
+        assert!(!failure.status.message().contains("IP address"));
     }
 
     #[tokio::test]

@@ -1154,8 +1154,9 @@ that return an OAuth error body with an HTTP 2xx status (Slack's
 `oauth.v2.access`, for example) are classified the same way as RFC 6749
 error responses; issuer-specific error names are folded onto the closest
 `FAILURE_CODE` and preserved in the provider error subtype. A 2xx body that
-carries neither an access token nor a recognized error name is still treated
-as an uncertain exchange. For example,
+carries neither an access token nor a recognized error name, or names an error
+that the issuer documents as possibly following partial success, is still
+treated as an uncertain exchange. For example,
 `oauth_invalid_grant` with recovery action `reauthorize` means the user must
 complete OAuth authorization again; `oauth_invalid_client` with
 `fix_configuration` means changing the user login alone will not repair the
