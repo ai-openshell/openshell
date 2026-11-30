@@ -13,6 +13,8 @@
 mod config_inputs;
 mod discovery_inputs;
 mod endpoint_status;
+#[cfg(all(test, feature = "experimental"))]
+mod global_cedar_tests;
 mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
@@ -1993,7 +1995,10 @@ async fn current_effective_policy_from_records(
 ) -> Result<(ProtoSandboxPolicy, PolicySource), Status> {
     let global_settings = load_global_settings(state.store.as_ref()).await?;
     let global_policy = decode_policy_from_global_settings(&global_settings)?;
-    let latest_policy = if global_policy.is_some() {
+    let latest_policy = if global_policy
+        .as_ref()
+        .is_some_and(|global| !global.is_cedar() && !sandbox_is_cedar(sandbox))
+    {
         None
     } else {
         state
@@ -2020,10 +2025,12 @@ fn effective_policy_from_captured_inputs(
     latest_policy: Option<&PolicyRecord>,
     sandbox: &Sandbox,
 ) -> Result<(ProtoSandboxPolicy, PolicySource), Status> {
-    if let Some(global_policy) = global_policy {
-        // A global policy is the complete effective policy. Dormant sandbox
-        // history and specs may predate the current schema, but they must not
-        // prevent the valid global policy from being served.
+    let global = global_policy_effect(global_policy, sandbox_is_cedar(sandbox));
+    if let GlobalPolicyEffect::Replace(global_policy) = global {
+        // A global YAML policy is the complete effective policy of a YAML
+        // sandbox. Dormant sandbox history and specs may predate the current
+        // schema, but they must not prevent the valid global policy from
+        // being served.
         return apply_captured_policy_context(
             provider_policy_context_from_records(catalog, records),
             global_policy,
@@ -2032,7 +2039,7 @@ fn effective_policy_from_captured_inputs(
         .map(|policy| (policy, PolicySource::Global));
     }
 
-    let policy = if let Some(record) = latest_policy {
+    let mut policy = if let Some(record) = latest_policy {
         canonical_policy_record_identity(record)?.0
     } else {
         match sandbox.spec.as_ref().and_then(|spec| spec.policy.clone()) {
@@ -2042,6 +2049,9 @@ fn effective_policy_from_captured_inputs(
             None => ProtoSandboxPolicy::default(),
         }
     };
+    if let GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
+        policy = compose_global_cedar(policy, global_policy)?;
+    }
 
     apply_captured_policy_context(
         provider_policy_context_from_records(catalog, records),
@@ -2059,13 +2069,21 @@ async fn effective_policy_for_source(
     mut policy: ProtoSandboxPolicy,
 ) -> Result<ProtoSandboxPolicy, Status> {
     let global_settings = load_global_settings(state.store.as_ref()).await?;
-    let policy_source = decode_policy_from_global_settings(&global_settings)?.map_or(
-        PolicySource::Sandbox,
-        |global_policy| {
+    let is_cedar = policy.is_cedar();
+    let policy_source = match global_policy_effect(
+        decode_policy_from_global_settings(&global_settings)?,
+        is_cedar,
+    ) {
+        GlobalPolicyEffect::Replace(global_policy) => {
             policy = global_policy;
             PolicySource::Global
-        },
-    );
+        }
+        GlobalPolicyEffect::ComposeCedar(global_policy) => {
+            policy = compose_global_cedar(policy, &global_policy)?;
+            PolicySource::Sandbox
+        }
+        GlobalPolicyEffect::None => PolicySource::Sandbox,
+    };
 
     apply_effective_policy_context(
         state,
@@ -2400,7 +2418,12 @@ async fn provider_policy_layers_for_sandbox(
     provider_names: &[String],
 ) -> Result<Vec<ProviderPolicyLayer>, Status> {
     let global_settings = load_global_settings(state.store.as_ref()).await?;
-    if decode_policy_from_global_settings(&global_settings)?.is_some() {
+    if global_policy_effect(
+        decode_policy_from_global_settings(&global_settings)?,
+        sandbox_is_cedar(sandbox),
+    )
+    .replaces()
+    {
         return Ok(Vec::new());
     }
     let catalog = state
@@ -2481,8 +2504,12 @@ pub(super) async fn provider_policy_composition_enabled(store: &Store) -> Result
     provider_policy_composition_enabled_in(&global_settings)
 }
 
+/// Whether provider rules are composed into YAML sandboxes' policies.
+///
+/// A gateway-wide YAML policy replaces YAML sandboxes' policies, provider
+/// rules included. A gateway-wide Cedar policy does not apply to them.
 fn provider_policy_composition_enabled_in(settings: &StoredSettings) -> Result<bool, Status> {
-    Ok(decode_policy_from_global_settings(settings)?.is_none())
+    Ok(decode_policy_from_global_settings(settings)?.is_none_or(|global| global.is_cedar()))
 }
 
 /// Whether a scan over many sandboxes must skip `sandbox` because its policy is
@@ -2505,6 +2532,125 @@ pub(super) fn skip_sandbox_with_unsupported_cedar_policy(sandbox: &Sandbox) -> b
         );
     }
     unsupported
+}
+
+/// Most sandboxes a rejected gateway-wide Cedar change names in its error.
+const GLOBAL_CEDAR_FAILURES_REPORTED: usize = 5;
+
+/// Rejects fields a gateway-wide Cedar policy cannot carry.
+///
+/// Middleware, endpoint settings, process identity, and Landlock settings
+/// stay with each sandbox, so a gateway-wide Cedar policy is Cedar text only.
+fn validate_global_cedar_fields(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
+    let extra = [
+        ("filesystem", policy.filesystem.is_some()),
+        ("landlock", policy.landlock.is_some()),
+        ("process", policy.process.is_some()),
+        ("network_policies", !policy.network_policies.is_empty()),
+        (
+            "network_middlewares",
+            !policy.network_middlewares.is_empty(),
+        ),
+        (
+            "provider_credential_rules",
+            !policy.provider_credential_rules.is_empty(),
+        ),
+        ("endpoint_settings", !policy.endpoint_settings.is_empty()),
+    ];
+    let set: Vec<&str> = extra
+        .iter()
+        .filter_map(|(field, present)| present.then_some(*field))
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "a gateway-wide Cedar policy carries only Cedar text; {} stay per sandbox",
+        set.join(", ")
+    )))
+}
+
+/// Checks a change of the gateway-wide policy against every Cedar sandbox.
+///
+/// `previous` and `next` are the gateway-wide policy before and after the
+/// change; `None` means none is set. Only their Cedar layers matter, since a
+/// gateway-wide YAML policy does not apply to Cedar sandboxes. Each Cedar
+/// sandbox's own policy must compose with `next` into a valid policy, and the
+/// change must not remove a filesystem grant, which Landlock cannot revoke
+/// from a running sandbox.
+async fn validate_global_change_for_cedar_sandboxes(
+    state: &ServerState,
+    previous: Option<&ProtoSandboxPolicy>,
+    next: Option<&ProtoSandboxPolicy>,
+) -> Result<(), Status> {
+    let previous = previous.filter(|policy| policy.is_cedar());
+    let next = next.filter(|policy| policy.is_cedar());
+    if previous.is_none() && next.is_none() {
+        return Ok(());
+    }
+
+    let mut failures = Vec::new();
+    let mut failed = 0_usize;
+    let mut cursor = None;
+    loop {
+        let page = state
+            .store
+            .list_message_page::<Sandbox>(
+                ObjectListQuery::AllWorkspaces,
+                cursor.as_ref(),
+                PROVIDER_COMPOSITION_VALIDATION_PAGE_SIZE,
+            )
+            .await
+            .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+
+        for sandbox in page.messages {
+            if !sandbox_is_cedar(&sandbox) || skip_sandbox_with_unsupported_cedar_policy(&sandbox) {
+                continue;
+            }
+            let own = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
+            let result = (|| {
+                let before = match previous {
+                    Some(global) => compose_global_cedar(own.clone(), global)?,
+                    None => own.clone(),
+                };
+                let after = match next {
+                    Some(global) => validate_composed_with_global_cedar(&own, global)?,
+                    None => own.clone(),
+                };
+                validate_static_fields_unchanged(&before, &after)
+            })();
+            if let Err(error) = result {
+                failed += 1;
+                if failures.len() < GLOBAL_CEDAR_FAILURES_REPORTED {
+                    failures.push(format!(
+                        "{}/{}: {}",
+                        sandbox.object_workspace(),
+                        sandbox.object_name(),
+                        error.message()
+                    ));
+                }
+            }
+        }
+
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+
+    if failed == 0 {
+        return Ok(());
+    }
+    let more = failed - failures.len();
+    let suffix = if more > 0 {
+        format!("; and {more} more")
+    } else {
+        String::new()
+    };
+    Err(Status::failed_precondition(format!(
+        "the gateway-wide Cedar policy change cannot apply to {failed} Cedar sandbox(es): {}{suffix}",
+        failures.join("; ")
+    )))
 }
 
 async fn validate_provider_composition_for_existing_sandboxes(
@@ -2974,14 +3120,18 @@ async fn build_sandbox_config_snapshot_with_sources(
     let sandbox_id = sandbox.object_id().to_string();
     let workspace = sandbox.object_workspace().to_string();
 
-    let global_policy = decode_policy_from_global_settings(global_settings)?;
+    let global = global_policy_effect(
+        decode_policy_from_global_settings(global_settings)?,
+        sandbox_is_cedar(sandbox),
+    );
     let mut global_policy_version: u32 = 0;
 
-    // Under a global override, only the sandbox version metadata is observed;
-    // the dormant payload is neither decoded nor validated.
+    // Under a global YAML override, only the sandbox version metadata is
+    // observed; the dormant payload is neither decoded nor validated.
 
     let (mut policy, version, mut policy_hash, policy_source) =
-        if let Some(global_policy) = global_policy {
+        if let GlobalPolicyEffect::Replace(global_policy) = &global {
+            let global_policy = global_policy.clone();
             let version = latest
                 .map(|record| u32::try_from(record.version).unwrap_or(0))
                 .filter(|version| *version > 0)
@@ -3023,12 +3173,23 @@ async fn build_sandbox_config_snapshot_with_sources(
             }
         };
 
+    // A gateway-wide Cedar policy is composed with a Cedar sandbox's own
+    // policy at delivery, as provider rules are, so it never writes a
+    // revision of the sandbox's policy.
+    if let GlobalPolicyEffect::ComposeCedar(global_policy) = &global
+        && let Some(own) = policy.take()
+    {
+        let composed = compose_global_cedar(own, global_policy)?;
+        policy_hash = deterministic_policy_hash(&composed);
+        policy = Some(composed);
+    }
+
     let sandbox_settings =
         load_sandbox_settings(state.store.as_ref(), &workspace, sandbox.object_name()).await?;
     let mut provider_policy_context =
         provider_policy_context_from_records(provider_profile_catalog, provider_records);
 
-    if matches!(policy_source, PolicySource::Global)
+    if !matches!(global, GlobalPolicyEffect::None)
         && let Ok(Some(global_rev)) = state
             .store
             .get_latest_policy(GLOBAL_POLICY_SANDBOX_ID)
@@ -4367,13 +4528,12 @@ async fn handle_update_config_inner(
             let mut new_policy = req.policy.ok_or_else(|| {
                 Status::invalid_argument("policy is required for global policy update")
             })?;
-            // A global policy replaces every sandbox's policy, and a sandbox
-            // cannot switch formats after it starts, so a Cedar global policy
-            // would be rejected by every YAML sandbox.
+            // Each format's gateway-wide policy applies only to sandboxes of
+            // that format: a YAML one replaces YAML sandboxes' policies, and a
+            // Cedar one is composed with Cedar sandboxes' own policies.
             if new_policy.is_cedar() {
-                return Err(Status::invalid_argument(
-                    "global policies must be YAML; Cedar policies can only be set per sandbox",
-                ));
+                require_gateway_cedar_support(&new_policy)?;
+                validate_global_cedar_fields(&new_policy)?;
             }
             clear_provider_credentialed_markers(&mut new_policy);
             validate_no_reserved_provider_policy_keys(&new_policy)?;
@@ -4386,6 +4546,24 @@ async fn handle_update_config_inner(
                 return Err(Status::failed_precondition(
                     "credential_binding is sandbox-scoped and cannot be used in a global policy",
                 ));
+            }
+            let previous_global = decode_policy_from_global_settings(
+                &load_global_settings(state.store.as_ref()).await?,
+            )?;
+            validate_global_change_for_cedar_sandboxes(
+                state,
+                previous_global.as_ref(),
+                Some(&new_policy),
+            )
+            .await?;
+            if previous_global
+                .as_ref()
+                .is_some_and(|previous| !previous.is_cedar())
+                && new_policy.is_cedar()
+            {
+                // YAML sandboxes compose provider rules again once a
+                // gateway-wide YAML policy stops replacing their policies.
+                validate_provider_composition_for_existing_sandboxes(state).await?;
             }
 
             let payload = new_policy.encode_to_vec();
@@ -4497,6 +4675,13 @@ async fn handle_update_config_inner(
         // The global guard taken at the top of this branch excludes every
         // sandbox-scoped settings, policy, and report mutation.
         let mut global_settings = load_global_settings(state.store.as_ref()).await?;
+        if req.delete_setting && key == POLICY_SETTING_KEY {
+            // Removing a gateway-wide Cedar policy removes its grants from
+            // every Cedar sandbox.
+            let previous_global = decode_policy_from_global_settings(&global_settings)?;
+            validate_global_change_for_cedar_sandboxes(state, previous_global.as_ref(), None)
+                .await?;
+        }
         let provider_composition_was_enabled =
             provider_policy_composition_enabled_in(&global_settings)?;
         let changed = if req.delete_setting {
@@ -4664,7 +4849,12 @@ async fn handle_update_config_inner(
         })?;
     if has_merge_ops {
         let global_settings = load_global_settings(state.store.as_ref()).await?;
-        if global_settings.settings.contains_key(POLICY_SETTING_KEY) {
+        if global_policy_effect(
+            decode_policy_from_global_settings(&global_settings)?,
+            sandbox_is_cedar(&sandbox),
+        )
+        .replaces()
+        {
             return Err(Status::failed_precondition(
                 "policy is managed globally; delete global policy before sandbox policy update",
             ));
@@ -4773,7 +4963,11 @@ async fn handle_update_config_inner(
     clear_provider_credentialed_markers(&mut new_policy);
     require_gateway_cedar_support(&new_policy)?;
     let global_settings = load_global_settings(state.store.as_ref()).await?;
-    if global_settings.settings.contains_key(POLICY_SETTING_KEY) {
+    let global = global_policy_effect(
+        decode_policy_from_global_settings(&global_settings)?,
+        new_policy.is_cedar(),
+    );
+    if global.replaces() {
         return Err(Status::failed_precondition(
             "policy is managed globally; delete global policy before sandbox policy update",
         ));
@@ -4811,6 +5005,9 @@ async fn handle_update_config_inner(
     new_policy = validate_and_canonicalize_policy(new_policy)?;
     let backfill_policy = should_backfill_policy.then(|| new_policy.clone());
     validate_policy_safety(&new_policy)?;
+    if let GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
+        validate_composed_with_global_cedar(&new_policy, global_policy)?;
+    }
     crate::middleware::validate_policy(state.middleware_registry.as_ref(), &new_policy).await?;
     let provider_layers =
         provider_policy_layers_for_sandbox(state, &workspace, &sandbox, &spec.providers).await?;
@@ -7481,9 +7678,12 @@ fn validate_rule_not_always_blocked(rule: &NetworkPolicyRule) -> Result<(), Stat
     Ok(())
 }
 
+/// Rejects approving proposed YAML rules while a gateway-wide YAML policy
+/// replaces YAML sandboxes' policies. A gateway-wide Cedar policy does not
+/// apply to YAML sandboxes.
 async fn require_no_global_policy(state: &ServerState) -> Result<(), Status> {
     let global = load_global_settings(state.store.as_ref()).await?;
-    if global.settings.contains_key(POLICY_SETTING_KEY) {
+    if decode_policy_from_global_settings(&global)?.is_some_and(|global| !global.is_cedar()) {
         return Err(Status::failed_precondition(
             "cannot approve rules while a global policy is active; \
              delete the global policy to manage per-sandbox rules",
@@ -7774,7 +7974,11 @@ async fn sandbox_policy_merge_validation_data_with_catalog(
     catalog: &EffectiveProviderProfileCatalog,
 ) -> Result<SandboxPolicyMergeValidationData, Status> {
     let global_settings = load_global_settings(state.store.as_ref()).await?;
-    let composition_enabled = provider_policy_composition_enabled_in(&global_settings)?;
+    let composition_enabled = !global_policy_effect(
+        decode_policy_from_global_settings(&global_settings)?,
+        sandbox_is_cedar(sandbox),
+    )
+    .replaces();
     let records = super::provider::load_provider_environment_records(
         state.store.as_ref(),
         &state.refresh,
@@ -8378,6 +8582,131 @@ fn decode_policy_from_global_settings(
     let policy = decode_stored_policy(raw.as_slice())
         .map_err(|e| Status::internal(format!("global policy protobuf decode failed: {e}")))?;
     validate_and_canonicalize_stored_policy(policy, STORED_POLICY_SOURCE_GLOBAL).map(Some)
+}
+
+/// How the gateway-wide policy applies to one sandbox.
+///
+/// Each format's gateway-wide policy applies only to sandboxes of that
+/// format. A gateway-wide YAML policy replaces a YAML sandbox's policy; a
+/// gateway-wide Cedar policy is composed with a Cedar sandbox's own policy.
+#[derive(Debug)]
+enum GlobalPolicyEffect {
+    /// No gateway-wide policy, or one of the other format.
+    None,
+    /// The gateway-wide YAML policy replaces the sandbox's policy.
+    Replace(ProtoSandboxPolicy),
+    /// The gateway-wide Cedar policy is composed with the sandbox's own.
+    ComposeCedar(ProtoSandboxPolicy),
+}
+
+impl GlobalPolicyEffect {
+    fn replaces(&self) -> bool {
+        matches!(self, Self::Replace(_))
+    }
+}
+
+/// How `global` applies to a sandbox whose policy is Cedar or YAML.
+fn global_policy_effect(
+    global: Option<ProtoSandboxPolicy>,
+    sandbox_is_cedar: bool,
+) -> GlobalPolicyEffect {
+    match global {
+        Some(global) if global.is_cedar() && sandbox_is_cedar => {
+            GlobalPolicyEffect::ComposeCedar(global)
+        }
+        Some(global) if !global.is_cedar() && !sandbox_is_cedar => {
+            GlobalPolicyEffect::Replace(global)
+        }
+        _ => GlobalPolicyEffect::None,
+    }
+}
+
+/// Whether `sandbox`'s policy is Cedar.
+///
+/// A sandbox's format is fixed at creation, so its spec decides. A sandbox
+/// without a spec policy discovers a YAML policy from its image.
+fn sandbox_is_cedar(sandbox: &Sandbox) -> bool {
+    sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.policy.as_ref())
+        .is_some_and(ProtoSandboxPolicy::is_cedar)
+}
+
+/// Composes a Cedar sandbox's own policy with the gateway-wide Cedar policy.
+///
+/// The composed policy keeps the sandbox's own configuration fields; only
+/// its Cedar source changes.
+///
+/// Stored policies were checked when they were written, so a failure here is
+/// a failed precondition; [`validate_composed_with_global_cedar`] checks a
+/// submitted policy instead.
+fn compose_global_cedar(
+    own: ProtoSandboxPolicy,
+    global: &ProtoSandboxPolicy,
+) -> Result<ProtoSandboxPolicy, Status> {
+    compose_cedar_layers(own, global).map_err(|violation| {
+        Status::failed_precondition(format!(
+            "composing with the gateway-wide Cedar policy failed: {violation}"
+        ))
+    })
+}
+
+fn compose_cedar_layers(
+    mut own: ProtoSandboxPolicy,
+    global: &ProtoSandboxPolicy,
+) -> Result<ProtoSandboxPolicy, openshell_policy::PolicyViolation> {
+    let source =
+        openshell_policy::compose_cedar_sources(global.cedar_source(), own.cedar_source())?;
+    own.cedar_policy = Some(openshell_core::proto::CedarPolicy { source });
+    Ok(own)
+}
+
+/// Checks that a Cedar sandbox's policy composes with the current
+/// gateway-wide Cedar policy, if one is set.
+///
+/// A YAML policy, or a gateway-wide YAML policy, needs no check: neither
+/// composes with the other format.
+pub(super) async fn validate_against_global_cedar(
+    state: &ServerState,
+    policy: &ProtoSandboxPolicy,
+) -> Result<(), Status> {
+    if !policy.is_cedar() {
+        return Ok(());
+    }
+    let global_settings = load_global_settings(state.store.as_ref()).await?;
+    if let GlobalPolicyEffect::ComposeCedar(global) =
+        global_policy_effect(decode_policy_from_global_settings(&global_settings)?, true)
+    {
+        validate_composed_with_global_cedar(policy, &global)?;
+    }
+    Ok(())
+}
+
+/// Checks that a Cedar sandbox's own policy composes with the gateway-wide
+/// Cedar policy into a valid, safe effective policy.
+fn validate_composed_with_global_cedar(
+    own: &ProtoSandboxPolicy,
+    global: &ProtoSandboxPolicy,
+) -> Result<ProtoSandboxPolicy, Status> {
+    let composed = compose_cedar_layers(own.clone(), global).map_err(|violation| {
+        Status::invalid_argument(format!(
+            "the policy does not compose with the gateway-wide Cedar policy: {violation}"
+        ))
+    })?;
+    let composed = validate_and_canonicalize_policy(composed).map_err(|error| {
+        Status::invalid_argument(format!(
+            "the policy composed with the gateway-wide Cedar policy is invalid: {}",
+            error.message()
+        ))
+    })?;
+    validate_policy_safety(&composed).map_err(|error| {
+        Status::invalid_argument(format!(
+            "the policy composed with the gateway-wide Cedar policy is unsafe: {}",
+            error.message()
+        ))
+    })?;
+    Ok(composed)
 }
 
 /// Validate a decoded stored policy before it is trusted, hashed, or copied.
@@ -12634,7 +12963,7 @@ mod tests {
         provider
     }
 
-    fn test_policy_with_rule(rule_name: &str, host: &str) -> ProtoSandboxPolicy {
+    pub(super) fn test_policy_with_rule(rule_name: &str, host: &str) -> ProtoSandboxPolicy {
         ProtoSandboxPolicy {
             network_policies: std::iter::once((
                 rule_name.to_string(),
@@ -23576,8 +23905,9 @@ mod tests {
         drop(unrelated_guard);
     }
 
+    #[cfg(not(feature = "experimental"))]
     #[tokio::test]
-    async fn update_config_global_policy_rejects_cedar_policy() {
+    async fn update_config_global_cedar_policy_requires_cedar_support() {
         let state = test_server_state().await;
 
         let err = handle_update_config(
@@ -23598,9 +23928,13 @@ mod tests {
             })),
         )
         .await
-        .expect_err("a Cedar global policy must be rejected");
-        assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(err.message().contains("Cedar"), "{}", err.message());
+        .expect_err("a gateway without Cedar support rejects a Cedar global policy");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("built without Cedar policy support"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]

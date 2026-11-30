@@ -700,6 +700,7 @@ async fn handle_create_sandbox_inner(
     if let Some(ref policy) = spec.policy {
         validate_policy_safety(policy)?;
         crate::middleware::validate_policy(state.middleware_registry.as_ref(), policy).await?;
+        super::policy::validate_against_global_cedar(state, policy).await?;
     }
     super::policy::validate_candidate_sandbox_credential_policy(
         state,
