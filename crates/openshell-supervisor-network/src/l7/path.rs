@@ -525,6 +525,51 @@ mod tests {
     }
 
     #[test]
+    fn percent_encoded_reserved_bytes_are_forwarded_as_sent() {
+        // Request-signing schemes (such as HTTP Message Signatures) sign the
+        // exact path bytes the client sends, and APIs that address resources
+        // by URN carry them in a path segment with `:` and `/` percent-encoded.
+        // Policy evaluation may see the decoded form, but an already-canonical
+        // path must reach the upstream unchanged or the upstream rejects the
+        // signature.
+        let opts = CanonicalizeOptions {
+            allow_encoded_slash: true,
+            ..CanonicalizeOptions::default()
+        };
+        for target in [
+            "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo",
+            "/v1/functions/urn%3Aexample%3Afunction%3Ademo/policy",
+            "/users/%40alice",
+            "/v1/a%2Bb%3Dc%2Cd%21%24%26%27%28%29%2A",
+        ] {
+            let (canonical, _) = canonicalize_request_target(target, &opts).unwrap();
+            assert!(
+                !canonical.rewritten,
+                "{target} must be forwarded byte-for-byte, policy path {}",
+                canonical.path
+            );
+        }
+    }
+
+    #[test]
+    fn policy_path_decodes_percent_encoded_reserved_bytes() {
+        // Policy rules keep matching the decoded form.
+        let opts = CanonicalizeOptions {
+            allow_encoded_slash: true,
+            ..CanonicalizeOptions::default()
+        };
+        assert_eq!(
+            canon_with(
+                "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo",
+                opts
+            )
+            .unwrap(),
+            "/tags/urn:example:region-1:cluster%2Fdemo"
+        );
+        assert_eq!(canon("/v1/a%2Bb%3Dc").unwrap(), "/v1/a+b=c");
+    }
+
+    #[test]
     fn path_parameters_stripped_by_default() {
         assert_eq!(canon("/a;jsessionid=xyz/b").unwrap(), "/a/b");
         assert_eq!(canon("/public;x=1/../secret").unwrap(), "/secret");
