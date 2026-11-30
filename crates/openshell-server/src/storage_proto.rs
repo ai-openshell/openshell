@@ -257,6 +257,8 @@ mod tests {
     // Peer discovery notifications now carry an explicit workspace selector.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
+    // First-class image mounts add ImageMount to public workload APIs and
+    // durable Sandbox records. Existing rows decode an empty repeated field.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
         "459e70b2e59db27bfa3f01289acfe499bc0e5a13e17e6d8110afcd0539f82696";
     // The storage.v2 refresh root adds retired handles and the first mint's
@@ -827,9 +829,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 33),
-                (105, 24),
-                (89, 24),
+                (375, 33),
+                (106, 24),
+                (90, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
