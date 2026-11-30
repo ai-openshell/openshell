@@ -16,6 +16,10 @@ pub use tonic_types::{ErrorDetails, StatusExt};
 /// Domain of gateway-owned machine-readable error reasons.
 pub const ERROR_DOMAIN: &str = "openshell.nvidia.com";
 
+/// Reason reported when a request carries protobuf fields or enum values the
+/// gateway does not know (RFC 0027).
+pub const UNKNOWN_PROTOBUF_FIELD: &str = "UNKNOWN_PROTOBUF_FIELD";
+
 /// Reason reported when a request lost the mutation lock budget.
 pub const MUTATION_LOCK_TIMEOUT: &str = "MUTATION_LOCK_TIMEOUT";
 
