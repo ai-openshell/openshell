@@ -13,9 +13,10 @@
 //! cannot be claimed: `KubeVirt` creates that pod asynchronously, so its
 //! UID does not exist when the boundary config is rendered.
 //!
-//! Image identity: the VM driver claims the image's registry digest;
-//! the `KubeVirt` `PoC` claims the configured `guest_image` reference (a tag),
-//! which is weaker. The production path is a digest-pinned guest image.
+//! Image identity: the VM driver claims the image's registry digest; the
+//! `KubeVirt` mode claims the configured `guest_image` reference (a tag) until
+//! the launcher pod has pulled it, and the driver's reconcile tick then pins
+//! the resolved digest on the VM spec.
 //!
 //! Who verifies the fence:
 //!
@@ -48,9 +49,10 @@ use serde::Serialize;
 ///
 /// The VM driver claims the image's registry digest
 /// (`bootstrap_image_cache_identity` in
-/// `crates/openshell-driver-vm/src/driver.rs`). The `KubeVirt` `PoC` claims
-/// the configured `guest_image` reference (a tag), which is weaker: a tag
-/// does not identify an image. The production path is a digest-pinned
+/// `crates/openshell-driver-vm/src/driver.rs`). The `KubeVirt` mode claims
+/// the configured `guest_image` reference (a tag) until the launcher has
+/// pulled it, which is weaker: a tag does not identify an image. The
+/// reconcile tick then pins the resolved digest.
 /// Resource-claim keys.
 ///
 /// The generation marker is recognized by the shared `is_vm_guest`
@@ -422,11 +424,7 @@ mod tests {
                 server_name: "boundary.sandbox.openshell".to_string(),
                 trust_anchor_pem: "test-ca".to_string(),
             },
-            workload_identity: ResolvedWorkloadIdentity::new_privileged(
-                "kubevirt-config".to_string(),
-                format!("sandbox:{}", "vm-uid-1"),
-            )
-            .unwrap(),
+            workload_identity: guest_workload_identity("vm-uid-1").unwrap(),
             child_env: HashMap::new(),
         }
     }
@@ -531,11 +529,7 @@ mod tests {
         let original = spec().provision().expect("provision");
         let mut replaced = spec();
         replaced.vm_uid = "vm-uid-2".to_string();
-        replaced.workload_identity = ResolvedWorkloadIdentity::new_privileged(
-            "kubevirt-config".to_string(),
-            "sandbox:vm-uid-2".to_string(),
-        )
-        .unwrap();
+        replaced.workload_identity = guest_workload_identity("vm-uid-2").unwrap();
         let other = replaced.provision().expect("provision");
         assert!(
             descriptor_matches_config(&other.runtime_descriptor, &original.boundary_config)
@@ -607,10 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_renders_with_uid_zero_identity() {
-        // B1: the untrusted-guest class must render a bootstrap end to end.
-        // The standard ResolvedWorkloadIdentity::new refuses UID/GID zero,
-        // so the privileged constructor is used.
+    fn bootstrap_renders_with_the_guest_workload_identity() {
+        // B1: the guest bootstrap must render end to end with the guest
+        // image's unprivileged workload identity.
         let auth = payload_tests::test_launch_authentication();
         let target = shared_target();
         let bootstrap = render_kubevirt_bootstrap(
@@ -624,9 +617,9 @@ mod tests {
             serde_json::json!({}),
             &target,
         )
-        .expect("untrusted-guest bootstrap renders");
-        // The descriptor carries the kubevirt guest claim and the uid-0
-        // identity.
+        .expect("guest bootstrap renders");
+        // The descriptor carries the kubevirt guest claim and the guest
+        // image's workload identity.
         assert!(
             bootstrap
                 .runtime_descriptor
@@ -635,8 +628,19 @@ mod tests {
             "the kubevirt generation claim marks the guest class"
         );
         let identity = &bootstrap.runtime_descriptor.workload_identity;
-        assert_eq!(identity.uid, 0, "the guest workload runs as uid 0");
-        assert_eq!(identity.gid, 0, "the guest workload runs as gid 0");
+        assert_eq!(
+            (
+                identity.uid,
+                identity.gid,
+                identity.supplementary_gids.len()
+            ),
+            (
+                crate::kubevirt::KUBEVIRT_WORKLOAD_UID,
+                crate::kubevirt::KUBEVIRT_WORKLOAD_GID,
+                0
+            ),
+            "the guest workload runs as the image's unprivileged account"
+        );
     }
 
     #[test]
@@ -1587,6 +1591,21 @@ pub struct KubeVirtBootstrap {
     pub runtime_descriptor: SandboxRuntimeDescriptor,
 }
 
+/// The workload identity a `KubeVirt` guest's boundary runs as.
+///
+/// The guest image provisions the account these ids name, and the guest init
+/// runs the capability-free boundary as it. Rendering the same identity into
+/// the boundary config keeps the launch arguments and the config in agreement.
+pub fn guest_workload_identity(vm_uid: &str) -> Result<ResolvedWorkloadIdentity, BackendError> {
+    ResolvedWorkloadIdentity::new(
+        crate::kubevirt::KUBEVIRT_WORKLOAD_UID,
+        crate::kubevirt::KUBEVIRT_WORKLOAD_GID,
+        Vec::new(),
+        "kubevirt-config".to_string(),
+        format!("sandbox:{vm_uid}"),
+    )
+}
+
 /// Render one generation's `KubeVirt` boundary bootstrap. Used by both
 /// create (initial) and start (re-render for the new generation).
 ///
@@ -1608,15 +1627,12 @@ pub fn render_kubevirt_bootstrap(
     let launch_inputs = boundary_launch_inputs(launch_authentication)
         .map_err(|error| format!("boundary launch inputs: {error}"))?;
 
-    // Every KubeVirt guest runs its workload as root by design (kernel
-    // separation is the boundary); the standard constructor refuses
-    // UID/GID zero, which is the right invariant for every other
-    // workload.
-    let workload_identity = ResolvedWorkloadIdentity::new_privileged(
-        "kubevirt-config".to_string(),
-        format!("sandbox:{vm_uid}"),
-    )
-    .map_err(|error| format!("workload identity: {error}"))?;
+    // The guest init runs the capability-free boundary as the guest image's
+    // unprivileged workload account; the rendered identity is the one source
+    // of truth for both the boundary config and the guest init's launch
+    // arguments.
+    let workload_identity = guest_workload_identity(vm_uid)
+        .map_err(|error| format!("workload identity: {error}"))?;
 
     let spec = KubeVirtBoundarySpec {
         boundary_id: sandbox_id.to_string(),
