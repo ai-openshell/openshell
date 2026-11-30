@@ -197,7 +197,7 @@ helm install openshell oci://quay.io/ai-openshell/charts/openshell --version <ve
 ```
 
 On OpenShift 4.22+, end-to-end TLS is supported via `BackendTLSPolicy`. See the
-[OpenShift install guide](https://docs.nvidia.com/openshell/latest/kubernetes/openshift#end-to-end-tls-openshift-422) for details.
+[OpenShift install guide](https://docs.nvidia.com/openshell/latest/kubernetes/openshift#end-to-end-tls-using-gateway-api-and-backendtlspolicy-openshift-422) for details.
 
 ## Available versions
 
@@ -505,7 +505,7 @@ later. With an older Helm, save the values with
 `--reset-values -f values.yaml`. `--reuse-values` keeps the
 previous chart version's defaults, which lack the autoscaling values,
 including the scale-down `behavior`, when that release predates them. For background, refer to
-[Migrating Deployments and StatefulSets to horizontal autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
+[Migrating Deployments and StatefulSets to horizontal autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
 Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
 which defaults to 1, so set `replicaCount` to the replica count you want in
 that upgrade.
@@ -628,7 +628,7 @@ Set `node_local_port: 8443` instead of `endpoint` to use the gateway's local
 agent directly. The chart injects its node address from `status.hostIP`;
 the agent must expose its Broker port on that address. This path needs no
 Broker Service. See
-[gateway configuration](https://docs.nvidia.com/openshell/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api)
+[gateway configuration](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api)
 for peer identity policies, multi-node registrations, and authorization.
 
 {{ template "chart.valuesSection" . }}
