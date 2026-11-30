@@ -37,6 +37,8 @@ use tracing::{Instrument as _, debug, info, warn};
 
 const STOP_COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STOP_COMPLETION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(5);
+const CREATE_START_TIMEOUT: Duration = Duration::from_mins(3);
+const CREATE_START_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLICY_DNS_RESOLV_CONF: &[u8] = b"nameserver 127.0.0.53\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1586,23 +1588,30 @@ impl PodmanComputeDriver {
                     // Start the sandbox only after both containers and their
                     // bootstrap material exist. It keeps the agent stopped
                     // until the authenticated supervisor confirms the boundary.
-                    self.client.start_container(&workload_id).await?;
-                    self.client.start_container(&supervisor_id).await?;
+                    self.start_created_container(&workload_id).await?;
+                    self.start_created_container(&supervisor_id).await?;
                     Ok::<(), ComputeDriverError>(())
                 }
                 .await;
-                if create_result.is_err() {
+                if let Err(error) = create_result {
+                    let mut cleanup_error = None;
                     for id in [created_supervisor, created_workload].into_iter().flatten() {
-                        let _ = self.client.remove_container(&id, 0).await;
+                        match self.client.remove_container(&id, 0).await {
+                            Ok(()) | Err(PodmanApiError::NotFound(_)) => {}
+                            Err(error) => cleanup_error = Some((id, error)),
+                        }
                     }
-                }
-                match create_result {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        cleanup_all().await;
-                        Err(e)
+                    if let Some((id, cleanup_error)) = cleanup_error {
+                        // Leave volumes and secrets for gateway-owned failed-create
+                        // compensation when a container's removal is unconfirmed.
+                        return Err(ComputeDriverError::Message(format!(
+                            "{error}; failed-create cleanup could not remove container {id}: {cleanup_error}"
+                        )));
                     }
+                    cleanup_all().await;
+                    return Err(error);
                 }
+                Ok(())
             }
             .await;
             phase_status.finish(result)
@@ -1747,6 +1756,87 @@ impl PodmanComputeDriver {
             .await
             .map_err(ComputeDriverError::from)?;
         Ok(entries.into_iter().next())
+    }
+
+    async fn start_created_container(&self, container_id: &str) -> Result<(), ComputeDriverError> {
+        let deadline = tokio::time::Instant::now() + CREATE_START_TIMEOUT;
+        let error = match tokio::time::timeout_at(
+            deadline,
+            self.client.start_container(container_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(_) => PodmanApiError::Timeout(CREATE_START_TIMEOUT),
+        };
+        if !matches!(
+            error,
+            PodmanApiError::Timeout(_) | PodmanApiError::Connection(_)
+        ) {
+            return Err(error.into());
+        }
+
+        // Dropping the HTTP request does not cancel Podman's start operation.
+        // Observe the same container; another start could race that operation.
+        warn!(container_id, %error, "Podman start outcome unknown; waiting for container state");
+        self.wait_for_created_container_started(container_id, deadline, error)
+            .await
+    }
+
+    async fn wait_for_created_container_started(
+        &self,
+        container_id: &str,
+        deadline: tokio::time::Instant,
+        start_error: PodmanApiError,
+    ) -> Result<(), ComputeDriverError> {
+        let mut last_state = "unknown".to_string();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, self.client.inspect_container(container_id))
+                .await
+            {
+                Ok(Ok(inspect)) => {
+                    if inspect.state.running && inspect.state.status == "running" {
+                        return Ok(());
+                    }
+                    if !matches!(
+                        inspect.state.status.as_str(),
+                        "created" | "configured" | "initialized" | "starting"
+                    ) {
+                        return Err(ComputeDriverError::Message(format!(
+                            "start container {container_id}: {start_error}; container entered {} (exit code {})",
+                            inspect.state.status, inspect.state.exit_code
+                        )));
+                    }
+                    last_state = inspect.state.status;
+                }
+                Ok(Err(
+                    error @ (PodmanApiError::Timeout(_)
+                    | PodmanApiError::Connection(_)
+                    | PodmanApiError::Api {
+                        status: 500..=599, ..
+                    }),
+                )) => {
+                    last_state = format!("inspection unavailable: {error}");
+                }
+                Ok(Err(error)) => {
+                    return Err(ComputeDriverError::Message(format!(
+                        "start container {container_id}: {start_error}; inspect failed: {error}"
+                    )));
+                }
+                Err(_) => break,
+            }
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + CREATE_START_POLL_INTERVAL).min(deadline),
+            )
+            .await;
+        }
+        Err(ComputeDriverError::Message(format!(
+            "start container {container_id}: {start_error}; startup deadline expired (last state: {last_state})"
+        )))
     }
 
     async fn wait_for_container_stopped(
@@ -4826,6 +4916,197 @@ mod tests {
             "custom WORKDIR create must not touch {workspace}: {requests:?}"
         );
         let _ = fs::remove_file(socket_path);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_recovers_lost_start_responses_without_cleanup() {
+        for supervisor in [false, true] {
+            for timed_out in [false, true] {
+                let sandbox_id = if supervisor { "late-s" } else { "late-w" };
+                let prefix = if supervisor { 8 } else { 7 };
+                let response = StubResponse::new(StatusCode::NO_CONTENT, "");
+                let response = if timed_out {
+                    response.with_delay(Duration::from_secs(61))
+                } else {
+                    response.with_disconnect()
+                };
+                let responses = create_setup_responses(false, sandbox_id)
+                    .into_iter()
+                    .chain(create_launch_responses().into_iter().take(prefix))
+                    .chain([
+                        response,
+                        start_state_response("created", false),
+                        start_state_response("running", true),
+                    ])
+                    .chain(create_launch_responses().into_iter().skip(prefix + 1))
+                    .collect();
+                let (socket, requests, handle) = spawn_podman_stub(sandbox_id, responses);
+                let create = tokio::spawn(async move {
+                    test_driver(socket)
+                        .create_sandbox(&plain_sandbox(sandbox_id, "demo"))
+                        .await
+                });
+                if timed_out {
+                    // Advance only once the start reached Podman. Exercise the
+                    // real HTTP timeout without a minute of wall-clock waiting.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let starts = requests
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|r| r.ends_with("/start"))
+                                .count();
+                            if starts == if supervisor { 2 } else { 1 } {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_mins(1)).await;
+                    tokio::time::resume();
+                }
+                create
+                    .await
+                    .unwrap()
+                    .expect("a lost response must not roll back a container that starts");
+                handle.await.unwrap();
+                let requests = requests.lock().unwrap();
+                let first_start = requests.iter().position(|r| r.ends_with("/start")).unwrap();
+                assert!(
+                    requests[first_start..]
+                        .iter()
+                        .all(|r| !r.starts_with("DELETE "))
+                );
+                assert_eq!(requests.iter().filter(|r| r.ends_with("/start")).count(), 2);
+            }
+        }
+    }
+
+    fn start_state_response(status: &str, running: bool) -> StubResponse {
+        StubResponse::new(
+            StatusCode::OK,
+            serde_json::json!({
+                "Id": "workload", "Name": "workload",
+                "State": {"Status": status, "Running": running, "ExitCode": 1}
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn timed_out_start_accepts_running_after_transient_inspect_failure() {
+        let (socket, requests, handle) = spawn_podman_stub(
+            "start-inspect-retry",
+            vec![
+                StubResponse::new(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+                start_state_response("running", true),
+            ],
+        );
+        test_driver(socket)
+            .wait_for_created_container_started(
+                "workload",
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                PodmanApiError::Timeout(Duration::from_mins(1)),
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_start_rejects_terminal_and_missing_containers() {
+        for response in [
+            start_state_response("exited", false),
+            start_state_response("stopped", false),
+            start_state_response("removing", false),
+            StubResponse::new(StatusCode::NOT_FOUND, "missing"),
+        ] {
+            let (socket, _, handle) = spawn_podman_stub("start-terminal", vec![response]);
+            let error = test_driver(socket)
+                .wait_for_created_container_started(
+                    "workload",
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    PodmanApiError::Timeout(Duration::from_mins(1)),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("timeout after 60s"));
+            assert!(!error.to_string().contains("deadline expired"));
+            handle.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_start_bounds_pending_and_unresponsive_inspections() {
+        for response in [
+            start_state_response("created", false),
+            start_state_response("running", true).with_delay(Duration::from_secs(5)),
+        ] {
+            let (socket, _, handle) = spawn_podman_stub("start-deadline", vec![response]);
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                test_driver(socket.clone()).wait_for_created_container_started(
+                    "workload",
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                    PodmanApiError::Timeout(Duration::from_mins(1)),
+                ),
+            )
+            .await
+            .expect("inspection must share the startup deadline")
+            .unwrap_err();
+            assert!(error.to_string().contains("startup deadline expired"));
+            handle.abort();
+            let _ = handle.await;
+            let _ = fs::remove_file(socket);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_create_keeps_storage_when_container_removal_fails() {
+        let sandbox_id = "cleanup-pending";
+        let responses = create_setup_responses(false, sandbox_id)
+            .into_iter()
+            .chain(create_launch_responses().into_iter().take(8))
+            .chain([
+                StubResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "start failed"),
+                StubResponse::new(StatusCode::CONFLICT, "start still in progress"),
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+            ])
+            .collect();
+        let (socket, requests, handle) = spawn_podman_stub(sandbox_id, responses);
+        let error = test_driver(socket)
+            .create_sandbox(&plain_sandbox(sandbox_id, "demo"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("start failed"));
+        assert!(
+            error
+                .to_string()
+                .contains("cleanup could not remove container supervisor")
+        );
+        handle.await.unwrap();
+        let requests = requests.lock().unwrap();
+        let last_start = requests
+            .iter()
+            .rposition(|r| r.ends_with("/start"))
+            .unwrap();
+        assert_eq!(requests[last_start + 1..].len(), 2);
+        assert!(
+            requests[last_start + 1..]
+                .iter()
+                .all(|r| r.starts_with("DELETE ") && r.contains("/containers/"))
+        );
     }
 
     #[tokio::test]

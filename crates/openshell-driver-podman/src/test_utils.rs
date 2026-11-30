@@ -10,7 +10,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +22,7 @@ pub struct StubResponse {
     pub body: Bytes,
     pub delay: Duration,
     pub archive_members: Option<Vec<PathBuf>>,
+    pub disconnect: bool,
 }
 
 impl StubResponse {
@@ -32,11 +32,17 @@ impl StubResponse {
             body: body.into(),
             delay: Duration::ZERO,
             archive_members: None,
+            disconnect: false,
         }
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    pub fn with_disconnect(mut self) -> Self {
+        self.disconnect = true;
         self
     }
 
@@ -111,6 +117,11 @@ pub fn spawn_podman_stub(
                                 .expect("response queue lock should not be poisoned")
                                 .pop_front()
                                 .expect("stub response should exist");
+                            if response.disconnect {
+                                return Err(std::io::Error::from(
+                                    std::io::ErrorKind::ConnectionReset,
+                                ));
+                            }
                             if let Some(expected_members) = &response.archive_members {
                                 assert_eq!(req.method(), hyper::Method::PUT);
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -123,7 +134,7 @@ pub fn spawn_podman_stub(
                                 assert_eq!(&members, expected_members);
                             }
                             tokio::time::sleep(response.delay).await;
-                            Ok::<_, Infallible>(
+                            Ok::<_, std::io::Error>(
                                 hyper::Response::builder()
                                     .status(response.status)
                                     .body(Full::new(response.body))

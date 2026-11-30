@@ -225,6 +225,11 @@ For networks that require a corporate proxy, set `https_proxy`, `no_proxy`, and 
 
 To trust a private CA for direct, policy-inspected HTTPS egress without a corporate proxy — for example, because the supervisor container cannot inherit a private CA baked into the workload image — set `additional_ca_bundle`. Both the supervisor and the workload trust the CA for all destinations, so use a CA you control. See the [Gateway Configuration File](/how-it-works/gateways/configuration) reference for details.
 
+During sandbox creation, a Podman start request can time out while a large
+volume is still initializing. OpenShell checks whether the container finishes
+starting before rolling back, for up to three minutes per container start.
+The gateway's provisioning deadline can end creation sooner.
+
 ### Podman Mounts
 
 Podman supports the same `volume`, `tmpfs`, and `bind` mounts as [Docker](#docker-mounts), using the `podman` key in driver config, and the same bind-mount warning applies. Podman `volume` mounts do not support `subpath`.

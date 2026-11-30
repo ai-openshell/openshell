@@ -126,6 +126,15 @@ supervisor authenticates and confirms the common boundary contract. Failed
 creation removes only containers created by that attempt, then cleans up
 driver-owned volumes and secrets.
 
+If a container's create-time start request times out or loses its connection,
+the driver inspects that container instead of repeating the start or immediately
+rolling back. A running container counts as started; a created or starting
+container is polled once per second. Each container start has a three-minute
+deadline, including the initial request and inspections. The gateway's
+provisioning deadline still applies independently. A terminal state or an
+expired deadline fails creation. If rollback cannot confirm container removal,
+the driver retains volumes and secrets for gateway-owned cleanup.
+
 Stop retains both containers, workspace, channel, and secrets. Start restores
 the consumed sandbox bootstrap from a copy in the supervisor's private
 filesystem, verifies the fence, and starts the same pair. A failed supervisor

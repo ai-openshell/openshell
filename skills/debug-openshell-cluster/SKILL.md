@@ -463,6 +463,11 @@ Common findings:
 
 - Podman socket unavailable: start or expose the user socket.
 - Rootless networking unavailable: inspect Podman network configuration.
+- `Podman start outcome unknown; waiting for container state`: the start request
+  timed out or lost its connection. Inspect the container's state; OpenShell
+  waits for it to start within the limit described in the published Sandbox
+  Runtimes documentation. Check gateway logs for the provisioning deadline
+  before retrying a create that may still be in progress.
 - Sandbox image missing or pull denied: verify image reference and registry credentials.
 - Sandbox fails before readiness with an identity-resolution error: inspect the image's OCI `USER` and matching `/etc/passwd` and `/etc/group` entries, or explicitly set both process identity fields in policy. Numeric workload identities `1` through `4294967294` are accepted; root, the invalid identity sentinel, and missing identities are rejected.
 - Supervisor cannot connect: check its gateway endpoint and gateway logs.
