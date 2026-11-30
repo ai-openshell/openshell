@@ -74,7 +74,20 @@ This RFC explicitly does not intend any of the following:
 
 ### Factory model
 
-The factory has three stages: Assessment, Implementation, and Review. Agents suited to each stage staff it. Work enters at any stage:
+The factory has three stages: Assessment, Implementation, and Review. Agents suited to each stage staff it.
+
+#### Principles
+
+- **Decompose into focused agents.** Each agent has one job. We use evals to decide the appropriate boundaries for each agent, judged by quality of work, time taken, and tokens consumed.
+- **A run never waits for a human.** An agent that needs a decision records what it needs, sets `ready-for-human`, and ends.
+- **Assess, Implement, and Review progressively.** A change receives expensive attention only after it passes the cheaper gates.
+- **Shift left.** Deterministic, fast checks move into pre-commit. Adding a check triggers a review of the pre-commit time budget.
+- **Agents sit on a spectrum.** Some are highly deterministic, almost like a triggered cron job. Others are model-driven with tool use. The factory serves all of them using the same standards and contract.
+- **Agents can be triggered by manually, by events, or on a schedule.** A developer may invoke a labeling or merge conflict resolving agent as part of an interactive coding session. Triage and review agents will be triggered by GitHub Actions. A refactoring agent or a flaky test finder may run on a scheduled basis. Their code changes progress through the factory like any others.
+
+#### Workflow
+
+Work enters at any stage:
 
 - **A new issue** enters at Assessment, where agents assess the value and risk of the proposed item, as well as whether architectural design work or other human intervention is needed.
   - High risk items require human-supervised design and implementation.
@@ -94,13 +107,12 @@ flowchart LR
   sched --> impl
   local[local session] --> impl[Implementation]
   pr[new PR] --> review[Review]
-  assess -->|ready-for-agent| impl
+  assess --> impl
   impl -->|PR| review
   review -->|changes needed| impl
   review --> merged[acceptable code]
 ```
 
-<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
 #### Assessment
 
 Assessors decide whether work is well formed, how risky it is, and whether the project wants it. Risk is a factor in acceptance.
@@ -117,20 +129,26 @@ flowchart LR
   accept -->|accept, high risk| rfh[ready-for-human]
 ```
 
+Examples: labeler, triage, acceptance classifier, failed-test analyzer, flaky-test finder.
+
 #### Implementation
 
-Implementers produce a change and open a PR. Work that needs a design gets a spec first, and a human reviews the spec.
+Implementers produce a change and open a PR. Work that needs a design gets a spec first. A human reviews the spec before the build starts or together with the PR; see [Design review](#design-review).
 
 ```mermaid
 flowchart LR
-  in[ready-for-agent work, local session, or schedule] --> design{needs a design?}
-  design -->|yes| spec[write spec] --> specrev[human reviews spec] --> build
+  in[ready-for-agent work,<br> local session, or scheduled run] --> design{needs a design?}
   design -->|no| build[implement]
+  design -->|yes| spec[write spec] --> early{review before build?}
+  early -->|yes| specrev[human reviews spec] --> build
+  early -->|no, review with the PR| build
   build --> checks{checks pass?}
   checks -->|no, under the cap| build
-  checks -->|no, cap reached| rfh[ready-for-human]
+  checks -->|no, cap reached| rfh[ready-for-human<br>for human intervention]
   checks -->|yes| pr[open PR]
 ```
+
+Examples: spec writer, implementer, rebaser, refactorer, CI optimizer.
 
 #### Review
 
@@ -147,24 +165,15 @@ flowchart LR
   tier -->|medium or high| human[human review] --> merged
 ```
 
-#### Agent categories
+Examples: spec, architecture, code, security, compatibility, end-to-end acceptance, and concision reviewers.
 
-| Category | Job | Examples |
-|---|---|---|
-| Assessors | Decide what a piece of work is, what it is worth, and how risky it is | Labeler, triage, acceptance classifier, failed-test analyzer, flaky-test finder |
-| Implementers | Produce a change | Spec writer, implementer, rebaser, refactorer, CI optimizer |
-| Reviewers | Judge a change against one concern | Spec, architecture, code, security, compatibility, end-to-end acceptance, concision |
+#### Division of labor
 
-Two labels say who advances a piece of work next: `ready-for-agent` when the next step belongs to a factory agent, and `ready-for-human` when it belongs to a person. Assessors set the label. A human hands work back by switching it to `ready-for-agent`. The names follow the triage labels in Matt Pocock's skills.
+All work in the factory is either waiting for a human or an agent to drive the next action to move it forward, and it's marked accordingly as either `ready-for-human` or `ready-for-agent`.
 
-Principles:
+The labels are chosen to follow the triage labels in Matt Pocock's skills as they're both popular and unambiguously named.
 
-- **Decompose into focused agents.** Each agent has one job. We use evals to decide the appropriate boundaries for each agent, judged by quality of work, time taken, and tokens consumed.
-- **Scheduled upkeep is a trigger, not a category.** A refactorer is an implementer that runs on a schedule. A flaky-test finder is an assessor that runs on a schedule and files issues into the normal flow. Scheduled work passes the same risk gates as any other work.
-- **A run never waits for a human.** An agent that needs a decision records what it needs, sets `ready-for-human`, and ends. The human's change in GitHub starts a new run.
-- **Review progressively.** A change receives expensive review only after it passes the cheaper gates.
-- **Shift left.** Deterministic, fast checks move into pre-commit. Adding a check triggers a review of the pre-commit time budget.
-- **Agents sit on a spectrum.** Some are deterministic, close to a triggered cron job. Others are model-driven with tool use. Both kinds share one contract.
+<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
 
 ### Agent contract
 
@@ -233,6 +242,29 @@ An assessor scores risk before Implementation starts and again when a change wid
 The score sets the label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs factory agents from a local session.
 
 Decomposition is the main way to shift work to agents. Splitting high-risk work into pieces that an agent completes and verifies one at a time drops it into the unsupervised-then-reviewed lane.
+
+#### Design review
+
+Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec. High-risk work is paired, so a human shapes the design directly.
+
+A human reviews every spec. The question is when: before the build starts, or together with the implementation in the PR.
+
+A human reviews the spec before the build starts when any of these hold:
+
+- The work is high risk.
+- The design changes a public contract or a security boundary: proto, CLI, config, policy schema, crypto, or sandbox policy.
+- The design is irreversible, such as a data migration.
+- The design adds a dependency or new architecture.
+- A reviewer agent flags the spec, or the spec writer records open questions.
+
+Otherwise a human reviews the spec and the implementation together in the PR when any of these hold:
+
+- **The build is cheap.** Implementing and re-implementing costs little time and few tokens, so a rejected design wastes little.
+- **A human already made the design decision.** The spec implements an accepted RFC, a maintainer-written design in the issue, or one piece of a parent spec a human approved.
+- **The design follows an established pattern.** For example, another provider or driver built on an existing template.
+- **The design is internal and reversible.** It changes no public contract or security boundary, and a revert undoes it.
+
+A spec that fits neither list gets human review before the build starts.
 
 ### Agent lifecycle and evals
 
