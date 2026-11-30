@@ -623,6 +623,7 @@ mod tests {
                 workload: Some(openshell_core::proto::SandboxWorkloadConfig {
                     image: "test:1".into(),
                     environment: [("LANG".into(), "C".into())].into(),
+                    image_mounts: Vec::new(),
                     resources: Some(openshell_core::proto::SandboxResources {
                         cpu: "2".into(),
                         memory: "1Gi".into(),

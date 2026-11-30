@@ -293,7 +293,6 @@ mod tests {
         CreateProviderRequest, CreateSandboxRequest, GpuResourceRequirements, Provider,
         SandboxSpec, UpdateConfigRequest,
     };
-    use prost::Message as _;
     use prost_types::{
         DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
         field_descriptor_proto::{Label, Type},
@@ -307,10 +306,18 @@ mod tests {
     fn dynamic_create_sandbox_round_trip_uses_json_names() {
         let codec =
             ProtoJsonCodec::from_descriptor_set(openshell_core::FILE_DESCRIPTOR_SET).unwrap();
+        let image_mount = openshell_core::proto::datamodel::v1::ImageMount {
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            target: "/opt/agent-tools".to_string(),
+        };
         let request = CreateSandboxRequest {
             request_id: String::new(),
             spec: Some(SandboxSpec {
                 providers: vec!["github".to_string()],
+                template: Some(openshell_core::proto::SandboxTemplate {
+                    image_mounts: vec![image_mount],
+                    ..openshell_core::proto::SandboxTemplate::default()
+                }),
                 ..SandboxSpec::default()
             }),
             name: "demo".to_string(),
@@ -329,6 +336,14 @@ mod tests {
             .unwrap();
         assert_eq!(json["spec"]["providers"][0], "github");
         assert_eq!(json["labels"]["team"], "agent");
+        assert_eq!(
+            json["spec"]["template"]["imageMounts"][0]["target"],
+            "/opt/agent-tools"
+        );
+        assert_eq!(
+            json["spec"]["template"]["imageMounts"][0]["image"],
+            "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
         let encoded = codec
             .encode_json_to_message("openshell.v1.CreateSandboxRequest", &json)
             .unwrap();
