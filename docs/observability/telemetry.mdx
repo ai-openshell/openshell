@@ -51,3 +51,5 @@ cargo build --release -p openshell-gateway --no-default-features --features tele
 ```
 
 Regular builds keep their platform driver set through the default `in-tree-compute-drivers` compatibility feature. On Windows, `compute-driver-mxc` selects MXC and `driver-launcher` and `compute-driver-kubernetes` install unsupported-driver stubs. On other platforms, MXC is excluded.
+
+With `driver-launcher`, the gateway registers all three launchers, so auto-detection can select Podman on a host where Docker is also installed and reachable. If you previously built with only `compute-driver-docker` and want to keep using Docker, set `compute_driver = "docker"` under `[openshell.gateway]`.
