@@ -6,6 +6,7 @@
 //! relay, such as an environment's default gateway. `features/otlp-relay`
 //! tests the relay with a collector.
 
+use otlp_support::ENDPOINT_ENV;
 use testkit::Context;
 
 fn main() -> std::process::ExitCode {
@@ -33,8 +34,8 @@ except OSError:
 #[testkit::test]
 async fn relay_is_inert_without_collector(cx: &mut Context) -> testkit::Result {
     testkit::ensure!(
-        std::env::var_os("OPENSHELL_TEST_OTLP_ENDPOINT").is_none(),
-        "OPENSHELL_TEST_OTLP_ENDPOINT is set; this suite needs a gateway without an OTLP collector"
+        std::env::var_os(ENDPOINT_ENV).is_none(),
+        "{ENDPOINT_ENV} is set; this suite needs a gateway without an OTLP collector"
     );
     let builder = cx
         .cli_sandbox("otlpi")

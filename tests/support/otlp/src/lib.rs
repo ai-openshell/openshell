@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
-use testkit::{Error, Poll, Result, ResultExt as _, poll_until};
+use testkit::{Poll, Result, ResultExt as _, poll_until};
 
 pub use openshell_otel_test_support::relay::{
     SANDBOX_ID_KEY, SOURCE_KEY, SOURCE_VALUE, encoded_trace_request,
@@ -179,12 +179,8 @@ fn array(value: &Value) -> &[Value] {
 }
 
 fn required(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "{name} is not set; this suite needs a gateway that exports to the environment's OTLP collector (see the otlp-support crate docs)"
-            ))
-        })
+    testkit::required_env(
+        name,
+        "a gateway that exports to the environment's OTLP collector (see the otlp-support crate docs)",
+    )
 }

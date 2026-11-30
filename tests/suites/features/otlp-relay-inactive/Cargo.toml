@@ -18,3 +18,4 @@ harness = false
 
 [dependencies]
 openshell-testkit = { path = "../../../testkit/testkit" }
+otlp-support = { path = "../../../support/otlp" }

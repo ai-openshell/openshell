@@ -21,7 +21,11 @@ use std::time::Duration;
 use host_server_support::{HttpRecorder, Request, Response, TEST_HOST};
 use serde_json::json;
 use spiffe_support::{Bundle, ISSUER, SUPERVISOR_SUBJECT};
-use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until};
+use testkit::policy::{Access, Endpoint as _};
+use testkit::sdk::raw::proto;
+use testkit::{
+    Context, Credential, Error, Poll, Profile, Result, ResultExt as _, Sandbox, poll_until,
+};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -73,7 +77,8 @@ async fn independent_grants_across_sandboxes(cx: &mut Context) -> testkit::Resul
     let mut sandboxes = Vec::new();
     for instance in ["a", "b"] {
         let provider = cx.name(&format!("grants-{instance}"));
-        let profile = grants_profile(&provider, token.port, identity.port, target_port, instance);
+        let profile = grants_profile(&provider, token.port, identity.port, target_port, instance)
+            .to_yaml()?;
         let subject = format!("{USER_SUBJECT_TOKEN}-{instance}");
         cx.install_provider(&provider, &profile, &[(SUBJECT_TOKEN_ENV, &subject)])
             .await?;
@@ -168,7 +173,7 @@ async fn routes_recover_and_select_a_b_a_on_one_connection(cx: &mut Context) -> 
     let mut providers = Vec::new();
     for route in ["a", "b"] {
         let provider = cx.name(&format!("route-{route}"));
-        let profile = route_profile(&provider, token.port, target_port, route);
+        let profile = route_profile(&provider, token.port, target_port, route).to_yaml()?;
         let stored = format!("stored-{route}");
         cx.install_provider(&provider, &profile, &[(SUBJECT_TOKEN_ENV, &stored)])
             .await?;
@@ -504,114 +509,107 @@ fn grants_profile(
     identity_port: u16,
     target_port: u16,
     instance: &str,
-) -> String {
+) -> Profile {
     let token_endpoint = format!("http://127.0.0.1:{token_port}/token");
-    let identity_jwt_audience = identity_jwt_audience(instance);
-    format!(
-        r"id: {profile_type}
-display_name: Token exchange test
-description: Independent bearer and JWT-SVID grants for one request
-category: other
-credentials:
-  - name: subject_token
-    description: Stored user subject token
-    required: true
-  - name: access_token
-    description: Access token obtained through token exchange
-    required: false
-    auth_style: bearer
-    header_name: Authorization
-    token_grant:
-      grant_type: token_exchange
-      token_endpoint: {token_endpoint}
-      audience: service-{instance}
-      scopes: [service.read]
-      jwt_svid_audience: {token_endpoint}
-      client_assertion_type: {CLIENT_ASSERTION_TYPE}
-      requested_token_type: {TOKEN_TYPE_ACCESS_TOKEN}
-      cache_ttl_seconds: 300
-      audience_overrides:
-        - path: /deny-service/{instance}
-          audience: denied-service-{instance}
-      subject_token:
-        source: provider_credential
-        credential: subject_token
-        subject_token_type: {TOKEN_TYPE_ACCESS_TOKEN}
-  - name: workload_identity
-    description: Signed workload identity for the identity proxy
-    required: false
-    auth_style: header
-    header_name: X-Workload-Jwt
-    token_grant:
-      grant_type: client_credentials
-      token_endpoint: http://127.0.0.1:{identity_port}/identity-token
-      audience: {IDENTITY_AUDIENCE}-{instance}
-      scopes: [identity.read]
-      jwt_svid_audience: {identity_jwt_audience}
-      client_assertion_type: {IDENTITY_ASSERTION_TYPE}
-      cache_ttl_seconds: 600
-      audience_overrides:
-        - path: /deny-identity/{instance}
-          audience: denied-identity-{instance}
-{}",
-        endpoints(target_port, "/**")
-    )
+    Profile::new(profile_type)
+        .display_name("Token exchange test")
+        .credential(Credential::new(SUBJECT_TOKEN_ENV).required())
+        .credential(
+            Credential::new("access_token")
+                .auth_style("bearer")
+                .header_name("Authorization")
+                .token_grant(proto::ProviderCredentialTokenGrant {
+                    audience: format!("service-{instance}"),
+                    scopes: vec!["service.read".to_string()],
+                    audience_overrides: vec![audience_override(
+                        &format!("/deny-service/{instance}"),
+                        &format!("denied-service-{instance}"),
+                    )],
+                    cache_ttl: seconds(300),
+                    ..token_exchange(&token_endpoint)
+                }),
+        )
+        .credential(
+            Credential::new("workload_identity")
+                .auth_style("header")
+                .header_name("X-Workload-Jwt")
+                .token_grant(proto::ProviderCredentialTokenGrant {
+                    grant_type: proto::ProviderCredentialTokenGrantType::ClientCredentials as i32,
+                    token_endpoint: format!("http://127.0.0.1:{identity_port}/identity-token"),
+                    audience: format!("{IDENTITY_AUDIENCE}-{instance}"),
+                    scopes: vec!["identity.read".to_string()],
+                    jwt_svid_audience: identity_jwt_audience(instance),
+                    client_assertion_type: IDENTITY_ASSERTION_TYPE.to_string(),
+                    audience_overrides: vec![audience_override(
+                        &format!("/deny-identity/{instance}"),
+                        &format!("denied-identity-{instance}"),
+                    )],
+                    cache_ttl: seconds(600),
+                    ..proto::ProviderCredentialTokenGrant::default()
+                }),
+        )
+        .endpoint(TEST_HOST, target_port, |ep| {
+            ep.rest(Access::ReadWrite).enforce().path("/**");
+        })
+        .binaries(["/**"])
 }
 
 /// A profile with one token-exchange bearer grant bound to `/<route>/**`.
 /// Each route has its own audience, so the token endpoint can tell which
 /// endpoint's grant the supervisor selected.
-fn route_profile(profile_type: &str, token_port: u16, target_port: u16, route: &str) -> String {
-    let token_endpoint = format!("http://127.0.0.1:{token_port}/token");
-    format!(
-        r"id: {profile_type}
-display_name: Token exchange route test
-description: Route-bound bearer grant
-category: other
-credentials:
-  - name: subject_token
-    description: Stored user subject token
-    required: true
-  - name: access_token
-    description: Access token obtained through token exchange
-    required: false
-    auth_style: bearer
-    header_name: Authorization
-    token_grant:
-      grant_type: token_exchange
-      token_endpoint: {token_endpoint}
-      audience: audience-{route}
-      jwt_svid_audience: {token_endpoint}
-      client_assertion_type: {CLIENT_ASSERTION_TYPE}
-      requested_token_type: {TOKEN_TYPE_ACCESS_TOKEN}
-      cache_ttl_seconds: 300
-      subject_token:
-        source: provider_credential
-        credential: subject_token
-        subject_token_type: {TOKEN_TYPE_ACCESS_TOKEN}
-{}",
-        endpoints(target_port, &format!("/{route}/**"))
-    )
+fn route_profile(profile_type: &str, token_port: u16, target_port: u16, route: &str) -> Profile {
+    Profile::new(profile_type)
+        .display_name("Token exchange route test")
+        .credential(Credential::new(SUBJECT_TOKEN_ENV).required())
+        .credential(
+            Credential::new("access_token")
+                .auth_style("bearer")
+                .header_name("Authorization")
+                .token_grant(proto::ProviderCredentialTokenGrant {
+                    audience: format!("audience-{route}"),
+                    cache_ttl: seconds(300),
+                    ..token_exchange(&format!("http://127.0.0.1:{token_port}/token"))
+                }),
+        )
+        .endpoint(TEST_HOST, target_port, |ep| {
+            ep.rest(Access::ReadWrite)
+                .enforce()
+                .path(&format!("/{route}/**"));
+        })
+        .binaries(["/**"])
 }
 
-fn endpoints(target_port: u16, path: &str) -> String {
-    format!(
-        r"endpoints:
-  - host: {TEST_HOST}
-    port: {target_port}
-    path: {path}
-    protocol: rest
-    access: read-write
-    enforcement: enforce
-    allowed_ips:
-      - 10.0.0.0/8
-      - 169.254.0.0/16
-      - 172.0.0.0/8
-      - 192.168.0.0/16
-binaries:
-  - /**
-"
-    )
+/// A token-exchange grant at `token_endpoint` that trades the provider's
+/// stored subject token, authenticating with a JWT-SVID for the endpoint.
+fn token_exchange(token_endpoint: &str) -> proto::ProviderCredentialTokenGrant {
+    proto::ProviderCredentialTokenGrant {
+        grant_type: proto::ProviderCredentialTokenGrantType::TokenExchange as i32,
+        token_endpoint: token_endpoint.to_string(),
+        jwt_svid_audience: token_endpoint.to_string(),
+        client_assertion_type: CLIENT_ASSERTION_TYPE.to_string(),
+        requested_token_type: TOKEN_TYPE_ACCESS_TOKEN.to_string(),
+        subject_token: Some(proto::ProviderCredentialTokenGrantSubjectToken {
+            source: "provider_credential".to_string(),
+            credential: SUBJECT_TOKEN_ENV.to_string(),
+            subject_token_type: TOKEN_TYPE_ACCESS_TOKEN.to_string(),
+        }),
+        ..proto::ProviderCredentialTokenGrant::default()
+    }
+}
+
+fn audience_override(
+    path: &str,
+    audience: &str,
+) -> proto::ProviderCredentialTokenGrantAudienceOverride {
+    proto::ProviderCredentialTokenGrantAudienceOverride {
+        path: path.to_string(),
+        audience: audience.to_string(),
+        ..proto::ProviderCredentialTokenGrantAudienceOverride::default()
+    }
+}
+
+fn seconds(seconds: i64) -> Option<prost_types::Duration> {
+    Some(prost_types::Duration { seconds, nanos: 0 })
 }
 
 /// Poll the sandbox's status until its last token-grant failure is present

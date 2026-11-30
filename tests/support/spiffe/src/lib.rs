@@ -46,16 +46,10 @@ pub struct Bundle {
 impl Bundle {
     /// The RS256 key in the JWKS [`JWKS_ENV`] names.
     pub fn from_env() -> Result<Self> {
-        let path = PathBuf::from(
-            std::env::var(JWKS_ENV)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    Error::msg(format!(
-                        "{JWKS_ENV} is not set; this suite needs a gateway and supervisors that use the environment's SPIFFE Workload APIs (see the spiffe-support crate docs)"
-                    ))
-                })?,
-        );
+        let path = PathBuf::from(testkit::required_env(
+            JWKS_ENV,
+            "a gateway and supervisors that use the environment's SPIFFE Workload APIs (see the spiffe-support crate docs)",
+        )?);
         let jwks = std::fs::read(&path).context(format!("read {}", path.display()))?;
         Self::from_jwks(&jwks).context(format!("read the bundle in {}", path.display()))
     }

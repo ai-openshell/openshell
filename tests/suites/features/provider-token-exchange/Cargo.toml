@@ -19,6 +19,7 @@ harness = false
 [dependencies]
 host-server-support = { path = "../../../support/host-server" }
 openshell-testkit = { path = "../../../testkit/testkit" }
+prost-types = "0.14"
 serde_json = "1"
 spiffe-support = { path = "../../../support/spiffe" }
 tokio = { version = "1.43", features = ["macros"] }
