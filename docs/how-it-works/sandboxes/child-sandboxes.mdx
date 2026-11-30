@@ -51,7 +51,7 @@ The parent's policy names the parent's filesystem paths, program paths and proce
 
 Each sandbox loads its policy on its own and handles a failure through the gateway's policy failure mode. A parent that rejects a policy does not affect its children.
 
-The parent and its children can run different policy versions for a while: until a copy is delivered, or, when the parent rejects a version its children loaded, until the parent loads a later one. If the parent rejects a version that grants more access, its children keep that access, even while the parent is blocked under `fail_closed`.
+The parent and its children can run different policy versions for a while: until a copy is delivered, or, when the parent rejects a version its children loaded, until the parent loads a later one. If the parent rejects a version that grants more access, its children keep that access, even while the parent is blocked under `fail_closed`. This is tracked in [#6091](https://github.com/ai-openshell/openshell/issues/6091).
 
 ## Providers
 
