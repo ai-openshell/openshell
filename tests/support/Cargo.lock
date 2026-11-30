@@ -2454,7 +2454,7 @@ dependencies = [
 name = "openshell-ocsf"
 version = "0.0.0"
 dependencies = [
- "chrono",
+ "jiff 1.0.2",
  "serde",
  "serde_json",
  "serde_repr",
