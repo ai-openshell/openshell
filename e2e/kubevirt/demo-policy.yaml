@@ -3,20 +3,15 @@
 
 # Acceptance policy for e2e/kubevirt/run-demo.sh.
 #
-# Every KubeVirt guest runs its workload as root and its boundary is
-# untrusted, so the policy carries network rules only:
+# The KubeVirt guest boots OpenShell's capability-free boundary, so the
+# policy is an ordinary sandbox policy; this one exercises the network paths:
 #
-# - No filesystem_policy, landlock, or process sections. In-guest
-#   enforcement is meaningless against a root workload (the fence and
-#   supervisor-side policy evaluation are the boundary), and the
-#   supervisor rejects an untrusted-guest policy that authors them.
-# - No binaries lists. Per-binary identity is unenforceable in-guest for
-#   a root workload, so the supervisor REJECTS any policy that authors
-#   them (require_binary_identity=false would otherwise silently ignore
-#   the restriction); they are omitted here.
 # - L4: one.one.one.one:443 is the only raw-TCP allowance; the demo dials
 #   example.org:80 and expects a denial.
 # - L7: on example.com:443 (HTTPS) GET / is allowed and POST / is denied.
+# - No binaries lists: the guest image's applets all execute as
+#   /usr/bin/busybox, so a binary-scoped rule would have to name busybox and
+#   would then grant every applet. The demo keeps its rules host-scoped.
 version: 1
 
 network_policies:

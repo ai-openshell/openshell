@@ -3,54 +3,53 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Start a standalone OpenShell gateway on the host whose Kubernetes compute
-# driver runs in `runtime = "kubevirt"` mode against the local `kvpoc` k3d
-# cluster (see e2e/kubevirt/README.md for the full PoC walkthrough).
+# driver runs in `runtime = "kubevirt"` mode against a local k3d cluster
+# (see e2e/kubevirt/README.md for the walkthrough).
 #
-# Mirrors tasks/scripts/gateway-vm.sh (the libkrun VM driver dev gateway) but
+# This is a manual acceptance lane: nothing in CI schedules it. Mirrors
+# tasks/scripts/gateway-vm.sh (the libkrun VM driver dev gateway) but
 # provisions KubeVirt VirtualMachines instead. The gateway runs on the host
 # with the k3d kubeconfig; sandbox guests reach it over the k3d docker bridge
 # (http://<bridge-gateway>:<port>).
 #
 # Prerequisites (see README.md):
-#   - kvpoc k3d cluster with KubeVirt deployed and the guest image imported
+#   - a k3d cluster with KubeVirt deployed and the guest image imported
 #   - e2e/kubevirt/build-guest-image.sh has been run
 #
-# Usage: e2e/kubevirt/demo.sh [--demo | --probes]
+# Usage: e2e/kubevirt/demo.sh [--demo]
 #   --demo    after the gateway starts, run the create/exec/teardown demo
 #             (requires the gateway to stay in the foreground; the demo runs
 #             against it from a background shell)
-#   --probes  after the gateway starts, run the root-workload attack-surface
-#             probes (e2e/kubevirt/run-probes.sh): in-guest reset (reboot
-#             syscall + iTCO watchdog), fake qemu-guest-agent, virtiofsd
-#             privileged operations, and the launcher-netns listener audit
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PORT="${OPENSHELL_SERVER_PORT:-18085}"
-GATEWAY_NAME="kvpoc"
+GATEWAY_NAME="kubevirt"
 STATE_DIR="${ROOT}/.cache/gateway-kubevirt"
 LOG_LEVEL="${OPENSHELL_LOG_LEVEL:-info}"
 CARGO_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}"
 GATEWAY_BIN="${CARGO_TARGET}/release/openshell-gateway"
 OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
-SANDBOX_NAMESPACE="kvpoc-sandboxes"
-GUEST_IMAGE="${OPENSHELL_KVPOC_GUEST_IMAGE:-kvpoc/openshell-sandbox-vm:dev}"
+SANDBOX_NAMESPACE="kubevirt-sandboxes"
+GUEST_IMAGE="${OPENSHELL_KUBEVIRT_GUEST_IMAGE:-openshell/sandbox-vm:dev}"
 
 RUN_DEMO=0
-RUN_PROBES=0
 case "${1:-}" in
     --demo) RUN_DEMO=1 ;;
-    --probes) RUN_PROBES=1 ;;
+    "") ;;
+    *)
+        echo "usage: $0 [--demo]" >&2
+        exit 2
+        ;;
 esac
-# Every KubeVirt guest is the root workload class (the only class), and
-# the only supported topology is the dedicated supervisor (one Pod per
-# sandbox): the config validation rejects the gateway-shared supervisor
-# for the kubevirt runtime.
+# One supervisor per sandbox: the config validation rejects the
+# gateway-shared supervisor for the kubevirt runtime, so every sandbox here
+# runs on its own supervisor Pod.
 
 # The k3d docker bridge gateway is the host address guests use to reach the
 # gateway (k3d prints it at cluster creation; derive it from the network).
-CLUSTER="${OPENSHELL_KVPOC_CLUSTER:-kvpoc}"
+CLUSTER="${OPENSHELL_KUBEVIRT_CLUSTER:-openshell-kubevirt}"
 # The bridge gateway is the host address guests use to reach the gateway.
 # Docker and podman report it with different JSON shapes; try both.
 BRIDGE_IP="$(docker network inspect "k3d-${CLUSTER}" \
@@ -66,7 +65,7 @@ echo "==> Building openshell-gateway and openshell CLI"
 cargo build --release -p openshell-gateway -p openshell-cli
 
 TLS_DIR="${STATE_DIR}/tls"
-SUPERVISOR_CA_SECRET="${OPENSHELL_KVPOC_SUPERVISOR_CA_SECRET:-kvpoc-server-tls}"
+SUPERVISOR_CA_SECRET="${OPENSHELL_KUBEVIRT_SUPERVISOR_CA_SECRET:-openshell-server-tls}"
 PKI_DIR="${STATE_DIR}/tls/pki"
 if [ ! -f "${PKI_DIR}/server/tls.crt" ]; then
     mkdir -p "${PKI_DIR}"
@@ -88,33 +87,30 @@ fi
 
 mkdir -p "${STATE_DIR}"
 # The demo is single-shot: drop any sandbox records left by a previous run
-# so `sandbox create --name kvpoc-demo` is reproducible. Nothing durable is
+# so `sandbox create --name kubevirt-demo` is reproducible. Nothing durable is
 # kept in this gateway.
 rm -f "${STATE_DIR}"/gateway.db*
-# Topology-dependent config fragments: the gateway topology selects the
-# Helm-shared supervisor; the dedicated default (matching the pod path's
-# default) runs one supervisor Pod per sandbox with the locally imported
-# supervisor image and the gateway-CA client-TLS Secret synced into the
-# sandbox namespace above.
+# The dedicated topology (the only one the KubeVirt runtime accepts) runs one
+# supervisor Pod per sandbox with the locally imported supervisor image and
+# the gateway-CA client-TLS Secret synced into the sandbox namespace above.
 DEDICATED_KEYS=$(cat <<FRAG
-supervisor_image = "${OPENSHELL_KVPOC_SUPERVISOR_IMAGE:-kvpoc/openshell-supervisor:dev}"
+supervisor_image = "${OPENSHELL_KUBEVIRT_SUPERVISOR_IMAGE:-openshell/supervisor:dev}"
 client_tls_secret_name = "${SUPERVISOR_CA_SECRET}"
 FRAG
 )
 
 CONFIG_PATH="${STATE_DIR}/gateway.toml"
 cat >"${CONFIG_PATH}" <<EOF
-# OpenShell gateway for the KubeVirt compute-driver PoC (e2e/kubevirt/).
+# OpenShell gateway for the KubeVirt runtime mode (e2e/kubevirt/).
 [openshell]
 version = 2
 
 [openshell.gateway]
 # Driver selection moved to the OPENSHELL_DRIVERS environment variable on
 # current main (a single `compute_driver` file key also exists).
-# TLS is required: the shared supervisor's assignment token travels only
-# over TLS, and supervisor_topology = "gateway" refuses to start without it.
-# 0.0.0.0: the shared supervisor Pod and the CLI reach the gateway through
-# the k3d docker bridge (https://172.18.0.1:PORT) and 127.0.0.1.
+# TLS is required: the dedicated supervisor Pod's assignment token travels
+# only over TLS. 0.0.0.0: the supervisor Pods and the CLI reach the gateway
+# through the k3d docker bridge (https://172.18.0.1:PORT) and 127.0.0.1.
 bind_address = "0.0.0.0:${PORT}"
 health_bind_address = "127.0.0.1:$((PORT + 1))"
 
@@ -130,12 +126,12 @@ client_ca_path = "${PKI_DIR}/ca.crt"
 signing_key_path = "${TLS_DIR}/jwt/signing.pem"
 public_key_path = "${TLS_DIR}/jwt/public.pem"
 kid_path = "${TLS_DIR}/jwt/kid"
-gateway_id = "kvpoc"
+gateway_id = "kubevirt"
 ttl_secs = 3600
 
 [openshell.drivers.kubernetes]
 runtime = "kubevirt"
-gateway_id = "kvpoc"
+gateway_id = "kubevirt"
 namespace = "${SANDBOX_NAMESPACE}"
 grpc_endpoint = "${GRPC_ENDPOINT}"
 ${DEDICATED_KEYS}
@@ -147,7 +143,7 @@ cpu_cores = 1
 memory = "1Gi"
 EOF
 
-# Register the gateway for the CLI (mTLS: the shared supervisor requires
+# Register the gateway for the CLI (mTLS: the supervisor Pods require
 # gateway TLS, so the demo generates a PKI bundle into the state directory
 # and lays the client side into the CLI's gateway directory). The demo runs
 # the CLI against an isolated XDG_CONFIG_HOME under the demo state
@@ -193,10 +189,10 @@ echo
 
 # The gateway may run on a restricted kubeconfig (e.g. one minted from the
 # chart's gateway ServiceAccount, to prove the Helm RBAC is sufficient):
-# set OPENSHELL_KVPOC_GATEWAY_KUBECONFIG. The demo's own kubectl calls keep
+# set OPENSHELL_KUBEVIRT_GATEWAY_KUBECONFIG. The demo's own kubectl calls keep
 # the ambient KUBECONFIG (they are demo scaffolding: namespace and CA
 # Secret setup).
-KUBECONFIG="${OPENSHELL_KVPOC_GATEWAY_KUBECONFIG:-${KUBECONFIG}}" \
+KUBECONFIG="${OPENSHELL_KUBEVIRT_GATEWAY_KUBECONFIG:-${KUBECONFIG}}" \
     OPENSHELL_DRIVERS=kubernetes "${GATEWAY_BIN}" \
     --config "${CONFIG_PATH}" \
     --port "${PORT}" \
@@ -212,18 +208,11 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 
-if [ "${RUN_DEMO}" = "1" ] || [ "${RUN_PROBES}" = "1" ]; then
-    if [ "${RUN_PROBES}" = "1" ]; then
-        "${ROOT}/e2e/kubevirt/run-probes.sh" || {
-            kill "${GATEWAY_PID}" 2>/dev/null || true
-            exit 1
-        }
-    else
-        "${ROOT}/e2e/kubevirt/run-demo.sh" || {
-            kill "${GATEWAY_PID}" 2>/dev/null || true
-            exit 1
-        }
-    fi
+if [ "${RUN_DEMO}" = "1" ]; then
+    "${ROOT}/e2e/kubevirt/run-demo.sh" || {
+        kill "${GATEWAY_PID}" 2>/dev/null || true
+        exit 1
+    }
     kill "${GATEWAY_PID}" 2>/dev/null || true
     trap - EXIT
     wait "${GATEWAY_PID}" 2>/dev/null || true

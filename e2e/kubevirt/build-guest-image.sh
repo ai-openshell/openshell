@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Build the KubeVirt guest containerDisk for the OpenShell kubevirt runtime
-# mode PoC (see e2e/kubevirt/README.md).
+# runtime mode (see e2e/kubevirt/README.md).
 #
-# Produces a local image `kvpoc/openshell-sandbox-vm:dev` containing:
+# Produces a local image `openshell/sandbox-vm:dev` containing:
 #   /disk/disk.qcow2       bootable ext4 rootfs (Alpine + openshell-sandbox
 #                          supervisor + the guest init from guest-init.sh)
 #   /boot/vmlinuz-virt     guest kernel (direct kernel boot)
@@ -19,13 +19,13 @@
 #                          trust anchor.
 #
 # Usage: e2e/kubevirt/build-guest-image.sh [image-tag]
-#        (then: k3d image import <image-tag> -c kvpoc)
+#        (then: k3d image import <image-tag> -c openshell-kubevirt)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE_TAG="${1:-kvpoc/openshell-sandbox-vm:dev}"
-WORKDIR="$(mktemp -d /tmp/kvpoc-guest.XXXXXX)"
+IMAGE_TAG="${1:-openshell/sandbox-vm:dev}"
+WORKDIR="$(mktemp -d /tmp/openshell-guest.XXXXXX)"
 ROOTFS="${WORKDIR}/rootfs"
 CARGO_TARGET="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 # The guest is Alpine (musl): the supervisor must be the fully static musl
@@ -56,8 +56,8 @@ echo "==> workdir ${WORKDIR}"
 # 1. Assemble the Alpine rootfs in a container. All shell setup runs in the
 #    initial `docker run`; the container exits when done and `docker cp`
 #    stages the host-built binaries into the stopped container's filesystem.
-docker rm -f kvpoc-guest-rootfs >/dev/null 2>&1 || true
-docker run --name kvpoc-guest-rootfs alpine:3.22 sh -c '
+docker rm -f openshell-guest-rootfs >/dev/null 2>&1 || true
+docker run --name openshell-guest-rootfs alpine:3.22 sh -c '
     set -eu
     apk add --no-cache linux-virt e2fsprogs iproute2 nftables iptables bash >/dev/null
     mkdir -p /opt/openshell /sandbox-seed /sandbox /usr/local/bin
@@ -67,10 +67,10 @@ docker run --name kvpoc-guest-rootfs alpine:3.22 sh -c '
     grep -q "^sandbox:" /etc/group ||
         printf "sandbox:x:10001:\n" >> /etc/group
 '
-docker cp "${REPO_ROOT}/e2e/kubevirt/guest-init.sh" kvpoc-guest-rootfs:/opt/openshell/init
-docker cp "${SUPERVISOR}" kvpoc-guest-rootfs:/usr/local/bin/openshell-sandbox
-docker export kvpoc-guest-rootfs -o "${WORKDIR}/rootfs.tar"
-docker rm kvpoc-guest-rootfs >/dev/null
+docker cp "${REPO_ROOT}/e2e/kubevirt/guest-init.sh" openshell-guest-rootfs:/opt/openshell/init
+docker cp "${SUPERVISOR}" openshell-guest-rootfs:/usr/local/bin/openshell-sandbox
+docker export openshell-guest-rootfs -o "${WORKDIR}/rootfs.tar"
+docker rm openshell-guest-rootfs >/dev/null
 
 cp "${REPO_ROOT}/e2e/kubevirt/idmap-mount.c" "${WORKDIR}/idmap-mount.c"
 cp "${REPO_ROOT}/e2e/kubevirt/initramfs-init.sh" "${WORKDIR}/initramfs-init.sh"
@@ -136,10 +136,10 @@ cp "${ROOTFS}/boot/vmlinuz-virt" "${WORKDIR}/vmlinuz-virt"
 #    (taken from the matching virt-launcher image) must ship inside the
 #    containerDisk image itself.
 docker pull "quay.io/kubevirt/virt-launcher:${KUBEVIRT_VERSION}" >/dev/null 2>&1 || true
-docker rm -f kvpoc-vl-ref >/dev/null 2>&1 || true
-docker create --name kvpoc-vl-ref "quay.io/kubevirt/virt-launcher:${KUBEVIRT_VERSION}" >/dev/null
-docker cp kvpoc-vl-ref:/usr/bin/container-disk "${WORKDIR}/container-disk"
-docker rm kvpoc-vl-ref >/dev/null
+docker rm -f openshell-vl-ref >/dev/null 2>&1 || true
+docker create --name openshell-vl-ref "quay.io/kubevirt/virt-launcher:${KUBEVIRT_VERSION}" >/dev/null
+docker cp openshell-vl-ref:/usr/bin/container-disk "${WORKDIR}/container-disk"
+docker rm openshell-vl-ref >/dev/null
 
 cat > "${WORKDIR}/Dockerfile" <<EOF
 # syntax=docker/dockerfile:1.4
@@ -153,4 +153,4 @@ docker build -t "${IMAGE_TAG}" "${WORKDIR}"
 
 echo "==> built ${IMAGE_TAG}"
 docker image inspect "${IMAGE_TAG}" --format 'size: {{.Size}} bytes'
-echo "==> import into the cluster with: k3d image import ${IMAGE_TAG} -c kvpoc"
+echo "==> import into the cluster with: k3d image import ${IMAGE_TAG} -c openshell-kubevirt"

@@ -8,7 +8,7 @@
 # and runs as PID 1 BEFORE the real root is mounted. It assembles the root
 # filesystem and execs the guest init, which continues as PID 1.
 #
-# Boot plan (root-workload VM PoC):
+# Boot plan:
 #
 #   /dev/vda  containerDisk ext4 carrying the rootfs. The containerDisk is
 #             read-only at the device level (KubeVirt containerDisks are
