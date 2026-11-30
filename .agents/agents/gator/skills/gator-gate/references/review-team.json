@@ -13,7 +13,9 @@
         "follow_up",
         "critical_only"
       ],
-      "default": false
+      "default_modes": [
+        "critical_only"
+      ]
     },
     {
       "id": "review-security",
@@ -23,7 +25,9 @@
         "follow_up",
         "critical_only"
       ],
-      "default": false
+      "default_modes": [
+        "critical_only"
+      ]
     },
     {
       "id": "review-contracts",

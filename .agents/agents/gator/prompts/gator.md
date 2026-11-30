@@ -61,8 +61,8 @@ Important sandbox constraints:
 - After three finding-bearing rounds, stop autonomous Warnings and use
   `critical_only` review mode. Review-budget exhaustion alone is not a blocker:
   request a maintainer convergence decision only for a concrete unresolved
-  obligation, qualifying scope growth, or a specific proposed Warning that
-  needs authorization. If no decision is needed and no new Critical exists,
+  obligation, qualifying scope growth, or a Warning the critical-only review
+  held for authorization. If no decision is needed and no new Critical exists,
   continue to required test dispatch. Do not enter `gator:watch-pipeline` until
   those workflows are actually queued, running, or complete, and do not enter
   `gator:approval-needed` until all required checks are green.

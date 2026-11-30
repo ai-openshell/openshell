@@ -94,6 +94,21 @@ jq -e '
   .telemetry.blockers_lacking_reproducer == 1
 ' "$tmp/normalized.json" >/dev/null
 
+# In critical_only mode a supported Warning is held, not blocking; a supported
+# Critical still blocks.
+jq '.review_mode = "critical_only"
+    | .findings[1].reproducer = "Connect to a mismatched authority and assert no credential."
+    | .findings |= .[0:2]' "$tmp/findings.json" > "$tmp/critical-only.json"
+"$VALIDATOR" "$tmp/critical-only.json" > "$tmp/critical-only.normalized.json"
+jq -e '
+  .findings[0].blocking == false and
+  .findings[0].classification == "held" and
+  .findings[1].blocking == true and
+  .findings[1].classification == "blocker" and
+  .telemetry.blockers == 1 and
+  .telemetry.held == 1
+' "$tmp/critical-only.normalized.json" >/dev/null
+
 jq '.reviewed_head_sha = "short"' "$tmp/findings.json" > "$tmp/invalid.json"
 if "$VALIDATOR" "$tmp/invalid.json" >/dev/null 2>&1; then
     echo "FAIL: malformed envelope passed validation" >&2

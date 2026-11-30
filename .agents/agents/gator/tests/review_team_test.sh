@@ -17,9 +17,15 @@ cp -R "$GATOR_DIR/skills/gator-gate/references" "$payload/skills/gator-gate/refe
 export OPENSHELL_AGENT_PAYLOAD_DIR="$payload"
 
 head=0123456789abcdef0123456789abcdef01234567
+# ledger MODE [OPEN_FINDING_ID...]: open IDs become unresolved Gator threads; a
+# resolved thread is always present and never needs a fix check.
 ledger() {
-    jq -n --arg mode "$1" --arg head "$head" \
-        '{review_scope: {mode: $mode, current_head_sha: $head}, all_finding_ids: []}' > "$tmp/ledger.json"
+    local mode="$1"
+    shift
+    jq -n --arg mode "$mode" --arg head "$head" --args '
+        {review_scope: {mode: $mode, current_head_sha: $head}, all_finding_ids: [],
+         threads: ([$ARGS.positional[] | {finding_id: ., is_resolved: false}]
+                   + [{finding_id: "GATOR-aaaaaaaa-09", is_resolved: true}])}' "$@" > "$tmp/ledger.json"
 }
 printf '# task\n' > "$tmp/task.md"
 cat > "$tmp/plain.diff" <<'EOF'
@@ -67,6 +73,14 @@ else
     findings='[]'
 fi
 extra='{}'
+if [[ "$id" == principal-engineer-reviewer && -z "${FAKE_NO_FIX_CHECKS:-}" ]]; then
+    open="$(sed -n '/^Open findings:/,$p' <<<"$prompt" | sed -nE 's/^- `(GATOR-[0-9a-f]{8}-[0-9]{2})`$/\1/p')"
+    extra="$(jq -nc --arg open "$open" --arg verdict "${FAKE_FIX_VERDICT:-fixed}" '
+        ($open | split("\n") | map(select(. != ""))) as $ids |
+        if $ids == [] then {} else
+            {fix_checks: [$ids[] | {finding_id: ., verdict: $verdict, checked_at: ["a.rs:1"]}]}
+        end')"
+fi
 if [[ "$id" != principal-engineer-reviewer && " ${FAKE_NO_ANALYSIS:-} " != *" $id "* ]]; then
     extra='{"analysis": [{"target": "f", "scenarios": [{"scenario": "s", "checked_at": ["a.rs:1"], "verdict": "ok"}]}]}'
 fi
@@ -117,10 +131,42 @@ ledger follow_up
 run_team follow_up plain.diff
 [[ "$(calls)" == "principal-engineer-reviewer review-compatibility review-contracts " ]]
 
-# critical_only drops the contracts and compatibility members.
+# critical_only drops the contracts and compatibility members and adds the
+# correctness and security members, which default on only in that mode.
 ledger critical_only
 run_team critical_only plain.diff
-[[ "$(calls)" == "principal-engineer-reviewer " ]]
+[[ "$(calls)" == "principal-engineer-reviewer review-correctness review-security " ]]
+
+# Open findings get fix checks from the generalist; resolved ones do not.
+ledger follow_up GATOR-aaaaaaaa-01 GATOR-aaaaaaaa-02
+REVIEW_TEAM_WORKDIR="$tmp/work-fix" run_team follow_up plain.diff
+grep -q '^## Fix checks' "$tmp/work-fix/principal-engineer-reviewer.prompt.md"
+grep -qx -- '- `GATOR-aaaaaaaa-02`' "$tmp/work-fix/principal-engineer-reviewer.prompt.md"
+if grep -q 'GATOR-aaaaaaaa-09' "$tmp/work-fix/principal-engineer-reviewer.prompt.md"; then exit 1; fi
+if grep -q 'Fix checks' "$tmp/work-fix/review-contracts.prompt.md"; then exit 1; fi
+jq -e '[.fix_checks[].finding_id] == ["GATOR-aaaaaaaa-01", "GATOR-aaaaaaaa-02"]' "$tmp/out.json" >/dev/null
+
+# Fix checks survive the merge.
+FAKE_FINDINGS="review-contracts" run_team follow_up plain.diff
+[[ "$(calls)" == *"review-merge"* ]]
+jq -e '.fix_checks | length == 2' "$tmp/out.json" >/dev/null
+
+# A generalist that skips fix checks, or reports a regression without naming
+# the new finding, is retried and then fails the team.
+if FAKE_NO_FIX_CHECKS=1 run_team follow_up plain.diff; then
+    echo "expected missing fix check failure" >&2
+    exit 1
+fi
+[[ "$(grep -c principal-engineer-reviewer "$FAKE_CALLS")" == 2 ]]
+if FAKE_FIX_VERDICT=regressed run_team follow_up plain.diff; then
+    echo "expected regression without a new finding to fail" >&2
+    exit 1
+fi
+
+# Initial reviews have no fix checks.
+ledger initial GATOR-aaaaaaaa-01
+REVIEW_TEAM_WORKDIR="$tmp/work-initial" run_team initial plain.diff
+if grep -q 'Fix checks' "$tmp/work-initial/principal-engineer-reviewer.prompt.md"; then exit 1; fi
 
 # Focused findings go through the merge, which must account for every input.
 ledger initial
@@ -171,7 +217,7 @@ run_team initial plain.diff
 grep -qx 'review-contracts high' "$FAKE_CALLS.reasoning"
 
 # REVIEW_TEAM_MEMBERS replaces the default members, and can opt in members the
-# config leaves out by default; mode and change triggers still apply.
+# config leaves out by default for the mode; mode and change triggers still apply.
 REVIEW_TEAM_MEMBERS="review-networking" run_team initial net-path.diff
 [[ "$(calls)" == "principal-engineer-reviewer review-networking " ]]
 REVIEW_TEAM_MEMBERS="review-security review-correctness review-networking" run_team initial plain.diff

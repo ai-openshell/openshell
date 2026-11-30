@@ -12,8 +12,11 @@ carried ledger findings.
   path that the pull request did not change. Most defects other reviewers
   found and Gator missed needed this context.
 - Apply the review mode and the pragmatic calibration in the task. In
-  `follow_up` mode, review only the latest delta. In `critical_only` mode,
-  return only newly introduced Critical defects.
+  `follow_up` and `critical_only` modes, review only the latest delta. In
+  `critical_only` mode, return only Critical and Warning defects the latest
+  delta introduces; Gator holds the Warnings for a maintainer decision.
+- Treat a change that addresses an open ledger finding as new code in your
+  focus. Report a defect the fix introduces as a new finding.
 - Do not carry or re-raise findings already in the ledger. Do not re-raise a
   resolved or waived ledger finding unless the new diff reintroduces it.
 - Use the evidence contract from the task for every Critical or Warning. Fill

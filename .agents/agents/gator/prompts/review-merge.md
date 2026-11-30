@@ -33,7 +33,8 @@ Build the merged envelope:
      used in the generalist envelope or the ledger.
 3. Drop a focused-member finding that repeats a resolved or waived ledger
    finding, unless its evidence shows the new diff reintroduced it.
-4. In `critical_only` mode, drop everything that is not Critical.
+4. In `critical_only` mode, drop Suggestions. Keep Warnings; Gator holds them
+   for a maintainer decision.
 5. Copy evidence fields verbatim. Never invent or strengthen evidence, and
    never edit a finding to make it pass validation.
 

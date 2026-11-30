@@ -154,9 +154,11 @@ Treat the ledger as required reviewer input, not optional background:
 - A Gator thread resolved by a verified maintainer is addressed. If the resolver is only the PR author, inspect the trusted reply and latest diff to decide whether the finding was fixed; resolution alone does not grant a non-maintainer author waiver authority.
 - When a later commit demonstrably fixes an open inline Gator finding, resolve
   that Gator-owned GitHub review thread as part of the same reconciliation
-  cycle. Also resolve it after a verified maintainer explicitly waives the
-  finding. Do not resolve a thread merely because it is outdated, the author
-  says it is fixed, or a new review omits it.
+  cycle. A finding is fixed only when the reviewer's `fix_checks` verdict for
+  it is `fixed`; see `references/review-findings-schema.md`. Also resolve it
+  after a verified maintainer explicitly waives the finding. Do not resolve a
+  thread merely because it is outdated, the author says it is fixed, or a new
+  review omits it.
 - Preserve a verified maintainer's reply as the rationale. An explicit rejection such as "invalid", "intentional", "fine as implemented", or "won't fix" is a waiver, not an unanswered request.
 - An unresolved thread with an explicit verified-maintainer waiver is also waived. A non-maintainer author's disagreement remains context for review but does not override a maintainer-required change.
 - Preserve each `GATOR-<origin-sha-prefix>-<ordinal>` finding ID across later
@@ -175,9 +177,11 @@ Treat the ledger as required reviewer input, not optional background:
 
 After checking the new diff and trusted replies, partition every open ledger
 finding into still-open, fixed by the current head, or explicitly waived by a
-verified maintainer. Before posting the current-head disposition or advancing
-out of review, resolve each fixed or waived inline Gator thread by stable
-finding ID:
+verified maintainer. Treat a finding as fixed only when its `fix_checks`
+verdict is `fixed`; `not_fixed`, `regressed`, and `unclear` keep it open, and a
+`regressed` fix is also a new finding. Before posting the current-head
+disposition or advancing out of review, resolve each fixed or waived inline
+Gator thread by stable finding ID:
 
 ```bash
 resolve-gator-review-threads \
@@ -669,11 +673,12 @@ Keep reviews proportional, scope-bound, and convergent:
 ### Convergence and scope-growth checkpoint
 
 After three finding-bearing rounds, the autonomous Warning budget is
-exhausted. Set `review_scope.mode` to `critical_only`, stop posting new
-Warnings, and inspect the latest author-only delta solely for a newly introduced
-Critical security, data-loss, or correctness defect. Review-budget exhaustion
-alone is not a process blocker and must not prevent required tests from
-starting.
+exhausted. Set `review_scope.mode` to `critical_only` and stop posting new
+Warnings. Still review the latest author-only delta for newly introduced
+Critical and Warning defects. The validator marks supported Warnings in this
+mode as `held`; post only blocking Criticals. Review-budget
+exhaustion alone is not a process blocker and must not prevent required tests
+from starting.
 
 After the critical-only review, separately determine whether a maintainer
 decision is actually required. Set `maintainer_decision_required` in the
@@ -683,8 +688,8 @@ internal cycle summary to true only when at least one of these applies:
 - Remediation introduced scope growth that crosses a linked issue or RFC
   non-goal, adds a new subsystem, or expands the public configuration or policy
   surface.
-- Gator has a specific proposed Warning that it may post only if a maintainer
-  explicitly authorizes another autonomous Warning-bearing round.
+- The critical-only review held a Warning, which Gator may post only if a
+  maintainer explicitly authorizes another autonomous Warning-bearing round.
 
 When a maintainer decision is required, summarize the relevant root causes,
 dispositions, and scope growth; request only the concrete choice that is still
@@ -778,9 +783,13 @@ Use the `principal-engineer-reviewer` sub-agent. Include:
 - For `follow_up` mode, unresolved feedback plus the diff and affected-file
   context for `<previous_reviewed_sha>..HEAD`; include older code only when
   needed to understand that delta
+- For `follow_up` and `critical_only` modes, instruction to return a
+  `fix_checks` verdict for every unresolved Gator finding, treating each fix as
+  new code checked against the finding's invariant
 - For `critical_only` mode, the latest author-only delta and explicit
-  instruction to return only newly introduced Critical defects; the main Gator
-  process, not the reviewer, determines whether a maintainer decision is needed
+  instruction to return only newly introduced Critical and Warning defects; the
+  main Gator process, not the reviewer, determines whether a maintainer
+  decision is needed
 - An explicit instruction to carry open findings without duplicating them and
   to honor trusted resolved and waived findings across head SHAs
 - An explicit instruction to apply the pragmatic review calibration above
@@ -911,8 +920,9 @@ unanswered. Ignore unacknowledged third-party comments and reviews. If the PR
 author has pushed commits and `review_scope.mode` is `follow_up`, review only
 the unresolved obligations plus `<previous_reviewed_sha>..HEAD`, carrying all
 other dispositions without duplicating them. Resolve the Gator-owned inline
-threads for obligations that the follow-up confirms are fixed or explicitly
-waived before posting the new-head disposition or advancing the label. If the
+threads for obligations whose `fix_checks` verdict is `fixed` or that a
+verified maintainer explicitly waived before posting the new-head disposition
+or advancing the label. If the
 author replied without pushing a new commit, do not re-review, repost findings,
 or post a same-SHA disposition; inspect the response internally and wait for a
 new commit or maintainer override. If CI changes state without a new commit, do
