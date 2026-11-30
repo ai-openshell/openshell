@@ -15,11 +15,22 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The `gh` CLI must be able to call GitHub APIs (`gh api user --jq '.login'`)
+- The `gh` CLI must be able to call GitHub APIs (`gh api repos/ai-openshell/openshell --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
 
-Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as `openshell:resolve:env:*` placeholders and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use `gh api user --jq '.login'` and a repo-scoped probe instead.
+Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as `openshell:resolve:env:*` placeholders and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use a repo-scoped probe instead, plus `gh api user --jq '.login'` when Gator runs as a user.
+
+### GitHub identity
+
+The sandbox prompt names Gator's GitHub identity:
+
+- `user`: Gator acts as the operator's GitHub account. `gh api user` returns
+  that login.
+- `app`: Gator acts as the `gator-review-bot` GitHub App installation and posts
+  as `gator-review-bot[bot]`. Installation tokens cannot call `gh api user`;
+  do not use it. The token covers only `ai-openshell/openshell`, so private
+  advisory forks need a `user` launch.
 
 Use REST-backed `gh api` for GitHub write actions inside gator sandboxes. Do not rely on `gh issue edit`, `gh pr edit`, or other high-level write commands when a REST path is available, because some of them use GraphQL mutations and gator policy allows GraphQL reads only. Do not fall back to `curl` for credentialed GitHub writes unless the active provider policy explicitly allows the `curl` binary for the same scoped endpoint. Preferred write shapes:
 
@@ -64,6 +75,8 @@ gh api orgs/ai-openshell/teams/maintainers/members --jq '.[].login'
 ```
 
 If a permission or team-membership query fails due to API access, fall back to CODEOWNERS and repository permission where possible. If authority cannot be verified, do not perform maintainer-only actions.
+
+With the `app` identity, `gh api user` fails because Gator has no user login. Use these checks only for other actors, such as commenters and PR authors. Gator's own access then comes from the app installation's permissions, which GitHub enforces.
 
 ## Comment Marker
 
@@ -262,7 +275,7 @@ For a PR-only input, derive linked issues from `closingIssuesReferences`, PR bod
 Before discovering work, define the invocation target selector and keep every later query within that selector.
 
 - Explicit issue or PR numbers: process only those items, even if a PR is closed or merged.
-- "My PRs" or similar operator-owned requests: resolve the current GitHub user with `gh api user --jq '.login'` and process only PRs authored by that login.
+- "My PRs" or similar operator-owned requests: resolve the current GitHub user with `gh api user --jq '.login'` and process only PRs authored by that login. With the `app` identity there is no operator login; ask the operator to name the author instead.
 - "All active PRs", "all gator-labeled PRs", or repo-wide requests: process across authors only when the operator explicitly asks for repo-wide scope. For write actions across authors, verify maintainer authority first.
 - No-number requests that mention untriaged issues: process only the issue set implied by the request, such as open issues with `state:triage-needed`.
 

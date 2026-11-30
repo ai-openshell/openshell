@@ -6,6 +6,7 @@ Active harness: {{HARNESS}}.
 Runtime mode: {{RUN_MODE}}.
 Gator payload version: {{PAYLOAD_VERSION}}.
 Reviewer: {{OPTION_REVIEWER}}.
+GitHub identity: {{OPTION_GITHUB}}.
 
 Load and follow this skill exactly:
 

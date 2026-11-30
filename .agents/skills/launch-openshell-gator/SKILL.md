@@ -247,6 +247,29 @@ When payload 16 is published, replace still-active older watchers after checking
 their current state. Baked skills cannot update in place. Keep private-advisory
 watchers scoped to their private repository and review-only authorization.
 
+### Run As The GitHub App
+
+Gator acts as the operator's GitHub account by default. To act as the
+`gator-review-bot` GitHub App instead, set `GATOR_GITHUB_APP_PRIVATE_KEY_FILE`
+to the app's PEM private key and add `--option github=app`. The gateway keeps
+the key and mints installation tokens; the sandbox never sees it. Do not copy
+the key into the repository, the prompt, or a sandbox.
+
+```bash
+GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option github=app \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
+```
+
+If the launch fails while configuring or rotating `github-gator-app` refresh,
+check that the app installation grants every permission in `agent.yaml`. After
+replacing the key, relaunch with `--reset-refresh`. App launches cover only
+`ai-openshell/openshell`; use the default identity for private advisory forks.
+
 ### Review With The Team
 
 Gator reviews with the single `principal-engineer-reviewer` by default. Add

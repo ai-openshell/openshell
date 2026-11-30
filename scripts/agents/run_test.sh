@@ -107,3 +107,86 @@ for bad in reviewer=both unknown=team reviewer; do
 done
 grep -Fq "expected NAME=VALUE" "$tmp/launch.log"
 echo 'ok - runtime options use manifest defaults and reject undeclared names and values'
+
+# Option-selected providers. The default identity uses a static credential; the
+# app identity creates a runtime-credential provider and passes its private key
+# to the CLI through the environment, never on the command line.
+mkdir -p "$tmp/app-agent/providers"
+cat > "$tmp/app-agent/agent.yaml" <<'YAML'
+id: fixture
+payload_version: 1
+prompt_template: agent://prompt.md
+profile_paths: [providers]
+harness:
+  default: codex
+  supported:
+    codex: {}
+runtime:
+  options:
+    github:
+      values: [user, app]
+      default: user
+providers:
+  - id: github
+    name: fixture-user
+    profile: fixture-user
+    option: {github: user}
+    credentials:
+      - env: FIXTURE_TOKEN
+        source: {kind: value, value: user-token}
+  - id: github-app
+    name: fixture-app
+    profile: fixture-app
+    option: {github: app}
+    credential_mode: runtime
+    refresh:
+      credential_key: GITHUB_TOKEN
+      strategy: github-app-installation
+      materials:
+        - name: client_id
+          value: Iv23example
+        - name: private_key
+          secret: true
+          source: {kind: file, path_env: FIXTURE_KEY_FILE}
+YAML
+printf 'id: fixture-user\n' > "$tmp/app-agent/providers/fixture-user.yaml"
+printf 'id: fixture-app\n' > "$tmp/app-agent/providers/fixture-app.yaml"
+printf '%s\n' '{{USER_PROMPT}}' > "$tmp/app-agent/prompt.md"
+printf -- '-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n' > "$tmp/key.pem"
+cat > "$tmp/bin/openshell" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$OPENSHELL_CALLS"
+case "$*" in
+    *'gateway info --output json') echo '{"compute_drivers":[{"name":"kubernetes"}]}' ;;
+    *'provider get '*) exit 1 ;;
+    *'provider refresh status '*) echo 'No refresh configuration found' ;;
+    *'provider refresh configure '*) printf '%s' "${OPENSHELL_REFRESH_SECRET_1:-}" > "$REFRESH_SECRET" ;;
+    *'sandbox create'*) printf '%s\n' "$@" > "$LAUNCH_ARGS" ;;
+    *) ;;
+esac
+SH
+launch_identity() {
+    : > "$tmp/openshell.calls"
+    PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" OPENSHELL_CALLS="$tmp/openshell.calls" \
+        CODEX_AUTH_ACCOUNT_ID=fixture-account LAUNCH_ARGS="$tmp/launch.args" \
+        REFRESH_SECRET="$tmp/refresh.secret" \
+        bash "$SCRIPT_DIR/run.sh" --agent "$tmp/app-agent" --gateway test --name fixture \
+        --image "$image" --once "$@" 'task' > "$tmp/launch.log" 2>&1
+}
+launch_identity
+grep -q 'provider create --name fixture-user --type fixture-user --credential FIXTURE_TOKEN' "$tmp/openshell.calls"
+if grep -q fixture-app "$tmp/openshell.calls"; then echo 'user identity created the app provider' >&2; exit 1; fi
+if FIXTURE_KEY_FILE= launch_identity --option github=app; then
+    echo 'app identity launched without a private key path' >&2
+    exit 1
+fi
+grep -q 'set FIXTURE_KEY_FILE' "$tmp/launch.log"
+FIXTURE_KEY_FILE="$tmp/key.pem" launch_identity --option github=app
+grep -q 'provider create --name fixture-app --type fixture-app --runtime-credentials' "$tmp/openshell.calls"
+grep -q 'provider refresh configure fixture-app --credential-key GITHUB_TOKEN --strategy github-app-installation --material client_id=Iv23example --secret-material-env private_key=OPENSHELL_REFRESH_SECRET_1' "$tmp/openshell.calls"
+if grep -q 'BEGIN PRIVATE KEY' "$tmp/openshell.calls"; then echo 'private key reached the command line' >&2; exit 1; fi
+grep -q 'BEGIN PRIVATE KEY' "$tmp/refresh.secret"
+if grep -q fixture-user "$tmp/openshell.calls"; then echo 'app identity created the user provider' >&2; exit 1; fi
+grep -Fxq 'OPENSHELL_AGENT_OPTION_GITHUB=app' "$tmp/launch.args"
+echo 'ok - options select providers, and secret refresh material stays off the command line'

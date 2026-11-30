@@ -104,7 +104,7 @@ The manifest-driven launcher at `scripts/agents/run.sh` reads `agent.yaml`, whic
 The launcher:
 
 - Scans `profile_paths` in manifest order and imports or updates `providers/github-gator.yaml`.
-- Creates or updates the `github-gator` provider from `gh auth token`.
+- Creates or updates the `github-gator` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
 - For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
@@ -133,6 +133,8 @@ The launcher:
 The GitHub provider profile allows read-only GraphQL queries on `api.github.com/graphql` so `gh` read paths can use GraphQL when needed. Its only GraphQL mutation is the named `ResolveGatorReviewThread` operation, restricted to the `resolveReviewThread` root field. All other writes remain REST-only and scoped to the two allowed repositories.
 
 Set `GATOR_CODEX_ACCESS_CREDENTIAL_KEY` or pass `--codex-access-key` if the gator Codex profile uses a credential key other than `CODEX_AUTH_ACCESS_TOKEN` for the short-lived access token.
+
+To run Gator as the `gator-review-bot` GitHub App instead of your GitHub account, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the app's PEM private key and pass `--option github=app`. The launcher sends the key to the gateway through the CLI's environment; the gateway keeps it and mints installation tokens scoped to `ai-openshell/openshell` with the permissions listed in `agent.yaml`, and the sandbox only sees a placeholder. The installation must grant those permissions. Gateway refresh state is reused on later launches; pass `--reset-refresh` after replacing the key. App launches cannot reach private advisory forks.
 
 Use `--once` for a single reconciliation cycle. Use `--poll-interval <seconds>` to change the default 15-minute watch cadence. Use `--option reviewer=team` to review with the review team instead of the single `principal-engineer-reviewer` (`--option reviewer=single`, the default).
 

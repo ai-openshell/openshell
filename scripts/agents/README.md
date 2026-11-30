@@ -202,6 +202,18 @@ Provider profiles describe credential shape, endpoint policy, discovery metadata
 and refresh metadata. The launcher only creates provider instances and supplies
 runtime credential values.
 
+A provider with `option: {NAME: VALUE}` is attached only when that runtime
+option has that value, so a launch option can choose between providers.
+
+Each credential or refresh material has a `source`: `value`, `host_command`,
+`file_json` (a JSON field from a host file), or `file` (a whole host file). A
+`file` or `file_json` source can take its path from the host environment with
+`path_env`; the launch fails when that variable is unset. Use
+`credential_mode: runtime` for a provider whose only credential comes from
+gateway refresh, such as a GitHub App installation token. The launcher passes
+secret refresh material to the CLI through its environment, not its command
+line.
+
 `profile_paths` are ordered. The first profile file with the requested `id` wins.
 If the same directory contains duplicate profile IDs, the launcher fails. If a
 later profile path contains a profile ID that was already found, the launcher

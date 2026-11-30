@@ -27,6 +27,11 @@ runtime:
     reviewer:
       values: [single, team]
       default: single
+    # user: the operator's `gh auth token`. app: the gator-review-bot GitHub App,
+    # with the private key path in GATOR_GITHUB_APP_PRIVATE_KEY_FILE.
+    github:
+      values: [user, app]
+      default: user
 
 profile_paths:
   - providers
@@ -41,6 +46,7 @@ providers:
   - id: github
     name: github-gator
     profile: github-gator
+    option: {github: user}
     credential_mode: explicit
     credentials:
       - env: GITHUB_TOKEN
@@ -48,6 +54,30 @@ providers:
           kind: host_command
           command: gh auth token
         export: true
+
+  - id: github-app
+    name: github-gator-app
+    profile: github-app-gator
+    option: {github: app}
+    credential_mode: runtime
+    refresh:
+      credential_key: GITHUB_TOKEN
+      strategy: github-app-installation
+      materials:
+        - name: client_id
+          value: Iv23liXeS0Vd5XOUzVgN
+        - name: installation_id
+          value: "187638323"
+        # ai-openshell/openshell
+        - name: repository_ids
+          value: "[1166129534]"
+        - name: permissions
+          value: '{"actions":"write","checks":"read","contents":"read","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
+        - name: private_key
+          secret: true
+          source:
+            kind: file
+            path_env: GATOR_GITHUB_APP_PRIVATE_KEY_FILE
 
   - id: codex
     name: codex-gator
