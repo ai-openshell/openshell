@@ -533,6 +533,8 @@ server:
   defaultRuntimeClassName: ""
   # -- Kubernetes runtimeClassName for `--privileged` (true guest root +
   # boot-once BPF LSM) sandbox pods, such as a hardened Kata Containers class.
+  # The RuntimeClass needs the `openshell.ai/sandbox-attachable=true` and
+  # `openshell.ai/sandbox-attachable-workspace=<workspace>` labels.
   # Empty (default) disables privileged sandboxes on Kubernetes.
   privilegedRuntimeClassName: ""
   # -- UID for sandbox pods (`sandbox_uid`). Empty (default) = use the OpenShift
