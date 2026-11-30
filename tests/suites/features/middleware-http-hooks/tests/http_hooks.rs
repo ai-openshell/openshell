@@ -12,15 +12,22 @@
 //! - a policy that mixes HTTP hook versions on one destination, or in which
 //!   the guard selects a `tls: skip` endpoint, is rejected at `policy set`.
 
+use std::convert::Infallible;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use host_server_support::TEST_HOST as SANDBOX_HOST;
+use http_body_util::{BodyExt as _, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper::header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use testkit::{Context, ResultExt as _, YamlFile};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -40,10 +47,11 @@ fn main() -> std::process::ExitCode {
 struct ReceivedRequest {
     target: String,
     accept_encoding: Option<String>,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 type Received = Arc<Mutex<Vec<ReceivedRequest>>>;
+type FixtureBody = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Minimal HTTP/1.1 upstream on the host. It accepts `Content-Length` and
 /// chunked request bodies, and every response closes its connection.
@@ -62,28 +70,38 @@ struct Upstream {
 }
 
 impl Upstream {
-    async fn start() -> Self {
+    async fn start() -> testkit::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", 0))
             .await
-            .expect("bind upstream");
-        let port = listener.local_addr().expect("upstream address").port();
+            .context("bind the middleware test upstream")?;
+        let port = listener
+            .local_addr()
+            .context("read upstream address")?
+            .port();
         let received = Arc::new(Mutex::new(Vec::new()));
         let task_received = Arc::clone(&received);
         let acknowledged = Arc::new(Notify::new());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
                 let received = Arc::clone(&task_received);
                 let acknowledged = Arc::clone(&acknowledged);
                 tokio::spawn(async move {
-                    let _ = serve_one(stream, received, acknowledged).await;
+                    let service = service_fn(|request| {
+                        respond(request, Arc::clone(&received), Arc::clone(&acknowledged))
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
                 });
             }
         });
-        Self {
+        Ok(Self {
             port,
             received,
             task,
-        }
+        })
     }
 
     fn targets(&self) -> Vec<String> {
@@ -95,7 +113,7 @@ impl Upstream {
             .collect()
     }
 
-    fn bodies(&self, target: &str) -> Vec<Vec<u8>> {
+    fn bodies(&self, target: &str) -> Vec<Bytes> {
         self.received
             .lock()
             .unwrap()
@@ -122,72 +140,6 @@ impl Drop for Upstream {
     }
 }
 
-async fn read_request(
-    stream: &mut BufReader<TcpStream>,
-) -> std::io::Result<Option<ReceivedRequest>> {
-    let mut request_line = String::new();
-    if stream.read_line(&mut request_line).await? == 0 {
-        return Ok(None);
-    }
-    let target = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or_default()
-        .to_string();
-    let mut length = 0;
-    let mut chunked = false;
-    let mut accept_encoding = None;
-    loop {
-        let mut line = String::new();
-        stream.read_line(&mut line).await?;
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap_or(0);
-        }
-        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-        if let Some(value) = lower.strip_prefix("accept-encoding:") {
-            accept_encoding = Some(value.trim().to_string());
-        }
-    }
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let mut size = String::new();
-            stream.read_line(&mut size).await?;
-            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16)
-                .unwrap_or(0);
-            if size == 0 {
-                // Trailer section.
-                loop {
-                    let mut line = String::new();
-                    stream.read_line(&mut line).await?;
-                    if line.trim_end().is_empty() {
-                        break;
-                    }
-                }
-                break;
-            }
-            let mut chunk = vec![0; size + 2];
-            stream.read_exact(&mut chunk).await?;
-            body.extend_from_slice(&chunk[..size]);
-        }
-    } else {
-        body.resize(length, 0);
-        stream.read_exact(&mut body).await?;
-    }
-    Ok(Some(ReceivedRequest {
-        target,
-        accept_encoding,
-        body,
-    }))
-}
-
 fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
     accept_encoding.is_some_and(|value| {
         value
@@ -202,67 +154,72 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("finish gzip response body")
 }
 
-async fn serve_one(
-    stream: TcpStream,
+async fn respond(
+    request: Request<Incoming>,
     received: Received,
     acknowledged: Arc<Notify>,
-) -> std::io::Result<()> {
-    let mut stream = BufReader::new(stream);
-    let Some(request) = read_request(&mut stream).await? else {
-        return Ok(());
-    };
-    let target = request.target.clone();
-    let body = request.body.clone();
-    let compress = target == "/compressible" && accepts_gzip(request.accept_encoding.as_deref());
-    received.lock().unwrap().push(request);
-    let mut stream = stream.into_inner();
-    if target == "/events" {
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-            .await?;
-        write_chunk(&mut stream, b"data: one prototype-secret\n\n").await?;
-        let second =
-            match tokio::time::timeout(Duration::from_secs(20), acknowledged.notified()).await {
-                Ok(()) => &b"data: two\n\n"[..],
-                Err(_) => b"data: late\n\n",
+) -> Result<Response<FixtureBody>, Box<dyn std::error::Error + Send + Sync>> {
+    let (parts, body) = request.into_parts();
+    let body = Limited::new(body, 1024 * 1024).collect().await?.to_bytes();
+    let accept_encoding = parts
+        .headers
+        .get(ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let compress = accepts_gzip(accept_encoding.as_deref());
+    received.lock().unwrap().push(ReceivedRequest {
+        target: parts
+            .uri
+            .path_and_query()
+            .map_or("/", |target| target.as_str())
+            .to_owned(),
+        accept_encoding,
+        body: body.clone(),
+    });
+
+    let mut response = Response::builder();
+    let body = match parts.uri.path() {
+        "/events" => {
+            response = response
+                .header(CONTENT_TYPE, "text/event-stream")
+                .header(CACHE_CONTROL, "no-cache");
+            event_stream(acknowledged)
+        }
+        "/ack" => {
+            acknowledged.notify_one();
+            response = response.status(StatusCode::NO_CONTENT);
+            Full::new(Bytes::new()).boxed_unsync()
+        }
+        "/echo" => {
+            response = response.header(CONTENT_TYPE, "application/octet-stream");
+            Full::new(body).boxed_unsync()
+        }
+        path => {
+            response = response.header(CONTENT_TYPE, "text/plain");
+            let body = match path {
+                "/compressible" if compress => {
+                    response = response.header(CONTENT_ENCODING, "gzip");
+                    Bytes::from(gzip(SENSITIVE_BODY.as_bytes()))
+                }
+                "/sensitive" | "/compressible" => Bytes::from_static(SENSITIVE_BODY.as_bytes()),
+                _ => Bytes::from_static(CLEAN_BODY.as_bytes()),
             };
-        write_chunk(&mut stream, second).await?;
-        stream.write_all(b"0\r\n\r\n").await?;
-        return stream.shutdown().await;
-    }
-    if target == "/ack" {
-        acknowledged.notify_one();
-        stream
-            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-            .await?;
-        return stream.shutdown().await;
-    }
-    let (content_type, response_body) = match target.as_str() {
-        "/echo" => ("application/octet-stream", body),
-        "/sensitive" | "/compressible" => ("text/plain", SENSITIVE_BODY.as_bytes().to_vec()),
-        _ => ("text/plain", CLEAN_BODY.as_bytes().to_vec()),
+            Full::new(body).boxed_unsync()
+        }
     };
-    let (content_encoding, response_body) = if compress {
-        ("Content-Encoding: gzip\r\n", gzip(&response_body))
-    } else {
-        ("", response_body)
-    };
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{content_encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        response_body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&response_body).await?;
-    stream.shutdown().await
+    Ok(response.body(body)?)
 }
 
-async fn write_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
-    stream
-        .write_all(format!("{:X}\r\n", data.len()).as_bytes())
-        .await?;
-    stream.write_all(data).await?;
-    stream.write_all(b"\r\n").await?;
-    stream.flush().await
+fn event_stream(acknowledged: Arc<Notify>) -> FixtureBody {
+    StreamBody::new(async_stream::stream! {
+        yield Ok(Frame::data(Bytes::from_static(b"data: one prototype-secret\n\n")));
+        let second = match tokio::time::timeout(Duration::from_secs(20), acknowledged.notified()).await {
+            Ok(()) => &b"data: two\n\n"[..],
+            Err(_) => b"data: late\n\n",
+        };
+        yield Ok(Frame::data(Bytes::from_static(second)));
+    })
+    .boxed_unsync()
 }
 
 struct PolicyCase<'a> {
@@ -488,8 +445,17 @@ fn assert_platform_error(result: &Value, name: &str, status: u64, error: &str) -
 async fn http_hook_content_guard_runs_against_the_gateway_and_supervisor(
     cx: &mut Context,
 ) -> testkit::Result {
-    let registration = middleware_support::content_guard_registration()?;
-    let upstream = Upstream::start().await;
+    const REGISTRATION_ENV: &str = "OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION";
+    let registration = std::env::var(REGISTRATION_ENV)
+        .map_err(|error| testkit::Error::msg(format!("read {REGISTRATION_ENV}: {error}")))?;
+    testkit::ensure!(
+        !registration.is_empty()
+            && registration
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "{REGISTRATION_ENV} must be a non-empty middleware name (letters, digits, '-' or '_')"
+    );
+    let upstream = Upstream::start().await?;
 
     // WHOLE_BODY redaction in both directions and a preflight rejection.
     let redact = run_workload(
@@ -532,7 +498,7 @@ async fn http_hook_content_guard_runs_against_the_gateway_and_supervisor(
     assert!(
         upstream
             .bodies("/echo")
-            .contains(&br#"{"note":"[FILTERED]"}"#.to_vec()),
+            .contains(&Bytes::from_static(br#"{"note":"[FILTERED]"}"#)),
         "the upstream receives the redacted body"
     );
     let rejected = assert_platform_error(&redact, "target_term", 403, "middleware_denied");
@@ -590,7 +556,7 @@ async fn http_hook_content_guard_runs_against_the_gateway_and_supervisor(
     let large = upstream
         .bodies("/echo")
         .into_iter()
-        .max_by_key(Vec::len)
+        .max_by_key(Bytes::len)
         .expect("the upstream received the large upload");
     assert!(
         large.len() > 256 * 1024,
