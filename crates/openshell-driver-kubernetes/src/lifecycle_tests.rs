@@ -185,7 +185,7 @@ mod lifecycle_reconciliation {
     }
 
     fn restarted_snapshot(version: &str) -> serde_json::Value {
-        let mut object = snapshot(version, Some(SandboxRuntimeBootstrapPhase::Preparing));
+        let mut object = snapshot(version, Some(SandboxRuntimeBootstrapPhase::Released));
         object["metadata"]["resourceVersion"] = serde_json::json!("43");
         let annotations = &mut object["metadata"]["annotations"];
         annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION] = serde_json::json!("restart");
@@ -322,6 +322,192 @@ mod lifecycle_reconciliation {
         ]
     }
 
+    type RecordedRequests = Arc<std::sync::Mutex<Vec<(http::Method, String)>>>;
+
+    /// A cluster as seen by the lease holder's reconciliation while another
+    /// gateway replica runs a lifecycle RPC. Each read of the Sandbox
+    /// resource returns the next of `sandbox_reads`, repeating the last. The
+    /// supervisor Pod exists until it is deleted. Every request is recorded,
+    /// and requests the fixture does not model fail with 404.
+    fn other_replica_driver(
+        version: &'static str,
+        sandbox_reads: Vec<serde_json::Value>,
+    ) -> (KubernetesComputeDriver, RecordedRequests) {
+        let names = SandboxRuntimeNames::new("sandbox-1");
+        let mut fence = workload_fence("openshell", &names, 5500);
+        for (policy, component) in [
+            (&mut fence.workload_policy, "sandbox-workload-fence"),
+            (&mut fence.supervisor_policy, "sandbox-supervisor-egress"),
+        ] {
+            policy.metadata.labels.get_or_insert_default().extend([
+                (
+                    LABEL_MANAGED_BY.to_string(),
+                    LABEL_MANAGED_BY_VALUE.to_string(),
+                ),
+                ("openshell.ai/component".to_string(), component.to_string()),
+            ]);
+            policy.metadata.uid = Some(format!("{component}-uid"));
+            policy.metadata.generation = Some(1);
+        }
+        let workload_policy = serde_json::to_value(&fence.workload_policy).unwrap();
+        let supervisor_policy = serde_json::to_value(&fence.supervisor_policy).unwrap();
+        let sandboxes = format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes");
+        let sandbox = format!("{sandboxes}/sandbox-cr");
+        let requests = RecordedRequests::default();
+        let recorded = requests.clone();
+        let sandbox_reads = Arc::new(std::sync::Mutex::new(VecDeque::from(sandbox_reads)));
+        let supervisor_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let method = request.method().clone();
+            let path = request.uri().path().to_string();
+            recorded.lock().unwrap().push((method.clone(), path.clone()));
+            let next_sandbox = || {
+                let mut reads = sandbox_reads.lock().unwrap();
+                if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    reads.front().unwrap().clone()
+                }
+            };
+            let ok = |body: serde_json::Value| Some((http::StatusCode::OK, body));
+            let response = match (&method, path.as_str()) {
+                (&http::Method::GET, path) if path == sandboxes => ok(serde_json::json!({
+                    "apiVersion": format!("{SANDBOX_GROUP}/{version}"),
+                    "kind": "SandboxList",
+                    "items": [sandbox_reads.lock().unwrap().front().unwrap().clone()]
+                })),
+                (&http::Method::GET, path) if path == sandbox => ok(next_sandbox()),
+                (
+                    &http::Method::GET,
+                    "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-workloads",
+                ) => ok(workload_policy.clone()),
+                (
+                    &http::Method::GET,
+                    "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-supervisors",
+                ) => ok(supervisor_policy.clone()),
+                (&http::Method::GET, "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1")
+                    if !supervisor_deleted.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    ok(serde_json::json!({
+                        "apiVersion": "v1", "kind": "Pod",
+                        "metadata": {
+                            "name": "os-supervisor-sandbox-1",
+                            "uid": "restarting-supervisor-uid"
+                        },
+                        "spec": {"containers": []}, "status": {"phase": "Pending"}
+                    }))
+                }
+                (
+                    &http::Method::DELETE,
+                    "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1",
+                ) => {
+                    supervisor_deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ok(serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "status": "Success"
+                    }))
+                }
+                _ => None,
+            };
+            let (status, body) = response.unwrap_or_else(|| {
+                (
+                    http::StatusCode::NOT_FOUND,
+                    serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                        "reason": "NotFound", "code": 404, "message": "not modeled"
+                    }),
+                )
+            });
+            async move { Ok::<_, std::convert::Infallible>(kube_test_response(status, body)) }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config: KubernetesComputeConfig::default(),
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+        };
+        driver.sandbox_api_version.set(version).unwrap();
+        (driver, requests)
+    }
+
+    /// A stopped Sandbox that a lifecycle RPC on another replica has begun to
+    /// boot: the workload is still suspended and no generation is bound.
+    fn claimed_snapshot(version: &str, operation: &str) -> serde_json::Value {
+        let mut object = snapshot(version, Some(SandboxRuntimeBootstrapPhase::Preparing));
+        object["metadata"]["resourceVersion"] = serde_json::json!("43");
+        let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
+        annotations.remove(ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID);
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+            serde_json::json!(operation),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT.to_string(),
+            serde_json::json!(openshell_core::time::now_ms().to_string()),
+        );
+        object
+    }
+
+    fn mutations(requests: &RecordedRequests) -> Vec<(http::Method, String)> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| *method != http::Method::GET)
+            .cloned()
+            .collect()
+    }
+
+    // Issue #5781: only the lease holder reconciles, but a start may run on
+    // any replica, so the local lifecycle gate cannot exclude it. The holder
+    // refreshed the stopped Sandbox just before the restart claimed it and
+    // then read the supervisor Pod the restart had created.
+    #[tokio::test]
+    async fn reconciliation_preserves_a_supervisor_another_replica_is_restarting() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            let (driver, requests) = other_replica_driver(
+                version,
+                vec![snapshot(version, None), claimed_snapshot(version, "restart")],
+            );
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert_eq!(mutations(&requests), vec![], "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_deletes_the_supervisor_of_an_unchanged_stopped_sandbox() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            let (driver, requests) = other_replica_driver(version, vec![snapshot(version, None)]);
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert!(
+                mutations(&requests).contains(&(
+                    http::Method::DELETE,
+                    "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1".to_string()
+                )),
+                "{version}"
+            );
+        }
+    }
+
+    // A lifecycle RPC on another replica records the generation's bindings
+    // only once its workload Pod exists. Until then, a Preparing bootstrap is
+    // not drift and must not be suspended.
+    #[tokio::test]
+    async fn reconciliation_leaves_a_fresh_bootstrap_to_its_lifecycle_request() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            for operation in ["create", "restart"] {
+                let (driver, requests) =
+                    other_replica_driver(version, vec![claimed_snapshot(version, operation)]);
+                driver.reconcile_sandbox_runtime_resources().await;
+                assert_eq!(mutations(&requests), vec![], "{version} {operation}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stale_stop_snapshots_cannot_delete_a_restarted_supervisor() {
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
@@ -364,8 +550,8 @@ mod lifecycle_reconciliation {
             .gate_for("sandbox-1")
             .lock_owned()
             .await;
-        // Restart may already have created its Pod while the CR is still
-        // stopped. Reconciliation must skip even reading that companion.
+        // Reconciliation must skip even reading the companions of a sandbox
+        // whose lifecycle request holds this replica's gate.
         driver.reconcile_sandbox_runtime_resources().await;
         drop(guard);
         driver.reconcile_sandbox_runtime_resources().await;

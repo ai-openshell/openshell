@@ -4452,33 +4452,6 @@ impl KubernetesComputeDriver {
                 agent_gid,
             ),
         )?;
-        let supervisor = match &placement {
-            SupervisorPlacement::Dedicated => GenerationSupervisor::Dedicated {
-                pod_uid: self
-                    .create_sandbox_runtime_supervisor(
-                        &namespace,
-                        &names,
-                        sandbox_id,
-                        &sandbox_name,
-                        sandbox_runtime_sandbox_owner_reference(
-                            cr_name,
-                            cr_uid,
-                            &sandbox_api.resource.api_version,
-                            false,
-                        ),
-                        agent_uid,
-                        agent_gid,
-                        &main_process_spec,
-                        &log_level,
-                        staged.upstream_proxy_ca_bundle.is_some(),
-                    )
-                    .await?,
-                connection: control_connection,
-            },
-            SupervisorPlacement::Shared { route } => GenerationSupervisor::Shared {
-                route: route.clone(),
-            },
-        };
 
         let mut volumes = object
             .data
@@ -4505,6 +4478,41 @@ impl KubernetesComputeDriver {
         sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
         let image_pull_secrets = self.generation_image_pull_secret_names(&names);
         let restart = async {
+            // Only the lease holder reconciles, and its lifecycle gate does
+            // not cover requests served by other replicas. Mark the Sandbox
+            // Preparing before creating the supervisor Pod so reconciliation
+            // that refreshed the stopped Sandbox cannot delete the new Pod.
+            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+                sandbox_runtime_restart_begin_patch(version, generation.as_str())
+            })
+            .await?;
+            let supervisor = match &placement {
+                SupervisorPlacement::Dedicated => GenerationSupervisor::Dedicated {
+                    pod_uid: self
+                        .create_sandbox_runtime_supervisor(
+                            &namespace,
+                            &names,
+                            sandbox_id,
+                            &sandbox_name,
+                            sandbox_runtime_sandbox_owner_reference(
+                                cr_name,
+                                cr_uid,
+                                &sandbox_api.resource.api_version,
+                                false,
+                            ),
+                            agent_uid,
+                            agent_gid,
+                            &main_process_spec,
+                            &log_level,
+                            staged.upstream_proxy_ca_bundle.is_some(),
+                        )
+                        .await?,
+                    connection: control_connection,
+                },
+                SupervisorPlacement::Shared { route } => GenerationSupervisor::Shared {
+                    route: route.clone(),
+                },
+            };
             patch_dynamic_object_with_resource_version_retry(
                 &sandbox_api.api,
                 cr_name,
@@ -4559,20 +4567,24 @@ impl KubernetesComputeDriver {
                 &launch_authentication,
                 staged,
             )
-            .await
+            .await?;
+            Ok(supervisor)
         }
         .await;
 
-        if let Err(error) = restart {
-            // The restart patch may not have recorded the sandbox instance yet.
-            self.remove_shared_instance(&placement);
-            if let Err(rollback_error) = self.stop_sandbox_inner(sandbox_id).await {
-                return Err(KubernetesDriverError::Message(format!(
-                    "restart failed: {error}; rollback remains pending: {rollback_error}"
-                )));
+        let supervisor = match restart {
+            Ok(supervisor) => supervisor,
+            Err(error) => {
+                // The restart patch may not have recorded the sandbox instance yet.
+                self.remove_shared_instance(&placement);
+                if let Err(rollback_error) = self.stop_sandbox_inner(sandbox_id).await {
+                    return Err(KubernetesDriverError::Message(format!(
+                        "restart failed: {error}; rollback remains pending: {rollback_error}"
+                    )));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         Ok(kubernetes_runtime_identity(
             &namespace,
             cr_uid,
@@ -4708,41 +4720,53 @@ impl KubernetesComputeDriver {
             .await
             .map_err(KubernetesDriverError::from_kube)?
         {
-            let deletion_timeout = kubernetes_pod_termination_timeout(&pod);
-            match pods
-                .delete(
-                    &names.supervisor_pod,
-                    &DeleteParams::foreground().preconditions(Preconditions {
-                        uid: pod.metadata.uid,
-                        resource_version: None,
-                    }),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(KubeError::Api(error)) if error.code == 404 => return Ok(()),
-                Err(error) => return Err(KubernetesDriverError::from_kube(error)),
-            }
-            let deadline = tokio::time::Instant::now() + deletion_timeout;
-            loop {
-                if pods
-                    .get_opt(&names.supervisor_pod)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?
-                    .is_none()
-                {
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(KubernetesDriverError::Message(format!(
-                        "timed out after {}s waiting for supervisor Pod deletion",
-                        deletion_timeout.as_secs()
-                    )));
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            self.delete_sandbox_runtime_supervisor_pod_with_uid(namespace, &names, pod)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Delete `pod` by UID and wait until it is gone.
+    async fn delete_sandbox_runtime_supervisor_pod_with_uid(
+        &self,
+        namespace: &str,
+        names: &SandboxRuntimeNames,
+        pod: Pod,
+    ) -> Result<(), KubernetesDriverError> {
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        let deletion_timeout = kubernetes_pod_termination_timeout(&pod);
+        match pods
+            .delete(
+                &names.supervisor_pod,
+                &DeleteParams::foreground().preconditions(Preconditions {
+                    uid: pod.metadata.uid,
+                    resource_version: None,
+                }),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(KubeError::Api(error)) if error.code == 404 => return Ok(()),
+            Err(error) => return Err(KubernetesDriverError::from_kube(error)),
+        }
+        let deadline = tokio::time::Instant::now() + deletion_timeout;
+        loop {
+            if pods
+                .get_opt(&names.supervisor_pod)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+                .is_none()
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KubernetesDriverError::Message(format!(
+                    "timed out after {}s waiting for supervisor Pod deletion",
+                    deletion_timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn delete_sandbox_runtime_supervisor(
@@ -5046,6 +5070,20 @@ impl KubernetesComputeDriver {
                 continue;
             }
             let object = refreshed;
+            // A lifecycle request on another replica holds another gate. It
+            // keeps the bootstrap Preparing until it has bound and released
+            // the generation, so leave a fresh one to it and reap it once
+            // stale.
+            if sandbox_runtime_bootstrap_phase(&object)
+                == Some(SandboxRuntimeBootstrapPhase::Preparing)
+                && !sandbox_runtime_bootstrap_is_stale(
+                    &object,
+                    SystemTime::now(),
+                    Duration::from_secs(self.config.runtime_bootstrap_grace_seconds),
+                )
+            {
+                continue;
+            }
             if let Err(error) = self.admit_stored_resources(&object).await {
                 warn!(%sandbox_id, reason = %error.message(), "Sandbox resource admission revalidation failed");
                 if error.code() == tonic::Code::FailedPrecondition {
@@ -5216,6 +5254,7 @@ impl KubernetesComputeDriver {
             }
             match self
                 .reconcile_sandbox_runtime_supervisor(
+                    &api.api,
                     &sandbox_id,
                     namespace,
                     desired_running,
@@ -5223,7 +5262,8 @@ impl KubernetesComputeDriver {
                 )
                 .await
             {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(KubernetesDriverError::Precondition(error)) => {
                     warn!(sandbox_id, %error, "sandbox-runtime companion is missing; suspending workload");
                     self.suspend_sandbox_runtime_after_dependency_failure(&lookup_api, &object)
@@ -5621,22 +5661,29 @@ impl KubernetesComputeDriver {
         }
     }
 
+    /// Returns `false` without deleting anything when the Sandbox changed
+    /// after `object` was read.
     async fn reconcile_sandbox_runtime_supervisor(
         &self,
+        sandbox_api: &Api<DynamicObject>,
         sandbox_id: &str,
         namespace: &str,
         desired_running: bool,
         object: &DynamicObject,
-    ) -> Result<(), KubernetesDriverError> {
-        let generations = sandbox_runtime_generation(object);
+    ) -> Result<bool, KubernetesDriverError> {
         if !desired_running {
             return self
-                .delete_sandbox_runtime_supervisor(sandbox_id, namespace, generations.as_slice())
+                .delete_stopped_sandbox_runtime_supervisor(
+                    sandbox_api,
+                    sandbox_id,
+                    namespace,
+                    object,
+                )
                 .await;
         }
         if let SupervisorPlacement::Shared { .. } = supervisor_placement(object)? {
             // Sandbox instance availability is part of control availability.
-            return Ok(());
+            return Ok(true);
         }
         // The boundary Service was checked by verify_sandbox_runtime_control_path.
         let names = SandboxRuntimeNames::new(sandbox_id);
@@ -5658,7 +5705,50 @@ impl KubernetesComputeDriver {
                 names.supervisor_pod
             ))
         })?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Delete the supervisor Pod and generation Secrets of a stopped Sandbox.
+    ///
+    /// A restart on another replica may create a new supervisor Pod under the
+    /// same name after `object` was read. It marks the Sandbox first, so the
+    /// Pod is deleted only if the Sandbox is unchanged after the Pod is read.
+    async fn delete_stopped_sandbox_runtime_supervisor(
+        &self,
+        sandbox_api: &Api<DynamicObject>,
+        sandbox_id: &str,
+        namespace: &str,
+        object: &DynamicObject,
+    ) -> Result<bool, KubernetesDriverError> {
+        let names = SandboxRuntimeNames::new(sandbox_id);
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        if let Some(pod) = pods
+            .get_opt(&names.supervisor_pod)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?
+        {
+            let name = object.metadata.name.as_deref().unwrap_or_default();
+            let current = sandbox_api
+                .get_opt(name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+            let unchanged = current.is_some_and(|current| {
+                current.metadata.uid == object.metadata.uid
+                    && current.metadata.resource_version == object.metadata.resource_version
+            });
+            if !unchanged {
+                return Ok(false);
+            }
+            self.delete_sandbox_runtime_supervisor_pod_with_uid(namespace, &names, pod)
+                .await?;
+        }
+        self.delete_sandbox_runtime_generation_secrets(
+            sandbox_id,
+            namespace,
+            sandbox_runtime_generation(object).as_slice(),
+        )
+        .await?;
+        Ok(true)
     }
 
     fn spawn_sandbox_runtime_periodic_reconcile(
@@ -8811,6 +8901,25 @@ fn sandbox_runtime_stop_begin_patch(resource_version: &str) -> serde_json::Value
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT: openshell_core::time::now_ms().to_string(),
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: "stop",
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: SandboxRuntimeBootstrapPhase::Releasing.as_str(),
+                ANNOTATION_SANDBOX_RUNTIME_READINESS: "unavailable",
+            },
+        },
+    })
+}
+
+fn sandbox_runtime_restart_begin_patch(
+    resource_version: &str,
+    generation: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "resourceVersion": resource_version,
+            "annotations": {
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: "true",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT: openshell_core::time::now_ms().to_string(),
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: "restart",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: SandboxRuntimeBootstrapPhase::Preparing.as_str(),
+                ANNOTATION_SANDBOX_RUNTIME_GENERATION: generation,
                 ANNOTATION_SANDBOX_RUNTIME_READINESS: "unavailable",
             },
         },

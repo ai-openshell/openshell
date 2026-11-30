@@ -398,6 +398,14 @@ snapshot cannot delete a supervisor created by a concurrent restart in the same
 driver instance. The gate preserves concurrency across sandboxes; it does not
 provide distributed exclusion between separate gateway or driver processes.
 
+In a high-availability gateway, only the lease holder reconciles, while any
+replica can serve a lifecycle RPC. The Sandbox CR coordinates the two. A
+restart marks the CR `Preparing` before it creates the supervisor Pod, and
+reconciliation leaves a fresh `Preparing` bootstrap to its request until the
+bootstrap grace period expires. Before it deletes the supervisor Pod of a
+stopped sandbox, reconciliation reads the CR again and skips the deletion if the
+CR changed after its refresh.
+
 ## GPU Support
 
 When a sandbox requests GPU support, the driver checks node allocatable capacity
