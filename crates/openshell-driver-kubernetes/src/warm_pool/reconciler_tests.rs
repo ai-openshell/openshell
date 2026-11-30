@@ -29,7 +29,6 @@ fn state() -> WarmPoolState {
         fingerprint: "a".repeat(64),
         policy: Some(policy(&pool())),
         entries: Vec::new(),
-        suspended: false,
     }
 }
 

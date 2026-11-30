@@ -8,9 +8,6 @@ use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{CredentialEpoch, SessionRotation, SessionVerificationKey};
 use serde::{Deserialize, Serialize};
 
-/// A spare not seen connected for this long is retired, and is not reported ready.
-pub const DISCONNECTED_MS: i64 = 60_000;
-
 /// Public trust only; no logical Sandbox credentials are minted for a spare.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,10 +68,6 @@ pub struct WarmPoolState {
     #[serde(default)]
     pub policy: Option<WarmPoolPolicy>,
     pub entries: Vec<WarmPoolEntry>,
-    /// The last reconciling replica could not refill this pool. Status only;
-    /// never consulted when planning or admitting claims.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub suspended: bool,
 }
 
 /// Warm-pool metric names. Compute drivers record them; the gateway describes

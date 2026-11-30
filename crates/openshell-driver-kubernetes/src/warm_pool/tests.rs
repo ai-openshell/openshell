@@ -1946,7 +1946,6 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
                     fingerprint: "a".repeat(64),
                     policy: None,
                     entries: Vec::new(),
-                    suspended: false,
                 },
             });
         let guard = restarted

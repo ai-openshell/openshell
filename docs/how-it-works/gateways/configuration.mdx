@@ -1836,10 +1836,8 @@ If effective configuration changes without a revision increase, the gateway logs
 `warm provisioning suspended`. That replica stops preparing and selecting
 incompatible spares, while recorded expiry and retirement work continues. Deploy
 a higher revision with consistent settings across replicas to resume provisioning.
-`openshell sandbox template get` reports each pool's spare counts and whether
-the last reconciling replica suspended it, and
-[gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report
-warm and cold creates.
+[Gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report
+spare counts, suspended pools, and warm and cold creates.
 
 Deleting a template drains its unclaimed capacity automatically, including after
 a gateway restart. Recreating the same template name creates a distinct pool.

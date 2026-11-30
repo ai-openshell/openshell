@@ -4,13 +4,14 @@
 use super::*;
 use crate::config::WarmPoolConfig;
 use openshell_supervisor_control::warm_pool::{
-    DISCONNECTED_MS, WarmPoolEntry, WarmPoolPolicy, WarmPoolState, WarmPoolUpdate,
+    WarmPoolEntry, WarmPoolPolicy, WarmPoolState, WarmPoolUpdate,
 };
 use std::collections::BTreeSet;
 
 const BURST: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_MS: i64 = 30_000;
+const DISCONNECTED_MS: i64 = 60_000;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Snapshot of one successful inventory/plan pass. Readiness is observed from
@@ -364,7 +365,6 @@ impl KubernetesComputeDriver {
                     .clone(),
                 policy: Some(policy(pool)),
                 entries: Vec::new(),
-                suspended: false,
             },
         };
         let compatible = fingerprint
@@ -448,7 +448,6 @@ impl KubernetesComputeDriver {
             prepare,
         );
         report.suspended = suspended;
-        state.suspended = suspended;
         let finish_drain = pool.revision == u64::MAX
             && state.entries.is_empty()
             && actions.is_empty()
