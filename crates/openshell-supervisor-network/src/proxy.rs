@@ -17213,8 +17213,7 @@ network_policies:
             "/tags/urn:example:region-1:cluster%2Fdemo"
         );
         assert_eq!(
-            prepared.upstream_target,
-            "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
+            prepared.upstream_target, "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
             "the forwarded target must keep the client's encoding"
         );
     }

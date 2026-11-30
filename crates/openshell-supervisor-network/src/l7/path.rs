@@ -628,11 +628,7 @@ mod tests {
             ..CanonicalizeOptions::default()
         };
         assert_eq!(
-            canon_with(
-                "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo",
-                opts
-            )
-            .unwrap(),
+            canon_with("/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo", opts).unwrap(),
             "/tags/urn:example:region-1:cluster%2Fdemo"
         );
         assert_eq!(canon("/v1/a%2Bb%3Dc").unwrap(), "/v1/a+b=c");
