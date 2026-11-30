@@ -22,6 +22,11 @@ runtime:
   mode: watch
   poll_interval_seconds: 900
   max_transient_failures: 5
+  options:
+    # single: the principal-engineer-reviewer alone. team: bin/review-team.
+    reviewer:
+      values: [single, team]
+      default: single
 
 profile_paths:
   - providers

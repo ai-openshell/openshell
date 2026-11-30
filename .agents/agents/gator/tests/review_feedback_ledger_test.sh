@@ -422,6 +422,8 @@ rg -q 'COPY bin/resolve-gator-review-threads /usr/local/bin/resolve-gator-review
   "$GATOR_DIR/Dockerfile"
 rg -q 'COPY bin/validate-review-findings /usr/local/bin/validate-review-findings' \
   "$GATOR_DIR/Dockerfile"
+rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
+  "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
    abort unless manifest.fetch("payload_version") == 17

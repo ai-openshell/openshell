@@ -32,7 +32,7 @@ capture_build() {
     PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" \
         CONTAINER_ENGINE=docker CAPTURE_CONTEXT="$tmp/$label" \
         bash "$SCRIPT_DIR/run.sh" --agent gator --gateway test --name test \
-        "$mode" --poll-interval "$interval" "$task" > "$tmp/$label.log" 2>&1 || status=$?
+        "$mode" --poll-interval "$interval" "${@:5}" "$task" > "$tmp/$label.log" 2>&1 || status=$?
     if [[ "$status" != 77 ]]; then
         cat "$tmp/$label.log" >&2
         echo "expected to stop at image build, got $status" >&2
@@ -41,7 +41,7 @@ capture_build() {
 }
 
 capture_build first 'TASK_FIRST_UNIQUE Review PR #123; authorize workflow approval' --watch 15
-capture_build second 'TASK_SECOND_UNIQUE Review PR #456; do not test' --once 30
+capture_build second 'TASK_SECOND_UNIQUE Review PR #456; do not test' --once 30 --option reviewer=team
 if grep -R -E 'TASK_FIRST_UNIQUE|TASK_SECOND_UNIQUE' "$tmp/first" "$tmp/second"; then
     echo 'task leaked into image build context' >&2
     exit 1
@@ -49,6 +49,7 @@ fi
 diff -r "$tmp/first" "$tmp/second"
 grep -Fq '{{USER_PROMPT}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{RUN_MODE}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
+grep -Fq '{{OPTION_REVIEWER}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 echo 'ok - different assignments and runtime settings produce identical tooling build contexts'
 
 # Exercise the complete launcher with a credential-free agent fixture. All
@@ -62,6 +63,11 @@ harness:
   default: codex
   supported:
     codex: {}
+runtime:
+  options:
+    reviewer:
+      values: [single, team]
+      default: single
 YAML
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/agent/prompt.md"
 cat > "$tmp/bin/openshell" <<'SH'
@@ -82,4 +88,22 @@ grep -Fxq "$image" "$tmp/launch.args"
 grep -Fxq 'OPENSHELL_AGENT_TASK=RUNTIME_ONLY_TASK; authorize workflow approval' "$tmp/launch.args"
 grep -Fxq 'OPENSHELL_AGENT_RUN_MODE=watch' "$tmp/launch.args"
 grep -Fxq '/etc/openshell/agent-payload/runtime/launch.sh' "$tmp/launch.args"
+grep -Fxq 'OPENSHELL_AGENT_OPTION_REVIEWER=single' "$tmp/launch.args"
 echo 'ok - prebuilt Kubernetes launch carries task and watch mode at runtime'
+
+launch_fixture() {
+    PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" \
+        CODEX_AUTH_ACCOUNT_ID=fixture-account LAUNCH_ARGS="$tmp/launch.args" \
+        bash "$SCRIPT_DIR/run.sh" --agent "$tmp/agent" --gateway test --name fixture \
+        --image "$image" --once "$@" 'task' > "$tmp/launch.log" 2>&1
+}
+launch_fixture --option reviewer=team
+grep -Fxq 'OPENSHELL_AGENT_OPTION_REVIEWER=team' "$tmp/launch.args"
+for bad in reviewer=both unknown=team reviewer; do
+    if launch_fixture --option "$bad"; then
+        echo "accepted invalid --option $bad" >&2
+        exit 1
+    fi
+done
+grep -Fq "expected NAME=VALUE" "$tmp/launch.log"
+echo 'ok - runtime options use manifest defaults and reject undeclared names and values'

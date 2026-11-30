@@ -28,6 +28,7 @@ POLL_INTERVAL_OVERRIDE="${OPENSHELL_AGENT_POLL_INTERVAL_SECONDS:-}"
 MAX_TRANSIENT_FAILURES_OVERRIDE="${OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES:-}"
 RESET_REFRESH="${OPENSHELL_AGENT_RESET_REFRESH:-0}"
 KEEP_SANDBOX=0
+AGENT_OPTIONS=()
 
 usage() {
     printf '%s\n' 'Usage: scripts/agents/run.sh --agent <name-or-path> [options] "agent prompt"'
@@ -50,6 +51,7 @@ Options:
   --once                  Run one bounded agent cycle
   --watch                 Keep the sandbox alive and re-run bounded cycles
   --poll-interval SECONDS Sleep duration between watch cycles
+  --option NAME=VALUE     Set a runtime option declared in the agent manifest
   --reset-refresh         Replace gateway-owned refresh material from host auth before rotating
   --keep                  Keep the sandbox after the harness exits
   -h, --help              Show this help
@@ -151,6 +153,11 @@ while [[ $# -gt 0 ]]; do
             POLL_INTERVAL_OVERRIDE="$2"
             shift 2
             ;;
+        --option)
+            [[ $# -ge 2 ]] || fail "--option requires NAME=VALUE"
+            AGENT_OPTIONS+=("$2")
+            shift 2
+            ;;
         --reset-refresh)
             RESET_REFRESH=1
             shift
@@ -207,7 +214,8 @@ cleanup_config() {
 }
 trap cleanup_config EXIT
 
-ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" >"$CONFIG_FILE" <<'RUBY'
+ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
+    ${AGENT_OPTIONS[@]+"${AGENT_OPTIONS[@]}"} >"$CONFIG_FILE" <<'RUBY'
 manifest = YAML.load_file(ARGV[0]) || {}
 harness = ARGV[1].to_s.empty? ? manifest.dig("harness", "default").to_s : ARGV[1].to_s
 supported = manifest.dig("harness", "supported") || {}
@@ -240,6 +248,31 @@ emit_array "PROFILE_PATHS", manifest.fetch("profile_paths", [])
 
 runtime = manifest.fetch("runtime", {})
 emit "RUNTIME_MODE", runtime.fetch("mode", "once")
+
+# Runtime options are launch inputs: the manifest declares each option's
+# allowed values and default, and the sandbox receives the chosen value as
+# OPENSHELL_AGENT_OPTION_<NAME> for the {{OPTION_<NAME>}} prompt variable.
+declared_options = runtime.fetch("options", {})
+abort "runtime.options must be a mapping" unless declared_options.is_a?(Hash)
+chosen_options = {}
+ARGV.drop(2).each do |pair|
+  name, value = pair.split("=", 2)
+  abort "invalid --option '#{pair}': expected NAME=VALUE" if value.nil? || name.to_s.empty?
+  unless declared_options.key?(name)
+    abort "unknown option '#{name}' (declared: #{declared_options.keys.join(', ')})"
+  end
+  chosen_options[name] = value
+end
+option_env = declared_options.map do |name, spec|
+  abort "invalid option name '#{name}': expected [a-z][a-z0-9_]*" unless name.to_s.match?(/\A[a-z][a-z0-9_]*\z/)
+  values = Array(spec.fetch("values")).map(&:to_s)
+  value = chosen_options.fetch(name, spec.fetch("default").to_s)
+  unless values.include?(value)
+    abort "unsupported value '#{value}' for option '#{name}' (supported: #{values.join(', ')})"
+  end
+  "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}"
+end
+emit_array "OPTION_ENV_ARGS", option_env
 emit "RUNTIME_POLL_INTERVAL_SECONDS", runtime.fetch("poll_interval_seconds", 900)
 emit "RUNTIME_MAX_TRANSIENT_FAILURES", runtime.fetch("max_transient_failures", 5)
 
@@ -581,6 +614,9 @@ cleanup_payload() {
 trap 'cleanup_config; cleanup_payload' EXIT
 
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
+for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+    log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+done
 source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
 
@@ -625,6 +661,7 @@ values = {
   "PAYLOAD_VERSION" => manifest.fetch("payload_version", 1).to_s,
 }
 runtime_variables = %w[HARNESS RUN_MODE POLL_INTERVAL_SECONDS USER_PROMPT]
+runtime_variable = lambda { |key| runtime_variables.include?(key) || key.start_with?("OPTION_") }
 
 subagents.each do |subagent|
   next unless subagent.key?("expose_as")
@@ -633,7 +670,7 @@ subagents.each do |subagent|
   unless expose_as.match?(/\A[A-Z][A-Z0-9_]*\z/)
     abort "invalid subagent expose_as '#{expose_as}': expected [A-Z][A-Z0-9_]*"
   end
-  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variables.include?(expose_as)
+  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variable.call(expose_as)
 
   values[expose_as] = subagent_command.call(subagent.fetch("id"))
 end
@@ -641,7 +678,7 @@ end
 template = File.read(template_path)
 rendered = template.gsub(/\{\{([A-Z0-9_]+)\}\}/) do
   key = Regexp.last_match(1)
-  runtime_variables.include?(key) ? Regexp.last_match(0) : values.fetch(key)
+  runtime_variable.call(key) ? Regexp.last_match(0) : values.fetch(key)
 end
 File.write(output_path, rendered)
 RUBY
@@ -806,6 +843,7 @@ HARNESS_ENV_ARGS=(
     "OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=$MAX_TRANSIENT_FAILURES"
     "OPENSHELL_AGENT_PAYLOAD_VERSION=$AGENT_PAYLOAD_VERSION"
     "OPENSHELL_AGENT_TASK=$USER_PROMPT"
+    ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}
 )
 
 case "$HARNESS" in

@@ -247,6 +247,22 @@ When payload 16 is published, replace still-active older watchers after checking
 their current state. Baked skills cannot update in place. Keep private-advisory
 watchers scoped to their private repository and review-only authorization.
 
+### Review With The Team
+
+Gator reviews with the single `principal-engineer-reviewer` by default. Add
+`--option reviewer=team` to review with the review team instead: the same
+reviewer plus focused members chosen by review mode and changed code, merged
+into one review. The team costs several times the tokens of a single review.
+
+```bash
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option reviewer=team \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
+```
+
 ## Model Or Image Experiments
 
 Use environment overrides. Do not edit `agent.yaml` for temporary experiments.

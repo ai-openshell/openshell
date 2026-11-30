@@ -47,8 +47,10 @@ sections:
 - `sandbox`: default sandbox name prefix, gateway, and source image or Dockerfile.
 - `harness`: default harness and per-harness settings such as model and
   reasoning effort.
-- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval, and
-  transient failure logging threshold.
+- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval,
+  transient failure logging threshold, and `options`: named runtime choices
+  with their allowed `values` and a `default`. Select one at launch with
+  `--option NAME=VALUE`; the prompt reads it as `{{OPTION_<NAME>}}`.
 - `profile_paths`: ordered directories to scan for provider profile YAML files.
 - `settings`: sandbox-scoped settings to apply after the sandbox is created.
 - `providers`: provider instances to create or update, credential sources, and
@@ -79,9 +81,11 @@ Manifest paths support these prefixes:
 6. Optionally copy a host Codex binary into the shared Codex runtime path when
    `--codex-bin` is supplied.
 7. Copy manifest-declared skills and subagents into the payload.
-8. Render the prompt template with runtime values such as `{{HARNESS}}`,
+8. Render the prompt template with manifest-declared subagent variables such
+   as `{{REVIEWER_COMMAND}}`. Runtime values such as `{{HARNESS}}`,
    `{{RUN_MODE}}`, `{{POLL_INTERVAL_SECONDS}}`, `{{USER_PROMPT}}`, and
-   manifest-declared subagent variables such as `{{REVIEWER_COMMAND}}`.
+   `{{OPTION_<NAME>}}` stay in the template; the in-sandbox supervisor fills
+   them from the launch environment.
 9. Query the gateway's compute driver, then build a temporary image context
    with its Docker or Podman image store. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
