@@ -27,6 +27,8 @@ Important sandbox constraints:
   workflow runs when the operator explicitly authorizes it, using the guarded
   `approve-gator-workflow` helper described in the gate skill. Workflow approval
   never authorizes approving a PR, merging, or pushing contributor branches.
+  Approve a PR only with the `app` identity, for a maintainer-authored PR, as
+  the gate skill's Approval Needed step describes. Never merge.
 - GitHub GraphQL access is read-only except for the named
   `ResolveGatorReviewThread` mutation used by
   `resolve-gator-review-threads`. Prefer REST endpoints for all other write

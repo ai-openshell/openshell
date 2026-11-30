@@ -49,7 +49,7 @@ If the reviewer (the `principal-engineer-reviewer` sub-agent or the review team)
 
 - Do not push commits to a contributor's PR branch by default.
 - You may push changes only when explicitly instructed by a GitHub comment from a maintainer or by a direct operator prompt.
-- Do not approve workflow runs unless the operator explicitly authorized workflow approval and the current GitHub user has repository write, maintain, or admin permission. Workflow approval is not PR approval; never approve or merge a PR without separate operator authorization.
+- Do not approve workflow runs unless the operator explicitly authorized workflow approval and Gator has repository write, maintain, or admin permission (as `user`) or the installation's actions permission (as `app`). Workflow approval is not PR approval. Approve a PR only as Step 11 describes, and never merge.
 - Code review is code-only. Do not run pre-commit, unit tests, or E2E locally as part of the initial PR review unless explicitly instructed.
 - Surface security-related findings introduced or newly exposed by an unmerged
   PR in that PR's normal review, using the same evidence, severity, and blocker
@@ -1040,6 +1040,8 @@ If required checks fail:
 
 When all required checks are green and no review feedback remains, inspect `reviewDecision` and trusted maintainer reviews. Move to `gator:merge-ready` if maintainer approval is present. Otherwise move to `gator:approval-needed`.
 
+Gator's own approval is never a maintainer approval. Maintainer approval is present when a verified maintainer approved the current head or the `OpenShell / Maintainer Approval` check passes; that check decides what a Gator approval counts for.
+
 ## Step 11: Approval Needed
 
 When applying `gator:approval-needed`, post a concise handoff comment:
@@ -1050,7 +1052,22 @@ When applying `gator:approval-needed`, post a concise handoff comment:
 - E2E labels and outcomes
 - Remaining action: maintainer approval
 
-Do not approve or merge unless explicitly instructed and authorized.
+With the `app` identity, approve the PR instead when a maintainer wrote it:
+the PR author is listed in `MAINTAINERS.md` on the default branch. Post the
+handoff as an approving review on the current head, using the Gator Approval
+template:
+
+```bash
+jq -n --arg head "<current-head-sha>" --rawfile body approval.md \
+  '{event: "APPROVE", commit_id: $head, body: $body}' > /tmp/approval.json
+gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input /tmp/approval.json
+```
+
+For every other PR, and for any PR with the `user` identity, post the comment
+above and do not approve. Approving a contributor's PR could lead people to
+merge it on Gator's word. The `gh` wrapper refuses an approval under `user`,
+on a stale head, on a draft, or for an author `MAINTAINERS.md` does not list.
+Never merge.
 
 When resuming an item already in `gator:approval-needed`, first check whether maintainer approval is now present. If approval is present and required checks remain green with no unresolved review feedback, move to `gator:merge-ready`. Otherwise check whether maintainer approval has been waiting for more than 48 business hours since the latest of:
 
@@ -1231,6 +1248,33 @@ Action required: <specific human action; include only when one is required>
 - Gator payload: `<payload version>`
 - Next state: `<gator:in-review|gator:watch-pipeline|gator:follow-up-needed|gator:blocked|gator:approval-needed|gator:merge-ready>`
 - Blocked reason: `<machine-readable reason; include only when blocked>`
+
+</details>
+```
+
+### Gator Approval
+
+Post as an approving review (`event: APPROVE`) with `commit_id` set to the
+current head. Do not put the head SHA in the body; `commit_id` records it.
+
+```markdown
+> **gator-agent**
+
+## Gator Approval
+
+Gator validation, review, and PR monitoring are complete for this
+maintainer-authored PR, and Gator approves it.
+
+Review: <summary>
+
+<details>
+<summary>Gator metadata</summary>
+
+- Validation: <summary>
+- Docs: <summary>
+- Checks: <summary>
+- E2E: <summary or N/A>
+- Next state: `gator:approval-needed`
 
 </details>
 ```

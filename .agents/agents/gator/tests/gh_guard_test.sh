@@ -336,4 +336,46 @@ run_review_case "does not infer review deferral from a generic blocker" \
 ## Blocked
 Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`' 20
 
+# PR approvals: only as the GitHub App, on the current head, for a PR whose
+# author MAINTAINERS.md on the default branch lists.
+approval_dir="$(mktemp -d)"
+cat > "$approval_dir/mock-gh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$APPROVAL_LOG"
+case "$*" in
+    'api repos/ai-openshell/openshell/pulls/77')
+        jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
+            '{state:"open",draft:$draft,user:{login:$author},head:{sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},base:{repo:{default_branch:"main"}}}' ;;
+    *'contents/MAINTAINERS.md?ref=main')
+        printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
+    *'pulls/77/issues'*|*'issues/77/comments'*|*'pulls/77/reviews --paginate'*) ;;
+    *) ;;
+esac
+MOCK
+chmod +x "$approval_dir/mock-gh"
+approve() {
+    local identity="$1" author="$2" commit="$3"
+    : > "$approval_dir/log"
+    jq -n --arg commit "$commit" '{event:"APPROVE",commit_id:$commit,body:"> **gator-agent**\n\n## Gator Approval"}' > "$approval_dir/review.json"
+    APPROVAL_LOG="$approval_dir/log" APPROVAL_AUTHOR="$author" OPENSHELL_AGENT_OPTION_GITHUB="$identity" \
+        OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
+        repos/ai-openshell/openshell/pulls/77/reviews --input "$approval_dir/review.json" \
+        >/dev/null 2>"$approval_dir/err"
+}
+head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; echo 'FAIL: maintainer PR approval as app' >&2; exit 1; }
+grep -q -- '--method POST repos/ai-openshell/openshell/pulls/77/reviews' "$approval_dir/log"
+for case in "user maint-one $head77" "app contributor $head77" "app helper $head77" "app maint-one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; do
+    # shellcheck disable=SC2086
+    if approve $case; then echo "FAIL: approval allowed for: $case" >&2; exit 1; fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then echo "FAIL: approval posted for: $case" >&2; exit 1; fi
+done
+if APPROVAL_DRAFT=true approve app maint-one "$head77"; then echo 'FAIL: draft PR approved' >&2; exit 1; fi
+# A comment review needs none of this.
+jq -n '{event:"COMMENT",body:"note"}' > "$approval_dir/review.json"
+APPROVAL_LOG="$approval_dir/log" OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
+    repos/ai-openshell/openshell/pulls/77/reviews --input "$approval_dir/review.json" >/dev/null
+rm -rf "$approval_dir"
+
 printf 'PASS: gh same-SHA guard tests\n'

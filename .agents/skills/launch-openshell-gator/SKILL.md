@@ -265,6 +265,10 @@ GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
 
+As the app, Gator approves maintainer-authored PRs once review and required
+checks are done; the `OpenShell / Maintainer Approval` check decides whether
+that approval counts toward merging. It never approves contributors' PRs.
+
 If the launch fails while configuring or rotating `github-gator-app` refresh,
 check that the app installation grants every permission in `agent.yaml`. After
 replacing the key, relaunch with `--reset-refresh`. App launches cover only

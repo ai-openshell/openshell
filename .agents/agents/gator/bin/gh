@@ -16,6 +16,8 @@ fi
 method="GET"
 input_file=""
 body_field=""
+event_field=""
+commit_id_field=""
 endpoint=""
 args=("$@")
 
@@ -50,9 +52,11 @@ for ((i = 1; i < ${#args[@]}; i++)); do
         -f|--field|-F|--raw-field)
             if (( i + 1 < ${#args[@]} )); then
                 field="${args[$((i + 1))]}"
-                if [[ "$field" == body=* ]]; then
-                    body_field="${field#body=}"
-                fi
+                case "$field" in
+                    body=*) body_field="${field#body=}" ;;
+                    event=*) event_field="${field#event=}" ;;
+                    commit_id=*) commit_id_field="${field#commit_id=}" ;;
+                esac
                 consume_next=true
             fi
             ;;
@@ -68,6 +72,15 @@ for ((i = 1; i < ${#args[@]}; i++)); do
             ;;
     esac
 done
+
+read_field() {
+    local name="$1" fallback="$2"
+    if [[ -n "$input_file" && -f "$input_file" ]]; then
+        jq -r --arg name "$name" '.[$name] // empty' "$input_file" 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$fallback"
+}
 
 read_body() {
     if [[ -n "$input_file" && -f "$input_file" ]]; then
@@ -217,6 +230,58 @@ guard_duplicate_gator_disposition() {
         fi
     fi
 }
+
+# Gator approves a pull request only as the GitHub App, only on the current
+# head, and only when a maintainer listed in MAINTAINERS.md on the default
+# branch wrote it. Under the user identity an approval would be the operator's
+# own maintainer approval. The merge gate decides what an approval counts for.
+guard_gator_approval() {
+    local owner="$1" repo="$2" number="$3" body="$4" commit_id="$5"
+    local pull_json author head_sha default_branch maintainers
+
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ]]; then
+        echo "openshell-agent: blocked PR approval; Gator approves only as the GitHub App" >&2
+        return 23
+    fi
+    if [[ "$body" != *"$GATOR_MARKER"* ]]; then
+        echo "openshell-agent: blocked PR approval without the gator marker" >&2
+        return 23
+    fi
+    if ! pull_json="$($REAL_GH api "repos/$owner/$repo/pulls/$number" 2>/dev/null)"; then
+        echo "openshell-agent: blocked PR approval because the PR lookup failed for $owner/$repo#$number" >&2
+        return 21
+    fi
+    head_sha="$(jq -r '.head.sha // empty' <<< "$pull_json")"
+    if [[ -z "$commit_id" || "$commit_id" != "$head_sha" ]]; then
+        echo "openshell-agent: blocked PR approval; commit_id must be the current head $head_sha" >&2
+        return 23
+    fi
+    if ! jq -e '.state == "open" and .draft == false' <<< "$pull_json" >/dev/null; then
+        echo "openshell-agent: blocked PR approval for a closed or draft PR" >&2
+        return 23
+    fi
+    author="$(jq -r '.user.login // empty' <<< "$pull_json" | tr '[:upper:]' '[:lower:]')"
+    default_branch="$(jq -r '.base.repo.default_branch // "main"' <<< "$pull_json")"
+    if ! maintainers="$($REAL_GH api -H 'Accept: application/vnd.github.raw' \
+        "repos/$owner/$repo/contents/MAINTAINERS.md?ref=$default_branch" 2>/dev/null)"; then
+        echo "openshell-agent: blocked PR approval because MAINTAINERS.md could not be read" >&2
+        return 21
+    fi
+    # Only a login linked to a GitHub profile counts, as in the merge gate.
+    if [[ -z "$author" ]] || ! grep -Eoi '\[@[A-Za-z0-9-]+\]\(https://github\.com/' <<< "$maintainers" |
+        sed -E 's/^\[@([^]]+)\].*/\1/' | tr '[:upper:]' '[:lower:]' | grep -Fxq -- "$author"; then
+        echo "openshell-agent: blocked PR approval; @$author is not listed in MAINTAINERS.md" >&2
+        return 23
+    fi
+}
+
+if [[ "${method^^}" == "POST" && "$endpoint" =~ ^repos/([^/]+)/([^/]+)/pulls/([0-9]+)/reviews$ ]]; then
+    review_event="$(read_field event "$event_field")"
+    if [[ "${review_event^^}" == APPROVE ]]; then
+        guard_gator_approval "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" \
+            "$(read_body)" "$(read_field commit_id "$commit_id_field")"
+    fi
+fi
 
 if [[ "${OPENSHELL_GATOR_ALLOW_SAME_SHA_COMMENT:-}" != "1" && "${method^^}" == "POST" ]]; then
     request_body="$(read_body)"
