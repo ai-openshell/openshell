@@ -124,4 +124,14 @@ GATOR_REPLAY_CACHE="$tmp/cache.git" "$REPLAY_DIR/run-replay" \
 jq -e '.cases[0].status == "reviewer_failed"' "$tmp/slow/summary.json" >/dev/null
 grep -q 'timed out' "$tmp/slow/cases/ok-case/reviewer.stderr"
 
+# A reviewer that ignores SIGTERM is killed after the grace period.
+started=$SECONDS
+REPLAY_KILL_GRACE_SECONDS=1 GATOR_REPLAY_CACHE="$tmp/cache.git" "$REPLAY_DIR/run-replay" \
+    --cases "$tmp/cases.jsonl" --case ok-case \
+    --reviewer-command 'trap "" TERM; sleep 60; sleep 60' --judge-command 'false' \
+    --label stubborn --out "$tmp/stubborn" --timeout 2 > /dev/null
+(( SECONDS - started < 30 ))
+jq -e '.cases[0].status == "reviewer_failed"' "$tmp/stubborn/summary.json" >/dev/null
+grep -q 'sent SIGKILL' "$tmp/stubborn/cases/ok-case/reviewer.stderr"
+
 echo "replay_test: ok"

@@ -64,7 +64,7 @@ calibration="$(awk '
 # Gator review task
 
 Review mode: \`initial\`
-Repository: NVIDIA/OpenShell
+Repository: ai-openshell/openshell
 Pull request: #$pr
 Base SHA: $base_sha
 Head SHA: $head_sha

@@ -41,12 +41,15 @@ Environment:
   GATOR_REPLAY_CACHE   Bare git cache for replayed commits
                        (default: ~/.cache/openshell-gator-replay/repo.git).
   GATOR_REPLAY_REMOTE  Remote for commits missing from the cache
-                       (default: https://github.com/NVIDIA/OpenShell.git).
+                       (default: https://github.com/ai-openshell/openshell.git).
   CODEX_MODEL, CODEX_REASONING
                        Reviewer model; defaults come from the manifest harness.
   GATOR_REPLAY_JUDGE_MODEL
                        Judge model for the default Codex judge
                        (default: the manifest harness model).
+  REPLAY_KILL_GRACE_SECONDS
+                       Seconds between SIGTERM and SIGKILL when a reviewer
+                       times out (default: 10).
 EOF
     exit 2
 }
@@ -172,7 +175,7 @@ printf '#!/bin/sh\necho "gh is disabled during Gator replay" >&2\nexit 1\n' > "$
 chmod +x "$bin/gh"
 
 cache="${GATOR_REPLAY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/openshell-gator-replay/repo.git}"
-remote="${GATOR_REPLAY_REMOTE:-https://github.com/NVIDIA/OpenShell.git}"
+remote="${GATOR_REPLAY_REMOTE:-https://github.com/ai-openshell/openshell.git}"
 if [[ ! -d "$cache" ]]; then
     mkdir -p "$(dirname "$cache")"
     git clone -q --bare "$ROOT_DIR" "$cache"

@@ -88,12 +88,23 @@ set +e
 PATH="$REPLAY_BIN:$PATH" perl -e 'setpgrp(0, 0); exec @ARGV' \
     bash -c "$REPLAY_REVIEWER_COMMAND" > reviewer.stdout 2> reviewer.stderr &
 reviewer_pid=$!
+# On timeout, send SIGTERM, then SIGKILL after a grace period so a reviewer
+# that ignores SIGTERM cannot keep the case running.
+grace="${REPLAY_KILL_GRACE_SECONDS:-10}"
 (
     deadline=$(( $(date +%s) + REPLAY_TIMEOUT_SECONDS ))
     while kill -0 "$reviewer_pid" 2>/dev/null; do
         if (( $(date +%s) >= deadline )); then
             echo "replay: reviewer timed out after ${REPLAY_TIMEOUT_SECONDS}s" >> reviewer.stderr
             kill -TERM -- "-$reviewer_pid" 2>/dev/null
+            kill_at=$(( $(date +%s) + grace ))
+            while kill -0 "$reviewer_pid" 2>/dev/null && (( $(date +%s) < kill_at )); do
+                sleep 1
+            done
+            if kill -0 "$reviewer_pid" 2>/dev/null; then
+                echo "replay: reviewer ignored SIGTERM for ${grace}s; sent SIGKILL" >> reviewer.stderr
+                kill -KILL -- "-$reviewer_pid" 2>/dev/null
+            fi
             break
         fi
         sleep 2
