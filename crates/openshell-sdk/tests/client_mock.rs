@@ -257,6 +257,7 @@ fn workload_template_proto(name: &str, workspace: &str) -> proto::SandboxWorkloa
                     memory: "512Mi".to_string(),
                     ..proto::SandboxResources::default()
                 }),
+                image_mounts: Vec::new(),
             }),
             driver_config: None,
             desired_service_level: None,

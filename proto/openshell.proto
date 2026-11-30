@@ -1298,6 +1298,9 @@ message SandboxTemplate {
   // forwards only that inner Struct to DriverSandboxTemplate.driver_config.
   // The selected driver owns nested schema validation.
   google.protobuf.Struct driver_config = 11;
+  // Read-only digest-pinned OCI image content attached for the sandbox
+  // lifetime. The effective filesystem policy must already allow access.
+  repeated openshell.datamodel.v1.ImageMount image_mounts = 12;
 }
 
 // Reusable named sandbox workload template resource.
@@ -1329,6 +1332,9 @@ message SandboxWorkloadConfig {
   map<string, string> environment = 2;
   // Portable resource requirements for sandboxes created from this workload.
   SandboxResources resources = 3;
+  // Read-only digest-pinned OCI image content attached for the sandbox
+  // lifetime. The effective filesystem policy must already allow access.
+  repeated openshell.datamodel.v1.ImageMount image_mounts = 4;
 }
 
 message SandboxResources {

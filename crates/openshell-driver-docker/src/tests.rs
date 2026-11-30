@@ -266,6 +266,29 @@ fn admission_defaults_reject_even_gpu_driver_json_but_not_public_gpu_requests() 
 }
 
 #[test]
+fn validate_rejects_first_class_image_mounts_until_supported() {
+    let mut sandbox = test_sandbox();
+    sandbox
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .image_mounts
+        .push(openshell_core::proto::datamodel::v1::ImageMount {
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+            target: "/opt/agent-tools".to_string(),
+        });
+
+    let error = DockerComputeDriver::validate_sandbox(&sandbox, &runtime_config())
+        .expect_err("Docker support remains disabled in P1");
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("does not support first-class image mounts"));
+}
+
+#[test]
 fn admission_blocks_unlabelable_bind_mount_even_when_bind_mounts_enabled() {
     let mut config = runtime_config();
     config.enable_bind_mounts = true;

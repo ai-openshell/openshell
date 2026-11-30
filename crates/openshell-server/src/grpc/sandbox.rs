@@ -1013,6 +1013,7 @@ fn sandbox_spec_from_workload_template(
         environment: workload.environment.clone(),
         template: Some(SandboxTemplate {
             image: workload.image.clone(),
+            image_mounts: workload.image_mounts.clone(),
             resources: resources.and_then(template_resource_struct),
             driver_config: spec.driver_config.clone(),
             ..SandboxTemplate::default()
@@ -1237,7 +1238,7 @@ pub(super) async fn handle_create_sandbox_template(
     let spec = sandbox_spec_from_user_workload_template(&resolved)?;
     state
         .compute
-        .validate_caller_driver_config(spec.template.as_ref())?;
+        .validate_sandbox_template_support(spec.template.as_ref())?;
 
     let labels_map = resolved.object_labels();
     let labels_json = if labels_map.as_ref().is_none_or(HashMap::is_empty) {
@@ -5671,6 +5672,7 @@ mod tests {
                         memory: "4Gi".to_string(),
                         gpu: Some(GpuResourceRequirements { count: Some(1) }),
                     }),
+                    image_mounts: Vec::new(),
                 }),
                 driver_config: None,
                 desired_service_level: None,
@@ -9268,6 +9270,55 @@ mod tests {
             ],
             &["provider_attachment_epoch"],
         );
+    }
+
+    #[test]
+    fn image_mounts_copy_from_saved_workloads_and_legacy_workloads_default_empty() {
+        let image_mount = openshell_core::proto::datamodel::v1::ImageMount {
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+            target: "/opt/agent-tools".to_string(),
+        };
+        let workload_template = SandboxWorkloadTemplate {
+            spec: Some(openshell_core::proto::SandboxWorkloadTemplateSpec {
+                workload: Some(openshell_core::proto::SandboxWorkloadConfig {
+                    image: "registry.example.com/team/devcontainer:stable".to_string(),
+                    image_mounts: vec![image_mount.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let converted = sandbox_spec_from_user_workload_template(&workload_template)
+            .expect("saved workload should convert");
+        assert_eq!(
+            converted.template.as_ref().unwrap().image_mounts,
+            vec![image_mount]
+        );
+
+        // This is the wire shape persisted before image_mounts existed.
+        let legacy_template = SandboxWorkloadTemplate {
+            spec: Some(openshell_core::proto::SandboxWorkloadTemplateSpec {
+                workload: Some(openshell_core::proto::SandboxWorkloadConfig {
+                    image: "registry.example.com/team/devcontainer:stable".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let legacy_bytes = legacy_template.encode_to_vec();
+        let legacy_decoded = SandboxWorkloadTemplate::decode(legacy_bytes.as_slice())
+            .expect("pre-image-mount stored workload should still decode");
+        let legacy_converted = sandbox_spec_from_stored_workload_template(&legacy_decoded)
+            .expect("stored legacy workload should convert");
+        assert!(legacy_converted
+            .template
+            .as_ref()
+            .unwrap()
+            .image_mounts
+            .is_empty());
     }
 
     fn assert_proto_fields_classified(

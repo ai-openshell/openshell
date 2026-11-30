@@ -28,6 +28,18 @@ message WorkspaceSelector {
 // Marker for the all-workspaces selector variant.
 message AllWorkspaces {}
 
+// Read-only OCI image content attached to a sandbox for its lifetime.
+//
+// The image reference is digest-pinned. The target is an absolute path inside
+// the sandbox. Attaching an image does not grant filesystem policy access to
+// that path; the sandbox's effective policy still controls access.
+message ImageMount {
+  // Fully-qualified OCI image reference including a SHA-256 digest.
+  string image = 1;
+  // Absolute mount path inside the sandbox.
+  string target = 2;
+}
+
 // Kubernetes-style metadata shared by all top-level OpenShell domain objects.
 //
 // This structure provides consistent metadata (identity, labels, annotations,

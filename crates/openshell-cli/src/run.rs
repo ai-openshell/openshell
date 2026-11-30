@@ -3979,6 +3979,7 @@ pub async fn sandbox_template_create(
                         image: image.unwrap_or_default().to_string(),
                         environment,
                         resources,
+                        image_mounts: Vec::new(),
                     }),
                     driver_config,
                     desired_service_level,
@@ -4213,6 +4214,22 @@ fn sandbox_template_to_json(template: &SandboxWorkloadTemplate) -> serde_json::V
     if let Some(spec) = &template.spec {
         if let Some(workload) = &spec.workload {
             obj.insert("image".to_string(), serde_json::json!(workload.image));
+            if !workload.image_mounts.is_empty() {
+                let image_mounts = workload
+                    .image_mounts
+                    .iter()
+                    .map(|mount| {
+                        serde_json::json!({
+                            "image": mount.image,
+                            "target": mount.target,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                obj.insert(
+                    "image_mounts".to_string(),
+                    serde_json::Value::Array(image_mounts),
+                );
+            }
             if !workload.environment.is_empty() {
                 obj.insert(
                     "environment".to_string(),
@@ -9897,6 +9914,33 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_template_to_json_preserves_image_mounts_in_cli_convention() {
+        let template = SandboxWorkloadTemplate {
+            spec: Some(SandboxWorkloadTemplateSpec {
+                workload: Some(SandboxWorkloadConfig {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: "registry.example.com/team/harness@sha256:0123456789abcdef"
+                            .to_string(),
+                        target: "/opt/agent-tools".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template);
+
+        assert_eq!(
+            json["image_mounts"][0]["image"],
+            "registry.example.com/team/harness@sha256:0123456789abcdef"
+        );
+        assert_eq!(json["image_mounts"][0]["target"], "/opt/agent-tools");
+        assert!(json.get("imageMounts").is_none());
+    }
+
+    #[test]
     fn sandbox_template_to_json_formats_default_gpu_like_display_output() {
         let template = SandboxWorkloadTemplate {
             spec: Some(SandboxWorkloadTemplateSpec {
@@ -9915,6 +9959,7 @@ mod tests {
         let json = super::sandbox_template_to_json(&template);
 
         assert_eq!(json["resources"]["gpu"], "default");
+        assert!(json.get("image_mounts").is_none());
     }
 
     #[test]

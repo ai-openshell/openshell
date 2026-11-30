@@ -774,6 +774,16 @@ impl PodmanComputeDriver {
         &self,
         sandbox: &'a DriverSandbox,
     ) -> Result<ValidatedPodmanSandbox<'a>, ComputeDriverError> {
+        if sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .is_some_and(|template| !template.image_mounts.is_empty())
+        {
+            return Err(ComputeDriverError::Precondition(
+                "podman compute driver does not support first-class image mounts".into(),
+            ));
+        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -3720,6 +3730,34 @@ mod tests {
         };
 
         driver.validate_sandbox_create(&sandbox).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_first_class_image_mounts_until_supported() {
+        let driver = PodmanComputeDriver::for_tests(PodmanComputeConfig::default());
+        let mut sandbox = plain_sandbox("sandbox-image-mount", "image-mount");
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .get_or_insert_with(Default::default)
+            .image_mounts
+            .push(openshell_core::proto::datamodel::v1::ImageMount {
+                image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                target: "/opt/agent-tools".to_string(),
+            });
+
+        let error = driver
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("Podman support remains disabled in P1");
+
+        assert!(matches!(
+            error,
+            ComputeDriverError::Precondition(message)
+                if message.contains("does not support first-class image mounts")
+        ));
     }
 
     #[tokio::test]

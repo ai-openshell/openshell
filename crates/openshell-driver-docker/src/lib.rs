@@ -1191,6 +1191,11 @@ impl DockerComputeDriver {
     }
 
     fn validate_sandbox_template_base(template: &DriverSandboxTemplate) -> Result<(), Status> {
+        if !template.image_mounts.is_empty() {
+            return Err(Status::failed_precondition(
+                "docker compute driver does not support first-class image mounts",
+            ));
+        }
         if template.image.trim().is_empty() {
             return Err(Status::failed_precondition(
                 "docker sandboxes require a template image",
