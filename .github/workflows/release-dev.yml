@@ -253,6 +253,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
       - name: Log in to the CI registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
 
@@ -270,12 +277,14 @@ jobs:
           set -euo pipefail
           CI_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
           for component in gateway sandbox supervisor; do
-            echo "Promoting ${CI_REGISTRY}/${component}:${SOURCE_SHA} to quay.io/ai-openshell/${component}..."
+            # The SHA tag in the CI registry can be another run's build.
+            digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
+            echo "Promoting ${CI_REGISTRY}/${component}@${digest} to quay.io/ai-openshell/${component}..."
             docker buildx imagetools create \
               --prefer-index=false \
               -t "quay.io/ai-openshell/${component}:${SOURCE_SHA}" \
               -t "quay.io/ai-openshell/${component}:dev" \
-              "${CI_REGISTRY}/${component}:${SOURCE_SHA}"
+              "${CI_REGISTRY}/${component}@${digest}"
             tasks/scripts/verify-image-sbom.sh "quay.io/ai-openshell/${component}:dev" --require-cargo
           done
 
