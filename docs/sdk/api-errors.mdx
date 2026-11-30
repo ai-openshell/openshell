@@ -29,6 +29,7 @@ Recognized gateway reasons include the following.
 | Reason | Code | Recovery |
 |---|---|---|
 | `INVALID_ARGUMENT` | `INVALID_ARGUMENT` | Correct the fields listed in `BadRequest`. |
+| `UNKNOWN_PROTOBUF_FIELD` | `INVALID_ARGUMENT` | The request uses a field or enum value the gateway does not know, usually because the client is newer than the gateway. `BadRequest` names each field as `<path>#<tag>` for an unknown or reserved field number, or `<path>` for an unrecognized enum value. `metadata.gateway_version` reports the gateway build. Upgrade the gateway or leave the newer fields unset. A rejected unary request or `ExecSandboxInteractive` start frame leaves its `request_id` unused. A rejected later stdin or resize frame ends an admitted execution, and that `request_id` follows the normal exec replay rules. |
 | `RESOURCE_VERSION_CONFLICT` | `ABORTED` | Read the resource again and construct a new conditional write. `metadata.recovery` is `REFRESH_STATE`; `current_resource_version` is included when known. |
 | `PROFILE_SOURCE_UNAVAILABLE` | `UNAVAILABLE` | Retry a profile snapshot read after at least the supplied delay. |
 | `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | The gateway could not get a database connection within 5 seconds. Retry after at least the supplied delay. |

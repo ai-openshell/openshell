@@ -19,6 +19,7 @@
 // implementation steps 2 and 3).
 #![allow(dead_code)]
 
+pub mod ingress;
 pub mod sandbox_policy;
 
 use std::collections::HashMap;

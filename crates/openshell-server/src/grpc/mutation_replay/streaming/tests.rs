@@ -718,3 +718,58 @@ async fn interactive_wire_start_is_admitted_under_its_own_method_namespace() {
     drop(output);
     server.abort();
 }
+
+fn with_unknown_field(mut message: Vec<u8>, tag: u64) -> Vec<u8> {
+    prost::encoding::encode_varint(tag << 3, &mut message);
+    prost::encoding::encode_varint(1, &mut message);
+    message
+}
+
+#[tokio::test]
+async fn interactive_start_rejected_by_ingress_leaves_request_id_unused() {
+    use crate::grpc::OpenShellService;
+    use openshell_core::proto::open_shell_server::OpenShell;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = setup("sqlite::memory:", &directory).await;
+    let req = request(&state).await;
+    let invalid = with_unknown_field(interactive_start(req.clone()).encode_to_vec(), 900);
+    let stream = crate::wire_validation::ingress::validated_request_stream::<ExecSandboxInput>(
+        "/openshell.v1.OpenShell/ExecSandboxInteractive",
+        &[invalid],
+    );
+
+    let status = OpenShellService::new(state.clone())
+        .exec_sandbox_interactive(authed_request(stream))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(reason(&status), rpc_error::UNKNOWN_PROTOBUF_FIELD);
+    assert!(
+        state
+            .store
+            .list_by_type_after(OBJECT_TYPE, None, 100)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a rejected start frame writes no admission record"
+    );
+
+    // The same request_id still admits a valid start.
+    let mut messages = register(&state, &sandbox_id(&state, &req).await);
+    let (mut client, server) = wire_client(state.clone(), None, None).await;
+    let output = exec_rpc(&mut client, req, true).await.unwrap();
+    receive_relay(&state, &mut messages).await;
+    assert_eq!(
+        state
+            .store
+            .list_by_type_after(OBJECT_TYPE, None, 100)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(output);
+    server.abort();
+}
