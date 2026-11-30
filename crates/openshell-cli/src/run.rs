@@ -115,6 +115,7 @@ pub use openshell_core::forward::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SandboxUploadPlan {
+    GitFilteredFile(PathBuf),
     GitAware {
         base_dir: PathBuf,
         files: Vec<String>,
@@ -5789,7 +5790,14 @@ fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBu
     let mut command = Command::new("git");
     scrub_git_env(&mut command);
     let output = command
-        .args(["ls-files", "-co", "--exclude-standard", "-z"])
+        .args([
+            "--literal-pathspecs",
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
         .args(pathspec.as_deref())
         .current_dir(&repo_root)
         .output()
@@ -5810,6 +5818,11 @@ fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBu
         }
         let repo_relative = Path::new(std::str::from_utf8(entry).into_diagnostic()?);
         let path = if is_file {
+            // Git can normalize the spelling on macOS. A deeper match is a
+            // stale index entry below a directory replaced by the source file.
+            if repo_relative.components().count() != relative_path.components().count() {
+                continue;
+            }
             repo_relative
                 .file_name()
                 .map(PathBuf::from)
@@ -5878,6 +5891,9 @@ fn git_filtered_upload_plan(local_path: &Path) -> Result<SandboxUploadPlan> {
         return Ok(SandboxUploadPlan::Regular);
     };
     let (base_dir, files) = git_sync_files_in_repo(&canonical_path, &repo_root)?;
+    if canonical_path.is_file() && !files.is_empty() {
+        return Ok(SandboxUploadPlan::GitFilteredFile(canonical_path));
+    }
     Ok(SandboxUploadPlan::GitAware { base_dir, files })
 }
 
@@ -9219,13 +9235,20 @@ mod tests {
         fs::write(repo.join("tracked.txt"), "tracked").expect("write tracked.txt");
         fs::write(repo.join("nested/other.txt"), "other").expect("write other.txt");
 
-        let result = git_sync_files(&repo.join("tracked.txt"));
+        let source = repo.join("tracked.txt");
+        let result = git_sync_files(&source);
         let (base_dir, files) = result.expect("git_sync_files should succeed");
         assert_eq!(
             base_dir,
             fs::canonicalize(&repo).expect("canonicalize repo path")
         );
         assert_eq!(files, vec!["tracked.txt"]);
+        assert_eq!(
+            sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
+            super::SandboxUploadPlan::GitFilteredFile(
+                fs::canonicalize(&source).expect("canonicalize upload path")
+            )
+        );
     }
 
     #[test]
