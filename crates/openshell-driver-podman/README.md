@@ -165,6 +165,12 @@ When `[openshell.gateway.otlp.agent]` is enabled, the driver sets
 agent trace relay. On Podman Machine it rewrites a loopback agent endpoint to
 the desktop host, as it does for the supervisor's trace endpoint.
 
+## Standalone mode
+
+When you start `openshell-driver-podman` directly, pass `--bind-socket PATH`
+to listen on a private Unix socket. If you used the default TCP listener for
+local development, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
+
 ## Launched mode
 
 ```text

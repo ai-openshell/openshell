@@ -4,13 +4,13 @@
 use clap::Parser;
 use miette::{IntoDiagnostic, Result};
 use std::future::Future;
-use std::net::SocketAddr;
 use std::num::{NonZeroI64, NonZeroU64};
 use std::path::PathBuf;
 use tracing::info;
 
 mod serve;
 
+use openshell_core::external_driver_socket::standalone::{ListenMode, TransportArgs};
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_core::{AppArmorProfile, ImagePullPolicy, VERSION};
@@ -28,16 +28,8 @@ struct Args {
         default_value = "{}"
     )]
     admission_config_json: openshell_core::resource_admission::DriverAdmissionConfig,
-    /// Public compute-driver Unix socket used by an external gateway.
-    #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_SOCKET")]
-    bind_socket: Option<PathBuf>,
-
-    #[arg(
-        long,
-        env = "OPENSHELL_COMPUTE_DRIVER_BIND",
-        default_value = "127.0.0.1:50061"
-    )]
-    bind_address: SocketAddr,
+    #[command(flatten)]
+    transport: TransportArgs,
 
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
@@ -219,6 +211,7 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
     let args = Args::parse();
+    let transport = args.transport.listen_mode()?;
     let _tracing = openshell_otel::install_driver_tracing(
         openshell_driver_podman::otel_tracing::TRACING,
         openshell_otel::DriverTracingConfig {
@@ -288,29 +281,31 @@ async fn main() -> Result<()> {
     .into_diagnostic()?;
 
     let service = ComputeDriverServer::new(ComputeDriverService::new(driver));
-    if let Some(socket_path) = args.bind_socket {
-        let listener = openshell_core::external_driver_socket::bind_private(&socket_path)
-            .map_err(|err| miette::miette!("{err}"))?;
-        let _cleanup =
-            openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
-        info!(socket = %socket_path.display(), "Starting Podman compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .serve_with_incoming_shutdown(
-                openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
-                shutdown_signal(),
-            )
-            .await
-            .into_diagnostic()
-    } else {
-        info!(address = %args.bind_address, "Starting Podman compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .serve_with_shutdown(args.bind_address, shutdown_signal())
-            .await
-            .into_diagnostic()
+    let server = tonic::transport::Server::builder()
+        .layer(openshell_otel::compute_driver_rpc_layer())
+        .add_service(service);
+    match transport {
+        ListenMode::Unix(socket_path) => {
+            let listener = openshell_core::external_driver_socket::bind_private(&socket_path)
+                .map_err(|err| miette::miette!("{err}"))?;
+            let _cleanup =
+                openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
+            info!(socket = %socket_path.display(), "Starting Podman compute driver");
+            server
+                .serve_with_incoming_shutdown(
+                    openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
+                    shutdown_signal(),
+                )
+                .await
+                .into_diagnostic()
+        }
+        ListenMode::Tcp(address) => {
+            tracing::warn!(%address, "Starting Podman compute driver with unauthenticated TCP");
+            server
+                .serve_with_shutdown(address, shutdown_signal())
+                .await
+                .into_diagnostic()
+        }
     }
 }
 

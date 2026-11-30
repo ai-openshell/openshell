@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Public Unix-socket transport helpers for out-of-process drivers.
+//! Listener configuration and Unix socket helpers for out-of-process drivers.
 
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -11,6 +11,104 @@ use std::task::{Context, Poll};
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio_stream::Stream;
+
+/// Command-line transport selection for standalone Podman and Kubernetes drivers.
+#[cfg(feature = "clap")]
+pub mod standalone {
+    use std::{net::SocketAddr, path::PathBuf};
+
+    #[derive(Debug, clap::Args)]
+    pub struct TransportArgs {
+        /// Private Unix socket for the gateway connection.
+        #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_SOCKET")]
+        bind_socket: Option<PathBuf>,
+
+        /// TCP listen address for local development (requires --allow-unauthenticated-tcp).
+        #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_BIND")]
+        bind_address: Option<SocketAddr>,
+
+        /// Allow unauthenticated TCP on the explicit bind address.
+        #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_ALLOW_UNAUTHENTICATED_TCP")]
+        allow_unauthenticated_tcp: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum ListenMode {
+        Unix(PathBuf),
+        Tcp(SocketAddr),
+    }
+
+    impl TransportArgs {
+        pub fn listen_mode(self) -> miette::Result<ListenMode> {
+            if let Some(path) = self.bind_socket {
+                return Ok(ListenMode::Unix(path));
+            }
+            if !self.allow_unauthenticated_tcp {
+                miette::bail!(
+                    "use --bind-socket, or pass --allow-unauthenticated-tcp with --bind-address for local development"
+                );
+            }
+            self.bind_address.map(ListenMode::Tcp).ok_or_else(|| {
+                miette::miette!("--bind-address is required with --allow-unauthenticated-tcp")
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use clap::{CommandFactory, FromArgMatches};
+
+        #[derive(Debug, clap::Parser)]
+        struct Driver {
+            #[command(flatten)]
+            transport: TransportArgs,
+        }
+
+        fn mode(args: &[&str]) -> miette::Result<ListenMode> {
+            let matches = Driver::command()
+                .mut_args(|arg| arg.env(None::<&str>))
+                .try_get_matches_from(std::iter::once("driver").chain(args.iter().copied()))
+                .unwrap();
+            Driver::from_arg_matches(&matches)
+                .unwrap()
+                .transport
+                .listen_mode()
+        }
+
+        #[test]
+        fn standalone_tcp_requires_opt_in_and_an_address() {
+            let address = "127.0.0.1:50061";
+            assert!(mode(&[]).is_err());
+            assert!(mode(&["--bind-address", address]).is_err());
+            assert!(mode(&["--allow-unauthenticated-tcp"]).is_err());
+            assert_eq!(
+                mode(&["--allow-unauthenticated-tcp", "--bind-address", address]).unwrap(),
+                ListenMode::Tcp(address.parse().unwrap())
+            );
+        }
+
+        #[test]
+        fn standalone_socket_takes_precedence_over_tcp() {
+            let path = "/tmp/driver.sock";
+            assert_eq!(
+                mode(&["--bind-socket", path]).unwrap(),
+                ListenMode::Unix(path.into())
+            );
+            assert_eq!(
+                mode(&[
+                    "--bind-socket",
+                    path,
+                    "--bind-address",
+                    "127.0.0.1:50061",
+                    "--allow-unauthenticated-tcp"
+                ])
+                .unwrap(),
+                ListenMode::Unix(path.into())
+            );
+        }
+    }
+}
 
 /// Prepare and bind a private Unix socket owned by the current effective UID.
 pub fn bind_private(path: &Path) -> Result<UnixListener, String> {

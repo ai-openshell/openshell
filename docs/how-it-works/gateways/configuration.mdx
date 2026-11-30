@@ -2278,6 +2278,12 @@ compute_driver = "kyma"
 socket_path = "/run/openshell/kyma-compute-driver.sock"
 ```
 
+When you start the Podman or Kubernetes driver as a standalone service, pass
+`--bind-socket PATH` or set `OPENSHELL_COMPUTE_DRIVER_SOCKET` to the Unix socket path.
+For local development over TCP, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
+To configure the same listener through the environment, set
+`OPENSHELL_COMPUTE_DRIVER_ALLOW_UNAUTHENTICATED_TCP=true` and `OPENSHELL_COMPUTE_DRIVER_BIND=127.0.0.1:50061`.
+
 ## Preflight package configuration {#gateway-config-preflight}
 
 Before starting a package-managed gateway, validate the selected file without

@@ -63,6 +63,12 @@ owner references, or using the configured sandbox ServiceAccount. Treat adding
 a namespace to the operator allowlist as granting this trust; the allowlist is
 not a tenant isolation boundary.
 
+## Standalone mode
+
+When you start `openshell-driver-kubernetes` directly, pass `--bind-socket PATH`
+to listen on a private Unix socket. If you used the default TCP listener for
+local development, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
+
 ## Runtime Model
 
 The gateway stores platform state and delegates sandbox workload creation to
