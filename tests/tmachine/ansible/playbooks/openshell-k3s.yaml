@@ -137,6 +137,14 @@
         mode: "0600"
         content: "{{ openshell_k3s_helm_values_overlay | default('{}') }}"
 
+    # The host provides the release manifest (`agent_sandbox_manifest`, pinned
+    # and checksummed in tests/tmachine/config.nix).
+    - name: Copy Agent Sandbox manifest
+      ansible.builtin.copy:
+        src: "{{ agent_sandbox_manifest }}"
+        dest: /var/lib/openshell/artifacts/agent-sandbox.yaml
+        mode: "0600"
+
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv:
@@ -144,7 +152,7 @@
           - kubectl
           - apply
           - --filename
-          - "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v{{ agent_sandbox_version }}/manifest.yaml"
+          - /var/lib/openshell/artifacts/agent-sandbox.yaml
 
     - name: Wait for Agent Sandbox CRD
       ansible.builtin.command:

@@ -23,10 +23,37 @@ let
     OVMF = firmwarePkgs.OVMF;
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  # Release files the K3s setup installs. The host fetches them (or substitutes
+  # them from the binary cache) and the setup copies them in, so guests don't
+  # download them from GitHub, whose release-asset redirects intermittently fail.
+  k3sVersion = "1.33.13+k3s2";
+  k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
+  k3sSetupInputs = {
+    k3s_binary = "${pkgs.fetchurl (
+      if isAarch64 then
+        {
+          url = "${k3sRelease}/k3s-arm64";
+          sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
+        }
+      else
+        {
+          url = "${k3sRelease}/k3s";
+          sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
+        }
+    )}";
+    # The install script from the same release tag (get.k3s.io serves the latest).
+    k3s_installer = "${pkgs.fetchurl {
+      url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
+      sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
+    }}";
+  };
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
-    agent_sandbox_version = "0.5.0";
+    agent_sandbox_manifest = "${pkgs.fetchurl {
+      url = "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.0/manifest.yaml";
+      sha256 = "ccfe3649de8b33f0ee0ec635e2c7b40e1c468ad9fde6aac7c7379501327d9c4c";
+    }}";
     openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
     openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "../../artifacts/images/openshell-gateway-tmachine.tar";
@@ -46,7 +73,7 @@ let
     ];
   };
   # Base environments, keyed by name: a machine and the playbooks that set up
-  # its container engine (or k3s).
+  # its container engine (or k3s), with the inputs they read.
   bases = {
     ubuntu-docker-rootful = {
       machine = "ubuntu";
@@ -68,6 +95,7 @@ let
         "ansible/playbooks/test-tools.yaml"
         "ansible/playbooks/k3s.yaml"
       ];
+      inputs = k3sSetupInputs;
     };
     fedora-podman-rootful = fedoraPodman "rootful";
     fedora-podman-rootless = fedoraPodman "rootless";
@@ -93,7 +121,8 @@ let
         inherit (parent) use_galaxy;
         playbooks = parent.playbooks ++ setup.playbooks;
         inputs =
-          (if parent ? driver then { environment_driver = parent.driver; } else { })
+          (parent.inputs or { })
+          // (if parent ? driver then { environment_driver = parent.driver; } else { })
           // (setup.inputs or { });
       };
     };
@@ -159,6 +188,7 @@ let
         inherit (base) machine;
         setup = {
           inherit (base) use_galaxy playbooks;
+          inputs = base.inputs or { };
         };
       }) bases
       ++ featureEnvironments
