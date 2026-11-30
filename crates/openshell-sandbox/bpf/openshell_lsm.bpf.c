@@ -51,6 +51,13 @@ typedef __u16 umode_t;
 #define __type(name, val) typeof(val) *name
 #define __always_inline inline __attribute__((always_inline))
 
+// The verdict of earlier programs on this hook. Kernels with BPF LSM return
+// value checks reject a program unless every return is provably in [-4095, 0],
+// and the context value is unbounded, so an earlier denial becomes -EPERM.
+static __always_inline int prior_verdict(unsigned long long raw) {
+    return (int)raw != 0 ? -EPERM : 0;
+}
+
 // Minimal CO-RE kernel struct definitions (relocated against /sys/kernel/btf/vmlinux).
 struct ns_common {
     unsigned int inum;
@@ -500,7 +507,7 @@ static __always_inline int check_dentry_access(struct dentry *dentry, int is_wri
 
 SEC("lsm/bpf")
 int openshell_lsm_bpf(unsigned long long *ctx) {
-    int ret = (int)ctx[3];
+    int ret = prior_verdict(ctx[3]);
     if (ret != 0) {
         return ret;
     }
@@ -538,7 +545,7 @@ int openshell_lsm_bpf(unsigned long long *ctx) {
 
 SEC("lsm/ptrace_access_check")
 int openshell_lsm_ptrace(unsigned long long *ctx) {
-    int ret = (int)ctx[2];
+    int ret = prior_verdict(ctx[2]);
     if (ret != 0) {
         return ret;
     }
@@ -556,7 +563,7 @@ int openshell_lsm_ptrace(unsigned long long *ctx) {
 
 SEC("lsm/perf_event_alloc")
 int openshell_lsm_perf(unsigned long long *ctx) {
-    int ret = (int)ctx[1];
+    int ret = prior_verdict(ctx[1]);
     if (ret != 0) {
         return ret;
     }
@@ -570,7 +577,7 @@ int openshell_lsm_perf(unsigned long long *ctx) {
 
 SEC("lsm/task_kill")
 int openshell_lsm_task_kill(unsigned long long *ctx) {
-    int ret = (int)ctx[4];
+    int ret = prior_verdict(ctx[4]);
     if (ret != 0) {
         return ret;
     }
@@ -588,7 +595,7 @@ int openshell_lsm_task_kill(unsigned long long *ctx) {
 
 SEC("lsm/task_setrlimit")
 int openshell_lsm_task_setrlimit(unsigned long long *ctx) {
-    int ret = (int)ctx[3];
+    int ret = prior_verdict(ctx[3]);
     if (ret != 0) {
         return ret;
     }
@@ -606,7 +613,7 @@ int openshell_lsm_task_setrlimit(unsigned long long *ctx) {
 
 SEC("lsm/socket_create")
 int openshell_lsm_socket_create(unsigned long long *ctx) {
-    int ret = (int)ctx[4];
+    int ret = prior_verdict(ctx[4]);
     if (ret != 0) {
         return ret;
     }
@@ -635,7 +642,7 @@ int openshell_lsm_socket_create(unsigned long long *ctx) {
 
 SEC("lsm/sb_remount")
 int openshell_lsm_sb_remount(unsigned long long *ctx) {
-    int ret = (int)ctx[2];
+    int ret = prior_verdict(ctx[2]);
     if (ret != 0) {
         return ret;
     }
@@ -659,7 +666,7 @@ int openshell_lsm_sb_remount(unsigned long long *ctx) {
 
 SEC("lsm/sb_umount")
 int openshell_lsm_sb_umount(unsigned long long *ctx) {
-    int ret = (int)ctx[2];
+    int ret = prior_verdict(ctx[2]);
     if (ret != 0) {
         return ret;
     }
@@ -688,7 +695,7 @@ int openshell_lsm_sb_umount(unsigned long long *ctx) {
 
 SEC("lsm/locked_down")
 int openshell_lsm_locked_down(unsigned long long *ctx) {
-    int ret = (int)ctx[1];
+    int ret = prior_verdict(ctx[1]);
     if (ret != 0) {
         return ret;
     }
@@ -706,7 +713,7 @@ int openshell_lsm_locked_down(unsigned long long *ctx) {
 
 SEC("lsm/file_open")
 int openshell_lsm_file_open(unsigned long long *ctx) {
-    int ret = (int)ctx[1];
+    int ret = prior_verdict(ctx[1]);
     if (ret != 0) {
         return ret;
     }
@@ -726,7 +733,7 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
 
 SEC("lsm/inode_create")
 int openshell_lsm_inode_create(unsigned long long *ctx) {
-    int ret = (int)ctx[3];
+    int ret = prior_verdict(ctx[3]);
     if (ret != 0) {
         return ret;
     }
@@ -736,7 +743,7 @@ int openshell_lsm_inode_create(unsigned long long *ctx) {
 
 SEC("lsm/inode_unlink")
 int openshell_lsm_inode_unlink(unsigned long long *ctx) {
-    int ret = (int)ctx[2];
+    int ret = prior_verdict(ctx[2]);
     if (ret != 0) {
         return ret;
     }
@@ -746,7 +753,7 @@ int openshell_lsm_inode_unlink(unsigned long long *ctx) {
 
 SEC("lsm/inode_rename")
 int openshell_lsm_inode_rename(unsigned long long *ctx) {
-    int ret = (int)ctx[4];
+    int ret = prior_verdict(ctx[4]);
     if (ret != 0) {
         return ret;
     }
@@ -761,7 +768,7 @@ int openshell_lsm_inode_rename(unsigned long long *ctx) {
 
 SEC("lsm/inode_setattr")
 int openshell_lsm_inode_setattr(unsigned long long *ctx) {
-    int ret = (int)ctx[3];
+    int ret = prior_verdict(ctx[3]);
     if (ret != 0) {
         return ret;
     }
@@ -771,7 +778,7 @@ int openshell_lsm_inode_setattr(unsigned long long *ctx) {
 
 SEC("lsm/sb_mount")
 int openshell_lsm_sb_mount(unsigned long long *ctx) {
-    int ret = (int)ctx[5];
+    int ret = prior_verdict(ctx[5]);
     if (ret != 0) {
         return ret;
     }
@@ -824,7 +831,7 @@ int openshell_lsm_sb_mount(unsigned long long *ctx) {
 
 SEC("lsm/bprm_check_security")
 int openshell_lsm_bprm_check(unsigned long long *ctx) {
-    int ret = (int)ctx[1];
+    int ret = prior_verdict(ctx[1]);
     if (ret != 0) {
         return ret;
     }
@@ -881,7 +888,7 @@ int openshell_lsm_bprm_check(unsigned long long *ctx) {
 
 SEC("lsm/task_alloc")
 int openshell_lsm_task_alloc(unsigned long long *ctx) {
-    int ret = (int)ctx[2];
+    int ret = prior_verdict(ctx[2]);
     if (ret != 0) {
         return ret;
     }
