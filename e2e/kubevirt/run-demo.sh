@@ -3,9 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Full acceptance run for the KubeVirt-mode Kubernetes compute driver
-# against a running kvpoc gateway (started by e2e/kubevirt/demo.sh with the
-# shared supervisor deployed; see e2e/kubevirt/README.md). Every step fails
-# the demo on error — there is no Ready-wait tolerance.
+# against a running gateway (started by e2e/kubevirt/demo.sh; see
+# e2e/kubevirt/README.md). Every step fails the demo on error — there is no
+# Ready-wait tolerance.
+#
+# This lane is manual: nothing in CI or `e2e/rust` schedules it. It needs a
+# local k3d cluster with KubeVirt and nested KVM.
 #
 #   1.  create (with demo-policy.yaml) reaching Ready
 #   2.  fence NetworkPolicy exists, and exactly one virt-launcher pod
@@ -24,20 +27,20 @@
 #
 # Requires the `openshell` CLI built at $CARGO_TARGET_DIR/release/openshell.
 # The topology is dedicated (one supervisor Pod per sandbox — the only
-# supported KubeVirt topology) and the workload is root (the only KubeVirt
-# workload class). The steps verify the supervisor Pod's UID is the
-# boundary claim, that the fence selects only that Pod, that stop/start
-# rotates it, and that delete removes it.
+# KubeVirt topology the runtime accepts) and the guest boots OpenShell's
+# capability-free boundary as an unprivileged workload. The steps verify the
+# supervisor Pod's UID is the boundary claim, that the fence selects only
+# that Pod, that stop/start rotates it, and that delete removes it.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CARGO_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}"
 OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
-SANDBOX_NAMESPACE="${OPENSHELL_KVPOC_NAMESPACE:-kvpoc-sandboxes}"
-SUPERVISOR_NAMESPACE="${OPENSHELL_KVPOC_SUPERVISOR_NAMESPACE:-openshell}"
+SANDBOX_NAMESPACE="${OPENSHELL_KUBEVIRT_NAMESPACE:-kubevirt-sandboxes}"
+SUPERVISOR_NAMESPACE="${OPENSHELL_KUBEVIRT_SUPERVISOR_NAMESPACE:-openshell}"
 DEMO_POLICY="${ROOT}/e2e/kubevirt/demo-policy.yaml"
-NAME="kvpoc-demo"
+NAME="kubevirt-demo"
 VM_SELECTOR="openshell.ai/sandbox-name=${NAME}"
 FENCE_PREFIX="openshell-kubevirt-fence-"
 
@@ -73,7 +76,7 @@ demo_exit_trap() {
 }
 trap demo_exit_trap EXIT
 
-WORKDIR="$(mktemp -d /tmp/kvpoc-demo-XXXXXX)"
+WORKDIR="$(mktemp -d /tmp/kubevirt-demo-XXXXXX)"
 
 sandbox_phase() {
     "${OPENSHELL_CLI}" sandbox get "${NAME}" 2>/dev/null | grep -a "Phase:" | head -1 \
@@ -230,16 +233,14 @@ echo "fence egress selects exactly this sandbox's supervisor Pod"
 
 step "3/10 exec inside the VM"
 exec_in_sandbox sh -c 'uname -a; id; cat /proc/1/comm' | tee ${WORKDIR}/exec.log
-grep -q "uid=0(root) gid=0(root)" ${WORKDIR}/exec.log \
-    || fail "workload does not run as root"
-echo "workload runs as root (uid 0) — the untrusted boundary relays for it"
+grep -q "uid=10001(sandbox) gid=10001(sandbox)" ${WORKDIR}/exec.log \
+    || fail "workload does not run as the guest image's unprivileged account"
+echo "workload runs as uid 10001 (capability-free boundary)"
 grep -q "^init$" ${WORKDIR}/exec.log || fail "PID 1 is not the guest init"
 
 # H2: the workspace PVC must be writable by the workload (the idmapped
-# virtiofs mount; in root mode the root workload writes through the same
-# idmap and files show as 10001 on the host side); a marker file proves it
-# and is re-read after stop/start.
-exec_in_sandbox sh -c 'echo workspace-ok > /sandbox/.kvpoc-demo-marker' \
+# virtiofs mount); a marker file proves it and is re-read after stop/start.
+exec_in_sandbox sh -c 'echo workspace-ok > /sandbox/.kubevirt-demo-marker' \
     || fail "the workload cannot write to the workspace PVC"
 echo "workspace writable by the workload (idmapped virtiofs)"
 
@@ -253,21 +254,17 @@ fi
 echo "environment clean (no BOUNDARY/PRIVATE/TOKEN/OPENSHELL_ENDPOINT vars)"
 
 step "5/10 L4 allow/deny and L7 HTTPS GET allow / POST deny"
-echo "the nftables transparent relay carries these checks (workload TCP"
-echo "is captured to the boundary relay, policy-enforced at the supervisor;"
-echo "deleting the rules restores direct egress, which the fence blocks —"
-echo "fail-closed)."
+echo "the capability-free boundary's seccomp broker intercepts workload"
+echo "connect() calls and mediates them at the supervisor, so every decision"
+echo "below is the supervisor's policy (the fence independently blocks"
+echo "direct egress)."
 exec_in_sandbox sh -c \
     'nc -z -w 10 one.one.one.one 443 && echo "L4 ALLOW: connected"' \
     | tee ${WORKDIR}/l4.log
 grep -q "L4 ALLOW: connected" ${WORKDIR}/l4.log \
     || fail "L4 connect to the allowed host was denied"
-# Data-level denial check: the transparent relay completes the TCP
-# handshake locally before the supervisor's decision, so handshake-only
-# tools (nc -z, curl --connect-timeout without a transfer) cannot see a
-# denial — the connection is accepted then reset on first read/write. A
-# data transfer must fail instead. This is not an enforcement gap: zero
-# upstream connections are made for denied destinations.
+# Data-level denial check: the broker denies the connect itself, so a data
+# transfer must fail with no upstream connection made.
 if exec_in_sandbox sh -c 'wget -q -T 8 -O /dev/null http://example.org/'; then
     fail "L4 data transfer to a non-allowed host succeeded"
 fi
@@ -287,21 +284,22 @@ grep -q "403" ${WORKDIR}/l7post.log \
 echo "L7 POST denied (HTTP 403)"
 
 step "6/10 direct egress from the guest is blocked"
-# The fail-closed test the posture requires: root deletes the relay's
-# nftables rules (restoring direct egress), and the fence still blocks
-# everything — deleting the rules only breaks the workload's own
-# connectivity. Raw DNS to the masquerade dnsmasq is blocked too (the
-# UDP redirect died with the table, and the fence admits nothing).
-exec_in_sandbox nft delete table ip openshell_relay \
-    || fail "root could not delete the relay ruleset"
-echo "relay rules deleted by root; direct egress must be fenced:"
+# The fail-closed checks the posture requires: the workload holds no
+# capability that could reconfigure in-guest networking, a direct connect to
+# a raw address is refused (broker + fence), and raw DNS to the masquerade
+# dnsmasq is refused (the fence admits no DNS).
+if exec_in_sandbox sh -c \
+    'grep "^CapEff:" /proc/self/status | grep -qv "0000000000000000"'; then
+    fail "the workload holds effective capabilities"
+fi
+echo "workload holds no effective capabilities (capability-free boundary)"
 if exec_in_sandbox sh -c 'wget -q -T 8 -O /dev/null http://1.1.1.1/'; then
-    fail "direct egress to 1.1.1.1 escaped the fence after rule deletion"
+    fail "direct egress to 1.1.1.1 was allowed"
 fi
 if exec_in_sandbox sh -c 'nslookup one.one.one.one 10.0.2.3'; then
     fail "raw DNS to the masquerade dnsmasq bypassed the fence"
 fi
-echo "direct egress and raw DNS blocked by the fence (fail-closed)"
+echo "direct egress and raw DNS blocked (fail-closed)"
 
 # N4: prove the FENCE (not only the boundary) blocks direct egress: from
 # the launcher pod's network namespace — outside the guest, with no
@@ -367,11 +365,11 @@ FENCE_UID_AFTER="$(kubectl get netpol -n "${SANDBOX_NAMESPACE}" "${FENCE}" \
 [ "${FENCE_UID_AFTER}" = "${FENCE_UID}" ] || fail "fence UID changed across stop/start"
 echo "VM uid unchanged (${VM_UID}); fence uid unchanged (${FENCE_UID})"
 # H2: the workspace marker survived the stop/start cycle.
-MARKER="$(exec_in_sandbox sh -c 'cat /sandbox/.kvpoc-demo-marker' 2>/dev/null)" \
+MARKER="$(exec_in_sandbox sh -c 'cat /sandbox/.kubevirt-demo-marker' 2>/dev/null)" \
     || fail "the workspace marker could not be read after restart"
 [ "${MARKER}" = "workspace-ok" ] \
     || fail "the workspace marker did not survive stop/start (got '${MARKER}')"
-exec_in_sandbox sh -c 'touch /sandbox/.kvpoc-demo-marker' \
+exec_in_sandbox sh -c 'touch /sandbox/.kubevirt-demo-marker' \
     || fail "the workspace is not writable after restart"
 echo "workspace data survived stop/start and stays writable"
 # A dedicated start provisions a fresh supervisor generation: a new Pod
@@ -456,7 +454,7 @@ else
     echo "removed the demo's drift entry (reconciler had not re-fenced yet)"
 fi
 kubectl label netpol -n "${SANDBOX_NAMESPACE}" "${FENCE}" \
-    kvpoc-demo-label-edit=1 --overwrite >/dev/null
+    kubevirt-demo-label-edit=1 --overwrite >/dev/null
 "${OPENSHELL_CLI}" sandbox start "${NAME}"
 wait_for_phase Ready
 echo "label-only fence edit accepted (resourceVersion moved, spec unchanged)"
@@ -496,7 +494,7 @@ echo "supervisor Pod gone after delete"
 echo "zero leftover vm/vmi/pod/svc/secret/pvc/netpol for sandbox ${SBX_ID}"
 
 echo
-echo "demo complete (dedicated supervisor topology, root workload): Ready,"
-echo "exec as root, clean environment, L4/L7 policy through the transparent"
-echo "relay, bypass blocked, stop/start, fence verification, dead-runtime"
-echo "Error, and clean teardown all verified"
+echo "demo complete (dedicated supervisor topology, capability-free guest):"
+echo "Ready, exec as the unprivileged workload, clean environment, L4/L7"
+echo "policy through the supervisor, bypass blocked, stop/start, fence"
+echo "verification, dead-runtime Error, and clean teardown all verified"
