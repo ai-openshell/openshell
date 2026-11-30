@@ -129,8 +129,15 @@ mod lifecycle_reconciliation {
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
-        let client = Client::new(service, "openshell");
-        let driver = KubernetesComputeDriver {
+        (
+            test_driver(Client::new(service, "openshell")),
+            steps,
+            Arc::default(),
+        )
+    }
+
+    fn test_driver(client: Client) -> KubernetesComputeDriver {
+        KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
@@ -139,8 +146,30 @@ mod lifecycle_reconciliation {
             network_trust_bundle: None,
             operator_allowlist: None,
             shared_supervisor: None,
-        };
-        (driver, steps, Arc::default())
+        }
+    }
+
+    /// The namespace fence as installed and labeled by the driver.
+    fn labeled_workload_fence() -> (serde_json::Value, serde_json::Value) {
+        let mut fence = workload_fence("openshell", &SandboxRuntimeNames::new("sandbox-1"), 5500);
+        for (policy, component) in [
+            (&mut fence.workload_policy, "sandbox-workload-fence"),
+            (&mut fence.supervisor_policy, "sandbox-supervisor-egress"),
+        ] {
+            policy.metadata.labels.get_or_insert_default().extend([
+                (
+                    LABEL_MANAGED_BY.to_string(),
+                    LABEL_MANAGED_BY_VALUE.to_string(),
+                ),
+                ("openshell.ai/component".to_string(), component.to_string()),
+            ]);
+            policy.metadata.uid = Some(format!("{component}-uid"));
+            policy.metadata.generation = Some(1);
+        }
+        (
+            serde_json::to_value(&fence.workload_policy).unwrap(),
+            serde_json::to_value(&fence.supervisor_policy).unwrap(),
+        )
     }
 
     fn snapshot(version: &str, phase: Option<SandboxRuntimeBootstrapPhase>) -> serde_json::Value {
@@ -238,40 +267,22 @@ mod lifecycle_reconciliation {
         )
     }
 
-    fn preparing_dependencies() -> Vec<KubeTestStep> {
-        let mut fence = workload_fence("openshell", &SandboxRuntimeNames::new("sandbox-1"), 5500);
-        for (policy, component) in [
-            (&mut fence.workload_policy, "sandbox-workload-fence"),
-            (&mut fence.supervisor_policy, "sandbox-supervisor-egress"),
-        ] {
-            policy.metadata.labels.get_or_insert_default().extend([
-                (
-                    LABEL_MANAGED_BY.to_string(),
-                    LABEL_MANAGED_BY_VALUE.to_string(),
-                ),
-                ("openshell.ai/component".to_string(), component.to_string()),
-            ]);
-            policy.metadata.uid = Some(format!("{component}-uid"));
-            policy.metadata.generation = Some(1);
-        }
+    /// Reads reconciliation makes for a restart whose bootstrap is released
+    /// but not yet complete.
+    fn released_restart_dependencies() -> Vec<KubeTestStep> {
+        let (workload_policy, supervisor_policy) = labeled_workload_fence();
         let workload = || {
             (
                 http::Method::GET,
                 "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-workloads",
-                kube_test_response(
-                    http::StatusCode::OK,
-                    serde_json::to_value(&fence.workload_policy).unwrap(),
-                ),
+                kube_test_response(http::StatusCode::OK, workload_policy.clone()),
             )
         };
         let supervisor = || {
             (
                 http::Method::GET,
                 "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-supervisors",
-                kube_test_response(
-                    http::StatusCode::OK,
-                    serde_json::to_value(&fence.supervisor_policy).unwrap(),
-                ),
+                kube_test_response(http::StatusCode::OK, supervisor_policy.clone()),
             )
         };
         vec![
@@ -333,24 +344,7 @@ mod lifecycle_reconciliation {
         version: &'static str,
         sandbox_reads: Vec<serde_json::Value>,
     ) -> (KubernetesComputeDriver, RecordedRequests) {
-        let names = SandboxRuntimeNames::new("sandbox-1");
-        let mut fence = workload_fence("openshell", &names, 5500);
-        for (policy, component) in [
-            (&mut fence.workload_policy, "sandbox-workload-fence"),
-            (&mut fence.supervisor_policy, "sandbox-supervisor-egress"),
-        ] {
-            policy.metadata.labels.get_or_insert_default().extend([
-                (
-                    LABEL_MANAGED_BY.to_string(),
-                    LABEL_MANAGED_BY_VALUE.to_string(),
-                ),
-                ("openshell.ai/component".to_string(), component.to_string()),
-            ]);
-            policy.metadata.uid = Some(format!("{component}-uid"));
-            policy.metadata.generation = Some(1);
-        }
-        let workload_policy = serde_json::to_value(&fence.workload_policy).unwrap();
-        let supervisor_policy = serde_json::to_value(&fence.supervisor_policy).unwrap();
+        let (workload_policy, supervisor_policy) = labeled_workload_fence();
         let sandboxes = format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes");
         let sandbox = format!("{sandboxes}/sandbox-cr");
         let requests = RecordedRequests::default();
@@ -419,24 +413,15 @@ mod lifecycle_reconciliation {
             });
             async move { Ok::<_, std::convert::Infallible>(kube_test_response(status, body)) }
         });
-        let client = Client::new(service, "openshell");
-        let driver = KubernetesComputeDriver {
-            client: client.clone(),
-            watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
-            lifecycle_gates: Arc::default(),
-            config: KubernetesComputeConfig::default(),
-            network_trust_bundle: None,
-            operator_allowlist: None,
-            shared_supervisor: None,
-        };
+        let driver = test_driver(Client::new(service, "openshell"));
         driver.sandbox_api_version.set(version).unwrap();
         (driver, requests)
     }
 
-    /// A stopped Sandbox that a lifecycle RPC on another replica has begun to
-    /// boot: the workload is still suspended and no generation is bound.
-    fn claimed_snapshot(version: &str, operation: &str) -> serde_json::Value {
+    /// A stopped Sandbox that a lifecycle RPC on another replica began to
+    /// boot at `started_at_ms`: the workload is still suspended and no
+    /// generation is bound.
+    fn claimed_snapshot(version: &str, operation: &str, started_at_ms: i64) -> serde_json::Value {
         let mut object = snapshot(version, Some(SandboxRuntimeBootstrapPhase::Preparing));
         object["metadata"]["resourceVersion"] = serde_json::json!("43");
         let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
@@ -447,9 +432,22 @@ mod lifecycle_reconciliation {
         );
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT.to_string(),
-            serde_json::json!(openshell_core::time::now_ms().to_string()),
+            serde_json::json!(started_at_ms.to_string()),
         );
         object
+    }
+
+    fn fresh_claim(version: &str, operation: &str) -> serde_json::Value {
+        claimed_snapshot(version, operation, openshell_core::time::now_ms())
+    }
+
+    fn requests_to(requests: &RecordedRequests, method: &http::Method, path: &str) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == method && p == path)
+            .count()
     }
 
     fn mutations(requests: &RecordedRequests) -> Vec<(http::Method, String)> {
@@ -462,18 +460,23 @@ mod lifecycle_reconciliation {
             .collect()
     }
 
-    // Issue #5781: only the lease holder reconciles, but a start may run on
-    // any replica, so the local lifecycle gate cannot exclude it. The holder
-    // refreshed the stopped Sandbox just before the restart claimed it and
-    // then read the supervisor Pod the restart had created.
+    // Only the lease holder reconciles, but a restart may run on any
+    // replica, outside the holder's lifecycle gate. The holder refreshed the
+    // stopped Sandbox just before the restart claimed it, then read the
+    // supervisor Pod the restart created under the same name.
     #[tokio::test]
     async fn reconciliation_preserves_a_supervisor_another_replica_is_restarting() {
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
             let (driver, requests) = other_replica_driver(
                 version,
-                vec![snapshot(version, None), claimed_snapshot(version, "restart")],
+                vec![snapshot(version, None), fresh_claim(version, "restart")],
             );
             driver.reconcile_sandbox_runtime_resources().await;
+            // Cleanup found the Pod and reread the Sandbox, past its refresh,
+            // before it gave up.
+            let sandbox =
+                format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
+            assert_eq!(requests_to(&requests, &http::Method::GET, &sandbox), 2, "{version}");
             assert_eq!(mutations(&requests), vec![], "{version}");
         }
     }
@@ -501,11 +504,70 @@ mod lifecycle_reconciliation {
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
             for operation in ["create", "restart"] {
                 let (driver, requests) =
-                    other_replica_driver(version, vec![claimed_snapshot(version, operation)]);
+                    other_replica_driver(version, vec![fresh_claim(version, operation)]);
                 driver.reconcile_sandbox_runtime_resources().await;
                 assert_eq!(mutations(&requests), vec![], "{version} {operation}");
             }
         }
+    }
+
+    // The same claim, abandoned past the grace period, is reaped: a stale
+    // restart is suspended and a stale create is deleted.
+    #[tokio::test]
+    async fn reconciliation_reaps_a_stale_bootstrap() {
+        let grace_ms = i64::try_from(KubernetesComputeConfig::default().runtime_bootstrap_grace_seconds).unwrap() * 1000;
+        let started_at_ms = openshell_core::time::now_ms() - grace_ms - 1000;
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            let sandbox =
+                format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
+            for (operation, method) in [
+                ("create", http::Method::DELETE),
+                ("restart", http::Method::PATCH),
+            ] {
+                let (driver, requests) = other_replica_driver(
+                    version,
+                    vec![claimed_snapshot(version, operation, started_at_ms)],
+                );
+                driver.reconcile_sandbox_runtime_resources().await;
+                assert_eq!(
+                    mutations(&requests),
+                    vec![(method, sandbox.clone())],
+                    "{version} {operation}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_deletion_does_not_wait_for_a_replacement_pod() {
+        let pod = |uid: &str| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "os-supervisor-sandbox-1", "uid": uid},
+                "spec": {"containers": []}, "status": {"phase": "Pending"}
+            })
+        };
+        let replacement = pod("replacement-uid");
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let body = match *request.method() {
+                http::Method::DELETE => {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                }
+                _ => replacement.clone(),
+            };
+            async move {
+                Ok::<_, std::convert::Infallible>(kube_test_response(http::StatusCode::OK, body))
+            }
+        });
+        let pods = Api::<Pod>::namespaced(Client::new(service, "openshell"), "openshell");
+        let original = serde_json::from_value(pod("original-uid")).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            delete_supervisor_pod_and_wait(&pods, original),
+        )
+        .await
+        .expect("a Pod with another UID ends the wait")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -524,7 +586,7 @@ mod lifecycle_reconciliation {
                     listed(version, snapshot(version, phase)),
                     refreshed(version, restarted_snapshot(version)),
                 ];
-                steps.extend(preparing_dependencies());
+                steps.extend(released_restart_dependencies());
                 let (driver, steps, _) = read_only_driver(steps);
                 driver.sandbox_api_version.set(version).unwrap();
                 driver.reconcile_sandbox_runtime_resources().await;
@@ -541,7 +603,7 @@ mod lifecycle_reconciliation {
             listed(version, snapshot(version, None)),
             refreshed(version, restarted_snapshot(version)),
         ];
-        steps.extend(preparing_dependencies());
+        steps.extend(released_restart_dependencies());
         let (driver, steps, _) = read_only_driver(steps);
         driver.sandbox_api_version.set(version).unwrap();
         let clone = driver.clone();

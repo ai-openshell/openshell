@@ -401,8 +401,9 @@ provide distributed exclusion between separate gateway or driver processes.
 In a high-availability gateway, only the lease holder reconciles, while any
 replica can serve a lifecycle RPC. The Sandbox CR coordinates the two. A
 restart marks the CR `Preparing` before it creates the supervisor Pod, and
-reconciliation leaves a fresh `Preparing` bootstrap to its request until the
-bootstrap grace period expires. Before it deletes the supervisor Pod of a
+reconciliation leaves a `Preparing` bootstrap to its request until the
+bootstrap grace period expires, then reaps it: a stale restart is suspended and
+a stale create is deleted. Before it deletes the supervisor Pod of a
 stopped sandbox, reconciliation reads the CR again and skips the deletion if the
 CR changed after its refresh.
 
