@@ -17,6 +17,7 @@
 //! consumer.
 
 mod analysis;
+pub mod composition;
 mod error;
 mod limits;
 mod token_grants;

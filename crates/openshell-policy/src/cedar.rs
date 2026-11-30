@@ -3,8 +3,9 @@
 
 //! Composition of Cedar analysis with common sandbox policy validation.
 
-use crate::{EffectiveFilesystem, PolicyViolation};
+use crate::{CedarPolicyEntry, EffectiveFilesystem, PolicyViolation};
 use openshell_core::proto::NetworkEndpoint;
+use openshell_policy_cedar_adapter::composition;
 
 pub fn validate(
     source: &str,
@@ -39,6 +40,29 @@ pub fn validate(
         });
     }
     analysis.warnings
+}
+
+fn invalid(error: impl std::fmt::Display) -> PolicyViolation {
+    PolicyViolation::InvalidCedarPolicy {
+        reason: error.to_string(),
+    }
+}
+
+fn entry(entry: composition::PolicyEntry) -> CedarPolicyEntry {
+    CedarPolicyEntry {
+        id: entry.id,
+        forbid: entry.effect == composition::PolicyEffect::Forbid,
+    }
+}
+
+pub fn policy_entries(source: &str) -> Result<Vec<CedarPolicyEntry>, PolicyViolation> {
+    composition::policy_entries(source)
+        .map(|entries| entries.into_iter().map(entry).collect())
+        .map_err(invalid)
+}
+
+pub fn compose(global: &str, local: &str) -> Result<String, PolicyViolation> {
+    composition::compose(&[global, local]).map_err(invalid)
 }
 
 pub fn effective_filesystem(source: &str) -> Result<EffectiveFilesystem, PolicyViolation> {

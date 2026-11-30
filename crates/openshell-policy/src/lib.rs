@@ -1821,6 +1821,61 @@ pub fn effective_filesystem(
     Err(PolicyViolation::CedarUnsupported)
 }
 
+/// One policy of a Cedar policy set, as composition sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CedarPolicyEntry {
+    /// The policy's `@id`, if it has one.
+    pub id: Option<String>,
+    /// Whether the policy is a `forbid`.
+    pub forbid: bool,
+}
+
+/// Lists the policies of Cedar `source`, in source order.
+///
+/// # Errors
+///
+/// Returns a violation if the source does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn cedar_policy_entries(
+    source: &str,
+) -> std::result::Result<Vec<CedarPolicyEntry>, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::policy_entries(source)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = source;
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Composes a Cedar sandbox's effective source from the gateway-wide layer
+/// and its own layer: the union of their policies.
+///
+/// With an empty gateway-wide layer the result is `local` unchanged.
+///
+/// # Errors
+///
+/// Returns a violation if a layer does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn compose_cedar_sources(
+    global: &str,
+    local: &str,
+) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::compose(global, local)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = (global, local);
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
 fn validate_sandbox_policy_with_mcp_presence(
     policy: &SandboxPolicy,
     mcp_version_presence: McpVersionPresence,

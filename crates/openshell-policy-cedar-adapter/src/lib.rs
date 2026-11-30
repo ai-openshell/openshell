@@ -10,6 +10,9 @@ use openshell_policy_cedar::CedarEngine;
 
 pub mod endpoint_status;
 
+/// Composition of gateway-wide and sandbox Cedar policies, and edits by id.
+pub use openshell_policy_cedar::composition;
+
 /// Derived values consumed by common policy validation without exposing an engine.
 pub struct PolicyAnalysis {
     pub filesystem: EffectiveFilesystem,
