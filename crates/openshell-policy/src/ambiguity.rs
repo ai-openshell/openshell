@@ -886,12 +886,24 @@ mod tests {
 
     #[test]
     fn conflicts_are_reported_in_policy_key_order() {
+        let line = |left: &str, right: &str, values: &str| {
+            format!(
+                "network policies '{left}' endpoint[0] (example.com:443) and '{right}' endpoint[0] (example.com:443) overlap on port(s) 443 with conflicting metadata: tls={values}"
+            )
+        };
+        let expected = vec![
+            line("alpha", "beta", "0 vs 1"),
+            line("beta", "gamma", "1 vs 0"),
+            line("beta", "zeta", "1 vs 0"),
+        ];
         // Each map gets its own random hasher, so build a fresh one per pass.
         for _ in 0..32 {
-            let mut zeta = endpoint("example.com", 443);
-            zeta.tls = NetworkTlsMode::Skip as i32;
             let mut policy = SandboxPolicy::default();
-            for (key, endpoint) in [("zeta", zeta), ("alpha", endpoint("example.com", 443))] {
+            for key in ["zeta", "beta", "gamma", "alpha"] {
+                let mut endpoint = endpoint("example.com", 443);
+                if key == "beta" {
+                    endpoint.tls = NetworkTlsMode::Skip as i32;
+                }
                 policy.network_policies.insert(
                     key.to_string(),
                     NetworkPolicyRule {
@@ -902,10 +914,11 @@ mod tests {
                 );
             }
 
-            let ambiguities = find_endpoint_ambiguities(&policy);
-            assert_eq!(ambiguities.len(), 1);
-            assert_eq!(ambiguities[0].left_policy, "alpha");
-            assert_eq!(ambiguities[0].right_policy, "zeta");
+            let rendered = find_endpoint_ambiguities(&policy)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(rendered, expected);
         }
     }
 
