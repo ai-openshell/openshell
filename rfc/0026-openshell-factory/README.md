@@ -247,6 +247,17 @@ An agent joins the factory in steps:
 
 The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
 
+### Candidate agents
+
+Agents the factory could add beyond the starting set. This list is open: propose additions in review.
+
+| Agent | Category | Job |
+|---|---|---|
+| Upgrade tester | Assessor | Exercise upgrades from released versions to a candidate build and file issues for regressions |
+| Red team reviewer | Reviewer | Attack a change's sandbox and policy boundaries before it merges |
+| Human notifier | Assessor | Tell the right person when work becomes `ready-for-human` |
+| Post-merge refactorer | Implementer | Simplify code a recent merge touched while keeping the same functionality |
+
 ### Metrics and telemetry
 
 Metrics influence both human behavior and agent choices.
