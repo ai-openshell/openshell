@@ -399,14 +399,15 @@ driver instance. The gate preserves concurrency across sandboxes; it does not
 provide distributed exclusion between separate gateway or driver processes.
 
 In a high-availability gateway, only the lease holder reconciles, while any
-replica can serve a lifecycle RPC. A restart marks the CR `Preparing` before it
-creates the supervisor Pod, and reconciliation respects that claim until the
-bootstrap grace period expires, then reaps it: a stale restart is suspended and
-a stale create is deleted. Before it deletes the supervisor Pod of a stopped
-sandbox, reconciliation reads the CR again and skips the deletion if the CR
-changed after its refresh. Lifecycle writes to the CR retry on resourceVersion
-conflicts without checking whether another replica started a transition, so a
-request on one replica can still overwrite a suspension started by another.
+replica can serve a lifecycle RPC. A restart claims the CR, marking it
+`Preparing`, before it creates the supervisor Pod. The claim succeeds only if
+the CR is stopped and no other transition is in progress, and reconciliation
+respects it until the bootstrap grace period expires, then reaps it: a stale
+restart is suspended and a stale create is deleted. Each later create or restart
+write to the CR checks that its claim still holds; if another replica started a
+transition such as a suspension, the request fails and rolls back. Before it
+deletes the supervisor Pod of a stopped sandbox, reconciliation reads the CR
+again and skips the deletion if the CR changed after its refresh.
 
 ## GPU Support
 

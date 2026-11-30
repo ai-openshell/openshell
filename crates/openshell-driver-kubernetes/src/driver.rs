@@ -347,6 +347,94 @@ impl SandboxRuntimeBootstrapPhase {
     }
 }
 
+/// The lifecycle request that started a bootstrap transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SandboxRuntimeBootstrapOperation {
+    Create,
+    Restart,
+    Stop,
+}
+
+impl SandboxRuntimeBootstrapOperation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Restart => "restart",
+            Self::Stop => "stop",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "create" => Some(Self::Create),
+            "restart" => Some(Self::Restart),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// A create or restart request's claim on a Sandbox's bootstrap.
+///
+/// Any gateway replica may serve the request, so its writes to the Sandbox
+/// compare the stored claim with this one and refuse to overwrite a
+/// transition another replica started, such as a suspension.
+#[derive(Clone, Copy, Debug)]
+struct SandboxRuntimeBootstrapClaim<'a> {
+    cr_uid: &'a str,
+    operation: SandboxRuntimeBootstrapOperation,
+    generation: &'a str,
+}
+
+impl SandboxRuntimeBootstrapClaim<'_> {
+    /// Fail unless `current` still carries this claim, still `Preparing`.
+    fn ensure_held(&self, current: &DynamicObject) -> Result<(), KubernetesDriverError> {
+        let held = current.metadata.uid.as_deref() == Some(self.cr_uid)
+            && sandbox_runtime_bootstrap_in_progress(current)
+            && sandbox_runtime_bootstrap_phase(current)
+                == Some(SandboxRuntimeBootstrapPhase::Preparing)
+            && sandbox_runtime_bootstrap_operation(current) == Some(self.operation)
+            && sandbox_runtime_generation(current) == Some(self.generation);
+        if held {
+            Ok(())
+        } else {
+            Err(KubernetesDriverError::Precondition(format!(
+                "sandbox {} of generation {} was superseded by another lifecycle transition",
+                self.operation.as_str(),
+                self.generation
+            )))
+        }
+    }
+
+    /// Claim a stopped Sandbox that no other transition has claimed.
+    fn begin_patch(
+        &self,
+        current: &DynamicObject,
+    ) -> Result<serde_json::Value, KubernetesDriverError> {
+        if current.metadata.uid.as_deref() != Some(self.cr_uid) {
+            return Err(KubernetesDriverError::Precondition(
+                "the Sandbox resource was replaced".to_string(),
+            ));
+        }
+        if sandbox_runtime_bootstrap_in_progress(current) || sandbox_runtime_should_run(current) {
+            return Err(KubernetesDriverError::Precondition(
+                "another lifecycle transition claimed the sandbox; retry after it completes"
+                    .to_string(),
+            ));
+        }
+        Ok(serde_json::json!({
+            "metadata": {
+                "resourceVersion": resource_version(current),
+                "annotations": sandbox_runtime_bootstrap_claim(
+                    self.operation,
+                    SandboxRuntimeBootstrapPhase::Preparing,
+                    Some(self.generation),
+                ),
+            },
+        }))
+    }
+}
+
 fn boundary_service_authority(
     namespace: &str,
     names: &SandboxRuntimeNames,
@@ -543,20 +631,30 @@ fn is_kube_resource_version_conflict(error: &KubeError) -> bool {
     matches!(error, KubeError::Api(api) if api.code == 409 && api.reason == "Conflict")
 }
 
-async fn patch_dynamic_object_with_resource_version_retry(
+fn resource_version(object: &DynamicObject) -> &str {
+    object
+        .metadata
+        .resource_version
+        .as_deref()
+        .unwrap_or_default()
+}
+
+/// Read `name` and apply the merge patch `patch_for` builds from it, retrying
+/// with a fresh read on a resourceVersion conflict. `patch_for` sees the
+/// current object each time and may refuse the write; the patch must pin the
+/// current resourceVersion for the comparison to hold.
+async fn compare_and_patch_dynamic_object(
     api: &Api<DynamicObject>,
     name: &str,
-    mut patch_for_resource_version: impl FnMut(&str) -> serde_json::Value,
+    mut patch_for: impl FnMut(&DynamicObject) -> Result<serde_json::Value, KubernetesDriverError>,
 ) -> Result<DynamicObject, KubernetesDriverError> {
     let operation = async {
         loop {
-            let current = api.get(name).await?;
-            let resource_version = current
-                .metadata
-                .resource_version
-                .as_deref()
-                .unwrap_or_default();
-            let patch = patch_for_resource_version(resource_version);
+            let current = api
+                .get(name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+            let patch = patch_for(&current)?;
             match api
                 .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
                 .await
@@ -565,7 +663,7 @@ async fn patch_dynamic_object_with_resource_version_retry(
                 Err(error) if is_kube_resource_version_conflict(&error) => {
                     tokio::task::yield_now().await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(KubernetesDriverError::from_kube(error)),
             }
         }
     };
@@ -577,7 +675,34 @@ async fn patch_dynamic_object_with_resource_version_retry(
                 KUBE_API_TIMEOUT.as_secs()
             ))
         })?
-        .map_err(KubernetesDriverError::from_kube)
+}
+
+/// Apply a patch whatever the current state of the object, retrying
+/// resourceVersion conflicts. Use [`compare_and_patch_dynamic_object`] when
+/// another writer's transition must not be overwritten.
+async fn patch_dynamic_object_with_resource_version_retry(
+    api: &Api<DynamicObject>,
+    name: &str,
+    mut patch_for_resource_version: impl FnMut(&str) -> serde_json::Value,
+) -> Result<DynamicObject, KubernetesDriverError> {
+    compare_and_patch_dynamic_object(api, name, |current| {
+        Ok(patch_for_resource_version(resource_version(current)))
+    })
+    .await
+}
+
+/// Apply a patch while `claim` still holds the Sandbox's bootstrap.
+async fn patch_claimed_sandbox(
+    api: &Api<DynamicObject>,
+    name: &str,
+    claim: SandboxRuntimeBootstrapClaim<'_>,
+    mut patch_for_resource_version: impl FnMut(&str) -> serde_json::Value,
+) -> Result<DynamicObject, KubernetesDriverError> {
+    compare_and_patch_dynamic_object(api, name, |current| {
+        claim.ensure_held(current)?;
+        Ok(patch_for_resource_version(resource_version(current)))
+    })
+    .await
 }
 
 /// Delete `pod` by UID and wait until it is gone. A Pod that has since been
@@ -587,7 +712,10 @@ async fn delete_supervisor_pod_and_wait(
     pods: &Api<Pod>,
     pod: Pod,
 ) -> Result<(), KubernetesDriverError> {
-    let name = pod.metadata.name.clone().unwrap_or_default();
+    let name =
+        pod.metadata.name.clone().ok_or_else(|| {
+            KubernetesDriverError::Message("supervisor Pod has no name".to_string())
+        })?;
     let uid = pod.metadata.uid.clone();
     let deletion_timeout = kubernetes_pod_termination_timeout(&pod);
     match pods
@@ -2732,7 +2860,7 @@ impl KubernetesComputeDriver {
         );
         add_trace_context_annotation(&mut annotations);
         annotations.extend(sandbox_runtime_bootstrap_claim(
-            "create",
+            SandboxRuntimeBootstrapOperation::Create,
             SandboxRuntimeBootstrapPhase::Preparing,
             Some(&generation),
         ));
@@ -3362,6 +3490,13 @@ impl KubernetesComputeDriver {
         let cr_uid = sandbox_cr.metadata.uid.as_deref().ok_or_else(|| {
             KubernetesDriverError::Message("created Sandbox CR has no UID".to_string())
         })?;
+        let claim = SandboxRuntimeBootstrapClaim {
+            cr_uid,
+            operation: SandboxRuntimeBootstrapOperation::Create,
+            generation: sandbox_runtime_generation(sandbox_cr).ok_or_else(|| {
+                KubernetesDriverError::Message("created Sandbox CR has no generation".to_string())
+            })?,
+        };
         let dependent_owner = sandbox_runtime_sandbox_owner_reference(
             cr_name,
             cr_uid,
@@ -3415,7 +3550,7 @@ impl KubernetesComputeDriver {
         // the workload Pod. The Pod remains unschedulable because its template
         // carries the OpenShell scheduling gate and references a Secret that
         // does not exist yet.
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+        patch_claimed_sandbox(&sandbox_api.api, cr_name, claim, |version| {
             sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
         })
         .await?;
@@ -3436,7 +3571,7 @@ impl KubernetesComputeDriver {
             cr_name,
             sandbox_api,
             &sandbox.id,
-            cr_uid,
+            claim,
             names,
             &supervisor,
             agent_uid,
@@ -3794,7 +3929,7 @@ impl KubernetesComputeDriver {
         cr_name: &str,
         sandbox_api: &AgentSandboxApi,
         sandbox_id: &str,
-        cr_uid: &str,
+        claim: SandboxRuntimeBootstrapClaim<'_>,
         names: &SandboxRuntimeNames,
         supervisor: &GenerationSupervisor,
         agent_uid: u32,
@@ -3803,6 +3938,7 @@ impl KubernetesComputeDriver {
         launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
         staged: StagedBootstrapMaterial,
     ) -> Result<(), KubernetesDriverError> {
+        let cr_uid = claim.cr_uid;
         let namespace_uid = Api::<Namespace>::all(self.client.clone())
             .get(namespace)
             .await
@@ -3883,7 +4019,7 @@ impl KubernetesComputeDriver {
             annotations[ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_GENERATION] =
                 policy.generation.to_string().into();
         }
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+        patch_claimed_sandbox(&sandbox_api.api, cr_name, claim, |version| {
             serde_json::json!({
                 "metadata": {"resourceVersion": version, "annotations": annotations.clone()}
             })
@@ -4099,7 +4235,7 @@ impl KubernetesComputeDriver {
         )
         .await
         .map_err(KubernetesDriverError::from_kube)?;
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+        patch_claimed_sandbox(&sandbox_api.api, cr_name, claim, |version| {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         })
         .await?;
@@ -4282,7 +4418,8 @@ impl KubernetesComputeDriver {
         if sandbox_runtime_bootstrap_in_progress(&object) {
             let phase = sandbox_runtime_bootstrap_phase(&object);
             if phase != Some(SandboxRuntimeBootstrapPhase::Suspending)
-                && sandbox_runtime_bootstrap_operation(&object) != Some("restart")
+                && sandbox_runtime_bootstrap_operation(&object)
+                    != Some(SandboxRuntimeBootstrapOperation::Restart)
             {
                 return Err(KubernetesDriverError::Precondition(
                     "initial sandbox bootstrap has not completed; wait for reconciliation"
@@ -4498,13 +4635,18 @@ impl KubernetesComputeDriver {
             })?;
         sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
         let image_pull_secrets = self.generation_image_pull_secret_names(&names);
+        let claim = SandboxRuntimeBootstrapClaim {
+            cr_uid,
+            operation: SandboxRuntimeBootstrapOperation::Restart,
+            generation: generation.as_str(),
+        };
         let restart = async {
             // Only the lease holder reconciles, and its lifecycle gate does
-            // not cover requests served by other replicas. Mark the Sandbox
-            // Preparing before creating the supervisor Pod so reconciliation
-            // that refreshed the stopped Sandbox cannot delete the new Pod.
-            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-                sandbox_runtime_restart_begin_patch(version, generation.as_str())
+            // not cover requests served by other replicas. Claim the Sandbox
+            // before creating the supervisor Pod so reconciliation that
+            // refreshed the stopped Sandbox cannot delete the new Pod.
+            compare_and_patch_dynamic_object(&sandbox_api.api, cr_name, |current| {
+                claim.begin_patch(current)
             })
             .await?;
             let supervisor = match &placement {
@@ -4534,9 +4676,10 @@ impl KubernetesComputeDriver {
                     route: route.clone(),
                 },
             };
-            patch_dynamic_object_with_resource_version_retry(
+            patch_claimed_sandbox(
                 &sandbox_api.api,
                 cr_name,
+                claim,
                 |version| {
                     let mut running_patch =
                         sandbox_operating_state_patch(&sandbox_api.resource.version, version, true);
@@ -4575,7 +4718,7 @@ impl KubernetesComputeDriver {
                 cr_name,
                 &sandbox_api,
                 sandbox_id,
-                cr_uid,
+                claim,
                 &names,
                 &supervisor,
                 agent_uid,
@@ -5544,7 +5687,9 @@ impl KubernetesComputeDriver {
         ) {
             return;
         }
-        if sandbox_runtime_bootstrap_operation(object) != Some("create") {
+        if sandbox_runtime_bootstrap_operation(object)
+            != Some(SandboxRuntimeBootstrapOperation::Create)
+        {
             warn!(
                 sandbox = object.metadata.name.as_deref().unwrap_or("<unknown>"),
                 "suspending stale sandbox-runtime restart bootstrap"
@@ -6130,13 +6275,15 @@ fn sandbox_runtime_bootstrap_in_progress(object: &DynamicObject) -> bool {
         .is_some_and(|value| value == "true")
 }
 
-fn sandbox_runtime_bootstrap_operation(object: &DynamicObject) -> Option<&str> {
+fn sandbox_runtime_bootstrap_operation(
+    object: &DynamicObject,
+) -> Option<SandboxRuntimeBootstrapOperation> {
     object
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION))
-        .map(String::as_str)
+        .and_then(|value| SandboxRuntimeBootstrapOperation::parse(value))
 }
 
 fn sandbox_runtime_bootstrap_is_ready_to_complete(object: &DynamicObject) -> bool {
@@ -6144,7 +6291,10 @@ fn sandbox_runtime_bootstrap_is_ready_to_complete(object: &DynamicObject) -> boo
         && sandbox_runtime_bootstrap_phase(object) == Some(SandboxRuntimeBootstrapPhase::Released)
         && matches!(
             sandbox_runtime_bootstrap_operation(object),
-            Some("create" | "restart")
+            Some(
+                SandboxRuntimeBootstrapOperation::Create
+                    | SandboxRuntimeBootstrapOperation::Restart
+            )
         )
         && sandbox_runtime_runtime_is_ready(object)
 }
@@ -7226,7 +7376,8 @@ fn sandbox_from_object_with_bootstrap_state(
 ) -> Result<(String, Sandbox), String> {
     let (name, mut sandbox) = sandbox_from_object(namespace, obj.clone())?;
     if sandbox_runtime_bootstrap_in_progress(obj) {
-        if sandbox_runtime_bootstrap_operation(obj) == Some("stop") {
+        if sandbox_runtime_bootstrap_operation(obj) == Some(SandboxRuntimeBootstrapOperation::Stop)
+        {
             mark_sandbox_runtime_stopping(&mut sandbox);
         } else {
             mark_sandbox_runtime_bootstrapping(&mut sandbox);
@@ -8865,7 +9016,7 @@ fn sandbox_operating_state_patch(
 
 /// Annotations that start a bootstrap transition and its grace period.
 fn sandbox_runtime_bootstrap_claim(
-    operation: &str,
+    operation: SandboxRuntimeBootstrapOperation,
     phase: SandboxRuntimeBootstrapPhase,
     generation: Option<&str>,
 ) -> BTreeMap<String, String> {
@@ -8880,7 +9031,7 @@ fn sandbox_runtime_bootstrap_claim(
         ),
         (
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
-            operation.to_string(),
+            operation.as_str().to_string(),
         ),
         (
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE.to_string(),
@@ -8897,8 +9048,11 @@ fn sandbox_runtime_bootstrap_claim(
 }
 
 fn sandbox_runtime_stop_begin_patch(resource_version: &str) -> serde_json::Value {
-    let mut annotations =
-        sandbox_runtime_bootstrap_claim("stop", SandboxRuntimeBootstrapPhase::Releasing, None);
+    let mut annotations = sandbox_runtime_bootstrap_claim(
+        SandboxRuntimeBootstrapOperation::Stop,
+        SandboxRuntimeBootstrapPhase::Releasing,
+        None,
+    );
     annotations.insert(
         ANNOTATION_SANDBOX_RUNTIME_READINESS.to_string(),
         "unavailable".to_string(),
@@ -8907,24 +9061,6 @@ fn sandbox_runtime_stop_begin_patch(resource_version: &str) -> serde_json::Value
         "metadata": {
             "resourceVersion": resource_version,
             "annotations": annotations,
-        },
-    })
-}
-
-/// Claim a stopped Sandbox for a restart before it creates the supervisor
-/// Pod. The Running patch adds the generation's bindings.
-fn sandbox_runtime_restart_begin_patch(
-    resource_version: &str,
-    generation: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "metadata": {
-            "resourceVersion": resource_version,
-            "annotations": sandbox_runtime_bootstrap_claim(
-                "restart",
-                SandboxRuntimeBootstrapPhase::Preparing,
-                Some(generation),
-            ),
         },
     })
 }
@@ -8938,16 +9074,19 @@ fn sandbox_runtime_suspension_patch(
     } else {
         serde_json::json!({"replicas": 0})
     };
+    let mut annotations = sandbox_runtime_bootstrap_claim(
+        SandboxRuntimeBootstrapOperation::Stop,
+        SandboxRuntimeBootstrapPhase::Suspending,
+        None,
+    );
+    annotations.insert(
+        ANNOTATION_SANDBOX_RUNTIME_READINESS.to_string(),
+        "unavailable".to_string(),
+    );
     serde_json::json!({
         "metadata": {
             "resourceVersion": resource_version,
-            "annotations": {
-                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: "true",
-                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT: openshell_core::time::now_ms().to_string(),
-                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: "stop",
-                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: SandboxRuntimeBootstrapPhase::Suspending.as_str(),
-                ANNOTATION_SANDBOX_RUNTIME_READINESS: "unavailable",
-            },
+            "annotations": annotations,
         },
         "spec": desired_state,
     })
@@ -10631,7 +10770,7 @@ mod tests {
         assert!(sandbox_runtime_bootstrap_in_progress(&object));
         assert_eq!(
             sandbox_runtime_bootstrap_operation(&object),
-            Some("restart")
+            Some(SandboxRuntimeBootstrapOperation::Restart)
         );
         let started_at = SystemTime::UNIX_EPOCH + started;
         assert!(!sandbox_runtime_bootstrap_is_stale(

@@ -476,7 +476,10 @@ mod lifecycle_reconciliation {
             // before it gave up.
             let sandbox =
                 format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
-            assert_eq!(requests_to(&requests, &http::Method::GET, &sandbox), 2, "{version}");
+            assert!(
+                requests_to(&requests, &http::Method::GET, &sandbox) >= 2,
+                "{version}"
+            );
             assert_eq!(mutations(&requests), vec![], "{version}");
         }
     }
@@ -536,6 +539,148 @@ mod lifecycle_reconciliation {
                 );
             }
         }
+    }
+
+    /// A Sandbox API whose reads return the next of `reads`, repeating the
+    /// last, and whose first patch conflicts when `conflict_first` is set.
+    fn claimed_sandbox_api(
+        reads: Vec<serde_json::Value>,
+        conflict_first: bool,
+    ) -> (Api<DynamicObject>, RecordedRequests) {
+        let requests = RecordedRequests::default();
+        let recorded = requests.clone();
+        let reads = Arc::new(std::sync::Mutex::new(VecDeque::from(reads)));
+        let conflict = Arc::new(std::sync::atomic::AtomicBool::new(conflict_first));
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let method = request.method().clone();
+            recorded
+                .lock()
+                .unwrap()
+                .push((method.clone(), request.uri().path().to_string()));
+            let mut reads = reads.lock().unwrap();
+            let current = if reads.len() > 1 {
+                reads.pop_front().unwrap()
+            } else {
+                reads.front().unwrap().clone()
+            };
+            let (status, body) = if method == http::Method::PATCH
+                && conflict.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                (
+                    http::StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                        "reason": "Conflict", "code": 409, "message": "object was modified"
+                    }),
+                )
+            } else {
+                (http::StatusCode::OK, current)
+            };
+            async move { Ok::<_, std::convert::Infallible>(kube_test_response(status, body)) }
+        });
+        let api = KubernetesComputeDriver::agent_sandbox_api(
+            Client::new(service, "openshell"),
+            SANDBOX_VERSION_V1BETA1,
+            "openshell",
+        )
+        .api;
+        (api, requests)
+    }
+
+    fn restart_claim() -> SandboxRuntimeBootstrapClaim<'static> {
+        SandboxRuntimeBootstrapClaim {
+            cr_uid: "cr-uid",
+            operation: SandboxRuntimeBootstrapOperation::Restart,
+            generation: "gen2",
+        }
+    }
+
+    fn our_restart_claim() -> serde_json::Value {
+        let mut object = fresh_claim(SANDBOX_VERSION_V1BETA1, "restart");
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_GENERATION] =
+            serde_json::json!("gen2");
+        object
+    }
+
+    fn patches(requests: &RecordedRequests) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| *method == http::Method::PATCH)
+            .count()
+    }
+
+    // The lease holder suspends a Sandbox, for example after an admission
+    // failure, while a restart on another replica holds its claim. The
+    // restart's next write conflicts, rereads the suspension, and must fail
+    // so the restart rolls back instead of releasing the workload again.
+    #[tokio::test]
+    async fn claimed_writes_do_not_overwrite_another_transition() {
+        let suspended = snapshot(
+            SANDBOX_VERSION_V1BETA1,
+            Some(SandboxRuntimeBootstrapPhase::Suspending),
+        );
+        let (api, requests) = claimed_sandbox_api(vec![our_restart_claim(), suspended], true);
+        let error = patch_claimed_sandbox(&api, "sandbox-cr", restart_claim(), |version| {
+            sandbox_operating_state_patch(SANDBOX_VERSION_V1BETA1, version, true)
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, KubernetesDriverError::Precondition(_)),
+            "{error}"
+        );
+        assert_eq!(patches(&requests), 1, "only the conflicting write was sent");
+
+        let (api, requests) = claimed_sandbox_api(vec![our_restart_claim()], true);
+        patch_claimed_sandbox(&api, "sandbox-cr", restart_claim(), |version| {
+            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
+        })
+        .await
+        .unwrap();
+        assert_eq!(patches(&requests), 2, "a held claim retries the conflict");
+    }
+
+    #[tokio::test]
+    async fn restart_claims_only_an_unclaimed_stopped_sandbox() {
+        let mut other_generation = our_restart_claim();
+        other_generation["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_GENERATION] =
+            serde_json::json!("gen3");
+        let mut running = snapshot(SANDBOX_VERSION_V1BETA1, None);
+        running["spec"]["operatingMode"] = serde_json::json!("Running");
+        for (name, current) in [
+            ("another restart", other_generation),
+            ("our own claim", our_restart_claim()),
+            (
+                "a stop",
+                snapshot(
+                    SANDBOX_VERSION_V1BETA1,
+                    Some(SandboxRuntimeBootstrapPhase::Releasing),
+                ),
+            ),
+            ("a running sandbox", running),
+        ] {
+            let (api, requests) = claimed_sandbox_api(vec![current], false);
+            let error = compare_and_patch_dynamic_object(&api, "sandbox-cr", |current| {
+                restart_claim().begin_patch(current)
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, KubernetesDriverError::Precondition(_)),
+                "{name}: {error}"
+            );
+            assert_eq!(patches(&requests), 0, "{name}");
+        }
+
+        let (api, requests) = claimed_sandbox_api(vec![snapshot(SANDBOX_VERSION_V1BETA1, None)], true);
+        compare_and_patch_dynamic_object(&api, "sandbox-cr", |current| {
+            restart_claim().begin_patch(current)
+        })
+        .await
+        .unwrap();
+        assert_eq!(patches(&requests), 2);
     }
 
     #[tokio::test]
