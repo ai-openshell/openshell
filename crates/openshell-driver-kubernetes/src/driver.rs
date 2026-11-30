@@ -2276,6 +2276,16 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        if sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .is_some_and(|template| !template.image_mounts.is_empty())
+        {
+            return Err(tonic::Status::failed_precondition(
+                "kubernetes compute driver does not support first-class image mounts",
+            ));
+        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -2645,6 +2655,16 @@ impl KubernetesComputeDriver {
         &self,
         sandbox: &Sandbox,
     ) -> Result<String, KubernetesDriverError> {
+        if sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .is_some_and(|template| !template.image_mounts.is_empty())
+        {
+            return Err(KubernetesDriverError::Precondition(
+                "kubernetes compute driver does not support first-class image mounts".into(),
+            ));
+        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -13502,6 +13522,40 @@ mod tests {
         let err = validate_gpu_request(gpu_requirements).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("gpu count must be greater than 0"));
+    }
+
+    #[tokio::test]
+    async fn validate_and_create_reject_first_class_image_mounts_until_supported() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: "registry.example.com/team/harness@sha256:0123456789abcdef".into(),
+                        target: "/opt/agent-tools".into(),
+                    }],
+                    ..SandboxTemplate::default()
+                }),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        };
+
+        let validation_error = driver
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("Kubernetes support remains disabled in P1");
+        assert_eq!(validation_error.code(), tonic::Code::FailedPrecondition);
+        assert!(validation_error.message().contains("does not support first-class image mounts"));
+
+        let create_error = Box::pin(driver.create_sandbox_inner(&sandbox))
+            .await
+            .expect_err("direct create must also reject unimplemented image mounts");
+        assert!(matches!(
+            create_error,
+            KubernetesDriverError::Precondition(message)
+                if message.contains("does not support first-class image mounts")
+        ));
     }
 
     fn template_with_pod_annotations(keys: &[&str]) -> SandboxTemplate {

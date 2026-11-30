@@ -34,7 +34,7 @@ use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    ExtensionFamily, NegotiatedExtension, gateway_metadata, has_capability, negotiate,
 };
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
@@ -115,6 +115,13 @@ fn supports_suspend_resume(capabilities: &[String]) -> bool {
     capabilities
         .iter()
         .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME)
+}
+
+fn supports_image_mounts(capabilities: &[String]) -> bool {
+    has_capability(
+        capabilities,
+        openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS,
+    )
 }
 
 use provisioning_operation::ProvisioningOperationError;
@@ -1872,6 +1879,24 @@ impl ComputeRuntime {
         )
     }
 
+    pub(crate) fn validate_sandbox_template_support(
+        &self,
+        template: Option<&SandboxTemplate>,
+    ) -> Result<(), Status> {
+        self.validate_caller_driver_config(template)?;
+        if template.is_some_and(|template| !template.image_mounts.is_empty())
+            && !supports_image_mounts(
+                &self.driver_info.negotiated_extension.supported_capabilities,
+            )
+        {
+            return Err(Status::failed_precondition(format!(
+                "compute driver '{}' does not support first-class image mounts",
+                self.driver_info.name
+            )));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn supports_sandbox_authentication(&self) -> bool {
         self.driver_info.supports_sandbox_authentication
@@ -1980,7 +2005,7 @@ impl ComputeRuntime {
         runtime_inputs: &SandboxCreateRuntimeInputs,
         await_main_process_attachment: bool,
     ) -> Result<(), Status> {
-        self.validate_caller_driver_config(
+        self.validate_sandbox_template_support(
             sandbox
                 .spec
                 .as_ref()
@@ -2145,7 +2170,7 @@ impl ComputeRuntime {
                 .as_ref()
                 .is_some_and(|auth| !auth.is_empty()),
         )?;
-        self.validate_caller_driver_config(
+        self.validate_sandbox_template_support(
             sandbox
                 .spec
                 .as_ref()
@@ -2954,7 +2979,7 @@ impl ComputeRuntime {
             )));
         }
 
-        self.validate_caller_driver_config(
+        self.validate_sandbox_template_support(
             current
                 .spec
                 .as_ref()
@@ -3147,7 +3172,7 @@ impl ComputeRuntime {
         lifecycle_guard: SandboxLifecycleGuard,
         launch_authentication: Vec<u8>,
     ) -> Result<Sandbox, Status> {
-        self.validate_caller_driver_config(
+        self.validate_sandbox_template_support(
             starting
                 .spec
                 .as_ref()
@@ -4884,7 +4909,7 @@ impl ComputeRuntime {
                 continue;
             }
 
-            if let Err(error) = self.validate_caller_driver_config(
+            if let Err(error) = self.validate_sandbox_template_support(
                 sandbox
                     .spec
                     .as_ref()
@@ -5161,7 +5186,7 @@ impl ComputeRuntime {
                         warn!(%error, "Rejected pending isolation backend selection");
                         continue;
                     }
-                    if let Err(error) = self.validate_caller_driver_config(
+                    if let Err(error) = self.validate_sandbox_template_support(
                         sandbox
                             .spec
                             .as_ref()
@@ -8071,6 +8096,7 @@ fn driver_sandbox_template_from_public(
 ) -> Result<DriverSandboxTemplate, Box<Status>> {
     Ok(DriverSandboxTemplate {
         image: template.image.clone(),
+        image_mounts: template.image_mounts.clone(),
         agent_socket_path: template.agent_socket.clone(),
         labels: template.labels.clone(),
         environment: template.environment.clone(),
@@ -11269,6 +11295,96 @@ mod tests {
                 attachment_expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unadvertised_image_mounts_fail_before_driver_create_or_validation_rpcs() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(
+            "sb-image-mount-create",
+            "image-mount-create",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(SandboxTemplate {
+                image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                    target: "/opt/agent-tools".to_string(),
+                }],
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        });
+
+        let error = runtime
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("an older driver must not receive an image-mount request");
+
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("does not support first-class image mounts"));
+        assert_eq!(driver.validate_create_calls.load(Ordering::SeqCst), 0);
+        assert!(driver
+            .validated_sandboxes
+            .lock()
+            .expect("validated sandbox observation lock poisoned")
+            .is_empty());
+
+        let error = runtime
+            .create_sandbox_with_runtime_inputs(
+                sandbox,
+                None,
+                false,
+                SandboxCreateRuntimeInputs::default(),
+            )
+            .await
+            .expect_err("an older driver must not provision an image-mount request");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unadvertised_image_mounts_fail_before_driver_start_rpc() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(
+            "sb-image-mount-start",
+            "image-mount-start",
+            SandboxPhase::Stopped,
+        );
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(SandboxTemplate {
+                image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                    target: "/opt/agent-tools".to_string(),
+                }],
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        });
+        runtime
+            .store
+            .put_if(
+                Sandbox::object_type(),
+                sandbox.object_id(),
+                sandbox.object_name(),
+                sandbox.object_workspace(),
+                &sandbox.encode_to_vec(),
+                None,
+                WriteCondition::MustCreate,
+            )
+            .await
+            .expect("persist start fixture");
+
+        let error = runtime
+            .start_sandbox("default", "image-mount-start")
+            .await
+            .expect_err("an older driver must not start an image-mount sandbox");
+
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("does not support first-class image mounts"));
+        assert_eq!(driver.start_calls.load(Ordering::SeqCst), 0);
     }
 
     async fn test_runtime_with_gateway_managed_lifecycle(
@@ -19766,16 +19882,33 @@ mod tests {
     }
 
     #[test]
-    fn driver_template_preserves_user_namespace_intent() {
+    fn driver_template_preserves_user_namespace_and_image_mount_intent() {
+        let image_mount = openshell_core::proto::datamodel::v1::ImageMount {
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+            target: "/opt/agent-tools".to_string(),
+        };
         let template = SandboxTemplate {
             user_namespaces: Some(true),
+            image_mounts: vec![image_mount.clone()],
             ..SandboxTemplate::default()
         };
         let driver_template = driver_sandbox_template_from_public(&template, "test")
             .expect("template conversion should succeed");
 
         assert_eq!(driver_template.user_namespaces, Some(true));
+        assert_eq!(driver_template.image_mounts, vec![image_mount]);
         assert!(driver_template.platform_config.is_none());
+    }
+
+    #[test]
+    fn image_mount_capability_requires_exact_advertisement() {
+        assert!(!supports_image_mounts(&[]));
+        assert!(!supports_image_mounts(&[
+            "openshell.compute.image_mounts.v2".to_string()
+        ]));
+        assert!(supports_image_mounts(&[
+            openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS.to_string()
+        ]));
     }
 
     #[tokio::test]
