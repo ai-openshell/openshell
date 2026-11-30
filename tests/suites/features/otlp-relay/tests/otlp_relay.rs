@@ -63,14 +63,14 @@ async fn agent_span_reaches_collector_with_attribution(cx: &mut Context) -> test
     let collector = Collector::from_env()?;
     let span = cx.name("span");
     let body = format!("OTLP_BODY_B64={}", encoded_request(&span));
-    let builder = cx
+    let (run, sandbox) = cx
         .cli_sandbox("otlp")
         .image(testkit::python_image())
         .args(["--env", &body, "--no-auto-providers"])
-        .command(["python3", "-c", EXPORT_SCRIPT]);
-    let name = builder.name().to_string();
-    let run = builder.run().await?.success()?;
-    let output = format!("{}{}", run.stdout, run.stderr);
+        .command(["python3", "-c", EXPORT_SCRIPT])
+        .run_sandbox()
+        .await?;
+    let output = run.success()?.output();
 
     testkit::ensure!(
         output.contains("STATUS 200"),
@@ -95,7 +95,6 @@ async fn agent_span_reaches_collector_with_attribution(cx: &mut Context) -> test
         "the collector address {host_port} appears in the sandbox environment:\n{output}"
     );
 
-    let sandbox = cx.adopt(&name).await?;
     let spans = collector
         .wait_for_spans(&[&span], Duration::from_secs(5))
         .await?;

@@ -37,14 +37,14 @@ async fn relay_is_inert_without_collector(cx: &mut Context) -> testkit::Result {
         std::env::var_os(ENDPOINT_ENV).is_none(),
         "{ENDPOINT_ENV} is set; this suite needs a gateway without an OTLP collector"
     );
-    let builder = cx
+    let (run, sandbox) = cx
         .cli_sandbox("otlpi")
         .image(testkit::python_image())
         .args(["--no-auto-providers"])
-        .command(["python3", "-c", INERT_SCRIPT]);
-    let name = builder.name().to_string();
-    let run = builder.run().await?.success()?;
-    let output = format!("{}{}", run.stdout, run.stderr);
+        .command(["python3", "-c", INERT_SCRIPT])
+        .run_sandbox()
+        .await?;
+    let output = run.success()?.output();
     testkit::ensure!(
         output.contains("ENDPOINT unset"),
         "a relay endpoint was injected while the relay is inactive:\n{output}"
@@ -54,7 +54,6 @@ async fn relay_is_inert_without_collector(cx: &mut Context) -> testkit::Result {
         "the export did not fail with a connection error:\n{output}"
     );
 
-    let sandbox = cx.adopt(&name).await?;
     let logs = sandbox
         .logs_until("that the OTLP agent trace relay is inactive", |logs| {
             logs.contains("OTLP agent trace relay inactive")
