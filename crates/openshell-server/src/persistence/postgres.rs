@@ -19,7 +19,6 @@ use crate::policy_store::{
 };
 use openshell_core::SetResourceVersion;
 use openshell_core::proto::Sandbox;
-use prost::Message;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, Postgres, QueryBuilder, Row};
@@ -2045,7 +2044,10 @@ WHERE object_type = 'sandbox' AND id = $1 AND resource_version = $4
 ",
             )
             .bind(&write.sandbox_id)
-            .bind(sandbox.encode_to_vec())
+            .bind(crate::policy_store::encode_projected_sandbox(
+                &sandbox_payload,
+                &sandbox,
+            )?)
             .bind(now_ms)
             .bind(i64::try_from(current_version).unwrap_or(i64::MAX))
             .execute(&mut *tx)

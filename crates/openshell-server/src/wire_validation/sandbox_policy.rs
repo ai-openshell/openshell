@@ -14,14 +14,12 @@
 use openshell_core::proto::{Sandbox, SandboxPolicy};
 use prost::Message;
 
-use super::{FieldIter, ScanOptions, WIRE_LEN, WireRejection, write_len_field};
+use super::{FieldIter, WIRE_LEN, WireRejection, write_len_field};
 
 /// `Sandbox.spec`.
 const SANDBOX_SPEC: u32 = 2;
 /// `SandboxSpec.policy`.
 const SPEC_POLICY: u32 = 7;
-
-const SANDBOX_POLICY: &str = "openshell.sandbox.v1.SandboxPolicy";
 
 /// Raw `Sandbox.spec.policy` bytes, or `None` when no policy is encoded.
 ///
@@ -46,14 +44,6 @@ pub fn extract_spec_policy(sandbox: &[u8]) -> Result<Option<Vec<u8>>, WireReject
         }
     }
     Ok(policy)
-}
-
-/// Validate the raw `Sandbox.spec.policy` against the compiled schema before
-/// any policy evaluation, canonicalization, or delivery uses it.
-pub fn scan_spec_policy(sandbox: &[u8]) -> Result<(), WireRejection> {
-    extract_spec_policy(sandbox)?.map_or(Ok(()), |policy| {
-        super::scan_named(SANDBOX_POLICY, &policy, ScanOptions::default())
-    })
 }
 
 /// Replace every `Sandbox.spec.policy` occurrence in `encoded` with `policy`.
@@ -92,16 +82,35 @@ pub fn encode_preserving_spec_policy(
     updated: &Sandbox,
 ) -> Result<Vec<u8>, WireRejection> {
     let encoded = updated.encode_to_vec();
+    Ok(preserve_spec_policy(original, &encoded)?.unwrap_or(encoded))
+}
+
+/// `encoded` with the stored `spec.policy` bytes of `original` spliced back,
+/// or `None` when there is nothing to preserve.
+///
+/// Splices only when both encodings carry a policy and their known fields
+/// are equal, so a removed or replaced policy is never resurrected.
+pub fn preserve_spec_policy(
+    original: &[u8],
+    encoded: &[u8],
+) -> Result<Option<Vec<u8>>, WireRejection> {
     let Some(stored) = extract_spec_policy(original)? else {
-        return Ok(encoded);
+        return Ok(None);
     };
-    let stored_known = SandboxPolicy::decode(stored.as_slice())
-        .map_err(|_| WireRejection::Malformed("stored sandbox policy does not decode"))?;
-    let updated_policy = updated.spec.as_ref().and_then(|spec| spec.policy.as_ref());
-    if updated_policy != Some(&stored_known) {
-        return Ok(encoded);
+    let Some(updated) = extract_spec_policy(encoded)? else {
+        return Ok(None);
+    };
+    if stored == updated {
+        return Ok(None);
     }
-    splice_spec_policy(&encoded, Some(&stored))
+    let decode = |bytes: &[u8]| {
+        SandboxPolicy::decode(bytes)
+            .map_err(|_| WireRejection::Malformed("sandbox policy does not decode"))
+    };
+    if decode(&stored)? != decode(&updated)? {
+        return Ok(None);
+    }
+    splice_spec_policy(encoded, Some(&stored)).map(Some)
 }
 
 fn rewrite_spec(spec: &[u8], policy: Option<&[u8]>) -> Result<Vec<u8>, WireRejection> {
@@ -137,7 +146,7 @@ fn require_len(wire_type: u8) -> Result<(), WireRejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire_validation::{ViolationKind, write_varint};
+    use crate::wire_validation::write_varint;
     use openshell_core::proto::NetworkPolicyRule;
     use openshell_core::proto::SandboxSpec;
     use openshell_core::proto::datamodel::v1::ObjectMeta;
@@ -295,21 +304,20 @@ mod tests {
     }
 
     #[test]
-    fn scan_spec_policy_reports_unknown_policy_fields() {
+    fn preserve_never_resurrects_a_removed_policy() {
         let policy = policy_with_rule("github");
-        assert_eq!(
-            scan_spec_policy(&sandbox(Some(policy.clone())).encode_to_vec()),
-            Ok(())
-        );
-
         let newer_policy = with_unknown(policy.encode_to_vec(), 900, 1);
         let stored = encode_with_raw_policy(&sandbox(Some(policy)), &newer_policy);
-        let Err(WireRejection::Violations { violations, .. }) = scan_spec_policy(&stored) else {
-            panic!("expected a violation");
-        };
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].kind, ViolationKind::UnknownField { tag: 900 });
-        assert_eq!(violations[0].field(), "#900");
+        let mut updated = Sandbox::decode(stored.as_slice()).unwrap();
+        updated.spec.as_mut().unwrap().policy = None;
+        assert_eq!(
+            preserve_spec_policy(&stored, &updated.encode_to_vec()).unwrap(),
+            None
+        );
+        assert_eq!(
+            preserve_spec_policy(&sandbox(None).encode_to_vec(), &stored).unwrap(),
+            None
+        );
     }
 
     #[test]

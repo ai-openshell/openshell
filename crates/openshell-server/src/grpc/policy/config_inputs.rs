@@ -68,6 +68,14 @@ pub async fn load_sandbox_config_inputs(
                 .map_err(|e| Status::internal(format!("fetch policy history failed: {e}")))
         },
     )?;
+    // Without history or a global override, the spec policy is the source.
+    if latest_policy.is_none()
+        && !global_settings
+            .settings
+            .contains_key(super::POLICY_SETTING_KEY)
+    {
+        super::require_known_spec_policy(store, &sandbox).await?;
+    }
     Ok(SandboxConfigInputs {
         sandbox,
         catalog,

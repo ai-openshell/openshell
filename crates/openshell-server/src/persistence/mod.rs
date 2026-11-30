@@ -59,6 +59,10 @@ pub enum PersistenceError {
     Migration(String),
     #[error("decode error: {0}")]
     Decode(String),
+    /// A stored policy-bearing payload uses protobuf fields or enum values
+    /// this build does not know (RFC 0027). Decoding it would drop them.
+    #[error("stored payload uses unknown fields: {0}")]
+    UnknownFields(String),
     #[error("encode error: {0}")]
     Encode(String),
     #[error("pagination error: {0}")]
@@ -341,10 +345,28 @@ fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
+    require_known_policy_fields(T::object_type(), &payload)?;
     let mut message = T::decode(payload.as_slice())
         .map_err(|e| PersistenceError::Decode(format!("protobuf decode error: {e}")))?;
     message.set_resource_version(record.resource_version);
     Ok(message)
+}
+
+/// Refuse a stored payload whose policy restrictions this build would drop.
+///
+/// Only object types whose generic decode reaches policy restrictions are
+/// scanned here; policy revisions, drafts, and sandbox spec policies are
+/// checked where policy is loaded.
+fn require_known_policy_fields(object_type: &str, payload: &[u8]) -> PersistenceResult<()> {
+    if object_type != <crate::storage_proto::StoredProviderProfile as ObjectType>::object_type() {
+        return Ok(());
+    }
+    match crate::wire_validation::stored::scan_stored_provider_profile(payload) {
+        Ok(()) | Err(crate::wire_validation::WireRejection::Malformed(_)) => Ok(()),
+        Err(rejection) => Err(PersistenceError::UnknownFields(format!(
+            "provider profile endpoints: {rejection}"
+        ))),
+    }
 }
 
 /// Dispatch a method call to the underlying store implementation.
@@ -645,6 +667,19 @@ impl Store {
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
+        let expected_version = match condition {
+            WriteCondition::MustCreate => None,
+            WriteCondition::MatchResourceVersion(version) => Some(Some(version)),
+            WriteCondition::Unconditional => Some(None),
+        };
+        let payload = match expected_version {
+            Some(expected_version) => {
+                self.preserve_sandbox_spec_policy(object_type, id, payload, expected_version)
+                    .await?
+            }
+            None => std::borrow::Cow::Borrowed(payload),
+        };
+        let payload = payload.as_ref();
         store_dispatch_traced!(self.put_if(
             object_type,
             id,
@@ -654,6 +689,42 @@ impl Store {
             labels,
             condition
         ))
+    }
+
+    /// Keep the stored `Sandbox.spec.policy` bytes on a sandbox update that did
+    /// not change the policy this build understands (RFC 0027).
+    ///
+    /// A sandbox written by a newer gateway may carry policy restrictions this
+    /// build decodes away. Without this, an unrelated update such as a status
+    /// or label change would erase them from storage. The splice applies only
+    /// when the stored row is the version being replaced; any doubt leaves
+    /// `payload` unchanged.
+    async fn preserve_sandbox_spec_policy<'a>(
+        &self,
+        object_type: &str,
+        id: &str,
+        payload: &'a [u8],
+        expected_version: Option<u64>,
+    ) -> PersistenceResult<std::borrow::Cow<'a, [u8]>> {
+        use std::borrow::Cow;
+        if object_type != <openshell_core::proto::Sandbox as ObjectType>::object_type() {
+            return Ok(Cow::Borrowed(payload));
+        }
+        let Some(stored) = self.get(object_type, id).await? else {
+            return Ok(Cow::Borrowed(payload));
+        };
+        if expected_version.is_some_and(|version| version != stored.resource_version) {
+            return Ok(Cow::Borrowed(payload));
+        }
+        let Ok(stored) = legacy_time_wire::migrate(object_type, &stored.payload) else {
+            return Ok(Cow::Borrowed(payload));
+        };
+        Ok(
+            match crate::wire_validation::sandbox_policy::preserve_spec_policy(&stored, payload) {
+                Ok(Some(spliced)) => Cow::Owned(spliced),
+                Ok(None) | Err(_) => Cow::Borrowed(payload),
+            },
+        )
     }
 
     /// Create an object that is safe to lose in a crash.
@@ -731,6 +802,29 @@ impl Store {
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
+        let mut preserved: Option<Vec<AtomicWrite>> = None;
+        for (index, write) in writes.iter().enumerate() {
+            let AtomicWrite::Update {
+                object_type,
+                id,
+                payload,
+                expected_version,
+                ..
+            } = write
+            else {
+                continue;
+            };
+            if let std::borrow::Cow::Owned(spliced) = self
+                .preserve_sandbox_spec_policy(object_type, id, payload, Some(*expected_version))
+                .await?
+            {
+                let owned = preserved.get_or_insert_with(|| writes.to_vec());
+                if let AtomicWrite::Update { payload, .. } = &mut owned[index] {
+                    *payload = spliced;
+                }
+            }
+        }
+        let writes = preserved.as_deref().unwrap_or(writes);
         store_dispatch_traced!(self.write_atomically(writes))
     }
 
@@ -752,6 +846,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        let payload = self
+            .preserve_sandbox_spec_policy(object_type, id, payload, None)
+            .await?;
+        let payload = payload.as_ref();
         store_dispatch_traced!(self.put_scoped(
             object_type,
             id,
@@ -1709,6 +1807,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        let payload = self
+            .preserve_sandbox_spec_policy(object_type, id, payload, None)
+            .await?;
+        let payload = payload.as_ref();
         store_dispatch_traced!(self.put(object_type, id, name, workspace, payload, labels))
     }
 

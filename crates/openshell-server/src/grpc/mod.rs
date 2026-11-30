@@ -123,6 +123,9 @@ pub fn persistence_error_to_status(
             format!("{operation} failed: the database is unavailable; retry the request"),
             std::time::Duration::from_secs(1),
         ),
+        error @ PersistenceError::UnknownFields(_) => {
+            Status::failed_precondition(format!("{operation} failed: {error}"))
+        }
         other => Status::internal(format!("{operation} failed: {other}")),
     }
 }

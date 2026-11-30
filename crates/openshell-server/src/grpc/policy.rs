@@ -2002,6 +2002,9 @@ async fn current_effective_policy_from_records(
             .await
             .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?
     };
+    if global_policy.is_none() && latest_policy.is_none() {
+        require_known_spec_policy(state.store.as_ref(), sandbox).await?;
+    }
     effective_policy_from_captured_inputs(
         catalog,
         records,
@@ -2436,6 +2439,7 @@ pub(super) async fn current_base_policy_for_sandbox(
         let (policy, _) = canonical_policy_record_identity(&record)?;
         return Ok(policy);
     }
+    require_known_spec_policy(store, sandbox).await?;
     sandbox
         .spec
         .as_ref()
@@ -3013,6 +3017,7 @@ async fn build_sandbox_config_snapshot_with_sources(
             match spec.policy.clone() {
                 None => (None, 0, String::new(), PolicySource::Sandbox),
                 Some(spec_policy) => {
+                    require_known_spec_policy(state.store.as_ref(), sandbox).await?;
                     let spec_policy = validate_and_canonicalize_stored_policy(
                         spec_policy,
                         STORED_POLICY_SOURCE_SPEC,
@@ -3236,6 +3241,7 @@ pub async fn initialize_policy_history(
     {
         return Ok(false);
     }
+    require_known_spec_policy(store, sandbox).await?;
     let policy =
         validate_and_canonicalize_stored_policy(policy.clone(), STORED_POLICY_SOURCE_SPEC)?;
     store
@@ -4662,6 +4668,8 @@ async fn handle_update_config_inner(
         .map_err(|error| {
             super::persistence_error_to_status(error, "acquire policy mutation lock")
         })?;
+    // Merges build on, and replacements compare against, the spec baseline.
+    require_known_spec_policy(state.store.as_ref(), &sandbox).await?;
     if has_merge_ops {
         let global_settings = load_global_settings(state.store.as_ref()).await?;
         if global_settings.settings.contains_key(POLICY_SETTING_KEY) {
@@ -7082,6 +7090,40 @@ pub(super) async fn handle_get_draft_history(
 // Policy helper functions
 // ---------------------------------------------------------------------------
 
+/// Refuse a sandbox spec policy whose stored bytes carry restrictions this
+/// build would drop (RFC 0027).
+///
+/// The decoded `Sandbox` has already lost unknown fields, so read the raw
+/// row. Call before evaluating, canonicalizing, comparing, or delivering a
+/// spec policy.
+pub async fn require_known_spec_policy(store: &Store, sandbox: &Sandbox) -> Result<(), Status> {
+    if sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.policy.as_ref())
+        .is_none()
+    {
+        return Ok(());
+    }
+    let Some(record) = store
+        .get(Sandbox::object_type(), sandbox.object_id())
+        .await
+        .map_err(|error| super::persistence_error_to_status(error, "fetch sandbox"))?
+    else {
+        return Ok(());
+    };
+    let payload =
+        crate::persistence::migrate_legacy_time_fields(Sandbox::object_type(), &record.payload)
+            .map_err(|error| Status::internal(format!("decode sandbox failed: {error}")))?;
+    match crate::wire_validation::sandbox_policy::extract_spec_policy(&payload) {
+        Ok(Some(policy)) => crate::wire_validation::stored::require_known_stored_policy(
+            &policy,
+            crate::wire_validation::stored::StoredPolicySource::Spec,
+        ),
+        Ok(None) | Err(_) => Ok(()),
+    }
+}
+
 /// Rebuilds a policy revision's identity from its checked canonical payload.
 ///
 /// `PolicyRecord::policy_hash` is persisted metadata and cannot prove what the
@@ -7090,6 +7132,10 @@ pub(super) async fn handle_get_draft_history(
 fn canonical_policy_record_identity(
     record: &PolicyRecord,
 ) -> Result<(ProtoSandboxPolicy, String), Status> {
+    crate::wire_validation::stored::require_known_stored_policy(
+        record.policy_payload.as_slice(),
+        crate::wire_validation::stored::StoredPolicySource::History,
+    )?;
     let decoded = decode_stored_policy(record.policy_payload.as_slice())
         .map_err(|error| Status::internal(format!("decode policy revision failed: {error}")))?;
     let policy = validate_and_canonicalize_stored_policy(decoded, STORED_POLICY_SOURCE_HISTORY)?;
@@ -8375,6 +8421,10 @@ fn decode_policy_from_global_settings(
 
     let raw = hex::decode(encoded)
         .map_err(|e| Status::internal(format!("global policy decode failed: {e}")))?;
+    crate::wire_validation::stored::require_known_stored_policy(
+        raw.as_slice(),
+        crate::wire_validation::stored::StoredPolicySource::Global,
+    )?;
     let policy = decode_stored_policy(raw.as_slice())
         .map_err(|e| Status::internal(format!("global policy protobuf decode failed: {e}")))?;
     validate_and_canonicalize_stored_policy(policy, STORED_POLICY_SOURCE_GLOBAL).map(Some)

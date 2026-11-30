@@ -15,12 +15,9 @@
 //! their caller-authored keys are map keys, so only the wrapper tags are
 //! checked.
 
-// Ingress and persistence callers land in follow-up changes (RFC 0027
-// implementation steps 2 and 3).
-#![allow(dead_code)]
-
 pub mod ingress;
 pub mod sandbox_policy;
+pub mod stored;
 
 use std::collections::HashMap;
 use std::fmt;

@@ -137,7 +137,7 @@ impl ProviderProfileSource for UserProviderProfileSource {
                 .get_message_by_name::<StoredProviderProfile>(namespace, id)
                 .await
                 .map_err(|error| {
-                    Status::internal(format!("fetch provider profile failed: {error}"))
+                    crate::grpc::persistence_error_to_status(error, "fetch provider profile")
                 })?
             {
                 let version = stored_profile_resource_version(&stored);
@@ -170,7 +170,7 @@ impl ProviderProfileSource for UserProviderProfileSource {
             .collect_messages(ObjectListQuery::Workspace(""))
             .await
             .map_err(|e| {
-                Status::internal(format!("list platform provider profiles failed: {e}"))
+                crate::grpc::persistence_error_to_status(e, "list platform provider profiles")
             })?;
         for stored in platform_stored {
             let resource_version = stored_profile_resource_version(&stored);
@@ -191,7 +191,7 @@ impl ProviderProfileSource for UserProviderProfileSource {
                 .collect_messages(ObjectListQuery::Workspace(workspace))
                 .await
                 .map_err(|e| {
-                    Status::internal(format!("list workspace provider profiles failed: {e}"))
+                    crate::grpc::persistence_error_to_status(e, "list workspace provider profiles")
                 })?;
             for stored in ws_stored {
                 let resource_version = stored_profile_resource_version(&stored);

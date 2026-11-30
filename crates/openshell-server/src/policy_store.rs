@@ -135,6 +135,20 @@ pub fn project_policy_revision_onto_sandbox(
     Ok((sandbox, changed))
 }
 
+/// Encode a sandbox produced by [`project_policy_revision_onto_sandbox`],
+/// keeping the stored `spec.policy` bytes when the projection left the policy
+/// this build understands unchanged (RFC 0027).
+pub fn encode_projected_sandbox(
+    stored_payload: &[u8],
+    sandbox: &Sandbox,
+) -> PersistenceResult<Vec<u8>> {
+    let stored = crate::persistence::migrate_legacy_time_fields("sandbox", stored_payload)?;
+    Ok(
+        crate::wire_validation::sandbox_policy::encode_preserving_spec_policy(&stored, sandbox)
+            .unwrap_or_else(|_| sandbox.encode_to_vec()),
+    )
+}
+
 pub trait PolicyStoreExt {
     /// Insert version-one policy history when the sandbox still has no policy
     /// revisions. Existing history and apply status are left untouched.
@@ -676,6 +690,16 @@ pub fn draft_chunk_record_from_parts(
     created_at_ms: i64,
     updated_at_ms: i64,
 ) -> PersistenceResult<DraftChunkRecord> {
+    // Scan policy fields before prost drops unknown restrictions and the
+    // proposed rule is re-encoded (RFC 0027).
+    match crate::wire_validation::stored::scan_draft_chunk_payload(payload) {
+        Ok(()) | Err(crate::wire_validation::WireRejection::Malformed(_)) => {}
+        Err(rejection) => {
+            return Err(PersistenceError::UnknownFields(format!(
+                "draft chunk {id}: {rejection}"
+            )));
+        }
+    }
     let wrapper = DraftChunkPayload::decode(payload)
         .map_err(|e| PersistenceError::Decode(format!("decode draft chunk wrapper failed: {e}")))?;
     let proposed_rule = wrapper
@@ -718,6 +742,56 @@ mod tests {
         ConfigurationAdmissionState as Admission, SandboxConfigurationAdmission, SandboxSpec,
         SandboxStatus,
     };
+
+    #[test]
+    fn draft_chunks_with_unknown_policy_fields_fail_to_decode() {
+        use crate::storage_proto::DraftChunkPayload;
+
+        let payload = DraftChunkPayload {
+            rule_name: "github".to_string(),
+            proposed_rule: Some(NetworkPolicyRule {
+                name: "github".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let parts = |payload: &[u8]| {
+            draft_chunk_record_from_parts(
+                "chunk".to_string(),
+                "sandbox".to_string(),
+                "pending".to_string(),
+                1,
+                payload,
+                1,
+                1,
+            )
+        };
+        assert!(parts(&payload).is_ok());
+
+        // A newer gateway's restriction on the proposed rule (tag 2).
+        let mut rule = NetworkPolicyRule {
+            name: "github".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut rule);
+        prost::encoding::encode_varint(1, &mut rule);
+        let mut restricted = payload;
+        prost::encoding::encode_key(
+            2,
+            prost::encoding::WireType::LengthDelimited,
+            &mut restricted,
+        );
+        prost::encoding::encode_varint(rule.len() as u64, &mut restricted);
+        restricted.extend_from_slice(&rule);
+
+        let error = parts(&restricted).unwrap_err();
+        assert!(
+            matches!(error, PersistenceError::UnknownFields(_)),
+            "{error}"
+        );
+    }
 
     #[test]
     fn static_projection_requires_durable_evidence_of_no_previous_activation() {
