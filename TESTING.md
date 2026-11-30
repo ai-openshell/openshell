@@ -52,6 +52,18 @@ mise run test:rust     # cargo test --workspace
 
 Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
 
+### TCP ports in tests
+
+Let test servers bind port `0` and keep the resulting listener alive. Binding a
+temporary listener, reading its port, and dropping it lets a parallel test claim
+the port before the test uses it.
+
+For a generic connection failure, use destination `127.0.0.1:0`: port zero cannot
+host a TCP listener. The error kind differs by OS, so do not assert a specific
+refusal error. For handshake or acquisition timeouts, keep a listener bound and
+never serve its connections. When a separate process must bind a selected port,
+retry only bind collisions with a fresh port and a bounded attempt count.
+
 ### PostgreSQL-backed tests
 
 Tests that need a real PostgreSQL server, such as advisory-lock concurrency
@@ -290,8 +302,8 @@ suite, with a name that says what the suite tests.
 `tests/suites/features/keycloak-provider-refresh` is the example to copy.
 
 1. Add a crate under `tests/suites/features/<name>` that depends on
-   `openshell-testkit`, and add it to `members` in
-   `tests/suites/features/Cargo.toml`.
+   `openshell-testkit`. The workspace picks up every directory under
+   `tests/suites/features`, so the crate needs no `members` entry.
 2. Write the tests in `tests/*.rs` as `#[testkit::test]` functions and use
    [testkit's harness](tests/testkit/README.md#unsupported-tests) so the suite
    can skip unsupported tests per environment.
@@ -731,6 +743,13 @@ the host's outbound address when it arrived on loopback from a host-network
 supervisor. The address must be one the supervisor lets an IP literal reach.
 Rootless Podman's is link-local and always blocked, so CI runs the suite on
 Docker rootful, Podman rootful, and the `k3s` and `k3s-ha` installers.
+
+The `policy-dns-ipv6` feature suite (`tests/suites/features/policy-dns-ipv6`)
+checks that policy DNS answers AAAA queries with a synthetic address that
+reaches only the policy endpoint's server. CI runs it on `ubuntu-k3s-ipv6`, an
+IPv6-only cluster where sandboxes have no IPv4 route, so the default
+`policy_dns_ipv6_egress = "auto"` turns on. The K3s installers set
+`server.hostGatewayIP` to the node's IPv6 address there.
 
 The `connect-ssh-supervision` feature suite
 (`tests/suites/features/connect-ssh-supervision`) checks how `sandbox connect`

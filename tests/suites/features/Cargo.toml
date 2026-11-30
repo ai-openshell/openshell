@@ -3,4 +3,5 @@
 
 [workspace]
 resolver = "2"
-members = ["cdi", "connect-ssh-supervision", "docker-updates", "driver-config", "host-gateway", "keycloak-provider-refresh", "kubernetes-updates", "oci-image", "ocsf", "resource-limits", "routable-host-ip", "transparent-tcp"]
+members = ["*"]
+exclude = ["target"]
