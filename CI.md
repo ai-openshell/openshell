@@ -8,13 +8,53 @@ For local test commands see [TESTING.md](TESTING.md). For PR conventions see [CO
 
 PR CI runs on standard GitHub-hosted runners. `Branch Checks` and `Helm Lint` trigger on `pull_request` and `merge_group`. Workflow runs from outside contributors wait for a maintainer to approve them in the Actions tab.
 
+CI implements the testing layers defined in `TESTING.md` through separate
+workflow families:
+
+| Testing responsibility | Current CI implementation |
+|---|---|
+| Static, build, unit, component, and SDK checks | `Branch Checks` across Linux x86_64, Linux ARM64, and macOS ARM64, with additional language-specific jobs |
+| Runtime and cross-component validation | Label-selected `Branch E2E Checks` for Docker, Podman, Kubernetes, VM, GPU, MCP, Python, and managed or standalone drivers |
+| Nix and `tmachine` validation | Release Dev builds exact-revision artifacts and test archives, then runs CLI conformance in disposable Ubuntu/Docker and Fedora/Podman guests |
+| Windows compatibility | Opt-in Windows MSVC x64 and ARM64 jobs; main and manual runs also build release binaries |
+| Integrated revision validation | Required statuses on merge-group SHAs before `main` advances |
+| Published artifact validation | Release workflows and post-publish release canaries |
+| Security analysis | Required dependency and deployment gates plus informational reports described below |
+
+This is not yet the full target state. The project is migrating integration and
+Linux installation testing from `mise` tasks and workflow-local shell harnesses
+to Nix-built artifacts and `tmachine` wherever the runner can represent the
+environment. Today that path is limited to release conformance. `TESTING.md`
+defines the desired gates, matrices, migration phases, and deferred decisions.
+This document should describe a migration step as complete only after the
+workflow enforces it.
+
+### Current tmachine implementation
+
+`.github/workflows/conformance.yml` is the first implementation of this model.
+It downloads exact-revision binaries and OCI image artifacts, uses
+`nix run .#build-artifacts-test-archives` to package the test suite, and fans out
+`nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. The
+workflow caches prepared disks, while `tmachine` gives each test a fresh writable
+overlay. Release Dev currently calls the reusable workflow for these pairs:
+
+| Scenario | Testsuite |
+|---|---|
+| `ubuntu-docker-rootful` | `conformance` |
+| `fedora-podman-rootful` | `conformance` |
+| `fedora-podman-rootless` | `conformance` |
+
+This workflow currently runs from Release Dev. It is not a required pull-request
+or merge-queue gate. Branch E2E, GPU, Kubernetes, VM, Windows, and release-canary
+workflows continue to provide the coverage that has not migrated to tmachine.
+
+The desired merge matrix, release-validation model, and migration sequence are
+defined in [TESTING.md](TESTING.md). They describe target behavior and do not
+become current CI behavior until the corresponding workflows implement them.
+
 `pull_request` runs from forks get a read-only token and no secrets, so they cannot post statuses. `Required CI Gates` runs from the base repository (`pull_request_target` and `workflow_run`), never checks out PR code, and posts the required `OpenShell / ...` statuses on the PR head SHA. E2E suites are opt-in because they are more expensive.
 
 Merge queue validation is a second integration gate for `main`. After a PR has passed the required PR-head statuses, a maintainer adds it to the merge queue. GitHub creates a temporary merge-group branch that combines the latest `main`, the queued PR, and any earlier queued PRs. The same required `OpenShell / ...` status contexts are then published against the merge-group SHA before GitHub merges it.
-
-### TypeScript SDK freeze
-
-The TypeScript SDK moved to [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript), and the `TypeScript SDK Freeze` job rejects changes to `sdk/typescript/` other than the `@nvidia/openshell-sdk` re-export stub.
 
 ### Monitoring dashboards
 
@@ -97,8 +137,11 @@ capable host and the [Windows runtime tests](https://github.com/ai-openshell/ope
 
 ### Advisory compatibility review
 
-`Codex Compatibility Review` runs in Branch Checks and alongside tagged release
-qualification. Branch checks compare the prospective merge tree with its target,
+`Codex Compatibility Review` and its PR comments are temporarily skipped in
+Branch Checks for all branches pending fixes. Both Codex review jobs in release
+qualification are also skipped. The review behavior described below applies
+when those jobs are enabled.
+Branch checks compare the prospective merge tree with its target,
 using workflow-revision review tooling and the target's tag-derived train policy.
 Release qualification reviews the cumulative diff from the previous reachable
 stable release to the exact candidate commit, using the same tag-derived
@@ -287,13 +330,13 @@ scanners upload results directly:
   warn-only mode. A preflight turns an unavailable GitHub Dependency Graph into
   a warning, so the workflow remains neutral until the repository feature is
   available.
-- `CodeQL` analyzes product Rust code, examples, and the Python and
-  TypeScript SDKs. Rust `cfg(test)` blocks, Rust integration-test targets, and
+- `CodeQL` analyzes product Rust code, examples, and the Python
+  SDK. Rust `cfg(test)` blocks, Rust integration-test targets, and
   E2E test code are excluded. It runs nightly on `main`, remains manually
   dispatchable for diagnostics, uploads results to Code Scanning, and retains
   workflow artifacts.
-- `Codex Security Release Qualification` runs as an advisory job during
-  prerelease qualification. Each scan reviews the cumulative
+- `Codex Security Release Qualification` is temporarily skipped during
+  prerelease qualification pending fixes. When enabled, each scan reviews the cumulative
   stable-to-candidate diff. It calls
   `https://inference-api.nvidia.com/v1` with
   `openai/openai/gpt-6.1-sol` at high reasoning effort. The
@@ -327,8 +370,8 @@ nix develop --command zizmor --offline --persona=regular --min-severity=high --n
 
 `Security Scan` (`.github/workflows/security-scan.yml`) calls CodeQL, Trivy,
 Cargo Deny, and Workflow Security Reports (Actionlint/Zizmor) in parallel for a
-release tag. Codex Security runs separately as an advisory prerelease
-qualification job. Run the parent manually from
+release tag. The separate advisory Codex Security prerelease
+qualification job is temporarily skipped pending fixes. Run the parent manually from
 Actions or call it from another workflow. All applicable children analyze the
 candidate snapshot. Cargo Deny runs in the CI container.
 
@@ -410,7 +453,7 @@ qualification. Failed checks fail the parent workflow and retain evidence in Act
 Each qualification attempt writes its result to the Actions run summary and
 uploads `qualification-summary.json` as a 90-day workflow artifact. The qualification
 workflow attempts to publish passing and failing summaries to
-`ghcr.io/nvidia/openshell/qualification:<version>-run-<run-id>-attempt-<run-attempt>`.
+`ghcr.io/ai-openshell/openshell/qualification:<version>-run-<run-id>-attempt-<run-attempt>`.
 The summary contains qualification results and policy coverage only; artifact
 identity belongs in the release manifest. The run ID and attempt distinguish
 reruns without overwriting earlier evidence.
@@ -718,7 +761,7 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | `.github/workflows/review-readiness.yml` | Labels newly opened accepted-work PRs using the shared read-only acceptance library, including drafts; routes matching reviewers when a PR is ready and classified. |
 | `.github/workflows/workflow-security.yml` | Runs informational Actionlint and High-severity Zizmor reports on GitHub-hosted runners. |
 | `.github/workflows/dependency-review.yml` | Reports dependency changes when GitHub Dependency Graph is available; otherwise publishes a neutral warning. |
-| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python and TypeScript SDKs and retains SARIF artifacts. |
+| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python SDK and retains SARIF artifacts. |
 | `.github/workflows/codex-security.yml` | Advisory scan during prerelease qualification; scans the stable-to-candidate diff and publishes train-scoped SARIF on `main`. |
 | `.github/workflows/codex-compatibility.yml` | Reviews branch and cumulative tagged-release compatibility with Codex and retains advisory findings, PR acknowledgements, and coverage; it does not gate merging or publication. |
 | `.github/workflows/trivy-changes.yml` | Blocks pull requests and merge groups that introduce new High or Critical Helm or Dockerfile misconfigurations. |
@@ -741,10 +784,9 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-build.yml` | Shared version computation, binary and image builds, and package builds. Validates that the tag matches the caller's release kind. |
 | `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases, and call the npm publisher. The Python SDK is released from [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), so no GitHub Release carries a wheel. |
 | `.github/workflows/release-notes.yml` | Shared prompt-driven release notes generation through Inference Hub, used by prerelease previews, notes-only previews, and stable releases. Stable releases reuse the promoted prerelease's preview when available. |
-| `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, and feature integration, Docker and VM E2E, protobuf compatibility, and advisory compatibility review. |
+| `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, and feature integration, Docker and VM E2E, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
 | `.github/workflows/snap-package.yml` | Builds snap and component artifacts for Release Dev, Release, and Pre-release without Store credentials or publication. |
 | `.github/workflows/snap-publish.yml` | Uploads existing snap and component artifacts directly to a Store channel without rebuilding. Automatic publishing to `latest/edge`, `latest/beta`, and `latest/stable` is disabled pending migration to the upcoming packages repository under `ai-openshell`. Uploads queue per channel and architecture, so tagged beta and stable jobs recheck repository tags after earlier publication finishes and before updating their floating channels. Manual dispatch uploads the `snap-linux-*` artifacts from `artifact-run-id`. |
-| `.github/workflows/sdk-typescript-publish.yml` | Publishes the deprecated `@nvidia/openshell-sdk` stub to GitHub Packages. Manual dispatch only: run it for a stable tag after ai-openshell/sdk-typescript publishes the matching `@ai-openshell/sdk` release. |
 | `.github/workflows/release-canary.yml` | Smoke-tests published dev artifacts in the `macos`, `ubuntu-deb`, `ubuntu-snap-system-docker`, `fedora`, and `kubernetes` (kind + Helm) jobs. Each job reaches its gateway and creates, exercises, and deletes a sandbox. The `ubuntu-snap-system-docker` job verifies a compatible system Docker lifecycle, while `ubuntu-snap-docker-preflight` tests fail-fast behavior when Docker is absent or supplied by the Docker snap. The positive snap lane also runs a local policy containment check with the packaged prover. It runs automatically after `Release Dev` succeeds and supports manual dispatch (`gh workflow run release-canary.yml --ref <branch>`). See the `test-release-canary` skill for the playbook and local kind reproduction. |
 
 ## Required status contexts

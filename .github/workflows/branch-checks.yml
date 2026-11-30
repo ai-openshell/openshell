@@ -37,6 +37,8 @@ jobs:
 
   compatibility-review:
     name: Compatibility Review (advisory)
+    # Temporarily disabled until the review is fixed.
+    if: ${{ success() && false }}
     permissions:
       contents: read
       pull-requests: read
@@ -55,10 +57,11 @@ jobs:
   compatibility-comment:
     name: Comment on detected breaking changes
     needs: compatibility-review
+    # Temporarily disabled with the compatibility review.
     if: >-
       ${{ !cancelled() && github.event_name == 'pull_request'
           && needs.compatibility-review.outputs.has_findings == 'true'
-          && needs.compatibility-review.outputs.report_artifact != '' }}
+          && needs.compatibility-review.outputs.report_artifact != '' && false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -555,9 +558,8 @@ jobs:
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker
+          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-podman
 
   rust-gateway-extended-features:
     name: Rust gateway extended features
@@ -579,9 +581,7 @@ jobs:
       - name: Verify extended gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-vm
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-mxc
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker,compute-driver-vm
 
   python:
     name: Python (${{ matrix.runner }})
@@ -628,8 +628,12 @@ jobs:
       - name: Test release qualification summary
         run: mise run test:qualification-summary
 
-      - name: Test accepted-work library, review-readiness, and issue labeling
-        run: "mise run test:accepted-work ::: test:review-readiness ::: test:label-issue"
+      - name: Test review readiness and stale closure provenance
+        run: "mise run test:review-readiness ::: test:stale-closure"
+
+      - name: Test labeling agent
+        run: mise run test:labeling-agent
+
   e2e-rust-freeze:
     name: Rust E2E Freeze
     if: github.event_name == 'pull_request'
@@ -681,9 +685,13 @@ jobs:
       - name: Reject changes to the Python SDK
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # Compare against the PR head, not the checked-out merge commit: the
+          # recorded base SHA can lag main, and diffing the merge commit would
+          # then report main's own changes as the PR's.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only --diff-filter=d "${BASE_SHA}...HEAD" -- \
+          changed=$(git diff --name-only --diff-filter=d "${BASE_SHA}...${HEAD_SHA}" -- \
             python \
             tasks/scripts/generate_python_proto.py)
           if [ -z "$changed" ]; then
@@ -712,40 +720,6 @@ jobs:
 
       - name: Lint
         run: mise run markdown:lint
-
-  typescript-sdk-freeze:
-    name: TypeScript SDK Freeze
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Reject changes to the TypeScript SDK
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          # The package is a stub that re-exports @ai-openshell/sdk. Its files stay
-          # editable so the stub and its moved notice can be maintained.
-          changed=$(git diff --no-renames --name-only --diff-filter=d "${BASE_SHA}...HEAD" -- sdk/typescript \
-            ':(exclude)sdk/typescript/package.json' \
-            ':(exclude)sdk/typescript/README.md' \
-            ':(exclude)sdk/typescript/index.js' \
-            ':(exclude)sdk/typescript/index.d.ts' \
-            ':(exclude)sdk/typescript/raw.js' \
-            ':(exclude)sdk/typescript/raw.d.ts')
-          if [ -z "$changed" ]; then
-            echo "No added or changed TypeScript SDK files."
-            exit 0
-          fi
-          echo "::error title=TypeScript SDK moved::Open TypeScript SDK changes at https://github.com/ai-openshell/sdk-typescript. Drop sdk/typescript changes from this PR. Core proto changes need no TypeScript bindings here; sdk-typescript generates them from core releases."
-          echo "Changed TypeScript SDK files:"
-          echo "$changed"
-          exit 1
 
   install-script:
     name: install.sh
