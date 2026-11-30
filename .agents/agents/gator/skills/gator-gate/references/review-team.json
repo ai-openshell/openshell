@@ -34,6 +34,14 @@
       ]
     },
     {
+      "id": "review-compatibility",
+      "prefix": "CMP",
+      "modes": [
+        "initial",
+        "follow_up"
+      ]
+    },
+    {
       "id": "review-networking",
       "prefix": "NET",
       "modes": [

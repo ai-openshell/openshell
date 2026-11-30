@@ -31,9 +31,7 @@ Check:
    verify it, and list every user-visible behavior change the diff makes
    that the description omits or contradicts, including changes stated only
    in docs or architecture notes inside the diff.
-8. **Automated compatibility review.** When the task includes findings from
-   the compatibility review for this head, verify each one against the code.
-   Report the ones that hold, with full evidence.
 
-Leave concurrency, security boundaries, and networking protocol rules to the
-other members unless the defect is Critical.
+Leave concurrency, security boundaries, networking protocol rules, and breaking
+changes to existing public interfaces to the other members unless the defect
+is Critical.

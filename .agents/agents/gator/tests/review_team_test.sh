@@ -95,7 +95,7 @@ calls() { sort "$FAKE_CALLS" | tr '\n' ' '; }
 # from focused members skips the merge and returns the generalist output.
 ledger initial
 FAKE_FINDINGS="principal-engineer-reviewer" run_team initial plain.diff
-[[ "$(calls)" == "principal-engineer-reviewer review-contracts " ]]
+[[ "$(calls)" == "principal-engineer-reviewer review-compatibility review-contracts " ]]
 jq -e '.findings[0].id == "principal-engineer-reviewer-01"' "$tmp/out.json" >/dev/null
 grep -q 'tokens used' "$tmp/stderr"
 
@@ -109,9 +109,15 @@ run_team initial net-content.diff
 REVIEW_TEAM_WORKDIR="$tmp/work" run_team initial net-path.diff
 grep -q '# Networking review checklist' "$tmp/work/review-networking.prompt.md"
 grep -q 'provisional finding ID prefix `NET`' "$tmp/work/review-networking.prompt.md"
+grep -q 'provisional finding ID prefix `CMP`' "$tmp/work/review-compatibility.prompt.md"
 if grep -q 'Networking review checklist' "$tmp/work/review-contracts.prompt.md"; then exit 1; fi
 
-# critical_only drops the contracts member.
+# Follow-up reviews keep the contracts and compatibility members.
+ledger follow_up
+run_team follow_up plain.diff
+[[ "$(calls)" == "principal-engineer-reviewer review-compatibility review-contracts " ]]
+
+# critical_only drops the contracts and compatibility members.
 ledger critical_only
 run_team critical_only plain.diff
 [[ "$(calls)" == "principal-engineer-reviewer " ]]

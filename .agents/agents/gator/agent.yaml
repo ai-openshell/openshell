@@ -108,6 +108,9 @@ subagents:
   - id: review-contracts
     source: agent://prompts/review-contracts.md
     destination: subagents/review-contracts.md
+  - id: review-compatibility
+    source: agent://prompts/review-compatibility.md
+    destination: subagents/review-compatibility.md
   - id: review-networking
     source: agent://prompts/review-networking.md
     destination: subagents/review-networking.md
