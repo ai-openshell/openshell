@@ -1870,10 +1870,15 @@ impl ComputeRuntime {
     pub(crate) fn validate_sandbox_template_support(
         &self,
         template: Option<&SandboxTemplate>,
+        workspace: &str,
     ) -> Result<(), Status> {
         if let Some(template) = template {
-            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let mounts =
+                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.admission
+                .resource_admission
+                .admit_image_mounts(workspace, &mounts)?;
         }
         self.validate_caller_driver_config(template)?;
         if template.is_some_and(|template| !template.image_mounts.is_empty())
@@ -2000,6 +2005,7 @@ impl ComputeRuntime {
                 .spec
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
+            sandbox.object_workspace(),
         )?;
         let mut driver_sandbox = self.driver_sandbox_for_launch(sandbox)?;
         if let Some(spec) = driver_sandbox.spec.as_mut() {
@@ -2165,6 +2171,7 @@ impl ComputeRuntime {
                 .spec
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
+            sandbox.object_workspace(),
         )?;
         let sandbox_id = sandbox.object_id().to_string();
         let mut sandbox = sandbox;
@@ -2978,6 +2985,7 @@ impl ComputeRuntime {
                 .spec
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
+            current.object_workspace(),
         )?;
 
         let mut attempts = 0;
@@ -3171,6 +3179,7 @@ impl ComputeRuntime {
                 .spec
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
+            starting.object_workspace(),
         )?;
         let expected_runtime_identity = sandbox_compute_runtime_identity(&previous);
         // One owned operation covers both calls. A NotFound response alone
@@ -4939,6 +4948,7 @@ impl ComputeRuntime {
                     .spec
                     .as_ref()
                     .and_then(|spec| spec.template.as_ref()),
+                sandbox.object_workspace(),
             ) {
                 self.mark_sandbox_error(&sandbox, "ResourceAdmissionDenied", error.message())
                     .await;
@@ -5237,6 +5247,7 @@ impl ComputeRuntime {
                             .spec
                             .as_ref()
                             .and_then(|spec| spec.template.as_ref()),
+                        sandbox.object_workspace(),
                     ) {
                         self.mark_sandbox_error(
                             &sandbox,
@@ -12216,7 +12227,16 @@ mod tests {
     #[tokio::test]
     async fn unadvertised_image_mounts_fail_before_driver_create_or_validation_rpcs() {
         let driver = Arc::new(TestDriver::default());
-        let runtime = test_runtime(driver.clone()).await;
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime.admission.allow_driver_config = false;
+        runtime.admission.resource_admission.image_mounts = vec![
+            openshell_core::resource_admission::ImageMountAdmissionRule {
+                workspace: "default".into(),
+                registry: "registry.example.com".into(),
+                repository: "team/harness".into(),
+                digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
+            },
+        ];
         let mut sandbox = sandbox_record(
             "sb-image-mount-create",
             "image-mount-create",
@@ -12300,7 +12320,16 @@ mod tests {
     #[tokio::test]
     async fn unadvertised_image_mounts_fail_before_driver_start_rpc() {
         let driver = ControlledDriver::new();
-        let runtime = test_runtime(driver.clone()).await;
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime.admission.allow_driver_config = false;
+        runtime.admission.resource_admission.image_mounts = vec![
+            openshell_core::resource_admission::ImageMountAdmissionRule {
+                workspace: "default".into(),
+                registry: "registry.example.com".into(),
+                repository: "team/harness".into(),
+                digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
+            },
+        ];
         let mut sandbox = sandbox_record(
             "sb-image-mount-start",
             "image-mount-start",
@@ -12342,6 +12371,48 @@ mod tests {
                 .contains("does not support first-class image mounts")
         );
         assert_eq!(driver.start_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unapproved_image_mounts_fail_in_gateway_before_driver_rpcs() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(
+            "sb-image-mount-unapproved",
+            "image-mount-unapproved",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(SandboxTemplate {
+                labels: HashMap::from([
+                    ("openshell.ai/sandbox-attachable".into(), "true".into()),
+                    (
+                        "openshell.ai/sandbox-attachable-workspace".into(),
+                        "default".into(),
+                    ),
+                ]),
+                image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                    target: "/opt/agent-tools".into(),
+                }],
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        });
+
+        let error = runtime
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("the gateway must enforce operator image approval");
+
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert!(
+            error
+                .message()
+                .contains("not approved for workspace 'default'")
+        );
+        assert_eq!(driver.validate_create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 0);
     }
 
     async fn test_runtime_with_gateway_managed_lifecycle(
