@@ -11,7 +11,7 @@
 # Add tests/suites/drivers/podman once it is imported (#6041).
 [[freeze]]
 name = "desktop-drivers"
-message = "Driver changes now go to https://github.com/ai-openshell/desktop. See https://github.com/ai-openshell/openshell/issues/5200."
+message = "Driver changes now go to https://github.com/ai-openshell/desktop. See https://github.com/ai-openshell/openshell/issues/5200. Maintainers can skip this check with the tmp:migrate label."
 paths = [
   "crates/openshell-driver-docker",
   "crates/openshell-driver-podman",
