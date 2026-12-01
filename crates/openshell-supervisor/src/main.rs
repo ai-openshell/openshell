@@ -950,6 +950,57 @@ fn supervisor_exit(result: Result<i32>) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// Arguments of a shared supervisor dialling `endpoint`, with its
+    /// instance files under `session_root`.
+    #[cfg(unix)]
+    fn shared_args(endpoint: &str, session_root: &Path) -> Args {
+        Args::try_parse_from([
+            "openshell-supervisor",
+            "--mode",
+            "shared",
+            "--gateway-endpoint",
+            endpoint,
+            "--address",
+            "127.0.0.1:0",
+            "--token-file",
+            "/nonexistent/token",
+            "--runtime-listen",
+            "127.0.0.1:0",
+            "--session-root",
+            &session_root.to_string_lossy(),
+            "--pool-member-id",
+            "member-1",
+            "--pool-advertise-ip",
+            "127.0.0.1",
+        ])
+        .unwrap()
+    }
+
+    /// The supervisor token is a bearer: a shared supervisor dials only an
+    /// https gateway, which it verifies with `OPENSHELL_TLS_CA`.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_supervisor_needs_an_https_gateway_and_its_ca() {
+        let tls_ca = openshell_core::sandbox_env::TLS_CA;
+        test_environment::Environment::new().remove(tls_ca).run(|| {
+            let root = tempfile::tempdir().unwrap();
+            let error = |endpoint: &str| {
+                shared::run(shared_args(endpoint, root.path()))
+                    .unwrap_err()
+                    .to_string()
+            };
+            let plaintext = error("http://gateway.example:8080");
+            assert!(
+                plaintext.contains("--gateway-endpoint must be https"),
+                "{plaintext}"
+            );
+            assert_eq!(
+                error("https://gateway.example:8443"),
+                format!("{tls_ca} is required for --mode=shared")
+            );
+        });
+    }
+
     #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
         assert_eq!(

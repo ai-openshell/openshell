@@ -5851,6 +5851,8 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "prost-types",
+ "rand 0.10.2",
+ "russh",
  "rustix 1.1.6",
  "rustls",
  "serde",
@@ -5877,6 +5879,7 @@ name = "openshell-supervisor-control"
 version = "0.0.0"
 dependencies = [
  "openshell-core",
+ "openshell-isolation-interface",
  "openshell-otel",
  "openshell-sandbox-backend",
  "prost",

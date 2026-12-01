@@ -1714,6 +1714,180 @@ mod tests {
         PoolLimits::new(TEST_MAX_INSTANCES, 1).unwrap()
     }
 
+    /// A pool member keeping its instance files under `root`.
+    fn start_test_host(root: &Path) -> Arc<SharedHost> {
+        SharedHost::start(SharedHostConfig {
+            gateway_endpoint: "https://gateway.invalid".to_string(),
+            instance_root: root.join("instances"),
+            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            removal_grace: Duration::from_secs(1),
+            attach_request_timeout: Duration::from_mins(5),
+            pool: PoolIdentity {
+                member_id: "member-1".to_string(),
+                runtime_address: "127.0.0.1:5500".parse().unwrap(),
+            },
+            limits: test_limits(),
+            policy_dns_ipv6_egress: openshell_supervisor_network::run::PolicyDnsIpv6Egress::Auto,
+            nat64_prefixes: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// Valid launch material for `route` on `transport`. It carries the SSH
+    /// host key a hosted instance needs to start, so the instance runs until
+    /// it waits for its runtime.
+    fn test_registration(
+        route: &str,
+        transport: openshell_sandbox_backend::boundary_protocol::SandboxTransport,
+    ) -> SandboxInstanceRegistration {
+        use openshell_core::jwt::{
+            CredentialEpoch, SecretJwt, SecretSshHostKey, SessionRotation, SupervisorAuthBundle,
+        };
+        use openshell_core::sandbox_generation::SandboxGenerationId;
+        use openshell_isolation_interface::contract::{
+            ProvisioningEvidence, ResolvedWorkloadIdentity,
+        };
+        use openshell_sandbox_backend::boundary_protocol::{
+            SandboxRuntimeDescriptor, SandboxTlsClientConfig, generate_sandbox_tls_material,
+        };
+        use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+
+        let sandbox_id = format!("sandbox-{route}");
+        let session_id = openshell_core::SandboxSessionId::new();
+        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        let ssh_host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .to_openssh(LineEnding::default())
+            .unwrap()
+            .to_string();
+        SandboxInstanceRegistration {
+            route: route.to_string(),
+            sandbox_id: sandbox_id.clone(),
+            sandbox_name: "sandbox".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: sandbox_id,
+                generation: "generation-1".to_string(),
+                session_id,
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    vec![],
+                    "test".into(),
+                    "test-resource".into(),
+                )
+                .unwrap(),
+                transport,
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: BTreeMap::new(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "generation-1",
+                    b"test-evidence",
+                )
+                .unwrap(),
+            },
+            auth: SupervisorAuthBundle {
+                session_id,
+                runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("test-gateway-token").unwrap(),
+                gateway_expires_at: 0,
+                sandbox_token: SecretJwt::parse("test-sandbox-token").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: Some(SecretSshHostKey::new(ssh_host_key)),
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            main_process_spec: openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+                None,
+            )
+            .unwrap(),
+            workdir: None,
+            container_image: String::new(),
+            proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
+                certificate_pem: "test-certificate".to_string(),
+                private_key_pem: openshell_supervisor_control::SecretPem::new(
+                    "test-private-key".to_string(),
+                ),
+            },
+            trace_context: None,
+        }
+    }
+
+    /// A pool snapshot assigning `registration` alone.
+    fn assigning(registration: &SandboxInstanceRegistration) -> AssignmentSnapshot {
+        AssignmentSnapshot {
+            revision: 1,
+            pool: true,
+            instances: vec![registration.to_assignment().unwrap()],
+            ..AssignmentSnapshot::default()
+        }
+    }
+
+    /// An instance on the routed transport holds its route on the shared
+    /// runtime listener while it waits for its runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_routed_assignment_holds_its_route_on_the_shared_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let host = start_test_host(root.path());
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let registration = test_registration(
+            &route,
+            openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedRouted {
+                authority: "sandbox.openshell.internal".to_string(),
+                route: route.clone(),
+            },
+        );
+        host.reconcile(&assigning(&registration)).await.unwrap();
+        // Selecting the backend is the instance's first step.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let status = host.status(&route).expect("the assignment is hosted");
+        assert!(!status.phase.is_terminal(), "{status:?}");
+        let Err(error) = host
+            .router
+            .register(&route, &registration.runtime_descriptor.tls)
+        else {
+            panic!("the instance does not hold its route");
+        };
+        assert!(error.to_string().contains("already registered"), "{error}");
+    }
+
+    /// The supervisor token is a bearer: the host refuses to send it to a
+    /// plaintext endpoint, its own or one it is told to redial, before it
+    /// reads the token.
+    #[tokio::test]
+    async fn the_token_is_only_sent_to_an_https_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = |endpoint: &str| GatewayLink {
+            endpoint: endpoint.to_string(),
+            token_file: dir.path().join("missing-token"),
+            limits: test_limits(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for (endpoint, redial) in [
+            ("http://gateway.example:8080", None),
+            (
+                "https://gateway.example:8443",
+                Some("http://gateway.example:8080"),
+            ),
+        ] {
+            let (_outbound, outbound_rx) = tokio::sync::mpsc::channel(1);
+            let Err(error) = link(endpoint).open(outbound_rx, deadline, redial).await else {
+                panic!("{endpoint} {redial:?} was dialled");
+            };
+            assert!(error.contains("requires an https"), "{error}");
+        }
+    }
+
     #[test]
     fn capacity_admits_new_instances_only_up_to_the_configured_cap() {
         let assignment = |route: &str| SandboxInstanceAssignment {

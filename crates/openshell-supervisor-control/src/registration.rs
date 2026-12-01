@@ -233,6 +233,111 @@ impl SandboxInstanceRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openshell_core::SandboxSessionId;
+    use openshell_core::jwt::{CredentialEpoch, SecretJwt, SessionRotation, SupervisorAuthBundle};
+    use openshell_core::sandbox_generation::SandboxGenerationId;
+    use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+    use openshell_sandbox_backend::boundary_protocol::{
+        SandboxTlsClientConfig, generate_sandbox_tls_material,
+    };
+
+    const ROUTE: &str = "rt-0123456789abcdef";
+
+    /// Launch material for `ROUTE` that is valid apart from its transport.
+    fn registration(transport: SandboxTransport) -> SandboxInstanceRegistration {
+        let session_id = SandboxSessionId::new();
+        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        SandboxInstanceRegistration {
+            route: ROUTE.to_string(),
+            sandbox_id: "sandbox-1".to_string(),
+            sandbox_name: "sandbox".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: "sandbox-1".to_string(),
+                generation: "generation-1".to_string(),
+                session_id,
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    vec![],
+                    "test".into(),
+                    "test-resource".into(),
+                )
+                .unwrap(),
+                transport,
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: std::collections::BTreeMap::new(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "generation-1",
+                    b"test-evidence",
+                )
+                .unwrap(),
+            },
+            auth: SupervisorAuthBundle {
+                session_id,
+                runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("test-gateway-token").unwrap(),
+                gateway_expires_at: 0,
+                sandbox_token: SecretJwt::parse("test-sandbox-token").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            main_process_spec: openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+                None,
+            )
+            .unwrap(),
+            workdir: None,
+            container_image: String::new(),
+            proxy_ca: ProxyCaMaterial {
+                certificate_pem: "test-certificate".to_string(),
+                private_key_pem: SecretPem::new("test-private-key".to_string()),
+            },
+            trace_context: None,
+        }
+    }
+
+    /// A shared supervisor serves an instance whose runtime reaches its
+    /// routed listener naming the instance's own route, and no instance on
+    /// another route or another kind of transport.
+    #[test]
+    fn shared_instances_keep_to_their_own_route() {
+        let routed = |route: &str| SandboxTransport::RuntimeInitiatedRouted {
+            authority: "sandbox.openshell.internal".to_string(),
+            route: route.to_string(),
+        };
+        let served = registration(routed(ROUTE));
+        served.validate().unwrap();
+        let assignment = served.to_assignment().unwrap();
+        SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        for transport in [
+            routed("rt-fedcba9876543210"),
+            SandboxTransport::Unix {
+                socket_path: "/run/openshell/sandbox/control.sock".into(),
+            },
+            SandboxTransport::RuntimeInitiatedVsock {
+                guest_cid: 3,
+                port: 5500,
+            },
+        ] {
+            let error = registration(transport.clone()).validate().unwrap_err();
+            assert!(
+                error.to_string().contains("routed transport"),
+                "{transport:?}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn assignments_must_agree_with_their_launch_material() {

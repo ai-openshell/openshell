@@ -85,6 +85,8 @@ tonic-prost = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 temp-env = "0.3"
 tokio-tungstenite = { workspace = true }
+rand = "0.10"
+russh = "0.65.2"
 
 [lints]
 workspace = true
