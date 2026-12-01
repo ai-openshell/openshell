@@ -2485,11 +2485,18 @@ pub(super) async fn validate_candidate_provider_attachments(
 
 pub(super) async fn provider_policy_composition_enabled(store: &Store) -> Result<bool, Status> {
     let global_settings = load_global_settings(store).await?;
-    match provider_policy_composition_enabled_in(&global_settings) {
-        // A global policy this gateway cannot read (RFC 0027) is still an
-        // override, so composition stays off. Configuration delivery refuses
-        // it until an operator replaces it; startup and profile changes must
-        // not fail on it, or the replacement could never be accepted.
+    provider_policy_composition_enabled_in(&global_settings)
+}
+
+/// Provider policy composition is on unless a global policy overrides it.
+///
+/// A global policy this gateway cannot read (RFC 0027) is still an override,
+/// so composition stays off. Configuration delivery refuses it until an
+/// operator replaces or deletes it; startup, profile changes, and that
+/// replacement or deletion must not fail on it.
+fn provider_policy_composition_enabled_in(settings: &StoredSettings) -> Result<bool, Status> {
+    match decode_policy_from_global_settings(settings) {
+        Ok(policy) => Ok(policy.is_none()),
         Err(error) if crate::wire_validation::stored::is_incompatible(&error) => {
             warn!(
                 error = %error.message(),
@@ -2497,12 +2504,8 @@ pub(super) async fn provider_policy_composition_enabled(store: &Store) -> Result
             );
             Ok(false)
         }
-        result => result,
+        Err(error) => Err(error),
     }
-}
-
-fn provider_policy_composition_enabled_in(settings: &StoredSettings) -> Result<bool, Status> {
-    Ok(decode_policy_from_global_settings(settings)?.is_none())
 }
 
 /// Whether a scan over many sandboxes must skip `sandbox` because its policy is
@@ -24213,23 +24216,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut newer = test_policy_with_rule("global", "api.example.com").encode_to_vec();
-        prost::encoding::encode_varint(900 << 3, &mut newer);
-        prost::encoding::encode_varint(1, &mut newer);
-        save_global_settings(
-            state.store.as_ref(),
-            &StoredSettings {
-                revision: 1,
-                settings: std::iter::once((
-                    POLICY_SETTING_KEY.to_string(),
-                    StoredSettingValue::Bytes(hex::encode(&newer)),
-                ))
-                .collect(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        save_unreadable_global_policy(&state).await;
 
         validate_provider_composition_startup_preflight(&state)
             .await
@@ -24253,6 +24240,84 @@ mod tests {
         .expect("a compatible global policy replaces the unreadable one");
         let config = load_sandbox_config(&state, &sandbox).await.unwrap();
         assert!(config.policy.is_some());
+    }
+
+    async fn save_unreadable_global_policy(state: &Arc<ServerState>) {
+        let mut newer = test_policy_with_rule("global", "api.example.com").encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        save_global_settings(
+            state.store.as_ref(),
+            &StoredSettings {
+                revision: 1,
+                settings: std::iter::once((
+                    POLICY_SETTING_KEY.to_string(),
+                    StoredSettingValue::Bytes(hex::encode(&newer)),
+                ))
+                .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn delete_global_policy() -> Request<UpdateConfigRequest> {
+        with_user(Request::new(UpdateConfigRequest {
+            global: true,
+            setting_key: POLICY_SETTING_KEY.to_string(),
+            delete_setting: true,
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn unreadable_global_policy_can_be_deleted() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sandbox-delete-unreadable",
+                "sandbox-delete-unreadable",
+                test_policy_with_rule("base", "api.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox-delete-unreadable")
+            .await
+            .unwrap()
+            .unwrap();
+        save_unreadable_global_policy(&state).await;
+        assert!(load_sandbox_config(&state, &sandbox).await.is_err());
+
+        let deleted = handle_update_config(&state, delete_global_policy())
+            .await
+            .expect("an unreadable global policy can be deleted")
+            .into_inner();
+        assert!(deleted.deleted);
+        assert!(load_sandbox_config(&state, &sandbox).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deleting_unreadable_global_policy_still_validates_reactivated_composition() {
+        let state = test_server_state().await;
+        install_ambiguous_provider_binding(&state, "delete-unreadable").await;
+        save_unreadable_global_policy(&state).await;
+
+        let error = handle_update_config(&state, delete_global_policy())
+            .await
+            .expect_err("re-enabling composition runs the normal preflight");
+
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("sandbox-delete-unreadable"),
+            "{error}"
+        );
+        let settings = load_global_settings(state.store.as_ref()).await.unwrap();
+        assert!(settings.settings.contains_key(POLICY_SETTING_KEY));
     }
 
     #[tokio::test]

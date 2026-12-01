@@ -4357,6 +4357,31 @@ async fn profile_update_target_diagnostics(
     Ok(diagnostics)
 }
 
+/// Whether a change to profile `profile_id` at platform scope
+/// (`is_platform_scope`) or in the provider's workspace reaches `provider`.
+///
+/// A workspace change reaches providers that resolve profiles in a workspace.
+/// A platform change reaches platform providers, and workspace providers whose
+/// workspace has no same-ID override, readable or not.
+async fn profile_change_applies_to(
+    store: &Store,
+    is_platform_scope: bool,
+    provider: &Provider,
+    profile_id: &str,
+) -> Result<bool, Status> {
+    if !is_platform_scope {
+        return Ok(!provider.profile_workspace.is_empty());
+    }
+    if provider.profile_workspace.is_empty() {
+        return Ok(true);
+    }
+    Ok(
+        stored_profile_metadata(store, &provider.profile_workspace, profile_id)
+            .await?
+            .is_none(),
+    )
+}
+
 async fn profile_attached_sandbox_diagnostics(
     store: &Store,
     catalog: &EffectiveProviderProfileCatalog,
@@ -4425,15 +4450,20 @@ async fn profile_attached_sandbox_diagnostics(
             normalize_profile_id(&provider.r#type)
                 .unwrap_or_else(|| provider.r#type.trim().to_string())
         };
-        let scope_mismatch = |provider: &Provider| {
-            (is_platform_scope && !provider.profile_workspace.is_empty())
-                || (!is_platform_scope && provider.profile_workspace.is_empty())
-        };
+        // Whether each provider resolves to a changed profile, by the scope it
+        // actually uses: a provider with a profile workspace uses the platform
+        // profile when that workspace has no same-ID override.
+        let mut uses_changed = Vec::with_capacity(providers.len());
+        for (_, provider) in &providers {
+            let profile_id = profile_id_of(provider);
+            let uses = candidate_profiles.contains_key(&profile_id)
+                && profile_change_applies_to(store, is_platform_scope, provider, &profile_id)
+                    .await?;
+            uses_changed.push(uses);
+        }
         // Only sandboxes that use a changed profile are validated, so an
         // unrelated sandbox's policy, readable or not, never blocks the change.
-        if !providers.iter().any(|(_, provider)| {
-            !scope_mismatch(provider) && candidate_profiles.contains_key(&profile_id_of(provider))
-        }) {
+        if !uses_changed.contains(&true) {
             continue;
         }
         let base_policy = super::policy::current_base_policy_for_sandbox(store, &sandbox).await?;
@@ -4441,9 +4471,9 @@ async fn profile_attached_sandbox_diagnostics(
         let mut provider_layers = Vec::new();
         let mut imported_profiles_used = Vec::<(String, String)>::new();
 
-        for (provider_name, provider) in providers {
+        for ((provider_name, provider), uses) in providers.into_iter().zip(uses_changed) {
             let profile_id = profile_id_of(&provider);
-            if scope_mismatch(&provider) {
+            if !uses {
                 bindings.extend(dynamic_token_grant_bindings_for_provider_with_catalog(
                     catalog, &provider,
                 ));
@@ -7555,6 +7585,7 @@ pub(super) mod tests {
         state: &Arc<ServerState>,
         sandbox_name: &str,
         profile_type: &str,
+        profile_workspace: &str,
     ) {
         use crate::policy_store::PolicyStoreExt as _;
         use openshell_core::proto::datamodel::v1::ObjectMeta;
@@ -7571,6 +7602,7 @@ pub(super) mod tests {
                     ..Default::default()
                 }),
                 r#type: profile_type.into(),
+                profile_workspace: profile_workspace.into(),
                 ..Default::default()
             })
             .await
@@ -7612,7 +7644,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn unreadable_policy_blocks_only_profile_changes_its_sandbox_depends_on() {
         let state = test_server_state().await;
-        sandbox_with_unreadable_policy(&state, "unrelated", "other-profile").await;
+        sandbox_with_unreadable_policy(&state, "unrelated", "other-profile", "").await;
         let import = |id: &str| {
             authed_request(ImportProviderProfilesRequest {
                 request_id: String::new(),
@@ -7632,7 +7664,7 @@ pub(super) mod tests {
         assert!(imported.imported, "{:?}", imported.diagnostics);
 
         // A sandbox that uses the changed profile is still validated.
-        sandbox_with_unreadable_policy(&state, "dependent", "platform-dependent").await;
+        sandbox_with_unreadable_policy(&state, "dependent", "platform-dependent", "").await;
         let error = handle_import_provider_profiles(&state, import("platform-dependent"))
             .await
             .unwrap_err();
@@ -7640,6 +7672,46 @@ pub(super) mod tests {
             crate::wire_validation::stored::is_incompatible(&error),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn platform_profile_change_validates_workspace_providers_without_an_override() {
+        let state = test_server_state().await;
+        // The dependent's unreadable policy refuses validation, which shows
+        // whether a platform change treats the sandbox as a dependent.
+        sandbox_with_unreadable_policy(&state, "workspace-scoped", "shared", "default").await;
+        let import_platform = || {
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(custom_profile("shared")),
+                    source: "shared.yaml".to_string(),
+                }],
+                workspace_scope: None,
+            })
+        };
+
+        // Without a same-ID workspace override, the provider resolves to the
+        // platform profile, so the platform import validates its sandbox.
+        let error = handle_import_provider_profiles(&state, import_platform())
+            .await
+            .unwrap_err();
+        assert!(
+            crate::wire_validation::stored::is_incompatible(&error),
+            "{error}"
+        );
+
+        // A workspace override shadows the platform profile for that provider.
+        state
+            .store
+            .put_message(&stored_provider_profile(custom_profile("shared")))
+            .await
+            .unwrap();
+        let imported = handle_import_provider_profiles(&state, import_platform())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(imported.imported, "{:?}", imported.diagnostics);
     }
 
     #[tokio::test]
