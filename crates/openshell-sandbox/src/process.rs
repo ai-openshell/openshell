@@ -1231,6 +1231,8 @@ mod tests {
         for key in [
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_ENDPOINT,
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+            openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
         ] {
             command.env_remove(key);
         }
@@ -1389,7 +1391,8 @@ mod tests {
     fn canonical_process_sees_relay_endpoint_and_never_the_collector() {
         use openshell_core::sandbox_env::{
             OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_EXPORTER_OTLP_ENDPOINT,
-            OTEL_EXPORTER_OTLP_LOGS_COMPRESSION, OTEL_EXPORTER_OTLP_METRICS_COMPRESSION,
+            OTEL_EXPORTER_OTLP_LOGS_COMPRESSION, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+            OTEL_EXPORTER_OTLP_METRICS_COMPRESSION, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
             OTEL_EXPORTER_OTLP_PROTOCOL, OTEL_EXPORTER_OTLP_TRACES_COMPRESSION,
             OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTLP_RELAY_ENDPOINT,
         };
@@ -1451,6 +1454,14 @@ mod tests {
                     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.to_string(),
                     "http://provider.invalid/v1/traces".to_string(),
                 ),
+                (
+                    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT.to_string(),
+                    "http://provider.invalid/v1/logs".to_string(),
+                ),
+                (
+                    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT.to_string(),
+                    "http://provider.invalid/v1/metrics".to_string(),
+                ),
             ])
         };
 
@@ -1489,10 +1500,16 @@ mod tests {
             Some("http/protobuf"),
             "a declared protocol without an endpoint is replaced: {variables:?}"
         );
-        assert!(
-            !variables.contains_key(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT),
-            "no signal-specific endpoint is injected, and a provider's is removed: {variables:?}"
-        );
+        for key in [
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+            OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+        ] {
+            assert!(
+                !variables.contains_key(key),
+                "no signal-specific endpoint is injected, and a provider's is removed: {variables:?}"
+            );
+        }
         assert!(
             !variables
                 .values()

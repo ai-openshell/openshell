@@ -7,7 +7,8 @@ use std::path::Path;
 
 use openshell_core::sandbox_env::{
     OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_EXPORTER_OTLP_ENDPOINT,
-    OTEL_EXPORTER_OTLP_LOGS_COMPRESSION, OTEL_EXPORTER_OTLP_METRICS_COMPRESSION,
+    OTEL_EXPORTER_OTLP_LOGS_COMPRESSION, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    OTEL_EXPORTER_OTLP_METRICS_COMPRESSION, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
     OTEL_EXPORTER_OTLP_PROTOCOL, OTEL_EXPORTER_OTLP_TRACES_COMPRESSION,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTLP_RELAY_ENDPOINT,
 };
@@ -48,11 +49,13 @@ pub fn tls_env_vars_for_mode<S: BuildHasher>(
         .collect()
 }
 
-/// Variables that name where an OpenTelemetry SDK exports traces. A layer of
-/// the workload environment that sets one has chosen a destination.
-const OTLP_ENDPOINT_VARS: [&str; 2] = [
+/// Variables that name where an OpenTelemetry SDK exports. A layer of the
+/// workload environment that sets one has chosen a destination.
+const OTLP_ENDPOINT_VARS: [&str; 4] = [
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
 ];
 
 /// OpenTelemetry exporter variables that point agent SDKs at the
@@ -88,7 +91,7 @@ pub enum ChildEnvironment {
 }
 
 /// Whether one layer of the workload environment names an OTLP endpoint,
-/// generic or traces-specific.
+/// generic or signal-specific.
 pub fn names_otlp_endpoint<S: BuildHasher>(environment: &HashMap<String, String, S>) -> bool {
     OTLP_ENDPOINT_VARS
         .iter()
@@ -122,8 +125,8 @@ fn relay_default_applies<S: BuildHasher>(
 /// counts for a child that inherits the sandbox environment; a child started
 /// from a cleared environment never sees the image's endpoint, so the relay
 /// default still applies to it. When the default is injected, a
-/// traces-specific endpoint can only have come from a provider, and is
-/// removed so a provider cannot redirect traces.
+/// signal-specific endpoint can only have come from a provider, and is
+/// removed so a provider cannot redirect that signal.
 pub fn apply_otlp_relay_env<S: BuildHasher>(
     cmd: &mut impl EnvTarget,
     relay_active: bool,
@@ -136,7 +139,13 @@ pub fn apply_otlp_relay_env<S: BuildHasher>(
     }) {
         return;
     }
-    cmd.remove_var(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT);
+    for key in [
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+    ] {
+        cmd.remove_var(key);
+    }
     for (key, value) in otlp_relay_env_vars() {
         cmd.set_var(key, value);
     }
@@ -271,7 +280,14 @@ mod tests {
                 .map(String::as_str),
             Some("http://192.0.0.8:4318")
         );
-        assert_eq!(env.removed, ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]);
+        assert_eq!(
+            env.removed,
+            [
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+            ]
+        );
 
         let mut env = RecordedEnv::default();
         apply_otlp_relay_env(
@@ -315,6 +331,8 @@ mod tests {
         for key in [
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
         ] {
             let value = "http://collector.example:4318".to_string();
             let declared = HashMap::from([(key.to_string(), value.clone())]);
