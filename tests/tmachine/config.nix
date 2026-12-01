@@ -31,39 +31,45 @@ let
       pkgs.cargo-nextest.version == version
     ) "the guest cargo-nextest (${version}) must match the host's (${pkgs.cargo-nextest.version})";
     version;
-  nextestReleases = {
-    aarch64 = {
-      triple = "aarch64-unknown-linux-musl";
-      sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
-    };
-    x86_64 = {
-      triple = "x86_64-unknown-linux-musl";
-      sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
-    };
-  };
-  nextestRelease = nextestReleases.${if isAarch64 then "aarch64" else "x86_64"};
-  cargoNextestArchive = pkgs.fetchurl {
-    url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/cargo-nextest-${nextestVersion}-${nextestRelease.triple}.tar.gz";
-    inherit (nextestRelease) sha256;
-  };
+  # Release assets for the guest, whose architecture matches the host's.
+  guestArch = if isAarch64 then "aarch64" else "x86_64";
+  nextestAsset =
+    {
+      aarch64 = {
+        name = "cargo-nextest-${nextestVersion}-aarch64-unknown-linux-musl.tar.gz";
+        sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
+      };
+      x86_64 = {
+        name = "cargo-nextest-${nextestVersion}-x86_64-unknown-linux-musl.tar.gz";
+        sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
+      };
+    }
+    .${guestArch};
   setupInputs = {
-    cargo_nextest_archive = "${cargoNextestArchive}";
+    cargo_nextest_archive = "${pkgs.fetchurl {
+      url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/${nextestAsset.name}";
+      inherit (nextestAsset) sha256;
+    }}";
   };
   k3sVersion = "1.33.13+k3s2";
   k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
+  k3sAsset =
+    {
+      aarch64 = {
+        name = "k3s-arm64";
+        sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
+      };
+      x86_64 = {
+        name = "k3s";
+        sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
+      };
+    }
+    .${guestArch};
   k3sSetupInputs = {
-    k3s_binary = "${pkgs.fetchurl (
-      if isAarch64 then
-        {
-          url = "${k3sRelease}/k3s-arm64";
-          sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
-        }
-      else
-        {
-          url = "${k3sRelease}/k3s";
-          sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
-        }
-    )}";
+    k3s_binary = "${pkgs.fetchurl {
+      url = "${k3sRelease}/${k3sAsset.name}";
+      inherit (k3sAsset) sha256;
+    }}";
     # The install script from the same release tag (get.k3s.io serves the latest).
     k3s_installer = "${pkgs.fetchurl {
       url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
