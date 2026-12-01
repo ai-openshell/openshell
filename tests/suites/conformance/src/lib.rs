@@ -29,6 +29,7 @@ mod policy_validation;
 mod port_forward;
 mod process;
 mod provider_credentials;
+mod providers;
 mod settings;
 mod smoke;
 mod ssh;
