@@ -405,9 +405,11 @@ the CR is stopped and no other transition is in progress, and reconciliation
 respects it until the bootstrap grace period expires, then reaps it: a stale
 restart is suspended and a stale create is deleted. Each later create or restart
 write to the CR checks that its claim still holds; if another replica started a
-transition such as a suspension, the request fails and rolls back. Before it
-deletes the supervisor Pod of a stopped sandbox, reconciliation reads the CR
-again and skips the deletion if the CR changed after its refresh.
+transition such as a suspension, the request fails. A failed create deletes its
+CR. A failed restart that lost its claim leaves the CR to the other transition
+and deletes only the supervisor Pod it created. Before it deletes the supervisor
+Pod of a stopped sandbox, reconciliation reads the CR again and skips the
+deletion if the CR changed after its refresh.
 
 ## GPU Support
 
