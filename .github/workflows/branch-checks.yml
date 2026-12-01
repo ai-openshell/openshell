@@ -20,8 +20,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reviewer-roster:
+    name: Reviewer Roster
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate reviewer collaborator membership
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 tasks/scripts/check_reviewer_collaborators.py --repo "$GH_REPO"
+
   compatibility-review:
     name: Compatibility Review (advisory)
+    # Temporarily disabled until the review is fixed.
+    if: ${{ success() && false }}
     permissions:
       contents: read
       pull-requests: read
@@ -40,10 +57,11 @@ jobs:
   compatibility-comment:
     name: Comment on detected breaking changes
     needs: compatibility-review
+    # Temporarily disabled with the compatibility review.
     if: >-
       ${{ !cancelled() && github.event_name == 'pull_request'
           && needs.compatibility-review.outputs.has_findings == 'true'
-          && needs.compatibility-review.outputs.report_artifact != '' }}
+          && needs.compatibility-review.outputs.report_artifact != '' && false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -280,9 +298,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: ubuntu-24.04-arm
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -304,7 +322,7 @@ jobs:
       - name: Lint
         shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
           cargo clippy --locked --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings
@@ -325,9 +343,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: ubuntu-24.04-arm
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -400,7 +418,7 @@ jobs:
         env:
           OPENSHELL_TELEMETRY_ENABLED: "false"
         run: |
-          cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support
+          cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support,experimental
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/testkit/Cargo.toml
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/tmachine/Cargo.toml
@@ -412,7 +430,7 @@ jobs:
     name: Rust PostgreSQL tests
     # Bare runner: the test script starts a disposable PostgreSQL container
     # with the host's Docker.
-    runs-on: ubuntu-24.04
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -442,9 +460,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: ubuntu-24.04-arm
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -496,7 +514,7 @@ jobs:
 
   rust-feature-alias:
     name: Rust feature alias
-    runs-on: ubuntu-24.04
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -519,7 +537,7 @@ jobs:
 
   rust-gateway-core-features:
     name: Rust gateway core features
-    runs-on: ubuntu-24.04
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -538,13 +556,12 @@ jobs:
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker
+          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-podman
 
   rust-gateway-extended-features:
     name: Rust gateway extended features
-    runs-on: ubuntu-24.04
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -562,9 +579,7 @@ jobs:
       - name: Verify extended gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-vm
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-mxc
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker,compute-driver-vm
 
   python:
     name: Python (${{ matrix.runner }})
@@ -611,8 +626,12 @@ jobs:
       - name: Test release qualification summary
         run: mise run test:qualification-summary
 
-      - name: Test accepted-work library, review-readiness, and issue labeling
-        run: "mise run test:accepted-work ::: test:review-readiness ::: test:label-issue"
+      - name: Test review readiness and stale closure provenance
+        run: "mise run test:review-readiness ::: test:stale-closure"
+
+      - name: Test labeling agent
+        run: mise run test:labeling-agent
+
   python-sdk-freeze:
     # The Python SDK moved to ai-openshell/sdk-python (#5287), which imported it
     # at v0.1.7. Its files stay only until core removes them, so PRs must not
@@ -633,9 +652,13 @@ jobs:
       - name: Reject changes to the Python SDK
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # Compare against the PR head, not the checked-out merge commit: the
+          # recorded base SHA can lag main, and diffing the merge commit would
+          # then report main's own changes as the PR's.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only --diff-filter=d "${BASE_SHA}...HEAD" -- \
+          changed=$(git diff --name-only --diff-filter=d "${BASE_SHA}...${HEAD_SHA}" -- \
             python \
             tasks/scripts/generate_python_proto.py)
           if [ -z "$changed" ]; then
@@ -664,34 +687,6 @@ jobs:
 
       - name: Lint
         run: mise run markdown:lint
-
-  sdk-typescript:
-    name: TypeScript SDK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install tools
-        run: mise install --locked
-
-      - name: Check TypeScript SDK
-        run: mise run sdk:ts:ci
-
-      # Exercise the full release publish path (version stamp, dist-tag,
-      # prepublishOnly, tarball) without uploading. Uses the off-tag dev
-      # version, which validates the prerelease dist-tag branch too.
-      - name: Verify publishable artifact (dry-run)
-        env:
-          OPENSHELL_NPM_PUBLISH_ARGS: --dry-run
-        run: |
-          OPENSHELL_NPM_VERSION="$(uv run python tasks/scripts/release.py get-version --npm)" \
-            mise run sdk:ts:publish
 
   install-script:
     name: install.sh

@@ -30,7 +30,7 @@ let
     openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
     openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "../../artifacts/images/openshell-gateway-tmachine.tar";
-    openshell_helm_chart = "../../artifacts/helm/helm-chart-0.0.0.tgz";
+    openshell_helm_chart = "../../artifacts/helm/openshell-0.0.0.tgz";
     openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
     openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
   };
@@ -109,6 +109,22 @@ let
         inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
       };
     };
+    # Keycloak plus a gateway that signs users in with it, for the oidc-auth
+    # suite. Needs the deb or rpm installer, whose gateway runs mTLS.
+    oidc = {
+      bases = dockerBases;
+      setup = {
+        playbooks = [
+          "ansible/playbooks/keycloak.yaml"
+          "ansible/playbooks/oidc.yaml"
+        ];
+        inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
+      };
+    };
+    ipv6 = {
+      bases = [ "ubuntu-k3s" ];
+      setup.playbooks = [ "ansible/playbooks/k3s-ipv6.yaml" ];
+    };
     # Hardware-free CDI fixtures, for the cdi suite.
     cdi = {
       bases = dockerBases ++ podmanBases;
@@ -122,6 +138,12 @@ let
         playbooks = [ "ansible/playbooks/workloads.yaml" ];
         inputs.workload_make_dockerfile = "../../tests/suites/workloads/make/Dockerfile";
       };
+    };
+    # A TLS-intercepting corporate proxy with Basic auth that the gateway's
+    # driver sends sandbox egress through, for the corporate-proxy suite.
+    corporate-proxy = {
+      bases = dockerBases ++ podmanBases;
+      setup.playbooks = [ "ansible/playbooks/corporate-proxy.yaml" ];
     };
   };
   featureEnvironments = pkgs.lib.concatMap (
