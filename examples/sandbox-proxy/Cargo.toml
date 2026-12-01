@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+
+[package]
+name = "openshell-sandbox-proxy-example"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+openshell-core = { path = "../../crates/openshell-core" }
+openshell-sdk = { path = "../../crates/openshell-sdk" }
+clap = { version = "4.5", features = ["derive"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
+tokio = { version = "1.53.3", features = ["full"] }
+tonic = "0.14"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
+
+[dev-dependencies]
+openshell-crypto = { path = "../../crates/openshell-crypto" }
