@@ -40,6 +40,24 @@ The assessor scores a change as if every option it adds is turned on. Shipping a
 
 The risk tier is the highest rating any input reaches. When a signal is ambiguous, the assessor rates that input at the next level up. Work that needs a design is at least medium risk; see [Design review](README.md#design-review).
 
+## From tier to label
+
+| Tier | Label an agent may set | Path |
+|---|---|---|
+| Low | `ready-for-agent` | Agents implement, review, and merge |
+| Medium | `ready-for-agent` | Agents implement, review, and fix. The PR lands only after a human reviews it |
+| High | `ready-for-human` | A human directs the work |
+
+An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval.
+
+### Starting point
+
+This rubric is strict by design. Every input must rate low for work to be low risk, ambiguity rounds up, and three inputs rest on judgment. Most work scores medium at first, so a human reviews nearly every agent PR before it lands.
+
+The project loosens the rubric from evidence. The risk score agreement metric shows where humans approve medium-risk work without changes, and those cases justify relaxing a specific input.
+
+Reviewers of this RFC are invited to say whether this starting point is right, and which classes of work should land without human review from the start.
+
 ## Leading indicators
 
 An assessor scores an issue before any code exists. It reads these signals from the issue alone:

@@ -153,7 +153,7 @@ Examples: spec writer, implementer, rebaser, refactorer, CI optimizer.
 
 #### Review
 
-Reviewers each judge one concern, cheapest first. The risk tier decides whether a human reviews before merge.
+Reviewers each judge one concern, cheapest first. The risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
 
 ```mermaid
 flowchart LR
@@ -262,7 +262,7 @@ Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work 
 
 The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the agent makes the split and labels each item by its risk. Each resulting item is a full vertical slice that stands on its own. A split never ships the docs in one item and the code they describe in another.
 
-The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores below the risk bar, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval.
+The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores low or medium risk, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval.
 
 #### Design review
 
