@@ -2531,6 +2531,7 @@ Direct app-listener authentication belongs to the ingress provider.
 
 Browser login additionally requires `service_auth_login_origins` in
 `[openshell.gateway]`, for example `["https://gateway.example.com:8443"]`.
+This setting is configured through TOML or Helm `gatewayConfig`, with no CLI or environment equivalent.
 Only exact HTTPS control-plane origins are allowed; wildcards, credentials,
 paths, queries, and fragments are invalid. The default empty list disables
 browser login while preserving bearer and mTLS application access. Helm uses

@@ -424,7 +424,12 @@ stores the access token. Login codes expire after two minutes, sessions after
 at most ten minutes or token expiry. Every request revalidates the token and
 workspace authorization. Session deletion, credential revocation, and redemption
 CAS use the shared database. Redemption atomically replaces the pending record
-without consuming another session slot. Expired metadata cleanup and admission are bounded.
+without consuming another session slot. Admission is per authenticated principal:
+1,024 sessions and 12 login attempts per rolling minute, enforced in the shared
+store. A paginated background reaper retires expired sessions, credential secrets,
+and revocations on a ten-second cadence. WebSockets close at session/credential
+expiry and check shared revocation state every five seconds with a two-second
+check timeout.
 The application path consumes standard gateway bearer headers, or authenticates
 through a separate `X-OpenShell-Authorization`, browser session, or mTLS identity
 while preserving application bearer passthrough and cookies. Gateway headers and
@@ -438,7 +443,7 @@ credentials. Run it with `OPENSHELL_BROWSER_E2E_CHROME` pointing to Chrome:
 
 ```shell
 OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
-  cargo test -p openshell-server --lib gateway_service_auth_real_browser_cross_site_login -- --ignored
+  mise run test:gateway-service-auth:browser
 ```
 
 ## Application URL publication

@@ -326,6 +326,7 @@ struct RunArgs {
     server_sans: Vec<String>,
 
     /// Authenticate sandbox application requests using configured gateway auth.
+    /// TLS-enabled loopback service URLs use HTTPS when enabled.
     #[arg(long, env = "OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", default_value_t = false, action = ArgAction::Set)]
     enable_gateway_service_auth: bool,
 
@@ -685,7 +686,7 @@ fn prepare_server_config_with_drivers(
         .with_service_auth(args.enable_gateway_service_auth)
         .with_loopback_service_http(args.enable_loopback_service_http)
         .with_websocket_tunnel(args.enable_websocket_tunnel);
-    config.service_routing.auth_login_origins = file
+    config.service_routing.service_auth_login_origins = file
         .as_ref()
         .and_then(|file| file.openshell.gateway.service_auth_login_origins.clone())
         .unwrap_or_default();
@@ -1116,8 +1117,18 @@ async fn run_from_args(
 
     if prepared.config.service_routing.enabled {
         info!("Gateway-based service routing enabled");
-        if prepared.config.service_routing.auth_enabled {
+        if prepared.config.service_routing.enable_gateway_service_auth {
             info!("Gateway-mediated service authentication enabled");
+            if prepared
+                .config
+                .service_routing
+                .service_auth_login_origins
+                .is_empty()
+            {
+                info!(
+                    "Browser service login disabled: service_auth_login_origins is empty (configure through gateway TOML or Helm gatewayConfig)"
+                );
+            }
         } else {
             info!("Gateway-mediated service authentication disabled");
         }
@@ -4349,7 +4360,7 @@ service_auth_login_origins = ["https://gateway.example.com:8443"]
             ]);
             let prepared = super::prepare_server_config(&mut args, &matches).unwrap();
             assert_eq!(
-                prepared.config.service_routing.auth_login_origins,
+                prepared.config.service_routing.service_auth_login_origins,
                 ["https://gateway.example.com:8443"]
             );
         });

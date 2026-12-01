@@ -94,14 +94,19 @@ do not require browser session storage.
 Login codes expire after two minutes. Sessions expire after ten minutes or the
 token's expiration, whichever comes first; sign in again rather than silently
 refreshing the token. Every request revalidates the token and current workspace
-membership. Each workspace admits at most 1,024 pending and active sessions;
-expired sessions are cleaned up during login.
+membership. Each authenticated principal admits at most 1,024 pending and active
+sessions and 12 login attempts per rolling minute, shared across gateway replicas.
+A background reaper checks pages of expired sessions and their stored tokens every
+ten seconds. Cleanup retries backend failures and continues without new logins;
+large backlogs can take multiple passes.
 
 Cookie and mTLS requests require a matching Origin for unsafe HTTP methods and
 WebSocket upgrades. Cross-origin browser requests are rejected. Headless mTLS
 clients making unsafe requests must also provide the matching Origin. Explicit
 bearer headers avoid ambient browser credentials. WebSockets authenticate at
-upgrade; an established connection is not continuously reauthenticated.
+upgrade. Established connections close at the earliest session or credential
+expiry. They check shared logout/revocation state every five seconds with a
+two-second check deadline; failed checks close the connection.
 
 ### Logout and credential revocation
 
@@ -132,9 +137,11 @@ rotate the client certificate to regain access. Revocation targets gateway
 application access; it does not revoke the identity provider's token or alter
 control-plane RPC credentials. Offline OIDC JWT validation cannot discover an
 identity provider's individual-token revocations before token expiry or key
-changes; use this gateway revocation endpoint for immediate application cutoff.
-The gateway retains certificate revocations and removes expired token revocations;
-it admits at most 1,024 outstanding application credential revocations.
+changes. Gateway revocation rejects subsequent application requests and closes
+existing WebSockets within the five-second recheck interval plus its two-second
+check deadline. Revocations expire with the token or verified certificate. Each
+principal admits at most 1,024 outstanding revocations, independently of other
+principals.
 
 Direct supervisor app-listener access delegates authentication to the ingress
 provider. Gateway browser sessions and credentials do not authorize that path.

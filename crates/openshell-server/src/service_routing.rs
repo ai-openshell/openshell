@@ -188,7 +188,7 @@ fn endpoint_scheme(config: &openshell_core::Config) -> &'static str {
     if config.tls.is_none()
         || (config.bind_address.ip().is_loopback()
             && config.service_routing.enable_loopback_service_http
-            && !config.service_routing.auth_enabled)
+            && !config.service_routing.enable_gateway_service_auth)
     {
         "http"
     } else {
@@ -534,7 +534,7 @@ pub async fn proxy_sandbox_service_request(
     } = target;
     let service_name = service.unwrap_or_default();
 
-    if state.config.service_routing.auth_enabled {
+    if state.config.service_routing.enable_gateway_service_auth {
         if req
             .uri()
             .path()
@@ -542,13 +542,13 @@ pub async fn proxy_sandbox_service_request(
         {
             return match crate::auth::service_session::handle(&state, &mut req, &workspace).await {
                 Ok(response) => response,
-                Err(error) => crate::auth::service_session::error(&error),
+                Err(error) => crate::auth::service_session::request_error(&state, &req, &error),
             };
         }
         if let Err(error) =
             crate::auth::service_session::authorize_request(&state, &mut req, &workspace).await
         {
-            return crate::auth::service_session::error(&error);
+            return crate::auth::service_session::request_error(&state, &req, &error);
         }
     }
 
@@ -752,6 +752,16 @@ async fn proxy_to_endpoint(
         return Err(err);
     }
 
+    let upgrade_authorization = state
+        .config
+        .service_routing
+        .enable_gateway_service_auth
+        .then(|| {
+            req.extensions()
+                .get::<crate::auth::service_session::UpgradeAuthorization>()
+                .cloned()
+        })
+        .flatten();
     let websocket_upgrade = is_websocket_upgrade(&req);
     let downstream_upgrade = websocket_upgrade.then(|| hyper::upgrade::on(&mut req));
 
@@ -774,7 +784,7 @@ async fn proxy_to_endpoint(
         target_port,
         websocket_upgrade,
         authorization_mode,
-        state.config.service_routing.auth_enabled,
+        state.config.service_routing.enable_gateway_service_auth,
     )?;
     let replay = reused.then(|| replayable_request(&upstream)).flatten();
     let first_attempt = if reused {
@@ -820,12 +830,24 @@ async fn proxy_to_endpoint(
             emit_service_relay_failure(&endpoint, target_port, "websocket upgrade unavailable");
             err
         })?;
+        let upgrade_state = state.clone();
         tokio::spawn(async move {
             match (downstream_upgrade.await, upstream_upgrade.await) {
                 (Ok(downstream), Ok(upstream)) => {
                     let mut downstream = TokioIo::new(downstream);
                     let mut upstream = TokioIo::new(upstream);
-                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                    let authorization = async {
+                        match upgrade_authorization {
+                            Some(authorization) => {
+                                authorization.until_invalid(&upgrade_state).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {},
+                        () = authorization => {},
+                    }
                     let _ = downstream.shutdown().await;
                     let _ = upstream.shutdown().await;
                 }
@@ -839,14 +861,14 @@ async fn proxy_to_endpoint(
         });
 
         let (mut parts, _) = response.into_parts();
-        if state.config.service_routing.auth_enabled {
+        if state.config.service_routing.enable_gateway_service_auth {
             crate::auth::service_session::strip_response_cookies(&mut parts.headers);
         }
         return Ok(Response::from_parts(parts, Body::empty()));
     }
 
     let (mut parts, body) = response.into_parts();
-    if state.config.service_routing.auth_enabled {
+    if state.config.service_routing.enable_gateway_service_auth {
         crate::auth::service_session::strip_response_cookies(&mut parts.headers);
     }
     Ok(Response::from_parts(parts, Body::new(body)))
@@ -1168,7 +1190,7 @@ fn is_gateway_auth_cookie(name: &str, enable_gateway_service_auth: bool) -> bool
     name.eq_ignore_ascii_case("CF_Authorization")
         || name.eq_ignore_ascii_case("cf-authorization")
         || (enable_gateway_service_auth
-            && name.to_ascii_lowercase().starts_with("__host-openshell-"))
+            && openshell_core::app_listener::is_gateway_service_auth_cookie(name.as_bytes()))
 }
 
 pub fn emit_service_endpoint_config_event(endpoint: &ServiceEndpoint, url: &str, created: bool) {
@@ -1467,11 +1489,11 @@ mod tests {
         use tower::ServiceExt as _;
 
         for routing_enabled in [false, true] {
-            for auth_enabled in [false, true] {
+            for enable_gateway_service_auth in [false, true] {
                 let mut state = crate::grpc::test_support::test_server_state().await;
                 let config = &mut Arc::get_mut(&mut state).unwrap().config;
                 config.service_routing.enabled = routing_enabled;
-                config.service_routing.auth_enabled = auth_enabled;
+                config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
                 let response = crate::http_router(state)
                     .oneshot(
                         Request::builder()
@@ -1482,7 +1504,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                if routing_enabled && auth_enabled {
+                if routing_enabled && enable_gateway_service_auth {
                     assert_ne!(response.status(), StatusCode::NOT_FOUND);
                 } else {
                     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -1495,13 +1517,14 @@ mod tests {
     async fn disabled_gateway_routing_rejects_http_and_websocket_on_both_routers() {
         use tower::ServiceExt as _;
 
-        for auth_enabled in [false, true] {
+        for enable_gateway_service_auth in [false, true] {
             for hashed in [false, true] {
                 for listener_enabled in [false, true] {
                     let mut state = crate::grpc::test_support::test_server_state().await;
                     let inner = Arc::get_mut(&mut state).unwrap();
                     inner.config.service_routing.enabled = false;
-                    inner.config.service_routing.auth_enabled = auth_enabled;
+                    inner.config.service_routing.enable_gateway_service_auth =
+                        enable_gateway_service_auth;
                     inner.config.supervisor_app_listener.enabled = listener_enabled;
                     inner.config.name = "gateway-a".into();
                     inner.config.service_routing.service_hostname_format = if hashed {
@@ -1558,7 +1581,7 @@ mod tests {
             inner.config.supervisor_app_listener.enabled = enabled;
             inner.config.mtls_auth.enabled = true;
             inner.config.auth.allow_unauthenticated_users = false;
-            assert!(!inner.config.service_routing.auth_enabled);
+            assert!(!inner.config.service_routing.enable_gateway_service_auth);
             for router in [
                 crate::http::http_router(state.clone()),
                 crate::http::service_http_router(state.clone()),
@@ -1613,7 +1636,7 @@ mod tests {
                 .header(header::AUTHORIZATION, "Bearer application-token")
                 .header("x-openshell-authorization", "application-header")
                 .header("cf-access-authenticated-user-email", "application-value")
-                .header(header::COOKIE, "__Host-openshell-app=app-value; ordinary=retained; cf-authorization=edge-value")
+                .header(header::COOKIE, "__Host-openshell-app=app-value; __HOST-OPENSHELL-SERVICE-SESSION=reserved; ordinary=retained; cf-authorization=edge-value")
                 .body(Body::empty()).unwrap();
             let upstream = build_upstream_request(
                 req,
@@ -1638,7 +1661,11 @@ mod tests {
                 !enabled
             );
             let cookies = upstream.headers()[header::COOKIE].to_str().unwrap();
-            assert_eq!(cookies.contains("__Host-openshell-app"), !enabled);
+            assert!(cookies.contains("__Host-openshell-app"));
+            assert_eq!(
+                cookies.contains("__HOST-OPENSHELL-SERVICE-SESSION"),
+                !enabled
+            );
             assert!(cookies.contains("ordinary=retained"));
             assert!(!cookies.contains("cf-authorization"));
         }
@@ -1659,7 +1686,7 @@ mod tests {
         inner.config.mtls_auth.enabled = true;
         inner.config.auth.allow_unauthenticated_users = false;
         inner.config.service_routing = config();
-        inner.config.service_routing.auth_enabled = true;
+        inner.config.service_routing.enable_gateway_service_auth = true;
         let peer = ServicePeer {
             identity: Some(Identity {
                 subject: "verified-user".into(),
@@ -1782,7 +1809,7 @@ mod tests {
         use hyper::service::service_fn;
         use tower::ServiceExt;
 
-        for (auth_enabled, listener_enabled) in
+        for (enable_gateway_service_auth, listener_enabled) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
             let mut state = test_server_state().await;
@@ -1791,7 +1818,7 @@ mod tests {
             inner.config.mtls_auth.enabled = true;
             inner.config.auth.allow_unauthenticated_users = false;
             inner.config.service_routing = config();
-            inner.config.service_routing.auth_enabled = auth_enabled;
+            inner.config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
             let mut endpoint = endpoint();
             endpoint.authorization_mode = ServiceAuthorizationMode::BearerPassthrough as i32;
             state.store.put_message(&endpoint).await.unwrap();
@@ -1819,8 +1846,8 @@ mod tests {
                             assert!(!request.headers().contains_key("x-forwarded-client-cert"));
                             assert!(!request.headers().contains_key("cf-access-jwt-assertion"));
                             assert_eq!(
-                                request.headers().contains_key(header::COOKIE),
-                                !auth_enabled
+                                request.headers()[header::COOKIE],
+                                "__Host-openshell-owned=application-cookie"
                             );
                             let body = request.into_body().collect().await.unwrap().to_bytes();
                             let mut response = Response::new(Body::from(body));
@@ -1871,17 +1898,14 @@ mod tests {
                 .header("cf-access-jwt-assertion", "edge-token")
                 .body(Body::from("application-payload"))
                 .unwrap();
-            if auth_enabled {
+            if enable_gateway_service_auth {
                 request.extensions_mut().insert(peer);
             }
             let response = crate::http::http_router(state)
                 .oneshot(request)
                 .await
                 .unwrap();
-            assert_eq!(
-                response.headers().contains_key(header::SET_COOKIE),
-                !auth_enabled
-            );
+            assert!(response.headers().contains_key(header::SET_COOKIE));
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response.into_body().collect().await.unwrap().to_bytes(),
@@ -2040,7 +2064,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.bind_address = addr;
-        inner.config.service_routing.auth_login_origins =
+        inner.config.service_routing.service_auth_login_origins =
             vec![format!("https://gateway.example.test:{}", addr.port())];
         inner.config.tls = Some(openshell_core::TlsConfig {
             cert_path: dir.path().join("server-cert.pem"),
@@ -2230,7 +2254,7 @@ mod tests {
                 endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
                 Some("http://default--my-sandbox--web.dev.openshell.localhost:8080/")
             );
-            cfg.service_routing.auth_enabled = true;
+            cfg.service_routing.enable_gateway_service_auth = true;
             assert_eq!(
                 endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
                 Some("https://default--my-sandbox--web.dev.openshell.localhost:8080/")

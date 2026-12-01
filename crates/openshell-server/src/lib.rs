@@ -1359,6 +1359,7 @@ pub(crate) async fn run_server(
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
     grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
+    auth::service_session::spawn_cleanup(state.clone(), shutdown_rx.clone());
     grpc::mutation_replay::spawn_expiry_sweeper(state.clone(), shutdown_rx.clone());
     provider_profile_sources::spawn_refresh(state.clone());
     provider_refresh::spawn_refresh_worker(state.clone(), Duration::from_mins(1));
@@ -1608,6 +1609,8 @@ fn spawn_gateway_connection(
                     match acceptor.acceptor().accept(stream).await {
                         Ok(tls_stream) => {
                             let peer_identity = multiplex::extract_peer_identity(&tls_stream);
+                            let certificate_expires_at_ms =
+                                multiplex::extract_peer_certificate_expiry(&tls_stream);
                             let certificate_sha256 =
                                 match multiplex::extract_peer_certificate_sha256(&tls_stream) {
                                     Ok(fingerprint) => fingerprint,
@@ -1617,10 +1620,11 @@ fn spawn_gateway_connection(
                                     }
                                 };
                             if let Err(e) = service
-                                .serve_with_verified_certificate(
+                                .serve_with_certificate_expiry(
                                     tls_stream,
                                     peer_identity,
                                     certificate_sha256,
+                                    certificate_expires_at_ms,
                                     ConnectionSource::Peer(addr),
                                 )
                                 .await
@@ -4128,14 +4132,15 @@ mod tests {
         let client_cert = CertificateDer::from(client.der().to_vec());
         let key_pem = client_key.serialize_pem().unwrap();
         let client_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
-        for (enabled, auth_enabled) in [(false, false), (false, true), (true, false), (true, true)]
+        for (enabled, enable_gateway_service_auth) in
+            [(false, false), (false, true), (true, false), (true, true)]
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let mut state = test_state(addr, false).await;
             let inner = Arc::get_mut(&mut state).unwrap();
             inner.config.auth.allow_unauthenticated_users = false;
-            inner.config.service_routing.auth_enabled = auth_enabled;
+            inner.config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
             inner.config.mtls_auth.enabled = true;
             inner.config.supervisor_app_listener.enabled = enabled;
             inner.config.tls = Some(openshell_core::TlsConfig {
@@ -4199,12 +4204,12 @@ mod tests {
                     .unwrap();
                 let response = String::from_utf8_lossy(&response);
                 assert!(
-                    response.starts_with(if authenticated || !auth_enabled {
+                    response.starts_with(if authenticated || !enable_gateway_service_auth {
                         "HTTP/1.1 404"
                     } else {
                         "HTTP/1.1 401"
                     }),
-                    "listener={enabled}, auth={auth_enabled}, authenticated={authenticated}: {response}"
+                    "listener={enabled}, auth={enable_gateway_service_auth}, authenticated={authenticated}: {response}"
                 );
             }
             stop_listener(shutdown, handle).await;

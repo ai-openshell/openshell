@@ -31,7 +31,14 @@ pub const GATEWAY_AUTH: &str = "x-openshell-authorization";
 const LOGIN_COOKIE: &str = "__Host-openshell-service-login";
 const SESSION: &str = "gateway_application_session";
 const REVOKED: &str = "gateway_application_revocation";
-const REVOCATION_SCOPE: &str = "__gateway_application_auth";
+const LOGIN_ATTEMPT: &str = "gateway_application_login_attempt";
+const RETIRED: &str = "gateway_application_retired_session";
+const PRINCIPAL_LIMIT: u16 = 1024;
+const CLEANUP_PAGE_SIZE: u16 = 128;
+const LOGIN_RATE_LIMIT: u64 = 12;
+const LOGIN_WINDOW: u64 = 60;
+const SESSION_LIFETIME: u64 = 600;
+const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 struct Session {
@@ -41,7 +48,8 @@ struct Session {
     login_state: String,
     handle: String,
     credential_id: String,
-    cookie_key: String,
+    #[serde(default)]
+    workspace: String,
     redeemed: bool,
     revoked: bool,
 }
@@ -70,7 +78,11 @@ fn random() -> Result<String, Status> {
         .map_err(|_| internal())
 }
 fn session(record: &ObjectRecord) -> Result<Session, Status> {
-    serde_json::from_slice(&record.payload).map_err(|_| internal())
+    let mut value: Session = serde_json::from_slice(&record.payload).map_err(|_| internal())?;
+    if value.workspace.is_empty() {
+        value.workspace.clone_from(&record.workspace);
+    }
+    Ok(value)
 }
 fn credential_handle(value: &Session) -> Result<CredentialHandle, Status> {
     CredentialHandle::decode(
@@ -112,7 +124,7 @@ fn token_revocation_key(token: &str) -> Result<String, Status> {
     Ok(format!("jwt-{}", digest(signed)?))
 }
 
-pub async fn check_token(state: &ServerState, token: &str) -> Result<(), Status> {
+pub(super) async fn check_token(state: &ServerState, token: &str) -> Result<(), Status> {
     if token.len() > 16384 || token_expiry(token)? <= now() {
         return Err(Status::unauthenticated("expired or invalid credential"));
     }
@@ -130,7 +142,10 @@ pub async fn check_token(state: &ServerState, token: &str) -> Result<(), Status>
     Ok(())
 }
 
-pub async fn check_certificate(state: &ServerState, fingerprint: &str) -> Result<(), Status> {
+pub(super) async fn check_certificate(
+    state: &ServerState,
+    fingerprint: &str,
+) -> Result<(), Status> {
     if state
         .store
         .get(REVOKED, &format!("mtls-{fingerprint}"))
@@ -189,7 +204,7 @@ fn trusted_login_origin(state: &ServerState, value: &str) -> Result<url::Url, St
     if !state
         .config
         .service_routing
-        .auth_login_origins
+        .service_auth_login_origins
         .iter()
         .any(|allowed| origin(allowed).is_ok_and(|allowed| allowed.origin() == candidate.origin()))
     {
@@ -256,7 +271,7 @@ async fn active_token(
     host: &str,
     workspace: &str,
     value: &str,
-) -> Result<String, Status> {
+) -> Result<(String, u64), Status> {
     let key = digest(value)?;
     let record = state
         .store
@@ -266,10 +281,9 @@ async fn active_token(
         .ok_or_else(|| Status::unauthenticated("session expired or revoked"))?;
     let session = session(&record)?;
     if !session.redeemed
-        || session.cookie_key != key
         || session.revoked
         || session.host != host
-        || record.workspace != workspace
+        || session.workspace != workspace
         || session.expires <= now()
     {
         return Err(Status::unauthenticated("session expired or wrong host"));
@@ -282,6 +296,74 @@ async fn active_token(
             credential_handle(&session)?,
         )
         .await
+        .map(|token| (token, session.expires))
+}
+
+/// Only non-secret identifiers survive the HTTP authentication boundary.
+#[derive(Clone, Default)]
+pub struct UpgradeAuthorization {
+    expires: Option<u64>,
+    session: Option<String>,
+    revocations: Vec<String>,
+}
+
+impl UpgradeAuthorization {
+    fn bound(&mut self, expiry: u64) {
+        self.expires = Some(self.expires.map_or(expiry, |previous| previous.min(expiry)));
+    }
+
+    async fn check(&self, state: &ServerState) -> Result<(), Status> {
+        if self.expires.is_some_and(|expiry| expiry <= now()) {
+            return Err(Status::unauthenticated("application credential expired"));
+        }
+        if let Some(key) = &self.session {
+            let record = state
+                .store
+                .get(SESSION, key)
+                .await
+                .map_err(|_| internal())?
+                .ok_or_else(|| Status::unauthenticated("application session ended"))?;
+            let value = session(&record)?;
+            if value.revoked || !value.redeemed || value.expires <= now() {
+                return Err(Status::unauthenticated("application session ended"));
+            }
+        }
+        for key in &self.revocations {
+            if state
+                .store
+                .get(REVOKED, key)
+                .await
+                .map_err(|_| internal())?
+                .is_some()
+            {
+                return Err(Status::unauthenticated("application credential revoked"));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn until_invalid(&self, state: &ServerState) {
+        let expiry = async {
+            if let Some(expiry) = self.expires {
+                tokio::time::sleep(std::time::Duration::from_secs(expiry.saturating_sub(now())))
+                    .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(expiry);
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { () = &mut expiry => return, _ = interval.tick() => {} }
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.check(state)).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    }
 }
 
 pub async fn authorize_request(
@@ -303,11 +385,14 @@ pub async fn authorize_request(
     }
     let mut headers = req.headers().clone();
     let mut consumed = false;
+    let mut upgrade = UpgradeAuthorization::default();
     let token = if let Some(value) = session {
         secure(req)?;
         ambient_request(req)?;
         let host = request_origin(req)?.origin().ascii_serialization();
-        let token = active_token(state, &host, workspace, &value).await?;
+        let (token, expires) = active_token(state, &host, workspace, &value).await?;
+        upgrade.session = Some(digest(&value)?);
+        upgrade.bound(expires);
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| internal())?,
@@ -333,7 +418,26 @@ pub async fn authorize_request(
         consumed = true;
         super::authenticator::bearer_credential(&headers).map(str::to_string)
     };
-    service_access::authorize(state, &headers, &peer, workspace).await?;
+    let principal = service_access::authorize(state, &headers, &peer, workspace).await?;
+    req.extensions_mut().insert(ApplicationPrincipal(principal));
+    if let Some(token) = &token {
+        upgrade.bound(token_expiry(token)?);
+        upgrade.revocations.push(token_revocation_key(token)?);
+    }
+    if (state.config.mtls_auth.enabled || state.config.mtls_auth.operator_enabled)
+        && let Some(fingerprint) = &peer.certificate_sha256
+    {
+        let expiry = peer
+            .certificate_expires_at_ms
+            .and_then(|ms| u64::try_from(ms / 1000).ok())
+            .ok_or_else(|| Status::unauthenticated("verified certificate expiration required"))?;
+        upgrade.bound(expiry);
+        upgrade.revocations.push(format!("mtls-{fingerprint}"));
+    }
+    if upgrade.expires.is_some_and(|expiry| expiry <= now()) {
+        return Err(Status::unauthenticated("application credential expired"));
+    }
+    req.extensions_mut().insert(upgrade);
     if consumed
         || token.as_deref().is_some_and(|gateway| {
             super::authenticator::bearer_credential(req.headers()) == Some(gateway)
@@ -344,36 +448,131 @@ pub async fn authorize_request(
     Ok(token)
 }
 
-async fn cleanup(state: &ServerState, workspace: &str) -> Result<(), Status> {
-    for record in state
-        .store
-        .list(SESSION, workspace, 1024, 0)
-        .await
-        .map_err(|_| internal())?
-    {
-        let value = session(&record)?;
+#[derive(Clone)]
+struct ApplicationPrincipal(Principal);
+
+fn principal_scope(principal: &Principal) -> Result<String, Status> {
+    let identity = principal
+        .user_identity()
+        .ok_or_else(|| Status::permission_denied("user identity required"))?;
+    digest(&format!("{:?}:{}", identity.provider, identity.subject))
+}
+
+async fn cleanup_record(state: &ServerState, record: &ObjectRecord) -> Result<(), Status> {
+    if record.object_type == SESSION || record.object_type == RETIRED {
+        let value = session(record)?;
         if value.revoked
             || value.expires <= now()
             || !value.redeemed && value.pending_until <= now()
         {
-            retire_session(state, &record, value).await?;
+            retire_session(state, record, value).await?;
         }
-    }
-    for record in state
-        .store
-        .list(REVOKED, REVOCATION_SCOPE, 1024, 0)
-        .await
-        .map_err(|_| internal())?
-    {
-        if serde_json::from_slice::<u64>(&record.payload).map_err(|_| internal())? <= now() {
-            state
-                .store
-                .delete(REVOKED, &record.id)
-                .await
-                .map_err(|_| internal())?;
+    } else if serde_json::from_slice::<u64>(&record.payload).map_err(|_| internal())? <= now() {
+        match state
+            .store
+            .delete_if(&record.object_type, &record.id, record.resource_version)
+            .await
+        {
+            Ok(_) | Err(PersistenceError::Conflict { .. }) => {}
+            Err(_) => return Err(internal()),
         }
     }
     Ok(())
+}
+
+async fn cleanup_scope(state: &ServerState, kind: &str, owner: &str) -> Result<(), Status> {
+    for record in state
+        .store
+        .list(kind, owner, u32::from(PRINCIPAL_LIMIT), 0)
+        .await
+        .map_err(|_| internal())?
+    {
+        cleanup_record(state, &record).await?;
+    }
+    Ok(())
+}
+
+async fn admit_login(state: &ServerState, owner: &str) -> Result<(), Status> {
+    cleanup_scope(state, LOGIN_ATTEMPT, owner).await?;
+    let key = random()?;
+    state
+        .store
+        .create_if_workspace_count_below(
+            LOGIN_ATTEMPT,
+            &key,
+            &key,
+            owner,
+            &serde_json::to_vec(&(now() + LOGIN_WINDOW)).map_err(|_| internal())?,
+            None,
+            LOGIN_RATE_LIMIT,
+        )
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(|| Status::resource_exhausted("browser login rate limit reached"))?;
+    cleanup_scope(state, SESSION, owner).await?;
+    if state
+        .store
+        .list(SESSION, owner, u32::from(PRINCIPAL_LIMIT), 0)
+        .await
+        .map_err(|_| internal())?
+        .len()
+        >= usize::from(PRINCIPAL_LIMIT)
+    {
+        return Err(Status::resource_exhausted("browser session limit reached"));
+    }
+    Ok(())
+}
+
+pub fn spawn_cleanup(
+    state: std::sync::Arc<ServerState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    // Existing credential secrets must also be retired after auth is disabled.
+    tokio::spawn(async move {
+        let mut cursors: [Option<crate::persistence::ObjectCursor>; 4] =
+            std::array::from_fn(|_| None);
+        let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { _ = shutdown.changed() => return, _ = interval.tick() => {} }
+            for (kind, cursor) in [SESSION, RETIRED, REVOKED, LOGIN_ATTEMPT]
+                .into_iter()
+                .zip(&mut cursors)
+            {
+                let sweep = async {
+                    let page = state
+                        .store
+                        .list_by_type_after(kind, cursor.as_ref(), u32::from(CLEANUP_PAGE_SIZE))
+                        .await
+                        .map_err(|_| internal())?;
+                    *cursor = if page.len() == usize::from(CLEANUP_PAGE_SIZE) {
+                        page.last().map(crate::persistence::ObjectCursor::from)
+                    } else {
+                        None
+                    };
+                    for record in page {
+                        if !matches!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                cleanup_record(&state, &record)
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            tracing::warn!("application session cleanup deferred");
+                        }
+                    }
+                    Ok::<_, Status>(())
+                };
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    result = tokio::time::timeout(std::time::Duration::from_secs(5), sweep) => {
+                        if !matches!(result, Ok(Ok(()))) { tracing::warn!("application session cleanup will retry"); }
+                    }
+                }
+            }
+        }
+    });
 }
 
 async fn retire_session(
@@ -387,7 +586,7 @@ async fn retire_session(
     let claim = match state
         .store
         .put_if(
-            SESSION,
+            &record.object_type,
             &record.id,
             &record.name,
             &record.workspace,
@@ -401,17 +600,22 @@ async fn retire_session(
         Err(PersistenceError::Conflict { .. }) => return Ok(()),
         Err(_) => return Err(internal()),
     };
-    state
+    let deletion = state
         .credentials
         .delete_application_token(
-            &record.workspace,
+            &value.workspace,
             &value.credential_id,
             credential_handle(&value)?,
         )
-        .await?;
+        .await;
+    if let Err(error) = deletion
+        && error.code() != tonic::Code::NotFound
+    {
+        return Err(error);
+    }
     match state
         .store
-        .delete_if(SESSION, &record.id, claim.resource_version)
+        .delete_if(&record.object_type, &record.id, claim.resource_version)
         .await
     {
         Ok(_) | Err(PersistenceError::Conflict { .. }) => Ok(()),
@@ -514,7 +718,8 @@ pub async fn control(state: &ServerState, mut req: Request<Body>) -> Result<Resp
     }
     let token = super::authenticator::bearer_credential(req.headers())
         .ok_or_else(|| Status::unauthenticated("gateway token required"))?;
-    cleanup(state, &workspace).await?;
+    let owner = principal_scope(&principal)?;
+    admit_login(state, &owner).await?;
     let value = random()?;
     let key = digest(&value)?;
     let credential = state
@@ -523,26 +728,63 @@ pub async fn control(state: &ServerState, mut req: Request<Body>) -> Result<Resp
         .await?;
     let record = Session {
         host: target.origin().ascii_serialization(),
-        expires: token_expiry(token)?.min(now() + 600),
+        expires: token_expiry(token)?.min(now() + SESSION_LIFETIME),
         pending_until: now() + 120,
         login_state: digest(&login.state)?,
         handle: URL_SAFE_NO_PAD.encode(credential.encode_to_vec()),
         credential_id: key.clone(),
-        cookie_key: String::new(),
+        workspace: workspace.clone(),
         redeemed: false,
         revoked: false,
     };
     let payload = serde_json::to_vec(&record).map_err(|_| internal())?;
     let result = state
         .store
-        .create_if_workspace_count_below(SESSION, &key, &key, &workspace, &payload, None, 1024)
+        .create_if_workspace_count_below(
+            SESSION,
+            &key,
+            &key,
+            &owner,
+            &payload,
+            None,
+            u64::from(PRINCIPAL_LIMIT),
+        )
         .await;
     if !matches!(result, Ok(Some(_))) {
-        state
+        let original = match result {
+            Ok(None) => Status::resource_exhausted("browser session limit reached"),
+            _ => internal(),
+        };
+        if let Err(error) = state
             .credentials
             .delete_application_token(&workspace, &key, credential)
-            .await?;
-        return Err(Status::resource_exhausted("browser session unavailable"));
+            .await
+        {
+            let mut retired = record;
+            retired.revoked = true;
+            let payload = serde_json::to_vec(&retired).map_err(|_| internal())?;
+            // A failed compensating deletion must remain available to the reaper.
+            if state
+                .store
+                .put_if(
+                    RETIRED,
+                    &key,
+                    &key,
+                    &owner,
+                    &payload,
+                    None,
+                    WriteCondition::MustCreate,
+                )
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    "failed to persist application credential cleanup; credential backend requires reconciliation"
+                );
+            }
+            tracing::warn!(code = ?error.code(), "application credential cleanup deferred");
+        }
+        return Err(original);
     }
     target.set_path(&format!("{PREFIX}/redeem"));
     target.query_pairs_mut().append_pair("code", &value);
@@ -603,7 +845,7 @@ pub async fn handle(
         let mut value = session(&record)?;
         let nonce = cookie(req.headers(), LOGIN_COOKIE)?
             .ok_or_else(|| Status::unauthenticated("missing login state"))?;
-        if record.workspace != workspace
+        if value.workspace != workspace
             || value.host != request_origin(req)?.origin().ascii_serialization()
             || value.redeemed
             || value.revoked
@@ -626,7 +868,6 @@ pub async fn handle(
         value.redeemed = true;
         let session_cookie = random()?;
         let session_key = digest(&session_cookie)?;
-        value.cookie_key.clone_from(&session_key);
         let payload = serde_json::to_vec(&value).map_err(|_| internal())?;
         state
             .store
@@ -640,7 +881,7 @@ pub async fn handle(
                     object_type: SESSION.into(),
                     id: session_key.clone(),
                     name: session_key,
-                    workspace: workspace.into(),
+                    workspace: record.workspace.clone(),
                     payload,
                 },
             ])
@@ -670,39 +911,13 @@ pub async fn handle(
                 .await
                 .map_err(|_| internal())?
             {
-                let mut value = session(&record)?;
-                if record.workspace != workspace
+                let value = session(&record)?;
+                if value.workspace != workspace
                     || value.host != request_origin(req)?.origin().ascii_serialization()
                 {
                     return Err(Status::permission_denied("wrong session host"));
                 }
-                value.revoked = true;
-                state
-                    .store
-                    .put_if(
-                        SESSION,
-                        &key,
-                        &key,
-                        workspace,
-                        &serde_json::to_vec(&value).map_err(|_| internal())?,
-                        None,
-                        WriteCondition::MatchResourceVersion(record.resource_version),
-                    )
-                    .await
-                    .map_err(|_| internal())?;
-                state
-                    .credentials
-                    .delete_application_token(
-                        workspace,
-                        &value.credential_id,
-                        credential_handle(&value)?,
-                    )
-                    .await?;
-                state
-                    .store
-                    .delete(SESSION, &key)
-                    .await
-                    .map_err(|_| internal())?;
+                retire_session(state, &record, value).await?;
             }
         }
         return with_cookie(
@@ -730,25 +945,50 @@ pub async fn handle(
                 .get::<ServicePeer>()
                 .and_then(|p| p.certificate_sha256.as_ref())
                 .ok_or_else(|| Status::invalid_argument("gateway credential required"))?;
-            (format!("mtls-{fingerprint}"), u64::MAX)
+            let expires = req
+                .extensions()
+                .get::<ServicePeer>()
+                .and_then(|peer| peer.certificate_expires_at_ms)
+                .and_then(|ms| u64::try_from(ms / 1000).ok())
+                .filter(|expiry| *expiry > now())
+                .ok_or_else(|| {
+                    Status::unauthenticated("verified certificate expiration required")
+                })?;
+            (format!("mtls-{fingerprint}"), expires)
         };
-        cleanup(state, workspace).await?;
-        if state
+        let owner = req
+            .extensions()
+            .get::<ApplicationPrincipal>()
+            .ok_or_else(internal)
+            .and_then(|principal| principal_scope(&principal.0))?;
+        cleanup_scope(state, REVOKED, &owner).await?;
+        let result = state
             .store
             .create_if_workspace_count_below(
                 REVOKED,
                 &key,
                 &key,
-                REVOCATION_SCOPE,
+                &owner,
                 &serde_json::to_vec(&expires).map_err(|_| internal())?,
                 None,
-                1024,
+                u64::from(PRINCIPAL_LIMIT),
             )
-            .await
-            .map_err(|_| internal())?
-            .is_none()
-        {
-            return Err(Status::resource_exhausted("revocation limit reached"));
+            .await;
+        if !matches!(result, Ok(Some(_))) {
+            // Another request may have applied the same revocation while this
+            // caller waited for admission, including the final quota slot.
+            let already_revoked = state
+                .store
+                .get(REVOKED, &key)
+                .await
+                .map_err(|_| internal())?
+                .is_some();
+            if !already_revoked {
+                return Err(match result {
+                    Ok(None) => Status::resource_exhausted("revocation limit reached"),
+                    _ => internal(),
+                });
+            }
         }
         return with_cookie(
             StatusCode::NO_CONTENT.into_response(),
@@ -814,7 +1054,11 @@ pub fn strip_response_cookies(headers: &mut HeaderMap) {
                 .to_str()
                 .ok()
                 .and_then(|v| v.split_once('='))
-                .is_some_and(|(name, _)| !name.trim().starts_with("__Host-openshell-"))
+                .is_some_and(|(name, _)| {
+                    !openshell_core::app_listener::is_gateway_service_auth_cookie(
+                        name.trim().as_bytes(),
+                    )
+                })
         })
         .cloned()
         .collect();
@@ -824,7 +1068,49 @@ pub fn strip_response_cookies(headers: &mut HeaderMap) {
     }
 }
 
-pub fn error(status: &Status) -> Response {
+pub fn request_error(state: &ServerState, req: &Request<Body>, status: &Status) -> Response {
+    let mut response = error(status);
+    let browser_navigation = req.method() == Method::GET
+        && req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("text/html"));
+    if status.code() == tonic::Code::Unauthenticated
+        && browser_navigation
+        && secure(req).is_ok()
+        && let Some(login) = state
+            .config
+            .service_routing
+            .service_auth_login_origins
+            .first()
+        && let (Ok(mut login), Ok(service)) = (origin(login), request_origin(req))
+    {
+        login.set_path(CONTROL);
+        login
+            .query_pairs_mut()
+            .append_pair("service_origin", &service.origin().ascii_serialization());
+        let href = login
+            .as_str()
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;");
+        *response.body_mut() = Body::from(format!(
+            "<!doctype html><title>OpenShell sign in required</title><a href=\"{href}\">Sign in to this service</a>"
+        ));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
+        );
+    }
+    response
+}
+
+pub(super) fn error(status: &Status) -> Response {
     let code = match status.code() {
         tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
         tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
@@ -832,8 +1118,52 @@ pub fn error(status: &Status) -> Response {
         tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let mut response =
-        crate::service_routing::service_error_response(code, "Application authentication failed");
+    let (reason, category) = match status.code() {
+        tonic::Code::Unauthenticated => (
+            "Application authentication required",
+            "authentication_required",
+        ),
+        tonic::Code::PermissionDenied => ("Application access denied", "access_denied"),
+        tonic::Code::InvalidArgument => (
+            "Invalid application authentication request",
+            "invalid_request",
+        ),
+        tonic::Code::ResourceExhausted
+            if status.message() == "browser login rate limit reached" =>
+        {
+            (
+                "Browser sign-in rate limit reached",
+                "browser_login_rate_limited",
+            )
+        }
+        tonic::Code::ResourceExhausted if status.message() == "browser session limit reached" => {
+            ("Browser session limit reached", "browser_session_limit")
+        }
+        tonic::Code::ResourceExhausted if status.message() == "revocation limit reached" => (
+            "Application credential revocation limit reached",
+            "credential_revocation_limit",
+        ),
+        tonic::Code::ResourceExhausted => (
+            "Application authentication capacity exceeded",
+            "capacity_exceeded",
+        ),
+        _ => (
+            "Application authentication temporarily unavailable",
+            "temporarily_unavailable",
+        ),
+    };
+    let mut response = crate::service_routing::service_error_response(code, reason);
+    response
+        .headers_mut()
+        .insert("x-openshell-auth-error", HeaderValue::from_static(category));
+    if matches!(
+        code,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     if code == StatusCode::UNAUTHORIZED {
         response
             .headers_mut()
@@ -852,6 +1182,221 @@ pub mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
+    #[test]
+    fn response_cookies_reserve_only_gateway_session_names_in_any_case() {
+        let mut headers = HeaderMap::new();
+        for cookie in [
+            "__Host-openshell-app=x; Secure",
+            "__HOST-OPENSHELL-SERVICE-SESSION=evil; Secure",
+            "__Host-openshell-service-login=evil; Secure",
+            "application=y",
+        ] {
+            headers.append(header::SET_COOKIE, cookie.parse().unwrap());
+        }
+        strip_response_cookies(&mut headers);
+        let cookies: Vec<_> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, ["__Host-openshell-app=x; Secure", "application=y"]);
+    }
+
+    #[test]
+    fn revocation_identifies_authenticated_signing_input_not_signature_encoding() {
+        assert_eq!(
+            token_revocation_key("header.payload.signature-a").unwrap(),
+            token_revocation_key("header.payload.signature-b").unwrap()
+        );
+        assert_ne!(
+            token_revocation_key("header.payload.signature-a").unwrap(),
+            token_revocation_key("header.other.signature-a").unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn login_rate_admission_is_shared_and_isolated_per_principal() {
+        let state = test_server_state().await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..LOGIN_RATE_LIMIT + 4 {
+            let state = state.clone();
+            tasks.spawn(async move { admit_login(&state, "alice").await });
+        }
+        let mut accepted = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Ok(()) => accepted += 1,
+                Err(error) => assert_eq!(error.code(), tonic::Code::ResourceExhausted),
+            }
+        }
+        assert_eq!(accepted, LOGIN_RATE_LIMIT);
+        admit_login(&state, "bob").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reaper_deletes_expired_session_credentials_without_a_new_login() {
+        let (_issuer, state, token) = fixture().await;
+        let cookie = browser_login(&state, &token).await;
+        let key = digest(cookie.split_once('=').unwrap().1.split(';').next().unwrap()).unwrap();
+        let record = state.store.get(SESSION, &key).await.unwrap().unwrap();
+        let mut value = session(&record).unwrap();
+        value.expires = now();
+        let handle = credential_handle(&value).unwrap();
+        state
+            .store
+            .put_if(
+                SESSION,
+                &key,
+                &key,
+                &record.workspace,
+                &serde_json::to_vec(&value).unwrap(),
+                None,
+                WriteCondition::MatchResourceVersion(record.resource_version),
+            )
+            .await
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        spawn_cleanup(state.clone(), shutdown);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while state.store.get(SESSION, &key).await.unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .credentials
+                .resolve_application_token(&value.workspace, &value.credential_id, handle)
+                .await
+                .is_err()
+        );
+        stop.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_upgrade_observes_logout_and_credential_expiry() {
+        let (_issuer, state, token) = fixture().await;
+        let cookie = browser_login(&state, &token).await;
+        let mut req = application(&cookie);
+        authorize_request(&state, &mut req, "default")
+            .await
+            .unwrap();
+        let authorization = req
+            .extensions()
+            .get::<UpgradeAuthorization>()
+            .unwrap()
+            .clone();
+        authorization.check(&state).await.unwrap();
+        let mut logout = request(Method::DELETE, &format!("{APP}{PREFIX}/session"));
+        logout
+            .headers_mut()
+            .insert(header::ORIGIN, APP.parse().unwrap());
+        logout
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        assert_eq!(send(&state, logout).await.status(), StatusCode::NO_CONTENT);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            authorization.until_invalid(&state),
+        )
+        .await
+        .unwrap();
+        let expired = UpgradeAuthorization {
+            expires: Some(now()),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            expired.until_invalid(&state),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn racing_duplicate_revocations_never_report_backend_failure() {
+        let (_issuer, state, token) = fixture().await;
+        let revoke = || {
+            let mut req = request(Method::DELETE, &format!("{APP}{PREFIX}/credential"));
+            req.headers_mut()
+                .insert(header::ORIGIN, APP.parse().unwrap());
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            req
+        };
+        let (left, right) = tokio::join!(send(&state, revoke()), send(&state, revoke()));
+        assert!(
+            left.status() == StatusCode::NO_CONTENT || right.status() == StatusCode::NO_CONTENT
+        );
+        for response in [left, right] {
+            assert!(matches!(
+                response.status(),
+                StatusCode::NO_CONTENT | StatusCode::UNAUTHORIZED
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_principals_full_revocation_quota_does_not_block_revocation() {
+        let (_issuer, state, token) = fixture().await;
+        let writes = (0..PRINCIPAL_LIMIT)
+            .map(|n| {
+                let key = format!("other-credential-{n}");
+                AtomicWrite::Create {
+                    object_type: REVOKED.into(),
+                    id: key.clone(),
+                    name: key,
+                    workspace: digest("Oidc:other-user").unwrap(),
+                    payload: serde_json::to_vec(&(now() + 3600)).unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        state.store.write_atomically(&writes).await.unwrap();
+        let mut req = request(Method::DELETE, &format!("{APP}{PREFIX}/credential"));
+        req.headers_mut()
+            .insert(header::ORIGIN, APP.parse().unwrap());
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert_eq!(send(&state, req).await.status(), StatusCode::NO_CONTENT);
+        let record = state
+            .store
+            .get(REVOKED, &token_revocation_key(&token).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.workspace, digest("Oidc:user-42").unwrap());
+        assert_eq!(
+            serde_json::from_slice::<u64>(&record.payload).unwrap(),
+            token_expiry(&token).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_authentication_errors_offer_only_the_configured_login_origin() {
+        let (_issuer, state, _) = fixture().await;
+        let mut req = request(Method::GET, APP);
+        req.headers_mut()
+            .insert(header::ACCEPT, "text/html".parse().unwrap());
+        let response = request_error(&state, &req, &Status::unauthenticated("private details"));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("https://gateway.example.com/auth/services?service_origin="));
+        assert!(!body.contains("private details"));
+        for (status, expected) in [
+            (Status::permission_denied("secret"), "access_denied"),
+            (Status::resource_exhausted("secret"), "capacity_exceeded"),
+            (Status::unavailable("secret"), "temporarily_unavailable"),
+        ] {
+            assert_eq!(error(&status).headers()["x-openshell-auth-error"], expected);
+        }
+    }
+
     const APP: &str = "https://default--demo--web.services.example.com";
     const GATEWAY: &str = "https://gateway.example.com";
 
@@ -861,8 +1406,8 @@ pub mod tests {
         let mut state = test_server_state().await;
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.auth.allow_unauthenticated_users = false;
-        inner.config.service_routing.auth_enabled = true;
-        inner.config.service_routing.auth_login_origins = vec![GATEWAY.into()];
+        inner.config.service_routing.enable_gateway_service_auth = true;
+        inner.config.service_routing.service_auth_login_origins = vec![GATEWAY.into()];
         inner.config.service_routing.base_domains = vec!["services.example.com".into()];
         inner.config.oidc = Some(serde_json::from_value(serde_json::json!({"issuer":server.uri(),"audience":"openshell-cli","scopes_claim":"scope"})).unwrap());
         inner.admin_role = "openshell-admin".into();
@@ -981,7 +1526,7 @@ pub mod tests {
             .unwrap()
             .config
             .service_routing
-            .auth_login_origins
+            .service_auth_login_origins
             .clear();
         let response = send(
             &state,
@@ -1014,7 +1559,7 @@ pub mod tests {
             login_state: String::new(),
             handle: String::new(),
             credential_id: String::new(),
-            cookie_key: String::new(),
+            workspace: "default".into(),
             redeemed: true,
             revoked: false,
         };
@@ -1026,7 +1571,7 @@ pub mod tests {
                     object_type: SESSION.into(),
                     name: id.clone(),
                     id,
-                    workspace: "default".into(),
+                    workspace: digest("Oidc:user-42").unwrap(),
                     payload: payload.clone(),
                 }
             })
@@ -1098,7 +1643,7 @@ pub mod tests {
         assert_eq!(
             state
                 .store
-                .list(SESSION, "default", 1025, 0)
+                .list(SESSION, &digest("Oidc:user-42").unwrap(), 1025, 0)
                 .await
                 .unwrap()
                 .len(),
@@ -1215,7 +1760,11 @@ pub mod tests {
             StatusCode::UNAUTHORIZED,
             "bootstrap code is never an active cookie"
         );
-        let records = state.store.list(SESSION, "default", 1024, 0).await.unwrap();
+        let records = state
+            .store
+            .list(SESSION, &digest("Oidc:user-42").unwrap(), 1024, 0)
+            .await
+            .unwrap();
         assert_eq!(records.len(), 1);
         assert!(!String::from_utf8_lossy(&records[0].payload).contains(token));
         cookie
@@ -1500,7 +2049,7 @@ pub mod tests {
         );
         let record = state
             .store
-            .list(SESSION, "default", 1, 0)
+            .list(SESSION, &digest("Oidc:user-42").unwrap(), 1, 0)
             .await
             .unwrap()
             .remove(0);
@@ -1512,7 +2061,7 @@ pub mod tests {
                 SESSION,
                 &record.id,
                 &record.name,
-                "default",
+                &record.workspace,
                 &serde_json::to_vec(&value).unwrap(),
                 None,
                 WriteCondition::Unconditional,
@@ -1540,7 +2089,7 @@ pub mod tests {
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.service_routing.base_domains = vec!["services.example.com".into()];
         inner.config.auth.allow_unauthenticated_users = false;
-        inner.config.service_routing.auth_enabled = true;
+        inner.config.service_routing.enable_gateway_service_auth = true;
         inner.config.mtls_auth.enabled = true;
         let peer = ServicePeer {
             secure: true,
@@ -1552,6 +2101,7 @@ pub mod tests {
                 provider: IdentityProvider::Mtls,
             }),
             certificate_sha256: Some("verified-certificate-digest".into()),
+            certificate_expires_at_ms: Some(openshell_core::time::now_ms() + 60_000),
             source: None,
         };
         for enabled in [false, true] {

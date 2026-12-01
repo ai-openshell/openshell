@@ -460,6 +460,10 @@ gatewayConfig:
     # SPIFFE ID prefix. SPIRE must authorize the gateway and attest its Sandbox references.
     # -- Opt in to gateway-mediated sandbox service URLs and forwarding. Disabled for Kubernetes; configure application-listener ingress or explicitly enable this path.
     enable_gateway_service_routing: false
+    # Gateway application authentication is opt-in independently of app listeners.
+    # enable_gateway_service_auth: false
+    # Exact HTTPS control-plane origins; an empty list disables browser login.
+    # service_auth_login_origins: ["https://gateway.example.com"]
 
 # Server configuration
 server:
