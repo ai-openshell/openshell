@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import check_frozen_paths as c
+
+FROZEN = c.load_paths(c.DEFAULT_LIST.read_text())
+
+
+def v(*changes):
+    return c.violations([{"filename": f, "status": s} for f, s in changes], FROZEN)
+
+
+def test_modified_frozen_file_fails():
+    assert v(("crates/openshell-driver-docker/src/lib.rs", "modified")) == [
+        "crates/openshell-driver-docker/src/lib.rs"
+    ]
+
+
+def test_added_under_frozen_dir_fails():
+    assert v(("tasks/scripts/vm/new.sh", "added"))
+    assert v(("tasks/vm.toml", "modified"))
+
+
+def test_deletion_passes():
+    assert v(("crates/openshell-driver-vm/src/lib.rs", "removed")) == []
+
+
+def test_rename_out_passes_and_in_fails():
+    assert v(("docs/x.rs", "renamed")) == []
+    assert v(("crates/openshell-container-runtime/x.rs", "renamed"))
+
+
+def test_outside_and_prefix_lookalikes_pass():
+    assert v(("crates/openshell-driver-docker-extra/lib.rs", "modified")) == []
+    assert v(("crates/openshell-core/src/lib.rs", "modified")) == []
+    assert v(("tasks/vm.toml.bak", "modified")) == []
+    assert v(("crates/openshell-gateway/src/docker.rs", "modified")) == []
+
+
+def test_cli_exit_codes(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps([{"filename": "e2e/configs/gateway/podman.toml", "status": "modified"}]))
+    ok = tmp_path / "ok.json"
+    ok.write_text(json.dumps([{"filename": "e2e/configs/gateway/podman.toml", "status": "removed"}]))
+    assert c.main(["--files-json", str(bad)]) == 1
+    assert c.main(["--files-json", str(ok)]) == 0
+
+
+def test_git_range(tmp_path):
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (tmp_path / "tasks/scripts/vm").mkdir(parents=True)
+    (tmp_path / "tasks/scripts/vm/a.sh").write_text("a\n")
+    (tmp_path / "keep.txt").write_text("k\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "pr")
+    git("rm", "-q", "tasks/scripts/vm/a.sh")
+    (tmp_path / "other.txt").write_text("o\n")
+    git("add", "-A")
+    git("commit", "-qm", "delete")
+    import os
+
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        assert c.violations(c.git_changes("main", "pr"), FROZEN) == []
+    finally:
+        os.chdir(cwd)
