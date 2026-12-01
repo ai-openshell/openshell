@@ -1945,11 +1945,16 @@ For discovery-only readers, verify the TLS client CA and an `OU=discovery`
 certificate whose lowercase DER SHA-256 fingerprint appears in the
 administrator-managed `openshell.gateway.auth.discovery_grants_file` JSON.
 Missing mappings, duplicate fingerprints, invalid scope combinations, and expired
-certificates fail closed. Verify the projected grant file on every replica;
+certificates fail closed. `OU=discovery` remains restricted even without a grants
+configuration and takes precedence over `OU=operator`. Configured grants files
+are validated at startup; reload failures produce rate-limited diagnostics.
+Verify the projected grant file on every replica;
 propagation precedes the gateway's one-second refresh and bounded collection
 rechecks. Do not replace a discovery identity with an operator certificate.
 Single, finite-set, and all-workspaces discovery require explicit selectors;
-workspace users retain membership checks and cannot request platform scope.
+finite sets use `workspace_scope.workspaces.names` (1–64 names). All-workspaces
+has no 64-row ceiling, and platform consumers do not take per-tenant permits.
+Workspace users retain membership checks and cannot request platform scope.
 
 ## Azure PostgreSQL workload identity
 

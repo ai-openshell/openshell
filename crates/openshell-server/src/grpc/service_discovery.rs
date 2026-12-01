@@ -274,40 +274,45 @@ async fn authorize(
 #[derive(Clone, Debug)]
 enum Selection {
     Named(Vec<String>),
+    Set(Vec<String>),
     All,
 }
 
 fn selection(
     scope: Option<&openshell_core::proto::WorkspaceSelector>,
-    names: &[String],
 ) -> Result<Selection, Status> {
-    if !names.is_empty() {
-        if scope.is_some() || names.len() > crate::auth::discovery::MAX_WORKSPACES {
-            return Err(Status::invalid_argument(
-                "choose a workspace selector or up to 64 workspaces",
-            ));
+    use openshell_core::proto::workspace_selector::Selection as Scope;
+    match scope.and_then(|scope| scope.selection.as_ref()) {
+        Some(Scope::Workspaces(set)) => {
+            if set.names.is_empty() || set.names.len() > crate::auth::discovery::MAX_WORKSPACES {
+                return Err(Status::invalid_argument(
+                    "select between 1 and 64 workspaces",
+                ));
+            }
+            let mut names = set.names.clone();
+            for name in &names {
+                super::workspace::validate_workspace_name(name)?;
+            }
+            names.sort();
+            if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Status::invalid_argument("duplicate workspace selection"));
+            }
+            Ok(Selection::Set(names))
         }
-        let mut names = names.to_vec();
-        for name in &names {
-            super::workspace::validate_workspace_name(name)?;
-        }
-        names.sort();
-        if names.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Status::invalid_argument("duplicate workspace selection"));
-        }
-        return Ok(Selection::Named(names));
+        Some(Scope::AllWorkspaces(_)) => Ok(Selection::All),
+        _ => Ok(Selection::Named(vec![
+            selected_workspace_name(scope)?.to_string(),
+        ])),
     }
-    if scope.is_some_and(|scope| {
-        matches!(
-            scope.selection,
-            Some(openshell_core::proto::workspace_selector::Selection::AllWorkspaces(_))
-        )
-    }) {
-        return Ok(Selection::All);
+}
+
+impl Selection {
+    fn tenant_scope(&self) -> Option<&[String]> {
+        match self {
+            Self::Named(names) => Some(names),
+            _ => None,
+        }
     }
-    Ok(Selection::Named(vec![
-        selected_workspace_name(scope)?.to_string(),
-    ]))
 }
 
 async fn authorize_selection(
@@ -316,27 +321,34 @@ async fn authorize_selection(
     selection: &Selection,
 ) -> Result<(), Status> {
     if let Principal::Discovery(reader) = principal {
+        use crate::auth::audit::{AuthzDenial, deny};
         let grant = crate::auth::discovery::grant(
             state.config.auth.discovery_grants_file.as_deref(),
             reader,
         )
-        .await?;
-        match selection {
-            Selection::All if !grant.all_workspaces => {
-                return Err(Status::permission_denied(
-                    "all-workspaces discovery grant required",
-                ));
-            }
-            Selection::Named(names)
-                if !grant.all_workspaces
-                    && names.iter().any(|name| !grant.workspaces.contains(name)) =>
-            {
-                return Err(Status::permission_denied(
-                    "workspace not granted for discovery",
-                ));
-            }
-            _ => return Ok(()),
-        }
+        .await
+        .map_err(|status| crate::auth::discovery::audit_failure(principal, status))?;
+        return match selection {
+            Selection::All if !grant.all_workspaces => Err(deny(
+                principal,
+                AuthzDenial::DiscoveryGrantRequired,
+                "all-workspaces discovery grant required",
+            )),
+            Selection::Named(names) | Selection::Set(names) if !grant.all_workspaces => names
+                .iter()
+                .find(|name| !grant.workspaces.contains(name))
+                .map_or_else(
+                    || Ok(()),
+                    |workspace| {
+                        Err(deny(
+                            principal,
+                            AuthzDenial::DiscoveryWorkspaceNotGranted { workspace },
+                            "workspace not granted for discovery",
+                        ))
+                    },
+                ),
+            _ => Ok(()),
+        };
     }
     match selection {
         Selection::All => {
@@ -344,14 +356,16 @@ async fn authorize_selection(
                 let explicit_dev = state.config.auth.allow_unauthenticated_users
                     && user.identity.provider == crate::auth::identity::IdentityProvider::LocalDev;
                 if !explicit_dev && state.admin_role.is_empty() {
-                    return Err(Status::permission_denied(
+                    return Err(crate::auth::audit::deny(
+                        principal,
+                        crate::auth::audit::AuthzDenial::PlatformAdminRequired,
                         "explicit platform discovery authority required",
                     ));
                 }
             }
             require_platform_admin(&state.admin_role, principal)
         }
-        Selection::Named(names) => {
+        Selection::Named(names) | Selection::Set(names) => {
             for name in names {
                 authorize(state, principal, name).await?;
             }
@@ -363,33 +377,31 @@ async fn authorize_selection(
 async fn active_workspaces(state: &ServerState) -> Result<Vec<String>, Status> {
     let mut cursor: Option<ObjectCursor> = None;
     let mut names = Vec::new();
-    let mut count = 0;
     let mut bytes = 0usize;
     loop {
         let page = state
             .store
-            .list_by_type_after("workspace", cursor.as_ref(), 65)
+            .list_by_type_after("workspace", cursor.as_ref(), 128)
             .await
             .map_err(|_| Status::unavailable("workspace discovery storage unavailable"))?;
-        count += page.len();
         for record in &page {
-            bytes = bytes.saturating_add(record.payload.len());
-            if count > crate::auth::discovery::MAX_WORKSPACES || bytes > MAX_BYTES {
-                return Err(Status::resource_exhausted(
-                    "workspace discovery limit exceeded",
-                ));
-            }
             let workspace = openshell_core::proto::Workspace::decode(record.payload.as_slice())
                 .map_err(|_| Status::internal("invalid workspace record"))?;
             let metadata = workspace
                 .metadata
                 .ok_or_else(|| Status::internal("workspace metadata missing"))?;
             if metadata.deletion_time.is_none() {
+                bytes = bytes.saturating_add(record.payload.len());
+                if bytes > MAX_BYTES {
+                    return Err(Status::resource_exhausted(
+                        "workspace discovery metadata byte limit exceeded",
+                    ));
+                }
                 names.push(metadata.name);
             }
         }
         cursor = page.last().map(ObjectCursor::from);
-        if page.len() < 65 {
+        if page.len() < 128 {
             break;
         }
     }
@@ -403,7 +415,7 @@ async fn selection_workspaces(
 ) -> Result<Vec<String>, Status> {
     match selection {
         Selection::All => active_workspaces(state).await,
-        Selection::Named(names) => {
+        Selection::Named(names) | Selection::Set(names) => {
             let mut active = Vec::new();
             for name in names {
                 match super::workspace::resolve_workspace(state.store.as_ref(), name).await {
@@ -485,7 +497,10 @@ async fn prepare_snapshot(
     tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
         authorize_selection(state, principal, selection).await?;
         let workspaces = selection_workspaces(state, selection).await?;
-        let workspace_permits = state.discovery.admit_workspaces(&workspaces, watch)?;
+        let workspace_permits = match selection.tenant_scope() {
+            Some(names) => state.discovery.admit_workspaces(names, watch)?,
+            None => Vec::new(),
+        };
         let snapshot = selected_snapshot(state, principal, selection, &workspaces).await?;
         if let Some(recheck) = recheck {
             *principal = recheck.check(principal).await?;
@@ -507,10 +522,7 @@ pub async fn get_snapshot(
 ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
     let mut principal = super::extract_principal(&request)?;
     require_enabled(state)?;
-    let selection = selection(
-        request.get_ref().workspace_scope.as_ref(),
-        &request.get_ref().workspaces,
-    )?;
+    let selection = selection(request.get_ref().workspace_scope.as_ref())?;
     let _caller_permits = state.discovery.admit_caller(&principal, false)?;
     let prepared = prepare_snapshot(
         state,
@@ -531,10 +543,7 @@ pub async fn watch(
 ) -> Result<Response<RouteWatchStream>, Status> {
     let mut principal = super::extract_principal(&request)?;
     require_enabled(state)?;
-    let selection = selection(
-        request.get_ref().workspace_scope.as_ref(),
-        &request.get_ref().workspaces,
-    )?;
+    let selection = selection(request.get_ref().workspace_scope.as_ref())?;
     let caller_permits = state.discovery.admit_caller(&principal, true)?;
     let permit = state
         .discovery_watches
@@ -554,7 +563,7 @@ pub async fn watch(
     }))
     .map_err(|_| Status::cancelled("discovery client closed"))?;
     let state = state.clone();
-    tokio::spawn(async move {
+    tokio::spawn(crate::auth::audit::in_current_request(async move {
         let _permit = permit;
         let _caller_permits = caller_permits;
         let mut shares = Some(shares);
@@ -571,7 +580,10 @@ pub async fn watch(
                     let names = selection_workspaces(&state, &selection).await?;
                     if names != admitted_names {
                         drop(shares.take());
-                        shares = Some(state.discovery.admit_workspaces(&names, true)?);
+                        shares = Some(match selection.tenant_scope() {
+                            Some(tenant) => state.discovery.admit_workspaces(tenant, true)?,
+                            None => Vec::new(),
+                        });
                         admitted_names = names;
                     }
                     let snapshot =
@@ -609,7 +621,7 @@ pub async fn watch(
             }
         };
         let _ = tokio::time::timeout(WATCH_LIFETIME, run).await;
-    });
+    }));
     Ok(Response::new(ReceiverStream::new(rx)))
 }
 
@@ -861,7 +873,6 @@ mod tests {
 
     fn request() -> GetServiceRouteSnapshotRequest {
         GetServiceRouteSnapshotRequest {
-            workspaces: Vec::new(),
             workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
         }
     }
@@ -888,7 +899,6 @@ mod tests {
             &state,
             authed_request(WatchServiceRoutesRequest {
                 workspace_scope: request().workspace_scope,
-                workspaces: Vec::new(),
             }),
         )
         .await
@@ -1102,7 +1112,6 @@ mod tests {
         let mut stream = watch(
             &state,
             authed_request(WatchServiceRoutesRequest {
-                workspaces: Vec::new(),
                 workspace_scope: request().workspace_scope,
             }),
         )
@@ -1152,7 +1161,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_workspace_and_membership_are_required_and_watch_capacity_is_bounded() {
+    async fn user_platform_discovery_requires_an_explicit_configured_admin_role() {
+        for admin_role in ["openshell-admin", ""] {
+            let (mut state, _, _) = installed_fixture().await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.admin_role = admin_role.into();
+            inner.config.auth.allow_unauthenticated_users = false;
+            let mut principal = user("ordinary-user");
+            if let Principal::User(user) = &mut principal {
+                user.identity.roles.clear();
+            }
+            let scope = Some(openshell_core::proto::all_workspaces_selector());
+            assert_eq!(
+                get_snapshot(
+                    &state,
+                    reader_request(
+                        GetServiceRouteSnapshotRequest {
+                            workspace_scope: scope.clone()
+                        },
+                        &principal
+                    )
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                watch(
+                    &state,
+                    reader_request(
+                        WatchServiceRoutesRequest {
+                            workspace_scope: scope
+                        },
+                        &principal
+                    )
+                )
+                .await
+                .err()
+                .unwrap()
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_selections_require_authority_and_watch_capacity_is_bounded() {
         let (state, _, _) = installed_fixture().await;
         assert_eq!(
             get_snapshot(
@@ -1168,7 +1223,6 @@ mod tests {
             get_snapshot(
                 &state,
                 authed_request(GetServiceRouteSnapshotRequest {
-                    workspaces: Vec::new(),
                     workspace_scope: Some(openshell_core::proto::all_workspaces_selector())
                 })
             )
@@ -1199,7 +1253,6 @@ mod tests {
         let error = watch(
             &state,
             authed_request(WatchServiceRoutesRequest {
-                workspaces: Vec::new(),
                 workspace_scope: request().workspace_scope,
             }),
         )
@@ -1224,7 +1277,6 @@ mod tests {
         };
         state.store.put_message(&member).await.unwrap();
         let mut request = authed_request(WatchServiceRoutesRequest {
-            workspaces: Vec::new(),
             workspace_scope: request().workspace_scope,
         });
         if let Some(Principal::User(user)) = request.extensions_mut().get_mut::<Principal>() {
@@ -1254,7 +1306,6 @@ mod tests {
         let mut stream = watch(
             &state,
             authed_request(WatchServiceRoutesRequest {
-                workspaces: Vec::new(),
                 workspace_scope: request().workspace_scope,
             }),
         )
@@ -1678,7 +1729,6 @@ mod tests {
         ] {
             let (state, _, _) = installed_fixture().await;
             let mut req = authed_request(WatchServiceRoutesRequest {
-                workspaces: Vec::new(),
                 workspace_scope: request().workspace_scope,
             });
             let principal = req.extensions().get::<Principal>().unwrap().clone();
@@ -1788,7 +1838,6 @@ mod tests {
         );
         let mut stream = client
             .watch_service_routes(WatchServiceRoutesRequest {
-                workspaces: Vec::new(),
                 workspace_scope: request().workspace_scope,
             })
             .await
@@ -1832,7 +1881,6 @@ mod tests {
         }
         let (state, _, _) = installed_fixture().await;
         let mut req = authed_request(WatchServiceRoutesRequest {
-            workspaces: Vec::new(),
             workspace_scope: request().workspace_scope,
         });
         let identity = Arc::new(std::sync::Mutex::new(
@@ -1886,6 +1934,121 @@ mod tests {
         (state, principal, dir)
     }
 
+    #[tokio::test]
+    async fn tenant_snapshot_saturation_does_not_consume_platform_admission() {
+        let (state, principal, _dir) = reader_fixture(true).await;
+        let names = vec!["default".into()];
+        let _tenant_permits = (0..8)
+            .map(|_| state.discovery.admit_workspaces(&names, false).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            get_snapshot(&state, reader_request(request(), &principal))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+        for scope in [
+            openshell_core::proto::all_workspaces_selector(),
+            openshell_core::proto::workspaces_selector(names),
+        ] {
+            get_snapshot(
+                &state,
+                reader_request(
+                    GetServiceRouteSnapshotRequest {
+                        workspace_scope: Some(scope),
+                    },
+                    &principal,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_and_platform_watches_do_not_take_each_others_workspace_permits() {
+        for platform in [false, true] {
+            let (state, principal, dir) = reader_fixture(true).await;
+            let fingerprints = (0..WATCHES_PER_WORKSPACE)
+                .map(|n| format!("{n:064x}"))
+                .collect::<Vec<_>>();
+            let mut readers = fingerprints.iter().map(|fingerprint| serde_json::json!({"certificate_sha256":fingerprint,"all_workspaces":true})).collect::<Vec<_>>();
+            readers.push(
+                serde_json::json!({"certificate_sha256":"a".repeat(64),"all_workspaces":true}),
+            );
+            std::fs::write(
+                dir.path().join("grants.json"),
+                serde_json::to_vec(&serde_json::json!({"readers":readers})).unwrap(),
+            )
+            .unwrap();
+            let mut streams = Vec::new();
+            for fingerprint in fingerprints {
+                let caller = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
+                    certificate_sha256: fingerprint,
+                    expires_at_ms: current_time_ms() + 60_000,
+                });
+                let scope = if platform {
+                    openshell_core::proto::all_workspaces_selector()
+                } else {
+                    openshell_core::proto::workspace_selector("default")
+                };
+                let mut stream = watch(
+                    &state,
+                    reader_request(
+                        WatchServiceRoutesRequest {
+                            workspace_scope: Some(scope),
+                        },
+                        &caller,
+                    ),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                stream.next().await.unwrap().unwrap();
+                streams.push(stream);
+            }
+            assert_eq!(streams.len(), WATCHES_PER_WORKSPACE);
+            let scope = if platform {
+                openshell_core::proto::workspace_selector("default")
+            } else {
+                openshell_core::proto::all_workspaces_selector()
+            };
+            let mut probe = watch(
+                &state,
+                reader_request(
+                    WatchServiceRoutesRequest {
+                        workspace_scope: Some(scope),
+                    },
+                    &principal,
+                ),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            probe.next().await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_discovery_scope_emits_a_workspace_authorization_event() {
+        let (state, principal, _dir) = reader_fixture(false).await;
+        let path = "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot";
+        let scope = Selection::Named(vec!["ungranted".into()]);
+        let (result, events) = crate::auth::audit::test_support::audited(
+            path,
+            authorize_selection(&state, &principal, &scope),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(events.len(), 1);
+        crate::auth::audit::test_support::assert_denial(
+            &events[0],
+            path,
+            "discovery_workspace_not_granted",
+        );
+    }
+
     fn reader_request<T>(body: T, principal: &Principal) -> Request<T> {
         let mut request = Request::new(body);
         request.extensions_mut().insert(principal.clone());
@@ -1922,12 +2085,13 @@ mod tests {
                     // of the expected admission error, even for a granted reader.
                     state.store.close().await;
                     let body = GetServiceRouteSnapshotRequest {
-                        workspace_scope: all.then(openshell_core::proto::all_workspaces_selector),
-                        workspaces: if all {
-                            Vec::new()
+                        workspace_scope: Some(if all {
+                            openshell_core::proto::all_workspaces_selector()
                         } else {
-                            (0..64).map(|n| format!("team-{n}")).collect()
-                        },
+                            openshell_core::proto::workspaces_selector(
+                                (0..64).map(|n| format!("team-{n}")).collect(),
+                            )
+                        }),
                     };
                     let result = if is_watch {
                         watch(
@@ -1935,7 +2099,6 @@ mod tests {
                             reader_request(
                                 WatchServiceRoutesRequest {
                                     workspace_scope: body.workspace_scope,
-                                    workspaces: body.workspaces,
                                 },
                                 &principal,
                             ),
@@ -2000,7 +2163,6 @@ mod tests {
                 if is_watch {
                     let mut req = authed_request(WatchServiceRoutesRequest {
                         workspace_scope: request().workspace_scope,
-                        workspaces: Vec::new(),
                     });
                     req.extensions_mut().insert(recheck);
                     watch(&server, req).await.map(|_| ())
@@ -2066,11 +2228,19 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
-        assert!(selection(request().workspace_scope.as_ref(), &["default".into()]).is_err());
-        assert!(selection(None, &["default".into(), "default".into()]).is_err());
+        assert!(selection(Some(&openshell_core::proto::workspaces_selector(vec![]))).is_err());
+        assert!(
+            selection(Some(&openshell_core::proto::workspaces_selector(vec![
+                "default".into(),
+                "default".into()
+            ])))
+            .is_err()
+        );
         let selected = GetServiceRouteSnapshotRequest {
-            workspaces: vec!["default".into(), "team-b".into()],
-            ..Default::default()
+            workspace_scope: Some(openshell_core::proto::workspaces_selector(vec![
+                "default".into(),
+                "team-b".into(),
+            ])),
         };
         assert!(
             get_snapshot(&state, reader_request(selected, &principal))
@@ -2084,7 +2254,6 @@ mod tests {
         let (state, principal, dir) = reader_fixture(true).await;
         let body = WatchServiceRoutesRequest {
             workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
-            ..Default::default()
         };
         let mut stream = watch(&state, reader_request(body, &principal))
             .await
@@ -2110,6 +2279,25 @@ mod tests {
                 .code(),
             tonic::Code::Unauthenticated
         );
+        std::fs::write(dir.path().join("grants.json"), serde_json::to_vec(&serde_json::json!({"readers":[{"certificate_sha256":"a".repeat(64),"all_workspaces":true}]})).unwrap()).unwrap();
+        let expiring = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
+            certificate_sha256: "a".repeat(64),
+            expires_at_ms: current_time_ms() + 2000,
+        });
+        let body = WatchServiceRoutesRequest {
+            workspace_scope: request().workspace_scope,
+        };
+        let mut watch = watch(&state, reader_request(body, &expiring))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watch.next().await.unwrap().is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(5), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]
@@ -2155,12 +2343,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            selected_snapshot(&state, &principal, &Selection::All, &[])
+        let names = selection_workspaces(&state, &Selection::All).await.unwrap();
+        assert_eq!(names.len(), 65);
+        assert!(!names.contains(&"team-b".into()));
+        assert!(
+            selected_snapshot(&state, &principal, &Selection::All, &names)
                 .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::ResourceExhausted
+                .is_ok()
         );
         assert!(
             selected_snapshot(
@@ -2283,15 +2472,14 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn all_workspace_watch_admits_new_workspaces_before_publishing_their_routes() {
+    async fn all_workspace_watch_ignores_new_tenant_permit_saturation() {
         use openshell_core::proto::{ObjectMeta, Workspace};
-        let (state, principal, _dir) = reader_fixture(true).await;
+        let (state, principal, dir) = reader_fixture(true).await;
         let mut stream = watch(
             &state,
             reader_request(
                 WatchServiceRoutesRequest {
                     workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
-                    workspaces: Vec::new(),
                 },
                 &principal,
             ),
@@ -2320,14 +2508,21 @@ mod tests {
             })
             .await
             .unwrap();
+        // An empty new workspace leaves the route revision unchanged. The
+        // platform watch must survive the refresh despite the tenant quota.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), stream.next())
+                .await
+                .is_err()
+        );
+        std::fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
         let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        assert!(stream.next().await.is_none());
-        assert_eq!(state.discovery_watches.available_permits(), 32);
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        drop(stream);
         drop(blockers);
         assert!(
             state

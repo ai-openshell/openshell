@@ -2464,14 +2464,14 @@ TLS endpoint, installation version, and expiry. Preserve the hostname as TLS SNI
 and HTTP authority when routing directly to the endpoint. Remove absent routes
 and expire cached entries even during discovery errors. An API error does not
 mean the workspace has no routes. Watches end after one minute; reconnect and
-relist when they end. Discovery-only machine credentials are separate work.
+relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
 
 Discovery limits apply per gateway process: 1,000 installation records, 4,096
 routes, and 4 MiB per snapshot, with a ten-second collection timeout. Up to four
 collections and 16 unary requests run concurrently. Collections wait for a free
 slot within the ten-second timeout; unary requests are limited
 to four per principal and eight per workspace. Watches are limited to 32 total,
-four per principal, and 16 per workspace. Capacity and size limits return
+four per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
 `RESOURCE_EXHAUSTED`; storage failures, configuration changes during collection,
 and timeouts return `UNAVAILABLE`; corrupt
 records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITION`.
@@ -2553,10 +2553,10 @@ discovery_grants_file = "/run/discovery/grants.json"
 ```
 
 This requires gateway TLS and a configured client CA. Issue each reader a
-client-authentication certificate from that CA with `OU=discovery`. When
-`discovery_grants_file` is configured, this OU restricts the certificate to
-discovery; it does not grant access. Without this setting, existing certificates
-retain ordinary mTLS authentication behavior. Map the exact
+client-authentication certificate from that CA with `OU=discovery`. This reserved
+OU always restricts the certificate to discovery, including when the grants file
+is unconfigured, removed, or invalid. It never grants user or operator authority,
+even with an additional `OU=operator`. A missing mapping denies access. Map the exact
 lowercase SHA-256 fingerprint of its DER leaf certificate in the grant file:
 
 ```json
@@ -2567,6 +2567,11 @@ lowercase SHA-256 fingerprint of its DER leaf certificate in the grant file:
   ]
 }
 ```
+
+The gateway validates a configured file at startup, including empty/missing paths
+and JSON/schema errors. A valid empty `readers` list denies all reader identities.
+Failed reloads deny access and emit rate-limited diagnostics with the file path
+and error category or JSON line/column; grant contents are not logged.
 
 Each entry selects either a nonempty workspace set or all workspaces. Only
 `GetServiceRouteSnapshot` and `WatchServiceRoutes` accept this identity. It grants
@@ -2594,8 +2599,19 @@ Snapshot and watch requests reserve caller/global capacity before workspace
 lookups. Setup and each watch refresh have a ten-second deadline covering
 collection and final reauthorization.
 
-Finite and all-workspace watches reserve capacity for every selected active
-workspace. When that set changes, the watch reacquires workspace capacity before
-publishing the next view. A newly selected workspace at capacity returns
-`RESOURCE_EXHAUSTED`; the client can reconnect. Installation-record limits apply
-per workspace; route and response-size limits also apply to the combined view.
+Finite selections use the `workspace_scope` oneof, for example:
+
+```json
+{"workspaceScope":{"workspaces":{"names":["team-a","team-b"]}}}
+```
+
+Select one workspace with `workspaceScope.workspace`, or the whole platform with
+`workspaceScope.allWorkspaces`. A finite set accepts 1–64 distinct canonical names;
+all-workspaces discovery has no fixed workspace-count ceiling. It includes future
+active workspaces and omits terminating ones, with a 4-MiB active-workspace metadata
+budget and the collection deadline. A finite grant cannot request whole-platform
+scope. Ordinary workspace users retain their membership checks.
+
+Finite and all-workspace requests use principal/global capacity independently of
+per-workspace tenant quotas. Installation-record limits apply per workspace;
+route and response-size limits also apply to the combined view.
