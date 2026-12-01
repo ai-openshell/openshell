@@ -3547,6 +3547,34 @@ pub(crate) async fn send_json_response_with_request_id<C: AsyncWrite + Unpin>(
     .await
 }
 
+/// Acknowledge a JSON-RPC notification with an empty `202 Accepted`.
+pub(crate) async fn send_accepted_response<C: AsyncWrite + Unpin>(
+    policy_name: &str,
+    client: &mut C,
+    request_id: Option<&str>,
+) -> Result<()> {
+    let request_id = request_id.map_or_else(String::new, |request_id| {
+        format!(
+            "{}: {request_id}\r\n",
+            openshell_core::token_grant_failure::REQUEST_ID_HEADER
+        )
+    });
+    let response = format!(
+        "HTTP/1.1 202 Accepted\r\n\
+         Content-Length: 0\r\n\
+         X-OpenShell-Policy: {policy_name}\r\n\
+         {request_id}\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client
+        .write_all(response.as_bytes())
+        .await
+        .into_diagnostic()?;
+    client.flush().await.into_diagnostic()?;
+    Ok(())
+}
+
 async fn send_json_response_internal<C: AsyncWrite + Unpin>(
     policy_name: &str,
     body: serde_json::Value,
@@ -7070,11 +7098,8 @@ mod tests {
             if let Some(mut peer) = peer {
                 let mut response = String::new();
                 peer.read_to_string(&mut response).await.unwrap();
-                assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
-                assert!(
-                    response.contains("mcp_protocol_version_not_allowed"),
-                    "{response}"
-                );
+                assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+                assert!(response.contains("-32600"), "{response}");
             }
         }
     }
