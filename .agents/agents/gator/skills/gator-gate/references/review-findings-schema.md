@@ -49,7 +49,7 @@ Each proposed finding uses these fields:
 Run:
 
 ```bash
-validate-review-findings review-findings.raw.json \
+validate-review-findings review-findings.raw.json /tmp/gator-review-feedback-ledger.json \
   > review-findings.json
 ```
 

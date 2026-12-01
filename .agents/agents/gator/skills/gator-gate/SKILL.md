@@ -49,7 +49,7 @@ If the reviewer (the `principal-engineer-reviewer` sub-agent or the review team)
 
 - Do not push commits to a contributor's PR branch by default.
 - You may push changes only when explicitly instructed by a GitHub comment from a maintainer or by a direct operator prompt.
-- Do not approve workflow runs unless the operator explicitly authorized workflow approval and Gator has repository write, maintain, or admin permission (as `user`) or the installation's actions permission (as `app`). Workflow approval is not PR approval. Approve a PR only as Step 11 describes, and never merge.
+- Do not approve workflow runs unless the operator explicitly authorized workflow approval and Gator has repository write, maintain, or admin permission (as `user`) or the installation's actions permission (as `app`). Approve PRs only as the App at Step 11. Never merge from the sandbox.
 - Code review is code-only. Do not run pre-commit, unit tests, or E2E locally as part of the initial PR review unless explicitly instructed.
 - Surface security-related findings introduced or newly exposed by an unmerged
   PR in that PR's normal review, using the same evidence, severity, and blocker
@@ -336,8 +336,8 @@ gator:in-review
   -> gator:blocked           draft, DCO, merge conflict, or authority blocker
 
 gator:watch-pipeline
-  -> gator:approval-needed   required checks are green and maintainer approval is missing
-  -> gator:merge-ready       required checks are green and maintainer approval is present
+  -> gator:approval-needed   required CI is green and an approval requirement is unmet
+  -> gator:merge-ready       required CI and approval requirements are satisfied
   -> gator:in-review         new review feedback or code changes need attention
   -> gator:follow-up-needed  author action needed for failures
   -> gator:blocked           process blocker prevents test execution
@@ -711,11 +711,12 @@ needed; and move to `gator:blocked` with reason
 not apply to the PR.
 
 When all prior findings are resolved or waived, no qualifying scope growth
-exists, and no new Critical was found, set `maintainer_decision_required` to
-false and continue directly to the E2E/test-label decision. Move to
+exists, and there are no held Warnings or new Criticals, set
+`maintainer_decision_required` to false and continue to the E2E/test-label
+decision. Move to
 `gator:watch-pipeline` only after the required workflows are confirmed queued,
-running, or complete. Do not move to `gator:approval-needed` until every
-required check is green.
+running, or complete. Do not move to `gator:approval-needed` until required CI
+is green; evaluate the maintainer approval check at the handoff.
 
 A newly introduced Critical does not require a convergence decision. Post the
 Critical with its complete evidence contract and keep the PR in
@@ -828,7 +829,13 @@ In both cases, include in `task.md`:
   `LEFT` for a deleted line), severity, finding ID, and concise comment body
 - Instruction not to rely on local test execution
 
-When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. For the review team, also save the mode-appropriate diff from `task.md` to `review.diff` (the full PR diff for `initial`, `<previous_reviewed_sha>..HEAD` otherwise); the team uses its changed paths and added lines to choose members. Run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit only the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run `validate-review-findings review-findings.raw.json > review-findings.json`. Only normalized entries with `blocking: true` may affect labels or public review comments. Missing evidence downgrades a proposed Critical or Warning to a non-blocking hypothesis; do not repair the reviewer output by guessing. The main gator process remains responsible for labels, comments, docs gates, and CI monitoring. Before posting, compare every proposed finding with all open, resolved, and waived ledger findings plus prior review summaries. Remove semantically equivalent findings unless the new diff reintroduces the defect or newly available evidence meets the Critical unchanged-code exception above. If the reviewer command or `review-team` exits nonzero or the saved reviewer output is absent, malformed, or fails envelope validation, stop the cycle with the `reviewer_subagent_failed` transient result described above without changing GitHub labels or posting a public disposition.
+When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. For the review team, save the mode-appropriate diff from `task.md` to `review.diff` (the full PR diff for `initial`, `<previous_reviewed_sha>..HEAD` otherwise); the team uses its changed paths and added lines to choose members. Run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run:
+
+```bash
+validate-review-findings review-findings.raw.json /tmp/gator-review-feedback-ledger.json > review-findings.json
+```
+
+Only normalized entries with `blocking: true` may be posted as findings; handle held Warnings through the convergence checkpoint above. Missing evidence downgrades a proposed Critical or Warning to a non-blocking hypothesis; do not repair the reviewer output by guessing. The main gator process remains responsible for labels, comments, docs gates, and CI monitoring. Before posting, compare every proposed finding with all open, resolved, and waived ledger findings plus prior review summaries. Remove semantically equivalent findings unless the new diff reintroduces the defect or newly available evidence meets the Critical unchanged-code exception above. If the reviewer command or `review-team` exits nonzero or the saved reviewer output is absent, malformed, or fails envelope validation, stop the cycle with the `reviewer_subagent_failed` transient result described above without changing GitHub labels or posting a public disposition.
 
 Post findings using these rules:
 
@@ -1006,7 +1013,7 @@ When in `gator:watch-pipeline`, monitor PR checks and workflow runs.
 Use:
 
 ```bash
-gh pr checks <pr-number> --required
+gh pr checks <pr-number> --required --json name,bucket
 gh run list --branch <head-branch>
 ```
 
@@ -1028,9 +1035,12 @@ inform review findings, but their check status is not itself a blocker. If
 requiredness cannot be determined, report the lookup failure rather than treating
 every check as required.
 
-If required checks are pending, wait a reasonable interval and re-check.
+Evaluate `OpenShell / Maintainer Approval` separately at the approval handoff.
+It needs a review to pass, so its pending or failing result does not block
+test dispatch, CI monitoring, or submitting an App approval. All other
+required checks and selected suites must pass before moving to the handoff.
 
-If required checks fail:
+If required CI checks are pending, wait and re-check. If they fail:
 
 - Inspect failed logs with `gh run view <run-id> --log-failed`
 - Determine whether the failure is PR-caused, flaky, or infrastructure-related
@@ -1038,9 +1048,13 @@ If required checks fail:
 - If maintainer action is required, move to `gator:blocked`
 - If explicitly authorized to push fixes, make the minimal fix and continue watching
 
-When all required checks are green and no review feedback remains, inspect `reviewDecision` and trusted maintainer reviews. Move to `gator:merge-ready` if maintainer approval is present. Otherwise move to `gator:approval-needed`.
-
-Gator's own approval is never a maintainer approval. Maintainer approval is present when a verified maintainer approved the current head or the `OpenShell / Maintainer Approval` check passes; that check decides what a Gator approval counts for.
+Once CI is green and no review feedback remains, check the approval gate.
+Prefer the current-head `OpenShell / Maintainer Approval` result; if it is
+unavailable, recognize only verified human maintainer approval. A bot review
+or GitHub's aggregate `reviewDecision: APPROVED` alone is not proof that the
+maintainer gate passed. Move to `gator:merge-ready` only when any required
+approval checks and CODEOWNER reviews are satisfied; otherwise move to
+`gator:approval-needed`.
 
 ## Step 11: Approval Needed
 
@@ -1052,24 +1066,35 @@ When applying `gator:approval-needed`, post a concise handoff comment:
 - E2E labels and outcomes
 - Remaining action: maintainer approval
 
-With the `app` identity, approve the PR instead when a maintainer wrote it:
-the PR author is listed in `MAINTAINERS.md` on the default branch. Post the
-handoff as an approving review on the current head, using the Gator Approval
-template:
+As the App, replace the handoff comment with an approving review if the PR
+author is linked in `MAINTAINERS.md` on the repository's default branch. First
+confirm the PR is open and ready, has a current-head code-review disposition,
+has no unresolved feedback or requested changes, and has passed the checks
+in Step 10. Confirm `OpenShell / Maintainer Approval` appears in the required
+check list. If it is absent, report the missing rule in the result sentinel
+and wait for human approval. Use the exact reviewed head SHA:
 
 ```bash
-jq -n --arg head "<current-head-sha>" --rawfile body approval.md \
-  '{event: "APPROVE", commit_id: $head, body: $body}' > /tmp/approval.json
-gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input /tmp/approval.json
+jq -n --arg head "<reviewed-head-sha>" \
+  '{event:"APPROVE", commit_id:$head, body:"> **gator-agent**\n\n## Gator Approval\n\nGator review is complete and required CI has passed."}' \
+  > approval.json
+gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input approval.json
 ```
 
-For every other PR, and for any PR with the `user` identity, post the comment
-above and do not approve. Approving a contributor's PR could lead people to
-merge it on Gator's word. The `gh` wrapper refuses an approval under `user`,
-on a stale head, on a draft, or for an author `MAINTAINERS.md` does not list.
-Never merge.
+The App approval is separate from the code-review disposition. If the App
+already submitted a decisive review for that commit, reuse its disposition;
+do not reapprove a dismissed review. A head change requires a new review.
+The required maintainer check decides whether an App approval counts.
 
-When resuming an item already in `gator:approval-needed`, first check whether maintainer approval is now present. If approval is present and required checks remain green with no unresolved review feedback, move to `gator:merge-ready`. Otherwise check whether maintainer approval has been waiting for more than 48 business hours since the latest of:
+For other PRs and for the `user` identity, wait for human approval. If the
+current head already has a Gator review disposition, update the label and
+record the handoff in the result sentinel rather than posting another comment.
+
+When resuming an item already in `gator:approval-needed`, recheck the head,
+feedback, and CI. If eligible and approval has not been submitted, submit it
+as above. Wait for the approval gate and any required CODEOWNER reviews before
+moving to `gator:merge-ready`. If a human approval is still needed, check
+whether it has been waiting for more than 48 business hours since the latest of:
 
 - The first `gator:approval-needed` handoff comment
 - The most recent maintainer comment or review
@@ -1090,7 +1115,7 @@ When applying `gator:merge-ready`, post a concise handoff comment:
 - E2E labels and outcomes
 - Remaining action: maintainer merge or close decision
 
-Do not merge unless explicitly instructed and authorized.
+Never merge from the sandbox.
 
 When resuming an item already in `gator:merge-ready`, watch for merge, closure, new commits, failed checks, requested changes, or approval dismissal. If the PR merges or closes, perform closed/merged reconciliation. If checks fail or become pending, move to `gator:watch-pipeline`. If review feedback appears, approval is dismissed, or the author pushes new commits, move to `gator:in-review`.
 
@@ -1248,33 +1273,6 @@ Action required: <specific human action; include only when one is required>
 - Gator payload: `<payload version>`
 - Next state: `<gator:in-review|gator:watch-pipeline|gator:follow-up-needed|gator:blocked|gator:approval-needed|gator:merge-ready>`
 - Blocked reason: `<machine-readable reason; include only when blocked>`
-
-</details>
-```
-
-### Gator Approval
-
-Post as an approving review (`event: APPROVE`) with `commit_id` set to the
-current head. Do not put the head SHA in the body; `commit_id` records it.
-
-```markdown
-> **gator-agent**
-
-## Gator Approval
-
-Gator validation, review, and PR monitoring are complete for this
-maintainer-authored PR, and Gator approves it.
-
-Review: <summary>
-
-<details>
-<summary>Gator metadata</summary>
-
-- Validation: <summary>
-- Docs: <summary>
-- Checks: <summary>
-- E2E: <summary or N/A>
-- Next state: `gator:approval-needed`
 
 </details>
 ```

@@ -4,16 +4,18 @@ Replays historical pull requests through Gator's reviewer and scores how many
 known defects it finds. Use it to baseline the reviewer and to check reviewer
 prompt or team changes before they reach live pull requests.
 
-Replays run on the host with your local harness login (Codex today). They never
-write to GitHub: `gh` is replaced with a stub, and the reviewer sees a checkout
-whose only ref is the replayed head, so later history, including the fix, is not
-reachable from it.
+Reviewers and the default judge run in separate disposable OpenShell
+sandboxes. Only the pinned checkout, task, and reviewer payload go to the
+reviewer. Expected defects, later Git objects, and host credentials stay
+outside it. Attach only a trusted gateway-managed Codex inference provider.
 
 ## Cases
 
 `cases.jsonl` holds one case per line: the pull request, the reviewed `base_sha`
-and `head_sha`, its title and body, and `expected` defects that shipped and were
-fixed later. Kinds:
+and `head_sha`, and `expected` defects. The reviewer sees the pinned head's
+commit subject. Set `body_at_head` only when you have a verified snapshot of
+the PR body at the reviewed head; other PR descriptions stay out of the task.
+Kinds:
 
 - `gator_review_miss`: Gator reviewed this head, and another reviewer found an
   actionable defect that Gator did not.
@@ -22,6 +24,8 @@ fixed later. Kinds:
   commit, so the diff is the merged change.
 - `network_positive_control`: a networking defect from before Gator review data
   exists, kept because a reviewer can see it in the diff.
+- `compatibility_review`: a public-contract regression caught on a pinned
+  revision of a historical PR.
 
 Tags `small`, `medium`, and `large` describe diff size. Large diffs are left in
 `pr.diff` for the reviewer to read in chunks instead of being inlined.
@@ -33,20 +37,31 @@ when Gator originally found the defect's code in a follow-up round.
 
 ```shell
 .agents/agents/gator/evals/run-replay --list
-.agents/agents/gator/evals/run-replay --tag small --jobs 3
-.agents/agents/gator/evals/run-replay --case n3530 --label baseline
+.agents/agents/gator/evals/run-replay \
+  --gateway "$gateway" --image "$gator_image" --provider "$codex_provider" \
+  --tag small --label baseline
+.agents/agents/gator/evals/run-replay \
+  --gateway "$gateway" --image "$gator_image" --provider "$codex_provider" \
+  --tag small --label team --team
 ```
 
+Use a Gator tooling image available to the selected gateway and GNU `timeout`
+(`gtimeout` on macOS). The launcher reads
+only the account ID from local Codex auth, or you can set `CODEX_ACCOUNT_ID`.
+It deletes each sandbox when review or grading completes, including after an
+execution timeout. Use a new output directory for every run.
+
 Pass `--team` to replay `bin/review-team` with the payload's team
-configuration; member prompts and outputs are kept in each case's `team/`
-directory. Otherwise the run replays the subagent that `agent.yaml` exposes as
+configuration. `REVIEW_TEAM_MEMBERS` and `REVIEW_TEAM_MEMBER_REASONING` override
+the roster and focused-member reasoning for that run. Otherwise the run replays
+the subagent that `agent.yaml` exposes as
 `REVIEWER_COMMAND`, with the manifest's harness model and reasoning. Use
 `--manifest` to replay another manifest, `--expose` for another exposed
 command, or `--reviewer-command` for an arbitrary command. A reviewer command
-runs in the case directory, reads `task.md`, and writes
-`review-findings.raw.json`; `$REPLAY_PAYLOAD` points at the staged payload.
+runs in the sandbox, reads `task.md`, and writes `review-findings.raw.json`.
+A custom `--judge-command` runs on the trusted host.
 
-Each case directory holds `task.md`, the reviewer's raw and validated findings,
+Each case directory holds `reviewer/task.md`, the raw and validated findings,
 the judge's `judgment.json`, logs, and `result.json`. The run directory holds
 `run.json` and `summary.json`.
 
@@ -55,8 +70,9 @@ the judge's `judgment.json`, logs, and `result.json`. The run directory holds
 A Codex judge compares the validated findings with each expected defect and
 reports `blocking`, `nonblocking`, `partial`, or `none`. It also labels every
 unmatched blocking finding `plausible` or `dubious`, since the expected list
-only covers defects that were fixed later. The summary reports blocking recall,
-any-severity recall, extra blockers, time, and tokens, overall and by kind.
+only covers known defects. The summary reports blocking recall, any-severity
+recall, extra blockers, time, and tokens. Failed cases remain in the recall
+denominator. Compare runs with the same case selection.
 
 Compare two runs case by case:
 
@@ -73,4 +89,4 @@ noise unless it repeats across runs.
 .agents/agents/gator/tests/replay_test.sh
 ```
 
-The test uses a fixture repository, a fake reviewer, and a fake judge.
+The test uses a fixture repository and a stubbed gateway, reviewer, and judge.

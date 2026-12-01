@@ -243,7 +243,7 @@ refuses PRs changing `.github/`, which need manual inspection and approval.
 Do not reuse an old launch assignment's `/ok to test` authorization as permission
 to approve workflow runs. Request explicit workflow-approval authorization.
 
-When payload 16 is published, replace still-active older watchers after checking
+When a new payload is published, replace still-active older watchers after checking
 their current state. Baked skills cannot update in place. Keep private-advisory
 watchers scoped to their private repository and review-only authorization.
 
@@ -265,13 +265,18 @@ GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
 
-As the app, Gator approves maintainer-authored PRs once review and required
-checks are done; the `OpenShell / Maintainer Approval` check decides whether
-that approval counts toward merging. It never approves contributors' PRs.
+In App mode, Gator submits a separate approving review on the current head of
+a maintainer-authored PR after review and CI are complete. The required
+`OpenShell / Maintainer Approval` check decides whether it counts. When that
+check, required CI, and any CODEOWNER reviews are satisfied, the PR author can
+merge in GitHub. The default `user` identity never approves PRs.
 
 If the launch fails while configuring or rotating `github-gator-app` refresh,
-check that the app installation grants every permission in `agent.yaml`. After
-replacing the key, relaunch with `--reset-refresh`. App launches cover only
+check that the app installation grants every permission in `agent.yaml`. To
+replace the key, launch with the new key and a new `--github-provider NAME`.
+This keeps the old provider serving while the replacement mints its first
+token. After the new launch succeeds, use the new provider name on subsequent
+launches. `--reset-refresh` does not reset the App provider. App launches cover only
 `ai-openshell/openshell`; use the default identity for private advisory forks.
 
 ### Review With The Team

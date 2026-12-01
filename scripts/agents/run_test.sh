@@ -136,7 +136,7 @@ providers:
         source: {kind: value, value: user-token}
   - id: github-app
     name: fixture-app
-    profile: fixture-app
+    profile: github-app-gator
     option: {github: app}
     credential_mode: runtime
     refresh:
@@ -150,7 +150,7 @@ providers:
           source: {kind: file, path_env: FIXTURE_KEY_FILE}
 YAML
 printf 'id: fixture-user\n' > "$tmp/app-agent/providers/fixture-user.yaml"
-printf 'id: fixture-app\n' > "$tmp/app-agent/providers/fixture-app.yaml"
+printf 'id: github-app-gator\n' > "$tmp/app-agent/providers/github-app-gator.yaml"
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/app-agent/prompt.md"
 printf -- '-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n' > "$tmp/key.pem"
 cat > "$tmp/bin/openshell" <<'SH'
@@ -159,8 +159,9 @@ set -euo pipefail
 printf '%s\n' "$*" >> "$OPENSHELL_CALLS"
 case "$*" in
     *'gateway info --output json') echo '{"compute_drivers":[{"name":"kubernetes"}]}' ;;
+    *'provider get fixture-app'*) [[ "${APP_PROVIDER_EXISTS:-0}" == 1 ]] ;;
     *'provider get '*) exit 1 ;;
-    *'provider refresh status '*) echo 'No refresh configuration found' ;;
+    *'provider refresh status '*) printf '%s\n' "${APP_REFRESH_STATUS:-No refresh configuration found}" ;;
     *'provider refresh configure '*) printf '%s' "${OPENSHELL_REFRESH_SECRET_1:-}" > "$REFRESH_SECRET" ;;
     *'sandbox create'*) printf '%s\n' "$@" > "$LAUNCH_ARGS" ;;
     *) ;;
@@ -182,11 +183,23 @@ if FIXTURE_KEY_FILE= launch_identity --option github=app; then
     exit 1
 fi
 grep -q 'set FIXTURE_KEY_FILE' "$tmp/launch.log"
-FIXTURE_KEY_FILE="$tmp/key.pem" launch_identity --option github=app
-grep -q 'provider create --name fixture-app --type fixture-app --runtime-credentials' "$tmp/openshell.calls"
+GATOR_CODEX_OAUTH_CLIENT_ID=codex-only FIXTURE_KEY_FILE="$tmp/key.pem" launch_identity --option github=app
+grep -q 'provider create --name fixture-app --type github-app-gator --runtime-credentials' "$tmp/openshell.calls"
 grep -q 'provider refresh configure fixture-app --credential-key GITHUB_TOKEN --strategy github-app-installation --material client_id=Iv23example --secret-material-env private_key=OPENSHELL_REFRESH_SECRET_1' "$tmp/openshell.calls"
 if grep -q 'BEGIN PRIVATE KEY' "$tmp/openshell.calls"; then echo 'private key reached the command line' >&2; exit 1; fi
 grep -q 'BEGIN PRIVATE KEY' "$tmp/refresh.secret"
 if grep -q fixture-user "$tmp/openshell.calls"; then echo 'app identity created the user provider' >&2; exit 1; fi
 grep -Fxq 'OPENSHELL_AGENT_OPTION_GITHUB=app' "$tmp/launch.args"
+APP_PROVIDER_EXISTS=1 APP_REFRESH_STATUS=$'PROVIDER KEY STRATEGY STATUS RECOVERY EXPIRES_AT\nfixture-app GITHUB_TOKEN github_app_installation refreshed - 2099-01-01 00:00:00' \
+    FIXTURE_KEY_FILE= launch_identity --option github=app --reset-refresh
+if grep -Eq 'provider refresh (delete|configure|rotate)' "$tmp/openshell.calls"; then
+    echo 'Codex reset changed an existing App grant' >&2
+    exit 1
+fi
+FIXTURE_KEY_FILE="$tmp/key.pem" launch_identity --option github=app --github-provider fixture-next
+grep -q 'provider refresh rotate fixture-next --credential-key GITHUB_TOKEN' "$tmp/openshell.calls"
+if grep -q 'provider refresh .*fixture-app' "$tmp/openshell.calls"; then
+    echo 'new App provider touched the existing grant' >&2
+    exit 1
+fi
 echo 'ok - options select providers, and secret refresh material stays off the command line'

@@ -16,11 +16,19 @@ set -euo pipefail
 
 summarize() {
     local run="$1"
-    local results=("$run"/cases/*/result.json)
-    [[ -e "${results[0]}" ]] || {
-        echo "no results in $run" >&2
-        return 1
-    }
+    local id case_ids results=()
+    case_ids="$(jq -er '
+        .cases | select(type == "array" and length > 0 and length == (unique | length)) |
+        select(all(.[]; type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))) | .[]
+    ' "$run/run.json")" || return 1
+    while IFS= read -r id; do
+        local result="$run/cases/$id/result.json"
+        if ! jq -e --arg id "$id" '.id == $id' "$result" >/dev/null; then
+            echo "missing or mismatched result for $id in $run" >&2
+            return 1
+        fi
+        results+=("$result")
+    done <<< "$case_ids"
     jq -s --slurpfile run "$run/run.json" '
         def n(f): [.[] | f] | add // 0;
         def recall(a; b): if b == 0 then null else ((a / b) * 100 | round) end;
@@ -28,7 +36,7 @@ summarize() {
             cases: length,
             ok: ([.[] | select(.status == "ok")] | length),
             failed: ([.[] | select(.status != "ok")] | length),
-            expected: n(select(.status == "ok") | .expected),
+            expected: n(.expected),
             caught_blocking: n(.matches.blocking // 0),
             caught_nonblocking: n(.matches.nonblocking // 0),
             partial: n(.matches.partial // 0),
@@ -77,6 +85,11 @@ cand_summary="$(mktemp "${TMPDIR:-/tmp}/gator-replay-score.XXXXXX")"
 trap 'rm -f "$base_summary" "$cand_summary"' EXIT
 summarize "$1" > "$base_summary"
 summarize "$2" > "$cand_summary"
+if ! jq -es '([.[0].cases[].id] | sort) == ([.[1].cases[].id] | sort)' \
+    "$base_summary" "$cand_summary" >/dev/null; then
+    echo "cannot compare runs with different case selections" >&2
+    exit 1
+fi
 echo "== baseline"
 report "$base_summary" | sed -n '1,/^$/p'
 echo "== candidate"

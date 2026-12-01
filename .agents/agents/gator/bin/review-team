@@ -45,6 +45,7 @@ refs="$payload/skills/gator-gate/references"
 config="$refs/review-team.json"
 [[ -r "$config" ]] || { echo "review-team: missing $config" >&2; exit 1; }
 subagent="${REVIEW_TEAM_SUBAGENT:-bash $(printf '%q' "$payload/runtime/subagent.sh")}"
+validator="$(dirname "${BASH_SOURCE[0]}")/validate-review-findings"
 
 if [[ -n "${REVIEW_TEAM_WORKDIR:-}" ]]; then
     work="$REVIEW_TEAM_WORKDIR"
@@ -108,21 +109,11 @@ envelope_ok() {
 # must give a verdict for every rule; otherwise the member is retried.
 member_ok() {
     local id="$1" output="$2" rules=0 checklist
-    envelope_ok "$output" || return 1
     if [[ "$id" == "$generalist" ]]; then
-        jq -e --slurpfile open "$work/open-findings.json" '
-            ($open[0] | length) == 0 or (
-                (.fix_checks | type == "array") and
-                ([.fix_checks[].finding_id] | sort) == ($open[0] | sort) and
-                ([.findings[].id] as $ids |
-                 all(.fix_checks[];
-                     (.verdict | IN("fixed", "not_fixed", "regressed", "waived", "unclear")) and
-                     (.checked_at | type == "array" and length > 0) and
-                     (.verdict != "regressed" or (.new_finding as $f | $ids | index($f) != null))))
-            )
-        ' "$output" >/dev/null 2>&1
+        "$validator" "$output" "$ledger" >/dev/null
         return
     fi
+    envelope_ok "$output" || return 1
     checklist="$(jq -r --arg id "$id" '.members[] | select(.id == $id) | .checklist // empty' "$config")"
     [[ -z "$checklist" ]] || rules="$(grep -cE '^[0-9]+\. ' "$refs/$checklist")"
     jq -e --argjson rules "$rules" '
@@ -148,7 +139,7 @@ run_member() {
         rm -f "$output"
         if ( [[ -z "$reasoning" ]] || export OPENSHELL_SUBAGENT_REASONING="$reasoning"
              bash -c "$subagent $(printf '%q' "$id") < $(printf '%q' "$prompt")" ) \
-            >> "$log" 2>&1 && member_ok "$id" "$output"; then
+             >> "$log" 2>&1 && member_ok "$id" "$output" >> "$log" 2>&1; then
             return 0
         fi
         echo "review-team: $id attempt $((attempt + 1)) failed" >> "$log"
@@ -239,13 +230,6 @@ if (( focused_findings == 0 )); then
     exit 0
 fi
 
-# The merge combines findings only; the generalist's fix checks pass through.
-with_fix_checks() {
-    jq --slurpfile g "$work/$generalist.json" \
-        'if $g[0].fix_checks then . + {fix_checks: $g[0].fix_checks} else . end' \
-        "$merge_out" > "$out"
-}
-
 merge="$(jq -r .merge "$config")"
 merge_out="$work/$merge.json"
 {
@@ -266,23 +250,40 @@ for id in "${members[@]}"; do
     jq -r --arg m "$id" '.findings[] | "\($m):\(.id)"' "$work/$id.json"
 done | sort > "$work/merge-inputs.txt"
 
-merge_ok() {
-    envelope_ok "$merge_out" && jq -e --rawfile inputs "$work/merge-inputs.txt" '
+prepare_merged_review() {
+    envelope_ok "$merge_out" && jq -e --rawfile inputs "$work/merge-inputs.txt" \
+        --arg generalist "$generalist" --slurpfile g "$work/$generalist.json" '
         ($inputs | split("\n") | map(select(. != "")) | sort) as $in |
-        ([.merge_report.merged[]?.sources[]?] + [.merge_report.dropped[]?.source]) as $seen |
-        ($seen | sort) == $in and
-        ([.merge_report.merged[]?.id] | sort) == ([.findings[].id] | sort)
-    ' "$merge_out" >/dev/null 2>&1
+        .merge_report as $report |
+        ([ $report.merged[].sources[] ] + [ $report.dropped[].source ]) as $seen |
+        ([.findings[].id] | sort) as $ids |
+        if ($seen | sort) != $in or
+           $ids != ($ids | unique) or
+           ([$report.merged[].id] | sort) != $ids or
+           any($report.merged[]; (.sources | type != "array" or length == 0)) or
+           any($report.dropped[]; (.reason | type != "string" or (test("\\S") | not)))
+        then error("invalid merge report") else . end |
+        if $g[0].fix_checks then
+            .fix_checks = ($g[0].fix_checks | map(
+                if .verdict == "regressed" then
+                    ($generalist + ":" + .new_finding) as $source |
+                    .new_finding = (first($report.merged[] | select(.sources | index($source)) | .id)
+                        // error("merge dropped a regression named in a fix check"))
+                else . end
+            ))
+        else . end
+    ' "$merge_out" > "$work/final.json" &&
+        "$validator" "$work/final.json" "$ledger" >/dev/null
 }
 
 retries="$(jq -r '.retries // 0' "$config")"
 for (( attempt = 0; attempt <= retries; attempt++ )); do
     rm -f "$merge_out"
     if bash -c "$subagent $(printf '%q' "$merge") < $(printf '%q' "$work/$merge.prompt.md")" \
-        >> "$work/$merge.log" 2>&1 && merge_ok; then
+        >> "$work/$merge.log" 2>&1 && prepare_merged_review >> "$work/$merge.log" 2>&1; then
         printf '== review-team merge\n' >&2
         cat "$work/$merge.log" >&2
-        with_fix_checks
+        cp "$work/final.json" "$out"
         exit 0
     fi
     echo "review-team: merge attempt $((attempt + 1)) failed or did not account for every finding" >> "$work/$merge.log"

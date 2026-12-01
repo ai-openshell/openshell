@@ -5,12 +5,12 @@
 
 set -euo pipefail
 
-if [[ "$#" -ne 1 || ! -r "$1" ]]; then
-    echo "Usage: validate-review-findings REVIEW_FINDINGS.json" >&2
+if [[ "$#" -ne 2 || ! -r "$1" || ! -r "$2" ]]; then
+    echo "Usage: validate-review-findings REVIEW_FINDINGS.json LEDGER.json" >&2
     exit 2
 fi
 
-jq -e '
+jq -es --slurpfile ledger "$2" '
     def nonempty:
         type == "string" and length > 0;
     def evidence_errors:
@@ -40,15 +40,37 @@ jq -e '
             ) then empty else "unchanged_critical_requires_critical_severity" end)
         ];
 
-    if (
+    if length != 1 or ($ledger | length) != 1 then
+        error("expected one review envelope and one ledger")
+    else .[0] end
+    | $ledger[0].review_scope as $scope
+    | (if $scope.mode == "initial" then []
+       else [$ledger[0].threads[] | select(.is_resolved == false) | .finding_id] | unique
+       end) as $open
+    | if (
         .schema_version != 1 or
-        (.reviewed_head_sha | test("^[0-9A-Fa-f]{40}$") | not) or
-        (.review_mode | IN("initial", "follow_up", "critical_only") | not) or
+        ($scope.current_head_sha | type != "string" or (test("^[0-9A-Fa-f]{40}$") | not)) or
+        ($scope.mode | IN("initial", "follow_up", "critical_only") | not) or
+        .reviewed_head_sha != $scope.current_head_sha or
+        .review_mode != $scope.mode or
         (.findings | type != "array")
     ) then
         error("invalid review findings envelope")
     else
-        .review_mode as $mode
+        (.findings | map(.id)) as $ids
+        | (.fix_checks // []) as $checks
+        | if any($ids[]; nonempty | not) or ($ids | length) != ($ids | unique | length)
+        then error("review findings must have unique nonempty IDs")
+        elif (
+            ($checks | type != "array") or
+            ([$checks[].finding_id] | sort) != ($open | sort) or
+            any($checks[];
+                (.verdict | IN("fixed", "not_fixed", "regressed", "waived", "unclear") | not) or
+                (.checked_at | type != "array" or length == 0 or any(.[]; nonempty | not)) or
+                (.verdict == "regressed" and (.new_finding as $id | ($ids | index($id)) == null))
+            )
+        ) then error("invalid fix checks for the review ledger") else . end
+        | $scope.mode as $mode
         | .findings |= map(
             . as $finding
             | (evidence_errors) as $errors

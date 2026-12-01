@@ -18,7 +18,9 @@ but a different failure is `partial`. Report the best match:
 - `partial`: the closest finding is related but narrower or different.
 - `none`: nothing identifies it.
 
-Then assess every blocking finding that did not match an expected defect.
+Give `none` an empty list of finding IDs. Cite actual findings for every
+other match. Then assess every blocking finding that was not cited by a
+`blocking` match, including findings cited only by a `partial` match.
 These are not necessarily wrong; the expected list only covers defects that
 were later fixed. Mark each one:
 

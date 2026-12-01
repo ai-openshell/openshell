@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# The same endpoint policy as github-gator.yaml, with a GitHub App installation
-# token that the gateway mints and rotates. Keep the endpoints in sync.
+# GitHub accepts both COMMENT and APPROVE at the review creation endpoint;
+# the required maintainer approval check decides when an App approval counts.
 id: github-app-gator
 display_name: GitHub App Gator
 description: Repo-scoped GitHub App installation access for the OpenShell gator gate agent
@@ -61,8 +61,7 @@ endpoints:
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels" }
       - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels/*" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/pulls/*/comments" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/pulls/*/reviews" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/pulls/*/reviews/*/comments" }
+      - allow: { method: POST, path: "/repos/ai-openshell/openshell/pulls/*/reviews" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/statuses/*" }
       - allow: { method: POST, path: "/repos/ai-openshell/openshell/actions/runs/*/approve" }
   - host: api.github.com

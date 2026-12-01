@@ -75,9 +75,9 @@ network or \`gh\`.
 
 ## Pull request
 
-Title: $(field .title)
+Head commit: $(git -C "$REPO_DIR" show -s --format=%s "$head_sha")
 
-$(field .body)
+$(field '.body_at_head // empty')
 
 ## Changed files
 

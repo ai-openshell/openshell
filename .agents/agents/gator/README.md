@@ -112,7 +112,7 @@ The launcher:
 - Passes the non-secret Codex account ID from host auth as `CODEX_ACCOUNT_ID`. The harness writes it literally into `auth.json` for local workspace discovery; access tokens remain opaque provider placeholders and refresh tokens remain gateway-only.
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.
 - Uses the gator image policy copied to `/etc/openshell/policy.yaml`.
-- Installs the gator-specific `gh` wrapper from `gator/bin/gh` as `/usr/local/bin/gh` to fail closed when same-head-SHA history cannot be checked, prevent duplicate dispositions, and require versioned review payloads. It also refuses a PR approval unless Gator runs as the GitHub App, the approval is on the current head of an open, ready PR, and `MAINTAINERS.md` on the default branch lists the PR author.
+- Installs the Gator `gh` wrapper to check same-head history, prevent duplicate dispositions, and require versioned review payloads. It deduplicates App approvals separately from code-review comments.
 - Installs `gator/bin/review-feedback-ledger` as `/usr/local/bin/review-feedback-ledger` so reviews receive tree- and patch-aware scope, prior summaries and findings, resolution state, convergence telemetry, and the three-round Warning budget.
   Patch identity uses fetched merge-base/head trees in a temporary bare Git
   repository, avoiding GitHub's full-diff size limit without checking out PR
@@ -134,7 +134,9 @@ The GitHub provider profile allows read-only GraphQL queries on `api.github.com/
 
 Set `GATOR_CODEX_ACCESS_CREDENTIAL_KEY` or pass `--codex-access-key` if the gator Codex profile uses a credential key other than `CODEX_AUTH_ACCESS_TOKEN` for the short-lived access token.
 
-To run Gator as the `gator-review-bot` GitHub App instead of your GitHub account, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the app's PEM private key and pass `--option github=app`. The launcher sends the key to the gateway through the CLI's environment; the gateway keeps it and mints installation tokens scoped to `ai-openshell/openshell` with the permissions listed in `agent.yaml`, and the sandbox only sees a placeholder. The installation must grant those permissions. Gateway refresh state is reused on later launches; pass `--reset-refresh` after replacing the key. App launches cannot reach private advisory forks.
+To run Gator as the `gator-review-bot` GitHub App, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the App PEM and pass `--option github=app`. The gateway mints installation tokens scoped to `ai-openshell/openshell` with the permissions in `agent.yaml`; the sandbox sees only a placeholder. App launches cannot reach private advisory forks.
+
+To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
 Use `--once` for a single reconciliation cycle. Use `--poll-interval <seconds>` to change the default 15-minute watch cadence. Use `--option reviewer=team` to review with the review team instead of the single `principal-engineer-reviewer` (`--option reviewer=single`, the default).
 
@@ -147,6 +149,16 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
 approval. PR approval, merging, reruns, and dispatch require separate authorization.
+
+With `--option github=app`, Gator directly approves the reviewed head of a
+maintainer-authored PR once it has cleared review and CI. The
+`OpenShell / Maintainer Approval` check independently verifies the App review,
+author, and head. Required CI and CODEOWNER reviews still apply. The PR author
+merges in GitHub.
+
+Before enabling this flow, require `OpenShell / Maintainer Approval` from
+GitHub Actions in the `main` ruleset and verify that GitHub counts the App
+review toward its native approving-review requirement.
 
 ## Tests
 

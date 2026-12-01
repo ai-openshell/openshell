@@ -60,10 +60,18 @@ if [[ "$id" == review-merge ]]; then
     sources="$(printf '%s\n' "$prompt" |
         awk '/^## Member `/ { gsub(/[#`]/, ""); member = $2 } /"id": "/ && member != "" { match($0, /"id": "[^"]*"/); print member ":" substr($0, RSTART + 7, RLENGTH - 8) }')"
     [[ "${FAKE_MERGE:-}" != drop ]] || sources="$(head -n 1 <<<"$sources")"
-    jq -n --arg h "$head" --arg m "$mode" --arg s "$sources" '{
+    dropped="[]"
+    if [[ "${FAKE_MERGE:-}" == drop_regression || "${FAKE_MERGE:-}" == no_reason ]]; then
+        dropped_source="$(head -n 1 <<< "$sources")"
+        sources="$(tail -n +2 <<< "$sources")"
+        reason=""
+        [[ "${FAKE_MERGE:-}" != drop_regression ]] || reason="Lost the regression"
+        dropped="$(jq -nc --arg source "$dropped_source" --arg reason "$reason" '[{source:$source,reason:$reason}]')"
+    fi
+    jq -n --arg h "$head" --arg m "$mode" --arg s "$sources" --argjson dropped "$dropped" '{
         schema_version: 1, reviewed_head_sha: $h, review_mode: $m,
         findings: [{id: "GATOR-01234567-01", severity: "Warning"}],
-        merge_report: {merged: [{id: "GATOR-01234567-01", sources: ($s | split("\n") | map(select(. != "")))}], dropped: []}
+        merge_report: {merged: [{id: "GATOR-01234567-01", sources: ($s | split("\n") | map(select(. != "")))}], dropped: $dropped}
     }' > "$out"
     exit 0
 fi
@@ -75,10 +83,12 @@ fi
 extra='{}'
 if [[ "$id" == principal-engineer-reviewer && -z "${FAKE_NO_FIX_CHECKS:-}" ]]; then
     open="$(sed -n '/^Open findings:/,$p' <<<"$prompt" | sed -nE 's/^- `(GATOR-[0-9a-f]{8}-[0-9]{2})`$/\1/p')"
-    extra="$(jq -nc --arg open "$open" --arg verdict "${FAKE_FIX_VERDICT:-fixed}" '
+    extra="$(jq -nc --arg open "$open" --arg verdict "${FAKE_FIX_VERDICT:-fixed}" \
+        --arg finding "${FAKE_REGRESSION_LINK:-}" '
         ($open | split("\n") | map(select(. != ""))) as $ids |
         if $ids == [] then {} else
-            {fix_checks: [$ids[] | {finding_id: ., verdict: $verdict, checked_at: ["a.rs:1"]}]}
+            {fix_checks: [$ids[] | {finding_id: ., verdict: $verdict, checked_at: ["a.rs:1"]}
+                + (if $finding == "" then {} else {new_finding:$finding} end)]}
         end')"
 fi
 if [[ "$id" != principal-engineer-reviewer && " ${FAKE_NO_ANALYSIS:-} " != *" $id "* ]]; then
@@ -150,6 +160,22 @@ jq -e '[.fix_checks[].finding_id] == ["GATOR-aaaaaaaa-01", "GATOR-aaaaaaaa-02"]'
 FAKE_FINDINGS="review-contracts" run_team follow_up plain.diff
 [[ "$(calls)" == *"review-merge"* ]]
 jq -e '.fix_checks | length == 2' "$tmp/out.json" >/dev/null
+
+# The merge remaps regressions to the surviving final ID; dropping a linked
+# regression or omitting a drop reason is an invalid merge.
+ledger follow_up GATOR-aaaaaaaa-01
+regression_members="principal-engineer-reviewer review-contracts"
+FAKE_FINDINGS="$regression_members" FAKE_FIX_VERDICT=regressed \
+    FAKE_REGRESSION_LINK=principal-engineer-reviewer-01 run_team follow_up plain.diff
+jq -e '.fix_checks[0].new_finding == .findings[0].id' "$tmp/out.json" >/dev/null
+for merge in drop_regression no_reason; do
+    if FAKE_FINDINGS="$regression_members" FAKE_FIX_VERDICT=regressed \
+        FAKE_REGRESSION_LINK=principal-engineer-reviewer-01 FAKE_MERGE="$merge" run_team follow_up plain.diff; then
+        echo "expected merge to reject $merge" >&2
+        exit 1
+    fi
+    [[ ! -e "$tmp/out.json" ]]
+done
 
 # A generalist that skips fix checks, or reports a regression without naming
 # the new finding, is retried and then fails the team.

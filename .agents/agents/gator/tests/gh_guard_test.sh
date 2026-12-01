@@ -336,8 +336,7 @@ run_review_case "does not infer review deferral from a generic blocker" \
 ## Blocked
 Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`' 20
 
-# PR approvals: only as the GitHub App, on the current head, for a PR whose
-# author MAINTAINERS.md on the default branch lists.
+# The App approval is independent of the code-review disposition.
 approval_dir="$(mktemp -d)"
 cat > "$approval_dir/mock-gh" <<'MOCK'
 #!/usr/bin/env bash
@@ -347,9 +346,15 @@ case "$*" in
     'api repos/ai-openshell/openshell/pulls/77')
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
             '{state:"open",draft:$draft,user:{login:$author},head:{sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},base:{repo:{default_branch:"main"}}}' ;;
-    *'contents/MAINTAINERS.md?ref=main')
+    *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
-    *'pulls/77/issues'*|*'issues/77/comments'*|*'pulls/77/reviews --paginate'*) ;;
+    'pr checks 77 --repo ai-openshell/openshell --required --json name')
+        jq -n --arg name "${APPROVAL_CHECK_NAME:-OpenShell / Maintainer Approval}" '[{name:$name}]' ;;
+    'api --paginate --slurp repos/ai-openshell/openshell/pulls/77/reviews')
+        jq -n --arg state "${APPROVAL_PRIOR_STATE:-COMMENTED}" '[[{
+            user:{id:363243726}, state:$state, commit_id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            body:"> **gator-agent**\n\n## PR Review Status\n\n- Head SHA: `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`"
+        }]]' ;;
     *) ;;
 esac
 MOCK
@@ -364,18 +369,39 @@ approve() {
         >/dev/null 2>"$approval_dir/err"
 }
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; echo 'FAIL: maintainer PR approval as app' >&2; exit 1; }
-grep -q -- '--method POST repos/ai-openshell/openshell/pulls/77/reviews' "$approval_dir/log"
+approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
+grep -q -- '--method POST' "$approval_dir/log"
 for case in "user maint-one $head77" "app contributor $head77" "app helper $head77" "app maint-one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; do
     # shellcheck disable=SC2086
     if approve $case; then echo "FAIL: approval allowed for: $case" >&2; exit 1; fi
     if grep -q -- '--method POST' "$approval_dir/log"; then echo "FAIL: approval posted for: $case" >&2; exit 1; fi
 done
-if APPROVAL_DRAFT=true approve app maint-one "$head77"; then echo 'FAIL: draft PR approved' >&2; exit 1; fi
-# A comment review needs none of this.
+if APPROVAL_CHECK_NAME='Only CI' approve app maint-one "$head77"; then
+    echo 'FAIL: approved without a required maintainer approval gate' >&2
+    exit 1
+fi
+if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+for state in APPROVED DISMISSED; do
+    if APPROVAL_PRIOR_STATE="$state" approve app maint-one "$head77"; then
+        echo "FAIL: duplicate approval posted after $state" >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+done
+# The App and user identities can both submit a COMMENT review.
 jq -n '{event:"COMMENT",body:"note"}' > "$approval_dir/review.json"
-APPROVAL_LOG="$approval_dir/log" OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
-    repos/ai-openshell/openshell/pulls/77/reviews --input "$approval_dir/review.json" >/dev/null
+for identity in user app; do
+    APPROVAL_LOG="$approval_dir/log" OPENSHELL_AGENT_OPTION_GITHUB="$identity" \
+        OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
+        repos/ai-openshell/openshell/pulls/77/reviews --input "$approval_dir/review.json" >/dev/null
+done
+profile="$(dirname "$WRAPPER")/../providers/github-app-gator.yaml"
+ruby -ryaml -e '
+  endpoints = YAML.safe_load_file(ARGV.fetch(0)).fetch("endpoints")
+  writes = endpoints.flat_map { |e| e.fetch("rules", []) }
+    .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
+  abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
+' "$profile"
 rm -rf "$approval_dir"
 
 printf 'PASS: gh same-SHA guard tests\n'

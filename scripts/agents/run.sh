@@ -52,7 +52,7 @@ Options:
   --watch                 Keep the sandbox alive and re-run bounded cycles
   --poll-interval SECONDS Sleep duration between watch cycles
   --option NAME=VALUE     Set a runtime option declared in the agent manifest
-  --reset-refresh         Replace gateway-owned refresh material from host auth before rotating
+  --reset-refresh         Replace refresh material from host auth (except GitHub App keys)
   --keep                  Keep the sandbox after the harness exits
   -h, --help              Show this help
 EOF
@@ -541,20 +541,40 @@ RUBY
 
 configure_provider_refresh() {
     local provider_index="$1"
+    local reset="$2"
     local provider_name_var="PROVIDER_${provider_index}_NAME"
     local key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     local strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     local count_var="PROVIDER_${provider_index}_REFRESH_MATERIAL_COUNT"
+    local id_var="PROVIDER_${provider_index}_ID"
     local provider_name="${!provider_name_var}"
     local credential_key="${!key_var}"
     local strategy="${!strategy_var}"
     local material_count="${!count_var}"
-    local status_output
-    if [[ "$RESET_REFRESH" != "1" ]]; then
+    local status_output refresh_status expires_at
+    if [[ "$reset" != "1" ]]; then
         status_output="$(openshell_cmd provider refresh status "$provider_name" --credential-key "$credential_key")" || return 1
-        if [[ "$status_output" != *"No refresh configuration found"* ]]; then
-            log "Reusing gateway refresh state for $provider_name/$credential_key. Use --reset-refresh to replace it from host auth."
-            return
+        if [[ "$status_output" != "No refresh configuration found"* ]]; then
+            if [[ "$strategy" == github-app-installation ]]; then
+                read -r refresh_status expires_at < <(awk -v provider="$provider_name" -v key="$credential_key" '
+                    $1 == provider && $2 == key && $3 == "github_app_installation" { print $4, $6, $7; exit }
+                ' <<< "$status_output") || fail "could not read GitHub App refresh status for $provider_name/$credential_key"
+                case "$refresh_status" in
+                    refreshed)
+                        if [[ "$expires_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ &&
+                              "$expires_at" > "$(date -u '+%Y-%m-%d %H:%M:%S')" ]]; then
+                            log "Reusing gateway refresh state for $provider_name/$credential_key."
+                            return 0
+                        fi ;;
+                    configured|error) ;;
+                    *)
+                        fail "GitHub App refresh for $provider_name/$credential_key is not usable (${refresh_status:-unknown status}); fix the App configuration and launch with a new --github-provider name"
+                        ;;
+                esac
+                openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null || return 1
+            fi
+            log "Reusing gateway refresh state for $provider_name/$credential_key."
+            return 0
         fi
     fi
     local args=(
@@ -580,7 +600,7 @@ configure_provider_refresh() {
         local material_name="${!name_var}"
         local material_value
 
-        if [[ "$material_name" == "client_id" && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
+        if [[ "${!id_var}" == codex && "$material_name" == client_id && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
             material_value="$GATOR_CODEX_OAUTH_CLIENT_ID"
         else
             material_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
@@ -809,10 +829,15 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     credential_count_var="PROVIDER_${provider_index}_CREDENTIAL_COUNT"
     refresh_enabled_var="PROVIDER_${provider_index}_REFRESH_ENABLED"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     provider_name="${!name_var}"
     profile_id="${!profile_var}"
     credential_mode="${!mode_var}"
     credential_count="${!credential_count_var}"
+    reset=0
+    if [[ "$RESET_REFRESH" == 1 && "${!strategy_var}" != github-app-installation ]]; then
+        reset=1
+    fi
     profile_file="$(resolve_profile_file "$profile_id")"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
@@ -858,7 +883,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     esac
 
     if [[ "${!refresh_enabled_var}" == "true" ]] && provider_exists "$provider_name"; then
-        if [[ "$RESET_REFRESH" == "1" ]]; then
+        if [[ "$reset" == 1 ]]; then
             log "Resetting refresh-owned provider credential '$provider_name/${!refresh_key_var}'."
             openshell_cmd provider refresh delete "$provider_name" \
                 --credential-key "${!refresh_key_var}" >/dev/null
@@ -874,7 +899,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
 
     if [[ "${!refresh_enabled_var}" == "true" ]]; then
         log "Preparing gateway refresh for '$provider_name/${!refresh_key_var}'."
-        configure_provider_refresh "$provider_index"
+        configure_provider_refresh "$provider_index" "$reset"
     fi
     PROVIDER_ARGS+=(--provider "$provider_name")
 done

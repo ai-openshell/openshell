@@ -74,7 +74,15 @@ cat > "$tmp/findings.json" <<'JSON'
 }
 JSON
 
-"$VALIDATOR" "$tmp/findings.json" > "$tmp/normalized.json"
+head_sha=2222222222222222222222222222222222222222
+write_ledger() {
+    jq -n --arg mode "$1" --arg sha "$head_sha" --args '{
+        review_scope: {mode: $mode, current_head_sha: $sha},
+        threads: [$ARGS.positional[] | {finding_id: ., is_resolved: false}]
+    }' "${@:2}" > "$tmp/ledger.json"
+}
+write_ledger follow_up
+"$VALIDATOR" "$tmp/findings.json" "$tmp/ledger.json" > "$tmp/normalized.json"
 
 jq -e '
   .findings[0].blocking == true and
@@ -99,7 +107,8 @@ jq -e '
 jq '.review_mode = "critical_only"
     | .findings[1].reproducer = "Connect to a mismatched authority and assert no credential."
     | .findings |= .[0:2]' "$tmp/findings.json" > "$tmp/critical-only.json"
-"$VALIDATOR" "$tmp/critical-only.json" > "$tmp/critical-only.normalized.json"
+write_ledger critical_only
+"$VALIDATOR" "$tmp/critical-only.json" "$tmp/ledger.json" > "$tmp/critical-only.normalized.json"
 jq -e '
   .findings[0].blocking == false and
   .findings[0].classification == "held" and
@@ -109,10 +118,22 @@ jq -e '
   .telemetry.held == 1
 ' "$tmp/critical-only.normalized.json" >/dev/null
 
-jq '.reviewed_head_sha = "short"' "$tmp/findings.json" > "$tmp/invalid.json"
-if "$VALIDATOR" "$tmp/invalid.json" >/dev/null 2>&1; then
-    echo "FAIL: malformed envelope passed validation" >&2
-    exit 1
-fi
+reject() {
+    jq "$1" "$2" > "$tmp/invalid.json"
+    if "$VALIDATOR" "$tmp/invalid.json" "$tmp/ledger.json" >/dev/null 2>&1; then
+        echo "FAIL: accepted invalid review: $1" >&2
+        exit 1
+    fi
+}
+reject '.review_mode = "follow_up"' "$tmp/critical-only.json"
+reject '.reviewed_head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$tmp/critical-only.json"
+write_ledger critical_only GATOR-11111111-01
+reject '.' "$tmp/critical-only.json"
+jq '.fix_checks = [{finding_id:"GATOR-11111111-01", verdict:"regressed",
+    checked_at:["server.rs:42"], new_finding:"GATOR-22222222-01"}]' \
+    "$tmp/critical-only.json" > "$tmp/with-fix.json"
+"$VALIDATOR" "$tmp/with-fix.json" "$tmp/ledger.json" >/dev/null
+reject '.fix_checks[0].new_finding = "GATOR-22222222-99"' "$tmp/with-fix.json"
+reject '.fix_checks += .fix_checks' "$tmp/with-fix.json"
 
 printf 'PASS: gator review finding schema tests\n'

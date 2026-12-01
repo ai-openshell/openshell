@@ -168,10 +168,10 @@ Use `--once` or `--watch` to override the manifest default. Use
 
 Refresh-backed providers are bootstrapped and rotated from manifest credential
 sources when no gateway refresh state exists. Later launches reuse gateway-owned
-refresh state without reading host refresh material or forcing rotation. Status,
-configuration, and rotation errors stop the launch; they never trigger automatic
-credential replacement. Use `--reset-refresh` to intentionally replace gateway
-refresh material from the host credential source and rotate once.
+refresh material. An App launch retries an incomplete or transiently failed
+mint before it starts the sandbox. For Codex, use `--reset-refresh` to replace
+gateway refresh material from host auth. For an App key replacement, launch
+with a new `--github-provider` name so the existing provider stays active.
 
 Long-lived harnesses must not persist revision-scoped provider placeholders such
 as `openshell:resolve:env:v123_TOKEN` into files they reuse across refreshes.

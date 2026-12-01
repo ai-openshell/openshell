@@ -54,5 +54,8 @@ Add a `merge_report` to the envelope:
 Every input finding appears exactly once, either in one `sources` list or in
 `dropped`. Every output finding appears once in `merged`.
 
+If a generalist fix check is `regressed`, keep the referenced `new_finding`
+as a source of the surviving finding. Never drop that source.
+
 Write only the merged envelope, with `schema_version`, `reviewed_head_sha`,
 `review_mode`, `findings`, and `merge_report`, to the output path in the task.
