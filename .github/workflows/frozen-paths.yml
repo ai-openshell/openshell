@@ -47,7 +47,7 @@ jobs:
       - name: Fail on changes to frozen paths
         if: >-
           github.event_name == 'pull_request_target' &&
-          !contains(github.event.pull_request.labels.*.name, 'state:allow-frozen-paths')
+          !contains(github.event.pull_request.labels.*.name, 'tmp:migrate')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -61,5 +61,5 @@ jobs:
       - name: Bypassed by label
         if: >-
           github.event_name == 'pull_request_target' &&
-          contains(github.event.pull_request.labels.*.name, 'state:allow-frozen-paths')
-        run: echo "Frozen path check bypassed by the state:allow-frozen-paths label."
+          contains(github.event.pull_request.labels.*.name, 'tmp:migrate')
+        run: echo "Frozen path check bypassed by the tmp:migrate label."

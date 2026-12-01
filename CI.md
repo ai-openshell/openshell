@@ -690,7 +690,7 @@ with its own failure message. It also holds the `python-sdk` freeze, which the
 are decided.
 
 To bypass the check for a porting or removal pull request, a maintainer applies
-the `state:allow-frozen-paths` label; the check re-runs and passes. Run it
+the `tmp:migrate` label; the check re-runs and passes. Run it
 locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
 
 ## Commit signing
