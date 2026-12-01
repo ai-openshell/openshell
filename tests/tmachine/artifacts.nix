@@ -93,8 +93,6 @@ let
     # configuration control), so exclude it rather than report false passes.
     # Wrapper lane.
     "podman_gateway_start"
-    # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
-    "provider_token_exchange"
     # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
     "transparent_tcp"
   ];
