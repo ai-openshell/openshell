@@ -5468,6 +5468,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-types",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
