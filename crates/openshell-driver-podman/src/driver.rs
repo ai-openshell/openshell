@@ -774,6 +774,14 @@ impl PodmanComputeDriver {
         &self,
         sandbox: &'a DriverSandbox,
     ) -> Result<ValidatedPodmanSandbox<'a>, ComputeDriverError> {
+        if let Some(template) = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+        {
+            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                .map_err(|error| ComputeDriverError::InvalidArgument(error.to_string()))?;
+        }
         if sandbox
             .spec
             .as_ref()
@@ -3744,7 +3752,7 @@ mod tests {
             .get_or_insert_with(Default::default)
             .image_mounts
             .push(openshell_core::proto::datamodel::v1::ImageMount {
-                image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                 target: "/opt/agent-tools".to_string(),
             });
 

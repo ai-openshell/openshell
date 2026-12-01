@@ -1153,6 +1153,14 @@ impl DockerComputeDriver {
         sandbox: &'a DriverSandbox,
         config: &DockerDriverRuntimeConfig,
     ) -> Result<ValidatedDockerSandbox<'a>, Status> {
+        if let Some(template) = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+        {
+            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             config.allow_driver_config,
             sandbox,

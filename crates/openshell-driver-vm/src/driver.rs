@@ -1595,6 +1595,14 @@ impl VmDriver {
     // gRPC API surface; boxing here would diverge from every other handler.
     #[allow(clippy::result_large_err)]
     pub fn validate_sandbox(&self, sandbox: &Sandbox) -> Result<(), Status> {
+        if let Some(template) = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+        {
+            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         if sandbox
             .spec
             .as_ref()
@@ -15098,7 +15106,7 @@ while :; do sleep 0.05; done"#,
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
-                        image: "registry.example.com/team/harness@sha256:0123456789abcdef".into(),
+                        image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                         target: "/opt/agent-tools".into(),
                     }],
                     ..Default::default()
@@ -15113,7 +15121,11 @@ while :; do sleep 0.05; done"#,
             .expect_err("VM support remains disabled in P1");
 
         assert_eq!(error.code(), Code::FailedPrecondition);
-        assert!(error.message().contains("does not support first-class image mounts"));
+        assert!(
+            error
+                .message()
+                .contains("does not support first-class image mounts")
+        );
     }
 
     #[tokio::test]

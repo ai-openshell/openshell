@@ -2025,6 +2025,37 @@ impl KubernetesComputeDriver {
         kubernetes_driver_config_for_spec(sandbox.spec.as_ref())
     }
 
+    fn validate_first_class_image_mounts(sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        let Some(template) = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+        else {
+            return Ok(());
+        };
+        if template.image_mounts.is_empty() {
+            return Ok(());
+        }
+
+        let driver_config = Self::validate_driver_config_for_sandbox(sandbox)
+            .map_err(tonic::Status::invalid_argument)?;
+        let existing_mount_targets = driver_config
+            .containers
+            .agent
+            .volume_mounts
+            .iter()
+            .map(|mount| mount.mount_path.as_str())
+            .collect::<Vec<_>>();
+        openshell_core::image_mounts::validate_image_mounts_with_context(
+            &template.image_mounts,
+            Some(WORKSPACE_MOUNT_PATH),
+            KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
+            &existing_mount_targets,
+        )
+        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+        Ok(())
+    }
+
     fn validate_pod_metadata_for_sandbox(&self, sandbox: &Sandbox) -> Result<(), String> {
         let Some(template) = sandbox
             .spec
@@ -2206,6 +2237,7 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        Self::validate_first_class_image_mounts(sandbox)?;
         if sandbox
             .spec
             .as_ref()
@@ -2684,6 +2716,7 @@ impl KubernetesComputeDriver {
         &self,
         sandbox: &Sandbox,
     ) -> Result<String, KubernetesDriverError> {
+        Self::validate_first_class_image_mounts(sandbox).map_err(admission_error)?;
         if sandbox
             .spec
             .as_ref()
@@ -12273,7 +12306,7 @@ mod tests {
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
-                        image: "registry.example.com/team/harness@sha256:0123456789abcdef".into(),
+                        image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                         target: "/opt/agent-tools".into(),
                     }],
                     ..SandboxTemplate::default()
@@ -12288,7 +12321,11 @@ mod tests {
             .await
             .expect_err("Kubernetes support remains disabled in P1");
         assert_eq!(validation_error.code(), tonic::Code::FailedPrecondition);
-        assert!(validation_error.message().contains("does not support first-class image mounts"));
+        assert!(
+            validation_error
+                .message()
+                .contains("does not support first-class image mounts")
+        );
 
         let create_error = Box::pin(driver.create_sandbox_inner(&sandbox))
             .await
@@ -12298,6 +12335,71 @@ mod tests {
             KubernetesDriverError::Precondition(message)
                 if message.contains("does not support first-class image mounts")
         ));
+    }
+
+    #[tokio::test]
+    async fn image_mount_validation_uses_kubernetes_protected_paths_and_existing_mounts() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
+        let valid_image = format!(
+            "registry.example.com/team/harness@sha256:{}",
+            "a".repeat(64)
+        );
+        let protected_target = format!("{}/nested", KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS[0]);
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: valid_image.clone(),
+                        target: protected_target,
+                    }],
+                    ..SandboxTemplate::default()
+                }),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        };
+        let error = driver
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("Kubernetes protected paths must reject image mounts");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("image_mounts[0].target"));
+
+        let template = SandboxTemplate {
+            image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                image: valid_image,
+                target: "/opt/legacy/tools".into(),
+            }],
+            driver_config: Some(json_struct(serde_json::json!({
+                "volumes": [{
+                    "name": "legacy-tools",
+                    "persistent_volume_claim": {
+                        "claim_name": "legacy-tools",
+                        "read_only": true
+                    }
+                }],
+                "containers": {"agent": {"volume_mounts": [{
+                    "name": "legacy-tools",
+                    "mount_path": "/opt/legacy",
+                    "read_only": true
+                }]}}
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let error = KubernetesComputeDriver::validate_first_class_image_mounts(&Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(template),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        })
+        .expect_err("image mounts must not overlap configured PVC mounts");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("existing mount target '/opt/legacy'")
+        );
     }
 
     fn template_with_pod_annotations(keys: &[&str]) -> SandboxTemplate {

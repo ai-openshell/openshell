@@ -277,7 +277,7 @@ fn validate_rejects_first_class_image_mounts_until_supported() {
         .unwrap()
         .image_mounts
         .push(openshell_core::proto::datamodel::v1::ImageMount {
-            image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             target: "/opt/agent-tools".to_string(),
         });
 
@@ -285,7 +285,11 @@ fn validate_rejects_first_class_image_mounts_until_supported() {
         .expect_err("Docker support remains disabled in P1");
 
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(error.message().contains("does not support first-class image mounts"));
+    assert!(
+        error
+            .message()
+            .contains("does not support first-class image mounts")
+    );
 }
 
 #[test]
