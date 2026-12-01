@@ -1,8 +1,8 @@
 snapshots:
   dev:
-    source-ref: 6a8afe9de1494595cdfd6d0b72689de8ee7d2121
-    source-sha: 6a8afe9de1494595cdfd6d0b72689de8ee7d2121
-    version: 0.1.12.dev3
+    source-ref: 628be9736af316512c097eb978660c2ed2878c6c
+    source-sha: 628be9736af316512c097eb978660c2ed2878c6c
+    version: 0.1.12.dev6
   latest:
     source-ref: 2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2
     source-sha: 2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2
