@@ -371,6 +371,25 @@ fn require_known_policy_fields(object_type: &str, payload: &[u8]) -> Persistence
     })
 }
 
+fn is_sandbox(object_type: &str) -> bool {
+    object_type == <openshell_core::proto::Sandbox as ObjectType>::object_type()
+}
+
+/// A sandbox payload with the stored `spec.policy` bytes spliced back in.
+struct PreservedSandboxWrite {
+    payload: Vec<u8>,
+}
+
+/// Splice the policy bytes of `stored` into `payload` when the update left
+/// the policy this build understands unchanged. Any doubt keeps `payload`.
+fn preserved_from_stored(stored: &ObjectRecord, payload: &[u8]) -> Option<PreservedSandboxWrite> {
+    let migrated = legacy_time_wire::migrate(&stored.object_type, &stored.payload).ok()?;
+    crate::wire_validation::sandbox_policy::preserve_spec_policy(&migrated, payload)
+        .ok()
+        .flatten()
+        .map(|payload| PreservedSandboxWrite { payload })
+}
+
 /// Dispatch a method call to the underlying store implementation.
 ///
 /// Every `Store` method is a two-arm `match self { Postgres(s) => s.method(...).await, … }`
@@ -669,17 +688,30 @@ impl Store {
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
-        let expected_version = match condition {
-            WriteCondition::MustCreate => None,
-            WriteCondition::MatchResourceVersion(version) => Some(Some(version)),
-            WriteCondition::Unconditional => Some(None),
-        };
-        let payload = match expected_version {
-            Some(expected_version) => {
-                self.preserve_sandbox_spec_policy(object_type, id, payload, expected_version)
+        let payload = match condition {
+            WriteCondition::MustCreate => std::borrow::Cow::Borrowed(payload),
+            // The backend checks this version, so a concurrent write between
+            // the read and this one fails instead of losing its policy.
+            WriteCondition::MatchResourceVersion(version) => {
+                match self
+                    .preserved_sandbox_payload(object_type, id, payload, Some(version))
                     .await?
+                {
+                    Some(preserved) => std::borrow::Cow::Owned(preserved.payload),
+                    None => std::borrow::Cow::Borrowed(payload),
+                }
             }
-            None => std::borrow::Cow::Borrowed(payload),
+            WriteCondition::Unconditional => {
+                if is_sandbox(object_type)
+                    && let Some(result) = Box::pin(
+                        self.put_sandbox_preserving_policy(id, name, workspace, payload, labels),
+                    )
+                    .await?
+                {
+                    return Ok(result);
+                }
+                std::borrow::Cow::Borrowed(payload)
+            }
         };
         let payload = payload.as_ref();
         store_dispatch_traced!(self.put_if(
@@ -693,40 +725,96 @@ impl Store {
         ))
     }
 
-    /// Keep the stored `Sandbox.spec.policy` bytes on a sandbox update that did
-    /// not change the policy this build understands (RFC 0027).
+    /// The payload to write in place of `payload` so a sandbox update keeps
+    /// the stored `Sandbox.spec.policy` bytes, or `None` when there is nothing
+    /// to keep (RFC 0027).
     ///
     /// A sandbox written by a newer gateway may carry policy restrictions this
     /// build decodes away. Without this, an unrelated update such as a status
-    /// or label change would erase them from storage. The splice applies only
-    /// when the stored row is the version being replaced; any doubt leaves
-    /// `payload` unchanged.
-    async fn preserve_sandbox_spec_policy<'a>(
+    /// or label change would erase them from storage. The splice is computed
+    /// against the stored row's version, which the caller must make its write
+    /// conditional on; any doubt keeps `payload`.
+    async fn preserved_sandbox_payload(
         &self,
         object_type: &str,
         id: &str,
-        payload: &'a [u8],
+        payload: &[u8],
         expected_version: Option<u64>,
-    ) -> PersistenceResult<std::borrow::Cow<'a, [u8]>> {
-        use std::borrow::Cow;
-        if object_type != <openshell_core::proto::Sandbox as ObjectType>::object_type() {
-            return Ok(Cow::Borrowed(payload));
+    ) -> PersistenceResult<Option<PreservedSandboxWrite>> {
+        if !is_sandbox(object_type) {
+            return Ok(None);
         }
         let Some(stored) = self.get(object_type, id).await? else {
-            return Ok(Cow::Borrowed(payload));
+            return Ok(None);
         };
         if expected_version.is_some_and(|version| version != stored.resource_version) {
-            return Ok(Cow::Borrowed(payload));
+            return Ok(None);
         }
-        let Ok(stored) = legacy_time_wire::migrate(object_type, &stored.payload) else {
-            return Ok(Cow::Borrowed(payload));
+        Ok(preserved_from_stored(&stored, payload))
+    }
+
+    /// The spliced part of an unconditional sandbox write that keeps the
+    /// stored policy bytes, or `None` when there is nothing to keep and the
+    /// caller makes its own plain write.
+    ///
+    /// A splice is committed only against the row version it was computed
+    /// from, so a concurrent policy change is never overwritten with earlier
+    /// restriction bytes; the write then re-reads and tries again.
+    async fn put_sandbox_preserving_policy(
+        &self,
+        id: &str,
+        name: &str,
+        workspace: &str,
+        payload: &[u8],
+        labels: Option<&str>,
+    ) -> PersistenceResult<Option<WriteResult>> {
+        const ATTEMPTS: u32 = 5;
+        let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
+        for _ in 0..ATTEMPTS {
+            let stored = self.get(object_type, id).await?;
+            match self
+                .put_spliced_sandbox(stored.as_ref(), id, name, workspace, payload, labels)
+                .await
+            {
+                Err(PersistenceError::Conflict { .. }) => {}
+                result => return result,
+            }
+        }
+        Err(PersistenceError::Conflict {
+            current_resource_version: None,
+        })
+    }
+
+    /// One attempt of [`Self::put_sandbox_preserving_policy`] against the
+    /// `stored` row: write the splice conditionally on that row's version, or
+    /// return `None` when there is nothing to keep.
+    async fn put_spliced_sandbox(
+        &self,
+        stored: Option<&ObjectRecord>,
+        id: &str,
+        name: &str,
+        workspace: &str,
+        payload: &[u8],
+        labels: Option<&str>,
+    ) -> PersistenceResult<Option<WriteResult>> {
+        let Some((stored, preserved)) = stored.and_then(|stored| {
+            preserved_from_stored(stored, payload).map(|preserved| (stored, preserved))
+        }) else {
+            return Ok(None);
         };
-        Ok(
-            match crate::wire_validation::sandbox_policy::preserve_spec_policy(&stored, payload) {
-                Ok(Some(spliced)) => Cow::Owned(spliced),
-                Ok(None) | Err(_) => Cow::Borrowed(payload),
-            },
-        )
+        let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
+        let payload = preserved.payload.as_slice();
+        let condition = WriteCondition::MatchResourceVersion(stored.resource_version);
+        store_dispatch_traced!(self.put_if(
+            object_type,
+            id,
+            name,
+            workspace,
+            payload,
+            labels,
+            condition
+        ))
+        .map(Some)
     }
 
     /// Create an object that is safe to lose in a crash.
@@ -816,13 +904,15 @@ impl Store {
             else {
                 continue;
             };
-            if let std::borrow::Cow::Owned(spliced) = self
-                .preserve_sandbox_spec_policy(object_type, id, payload, Some(*expected_version))
+            // The group checks `expected_version`, so the splice cannot land
+            // on a row that changed after it was read.
+            if let Some(spliced) = self
+                .preserved_sandbox_payload(object_type, id, payload, Some(*expected_version))
                 .await?
             {
                 let owned = preserved.get_or_insert_with(|| writes.to_vec());
                 if let AtomicWrite::Update { payload, .. } = &mut owned[index] {
-                    *payload = spliced;
+                    *payload = spliced.payload;
                 }
             }
         }
@@ -848,10 +938,13 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        let payload = self
-            .preserve_sandbox_spec_policy(object_type, id, payload, None)
-            .await?;
-        let payload = payload.as_ref();
+        // Sandbox writes must keep stored policy bytes (RFC 0027), which only
+        // the unscoped write paths do.
+        if is_sandbox(object_type) {
+            return Err(PersistenceError::Encode(
+                "sandbox objects are not scoped".to_string(),
+            ));
+        }
         store_dispatch_traced!(self.put_scoped(
             object_type,
             id,
@@ -1809,10 +1902,13 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        let payload = self
-            .preserve_sandbox_spec_policy(object_type, id, payload, None)
-            .await?;
-        let payload = payload.as_ref();
+        if is_sandbox(object_type)
+            && Box::pin(self.put_sandbox_preserving_policy(id, name, workspace, payload, labels))
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
         store_dispatch_traced!(self.put(object_type, id, name, workspace, payload, labels))
     }
 

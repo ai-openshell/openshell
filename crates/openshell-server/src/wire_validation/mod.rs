@@ -37,11 +37,24 @@ pub const MAX_VIOLATIONS: usize = 16;
 
 /// Reserved tags that stored policies written before 0.1.0 may still carry.
 ///
-/// `NetworkBinary` tag 2 held `advisor_proposed`; `decode_stored_policy`
-/// migrates it. Pass this to [`ScanOptions::allowed_reserved`] only on stored
-/// policy loaders, never at ingress.
-pub const LEGACY_STORED_POLICY_RESERVED: &[(&str, u32)] =
-    &[("openshell.sandbox.v1.NetworkBinary", 2)];
+/// `NetworkBinary` tag 2 held the `advisor_proposed` boolean, so only a varint
+/// is the legacy field; `decode_stored_policy` migrates it. Pass this to
+/// [`ScanOptions::allowed_reserved`] only on stored policy loaders, never at
+/// ingress.
+pub const LEGACY_STORED_POLICY_RESERVED: &[ReservedException<'static>] = &[ReservedException {
+    message: "openshell.sandbox.v1.NetworkBinary",
+    tag: 2,
+    wire_type: WIRE_VARINT,
+}];
+
+/// A reserved field a scan tolerates: the exact message, tag, and wire type
+/// of a legacy encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct ReservedException<'a> {
+    pub message: &'a str,
+    pub tag: u32,
+    pub wire_type: u8,
+}
 
 const SECRET_EXTENSION: &str = "openshell.options.v1.secret";
 const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
@@ -186,9 +199,9 @@ impl std::error::Error for WireRejection {}
 /// Scan tuning for one call site.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanOptions<'a> {
-    /// `(message full name, field number)` pairs whose *reserved* tags are
-    /// tolerated. Unreserved unknown tags are always reported.
-    pub allowed_reserved: &'a [(&'a str, u32)],
+    /// Legacy *reserved* fields that are tolerated. Unreserved unknown tags,
+    /// and a reserved tag with another wire type, are always reported.
+    pub allowed_reserved: &'a [ReservedException<'a>],
 }
 
 /// Validate `bytes` as an encoding of `descriptor` that uses only known
@@ -264,7 +277,7 @@ impl Scanner<'_> {
         let mut fields = FieldIter::new(input);
         while let Some(field) = fields.next_field()? {
             let Some(known) = descriptor.get_field(field.number) else {
-                self.unknown_field(descriptor, field.number)?;
+                self.unknown_field(descriptor, field.number, field.wire_type)?;
                 continue;
             };
             match known.kind() {
@@ -304,16 +317,21 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn unknown_field(&mut self, descriptor: &MessageDescriptor, tag: u32) -> Result<(), Abort> {
+    fn unknown_field(
+        &mut self,
+        descriptor: &MessageDescriptor,
+        tag: u32,
+        wire_type: u8,
+    ) -> Result<(), Abort> {
         let reserved = descriptor
             .reserved_ranges()
             .any(|range| range.contains(&tag));
         if reserved {
-            let allowed = self
-                .options
-                .allowed_reserved
-                .iter()
-                .any(|(message, number)| *number == tag && *message == descriptor.full_name());
+            let allowed = self.options.allowed_reserved.iter().any(|exception| {
+                exception.tag == tag
+                    && exception.wire_type == wire_type
+                    && exception.message == descriptor.full_name()
+            });
             if allowed {
                 return Ok(());
             }
@@ -494,6 +512,30 @@ impl<'a> FieldIter<'a> {
             raw: &self.input[start..end],
         }))
     }
+}
+
+/// The embedded message at field `number` of an encoded message, merged
+/// across every occurrence in wire order, or `None` when it is absent.
+///
+/// Protobuf merges repeated occurrences of an embedded message field, so a
+/// reader that keeps only one occurrence can lose restrictions in another.
+pub fn merged_embedded(payload: &[u8], number: u32) -> Result<Option<Vec<u8>>, WireRejection> {
+    let mut merged: Option<Vec<u8>> = None;
+    let mut fields = FieldIter::new(payload);
+    while let Some(field) = fields.next_field().map_err(WireRejection::Malformed)? {
+        if field.number != number {
+            continue;
+        }
+        if field.wire_type != WIRE_LEN {
+            return Err(WireRejection::Malformed(
+                "message field has the wrong wire type",
+            ));
+        }
+        merged
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(field.value);
+    }
+    Ok(merged)
 }
 
 pub fn read_varint(input: &[u8]) -> Result<(u64, usize), &'static str> {

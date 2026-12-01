@@ -16,6 +16,8 @@ use prost::Message;
 
 use super::{FieldIter, WIRE_LEN, WireRejection, write_len_field};
 
+const SANDBOX_POLICY: &str = "openshell.sandbox.v1.SandboxPolicy";
+
 /// `Sandbox.spec`.
 const SANDBOX_SPEC: u32 = 2;
 /// `SandboxSpec.policy`.
@@ -101,6 +103,12 @@ pub fn preserve_spec_policy(
         return Ok(None);
     };
     if stored == updated {
+        return Ok(None);
+    }
+    // Only a policy this build encoded itself can have lost fields. Incoming
+    // bytes with fields this build does not know came through intact, so
+    // they win over the stored copy.
+    if super::scan_named(SANDBOX_POLICY, &updated, super::ScanOptions::default()).is_err() {
         return Ok(None);
     }
     let decode = |bytes: &[u8]| {
@@ -301,6 +309,15 @@ mod tests {
             extract_spec_policy(&rewritten).unwrap(),
             Some(replacement.encode_to_vec())
         );
+    }
+
+    #[test]
+    fn incoming_policy_bytes_with_unknown_fields_are_kept() {
+        let policy = policy_with_rule("github");
+        let stored = sandbox(Some(policy.clone())).encode_to_vec();
+        let newer_policy = with_unknown(policy.encode_to_vec(), 900, 1);
+        let incoming = encode_with_raw_policy(&sandbox(Some(policy)), &newer_policy);
+        assert_eq!(preserve_spec_policy(&stored, &incoming).unwrap(), None);
     }
 
     #[test]

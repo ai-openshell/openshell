@@ -3546,3 +3546,108 @@ async fn provider_profiles_with_unknown_endpoint_fields_fail_to_load() {
     let status = crate::grpc::persistence_error_to_status(error, "fetch provider profile");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
 }
+
+/// Two overlapping writes to a sandbox whose stored policy carries a newer
+/// restriction: an unconditional write that read the row before a concurrent
+/// policy change must not restore the earlier restriction bytes over it.
+async fn assert_overlapping_sandbox_writes_never_restore_stale_policy(store: &Store) {
+    let id = "sandbox-overlap";
+    let sandbox = rfc0027_sandbox(id);
+    let known = sandbox.spec.as_ref().unwrap().policy.clone().unwrap();
+    let newer = with_unknown_field(known.encode_to_vec(), 900);
+    let reset = || async {
+        store
+            .put(
+                Sandbox::object_type(),
+                id,
+                id,
+                "default",
+                &sandbox_with_raw_policy(&sandbox, &newer),
+                None,
+            )
+            .await
+            .unwrap();
+    };
+    let label_update = || async {
+        let mut decoded = store.get_message::<Sandbox>(id).await.unwrap().unwrap();
+        decoded
+            .metadata
+            .as_mut()
+            .unwrap()
+            .labels
+            .insert("team".to_string(), "infra".to_string());
+        decoded.encode_to_vec()
+    };
+
+    // Writer A reads the row and prepares an unrelated label update.
+    reset().await;
+    let stale = store
+        .get(Sandbox::object_type(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload_a = label_update().await;
+    // Writer B replaces the policy before A commits.
+    let replacement = SandboxPolicy {
+        version: 2,
+        ..Default::default()
+    };
+    store
+        .update_message_cas::<Sandbox, _>(id, 0, |sandbox| {
+            sandbox.spec.as_mut().unwrap().policy = Some(replacement.clone());
+        })
+        .await
+        .unwrap();
+    // A's splice, computed from the row it read, must not commit.
+    let attempt = store
+        .put_spliced_sandbox(Some(&stale), id, id, "default", &payload_a, None)
+        .await;
+    assert!(
+        matches!(attempt, Err(PersistenceError::Conflict { .. })),
+        "{attempt:?}"
+    );
+    assert_eq!(
+        stored_spec_policy(store, id).await,
+        Some(replacement.encode_to_vec())
+    );
+    // A's full write re-reads; nothing is left to keep, so the earlier
+    // restriction bytes are never restored.
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_spec_policy(store, id).await,
+        Some(known.encode_to_vec())
+    );
+
+    // Two overlapping unrelated updates keep the newer restriction.
+    reset().await;
+    let payload_a = label_update().await;
+    let payload_b = label_update().await;
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_b, None)
+        .await
+        .unwrap();
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert_eq!(stored_spec_policy(store, id).await, Some(newer));
+}
+
+#[tokio::test]
+async fn sqlite_overlapping_sandbox_writes_never_restore_stale_policy() {
+    let store = test_store().await;
+    assert_overlapping_sandbox_writes_never_restore_stale_policy(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run mise run test:rust:postgres"]
+async fn postgres_overlapping_sandbox_writes_never_restore_stale_policy() {
+    let schema = super::test_postgres::TestSchema::create("sandbox_policy_overlap").await;
+    let store = schema.connect_store().await;
+    assert_overlapping_sandbox_writes_never_restore_stale_policy(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}

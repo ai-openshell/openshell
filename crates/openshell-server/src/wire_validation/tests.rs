@@ -157,6 +157,17 @@ fn reserved_tags_are_reported_unless_allowed() {
     };
     assert_eq!(scan(&descriptor, &binary, legacy), Ok(()));
 
+    // Only the legacy varint encoding is tolerated.
+    let mut length_delimited = NetworkBinary {
+        path: "/usr/bin/git".into(),
+    }
+    .encode_to_vec();
+    write_len_field(&mut length_delimited, 2, b"not-a-boolean");
+    assert_eq!(
+        fields(scan(&descriptor, &length_delimited, legacy)),
+        vec!["#2".to_string()]
+    );
+
     // The allowance never covers unreserved tags.
     let unreserved = with_unknown(binary, 3);
     assert_eq!(

@@ -3225,6 +3225,7 @@ pub(super) async fn handle_import_provider_profiles(
         diagnostics.extend(
             profile_attached_sandbox_diagnostics(
                 state.store.as_ref(),
+                &state.provider_profile_sources,
                 &catalog,
                 &workspace,
                 &profiles,
@@ -3347,6 +3348,7 @@ pub(super) async fn handle_update_provider_profiles(
         diagnostics.extend(
             profile_attached_sandbox_diagnostics(
                 state.store.as_ref(),
+                &state.provider_profile_sources,
                 &catalog,
                 &workspace,
                 &profiles,
@@ -4384,6 +4386,7 @@ async fn profile_change_applies_to(
 
 async fn profile_attached_sandbox_diagnostics(
     store: &Store,
+    sources: &ProviderProfileSources,
     catalog: &EffectiveProviderProfileCatalog,
     workspace: &str,
     profiles: &[(String, ProviderTypeProfile)],
@@ -4422,6 +4425,7 @@ async fn profile_attached_sandbox_diagnostics(
         .await?
     };
     let mut diagnostics = Vec::new();
+    let mut workspace_catalogs = HashMap::<String, EffectiveProviderProfileCatalog>::new();
     let validate_policy_composition =
         super::policy::provider_policy_composition_enabled(store).await?;
     for sandbox in sandboxes {
@@ -4467,6 +4471,18 @@ async fn profile_attached_sandbox_diagnostics(
             continue;
         }
         let base_policy = super::policy::current_base_policy_for_sandbox(store, &sandbox).await?;
+        // Providers the change does not reach keep their current profiles,
+        // which a platform-scope catalog cannot resolve for workspace
+        // overrides: use the sandbox workspace's catalog for them.
+        let sandbox_catalog = if is_platform_scope {
+            if !workspace_catalogs.contains_key(&sandbox_workspace) {
+                let workspace_catalog = sources.snapshot_catalog(store, &sandbox_workspace).await?;
+                workspace_catalogs.insert(sandbox_workspace.clone(), workspace_catalog);
+            }
+            &workspace_catalogs[&sandbox_workspace]
+        } else {
+            catalog
+        };
         let mut bindings = Vec::new();
         let mut provider_layers = Vec::new();
         let mut imported_profiles_used = Vec::<(String, String)>::new();
@@ -4475,11 +4491,12 @@ async fn profile_attached_sandbox_diagnostics(
             let profile_id = profile_id_of(&provider);
             if !uses {
                 bindings.extend(dynamic_token_grant_bindings_for_provider_with_catalog(
-                    catalog, &provider,
+                    sandbox_catalog,
+                    &provider,
                 ));
                 if validate_policy_composition
                     && let Some(profile) = get_provider_type_profile_for_scope(
-                        catalog,
+                        sandbox_catalog,
                         &provider.r#type,
                         &provider.profile_workspace,
                     )
@@ -4544,11 +4561,12 @@ async fn profile_attached_sandbox_diagnostics(
                 }
             } else {
                 bindings.extend(dynamic_token_grant_bindings_for_provider_with_catalog(
-                    catalog, &provider,
+                    sandbox_catalog,
+                    &provider,
                 ));
                 if validate_policy_composition
                     && let Some(profile) = get_provider_type_profile_for_scope(
-                        catalog,
+                        sandbox_catalog,
                         &provider.r#type,
                         &provider.profile_workspace,
                     )
@@ -7712,6 +7730,92 @@ pub(super) mod tests {
             .unwrap()
             .into_inner();
         assert!(imported.imported, "{:?}", imported.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn platform_profile_change_composes_other_providers_from_their_workspace() {
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+        use openshell_core::proto::{NetworkTlsMode, Sandbox, SandboxSpec};
+
+        let state = test_server_state().await;
+        let endpoint = |tls: NetworkTlsMode| NetworkEndpoint {
+            host: "api.conflict.example".into(),
+            port: 443,
+            tls: tls as i32,
+            ..Default::default()
+        };
+        // The second provider resolves a workspace override; no platform
+        // profile with that ID exists.
+        let mut override_profile = custom_profile("other");
+        override_profile.endpoints = vec![endpoint(NetworkTlsMode::Skip)];
+        state
+            .store
+            .put_message(&stored_provider_profile(override_profile))
+            .await
+            .unwrap();
+        for (name, profile_type, profile_workspace) in
+            [("p-shared", "shared", ""), ("p-other", "other", "default")]
+        {
+            state
+                .store
+                .put_message(&Provider {
+                    metadata: Some(ObjectMeta {
+                        id: format!("{name}-id"),
+                        name: name.into(),
+                        workspace: "default".into(),
+                        ..Default::default()
+                    }),
+                    r#type: profile_type.into(),
+                    profile_workspace: profile_workspace.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "two-providers-id".into(),
+                    name: "two-providers".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec!["p-shared".into(), "p-other".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // The candidate conflicts only with the workspace override.
+        let mut candidate = custom_profile("shared");
+        candidate.endpoints = vec![endpoint(NetworkTlsMode::Unspecified)];
+        let response = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(candidate),
+                    source: "shared.yaml".to_string(),
+                }],
+                workspace_scope: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!response.imported);
+        assert!(
+            response
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("two-providers")),
+            "{:?}",
+            response.diagnostics
+        );
     }
 
     #[tokio::test]

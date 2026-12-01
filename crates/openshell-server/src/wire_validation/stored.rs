@@ -258,6 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn stored_policy_refuses_the_legacy_tag_with_another_wire_type() {
+        let mut binary = NetworkBinary {
+            path: "/usr/bin/git".into(),
+        }
+        .encode_to_vec();
+        write_len_field(&mut binary, 2, b"not-a-boolean");
+        let mut rule = Vec::new();
+        write_len_field(&mut rule, 3, &binary);
+        let mut entry = Vec::new();
+        write_len_field(&mut entry, 1, b"github");
+        write_len_field(&mut entry, 2, &rule);
+        let mut policy = Vec::new();
+        write_len_field(&mut policy, 5, &entry);
+        let status = require_known_stored_policy(&policy, StoredPolicySource::Spec).unwrap_err();
+        assert!(is_incompatible(&status), "{status}");
+
+        let mut draft = Vec::new();
+        write_len_field(&mut draft, DRAFT_PROPOSED_RULE, &rule);
+        assert!(scan_draft_chunk_payload(&draft).is_err());
+    }
+
+    #[test]
     fn unscannable_stored_policy_is_refused() {
         // A truncated field, and an unknown group that prost would skip.
         for payload in [&[0x2a, 0x05][..], &[0xa3, 0x38, 0xa4, 0x38][..]] {
