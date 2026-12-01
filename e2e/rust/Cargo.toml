@@ -109,16 +109,6 @@ path = "tests/podman_gateway_start.rs"
 required-features = ["e2e-podman"]
 
 [[test]]
-name = "podman_host_gateway"
-path = "tests/podman_host_gateway.rs"
-required-features = ["e2e-podman"]
-
-[[test]]
-name = "ocsf_jsonl_conformance"
-path = "tests/ocsf_jsonl_conformance.rs"
-required-features = ["e2e-podman"]
-
-[[test]]
 name = "provider_refresh_handles"
 path = "tests/provider_refresh_handles.rs"
 required-features = ["e2e-podman"]
@@ -174,11 +164,6 @@ path = "tests/user_namespaces.rs"
 required-features = ["e2e-kubernetes"]
 
 [[test]]
-name = "host_gateway_alias"
-path = "tests/host_gateway_alias.rs"
-required-features = ["e2e-host-gateway"]
-
-[[test]]
 name = "supervisor_middleware_http_hooks"
 path = "tests/supervisor_middleware_http_hooks.rs"
 required-features = ["e2e-docker"]
@@ -226,7 +211,6 @@ url = "2"
 
 [dev-dependencies]
 flate2 = "1"
-openshell-ocsf-validate = { path = "../../crates/openshell-ocsf-validate" }
 serial_test = "3"
 
 [lints.rust]

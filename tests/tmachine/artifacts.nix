@@ -93,8 +93,6 @@ let
     # configuration control), so exclude it rather than report false passes.
     # Wrapper lane.
     "podman_gateway_start"
-    # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
-    "transparent_tcp"
   ];
   podmanE2eArchiveFilter =
     let

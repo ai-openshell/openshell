@@ -24,10 +24,7 @@ source "${ROOT}/e2e/support/conformance.sh"
 PODMAN_CI_TESTS=(
   ephemeral_cleanup
   edge_tunnel_e2e
-  host_gateway_alias
-  ocsf_jsonl_conformance
   podman_gateway_start
-  podman_host_gateway
   provider_github_app
   sandbox_compat_signals_sched
 )

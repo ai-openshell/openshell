@@ -908,7 +908,7 @@ The conformance suite's `credential_gating` tests need the alias to reach that
 machine too, and the feature selection doesn't skip them, so they fail on a
 remote cluster. [#5409](https://github.com/ai-openshell/openshell/issues/5409)
 tracks handling that.
-Left enabled, the `host_gateway_alias` suite fails because
+Left enabled, the tests it selects fail because
 `host.openshell.internal` does not resolve inside the pod, so the gateway
 SSRF-denies the request (`DNS resolution failed` / `ssrf_denied`) — a networking
 property of remote pods, not a gateway or transport fault. Override
