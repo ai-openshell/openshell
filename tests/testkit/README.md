@@ -118,6 +118,17 @@ fails. A killed test process skips cleanup, so names are unique to the run.
 - `Cli::apply_env` to point another program at the same gateway, such as `ssh`
   with the `ProxyCommand` from `sandbox ssh-config`. `Cli::gateway` says which
   gateway that is.
+- `Cli::with_env(name, value)` and `Cli::without_env(name)` for a CLI with
+  changed environment on every run, such as `XDG_CONFIG_HOME` holding
+  another user's session. `Cli::in_workspace(name)` points it at another
+  workspace.
+- `cx.cli_handle().gateway().connect_with_token(token)` for an SDK client that sends a
+  bearer token, such as an OIDC access token, and no client certificate.
+- `cx.workspace(suffix)` to create a workspace with cleanup. Its
+  `add_member(subject, role)` and `remove_member(subject)` manage members.
+  `track_sandbox(name)` and `track_provider(name)` delete what another
+  identity creates in it; call them before the create. `import_profile(yaml)`
+  imports a provider profile into it.
 - `cx.on_cleanup(name, hook)` to remove something when the test ends.
 - `testkit::policy` for sandbox policies: `policy::base()` reads
   `testkit/src/base-policy.yaml`, which allows no network access, and
@@ -142,6 +153,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   renders it for these calls. `cx.provider_refresh(provider, key)` runs
   `provider refresh configure`, `rotate` and `status` for one credential.
 - `testkit::YamlFile` for YAML a CLI command reads from a file.
+- `cx.service_get(service_url, headers)` to request an exposed sandbox
+  service. It connects to the gateway's endpoint and sends the service URL's
+  host as the Host header, so the test machine doesn't need to resolve
+  service hosts. It returns the status and body whatever the status.
 - `cx.client()` for SDK calls testkit does not wrap.
 - In `tests/support`: `host-server` starts servers on the machine that runs
   the tests, which sandboxes reach as `host_server_support::TEST_HOST`

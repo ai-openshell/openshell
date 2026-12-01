@@ -46,8 +46,11 @@ pub struct Image {
 impl Engine {
     /// Read [`ENGINE_ENV`].
     pub fn from_env() -> Result<Self> {
-        let value = std::env::var(ENGINE_ENV).unwrap_or_default();
-        Self::new(value.split_whitespace())
+        let value = testkit::required_env(
+            ENGINE_ENV,
+            "the gateway's container engine, such as docker, podman or `sudo -n podman` (see the container-engine-support crate docs)",
+        )?;
+        Self::new(value.split_whitespace()).context(format!("read {ENGINE_ENV}"))
     }
 
     /// An engine run as `command`, e.g. `["sudo", "-n", "podman"]`.
@@ -57,10 +60,7 @@ impl Engine {
         S: Into<String>,
     {
         let command: Vec<String> = command.into_iter().map(Into::into).collect();
-        testkit::ensure!(
-            !command.is_empty(),
-            "{ENGINE_ENV} is not set; this suite needs the gateway's container engine, such as docker, podman or `sudo -n podman` (see the container-engine-support crate docs)"
-        );
+        testkit::ensure!(!command.is_empty(), "the container engine command is empty");
         Ok(Self { command })
     }
 
@@ -144,6 +144,15 @@ impl Engine {
     pub async fn inspect_container(&self, id: &str, format: &str) -> Result<String> {
         self.output(["container", "inspect", "--format", format, id])
             .await
+    }
+
+    /// Whether a secret named exactly `name` exists. Podman only: Docker
+    /// lists secrets only in swarm mode.
+    pub async fn secret_exists(&self, name: &str) -> Result<bool> {
+        let names = self
+            .output(["secret", "ls", "--format", "{{.Name}}"])
+            .await?;
+        Ok(names.lines().any(|line| line.trim() == name))
     }
 
     /// Run the engine with `args` and return its trimmed standard output.
