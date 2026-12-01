@@ -774,11 +774,12 @@ The `gateway-mtls` feature suite (`tests/suites/features/gateway-mtls`) checks
 an mTLS gateway's user boundary: a client certificate from the gateway's CA
 authenticates a user, a CA-only client reaches only Health, and a foreign
 certificate or plaintext connection is refused. CI runs it against the deb
-gateway on Docker rootful and in the Docker E2E workflow. Run it against a
-local Docker gateway:
+gateway on Docker rootful:
 
 ```shell
-mise run e2e:gateway-mtls
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful --installer deb \
+  --family features --package gateway-mtls
 ```
 
 The `service-exposure` feature suite (`tests/suites/features/service-exposure`)

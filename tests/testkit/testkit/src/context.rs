@@ -899,6 +899,18 @@ impl Sandbox {
         })
     }
 
+    /// The value of the environment variable `name` in the sandbox, as
+    /// `printenv` prints it, without the trailing newline. Fails if it isn't
+    /// set.
+    pub async fn env_var(&self, name: &str) -> Result<String> {
+        let output = self
+            .exec(["printenv", name])
+            .await?
+            .success()
+            .context(format!("read {name} in sandbox {}", self.name))?;
+        Ok(output.stdout.trim_end_matches('\n').to_string())
+    }
+
     /// Run `script` with `python3 -c` and `args`, as in a sandbox from
     /// [`crate::python_image`]. Fails unless it exits 0. Read a JSON result
     /// with [`ExecOutput::last_json`].

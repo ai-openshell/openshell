@@ -13,25 +13,12 @@
 
 use sandbox_clients_support::connect;
 use serde_json::Value;
-use testkit::{Context, Sandbox, policy};
-
-/// Create a long-running sandbox from the Python image with `policy`.
-async fn python_sandbox(
-    cx: &Context,
-    suffix: &str,
-    policy: testkit::sdk::raw::proto::SandboxPolicy,
-) -> testkit::Result<Sandbox> {
-    cx.sandbox(suffix)
-        .image(testkit::python_image())
-        .command(["sleep", "infinity"])
-        .policy(policy)
-        .create_ready()
-        .await
-}
+use testkit::{Context, policy};
 
 /// Probes the filesystem from inside the sandbox and prints one JSON object
-/// mapping each probe to its result. `OK` means allowed; `EACCES`, `EPERM`
-/// and `ERROR:<errno>` mean refused.
+/// mapping each probe to its result: `OK`, or the errno's name, or
+/// `ERROR:<errno>` for an errno without one. Only `EACCES` and `EPERM` count
+/// as refused.
 const FILESYSTEM_PROBES: &str = r#"
 import errno, json, os
 
@@ -71,18 +58,15 @@ print(json.dumps(results))
 /// work, which uv and pip rely on (Landlock ABI v2's refer right).
 #[testkit::test]
 async fn landlock_enforces_filesystem_policy(cx: &mut Context) -> testkit::Result {
-    let sandbox = python_sandbox(cx, "ll", policy::base()).await?;
-    let output = sandbox
-        .run_python(FILESYSTEM_PROBES, &[])
-        .await?
-        .success()?;
+    let sandbox = cx
+        .python_sandbox("ll", policy::base())
+        .create_ready()
+        .await?;
+    let output = sandbox.run_python(FILESYSTEM_PROBES, &[]).await?;
     let probes = output.last_json()?;
     let result = |probe: &str| probes.get(probe).and_then(Value::as_str);
-    let refused = |probe: &str| {
-        result(probe).is_some_and(|result| {
-            matches!(result, "EACCES" | "EPERM") || result.starts_with("ERROR:")
-        })
-    };
+    let refused =
+        |probe: &str| result(probe).is_some_and(|result| matches!(result, "EACCES" | "EPERM"));
 
     for allowed in [
         "write /tmp",
@@ -126,7 +110,7 @@ async fn transparent_tcp_denies_unauthorized_connections(cx: &mut Context) -> te
     let mut policy = policy::base();
     policy::allow(&mut policy, "wrong_port", "1.1.1.1", 80, &["/**"]);
     policy::allow(&mut policy, "wrong_binary", "1.0.0.1", 443, &["/bin/false"]);
-    let sandbox = python_sandbox(cx, "tcp", policy).await?;
+    let sandbox = cx.python_sandbox("tcp", policy).create_ready().await?;
 
     // 9.9.9.9 has no rule, 1.1.1.1 is allowed only on port 80, and 1.0.0.1
     // only for /bin/false.

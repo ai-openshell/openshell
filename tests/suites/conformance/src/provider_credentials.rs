@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Provider credentials: where the supervisor substitutes them in requests,
-//! what the Google Cloud metadata server in the sandbox hands out, and that
+//! what the Google Cloud metadata server in the sandbox hands out, that
+//! attaching and detaching a provider reaches later exec'd commands, and that
 //! the gateway neither stores them in the sandbox spec nor accepts an
 //! unknown provider.
 //!
@@ -15,15 +16,17 @@ use host_server_support::{HttpRecorder, Request as Upstream, TEST_HOST};
 use sandbox_clients_support::{Request, http};
 use testkit::policy::{self, Access, Endpoint as _};
 use testkit::sdk::raw::proto;
-use testkit::{Context, Error, GrpcCode, PYTHON_BINARIES, Result, ResultExt as _, Sandbox};
+use testkit::{
+    Context, Credential, Error, GrpcCode, PYTHON_BINARIES, Profile, Result, ResultExt as _,
+    Sandbox, is_placeholder_for,
+};
 
 const TOKEN_ENV: &str = "E2E_PLACEMENT_TOKEN";
 const TEST_SECRET: &str = "synthetic-placement-secret";
-/// The built-in profiles these tests need. A gateway starts without profiles,
-/// so each test imports the one it uses.
+/// The built-in Google Cloud profile. A gateway starts without profiles, so
+/// the metadata test imports it. It keeps its built-in ID, which the
+/// supervisor's metadata server keys on.
 const GOOGLE_CLOUD_PROFILE: &str = include_str!("../../../../providers/google-cloud.yaml");
-const CLAUDE_CODE_PROFILE: &str = include_str!("../../../../providers/claude-code.yaml");
-const PLACEHOLDER_PREFIX: &str = "openshell:resolve:env:";
 
 /// A credential the profile places in the Authorization header is refused,
 /// not substituted, when the workload puts it in a query parameter, another
@@ -42,6 +45,25 @@ async fn header_credential_is_refused_in_other_request_locations(
             .to_lowercase()
             .contains(&format!("authorization: token {TEST_SECRET}")),
         "the Authorization header didn't reach upstream with the credential:\n{}",
+        valid.head
+    );
+    Ok(())
+}
+
+/// The same, for a credential the profile places in a named header
+/// (`x-api-key`): only that header gets the real value.
+#[testkit::test]
+async fn api_key_header_credential_is_refused_in_other_request_locations(
+    cx: &mut Context,
+) -> testkit::Result {
+    let upstream = expect_placement(cx, "papi", "x-api-key").await?;
+    let valid = &upstream[1];
+    testkit::ensure!(
+        valid
+            .head
+            .to_lowercase()
+            .contains(&format!("x-api-key: {TEST_SECRET}")),
+        "the x-api-key header didn't reach upstream with the credential:\n{}",
         valid.head
     );
     Ok(())
@@ -72,34 +94,29 @@ async fn query_credential_is_refused_in_other_request_locations(
 /// those two upstream requests.
 async fn expect_placement(cx: &Context, suffix: &str, placement: &str) -> Result<Vec<Upstream>> {
     let server = HttpRecorder::start("ok").await?;
+    let credential = Credential::new("token").env_var(TOKEN_ENV).required();
     let credential = match placement {
-        "query" => "    auth_style: query\n    query_param: api_key\n",
-        _ => "    auth_style: bearer\n    header_name: authorization\n",
+        "query" => credential.auth_style("query").query_param("api_key"),
+        "x-api-key" => credential.auth_style("header").header_name("x-api-key"),
+        _ => credential.auth_style("bearer").header_name("authorization"),
     };
     let provider = cx.name(suffix);
-    let profile = format!(
-        "id: {provider}
-display_name: E2E Credential Placement
-category: other
-credentials:
-  - name: token
-    env_vars: [{TOKEN_ENV}]
-    required: true
-{credential}endpoints:
-  - host: {TEST_HOST}
-    port: {port}
-    protocol: rest
-    access: full
-    request_body_credential_rewrite: true
-binaries:
-{binaries}",
-        port = server.port,
-        binaries = binaries_yaml(),
-    );
+    let profile = Profile::new(&provider)
+        .display_name("E2E Credential Placement")
+        .credential(credential)
+        .endpoint(TEST_HOST, server.port, |ep| {
+            ep.rest(Access::Full).request_body_credential_rewrite(true);
+        })
+        .binaries(PYTHON_BINARIES.iter().copied())
+        .to_yaml()?;
     cx.install_provider(&provider, &profile, &[(TOKEN_ENV, TEST_SECRET)])
         .await?;
-    let sandbox = python_sandbox(cx, suffix, policy::base(), &[&provider]).await?;
-    let token = provider_token(&sandbox).await?;
+    let sandbox = cx
+        .python_sandbox(suffix, policy::base())
+        .providers([&provider])
+        .create_ready()
+        .await?;
+    let token = sandbox.env_var(TOKEN_ENV).await?;
 
     let query = |pairs: &[(&str, &str)]| {
         form_urlencoded::Serializer::new(String::new())
@@ -139,13 +156,13 @@ binaries:
     let form = Request::new("POST", "/search")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(query(&[("token", &token)]));
-    let valid = if placement == "query" {
-        Request::get(format!(
+    let valid = match placement {
+        "query" => Request::get(format!(
             "/search?{}",
             query(&[("q", "rust"), ("api_key", &token)])
-        ))
-    } else {
-        Request::get("/search?q=rust").header("Authorization", format!("token {token}"))
+        )),
+        "x-api-key" => Request::get("/search?q=rust").header("x-api-key", &token),
+        _ => Request::get("/search?q=rust").header("Authorization", format!("token {token}")),
     };
     for (what, request) in [("the body rewrite", form), ("the valid placement", valid)] {
         let reply = http(&sandbox, TEST_HOST, server.port, &request).await?;
@@ -257,40 +274,77 @@ async fn fetch_metadata(
     policy: proto::SandboxPolicy,
     provider: &str,
 ) -> Result<serde_json::Value> {
-    let sandbox = python_sandbox(cx, suffix, policy, &[provider]).await?;
+    let sandbox = cx
+        .python_sandbox(suffix, policy)
+        .providers([provider])
+        .create_ready()
+        .await?;
     sandbox
         .run_python(METADATA_CLIENT, &[])
-        .await?
-        .success()
+        .await
         .context("query the metadata server in the sandbox")?
         .last_json()
 }
 
-/// Create a long-running sandbox from the Python image with `policy` and
-/// `providers`.
-async fn python_sandbox(
-    cx: &Context,
-    suffix: &str,
-    policy: proto::SandboxPolicy,
-    providers: &[&str],
-) -> Result<Sandbox> {
-    cx.sandbox(suffix)
-        .image(testkit::python_image())
+/// Attaching a provider to a running sandbox gives commands exec'd after it
+/// a placeholder for the provider's credential, and detaching it takes the
+/// variable away again.
+#[testkit::test]
+async fn attach_and_detach_update_credentials_for_later_execs(cx: &mut Context) -> testkit::Result {
+    const KEY: &str = "E2E_ATTACH_API_KEY";
+    let provider = cx.name("att");
+    let profile = Profile::new(&provider)
+        .credential(
+            Credential::new("api_key")
+                .env_var(KEY)
+                .required()
+                .auth_style("header")
+                .header_name("x-api-key"),
+        )
+        .endpoint("api.attach.example", 443, |ep| {
+            ep.rest(Access::Full);
+        })
+        .to_yaml()?;
+    cx.install_provider(&provider, &profile, &[(KEY, "sk-attach-secret")])
+        .await?;
+    let sandbox = cx
+        .sandbox("att")
         .command(["sleep", "infinity"])
-        .policy(policy)
-        .providers(providers.iter().copied())
         .create_ready()
-        .await
+        .await?;
+    expect_unset(&sandbox, KEY, "before the attach").await?;
+
+    let change = |action: &'static str| {
+        cx.cli([
+            "sandbox",
+            "provider",
+            action,
+            sandbox.name(),
+            &provider,
+            "--wait",
+            "--timeout",
+            "90",
+        ])
+    };
+    change("attach").await?.success()?;
+    let value = sandbox.env_var(KEY).await?;
+    testkit::ensure!(
+        is_placeholder_for(&value, KEY),
+        "expected a placeholder for {KEY} after the attach; got {value:?}"
+    );
+
+    change("detach").await?.success()?;
+    expect_unset(&sandbox, KEY, "after the detach").await
 }
 
-/// The provider token's placeholder, as the sandbox's environment holds it.
-async fn provider_token(sandbox: &Sandbox) -> Result<String> {
-    let output = sandbox
-        .exec(["printenv", TOKEN_ENV])
-        .await?
-        .success()
-        .context("read the provider token from the sandbox environment")?;
-    Ok(output.stdout.trim().to_string())
+async fn expect_unset(sandbox: &Sandbox, key: &str, stage: &str) -> Result {
+    let output = sandbox.exec(["printenv", key]).await?;
+    testkit::ensure!(
+        output.exit_code != 0,
+        "{key} is set {stage}: {:?}",
+        output.stdout
+    );
+    Ok(())
 }
 
 /// Create refuses a sandbox that names a provider that doesn't exist, and
@@ -323,14 +377,19 @@ async fn create_rejects_unknown_provider(cx: &mut Context) -> testkit::Result {
 /// and doesn't copy them into the stored sandbox spec.
 #[testkit::test]
 async fn provider_credentials_are_not_stored_in_sandbox_spec(cx: &mut Context) -> testkit::Result {
-    const KEY: &str = "ANTHROPIC_API_KEY";
+    const KEY: &str = "E2E_SPEC_API_KEY";
     let provider = cx.name("nop");
-    cx.install_provider(
-        &provider,
-        CLAUDE_CODE_PROFILE,
-        &[(KEY, "sk-should-not-persist")],
-    )
-    .await?;
+    let profile = Profile::new(&provider)
+        .credential(
+            Credential::new("api_key")
+                .env_var(KEY)
+                .required()
+                .auth_style("header")
+                .header_name("x-api-key"),
+        )
+        .to_yaml()?;
+    cx.install_provider(&provider, &profile, &[(KEY, "sk-should-not-persist")])
+        .await?;
     let sandbox = cx
         .sandbox("nop")
         .providers([provider.as_str()])
@@ -348,19 +407,4 @@ async fn provider_credentials_are_not_stored_in_sandbox_spec(cx: &mut Context) -
         "the stored sandbox spec has the provider credential {KEY} in its environment"
     );
     Ok(())
-}
-
-/// Whether `value` is a credential placeholder for the environment variable
-/// `key`: the plain form, or a versioned or stable one ending in `_<key>`.
-fn is_placeholder_for(value: &str, key: &str) -> bool {
-    value.strip_prefix(PLACEHOLDER_PREFIX).is_some_and(|token| {
-        token == key || (token.starts_with(['v', 's']) && token.ends_with(&format!("_{key}")))
-    })
-}
-
-fn binaries_yaml() -> String {
-    PYTHON_BINARIES
-        .iter()
-        .map(|path| format!("  - path: {path}\n"))
-        .collect()
 }

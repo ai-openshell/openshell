@@ -214,10 +214,6 @@ run = "OPENSHELL_TEST_CONTAINER_ENGINE=docker e2e/with-docker-gateway.sh cargo t
 description = "Run the shared OCI image feature suite against a Podman-backed gateway"
 run = "OPENSHELL_TEST_CONTAINER_ENGINE=podman e2e/with-podman-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p oci-image -- --test-threads 1 --nocapture"
 
-["e2e:gateway-mtls"]
-description = "Run the gateway mTLS feature suite against a Docker-backed gateway"
-run = "e2e/with-docker-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p gateway-mtls -- --test-threads 1 --nocapture"
-
 ["e2e:testkit"]
 description = "Run the testkit suites in tests/suites/conformance against a Docker-backed gateway"
 depends = ["e2e:python-image:build"]
