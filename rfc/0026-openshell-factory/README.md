@@ -31,7 +31,7 @@ OpenShell needs the leverage of a fully agentic software development lifecycle (
 
 OpenShell is currently built agent-first, but for the most part its agents are driven by humans directly on their own local hardware. This limits the project's velocity to the current interest, time, and focus the humans involved in the project can marshall at any given time as well as the number of parallel development threads they can properly shepherd from start to finish.
 
-Work in OpenShell is also currently reviewed by human contributors using agentic tools. A review typically is requested by on contributor, both in GitHub as well as in Slack, and another contributor will direct agents to review the PR while sometimes also spending time digging into the architectural and implementation choices made.
+Work in OpenShell is also currently reviewed by human contributors using agentic tools. A review typically is requested by one contributor, both in GitHub as well as in Slack, and another contributor will direct agents to review the PR while sometimes also spending time digging into the architectural and implementation choices made.
 
 Additionally, OpenShell attracts between 150-300 new contributions weekly in the form of both issues and pull requests (PRs). Each of these must be assessed, validated, and a decision of whether to accept or decline the work must be made. This volume has outstripped the maintainer team's ability to clarify and make choices while manually driving a workflow supported by agentic tooling.
 
@@ -65,7 +65,7 @@ This RFC explicitly does not intend any of the following:
 - **Agent identity.** How an agent authenticates and posts as itself belongs to a follow-on RFC. Agent identity is distinct from sandbox identity because one agent spans many sandboxes.
 - **Enforced developer workflow.** Developers bring their own tooling and workflow for any work they do, and that work easily enters the factory.
 - **Telemetry emission in OpenShell.** Emitting per-agent tokens, cost, and run time is OpenShell work, tracked in OpenShell issues.
-- **A complete agent catalog.** This RFC names categories and a starting set.
+- **A complete agent catalog.** This RFC names categories and lists agents that could staff each stage.
 - **Replacing GitHub as the system of record for issues, PRs, and reviews.**
 
 ### Acceptable code
@@ -74,7 +74,7 @@ This RFC explicitly does not intend any of the following:
 
 ### Factory model
 
-The factory has three stages: Assessment, Implementation, and Review. Agents suited to each stage staff it.
+The factory has three stages: Assessment, Implementation, and Review. Agents suited to each stage staff it. Each stage below lists agents that could staff it. The lists are open: propose additions in review.
 
 #### Principles
 
@@ -83,7 +83,7 @@ The factory has three stages: Assessment, Implementation, and Review. Agents sui
 - **Assess, Implement, and Review progressively.** A change receives expensive attention only after it passes the cheaper gates.
 - **Shift left.** Deterministic, fast checks move into pre-commit. Adding a check triggers a review of the pre-commit time budget.
 - **Agents sit on a spectrum.** Some are highly deterministic, almost like a triggered cron job. Others are model-driven with tool use. The factory serves all of them using the same standards and contract.
-- **Agents can be triggered by manually, by events, or on a schedule.** A developer may invoke a labeling or merge conflict resolving agent as part of an interactive coding session. Triage and review agents will be triggered by GitHub Actions. A refactoring agent or a flaky test finder may run on a scheduled basis. Their code changes progress through the factory like any others.
+- **Agents can be triggered manually, by events, or on a schedule.** A developer may invoke a labeling or merge conflict resolving agent as part of an interactive coding session. Triage and review agents will be triggered by GitHub Actions. A refactoring agent or a flaky test finder may run on a scheduled basis. Their code changes progress through the factory like any others.
 
 #### Workflow
 
@@ -92,13 +92,13 @@ Work enters at any stage:
 - **A new issue** enters at Assessment, where agents assess the value and risk of the proposed item, as well as whether architectural design work or other human intervention is needed.
   - High risk items require human-supervised design and implementation.
   - Medium risk items may be implemented unsupervised, but require human review and approval.
-  - Sufficiently low risk items may be implemented unsupervised.
+  - Low risk items may be implemented unsupervised.
 - **A PR** enters at Review. It loops between Implementation and Review, with or without human involvement depending on the level of defect found in review and whether or not it can be rememdied by an agent without significant risk, until it lands.
   - Any PR judged as medium or high risk requires maintainer approval to land.
 - **A local coding session** enters at Implementation. A contributor's agent can direct factory agents as subagents in its own session; the resulting PR enters at Review.
-- **A schedule** starts an assessor or an implementer.
-  - A flaky-test finder is an assessor that files issues to fix broken tests it finds
-  - A refactorer is an implementer that opens PRs with more efficient implementations that keep the same functionality
+- **A scheduled agent** starts in that agent's stage of work, and its output progresses from there like any other work in the workflow.
+  - A flaky-test finder is an assessor that files an issue for each flaky test it finds. The issue is assessed like any other. When it scores low risk it is set `ready-for-agent`, an implementer fixes the test and opens a PR, and the PR enters Review.
+  - A refactorer is an implementer that opens PRs with more efficient implementations that keep the same functionality. Its PRs enter Review.
 
 ```mermaid
 flowchart LR
@@ -129,11 +129,20 @@ flowchart LR
   accept -->|accept, high risk| rfh[ready-for-human]
 ```
 
-Examples: labeler, triage, acceptance classifier, failed-test analyzer, flaky-test finder.
+Agents that could staff Assessment:
+
+- **Labeler.** Applies area and topic labels to issues and PRs.
+- **Triage agent.** Checks that a submission is well formed and asks its author for what is missing.
+- **Risk assessor.** Scores the risk of an issue or PR against the [risk scoring rubric](risk-scoring-rubric.md).
+- **Acceptance classifier.** Weighs value against risk and recommends whether the project accepts the work.
+- **Failed-test analyzer.** Works out whether a failed test run points to broken code, a broken test, or a flaky test.
+- **Flaky-test finder.** Finds tests that fail intermittently and files an issue for each.
+- **Upgrade tester.** Exercises upgrades from released versions to a candidate build and files issues for regressions.
+- **Human notifier.** Tells the right person when work becomes `ready-for-human`.
 
 #### Implementation
 
-Implementers produce a change and open a PR. Work that needs a design gets a spec first. A human reviews the spec before the build starts or together with the PR; see [Design review](#design-review).
+Implementers produce a change and open a PR. Work that needs a design gets a spec first. A spec is a design document that spells out the architectural and implementation choices that guide the build, and it is much lighter than an RFC. A spec lives in the issue its PRs implement and not in the repository, so that agents do not pick up stale guidance from old specs. A human reviews the spec before the build starts or together with the PR; see [Design review](#design-review).
 
 ```mermaid
 flowchart LR
@@ -148,7 +157,14 @@ flowchart LR
   checks -->|yes| pr[open PR]
 ```
 
-Examples: spec writer, implementer, rebaser, refactorer, CI optimizer.
+Agents that could staff Implementation:
+
+- **Spec writer.** Writes the spec for work that needs a design.
+- **Implementer.** Builds the change and opens a PR.
+- **Rebaser.** Resolves conflicts with the base on merge-ready PRs.
+- **Refactorer.** Opens PRs that simplify code while keeping the same functionality.
+- **Post-merge refactorer.** Simplifies code a recent merge touched while keeping the same functionality.
+- **CI optimizer.** Makes CI faster while keeping the same coverage and risk.
 
 #### Review
 
@@ -165,7 +181,16 @@ flowchart LR
   tier -->|medium or high| human[human review] --> merged
 ```
 
-Examples: spec, architecture, code, security, compatibility, end-to-end acceptance, and concision reviewers.
+Agents that could staff Review. The [reviewer catalog](reviewer-catalog.md) places each in a tier:
+
+- **Spec reviewer.** Checks that the change does what its spec says, and no more.
+- **Code reviewer.** Checks that the change is correct and maintainable.
+- **Compatibility reviewer.** Checks that public contracts stay compatible.
+- **Concision reviewer.** Checks that docs, comments, and code carry no needless words or unrequested additions.
+- **Architecture reviewer.** Checks that the change fits crate boundaries and the existing design.
+- **Security reviewer.** Checks that the change keeps sandbox, policy, credential, and crypto boundaries intact.
+- **End-to-end acceptance reviewer.** Checks that the change does what the issue asks in a running system.
+- **Red team reviewer.** Attacks a change's sandbox and policy boundaries before it merges.
 
 The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it.
 
@@ -175,7 +200,7 @@ The rebaser acts only on merge-ready PRs. It resolves conflicts with the base as
 
 All work in the factory is either waiting for a human or an agent to drive the next action to move it forward, and it's marked accordingly as either `ready-for-human` or `ready-for-agent`.
 
-The labels are chosen to follow the triage labels in Matt Pocock's skills as they're both popular and unambiguously named.
+The labels are chosen to follow the triage labels in [Matt Pocock's skills](https://github.com/mattpocock/skills) as they're both popular and unambiguously named.
 
 ### Agents
 
@@ -297,17 +322,6 @@ An agent joins the factory in steps:
 6. Measure its value against its cost for as long as it runs.
 
 The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
-
-### Candidate agents
-
-Agents the factory could add beyond the starting set. This list is open: propose additions in review.
-
-| Agent | Category | Job |
-|---|---|---|
-| Upgrade tester | Assessor | Exercise upgrades from released versions to a candidate build and file issues for regressions |
-| Red team reviewer | Reviewer | Attack a change's sandbox and policy boundaries before it merges |
-| Human notifier | Assessor | Tell the right person when work becomes `ready-for-human` |
-| Post-merge refactorer | Implementer | Simplify code a recent merge touched while keeping the same functionality |
 
 ### Metrics and telemetry
 
