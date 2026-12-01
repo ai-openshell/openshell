@@ -441,6 +441,12 @@ mod lifecycle_reconciliation {
         claimed_snapshot(version, operation, openshell_core::time::now_ms())
     }
 
+    /// A claim start time just past the default bootstrap grace period.
+    fn stale_claim_started_at_ms() -> i64 {
+        let grace_seconds = KubernetesComputeConfig::default().runtime_bootstrap_grace_seconds;
+        openshell_core::time::now_ms() - i64::try_from(grace_seconds).unwrap() * 1000 - 1000
+    }
+
     fn requests_to(requests: &RecordedRequests, method: &http::Method, path: &str) -> usize {
         requests
             .lock()
@@ -507,6 +513,26 @@ mod lifecycle_reconciliation {
                     other_replica_driver(version, vec![fresh_claim(version, operation)]);
                 driver.reconcile_sandbox_runtime_resources().await;
                 assert_eq!(mutations(&requests), vec![], "{version} {operation}");
+
+                // The same claim gone stale makes the same reads and then
+                // writes, so the fresh claim reached the Preparing arm rather
+                // than stopping on an unmodeled request.
+                let (driver, stale_requests) = other_replica_driver(
+                    version,
+                    vec![claimed_snapshot(version, operation, stale_claim_started_at_ms())],
+                );
+                driver.reconcile_sandbox_runtime_resources().await;
+                let mut stale_requests = stale_requests.lock().unwrap().clone();
+                let stale_write = stale_requests.pop();
+                assert!(
+                    stale_write.is_some_and(|(method, _)| method != http::Method::GET),
+                    "{version} {operation}"
+                );
+                assert_eq!(
+                    *requests.lock().unwrap(),
+                    stale_requests,
+                    "{version} {operation}"
+                );
             }
         }
     }
@@ -515,8 +541,7 @@ mod lifecycle_reconciliation {
     // restart is suspended and a stale create is deleted.
     #[tokio::test]
     async fn reconciliation_reaps_a_stale_bootstrap() {
-        let grace_ms = i64::try_from(KubernetesComputeConfig::default().runtime_bootstrap_grace_seconds).unwrap() * 1000;
-        let started_at_ms = openshell_core::time::now_ms() - grace_ms - 1000;
+        let started_at_ms = stale_claim_started_at_ms();
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
             let sandbox =
                 format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");

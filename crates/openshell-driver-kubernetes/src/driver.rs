@@ -4508,6 +4508,8 @@ impl KubernetesComputeDriver {
             // not cover requests served by other replicas. Mark the Sandbox
             // Preparing before creating the supervisor Pod so reconciliation
             // that refreshed the stopped Sandbox cannot delete the new Pod.
+            // TODO(#6108): this retry reclaims the Sandbox even if another
+            // replica moved it to Suspending or Releasing after the read.
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
                 sandbox_runtime_restart_begin_patch(version, generation.as_str())
             })
@@ -5691,6 +5693,11 @@ impl KubernetesComputeDriver {
     /// The resourceVersion comparison and the delete are separate requests,
     /// so this is best effort, not atomic. The delete itself targets the
     /// Pod's UID, so it never removes a Pod created after the read.
+    ///
+    /// Keep the Pod read before the Sandbox reread. A restart claims the
+    /// Sandbox before it creates the Pod, so a Pod read first is only deleted
+    /// if no claim landed before the reread. Reading the Sandbox first would
+    /// let a restart claim it and create its Pod between the two reads.
     async fn delete_stopped_sandbox_runtime_supervisor(
         &self,
         sandbox_api: &Api<DynamicObject>,

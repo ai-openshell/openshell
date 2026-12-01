@@ -402,7 +402,10 @@ In a high-availability gateway, only the lease holder reconciles, while any
 replica can serve a lifecycle RPC. A restart marks the CR `Preparing` before it
 creates the supervisor Pod, and reconciliation respects that claim until the
 bootstrap grace period expires, then reaps it: a stale restart is suspended and
-a stale create is deleted. Before it deletes the supervisor Pod of a stopped
+a stale create is deleted. While the claim holds, reconciliation still re-checks
+resource admission but defers fence and control-path drift checks. The workload
+Pod stays behind its scheduling gate until the request releases the bootstrap.
+Before it deletes the supervisor Pod of a stopped
 sandbox, reconciliation reads the CR again and skips the deletion if the CR
 changed after its refresh. Lifecycle writes to the CR retry on resourceVersion
 conflicts without checking whether another replica started a transition, so a
