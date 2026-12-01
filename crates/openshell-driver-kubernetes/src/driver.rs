@@ -5223,6 +5223,7 @@ impl KubernetesComputeDriver {
             match self
                 .reconcile_sandbox_runtime_supervisor(
                     &api.api,
+                    cr_name,
                     &sandbox_id,
                     namespace,
                     desired_running,
@@ -5631,6 +5632,7 @@ impl KubernetesComputeDriver {
     async fn reconcile_sandbox_runtime_supervisor(
         &self,
         sandbox_api: &Api<DynamicObject>,
+        cr_name: &str,
         sandbox_id: &str,
         namespace: &str,
         desired_running: bool,
@@ -5640,6 +5642,7 @@ impl KubernetesComputeDriver {
             return self
                 .delete_stopped_sandbox_runtime_supervisor(
                     sandbox_api,
+                    cr_name,
                     sandbox_id,
                     namespace,
                     object,
@@ -5679,9 +5682,14 @@ impl KubernetesComputeDriver {
     /// same name after `object` was read. It marks the Sandbox first, so the
     /// Pod is deleted only if the Sandbox is unchanged after the Pod is read.
     /// Otherwise this deletes nothing; the next pass sees the change.
+    ///
+    /// The resourceVersion comparison and the delete are separate requests,
+    /// so this is best effort, not atomic. The delete itself targets the
+    /// Pod's UID, so it never removes a Pod created after the read.
     async fn delete_stopped_sandbox_runtime_supervisor(
         &self,
         sandbox_api: &Api<DynamicObject>,
+        cr_name: &str,
         sandbox_id: &str,
         namespace: &str,
         object: &DynamicObject,
@@ -5693,9 +5701,8 @@ impl KubernetesComputeDriver {
             .await
             .map_err(KubernetesDriverError::from_kube)?
         {
-            let name = object.metadata.name.as_deref().unwrap_or_default();
             let current = sandbox_api
-                .get_opt(name)
+                .get_opt(cr_name)
                 .await
                 .map_err(KubernetesDriverError::from_kube)?;
             let unchanged = current.is_some_and(|current| {
