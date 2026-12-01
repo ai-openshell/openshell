@@ -2427,7 +2427,6 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "rand 0.9.5",
- "rustls",
  "serde",
  "serde_json",
  "serial_test",
@@ -2435,7 +2434,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-prost",
@@ -2447,6 +2445,8 @@ dependencies = [
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
+ "h2",
+ "hyper",
  "hyper-util",
  "serde",
  "thiserror",
