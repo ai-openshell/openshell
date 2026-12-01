@@ -9,12 +9,32 @@ An assessor rates each input as low, medium, or high.
 | Input | Low | Medium | High |
 |---|---|---|---|
 | Reversibility | A revert undoes the change | A revert needs a follow-up step, such as a config or cache change | Irreversible: a data migration, a published release, or a protocol change |
-| Blast radius | One component, off the default path | Several components, or the default path | A sandbox boundary, gateway authentication, policy enforcement, or every user |
-| Complexity and dependencies | A small change with no dependency changes | A change across crates, or a dependency update | A new dependency or new architecture |
+| Criticality of impact | An operator sees wrong or missing information, or a build step breaks visibly | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. PRs or releases are blocked | Enforcement or isolation fails |
+| Complexity | The touched functions are simple and the change adds little | The touched functions branch heavily, or the change adds substantial logic | The change adds new architecture or rewrites complex code |
+| Dependents | Little other code depends on the touched code | Several crates or many callers depend on it | Most of the workspace depends on it |
 | Widening | The change stays inside the scope the issue states | The change touches adjacent functionality | The change expands the range of affected functionality |
-| Contracts and boundaries | No public contract or security boundary changes | An additive change to a public contract | A breaking change to a public contract, or any change to a security boundary |
+| Contracts and boundaries | No public contract, security boundary, or dependency changes | An additive change to a public contract, or a dependency update | A breaking change to a public contract, any change to a security boundary, or a new dependency |
+| Testing | Reliable tests exercise the changed code | Tests exercise part of the changed code, or some of them are flaky or skipped | No tests exercise the changed code |
 
 Public contracts are proto, CLI, config, and policy schema. Security boundaries include crypto and sandbox policy.
+
+The testing input rates how much of the changed code the tests exercise and how reliable those tests are. The project measures neither test coverage nor test reliability today, so the assessor judges both from the change and the test history.
+
+Complexity rates the code being changed, by the cyclomatic complexity of the touched functions and by how much the change adds. Dependents rates how much other code relies on the touched code, counted as dependent crates and callers. The project measures neither today. `cargo metadata` gives dependent crates, and the assessor judges the rest.
+
+### Criticality of impact
+
+Criticality rates what fails if the change is wrong.
+
+| Rating | What fails if the change is wrong | Examples |
+|---|---|---|
+| High | Enforcement or isolation: a policy decision, the sandbox boundary, credentials | Policy evaluation, L7 enforcement, seccomp mediation, credential injection |
+| Medium | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. Contributors cannot put up a PR, or the project cannot ship a release | Sandbox creation, compute drivers, supervisor session, provisioning, policy DNS lookups, required PR checks, release workflows |
+| Low | An operator sees wrong or missing information, or a build or CI step breaks in a way that is easy to see and quick to fix | Listing sandboxes, gateways, and workspaces, TUI display, CLI help, docs, most build and CI changes |
+
+How often the code runs adjusts the rating. Code that runs on every request, connection, lookup, or syscall raises a low rating to medium, because an intermittent failure there is close to a complete one. Frequency never raises a rating to high.
+
+The assessor scores a change as if every option it adds is turned on. Shipping a change off by default does not lower its rating.
 
 ## Combining the inputs
 

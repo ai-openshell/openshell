@@ -20,6 +20,6 @@ Companion to [RFC 0026](README.md#metrics-and-telemetry). This document is a fir
 
 ## Open definitions
 
-- What counts as an accident.
+- What counts as an accident. Working definition: a merged change causes harm that reaches users, or blocks the main branch or a release pipeline until it is reverted or fixed. A revert during a period the project declares in advance as unstable, such as a repository migration, is not an accident. Still open: who declares such a period, and who records an accident.
 - How a bug links to the change that caused it.
 - The fields of an agent's result.
