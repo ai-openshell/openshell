@@ -6337,22 +6337,46 @@ pub async fn sandbox_setting_delete(
     Ok(())
 }
 
-/// Keeps the current policy's API-supplied configuration on a Cedar update.
+/// Replaces only the Cedar source of the current policy.
 ///
-/// A Cedar policy file holds only Cedar source. Landlock compatibility,
-/// process identity, middleware, and endpoint settings for a Cedar policy are
-/// set through the policy API, and an update replaces the whole policy, so
-/// without this an update from a file would silently remove them. Applies only
-/// when both policies are Cedar; a YAML file carries these sections itself,
-/// and the gateway rejects a change of format.
+/// A Cedar policy file holds only Cedar source and its version. Everything
+/// else on a Cedar policy (Landlock, process identity, middleware, endpoint
+/// settings, and any field added later) is set through the policy API, and an
+/// update replaces the whole policy. Starting from the current policy keeps
+/// all of it by default. `provider_credential_rules` is gateway-managed and
+/// the gateway rejects it on an update, so it is cleared. Applies only when
+/// both policies are Cedar; a YAML file carries these sections itself, and the
+/// gateway rejects a change of format.
 fn keep_policy_api_configuration(policy: &mut SandboxPolicy, current: SandboxPolicy) {
     if policy.cedar_policy.is_none() || current.cedar_policy.is_none() {
         return;
     }
-    policy.landlock = current.landlock;
-    policy.process = current.process;
-    policy.network_middlewares = current.network_middlewares;
-    policy.endpoint_settings = current.endpoint_settings;
+    let file = std::mem::replace(policy, current);
+    policy.version = file.version;
+    policy.cedar_policy = file.cedar_policy;
+    policy.provider_credential_rules.clear();
+}
+
+/// Resolves the current policy revision for `policy set`.
+///
+/// Without the current revision a Cedar update could silently drop its
+/// configuration, so the command fails. A missing sandbox, or a gateway without
+/// the RPC, has no configuration to keep, and the update reports the gateway's
+/// own error.
+fn current_policy_revision<T>(
+    result: std::result::Result<Option<T>, Status>,
+    is_cedar_update: bool,
+) -> Result<Option<T>> {
+    match result {
+        Ok(revision) => Ok(revision),
+        Err(status)
+            if is_cedar_update
+                && !matches!(status.code(), Code::NotFound | Code::Unimplemented) =>
+        {
+            Err(status).into_diagnostic()
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 pub async fn sandbox_policy_set(
@@ -6381,20 +6405,10 @@ pub async fn sandbox_policy_set(
             global: false,
         })
         .await;
-    let current = match current {
-        Ok(response) => response.into_inner().revision,
-        // Without the current revision a Cedar update could silently drop its
-        // configuration, so the command fails instead. A missing sandbox, or a
-        // gateway without the RPC, has no configuration to keep, and the
-        // update reports the gateway's own error.
-        Err(status)
-            if policy.cedar_policy.is_some()
-                && !matches!(status.code(), Code::NotFound | Code::Unimplemented) =>
-        {
-            return Err(status).into_diagnostic();
-        }
-        Err(_) => None,
-    };
+    let current = current_policy_revision(
+        current.map(|response| response.into_inner().revision),
+        policy.cedar_policy.is_some(),
+    )?;
     let current_version = current.as_ref().map_or(0, |r| r.version);
     if let Some(current_policy) = current.and_then(|r| r.policy) {
         keep_policy_api_configuration(&mut policy, current_policy);
@@ -7768,7 +7782,8 @@ mod tests {
     /// A Cedar policy with every field the policy API sets alongside it.
     fn configured_cedar_policy(source: &str) -> SandboxPolicy {
         use openshell_core::proto::{
-            CedarPolicy, LandlockPolicy, NetworkEndpoint, NetworkMiddlewareConfig, ProcessPolicy,
+            CedarPolicy, LandlockPolicy, NetworkEndpoint, NetworkMiddlewareConfig,
+            NetworkPolicyRule, ProcessPolicy,
         };
 
         SandboxPolicy {
@@ -7791,6 +7806,8 @@ mod tests {
                 },
             )]
             .into(),
+            provider_credential_rules: [("gateway".to_string(), NetworkPolicyRule::default())]
+                .into(),
             endpoint_settings: vec![NetworkEndpoint {
                 host: "api.example.com".to_string(),
                 port: 443,
@@ -7823,6 +7840,22 @@ mod tests {
         assert_eq!(update.process, current.process);
         assert_eq!(update.network_middlewares, current.network_middlewares);
         assert_eq!(update.endpoint_settings, current.endpoint_settings);
+        assert!(update.provider_credential_rules.is_empty());
+    }
+
+    #[test]
+    fn cedar_policy_set_fails_when_the_current_policy_cannot_be_read() {
+        use super::current_policy_revision;
+        use tonic::{Code, Status};
+
+        let unavailable = || Err::<Option<()>, _>(Status::new(Code::Unavailable, "down"));
+        assert!(current_policy_revision(unavailable(), true).is_err());
+        // A YAML update replaces the whole policy, so it proceeds.
+        assert_eq!(current_policy_revision(unavailable(), false).unwrap(), None);
+        for code in [Code::NotFound, Code::Unimplemented] {
+            let result = Err::<Option<()>, _>(Status::new(code, "x"));
+            assert_eq!(current_policy_revision(result, true).unwrap(), None);
+        }
     }
 
     #[test]
