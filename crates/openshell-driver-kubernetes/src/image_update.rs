@@ -17,7 +17,6 @@ use kube::api::{DynamicObject, ListParams, Patch, PatchParams};
 use openshell_core::proto::compute::v1::SandboxUpdatePreconditions;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 // Deliberately separate from the runtime bootstrap operation annotations. Those
 // annotations drive reconciliation and only describe create/start/stop.
@@ -330,46 +329,8 @@ fn validate_image_update_request(
 }
 
 fn validate_workload_image(image: &str) -> Result<(), KubernetesDriverError> {
-    // Distribution reference grammar: registry (including a port or bracketed
-    // IPv6), lowercase repository path, optional tag and/or algorithm:digest.
-    // Validation is syntax only: resolving/pulling the image remains kubelet's
-    // job, using the existing operator-selected image-pull Secret inventory.
-    static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let host_component = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
-        let host = format!(r"(?:{host_component}(?:\.{host_component})*|\[[a-fA-F0-9:]+\])");
-        let path = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
-        regex::Regex::new(&format!(
-            r"^(?:{host}(?::[0-9]+)?/)?{path}(?:/{path})*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?(?:@[a-zA-Z][a-zA-Z0-9]*(?:[-_+.][a-zA-Z][a-zA-Z0-9]*)*:[a-fA-F0-9]{{32,}})?$"
-        )).expect("valid distribution reference grammar")
-    });
-    let named = image.split('@').next().unwrap_or_default();
-    let repository =
-        named.rsplit_once(':').map_or(
-            named,
-            |(prefix, suffix)| {
-                if suffix.contains('/') { named } else { prefix }
-            },
-        );
-    let digest_length_valid = image.rsplit_once('@').is_none_or(|(_, digest)| {
-        digest
-            .split_once(':')
-            .is_some_and(|(algorithm, encoded)| match algorithm {
-                "sha256" => encoded.len() == 64,
-                "sha384" => encoded.len() == 96,
-                "sha512" => encoded.len() == 128,
-                _ => true,
-            })
-    });
-    if image.len() > 2048
-        || repository.len() > 255
-        || !digest_length_valid
-        || !REFERENCE.is_match(image)
-    {
-        return Err(KubernetesDriverError::InvalidArgument(
-            "image must be a valid container image reference of at most 2048 bytes".into(),
-        ));
-    }
-    Ok(())
+    openshell_core::image_mounts::validate_container_image_reference(image)
+        .map_err(KubernetesDriverError::InvalidArgument)
 }
 
 fn require_stopped_for_image_update(
