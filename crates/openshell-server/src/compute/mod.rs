@@ -9038,7 +9038,6 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
         "containercreated",
         "healthcheckstarting",
         "inspectfailed",
-        // Agent Sandbox reports workload Pod teardown before confirming stop.
         "podterminating",
     ];
     !transient_reasons.contains(&reason.as_str())
