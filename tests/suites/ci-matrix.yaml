@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The E2E suites CI runs in each tmachine environment. Under `environments`,
+# each environment lists its installers, and each installer the suites to run
+# with it. .github/workflows/e2e-suites.yml runs one job per suite, and
+# tasks/scripts/e2e-suite-rows.sh expands this file into those jobs.
+#
+# A suite is the path of a workspace under tests/suites/, or of a crate
+# directory in one: `drivers/podman` runs the whole workspace and
+# `features/cdi` the package in features/cdi, whatever its Cargo name. The
+# path also names the suite's checks. `suites` names the others and sets
+# options for a suite wherever it runs. `installers` sets the gateway name each
+# installer registers with the CLI, plus its options. The workflow, not this
+# file, picks the runner.
+#
+# Installers and environments are grouped by compute driver. Keep the suite
+# lists sorted, so changes that add different suites edit different lines.
+
+installers:
+  # Docker.
+  deb:
+    gateway: openshell
+  deb-external-docker-driver:
+    gateway: openshell
+    external_driver: true
+  deb-upgrade-source:
+    gateway: openshell
+    upgrade_source: true
+    upgrade_package: deb
+
+  # Podman.
+  rpm:
+    gateway: openshell
+
+  # Kubernetes (k3s).
+  k3s:
+    gateway: tmachine
+  k3s-ha:
+    gateway: tmachine
+
+# Only for suites that need options, or that aren't a workspace or package
+# path: the continuity entries are names for disruptions, not paths.
+suites:
+  conformance:
+    family: conformance
+    package: conformance
+    test_threads: 4
+  continuity/gateway-restart:
+    family: continuity
+    disruption: gateway-restart
+  continuity/upgrade:
+    family: continuity
+    disruption: upgrade
+
+environments:
+  # Docker.
+  ubuntu-docker-rootful:
+    deb:
+      - conformance
+      - continuity/gateway-restart
+      - features/connect-ssh-supervision
+      - features/host-gateway
+      - features/oci-image
+      - features/otlp-relay-inactive
+      - features/routable-host-ip
+      - features/service-exposure
+    deb-external-docker-driver:
+      - conformance
+    deb-upgrade-source:
+      - continuity/upgrade
+  ubuntu-docker-rootful-cdi:
+    deb:
+      - features/cdi
+  ubuntu-docker-rootful-corporate-proxy:
+    deb:
+      - features/corporate-proxy
+  ubuntu-docker-rootful-keycloak:
+    deb:
+      - features/keycloak-provider-refresh
+  ubuntu-docker-rootful-oidc:
+    deb:
+      - features/oidc-auth
+
+  # Podman.
+  fedora-podman-rootful:
+    rpm:
+      - conformance
+      - features/host-gateway
+      - features/oci-image
+      - features/routable-host-ip
+      - features/service-exposure
+  fedora-podman-rootful-cdi:
+    rpm:
+      - features/cdi
+  fedora-podman-rootful-corporate-proxy:
+    rpm:
+      - features/corporate-proxy
+  fedora-podman-rootful-keycloak:
+    rpm:
+      - features/keycloak-provider-refresh
+  fedora-podman-rootful-userns-auto:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootful-userns-default:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootful-userns-keep-id:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootful-userns-private:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootless:
+    rpm:
+      - conformance
+      - features/host-gateway
+      - features/oci-image
+      - features/service-exposure
+  fedora-podman-rootless-cdi:
+    rpm:
+      - features/cdi
+  fedora-podman-rootless-corporate-proxy:
+    rpm:
+      - features/corporate-proxy
+  fedora-podman-rootless-keycloak:
+    rpm:
+      - features/keycloak-provider-refresh
+  fedora-podman-rootless-otlp:
+    rpm:
+      - features/otlp-relay
+  fedora-podman-rootless-spiffe:
+    rpm:
+      - features/provider-token-exchange
+  fedora-podman-rootless-userns-auto:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootless-userns-default:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootless-userns-keep-id:
+    rpm:
+      - drivers/podman
+  fedora-podman-rootless-userns-private:
+    rpm:
+      - drivers/podman
+
+  # Kubernetes (k3s).
+  ubuntu-k3s:
+    k3s:
+      - conformance
+      - features/host-gateway
+      - features/routable-host-ip
+    k3s-ha:
+      - conformance
+      - features/host-gateway
+      - features/routable-host-ip
+  ubuntu-k3s-ipv6:
+    k3s-ha:
+      - conformance
+      - features/policy-dns-ipv6
