@@ -26,6 +26,7 @@ def git(*args: str) -> str:
 NONE = "none"
 PATCH = "patch"
 MINOR = "minor"
+MAJOR = "major"
 
 
 @dataclass(frozen=True)
@@ -37,17 +38,21 @@ class TrainPolicy:
       forbidden.
     - ``patch``: a patch train or patch tag. ``proto/`` is frozen: neither
       breaking nor additive descriptor changes are allowed.
-    - ``minor``: a minor (or major) train or tag. Additive changes are allowed,
-      and breaking changes are reported as warnings during ``0.x``.
+    - ``minor``: a minor train or tag. Additive changes are allowed. Breaking
+      changes are reported as warnings during ``0.x`` and fail within ``1.x``
+      and later majors.
+    - ``major``: a major train or tag, including ``1.0.0``. Breaking changes
+      are reported as warnings.
     """
 
     baseline: str
     description: str
     kind: str
+    major: int = 0
 
     @property
     def allows_breaks(self) -> bool:
-        return self.kind == MINOR
+        return self.kind == MAJOR or (self.kind == MINOR and self.major == 0)
 
     @property
     def allows_additions(self) -> bool:
@@ -56,6 +61,8 @@ class TrainPolicy:
 
 def train_kind(version: tuple[int, int, int], previous: tuple[int, int, int]) -> str:
     """Classify a release newer than the latest stable release."""
+    if version[0] > previous[0]:
+        return MAJOR
     return MINOR if version[:2] > previous[:2] else PATCH
 
 
@@ -85,7 +92,9 @@ def train_policy(ref: str, release: str | None) -> TrainPolicy:
         raise ValueError(f"Release {release} must be newer than stable {baseline}.")
     train = "v" + ".".join(map(str, version))
     kind = train_kind(version, previous)
-    return TrainPolicy(baseline, f"{train} {kind} (latest stable: {baseline})", kind)
+    return TrainPolicy(
+        baseline, f"{train} {kind} (latest stable: {baseline})", kind, version[0]
+    )
 
 
 def definitions(image: dict) -> set[str]:

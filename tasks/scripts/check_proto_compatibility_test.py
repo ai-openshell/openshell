@@ -27,7 +27,8 @@ def _with_tags(monkeypatch: pytest.MonkeyPatch, tags: list[str]) -> None:
         (["v0.1.0", "v0.1.1-pre.1", "v0.1.1"], compat.NONE, ""),
         (["v0.1.0", "v0.1.1-pre.1"], compat.PATCH, "v0.1.0"),
         (["v0.1.0", "v0.2.0-pre.3"], compat.MINOR, "v0.1.0"),
-        (["v0.9.4", "v1.0.0-pre.1"], compat.MINOR, "v0.9.4"),
+        (["v0.9.4", "v1.0.0-pre.1"], compat.MAJOR, "v0.9.4"),
+        (["v1.0.2", "v1.1.0-pre.1"], compat.MINOR, "v1.0.2"),
     ],
 )
 def test_branch_train_classification(
@@ -63,15 +64,21 @@ def test_tag_qualification_classification(
 
 
 @pytest.mark.parametrize(
-    ("kind", "additions", "breaks"),
+    ("kind", "major", "additions", "breaks"),
     [
-        (compat.NONE, True, False),
-        (compat.PATCH, False, False),
-        (compat.MINOR, True, True),
+        (compat.NONE, 0, True, False),
+        (compat.PATCH, 0, False, False),
+        (compat.MINOR, 0, True, True),
+        # Within 1.x and later majors, minor trains are additive-only.
+        (compat.MINOR, 1, True, False),
+        (compat.MAJOR, 1, True, True),
+        (compat.PATCH, 1, False, False),
     ],
 )
-def test_policy_permissions(kind: str, additions: bool, breaks: bool) -> None:
-    policy = compat.TrainPolicy("v0.1.0", kind, kind)
+def test_policy_permissions(
+    kind: str, major: int, additions: bool, breaks: bool
+) -> None:
+    policy = compat.TrainPolicy("v0.1.0", kind, kind, major)
 
     assert policy.allows_additions is additions
     assert policy.allows_breaks is breaks
@@ -205,3 +212,34 @@ def test_additive_change_fails_only_on_patch_trains(
     assert result == expected
     output = capsys.readouterr().out
     assert ("added field demo.v1.Request#2" in output) is (kind == compat.PATCH)
+
+
+@pytest.mark.skipif(shutil.which("buf") is None, reason="buf is not installed")
+@pytest.mark.parametrize(
+    ("kind", "major", "expected"),
+    [(compat.MINOR, 0, 0), (compat.MINOR, 1, 100), (compat.MAJOR, 1, 0)],
+)
+def test_breaking_change_fails_on_a_1x_minor_train(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    major: int,
+    expected: int,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "proto").mkdir(parents=True)
+    (repo / "buf.yaml").write_text(
+        "version: v2\nmodules:\n  - path: proto\nbreaking:\n  use:\n    - FILE\n"
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    for key, value in (("user.name", "test"), ("user.email", "test@example.com")):
+        subprocess.run(["git", "config", key, value], cwd=repo, check=True)
+    before = _commit(repo, "  string note = 2;\n")
+    # Removing a field is a breaking change.
+    after = _commit(repo, "")
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    policy = compat.TrainPolicy(f"v{major}.0.0", kind, kind, major)
+
+    assert compat.compare(after, before, policy) == expected
