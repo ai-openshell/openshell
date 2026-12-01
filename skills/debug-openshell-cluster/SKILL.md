@@ -2024,6 +2024,11 @@ this flag before inspecting the configured gateway authentication and workspace
 membership. Direct app-listener authentication remains the ingress provider's
 responsibility. Disabling service auth retains gateway application routing; it
 does not disable the gateway data path.
+Browser login origins are configured through gateway TOML or Helm `gatewayConfig`.
+An empty origin list logs that browser login is disabled. Authenticated WebSockets
+check shared session/revocation state every five seconds with a two-second deadline
+and close at credential/session expiry. Session cleanup runs in background without
+requiring another login.
 
 ## Azure PostgreSQL workload identity
 

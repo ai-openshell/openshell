@@ -27,6 +27,7 @@ pub struct ServicePeer {
     pub secure: bool,
     pub identity: Option<Identity>,
     pub certificate_sha256: Option<String>,
+    pub certificate_expires_at_ms: Option<i64>,
     pub source: Option<ConnectionSource>,
 }
 
@@ -445,6 +446,7 @@ mod tests {
         let peer = ServicePeer {
             identity: Some(user),
             certificate_sha256: Some("verified-fingerprint".into()),
+            certificate_expires_at_ms: Some(openshell_core::time::now_ms() + 60_000),
             source: None,
             secure: true,
         };

@@ -1017,7 +1017,9 @@ fn sanitize_headers(headers: &mut http::HeaderMap, passthrough: bool, websocket:
             cookie.split_once('=').is_some_and(|(name, _)| {
                 !name.trim().eq_ignore_ascii_case("CF_Authorization")
                     && !name.trim().eq_ignore_ascii_case("cf-authorization")
-                    && !gateway_cookie_name(name.trim().as_bytes())
+                    && !openshell_core::app_listener::is_gateway_service_auth_cookie(
+                        name.trim().as_bytes(),
+                    )
             })
         })
         .map(str::trim)
@@ -1032,11 +1034,6 @@ fn sanitize_headers(headers: &mut http::HeaderMap, passthrough: bool, websocket:
     true
 }
 
-fn gateway_cookie_name(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"__Host-openshell-service-session")
-        || name.eq_ignore_ascii_case(b"__Host-openshell-service-login")
-}
-
 fn strip_gateway_response_cookies(headers: &mut http::HeaderMap) {
     let cookies: Vec<_> = headers
         .get_all(header::SET_COOKIE)
@@ -1047,7 +1044,7 @@ fn strip_gateway_response_cookies(headers: &mut http::HeaderMap) {
                 .split(|byte| *byte == b'=')
                 .next()
                 .unwrap_or_default();
-            !gateway_cookie_name(name.trim_ascii())
+            !openshell_core::app_listener::is_gateway_service_auth_cookie(name.trim_ascii())
         })
         .cloned()
         .collect();

@@ -76,7 +76,7 @@ async function main() {
       chrome.kill('SIGKILL');
       await new Promise(resolve => chrome.once('exit', resolve));
     }
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 main().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });

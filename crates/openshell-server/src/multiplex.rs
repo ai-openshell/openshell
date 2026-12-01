@@ -275,6 +275,22 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_with_certificate_expiry(stream, peer_identity, certificate_sha256, None, source)
+            .await
+    }
+
+    /// TLS validity must come from the same verified leaf as the identity.
+    pub async fn serve_with_certificate_expiry<S>(
+        &self,
+        stream: S,
+        peer_identity: Option<Identity>,
+        certificate_sha256: Option<String>,
+        certificate_expires_at_ms: Option<i64>,
+        source: ConnectionSource,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let operator = if self.state.config.mtls_auth.operator_enabled {
             peer_identity
                 .as_ref()
@@ -357,6 +373,7 @@ impl MultiplexService {
                 secure: self.state.config.tls.is_some(),
                 identity: peer_identity,
                 certificate_sha256,
+                certificate_expires_at_ms,
                 source: Some(source),
             },
         ));
@@ -1673,6 +1690,17 @@ where
         scopes: Vec::new(),
         provider: IdentityProvider::Mtls,
     })
+}
+
+/// Validity metadata parsed from the TLS-verified leaf certificate. X.509
+/// decoding is dependency-owned parsing; verification remains in the TLS backend.
+pub fn extract_peer_certificate_expiry<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+) -> Option<i64> {
+    use x509_parser::prelude::*;
+    let leaf = stream.get_ref().1.peer_certificates()?.first()?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref()).ok()?;
+    cert.validity().not_after.timestamp().checked_mul(1000)
 }
 
 /// Fingerprint of the leaf certificate verified during the TLS handshake.
