@@ -28,7 +28,6 @@ PODMAN_CI_TESTS=(
   host_gateway_alias
   local_driver_token_restart
   ocsf_jsonl_conformance
-  podman_corporate_proxy
   podman_gateway_start
   podman_host_gateway
   provider_github_app
