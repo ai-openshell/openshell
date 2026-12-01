@@ -49,6 +49,27 @@ let
   setupInputs = {
     cargo_nextest_archive = "${cargoNextestArchive}";
   };
+  k3sVersion = "1.33.13+k3s2";
+  k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
+  k3sSetupInputs = {
+    k3s_binary = "${pkgs.fetchurl (
+      if isAarch64 then
+        {
+          url = "${k3sRelease}/k3s-arm64";
+          sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
+        }
+      else
+        {
+          url = "${k3sRelease}/k3s";
+          sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
+        }
+    )}";
+    # The install script from the same release tag (get.k3s.io serves the latest).
+    k3s_installer = "${pkgs.fetchurl {
+      url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
+      sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
+    }}";
+  };
   # The setup of an environment built on `parent`: its playbooks and inputs,
   # then `extra`'s. A parent with a compute driver also passes it as
   # `environment_driver`, for setup that configures the gateway's driver table.
@@ -57,6 +78,7 @@ let
     playbooks = parent.playbooks ++ (extra.playbooks or [ ]);
     inputs =
       setupInputs
+      // (parent.inputs or { })
       // (if parent ? driver then { environment_driver = parent.driver; } else { })
       // (extra.inputs or { });
   };
@@ -83,7 +105,7 @@ let
     ];
   };
   # Base environments, keyed by name: a machine and the playbooks that set up
-  # its container engine (or k3s).
+  # its container engine (or k3s), with the inputs they read.
   bases = {
     ubuntu-docker-rootful = {
       machine = "ubuntu";
@@ -105,6 +127,7 @@ let
         "ansible/playbooks/test-tools.yaml"
         "ansible/playbooks/k3s.yaml"
       ];
+      inputs = k3sSetupInputs;
     };
     fedora-podman-rootful = fedoraPodman "rootful";
     fedora-podman-rootless = fedoraPodman "rootless";
