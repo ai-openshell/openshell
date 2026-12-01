@@ -28,8 +28,6 @@ runs:
         MISE_VERSION: ${{ inputs.version }}
       run: | # zizmor: ignore[github-env] PATH entries are fixed beneath the runner-controlled HOME
         set -euo pipefail
-        # The installer downloads mise from a GitHub release, whose asset
-        # redirects intermittently fail (HTTP 618 "jwt:expired").
         for attempt in 1 2 3; do
           curl -fsSL https://mise.run | sh && break
           (( attempt < 3 )) || exit 1

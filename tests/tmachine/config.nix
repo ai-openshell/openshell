@@ -23,11 +23,6 @@ let
     OVMF = firmwarePkgs.OVMF;
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
-  # The cargo-nextest release the guests run test archives with. The host
-  # fetches it (or substitutes it from the binary cache) and the setup copies it
-  # in, so guests don't download it from GitHub, whose release-asset redirects
-  # intermittently fail. It must match the cargo-nextest that builds the
-  # archives.
   nextestVersion =
     let
       version = "0.9.143";
@@ -51,7 +46,6 @@ let
     url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/cargo-nextest-${nextestVersion}-${nextestRelease.triple}.tar.gz";
     inherit (nextestRelease) sha256;
   };
-  # Inputs every environment's setup reads.
   setupInputs = {
     cargo_nextest_archive = "${cargoNextestArchive}";
   };
