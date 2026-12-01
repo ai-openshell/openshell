@@ -1847,9 +1847,12 @@ dependencies = [
 name = "keycloak-support"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "openshell-testkit",
  "serde_json",
+ "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2404,6 +2407,8 @@ dependencies = [
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
+ "h2",
+ "hyper",
  "hyper-util",
  "serde",
  "thiserror 2.0.20",
