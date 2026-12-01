@@ -728,3 +728,134 @@ mod lifecycle_reconciliation {
         ));
     }
 }
+
+mod image_mount_api_round_trip {
+    use super::*;
+    use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn image_volumes_survive_sandbox_api_storage_round_trip_for_both_versions() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            let stored = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+            let server_state = stored.clone();
+            let collection =
+                format!("/apis/{SANDBOX_GROUP}/{version}/namespaces/openshell/sandboxes");
+            let object_path = format!("{collection}/image-mount-test");
+            let server_collection = collection.clone();
+            let server_object_path = object_path.clone();
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                let server_state = server_state.clone();
+                let server_collection = server_collection.clone();
+                let server_object_path = server_object_path.clone();
+                async move {
+                    let (status, body) = match (request.method(), request.uri().path()) {
+                        (&http::Method::POST, path) if path == server_collection => {
+                            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                            let mut object: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap();
+                            assert_eq!(object["apiVersion"], format!("{SANDBOX_GROUP}/{version}"));
+                            let image_name = image_mount_volume_name(0);
+                            assert_eq!(
+                                object["spec"]["podTemplate"]["spec"]["volumes"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|volume| volume["name"] == image_name)
+                                    .unwrap()["image"]["reference"],
+                                format!(
+                                    "registry.example.com/team/tools@sha256:{}",
+                                    "e".repeat(64)
+                                )
+                            );
+                            object["metadata"]["uid"] = "stored-sandbox-uid".into();
+                            object["metadata"]["resourceVersion"] = "7".into();
+                            *server_state.lock().unwrap() = Some(object.clone());
+                            (http::StatusCode::CREATED, object)
+                        }
+                        (&http::Method::GET, path) if path == server_object_path => (
+                            http::StatusCode::OK,
+                            server_state.lock().unwrap().clone().unwrap(),
+                        ),
+                        _ => panic!("unexpected Sandbox API request: {request:?}"),
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let client = Client::new(service, "openshell");
+            let resource = ApiResource::from_gvk_with_plural(
+                &GroupVersionKind::gvk(SANDBOX_GROUP, version, SANDBOX_KIND),
+                "sandboxes",
+            );
+            let api: Api<DynamicObject> = Api::namespaced_with(client, "openshell", &resource);
+            let spec = SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: format!("registry.example.com/team/tools@sha256:{}", "e".repeat(64)),
+                        target: "/opt/tools".into(),
+                    }],
+                    ..SandboxTemplate::default()
+                }),
+                ..SandboxSpec::default()
+            };
+            let mut object = DynamicObject::new("image-mount-test", &resource);
+            object.data = sandbox_to_k8s_spec(Some(&spec), &SandboxPodParams::default()).unwrap();
+            object.metadata.namespace = Some("openshell".into());
+            object.metadata.labels = Some(BTreeMap::from([(
+                LABEL_SANDBOX_WORKSPACE.into(),
+                "team-a".into(),
+            )]));
+            let image_record = openshell_core::resource_admission::ImageMountAdmissionRecord {
+                version: 1,
+                workspace: "team-a".into(),
+                mounts: vec![openshell_core::resource_admission::AdmittedImageMount {
+                    identity: openshell_core::image_mounts::ImageIdentity {
+                        registry: "registry.example.com".into(),
+                        repository: "team/tools".into(),
+                        digest: format!("sha256:{}", "e".repeat(64)),
+                    },
+                    target: "/opt/tools".into(),
+                    approval: openshell_core::resource_admission::ImageMountApproval::ExactDigest,
+                }],
+            };
+            object.metadata.annotations = Some(BTreeMap::from([(
+                crate::resource_admission::IMAGE_MOUNTS.into(),
+                serde_json::to_string(&image_record).unwrap(),
+            )]));
+
+            api.create(&PostParams::default(), &object).await.unwrap();
+            let fetched = api.get("image-mount-test").await.unwrap();
+            let image_name = image_mount_volume_name(0);
+            assert_eq!(
+                fetched.data["spec"]["podTemplate"]["spec"]["volumes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|volume| volume["name"] == image_name)
+                    .unwrap()["image"]["reference"],
+                format!("registry.example.com/team/tools@sha256:{}", "e".repeat(64))
+            );
+            assert_eq!(fetched.metadata.uid.as_deref(), Some("stored-sandbox-uid"));
+            assert_eq!(
+                fetched.metadata.annotations.as_ref().and_then(
+                    |annotations| annotations.get(crate::resource_admission::IMAGE_MOUNTS)
+                ),
+                Some(&serde_json::to_string(&image_record).unwrap())
+            );
+            let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+                allow_driver_config: true,
+                resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            driver.admit_stored_resources(&fetched).await.unwrap();
+        }
+    }
+}

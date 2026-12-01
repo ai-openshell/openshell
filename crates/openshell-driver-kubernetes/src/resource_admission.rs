@@ -8,13 +8,17 @@ use kube::{
     api::ApiResource,
     core::{DynamicObject, GroupVersionKind},
 };
-use openshell_core::resource_admission::ResourceAdmissionConfig;
+use openshell_core::proto::datamodel::v1::ImageMount;
+use openshell_core::resource_admission::{
+    AdmittedImageMount, ImageMountAdmissionRecord, ResourceAdmissionConfig,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use tonic::Status;
 
 pub const IDENTITIES: &str = "openshell.ai/resource-admission-identities";
 pub const CONFIG_USED: &str = "openshell.ai/caller-driver-config-used";
+pub const IMAGE_MOUNTS: &str = "openshell.ai/image-mount-admission";
 pub type Identities = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,7 +88,12 @@ fn reference(refs: &mut BTreeSet<Reference>, kind: &'static str, name: Option<&s
     }
 }
 
-fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, Status> {
+fn inventory(
+    spec: &Value,
+    private_secret: &str,
+    image_mount_record: Option<&ImageMountAdmissionRecord>,
+) -> Result<BTreeSet<Reference>, Status> {
+    validate_image_mount_inventory(spec, image_mount_record)?;
     let deny = || {
         Status::failed_precondition("workload contains an unsupported external resource attachment")
     };
@@ -127,6 +136,10 @@ fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, 
                 volume["persistentVolumeClaim"]["claimName"].as_str(),
                 Scope::Workspace,
             ),
+            // Image volumes are admitted by the independent expected identity
+            // record. They are not Kubernetes objects and must not be assigned
+            // a synthetic UID in the external-resource inventory.
+            "image" => {}
             "secret" if volume["secret"]["secretName"].as_str() == Some(private_secret) => {}
             // The typed Kubernetes driver config does not expose Secret or
             // ConfigMap volumes. The closed-set fallback rejects them instead
@@ -165,6 +178,196 @@ fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, 
     Ok(refs)
 }
 
+/// Verify that rendered image volumes still match the separately persisted
+/// operator-admitted identity record. This runs even with resource admission
+/// disabled because syntax, target isolation, and read-only behavior remain
+/// mandatory.
+pub fn validate_image_mount_inventory(
+    spec: &Value,
+    image_mount_record: Option<&ImageMountAdmissionRecord>,
+) -> Result<(), Status> {
+    let deny = || {
+        Status::failed_precondition(
+            "workload image-volume inventory does not match admitted image mounts",
+        )
+    };
+
+    let volumes = spec["volumes"].as_array().cloned().unwrap_or_default();
+    let mut image_volumes = BTreeMap::<String, String>::new();
+    for volume in &volumes {
+        let Some(object) = volume.as_object() else {
+            return Err(deny());
+        };
+        if !object.contains_key("image") {
+            continue;
+        }
+        let source_keys = object
+            .keys()
+            .filter(|key| key.as_str() != "name")
+            .collect::<Vec<_>>();
+        if source_keys.len() != 1 || source_keys[0].as_str() != "image" {
+            return Err(deny());
+        }
+        let name = volume["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(deny)?;
+        let image = volume["image"].as_object().ok_or_else(deny)?;
+        if image
+            .keys()
+            .any(|key| !matches!(key.as_str(), "reference" | "pullPolicy"))
+        {
+            return Err(deny());
+        }
+        let reference = image["reference"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(deny)?;
+        if let Some(policy) = image.get("pullPolicy") {
+            if !policy
+                .as_str()
+                .is_some_and(|policy| matches!(policy, "Always" | "IfNotPresent" | "Never"))
+            {
+                return Err(deny());
+            }
+        }
+        if image_volumes
+            .insert(name.to_string(), reference.to_string())
+            .is_some()
+        {
+            return Err(deny());
+        }
+    }
+
+    let Some(record) = image_mount_record else {
+        return if image_volumes.is_empty() {
+            Ok(())
+        } else {
+            Err(deny())
+        };
+    };
+    if record.version != 1 {
+        return Err(deny());
+    }
+
+    let expected_mounts = record
+        .mounts
+        .iter()
+        .map(|mount| ImageMount {
+            image: format!(
+                "{}/{}@{}",
+                mount.identity.registry, mount.identity.repository, mount.identity.digest
+            ),
+            target: mount.target.clone(),
+        })
+        .collect::<Vec<_>>();
+    let expected = openshell_core::image_mounts::validate_image_mounts_with_context(
+        &expected_mounts,
+        Some(crate::driver::WORKSPACE_MOUNT_PATH),
+        crate::driver::KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
+        &[],
+    )
+    .map_err(|_| deny())?;
+    for (raw, validated) in record.mounts.iter().zip(&expected) {
+        if raw.identity != validated.image.identity || raw.target != validated.target {
+            return Err(deny());
+        }
+    }
+
+    if image_volumes.len() != record.mounts.len() {
+        return Err(deny());
+    }
+    let mut remaining: Vec<&AdmittedImageMount> = record.mounts.iter().collect();
+    let mut actual_mounts = Vec::with_capacity(image_volumes.len());
+    let mut mounted_names = BTreeSet::new();
+    let mut existing_targets = Vec::new();
+
+    for container in spec["containers"].as_array().into_iter().flatten() {
+        let is_agent = container["name"].as_str() == Some("agent");
+        for mount in container["volumeMounts"].as_array().into_iter().flatten() {
+            let Some(name) = mount["name"].as_str() else {
+                if is_agent {
+                    return Err(deny());
+                }
+                continue;
+            };
+            if let Some(reference) = image_volumes.get(name) {
+                if !is_agent
+                    || mount["readOnly"] != true
+                    || !mount["subPath"].is_null()
+                    || !mount["subPathExpr"].is_null()
+                    || !mount["mountPropagation"].is_null()
+                    || !mount["recursiveReadOnly"].is_null()
+                    || !mounted_names.insert(name.to_string())
+                {
+                    return Err(deny());
+                }
+                let target = mount["mountPath"].as_str().ok_or_else(deny)?;
+                actual_mounts.push(ImageMount {
+                    image: reference.clone(),
+                    target: target.to_string(),
+                });
+            } else if is_agent {
+                if let Some(target) = mount["mountPath"].as_str() {
+                    existing_targets.push(target.to_string());
+                }
+            }
+        }
+    }
+    for field in ["initContainers", "ephemeralContainers"] {
+        for container in spec[field].as_array().into_iter().flatten() {
+            for mount in container["volumeMounts"].as_array().into_iter().flatten() {
+                if mount["name"]
+                    .as_str()
+                    .is_some_and(|name| image_volumes.contains_key(name))
+                {
+                    return Err(deny());
+                }
+            }
+        }
+    }
+    if mounted_names.len() != image_volumes.len() {
+        return Err(deny());
+    }
+
+    let actual = openshell_core::image_mounts::validate_image_mounts_with_context(
+        &actual_mounts,
+        Some(crate::driver::WORKSPACE_MOUNT_PATH),
+        crate::driver::KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
+        &existing_targets
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|_| deny())?;
+    for mount in &actual {
+        let canonical_reference = format!(
+            "{}/{}@{}",
+            mount.image.identity.registry,
+            mount.image.identity.repository,
+            mount.image.identity.digest
+        );
+        if actual_mounts
+            .iter()
+            .find(|candidate| candidate.target == mount.target)
+            .is_none_or(|candidate| candidate.image != canonical_reference)
+        {
+            return Err(deny());
+        }
+        let Some(index) = remaining.iter().position(|expected| {
+            expected.identity == mount.image.identity && expected.target == mount.target
+        }) else {
+            return Err(deny());
+        };
+        remaining.remove(index);
+    }
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err(deny())
+    }
+}
+
 /// Resolve references selected through the OpenShell-owned Pod template.
 /// Kubernetes control-plane mutations of the eventual live Pod are outside the
 /// workspace-user authorization boundary and are not inventoried here.
@@ -175,13 +378,14 @@ pub async fn admit(
     namespace: &str,
     spec: &Value,
     private_secret: &str,
+    image_mount_record: Option<&ImageMountAdmissionRecord>,
 ) -> Result<Identities, Status> {
     policy.validate().map_err(Status::failed_precondition)?;
     if !policy.enabled {
         return Ok(BTreeMap::new());
     }
     let mut identities = BTreeMap::new();
-    for reference in inventory(spec, private_secret)? {
+    for reference in inventory(spec, private_secret, image_mount_record)? {
         let (group, version, plural, cluster) = match reference.kind {
             "PersistentVolumeClaim" => ("", "v1", "persistentvolumeclaims", false),
             "RuntimeClass" => ("node.k8s.io", "v1", "runtimeclasses", true),
@@ -325,6 +529,7 @@ mod tests {
                     "shared",
                     &spec,
                     "private",
+                    None,
                 )
                 .await;
                 assert_eq!(result.is_ok(), allowed, "{result:?}");
@@ -392,6 +597,7 @@ mod tests {
                 "shared",
                 &spec,
                 "private",
+                None,
             )
             .await
             .expect_err("lookup must fail");
@@ -442,6 +648,7 @@ mod tests {
             "shared",
             &spec,
             "private",
+            None,
         )
         .await
         .expect_err("unlabelled RuntimeClass must be denied");
@@ -458,7 +665,7 @@ mod tests {
         let pod = serde_json::json!({"automountServiceAccountToken":false,"runtimeClassName":"r","priorityClassName":"p",
             "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"gateway-db","readOnly":true}}],
             "imagePullSecrets":[{"name":"regcred"}]});
-        let refs = inventory(&pod, "private").unwrap();
+        let refs = inventory(&pod, "private", None).unwrap();
         assert_eq!(refs.len(), 3);
         assert!(
             refs.iter()
@@ -469,16 +676,95 @@ mod tests {
                 .any(|r| r.name == "r" && r.scope == Scope::Shared)
         );
     }
+
+    #[test]
+    fn image_volume_inventory_requires_the_admitted_read_only_mapping() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let reference = format!("registry.example.com/team/tools@{digest}");
+        let record = ImageMountAdmissionRecord {
+            version: 1,
+            workspace: "team-a".into(),
+            mounts: vec![AdmittedImageMount {
+                identity: openshell_core::image_mounts::ImageIdentity {
+                    registry: "registry.example.com".into(),
+                    repository: "team/tools".into(),
+                    digest,
+                },
+                target: "/opt/tools".into(),
+                approval: openshell_core::resource_admission::ImageMountApproval::ExactDigest,
+            }],
+        };
+        let pod = serde_json::json!({
+            "automountServiceAccountToken": false,
+            "volumes": [{
+                "name": "openshell-image-mount-0",
+                "image": {"reference": reference, "pullPolicy": "IfNotPresent"}
+            }],
+            "containers": [{
+                "name": "agent",
+                "volumeMounts": [{
+                    "name": "openshell-image-mount-0",
+                    "mountPath": "/opt/tools",
+                    "readOnly": true
+                }]
+            }]
+        });
+        assert!(validate_image_mount_inventory(&pod, Some(&record)).is_ok());
+        assert!(validate_image_mount_inventory(&pod, None).is_err());
+
+        for (field, value) in [
+            ("readOnly", serde_json::json!(false)),
+            ("mountPath", serde_json::json!("/opt/other")),
+            ("subPath", serde_json::json!("bin")),
+            ("subPathExpr", serde_json::json!("$(SUBPATH)")),
+        ] {
+            let mut mutated = pod.clone();
+            mutated["containers"][0]["volumeMounts"][0][field] = value;
+            assert!(
+                validate_image_mount_inventory(&mutated, Some(&record)).is_err(),
+                "accepted mutated image mount field {field}"
+            );
+        }
+
+        let mut mismatched = pod.clone();
+        mismatched["volumes"][0]["image"]["reference"] =
+            "registry.example.com/team/other@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+        assert!(validate_image_mount_inventory(&mismatched, Some(&record)).is_err());
+
+        let mut multiple_sources = pod.clone();
+        multiple_sources["volumes"][0]["emptyDir"] = serde_json::json!({});
+        assert!(validate_image_mount_inventory(&multiple_sources, Some(&record)).is_err());
+
+        let mut invalid_pull_policy = pod.clone();
+        invalid_pull_policy["volumes"][0]["image"]["pullPolicy"] = serde_json::json!(false);
+        assert!(validate_image_mount_inventory(&invalid_pull_policy, Some(&record)).is_err());
+
+        let mut init_mount = pod.clone();
+        init_mount["initContainers"] = serde_json::json!([{
+            "name":"init",
+            "volumeMounts":[{"name":"openshell-image-mount-0","mountPath":"/tools","readOnly":true}]
+        }]);
+        assert!(validate_image_mount_inventory(&init_mount, Some(&record)).is_err());
+
+        let mut mixed_target = pod;
+        mixed_target["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"name":"legacy", "mountPath":"/opt", "readOnly":true}));
+        assert!(validate_image_mount_inventory(&mixed_target, Some(&record)).is_err());
+    }
+
     #[test]
     fn rejects_unsupported_volume_sources_but_allows_gpu() {
-        for kind in ["hostPath", "csi", "projected", "image", "configMap"] {
-            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private").is_err());
+        for kind in ["hostPath", "csi", "projected", "configMap"] {
+            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private", None).is_err());
         }
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private").is_ok());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private").is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private", None).is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private", None).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private", None).is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","image":{"reference":"registry.example/team/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}), "private", None).is_err());
     }
     #[test]
     fn legacy_and_forbidden_config_records_fail_closed() {
