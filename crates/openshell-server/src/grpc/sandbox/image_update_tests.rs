@@ -6,7 +6,7 @@ use crate::auth::audit::ConnectionSource;
 use crate::grpc::test_support::{authed_request, test_server_state};
 use crate::test_support::{FakeComputeDriver, FakeComputeDriverCall};
 use openshell_core::proto::compute::v1::GetCapabilitiesResponse;
-use openshell_core::proto::datamodel::v1::ObjectMeta;
+use openshell_core::proto::datamodel::v1::{ImageMount, ObjectMeta};
 use openshell_core::proto::sandbox_updates_client::SandboxUpdatesClient;
 use openshell_core::proto::{SandboxCommandUpdate, UpdateSandboxRequest};
 use tonic::Code;
@@ -165,6 +165,10 @@ async fn state() -> (Arc<ServerState>, Arc<FakeComputeDriver>, Sandbox) {
         spec: Some(SandboxSpec {
             template: Some(SandboxTemplate {
                 image: "example/workload:old".into(),
+                image_mounts: vec![ImageMount {
+                    image: format!("registry.example.com/team/tools@sha256:{}", "b".repeat(64)),
+                    target: "/opt/tools".into(),
+                }],
                 ..Default::default()
             }),
             ..Default::default()
@@ -268,6 +272,24 @@ async fn public_image_update_replays_without_reapplying_or_touching_same_name_re
             .unwrap()
             .image,
         req.image.as_ref().unwrap().as_str()
+    );
+    assert_eq!(
+        updated
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .as_ref()
+            .unwrap()
+            .image_mounts,
+        sandbox
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .as_ref()
+            .unwrap()
+            .image_mounts
     );
     assert_eq!(
         updated.spec.as_ref().unwrap().command,
