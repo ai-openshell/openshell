@@ -4547,8 +4547,9 @@ struct MiddlewareRegistryReconciliation<'a> {
 }
 
 /// Build the CONFIG event recorded when a new middleware registry is
-/// installed. Installing it advances the policy engine generation, so the
-/// event records the generation it activated.
+/// installed. It records the policy generation in force afterwards; engines
+/// that advance the generation on a registry swap (OPA) record the generation
+/// the swap activated, and Cedar records its unchanged generation.
 fn middleware_registry_reloaded_event(service_count: usize, active_generation: u64) -> OcsfEvent {
     ConfigStateChangeBuilder::new(ocsf_ctx())
         .severity(SeverityId::Informational)

@@ -189,6 +189,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
         "target.example",
         8443,
         &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
+        7,
     ))
     .unwrap();
     assert_eq!(connect["class_name"], "Network Activity");
@@ -203,6 +204,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
     assert_eq!(connect["actor"]["process"]["pid"], 42);
     assert_eq!(connect["firewall_rule"]["name"], "-");
     assert_eq!(connect["firewall_rule"]["type"], "ssrf");
+    assert_eq!(connect["firewall_rule"]["version"], "7");
     assert_eq!(
         connect["message"],
         "CONNECT blocked: internal address target.example:8443"
@@ -218,6 +220,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
         "/v1/items",
         &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
+        7,
     ))
     .unwrap();
     assert_eq!(forward["class_name"], "HTTP Activity");
@@ -231,6 +234,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
     assert_eq!(forward["http_request"]["http_method"], "POST");
     assert_eq!(forward["firewall_rule"]["name"], "proxy_compatibility");
     assert_eq!(forward["firewall_rule"]["type"], "ssrf");
+    assert_eq!(forward["firewall_rule"]["version"], "7");
     assert_eq!(
         forward["message"],
         "FORWARD blocked: internal IP without allowed_ips for target.example:8080"

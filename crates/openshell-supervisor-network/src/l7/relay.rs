@@ -1728,7 +1728,7 @@ where
                 "l7",
                 reason,
                 None,
-                engine.captured_generation(),
+                Some(engine.captured_generation()),
             );
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
@@ -1970,7 +1970,8 @@ where
             engine_type,
             &reason,
             protocol_summary.as_deref(),
-            engine.captured_generation(),
+            // A hard deny rejects the request before policy evaluation.
+            (!force_deny).then(|| engine.captured_generation()),
         );
 
         if allowed || (config.enforcement == EnforcementMode::Audit && !force_deny) {
@@ -2294,7 +2295,7 @@ fn emit_l7_request_log(
     engine_type: &str,
     reason: &str,
     protocol_summary: Option<&str>,
-    policy_generation: u64,
+    policy_generation: Option<u64>,
 ) {
     let event = build_l7_request_event(
         ctx,
@@ -2304,15 +2305,15 @@ fn emit_l7_request_log(
         engine_type,
         reason,
         protocol_summary,
-        Some(policy_generation),
+        policy_generation,
     );
     egress_emit!(event);
     emit_activity(ctx, decision_str == "deny", "l7_policy");
 }
 
 /// `policy_generation` is the policy engine generation that produced the
-/// decision. Protocol validation rejections that happen before policy
-/// evaluation pass `None`.
+/// decision. Rejections made before policy evaluation, such as protocol
+/// validation and hard-deny parse failures, pass `None`.
 #[allow(clippy::too_many_arguments)]
 fn build_l7_request_event(
     ctx: &L7EvalContext,
@@ -2349,13 +2350,8 @@ fn build_l7_request_event(
         .disposition(disposition_id)
         .severity(severity)
         .http_request(HttpRequest::new(action, ctx.ocsf_url(redacted_target)))
-        .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port));
-    let builder = match policy_generation {
-        Some(generation) => {
-            builder.firewall_rule_at_generation(&ctx.policy_name, engine_type, generation)
-        }
-        None => builder.firewall_rule(&ctx.policy_name, engine_type),
-    };
+        .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
+        .firewall_rule_at_generation(&ctx.policy_name, engine_type, policy_generation);
     builder.message(message).build()
 }
 
@@ -3834,7 +3830,8 @@ where
                 .firewall_rule_at_generation(
                     &ctx.policy_name,
                     "l7-graphql",
-                    engine.captured_generation(),
+                    // A hard deny rejects the request before policy evaluation.
+                    (!force_deny).then(|| engine.captured_generation()),
                 )
                 .message(format!(
                     "GRAPHQL_L7_REQUEST {decision_str} {} {}:{}{} {gql_summary} reason={}",

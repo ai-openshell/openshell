@@ -120,6 +120,17 @@ pub trait PolicyBackend: Send + Sync {
         operation: &mut dyn FnMut(u64),
     ) -> Result<bool>;
     fn configuration_generation_guard(&self) -> Result<PolicyGenerationGuard>;
+    /// The generation decisions report in `firewall_rule.version` while the
+    /// configuration `guard` pins is active. Policy load events record it as
+    /// `active_generation`, so the two join. Call it right after the commit or
+    /// guard check that produced `guard`.
+    ///
+    /// The default suits backends whose configuration guard pins the decision
+    /// generation. A backend whose guard pins a separate counter, such as a
+    /// middleware generation, returns its current decision generation instead.
+    fn decision_generation(&self, guard: &PolicyGenerationGuard) -> u64 {
+        guard.captured_generation()
+    }
     fn binary_identity_required(&self) -> bool;
     fn websocket_assembly_budget(&self) -> WebSocketAssemblyBudget;
     fn policy_dns_eligibility_snapshot(&self) -> Result<PolicyDnsEligibilitySnapshot>;

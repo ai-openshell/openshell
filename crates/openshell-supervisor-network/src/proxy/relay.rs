@@ -407,9 +407,9 @@ pub async fn relay_inspected_http_stream_for_test<C, U>(
     upstream: &mut U,
     configs: Vec<crate::l7::L7EndpointConfig>,
     evaluator: TunnelPolicyEngine,
-    // An inspected tunnel selects middleware from `evaluator`'s snapshot;
-    // kept so fixtures build the engine and the evaluator the same way.
-    middleware_engine: &PolicyEngine,
+    // Supplies the engine label for the stale-relay close event; an inspected
+    // tunnel still selects middleware from `evaluator`'s snapshot.
+    engine: &PolicyEngine,
     request: &L7EvalContext,
 ) -> Result<()>
 where
@@ -425,7 +425,7 @@ where
                 configs,
                 evaluator: Box::new(evaluator),
             },
-            engine: middleware_engine.label(),
+            engine: engine.label(),
         },
     )
     .await
@@ -989,6 +989,8 @@ network_policies:
         let decision = authorized_decision(&engine);
         let guard = prepare_raw_relay(None, &PolicyEngine::from(engine.clone()), &decision)
             .expect("current decision pins");
+        // The stale-relay close event records the guard's captured generation.
+        let pin = guard.clone();
         let request = request_context();
         let (mut client_peer, mut proxy_client) = tokio::io::duplex(64);
         let (mut upstream_peer, mut proxy_upstream) = tokio::io::duplex(64);
@@ -1006,6 +1008,8 @@ network_policies:
         engine
             .reload(POLICY_REGO, CURL_EXAMPLE_AND_OTHER_POLICY)
             .unwrap();
+        let revalidated_generation = engine.current_generation();
+        assert!(revalidated_generation > decision.policy_generation);
         client_peer.write_all(b"ping").await.unwrap();
         let mut received = [0u8; 4];
         tokio::time::timeout(
@@ -1016,6 +1020,9 @@ network_policies:
         .expect("bytes must keep flowing after the reload")
         .unwrap();
         assert_eq!(&received, b"ping");
+        // The unrelated reload re-validated the relay, so a later close
+        // reports that generation: the last one that authorized it.
+        assert_eq!(pin.captured_generation(), revalidated_generation);
 
         // The same relay still closes once its own endpoint is revoked.
         engine.reload(POLICY_REGO, EMPTY_POLICY_DATA).unwrap();

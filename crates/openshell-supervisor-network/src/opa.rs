@@ -1108,10 +1108,9 @@ impl OpaEngine {
         Ok(Some(operation(current_generation)))
     }
 
-    /// Replace the complete middleware service registry and invalidate
-    /// existing tunnels so subsequent requests use the new service set.
-    /// Install a new middleware registry and return the policy generation it
-    /// activated.
+    /// Replace the complete middleware service registry, invalidate existing
+    /// tunnels so subsequent requests use the new service set, and return the
+    /// policy generation the replacement activated.
     pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
         // Generation changes serialize through the engine lock so guarded
         // publication cannot overlap any runtime generation transition.

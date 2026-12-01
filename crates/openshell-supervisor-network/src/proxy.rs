@@ -827,7 +827,6 @@ async fn preauthorize_transparent_open(
         )
     });
     let mut decision = supplied_authorization.decision;
-    let policy_generation = decision.policy_generation;
     if let NetworkAction::Deny { reason } = &decision.action {
         let (denial, status_detail) = supplied_authorization.denial.map_or(
             (TcpOpenDenial::PolicyDenied, "transparent_tcp_policy_denied"),
@@ -849,7 +848,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
-            Some((decision.engine, policy_generation)),
+            Some((decision.engine, decision.policy_generation)),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -920,7 +919,7 @@ async fn preauthorize_transparent_open(
                         &binary_identity,
                         &reason,
                         status_detail,
-                        Some((decision.engine, policy_generation)),
+                        Some((decision.engine, decision.policy_generation)),
                     );
                     let _ =
                         completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
@@ -955,7 +954,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
-                Some((decision.engine, policy_generation)),
+                Some((decision.engine, decision.policy_generation)),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -2587,6 +2586,7 @@ fn build_connect_destination_deny_ocsf_event(
     host: &str,
     port: u16,
     actor: &Process,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let message = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2604,7 +2604,7 @@ fn build_connect_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule("-", "ssrf")
+        .firewall_rule_at_generation("-", "ssrf", policy_generation)
         .message(message)
         .status_detail(&denial.reason)
         .build()
@@ -2620,6 +2620,7 @@ fn build_forward_destination_deny_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let log_detail = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2641,7 +2642,7 @@ fn build_forward_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, "ssrf")
+        .firewall_rule_at_generation(policy, "ssrf", policy_generation)
         .message(format!("FORWARD blocked: {log_detail} for {host}:{port}"))
         .status_detail(&denial.reason)
         .build()
@@ -2665,7 +2666,12 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     egress_emit!(build_connect_destination_deny_ocsf_event(
-        denial, peer_addr, host, port, actor,
+        denial,
+        peer_addr,
+        host,
+        port,
+        actor,
+        decision.policy_generation,
     ));
 
     emit_denial(
@@ -2717,7 +2723,15 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     let event = build_forward_destination_deny_ocsf_event(
-        denial, peer_addr, method, host, port, path, actor, policy,
+        denial,
+        peer_addr,
+        method,
+        host,
+        port,
+        path,
+        actor,
+        policy,
+        decision.policy_generation,
     );
     if let Some(correlation) = correlation {
         correlation.record_rejection(403, HttpOutcome::Denied, None);
@@ -4354,8 +4368,10 @@ fn authorize_egress_intent_inner(
     }
 }
 
-/// `pinned_generation` is the generation the connection was authorized under,
-/// matching the L7 relay's stale-tunnel close event.
+/// `pinned_generation` is the last generation that authorized the connection.
+/// The L7 relay's stale-tunnel close event and the established relay's close
+/// event record the same value: an unrelated reload that re-validated the
+/// connection moves it forward.
 fn emit_l7_tunnel_close_after_policy_change(
     host: &str,
     port: u16,

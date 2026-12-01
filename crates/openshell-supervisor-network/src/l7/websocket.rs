@@ -1472,7 +1472,8 @@ fn inspect_graphql_websocket_message(
                 decision,
                 &reason,
                 Some(&graphql),
-                Some(inspector.engine.captured_generation()),
+                // A parse error rejects the message before policy evaluation.
+                (!force_deny).then(|| inspector.engine.captured_generation()),
             );
             if (!allowed && inspector.enforcement == EnforcementMode::Enforce) || force_deny {
                 return Err(terminate(
@@ -2087,13 +2088,8 @@ fn emit_websocket_l7_event(
         .disposition(disposition_id)
         .severity(severity)
         .status(StatusId::Success)
-        .dst_endpoint(Endpoint::from_domain(host, port));
-    let builder = match policy_generation {
-        Some(generation) => {
-            builder.firewall_rule_at_generation(policy_name, "l7-websocket", generation)
-        }
-        None => builder.firewall_rule(policy_name, "l7-websocket"),
-    };
+        .dst_endpoint(Endpoint::from_domain(host, port))
+        .firewall_rule_at_generation(policy_name, "l7-websocket", policy_generation);
     let event = builder
         .message(format!(
             "WEBSOCKET_L7_REQUEST {decision} {} {host}:{port}{}{} reason={reason}",
