@@ -1238,7 +1238,7 @@ pub(super) async fn handle_create_sandbox_template(
     let spec = sandbox_spec_from_user_workload_template(&resolved)?;
     state
         .compute
-        .validate_sandbox_template_support(spec.template.as_ref())?;
+        .validate_sandbox_template_support(spec.template.as_ref(), &workspace)?;
 
     let labels_map = resolved.object_labels();
     let labels_json = if labels_map.as_ref().is_none_or(HashMap::is_empty) {
@@ -9363,12 +9363,14 @@ mod tests {
             .expect("pre-image-mount stored workload should still decode");
         let legacy_converted = sandbox_spec_from_stored_workload_template(&legacy_decoded)
             .expect("stored legacy workload should convert");
-        assert!(legacy_converted
-            .template
-            .as_ref()
-            .unwrap()
-            .image_mounts
-            .is_empty());
+        assert!(
+            legacy_converted
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts
+                .is_empty()
+        );
     }
 
     fn assert_proto_fields_classified(

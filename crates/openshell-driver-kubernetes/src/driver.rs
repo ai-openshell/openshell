@@ -2095,7 +2095,10 @@ impl KubernetesComputeDriver {
         kubernetes_driver_config_for_spec(sandbox.spec.as_ref())
     }
 
-    fn validate_first_class_image_mounts(sandbox: &Sandbox) -> Result<(), tonic::Status> {
+    fn validate_first_class_image_mounts(
+        sandbox: &Sandbox,
+        admission: &openshell_core::resource_admission::ResourceAdmissionConfig,
+    ) -> Result<(), tonic::Status> {
         let Some(template) = sandbox
             .spec
             .as_ref()
@@ -2116,13 +2119,14 @@ impl KubernetesComputeDriver {
             .iter()
             .map(|mount| mount.mount_path.as_str())
             .collect::<Vec<_>>();
-        openshell_core::image_mounts::validate_image_mounts_with_context(
+        let mounts = openshell_core::image_mounts::validate_image_mounts_with_context(
             &template.image_mounts,
             Some(WORKSPACE_MOUNT_PATH),
             KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
             &existing_mount_targets,
         )
         .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+        admission.admit_image_mounts(&sandbox.workspace, &mounts)?;
         Ok(())
     }
 
@@ -2307,7 +2311,7 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
-        Self::validate_first_class_image_mounts(sandbox)?;
+        Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)?;
         if sandbox
             .spec
             .as_ref()
@@ -2687,7 +2691,8 @@ impl KubernetesComputeDriver {
         &self,
         sandbox: &Sandbox,
     ) -> Result<String, KubernetesDriverError> {
-        Self::validate_first_class_image_mounts(sandbox).map_err(admission_error)?;
+        Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)
+            .map_err(admission_error)?;
         if sandbox
             .spec
             .as_ref()
@@ -13559,8 +13564,11 @@ mod tests {
 
     #[tokio::test]
     async fn validate_and_create_reject_first_class_image_mounts_until_supported() {
-        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
+        let mut config = KubernetesComputeConfig::default();
+        config.resource_admission.enabled = false;
+        let driver = KubernetesComputeDriver::new_for_test(config);
         let sandbox = Sandbox {
+            workspace: "default".into(),
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
@@ -13644,13 +13652,20 @@ mod tests {
             }))),
             ..SandboxTemplate::default()
         };
-        let error = KubernetesComputeDriver::validate_first_class_image_mounts(&Sandbox {
-            spec: Some(SandboxSpec {
-                template: Some(template),
-                ..SandboxSpec::default()
-            }),
-            ..Sandbox::default()
-        })
+        let error = KubernetesComputeDriver::validate_first_class_image_mounts(
+            &Sandbox {
+                workspace: "team-a".into(),
+                spec: Some(SandboxSpec {
+                    template: Some(template),
+                    ..SandboxSpec::default()
+                }),
+                ..Sandbox::default()
+            },
+            &openshell_core::resource_admission::ResourceAdmissionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        )
         .expect_err("image mounts must not overlap configured PVC mounts");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(
@@ -13658,6 +13673,32 @@ mod tests {
                 .message()
                 .contains("existing mount target '/opt/legacy'")
         );
+    }
+
+    #[test]
+    fn first_class_image_mounts_require_operator_admission() {
+        let error = KubernetesComputeDriver::validate_first_class_image_mounts(
+            &Sandbox {
+                workspace: "team-a".into(),
+                spec: Some(SandboxSpec {
+                    template: Some(SandboxTemplate {
+                        image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                            image: format!(
+                                "registry.example.com/team/harness@sha256:{}",
+                                "a".repeat(64)
+                            ),
+                            target: "/opt/tools".into(),
+                        }],
+                        ..SandboxTemplate::default()
+                    }),
+                    ..SandboxSpec::default()
+                }),
+                ..Sandbox::default()
+            },
+            &openshell_core::resource_admission::ResourceAdmissionConfig::default(),
+        )
+        .expect_err("image mounts without an operator allow rule must be denied");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
 
     fn template_with_pod_annotations(keys: &[&str]) -> SandboxTemplate {

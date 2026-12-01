@@ -7,6 +7,8 @@ use std::net::Ipv6Addr;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
+
 use crate::driver_mounts;
 use crate::proto::datamodel::v1::ImageMount;
 
@@ -17,7 +19,7 @@ pub const MAX_IMAGE_MOUNT_TARGET_BYTES: usize = 4096;
 const IMAGE_MOUNT_PROTECTED_PATHS: &[&str] = &["/.openshell", "/run"];
 
 /// Canonical repository and digest identity, independent of an optional tag.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ImageIdentity {
     /// Lowercase DNS host or canonical bracketed IPv6 address, with a canonical
     /// decimal port when one was supplied.
@@ -26,6 +28,40 @@ pub struct ImageIdentity {
     pub repository: String,
     /// Lowercase `sha256:<hex>` digest.
     pub digest: String,
+}
+
+/// Canonical registry/repository identity without a selected digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRepositoryIdentity {
+    pub registry: String,
+    pub repository: String,
+}
+
+/// Parse and normalize an operator-configured registry/repository pair.
+///
+/// This uses the same reference grammar and registry normalization as sandbox
+/// image mounts. Repository rules therefore compare parsed components rather
+/// than pullspec prefixes.
+pub fn parse_image_repository(
+    registry: &str,
+    repository: &str,
+) -> Result<ImageRepositoryIdentity, String> {
+    if registry.contains('/')
+        || registry.contains('@')
+        || repository.starts_with('/')
+        || repository.contains('@')
+    {
+        return Err("registry and repository must be separate OCI identity components".into());
+    }
+    let reference = format!("{registry}/{repository}@sha256:{}", "0".repeat(64));
+    let parsed = parse_image_mount_reference(&reference)?;
+    if parsed.tag.is_some() {
+        return Err("repository must not include a tag".into());
+    }
+    Ok(ImageRepositoryIdentity {
+        registry: parsed.identity.registry,
+        repository: parsed.identity.repository,
+    })
 }
 
 /// Parsed image reference retained for later admission and rendering stages.
@@ -361,6 +397,28 @@ mod tests {
             }
         );
         assert_eq!(parsed[0].target, "/opt/tools");
+    }
+
+    #[test]
+    fn parses_repository_rules_with_the_mount_identity_normalization() {
+        assert_eq!(
+            parse_image_repository("Registry.Example.COM:05000", "team/harness").unwrap(),
+            ImageRepositoryIdentity {
+                registry: "registry.example.com:5000".into(),
+                repository: "team/harness".into(),
+            }
+        );
+        for (registry, repository) in [
+            ("registry.example.com/team", "harness"),
+            ("registry.example.com", "team/harness:tag"),
+            ("registry.example.com", "team/*"),
+            ("https://registry.example.com", "team/harness"),
+        ] {
+            assert!(
+                parse_image_repository(registry, repository).is_err(),
+                "{registry}/{repository}"
+            );
+        }
     }
 
     #[test]
