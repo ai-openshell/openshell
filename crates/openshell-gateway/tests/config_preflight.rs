@@ -13,6 +13,7 @@ struct Fixture {
     root: tempfile::TempDir,
     tools: PathBuf,
     config: PathBuf,
+    gateway: PathBuf,
 }
 
 impl Fixture {
@@ -25,6 +26,7 @@ impl Fixture {
             root,
             tools,
             config,
+            gateway: PathBuf::from(env!("CARGO_BIN_EXE_openshell-gateway")),
         };
         fixture.write_config(Some("vm"));
         // The driver's own `preflight` validates its table; it contacts no
@@ -70,7 +72,7 @@ impl Fixture {
     }
 
     fn command(&self, replay: &[&str]) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell-gateway"));
+        let mut command = tokio::process::Command::new(&self.gateway);
         command
             .env_clear()
             .env("HOME", self.root.path())
@@ -311,6 +313,16 @@ impl Fixture {
         )).expect("gateway configuration");
     }
 
+    /// Run a private copy of the gateway so a driver binary built beside the
+    /// real one in a workspace build is not found as its sibling.
+    fn isolate_gateway(&mut self) {
+        let dir = self.root.path().join("gateway-bin");
+        fs::create_dir(&dir).expect("gateway directory");
+        let copy = dir.join("openshell-gateway");
+        fs::copy(&self.gateway, &copy).expect("copy gateway");
+        self.gateway = copy;
+    }
+
     fn driver_script(&self, name: &str, accept_table: bool) {
         let verdict = if accept_table {
             "test \"$1\" = preflight"
@@ -326,7 +338,8 @@ impl Fixture {
 
 #[tokio::test]
 async fn uninstalled_auto_detect_driver_is_skipped_without_selection() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
     fixture.write_docker_podman_config(None);
     fixture.driver_script("docker", true);
     let output = fixture.run(&[]).await;
@@ -340,7 +353,8 @@ async fn uninstalled_auto_detect_driver_is_skipped_without_selection() {
 
 #[tokio::test]
 async fn explicitly_selected_uninstalled_driver_fails() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
     fixture.write_docker_podman_config(Some("podman"));
     fixture.driver_script("docker", true);
     let output = fixture.run(&[]).await;
