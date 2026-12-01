@@ -403,13 +403,16 @@ replica can serve a lifecycle RPC. A restart claims the CR, marking it
 `Preparing`, before it creates the supervisor Pod. The claim succeeds only if
 the CR is stopped and no other transition is in progress, and reconciliation
 respects it until the bootstrap grace period expires, then reaps it: a stale
-restart is suspended and a stale create is deleted. Each later create or restart
-write to the CR checks that its claim still holds; if another replica started a
-transition such as a suspension, the request fails. A failed create deletes its
-CR. A failed restart that lost its claim leaves the CR to the other transition
-and deletes only the supervisor Pod it created. Before it deletes the supervisor
-Pod of a stopped sandbox, reconciliation reads the CR again and skips the
-deletion if the CR changed after its refresh.
+restart is suspended and a stale create is deleted. Every create or restart
+write to the CR is a compare-and-swap against the request's claim (CR UID,
+operation, and generation), and supervisor Pods are deleted by UID. If another
+replica started a transition such as a suspension, the request fails. A failed
+create deletes its CR. A failed restart that lost its claim leaves the CR to the
+other transition and deletes only the supervisor Pod it created. Stop and
+suspend writes don't check a claim yet
+([#6110](https://github.com/ai-openshell/openshell/issues/6110)). Before it
+deletes the supervisor Pod of a stopped sandbox, reconciliation reads the CR
+again and skips the deletion if the CR changed after its refresh.
 
 ## GPU Support
 
