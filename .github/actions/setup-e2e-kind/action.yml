@@ -38,8 +38,6 @@ runs:
       with:
         version: ${{ inputs.mise-version }}
 
-    - uses: ./.github/actions/setup-agent-sandbox-manifests
-
     - name: Log in to GHCR
       shell: bash
       env:

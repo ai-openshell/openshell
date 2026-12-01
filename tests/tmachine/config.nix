@@ -50,10 +50,7 @@ let
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
-    agent_sandbox_manifest = "${pkgs.fetchurl {
-      url = "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.0/manifest.yaml";
-      sha256 = "ccfe3649de8b33f0ee0ec635e2c7b40e1c468ad9fde6aac7c7379501327d9c4c";
-    }}";
+    agent_sandbox_version = "0.5.0";
     openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
     openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "../../artifacts/images/openshell-gateway-tmachine.tar";

@@ -67,9 +67,9 @@ jobs:
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --no-run
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/testkit/Cargo.toml --no-run
 
-  # Restored by the Kubernetes, Podman, and VM E2E jobs through setup-mise and
-  # setup-agent-sandbox-manifests, so PRs that don't change mise.lock or the
-  # pinned manifests don't download them from GitHub.
+  # Restored by the Kubernetes, Podman, and VM E2E jobs through setup-mise, so
+  # PRs that don't change mise.toml or mise.lock don't download the tools from
+  # GitHub.
   e2e-tools:
     name: E2E tools cache (Linux X64)
     runs-on: ubuntu-24.04
@@ -80,10 +80,6 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-mise
-
-      - uses: ./.github/actions/setup-agent-sandbox-manifests
-        with:
-          save: "true"
 
   # Restored by build-e2e-bundles in branch-e2e.yml.
   e2e-bundles:

@@ -32,8 +32,7 @@ When the named cluster already exists, the task starts any stopped containers an
 same-named kubeconfig entries so a recreated load balancer's current API port takes effect.
 Also applies the upstream agent-sandbox CRDs/controller (pinned via `AGENT_SANDBOX_VERSION`
 in `tasks/scripts/helm-k3s-local.sh`, fetched from `github.com/kubernetes-sigs/agent-sandbox`
-releases, checked against the checksums pinned in `e2e/support/install-agent-sandbox.sh`, and
-kept in `~/.cache/openshell/agent-sandbox`), enables its OTLP tracing on v0.5 and later, installs an OTLP trace
+releases), enables its OTLP tracing on v0.5 and later, installs an OTLP trace
 collector and UI in the `observability` namespace,
 and preloads the default sandbox image into k3d so the first sandbox create
 does not wait on a large registry pull. Traefik is disabled at cluster creation time.
