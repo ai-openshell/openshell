@@ -43,8 +43,8 @@ Finally, the factory is OpenShell relying on its own primary function of providi
 
 The factory turns issues and PRs into acceptable code. Its goals:
 
-1. Protect the project from bad code.
-2. Enable high-velocity software and feature development.
+1. Enable high-velocity software and feature development.
+2. Protect the project from bad code.
 3. Don't spend time or tokens on low-value work.
 4. Keep the codebase efficient and healthy.
 
