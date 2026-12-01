@@ -59,6 +59,17 @@ pub fn endpoint_policy_value(
             .map_or_else(|| format!("unknown({})", e.tls), str::to_owned)
             .into();
     }
+    if !e.allowed_transports.is_empty() {
+        let labels: Vec<_> = e
+            .allowed_transports
+            .iter()
+            .map(|value| {
+                openshell_core::policy_l7::network_transport_to_str(*value)
+                    .map_or_else(|| format!("unknown({value})"), str::to_owned)
+            })
+            .collect();
+        ep["allowed_transports"] = labels.into();
+    }
     if e.enforcement != 0 {
         ep["enforcement"] =
             openshell_core::policy_l7::network_enforcement_mode_to_str(e.enforcement)

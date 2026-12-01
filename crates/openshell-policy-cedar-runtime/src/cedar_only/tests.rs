@@ -1844,6 +1844,33 @@ fn ctx_for(host: &str) -> L7EvalContext {
 }
 
 #[test]
+fn credentialed_cedar_path_sets_tls_default_for_its_authority() {
+    use openshell_core::policy_l7::AllowedTransports;
+
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 8443;
+    let cedar = PATHS_POLICY.replace(":443", ":8443");
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(&cedar, vec![provider]))
+        .expect("policy loads");
+    let configs = engine
+        .credential_guards("api.example.com", 8443)
+        .expect("configs build");
+
+    assert_eq!(configs.len(), 3);
+    assert!(configs.iter().all(|config| {
+        config.allowed_transports_for_port(8443).unwrap() == Some(AllowedTransports::Tls)
+    }));
+    assert_eq!(
+        configs
+            .iter()
+            .filter(|config| config.is_credentialed())
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn provider_endpoints_take_the_inspection_of_their_path() {
     let mut ws = credentialed_endpoint();
     ws.path = "/ws".to_string();

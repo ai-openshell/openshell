@@ -1125,3 +1125,7 @@ endpoint_has_extended_config(ep) if {
 endpoint_has_extended_config(ep) if {
 	ep.tls
 }
+
+endpoint_has_extended_config(ep) if {
+	count(object.get(ep, "allowed_transports", [])) > 0
+}

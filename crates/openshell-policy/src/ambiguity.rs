@@ -3,6 +3,7 @@
 
 //! Validation for endpoint selectors whose policy-derived behavior conflicts.
 
+use openshell_core::policy_l7::endpoint_allowed_transports;
 use openshell_core::proto::{
     NetworkEndpoint, NetworkEnforcementMode, NetworkTlsMode, SandboxPolicy,
 };
@@ -91,6 +92,21 @@ pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguit
             }
 
             let mut conflicts = connection_conflicts(left.endpoint, right.endpoint);
+            // Transport is fixed before the request path is known. A bare L4
+            // grant contributes no HTTP settings when an inspected rule matches.
+            for &port in &overlapping_ports {
+                if let (Some(a), Some(b)) = (
+                    endpoint_allowed_transports(left.endpoint, port),
+                    endpoint_allowed_transports(right.endpoint, port),
+                ) {
+                    push_conflict(
+                        &mut conflicts,
+                        &format!("allowed_transports on port {port}"),
+                        &a,
+                        &b,
+                    );
+                }
+            }
             if endpoint_contributes_request_pipeline_metadata(left.endpoint)
                 && endpoint_contributes_request_pipeline_metadata(right.endpoint)
                 && path_patterns_overlap(&left.endpoint.path, &right.endpoint.path)
@@ -772,6 +788,26 @@ mod tests {
         let mut left = endpoint("api.example.com", 443);
         left.tls = NetworkTlsMode::Skip as i32;
         let right = endpoint("api.example.com", 8443);
+        assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
+    }
+
+    #[test]
+    fn transport_conflicts_compare_effective_sets_per_shared_port_before_path_matching() {
+        use openshell_core::proto::NetworkTransport::{Plaintext, Tls};
+        let mut left = endpoint("*.example.com", 0);
+        left.ports = vec![443, 8443];
+        left.protocol = "rest".into();
+        left.path = "/read/**".into();
+        let mut right = endpoint("api.example.com", 443);
+        right.protocol = "rest".into();
+        right.path = "/write/**".into();
+        right.allowed_transports = vec![Tls as i32];
+        assert!(find_endpoint_ambiguities(&policy_with(left.clone(), right.clone())).is_empty());
+        right.port = 8443;
+        let conflicts = find_endpoint_ambiguities(&policy_with(left.clone(), right.clone()));
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].conflicts[0].contains("allowed_transports on port 8443"));
+        right.allowed_transports.push(Plaintext as i32);
         assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
     }
 

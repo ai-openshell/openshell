@@ -293,6 +293,7 @@ endpoints:
   - host: {TEST_HOST}
     port: {port}
     protocol: rest
+    allowed_transports: [plaintext]
     access: full
 binaries:
   - path: /usr/bin/python*
@@ -307,7 +308,7 @@ fn policy(ports: &[u16]) -> NamedTempFile {
     let endpoints = ports.iter().fold(String::new(), |mut endpoints, port| {
         let _ = write!(
             endpoints,
-            "      - host: {TEST_HOST}\n        port: {port}\n        protocol: rest\n        access: full\n"
+            "      - host: {TEST_HOST}\n        port: {port}\n        protocol: rest\n        allowed_transports: [plaintext]\n        access: full\n"
         );
         endpoints
     });

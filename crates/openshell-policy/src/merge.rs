@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use openshell_core::policy_l7::{AllowedTransports, endpoint_allowed_transports};
 use openshell_core::proto::{
     L7Allow, L7DenyRule, L7Rule, NetworkAccessPreset, NetworkBinary, NetworkEndpoint,
-    NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode, SandboxPolicy,
+    NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode, NetworkTransport, SandboxPolicy,
 };
 
 use crate::{
@@ -39,7 +40,10 @@ pub fn canonicalize_advisor_add_rule(
 
     let incoming_endpoint = &incoming_rule.endpoints[0];
     let incoming_ports = canonical_ports(incoming_endpoint);
-    if incoming_endpoint.host.trim().is_empty() || incoming_ports.len() != 1 {
+    if incoming_endpoint.host.trim().is_empty()
+        || incoming_ports.len() != 1
+        || !incoming_endpoint.allowed_transports.is_empty()
+    {
         return Ok((requested_rule_name.to_string(), incoming_rule.clone()));
     }
     let port = incoming_ports[0];
@@ -53,18 +57,19 @@ pub fn canonicalize_advisor_add_rule(
         })
         .cloned()
         .map(|mut endpoint| {
-            // Provenance does not change the endpoint contract. The gateway
-            // derives credential markers and token owners; the advisor marker
-            // records where a persisted endpoint came from.
-            endpoint.provider_credentialed = false;
-            endpoint.advisor_proposed = false;
-            endpoint.token_grant_owner.clear();
-            // A denial observes one binary-to-port authorization. Preserve the
-            // existing inspection contract, but never copy sibling ports from
-            // a multi-port endpoint into the proposal.
+            let transports = endpoint_allowed_transports(&endpoint, port);
+            // A denial observes one binary-to-port authorization. Never copy
+            // sibling ports from a multi-port endpoint into the proposal.
             endpoint.port = port;
             endpoint.ports = vec![port];
-            normalize_endpoint(&mut endpoint);
+            normalize_advisor_contract(&mut endpoint);
+            // Preserve the credential-derived TLS default if removing the
+            // provider provenance would broaden the mirrored authorization.
+            if transports == Some(AllowedTransports::Tls)
+                && endpoint_allowed_transports(&endpoint, port) != transports
+            {
+                endpoint.allowed_transports = vec![NetworkTransport::Tls as i32];
+            }
             endpoint
         })
         .collect::<Vec<_>>();
@@ -92,10 +97,7 @@ pub fn canonicalize_advisor_add_rule(
         .filter_map(|(name, rule)| {
             (rule.endpoints.iter().any(|endpoint| {
                 let mut normalized = endpoint.clone();
-                normalized.provider_credentialed = false;
-                normalized.advisor_proposed = false;
-                normalized.token_grant_owner.clear();
-                normalize_endpoint(&mut normalized);
+                normalize_advisor_contract(&mut normalized);
                 normalized == contract
             }) && incoming_rule
                 .binaries
@@ -114,10 +116,7 @@ pub fn canonicalize_advisor_add_rule(
                 .iter()
                 .find(|endpoint| {
                     let mut normalized = (*endpoint).clone();
-                    normalized.provider_credentialed = false;
-                    normalized.advisor_proposed = false;
-                    normalized.token_grant_owner.clear();
-                    normalize_endpoint(&mut normalized);
+                    normalize_advisor_contract(&mut normalized);
                     normalized == contract
                 })
         {
@@ -142,6 +141,14 @@ pub fn canonicalize_advisor_add_rule(
     canonical.name.clone_from(&target_name);
     canonical.endpoints = vec![contract];
     Ok((target_name, canonical))
+}
+
+fn normalize_advisor_contract(endpoint: &mut NetworkEndpoint) {
+    endpoint.provider_credentialed = false;
+    endpoint.advisor_proposed = false;
+    endpoint.token_grant_owner.clear();
+    normalize_endpoint(endpoint);
+    endpoint.allowed_transports.sort_unstable();
 }
 
 /// Binary authorization affected by an incremental L7 rule append.
@@ -407,6 +414,12 @@ pub enum PolicyMergeError {
         /// Rendered effective contract the operation asked for.
         incoming: String,
     },
+    /// Folding would change an existing or incoming transport contract.
+    TransportContractConflict {
+        operation_index: usize,
+        host: String,
+        port: u32,
+    },
     /// Newly added binary scope would inherit an existing endpoint
     /// authorization that the incoming rule did not declare.
     NewBinaryWouldInheritAuthorization {
@@ -549,6 +562,14 @@ impl std::fmt::Display for PolicyMergeError {
             } => write!(
                 f,
                 "merge operation {operation_index} cannot combine MCP contracts at {host}:{port}: existing {existing}, incoming {incoming}"
+            ),
+            Self::TransportContractConflict {
+                operation_index,
+                host,
+                port,
+            } => write!(
+                f,
+                "merge operation {operation_index} cannot combine allowed_transports at {host}:{port} without changing an endpoint transport contract"
             ),
             Self::NewBinaryWouldInheritAuthorization {
                 operation_index,
@@ -837,6 +858,11 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
         return false;
     }
     if proposed.tls != NetworkTlsMode::Unspecified as i32 && loaded.tls != proposed.tls {
+        return false;
+    }
+    if !proposed.allowed_transports.is_empty()
+        && !transport_lists_match(&loaded.allowed_transports, &proposed.allowed_transports)
+    {
         return false;
     }
     if proposed.enforcement != NetworkEnforcementMode::Unspecified as i32
@@ -1459,10 +1485,10 @@ fn is_authorization_inheritance_conflict(error: &PolicyMergeError) -> bool {
         | PolicyMergeError::ExistingBinariesWouldInheritAuthorization { .. }
         | PolicyMergeError::UndeclaredPortWouldChange { .. } => true,
 
-        // Separating the rules does not help. The supervisor establishes one MCP
-        // inspection contract per host and port rather than per rule, so two
-        // contracts stay ambiguous however they are split.
+        // Splitting rules can leave a shared host and port with conflicting
+        // inspection or transport contracts.
         PolicyMergeError::McpContractConflict { .. }
+        | PolicyMergeError::TransportContractConflict { .. }
         | PolicyMergeError::ConflictingInspectionContracts { .. } => false,
 
         // Reports an unsupported or missing state in the policy the fold
@@ -1579,13 +1605,28 @@ fn merge_endpoint(
     let existing_ports = canonical_ports(existing);
     let incoming_ports = canonical_ports(incoming);
     let port = existing_ports
-        .into_iter()
+        .iter()
+        .copied()
         .find(|port| incoming_ports.contains(port))
         .or_else(|| incoming_ports.first().copied())
         .unwrap_or(0);
 
     let promotes_l4_to_mcp = promotes_l4_endpoint_to_mcp(existing, incoming);
     ensure_mcp_contract_compatible(existing, incoming, operation_index, &host, port)?;
+    if let Some(conflict_port) =
+        transport_conflict_port(existing, incoming, &existing_ports, &incoming_ports, port)
+    {
+        return Err(PolicyMergeError::TransportContractConflict {
+            operation_index,
+            host,
+            port: conflict_port,
+        });
+    }
+    if existing.allowed_transports.is_empty() {
+        existing
+            .allowed_transports
+            .clone_from(&incoming.allowed_transports);
+    }
 
     if existing.host.is_empty() {
         existing.host.clone_from(&incoming.host);
@@ -1679,6 +1720,48 @@ fn merge_endpoint(
     existing.advisor_proposed &= incoming.advisor_proposed;
     normalize_endpoint(existing);
     Ok(())
+}
+
+fn transport_lists_match(left: &[i32], right: &[i32]) -> bool {
+    left.len() == right.len() && contains_all(left, right) && contains_all(right, left)
+}
+
+fn transport_conflict_port(
+    existing: &NetworkEndpoint,
+    incoming: &NetworkEndpoint,
+    existing_ports: &[u32],
+    incoming_ports: &[u32],
+    overlapping_port: u32,
+) -> Option<u32> {
+    match (
+        existing.allowed_transports.is_empty(),
+        incoming.allowed_transports.is_empty(),
+    ) {
+        (true, true) => None,
+        (false, false) => {
+            (!transport_lists_match(&existing.allowed_transports, &incoming.allowed_transports))
+                .then_some(overlapping_port)
+        }
+        // Taking on an explicit allowlist cannot change the transport on any
+        // existing port, even a sibling port the incoming rule did not name.
+        (true, false) => existing_ports.iter().copied().find(|&port| {
+            endpoint_allowed_transports(existing, port)
+                != endpoint_allowed_transports(incoming, port)
+        }),
+        // The existing allowlist is retained. On newly added ports, it must
+        // agree with any transport default selected by the incoming rule.
+        (false, true) => {
+            if incoming.tls == NetworkTlsMode::Skip as i32 {
+                return Some(overlapping_port);
+            }
+            incoming_ports.iter().copied().find(|&port| {
+                !existing_ports.contains(&port)
+                    && endpoint_allowed_transports(incoming, port).is_some_and(|transports| {
+                        endpoint_allowed_transports(existing, port) != Some(transports)
+                    })
+            })
+        }
+    }
 }
 
 fn ensure_mcp_contract_compatible(
@@ -1874,7 +1957,8 @@ fn operation_declares(
 /// judged against.
 ///
 /// A carry-over field is one the merge never widens: it either retains the
-/// existing value (`protocol`, `tls`, `enforcement`, `access`) or ignores the
+/// existing value (`protocol`, `tls`, `allowed_transports`, `enforcement`,
+/// `access`) or ignores the
 /// incoming value entirely (the signing and GraphQL fields). Either way the new
 /// binary receives whatever the endpoint already carried, and the operation
 /// cannot change it, so a declaration that leaves the field unset expresses no
@@ -1902,6 +1986,11 @@ fn adopt_unset_retained_fields(
     }
     if adopted.tls == NetworkTlsMode::Unspecified as i32 {
         adopted.tls = merged.tls;
+    }
+    if adopted.allowed_transports.is_empty() {
+        adopted
+            .allowed_transports
+            .clone_from(&merged.allowed_transports);
     }
     if adopted.enforcement == NetworkEnforcementMode::Unspecified as i32 {
         adopted.enforcement = merged.enforcement;
@@ -2420,7 +2509,7 @@ mod tests {
         proto::{
             L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkAccessPreset,
             NetworkBinary, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule,
-            NetworkTlsMode, SandboxPolicy,
+            NetworkTlsMode, NetworkTransport, SandboxPolicy,
         },
     };
 
@@ -2647,7 +2736,7 @@ mod tests {
     #[test]
     fn canonicalize_advisor_mirrors_provider_contract_into_sandbox_overlay() {
         let base = SandboxPolicy::default();
-        let mut provider_endpoint = endpoint("api.example.com", 443);
+        let mut provider_endpoint = endpoint("api.example.com", 8443);
         provider_endpoint.protocol = "rest".to_string();
         provider_endpoint.enforcement = NetworkEnforcementMode::Enforce as i32;
         provider_endpoint.access = NetworkAccessPreset::ReadOnly as i32;
@@ -2666,7 +2755,7 @@ mod tests {
             name: "advisor_example".to_string(),
             endpoints: vec![NetworkEndpoint {
                 host: "api.example.com".to_string(),
-                port: 443,
+                port: 8443,
                 advisor_proposed: true,
                 ..Default::default()
             }],
@@ -2683,6 +2772,10 @@ mod tests {
             NetworkAccessPreset::ReadOnly as i32
         );
         assert!(!canonical.endpoints[0].provider_credentialed);
+        assert_eq!(
+            canonical.endpoints[0].allowed_transports,
+            [NetworkTransport::Tls as i32]
+        );
         assert!(canonical.endpoints[0].advisor_proposed);
         assert!(canonical.endpoints[0].token_grant_owner.is_empty());
         assert_eq!(
@@ -2879,6 +2972,90 @@ mod tests {
         let mut policy = restrictive_default_policy();
         policy.network_policies.insert(rule_name.to_string(), rule);
         policy
+    }
+
+    fn transport_rule(ports: &[u32], transports: &[NetworkTransport]) -> NetworkPolicyRule {
+        rule_with_authorizations(
+            "api",
+            vec![NetworkEndpoint {
+                ports: ports.to_vec(),
+                protocol: "rest".to_owned(),
+                access: NetworkAccessPreset::Full as i32,
+                allowed_transports: transports
+                    .iter()
+                    .map(|transport| *transport as i32)
+                    .collect(),
+                ..endpoint("api.example.com", ports[0])
+            }],
+            &["/usr/bin/client"],
+        )
+    }
+
+    #[test]
+    fn merge_keeps_explicit_transport_sets_and_coverage() {
+        let tls = NetworkTransport::Tls;
+        let plaintext = NetworkTransport::Plaintext;
+        let default_tls = policy_with_rule("api", transport_rule(&[443], &[]));
+        let explicit_tls = transport_rule(&[443], &[tls]);
+        assert!(!policy_covers_rule(&default_tls, &explicit_tls));
+        let adopted = merge_policy(
+            default_tls,
+            &[PolicyMergeOp::AddRule {
+                rule_name: "api".to_owned(),
+                rule: explicit_tls.clone(),
+            }],
+        )
+        .expect("the explicit TLS list preserves the existing port's behavior");
+        assert!(policy_covers_rule(&adopted.policy, &explicit_tls));
+
+        let loaded = policy_with_rule("api", transport_rule(&[8443], &[tls, plaintext]));
+        let reversed = transport_rule(&[8443], &[plaintext, tls]);
+        assert!(policy_covers_rule(&loaded, &reversed));
+        let merged = merge_policy(
+            loaded,
+            &[PolicyMergeOp::AddRule {
+                rule_name: "api".to_owned(),
+                rule: reversed,
+            }],
+        )
+        .expect("transport list order does not change authorization");
+        assert!(!merged.changed);
+    }
+
+    #[test]
+    fn merge_rejects_transport_changes_across_overlapping_ports() {
+        let tls = NetworkTransport::Tls;
+        let plaintext = NetworkTransport::Plaintext;
+        for (loaded, incoming, conflict_port) in [
+            (
+                transport_rule(&[443], &[tls]),
+                transport_rule(&[443], &[plaintext]),
+                443,
+            ),
+            (
+                transport_rule(&[443, 8443], &[]),
+                transport_rule(&[443], &[tls]),
+                8443,
+            ),
+            (
+                transport_rule(&[8443], &[tls, plaintext]),
+                transport_rule(&[443, 8443], &[]),
+                443,
+            ),
+        ] {
+            let result = merge_policy(
+                policy_with_rule("api", loaded),
+                &[PolicyMergeOp::AddRule {
+                    rule_name: "api".to_owned(),
+                    rule: incoming,
+                }],
+            );
+            assert!(
+                matches!(result, Err(PolicyMergeError::TransportContractConflict { port, .. })
+                    if port == conflict_port),
+                "{result:?}"
+            );
+        }
     }
 
     fn mcp_endpoint_with_versions(versions: &[&str]) -> NetworkEndpoint {

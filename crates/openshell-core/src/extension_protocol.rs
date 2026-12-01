@@ -15,6 +15,17 @@ pub const PROTOCOL_MINOR: u32 = 0;
 /// Policy format implemented by a peer's registered Cedar backend.
 pub const POLICY_CEDAR_V1: &str = "openshell.policy.cedar.v1";
 
+/// Peer enforces endpoint transport allowlists and transport defaults.
+pub const POLICY_ENDPOINT_TRANSPORTS_V1: &str = "openshell.policy.endpoint-transports.v1";
+
+/// Policy capabilities advertised by a supervisor build.
+#[must_use]
+pub fn policy_capabilities(cedar: bool) -> Vec<String> {
+    let mut capabilities = capabilities_if(POLICY_CEDAR_V1, cedar);
+    capabilities.push(POLICY_ENDPOINT_TRANSPORTS_V1.to_string());
+    capabilities
+}
+
 /// Whether a peer advertises the required versioned capability.
 #[must_use]
 pub fn has_capability(capabilities: &[String], required: &str) -> bool {

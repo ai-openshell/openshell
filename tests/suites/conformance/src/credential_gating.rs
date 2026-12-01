@@ -23,6 +23,7 @@ use testkit::{
 };
 
 const BASH: &str = "/usr/bin/bash";
+const PLAINTEXT: i32 = proto::NetworkTransport::Plaintext as i32;
 
 const TOKEN_ENV: &str = "E2E_GATING_TOKEN";
 const TEST_SECRET: &str = "e2e-gating-secret-value";
@@ -48,7 +49,8 @@ async fn profile_rest_endpoint_keeps_body_placeholder(cx: &mut Context) -> testk
     let mut policy = policy::base();
     allow_host(&mut policy, "credential_gating", server.port)
         .rest(Access::Full)
-        .request_body_credential_rewrite(false);
+        .request_body_credential_rewrite(false)
+        .allowed_transports = vec![PLAINTEXT];
     let sandbox = create_sandbox(cx, "rest", policy, &[&provider]).await?;
     post_token_body(&sandbox, server.port).await?;
     expect_placeholder_body(&server).await
@@ -125,7 +127,8 @@ async fn policy_binding_rest_body_keeps_placeholder_without_rewrite(
     allow_host(&mut policy, "credential_gating", server.port)
         .rest(Access::Full)
         .request_body_credential_rewrite(false)
-        .credential_binding(&provider);
+        .credential_binding(&provider)
+        .allowed_transports = vec![PLAINTEXT];
     let sandbox = create_sandbox(cx, "body", policy, &[&provider]).await?;
     post_token_body(&sandbox, server.port).await?;
     expect_placeholder_body(&server).await
@@ -144,7 +147,8 @@ async fn policy_binding_rest_body_rewrite_sends_secret_upstream(
     allow_host(&mut policy, "credential_gating", server.port)
         .rest(Access::Full)
         .request_body_credential_rewrite(true)
-        .credential_binding(&provider);
+        .credential_binding(&provider)
+        .allowed_transports = vec![PLAINTEXT];
     let sandbox = create_sandbox(cx, "rw", policy, &[&provider]).await?;
     post_token_body(&sandbox, server.port).await?;
     let request = one_request(&server).await?;
@@ -200,7 +204,8 @@ async fn profile_rest_endpoint_rewrites_header_and_body(cx: &mut Context) -> tes
         ep.rest(Access::Full)
             .path("/probe")
             .enforce()
-            .request_body_credential_rewrite(true);
+            .request_body_credential_rewrite(true)
+            .allowed_transports = vec![PLAINTEXT];
     })
     .await?;
     let token = provider_token(&sandbox).await?;
@@ -246,6 +251,7 @@ async fn profile_websocket_endpoint_rewrites_text_frames(cx: &mut Context) -> te
     let server = WebSocketRecorder::start().await?;
     let sandbox = profile_endpoint_sandbox(cx, "wstxt", server.port, |ep| {
         ep.websocket(Access::ReadWrite).path("/ws").enforce();
+        ep.allowed_transports = vec![PLAINTEXT];
         ep.websocket_credential_rewrite = true;
     })
     .await?;
@@ -294,7 +300,7 @@ async fn profile_endpoints_bind_static_credentials(cx: &mut Context) -> testkit:
     let endpoint = |port| {
         format!(
             "{{host: {TEST_HOST}, port: {port}, path: /**, protocol: rest, access: full, \
-             enforcement: enforce}}"
+             enforcement: enforce, allowed_transports: [plaintext]}}"
         )
     };
     let policy = policy::base_with(&format!(
@@ -355,7 +361,9 @@ async fn send_binary_frame(
     providers: &[&str],
 ) -> Result<bool> {
     let mut policy = policy::base();
-    allow_host(&mut policy, "credential_gating", server.port).websocket(Access::ReadWrite);
+    allow_host(&mut policy, "credential_gating", server.port)
+        .websocket(Access::ReadWrite)
+        .allowed_transports = vec![PLAINTEXT];
     let sandbox = create_sandbox(cx, suffix, policy, providers).await?;
     sandbox
         .run_python(
@@ -378,10 +386,10 @@ async fn install_gating_provider(cx: &Context, endpoints: Option<(u16, u16)>) ->
     if let Some((rest, websocket)) = endpoints {
         profile = profile
             .endpoint(TEST_HOST, rest, |ep| {
-                ep.rest(Access::Full);
+                ep.rest(Access::Full).allowed_transports = vec![PLAINTEXT];
             })
             .endpoint(TEST_HOST, websocket, |ep| {
-                ep.websocket(Access::ReadWrite);
+                ep.websocket(Access::ReadWrite).allowed_transports = vec![PLAINTEXT];
             });
     }
     install_gating_profile(cx, &profile).await
@@ -416,7 +424,10 @@ async fn install_bound_provider(
         .display_name("E2E static endpoint binding")
         .credential(bearer_credential("bound_token", env_var))
         .endpoint(TEST_HOST, port, |ep| {
-            ep.rest(Access::Full).path("/allowed/**").enforce();
+            ep.rest(Access::Full)
+                .path("/allowed/**")
+                .enforce()
+                .allowed_transports = vec![PLAINTEXT];
         })
         .binaries([BASH])
         .to_yaml()?;

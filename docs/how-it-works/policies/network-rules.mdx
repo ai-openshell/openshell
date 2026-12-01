@@ -121,6 +121,47 @@ protocol combine. Rules using another protocol cannot authorize the request;
 for example, a broader REST rule cannot allow a method excluded by a JSON-RPC
 route. Matching deny rules still take precedence over allows.
 
+### Allowed Transports
+
+Use `allowed_transports` to choose how a client connects to an inspected HTTP
+endpoint. Use `protocol` and `rules` to choose which requests it can send.
+
+```yaml
+endpoints:
+  - host: api.example.com
+    port: 8443
+    allowed_transports: [tls]
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+  - host: legacy.example.com
+    port: 443
+    allowed_transports: [tls, plaintext]
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+```
+
+| `allowed_transports` | Accepted connections |
+|---|---|
+| `[tls]` | The client must use TLS. OpenShell terminates it and verifies the upstream server over a separate TLS connection. |
+| `[plaintext]` | The client must send plaintext HTTP. |
+| `[tls, plaintext]` | The client can use either. OpenShell still inspects the request. |
+
+If you omit the field, inspected HTTP endpoints require TLS on port 443 and
+on any port where the endpoint uses provider credentials, a credential binding,
+or request signing. Other inspected HTTP endpoints accept both transports.
+The default applies separately to each port in `ports`.
+
+When upgrading, check clients that send plaintext to those endpoints. Allow
+`plaintext` explicitly only if the route is trusted to carry the request and
+any credentials it uses without encryption. A failed TLS handshake never
+retries in plaintext. Transport restrictions apply even in `audit` mode.
+
+Use this field with `rest`, `graphql`, `websocket`, `json-rpc`, or `mcp`.
+Native TCP and opaque `tls: skip` rules keep their existing behavior and do
+not accept `allowed_transports`.
+
 ### HTTP Connection Failures
 
 When an HTTP upstream closes an idle connection, OpenShell closes the client
@@ -169,7 +210,8 @@ matching deny rule takes precedence over any allow, regardless of where either
 appears in the file. If one matching rule inspects requests and another does
 not, OpenShell inspects the connection, and the rule without `protocol` adds no
 request access. Endpoints that can match the same host and port must also agree
-on settings such as `tls` and `allowed_ips`, or OpenShell rejects the policy.
+on settings such as `tls` and `allowed_ips`. Inspected HTTP endpoints must agree
+on the effective transports for each shared port, even across different paths.
 
 For example, suppose one rule allows `GET /repos/**` on a host and another rule
 for the same host, port, and binary denies `GET /repos/private/**`. OpenShell

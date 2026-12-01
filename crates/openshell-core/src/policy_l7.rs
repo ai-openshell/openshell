@@ -9,7 +9,9 @@
 //! L7 endpoint field combinations, preventing drift between lint-time
 //! and runtime checks.
 
-use crate::proto::{NetworkAccessPreset, NetworkEnforcementMode, NetworkTlsMode};
+use crate::proto::{
+    NetworkAccessPreset, NetworkEndpoint, NetworkEnforcementMode, NetworkTlsMode, NetworkTransport,
+};
 
 #[allow(deprecated)]
 pub fn network_tls_mode_from_str(value: &str) -> Option<NetworkTlsMode> {
@@ -30,6 +32,122 @@ pub fn network_tls_mode_to_str(value: i32) -> Option<&'static str> {
         NetworkTlsMode::Terminate => Some("terminate"),
         NetworkTlsMode::Passthrough => Some("passthrough"),
     }
+}
+
+/// The permitted transports for an inspected HTTP connection, after defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedTransports {
+    Tls,
+    Plaintext,
+    Both,
+}
+
+pub fn network_transport_from_str(value: &str) -> Option<NetworkTransport> {
+    match value {
+        "tls" => Some(NetworkTransport::Tls),
+        "plaintext" => Some(NetworkTransport::Plaintext),
+        _ => None,
+    }
+}
+
+pub fn network_transport_to_str(value: i32) -> Option<&'static str> {
+    match NetworkTransport::try_from(value).ok()? {
+        NetworkTransport::Tls => Some("tls"),
+        NetworkTransport::Plaintext => Some("plaintext"),
+        NetworkTransport::Unspecified => None,
+    }
+}
+
+/// Validate the authored set without assigning defaults to an omitted field.
+pub fn validate_allowed_transports(
+    explicit: &[i32],
+    protocol: &str,
+    tls: i32,
+) -> Option<&'static str> {
+    parse_allowed_transports(explicit, inspected_protocol(protocol, tls)).err()
+}
+
+fn inspected_protocol(protocol: &str, tls: i32) -> Option<L7Protocol> {
+    if tls == NetworkTlsMode::Unspecified as i32 {
+        L7Protocol::parse(protocol)
+    } else {
+        None
+    }
+}
+
+fn parse_allowed_transports(
+    explicit: &[i32],
+    protocol: Option<L7Protocol>,
+) -> Result<Option<AllowedTransports>, &'static str> {
+    if explicit.is_empty() {
+        return Ok(None);
+    }
+    if !protocol.is_some_and(L7Protocol::is_http) {
+        return Err(
+            "allowed_transports requires an inspected HTTP protocol and cannot be combined with tls: skip",
+        );
+    }
+    let mut tls = false;
+    let mut plaintext = false;
+    for value in explicit {
+        let seen = match NetworkTransport::try_from(*value) {
+            Ok(NetworkTransport::Tls) => &mut tls,
+            Ok(NetworkTransport::Plaintext) => &mut plaintext,
+            _ => return Err("allowed_transports accepts only tls and plaintext"),
+        };
+        if *seen {
+            return Err("allowed_transports must not contain duplicates");
+        }
+        *seen = true;
+    }
+    Ok(Some(match (tls, plaintext) {
+        (true, true) => AllowedTransports::Both,
+        (true, false) => AllowedTransports::Tls,
+        (false, true) => AllowedTransports::Plaintext,
+        (false, false) => unreachable!("nonempty transport list"),
+    }))
+}
+
+/// Resolve once for the destination port. An opaque connection has no HTTP
+/// transport policy. Invalid lists are errors, never permission to relay raw TCP.
+pub fn effective_allowed_transports(
+    explicit: &[i32],
+    protocol: Option<L7Protocol>,
+    credentialed: bool,
+    port: u32,
+) -> Result<Option<AllowedTransports>, &'static str> {
+    if let Some(transports) = parse_allowed_transports(explicit, protocol)? {
+        return Ok(Some(transports));
+    }
+    Ok(protocol.filter(|p| p.is_http()).map(|_| {
+        if port == 443 || credentialed {
+            AllowedTransports::Tls
+        } else {
+            AllowedTransports::Both
+        }
+    }))
+}
+
+/// Token-grant owner IDs alone are not credential provenance: the gateway
+/// stamps them on global policy endpoints even when no credential is attached.
+pub fn endpoint_is_credentialed(endpoint: &NetworkEndpoint) -> bool {
+    endpoint.provider_credentialed
+        || endpoint.credential_binding.is_some()
+        || !endpoint.credential_signing.is_empty()
+}
+
+pub fn endpoint_allowed_transports(
+    endpoint: &NetworkEndpoint,
+    port: u32,
+) -> Option<AllowedTransports> {
+    effective_allowed_transports(
+        &endpoint.allowed_transports,
+        inspected_protocol(&endpoint.protocol, endpoint.tls),
+        endpoint_is_credentialed(endpoint),
+        port,
+    )
+    .ok()
+    .flatten()
 }
 
 pub fn network_enforcement_mode_from_str(value: &str) -> Option<NetworkEnforcementMode> {
@@ -114,6 +232,13 @@ impl L7Protocol {
         }
     }
 
+    fn is_http(self) -> bool {
+        matches!(
+            self,
+            Self::Rest | Self::Websocket | Self::Graphql | Self::JsonRpc | Self::Mcp
+        )
+    }
+
     /// Returns `true` for protocols in the JSON-RPC family (`json-rpc`,
     /// `mcp`).
     pub fn is_jsonrpc_family(self) -> bool {
@@ -167,6 +292,63 @@ pub fn validate_explicit_tcp_additional_fields(
         "protocol tcp does not support L7-only fields: {}; remove those fields",
         present_fields.join(", ")
     )]
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_the_actual_port_and_credential_provenance() {
+        let mut endpoint = NetworkEndpoint {
+            protocol: "rest".into(),
+            ports: vec![443, 8443],
+            token_grant_owner: "global-owner".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 443),
+            Some(AllowedTransports::Tls)
+        );
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Both)
+        );
+        endpoint.provider_credentialed = true;
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Tls)
+        );
+        endpoint.allowed_transports = vec![
+            NetworkTransport::Plaintext as i32,
+            NetworkTransport::Tls as i32,
+        ];
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 443),
+            Some(AllowedTransports::Both)
+        );
+        endpoint.allowed_transports.pop();
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 443),
+            Some(AllowedTransports::Plaintext)
+        );
+    }
+
+    #[test]
+    fn invalid_transport_sets_and_opaque_protocols_are_rejected() {
+        let tls = NetworkTransport::Tls as i32;
+        for invalid in [&[0][..], &[99], &[tls, tls]] {
+            assert!(validate_allowed_transports(invalid, "rest", 0).is_some());
+        }
+        for protocol in ["", "tcp", "sql", "ssh"] {
+            assert!(validate_allowed_transports(&[tls], protocol, 0).is_some());
+            assert_eq!(
+                effective_allowed_transports(&[], inspected_protocol(protocol, 0), false, 443),
+                Ok(None)
+            );
+        }
+        assert!(validate_allowed_transports(&[tls], "rest", NetworkTlsMode::Skip as i32).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -756,7 +938,7 @@ pub struct EffectiveFilesystem {
 /// Returns the ports an endpoint selector lists, as written: `ports`, or else
 /// the singular `port`, even when it is unset (0).
 #[must_use]
-pub fn selector_ports(endpoint: &crate::proto::NetworkEndpoint) -> &[u32] {
+pub fn selector_ports(endpoint: &NetworkEndpoint) -> &[u32] {
     if endpoint.ports.is_empty() {
         std::slice::from_ref(&endpoint.port)
     } else {
@@ -767,7 +949,7 @@ pub fn selector_ports(endpoint: &crate::proto::NetworkEndpoint) -> &[u32] {
 /// Returns the ports an endpoint selector covers: [`selector_ports`]
 /// without an unset singular `port`.
 #[must_use]
-pub fn effective_endpoint_ports(endpoint: &crate::proto::NetworkEndpoint) -> Vec<u32> {
+pub fn effective_endpoint_ports(endpoint: &NetworkEndpoint) -> Vec<u32> {
     if endpoint.ports.is_empty() {
         (endpoint.port != 0)
             .then_some(endpoint.port)

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use miette::Result;
 use openshell_core::endpoint_path::path_specificity;
 use openshell_core::policy_identity::deterministic_policy_hash;
-use openshell_core::proto::{NetworkPolicyRule, SandboxPolicy as ProtoSandboxPolicy};
+use openshell_core::proto::{
+    NetworkPolicyRule, NetworkTransport, SandboxPolicy as ProtoSandboxPolicy,
+};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId, ocsf_emit};
 use openshell_policy_cedar::{
     AuthorizedNetworkEndpoint, CedarEngine, IpNet, L7Endpoint, L7Protocol, TokenGrantRules,
@@ -223,7 +225,21 @@ impl LoadedPolicy {
     /// effect, so a config carrying it is added when no other config exists.
     pub(super) fn endpoint_configs(&self, host: &str, port: u16) -> Vec<EndpointConfig> {
         let plan = self.route_plan(host, port);
-        plan.routes.iter().map(|route| plan.build(route)).collect()
+        let mut configs: Vec<_> = plan.routes.iter().map(|route| plan.build(route)).collect();
+        // Cedar derives separate request configs for paths on one connection.
+        // An inspected credentialed path makes TLS the default at its
+        // authority, while explicit transport selections still have to agree.
+        if configs
+            .iter()
+            .any(|config| config.protocol.l7().is_some() && config.is_credentialed())
+        {
+            for config in &mut configs {
+                if config.protocol.l7().is_some() && config.allowed_transports.is_empty() {
+                    config.allowed_transports.push(NetworkTransport::Tls as i32);
+                }
+            }
+        }
+        configs
     }
 
     /// Plans the endpoint configs for `host:port`, in the order
@@ -979,6 +995,8 @@ fn provider_config(endpoint: &openshell_core::proto::NetworkEndpoint) -> Endpoin
             .collect(),
         path: endpoint.path.clone(),
         tls: TlsSetting::from_proto(endpoint.tls),
+        allowed_transports: endpoint.allowed_transports.clone(),
+        has_credential_binding: endpoint.credential_binding.is_some(),
         allow_encoded_slash: endpoint.allow_encoded_slash,
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,

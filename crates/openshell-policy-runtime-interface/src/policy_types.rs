@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use miette::Result;
-use openshell_core::policy_l7::L7Protocol;
-use serde::Deserialize;
+use openshell_core::policy_l7::{
+    AllowedTransports, L7Protocol, effective_allowed_transports, network_transport_from_str,
+};
+use serde::{Deserialize, Deserializer};
 use tokio::sync::watch;
 
 /// The `protocol` of a policy endpoint.
@@ -236,6 +238,9 @@ pub struct EndpointConfig {
     pub path: String,
     pub protocol: EndpointProtocol,
     pub tls: TlsSetting,
+    /// Authored transport selectors. Empty means the endpoint uses the port and credential defaults.
+    #[serde(deserialize_with = "deserialize_allowed_transports")]
+    pub allowed_transports: Vec<i32>,
     pub enforcement: EnforcementSetting,
     pub access: AccessSetting,
     pub rules: Vec<L7Rule>,
@@ -247,6 +252,11 @@ pub struct EndpointConfig {
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
     pub provider_credentialed: bool,
+    #[serde(
+        rename = "credential_binding",
+        deserialize_with = "deserialize_credential_binding"
+    )]
+    pub has_credential_binding: bool,
     /// Set by the Cedar engine for a `websocket-graphql` endpoint; a YAML
     /// endpoint opts in through its GraphQL rules instead.
     pub websocket_graphql_policy: bool,
@@ -272,6 +282,52 @@ pub struct EndpointConfig {
     pub mcp_versions: Vec<String>,
     /// `None` takes the MCP default (strict).
     pub mcp_strict_tool_names: Option<bool>,
+}
+
+impl EndpointConfig {
+    /// Whether this endpoint can supply credentials to an inspected request.
+    pub fn is_credentialed(&self) -> bool {
+        self.provider_credentialed
+            || self.has_credential_binding
+            || !self.credential_signing.is_empty()
+    }
+
+    /// Resolve the inspected transport set for the actual destination port.
+    pub fn allowed_transports_for_port(
+        &self,
+        port: u16,
+    ) -> std::result::Result<Option<AllowedTransports>, &'static str> {
+        let protocol = match self.tls {
+            TlsSetting::Auto => self.protocol.l7(),
+            TlsSetting::Skip => None,
+            TlsSetting::Unknown => return Err("unknown endpoint TLS setting"),
+        };
+        effective_allowed_transports(
+            &self.allowed_transports,
+            protocol,
+            self.is_credentialed(),
+            u32::from(port),
+        )
+    }
+}
+
+fn deserialize_allowed_transports<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<i32>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|value| {
+            network_transport_from_str(value)
+                .map(|transport| transport as i32)
+                .ok_or_else(|| serde::de::Error::custom("invalid endpoint transport"))
+        })
+        .collect()
+}
+
+fn deserialize_credential_binding<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<BTreeMap<String, serde::de::IgnoredAny>>::deserialize(deserializer)?.is_some())
 }
 
 /// One policy endpoint as policy DNS reads it: its host selector, ports,

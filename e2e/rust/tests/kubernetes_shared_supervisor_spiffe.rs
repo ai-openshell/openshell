@@ -453,6 +453,7 @@ endpoints:
     port: {target_port}
     path: /**
     protocol: rest
+    allowed_transports: [plaintext]
     access: read-write
     enforcement: enforce
     allowed_ips:

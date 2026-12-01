@@ -159,6 +159,7 @@ the gateway host.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `protocol` | string | None | `rest`, `websocket`, `graphql`, `mcp`, or `json-rpc` for request inspection, or `tcp` for a native TCP connection. `rest`, `graphql`, `mcp`, and `json-rpc` endpoints refuse requests that carry an `Upgrade` header with `403`. Refer to [Connection and Request Checks](/how-it-works/policies/network-rules#connection-and-request-checks). |
+| `allowed_transports` | list of strings | [By port and credentials](/how-it-works/policies/network-rules#allowed-transports) | Accept `tls`, `plaintext`, or both on an inspected HTTP endpoint. An explicit list must be nonempty and contain no duplicates. |
 | `tls` | string | Automatic | `skip` relays traffic without terminating TLS, so OpenShell cannot inspect it. Do not use it with a request protocol. |
 | `enforcement` | string | `audit` | `enforce` blocks requests that break the endpoint's rules. `audit` logs them and allows the request. |
 | `access` | string | None | Access preset: `read-only`, `read-write`, or `full`. Refer to [Access Presets](#access-presets). |
@@ -226,6 +227,7 @@ OpenShell rejects an endpoint that breaks these rules:
   signing, or protocol options.
 - Endpoints whose hosts can match the same name on the same port, including
   through wildcards, must use the same `tls` and `allowed_ips` values.
+  Inspected HTTP endpoints must allow the same transports on each shared port.
   Inspected endpoints that can match the same request must also agree on
   `protocol`, `enforcement`, and credential settings.
 

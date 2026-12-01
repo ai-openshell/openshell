@@ -148,6 +148,16 @@ enum NetworkTlsMode {
   NETWORK_TLS_MODE_PASSTHROUGH = 3 [deprecated = true];
 }
 
+// Transport accepted by an inspected HTTP-family endpoint.
+enum NetworkTransport {
+  // Rejected in an explicit transport allowlist.
+  NETWORK_TRANSPORT_UNSPECIFIED = 0;
+  // TLS from the workload and verified TLS to the destination.
+  NETWORK_TRANSPORT_TLS = 1;
+  // Inspected plaintext HTTP.
+  NETWORK_TRANSPORT_PLAINTEXT = 2;
+}
+
 // Enforcement behavior for inspected network traffic.
 enum NetworkEnforcementMode {
   // Preserve the existing default: log violations and allow traffic.
@@ -268,6 +278,10 @@ message NetworkEndpoint {
   // It binds the provider record and complete profile policy, or the active
   // global policy, to this endpoint. User-authored values are ignored.
   string token_grant_owner = 27;
+  // Allowed transports for an inspected HTTP-family endpoint. Empty selects
+  // the endpoint's default. Explicit values must be unique and cannot be
+  // combined with tls: skip.
+  repeated NetworkTransport allowed_transports = 28;
 }
 
 // MCP options are grouped so MCP-specific policy can grow without adding more

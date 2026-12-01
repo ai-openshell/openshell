@@ -1627,6 +1627,11 @@ fn validate_supported_endpoint_extensions(
     context: &str,
     endpoint: &Endpoint,
 ) -> Result<(), UnsupportedFeature> {
+    if !endpoint.allowed_transports.is_empty() {
+        return Err(UnsupportedFeature::policy_shape(format!(
+            "{context} uses allowed_transports outside the containment model"
+        )));
+    }
     if !endpoint.tls.is_empty()
         || endpoint.allow_encoded_slash
         || endpoint.websocket_credential_rewrite
@@ -2711,6 +2716,26 @@ mod tests {
                             && evidence.reason().contains(side)
                 ),
                 "side={side} result={result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_allowlists_fail_closed_in_both_containment_inputs() {
+        let restricted = parse(
+            "version: 1\nnetwork_policies:\n  n:\n    endpoints: [{ host: api.example.com, port: 8443, protocol: rest, enforcement: enforce, access: full, allowed_transports: [tls] }]\n    binaries: [{ path: /usr/bin/curl }]\n",
+        );
+        let empty = parse("version: 1\n");
+        for (boundary, candidate) in [(&restricted, &empty), (&empty, &restricted)] {
+            let result = check_within_boundary(boundary, candidate, options());
+            assert!(
+                matches!(
+                    result,
+                    CheckResult::Unsupported(ref evidence)
+                        if evidence.reason_code() == ReasonCode::UnsupportedPolicyShape
+                            && evidence.reason().contains("allowed_transports")
+                ),
+                "{result:?}"
             );
         }
     }
