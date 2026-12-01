@@ -108,7 +108,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Approved by Gator on the current head of a maintainer-authored PR")
         return 0
 
-    print("Needs maintainer approval or current-head Gator approval of a maintainer-authored PR")
+    print(
+        "Needs maintainer approval or current-head Gator approval of a maintainer-authored PR"
+    )
     return 1
 
 
