@@ -375,6 +375,14 @@ fn is_sandbox(object_type: &str) -> bool {
     object_type == <openshell_core::proto::Sandbox as ObjectType>::object_type()
 }
 
+/// Outcome of one conditional write to an existing sandbox row.
+#[derive(Debug)]
+enum SandboxWriteAttempt {
+    Written(WriteResult),
+    /// The row changed after it was read; read it again and decide again.
+    RowChanged,
+}
+
 /// A sandbox payload with the stored `spec.policy` bytes spliced back in.
 struct PreservedSandboxWrite {
     payload: Vec<u8>,
@@ -753,13 +761,16 @@ impl Store {
         Ok(preserved_from_stored(&stored, payload))
     }
 
-    /// The spliced part of an unconditional sandbox write that keeps the
-    /// stored policy bytes, or `None` when there is nothing to keep and the
+    /// An unconditional write to an existing sandbox row that keeps its stored
+    /// policy (RFC 0027), or `None` when the row does not exist yet and the
     /// caller makes its own plain write.
     ///
-    /// A splice is committed only against the row version it was computed
-    /// from, so a concurrent policy change is never overwritten with earlier
-    /// restriction bytes; the write then re-reads and tries again.
+    /// The preservation decision and the write are atomic: every write to an
+    /// existing row, spliced or not, commits only against the row version it
+    /// was decided on, so it also advances that version. A concurrent write
+    /// in between makes this one re-read and decide again. A writer whose
+    /// payload was read before the current row and would change its policy
+    /// gets a conflict instead of erasing the policy that won the race.
     async fn put_sandbox_preserving_policy(
         &self,
         id: &str,
@@ -768,16 +779,24 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<Option<WriteResult>> {
-        const ATTEMPTS: u32 = 5;
+        // An unconditional write must not fail because it lost a few races:
+        // every round, some writer commits, so retrying cannot livelock. The
+        // bound only stops a pathological loop.
+        const ATTEMPTS: u32 = 256;
         let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
-        for _ in 0..ATTEMPTS {
-            let stored = self.get(object_type, id).await?;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::task::yield_now().await;
+            }
+            let Some(stored) = self.get(object_type, id).await? else {
+                return Ok(None);
+            };
             match self
-                .put_spliced_sandbox(stored.as_ref(), id, name, workspace, payload, labels)
-                .await
+                .put_existing_sandbox(&stored, id, name, workspace, payload, labels)
+                .await?
             {
-                Err(PersistenceError::Conflict { .. }) => {}
-                result => return result,
+                SandboxWriteAttempt::Written(result) => return Ok(Some(result)),
+                SandboxWriteAttempt::RowChanged => {}
             }
         }
         Err(PersistenceError::Conflict {
@@ -786,26 +805,49 @@ impl Store {
     }
 
     /// One attempt of [`Self::put_sandbox_preserving_policy`] against the
-    /// `stored` row: write the splice conditionally on that row's version, or
-    /// return `None` when there is nothing to keep.
-    async fn put_spliced_sandbox(
+    /// `stored` row.
+    async fn put_existing_sandbox(
         &self,
-        stored: Option<&ObjectRecord>,
+        stored: &ObjectRecord,
         id: &str,
         name: &str,
         workspace: &str,
         payload: &[u8],
         labels: Option<&str>,
-    ) -> PersistenceResult<Option<WriteResult>> {
-        let Some((stored, preserved)) = stored.and_then(|stored| {
-            preserved_from_stored(stored, payload).map(|preserved| (stored, preserved))
-        }) else {
-            return Ok(None);
-        };
+    ) -> PersistenceResult<SandboxWriteAttempt> {
+        use crate::wire_validation::sandbox_policy::known_spec_policy;
+
         let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
-        let payload = preserved.payload.as_slice();
+        let migrated = legacy_time_wire::migrate(object_type, &stored.payload).ok();
+        let preserved = migrated.as_deref().and_then(|stored| {
+            crate::wire_validation::sandbox_policy::preserve_spec_policy(stored, payload)
+                .ok()
+                .flatten()
+        });
+        let payload = preserved.as_deref().unwrap_or(payload);
+
+        // A payload read from an older row version that would change the
+        // stored policy lost a race to a policy change it never saw.
+        let read_version = openshell_core::proto::Sandbox::decode(payload)
+            .map_or(0, |sandbox| sandbox.get_resource_version());
+        if read_version != 0 && read_version != stored.resource_version {
+            let stored_policy = migrated
+                .as_deref()
+                .map(known_spec_policy)
+                .and_then(Result::ok);
+            let written_policy = known_spec_policy(payload).ok();
+            if stored_policy.is_none()
+                || written_policy.is_none()
+                || stored_policy != written_policy
+            {
+                return Err(PersistenceError::Conflict {
+                    current_resource_version: Some(stored.resource_version),
+                });
+            }
+        }
+
         let condition = WriteCondition::MatchResourceVersion(stored.resource_version);
-        store_dispatch_traced!(self.put_if(
+        match store_dispatch_traced!(self.put_if(
             object_type,
             id,
             name,
@@ -813,8 +855,11 @@ impl Store {
             payload,
             labels,
             condition
-        ))
-        .map(Some)
+        )) {
+            Ok(result) => Ok(SandboxWriteAttempt::Written(result)),
+            Err(PersistenceError::Conflict { .. }) => Ok(SandboxWriteAttempt::RowChanged),
+            Err(error) => Err(error),
+        }
     }
 
     /// Create an object that is safe to lose in a crash.

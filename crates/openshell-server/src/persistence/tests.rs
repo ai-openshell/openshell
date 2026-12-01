@@ -3442,11 +3442,22 @@ async fn sandbox_updates_preserve_newer_spec_policy_bytes() {
         Some(newer)
     );
 
-    // An intentional replacement wins.
+    // A replacement made from a stale read is refused; one made from a fresh
+    // read wins.
     let replacement = SandboxPolicy {
         version: 2,
         ..Default::default()
     };
+    current.spec.as_mut().unwrap().policy = Some(replacement.clone());
+    assert!(matches!(
+        store.put_message(&current).await,
+        Err(PersistenceError::Conflict { .. })
+    ));
+    let mut current = store
+        .get_message::<Sandbox>("sandbox-newer-policy")
+        .await
+        .unwrap()
+        .unwrap();
     current.spec.as_mut().unwrap().policy = Some(replacement.clone());
     store.put_message(&current).await.unwrap();
     assert_eq!(
@@ -3547,26 +3558,22 @@ async fn provider_profiles_with_unknown_endpoint_fields_fail_to_load() {
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
 }
 
-/// Two overlapping writes to a sandbox whose stored policy carries a newer
-/// restriction: an unconditional write that read the row before a concurrent
-/// policy change must not restore the earlier restriction bytes over it.
+/// Overlapping writes to a sandbox whose policy another writer changes: an
+/// update that loses the race keeps the winning policy or gets a conflict,
+/// and never restores or erases a restriction it did not see.
 async fn assert_overlapping_sandbox_writes_never_restore_stale_policy(store: &Store) {
     let id = "sandbox-overlap";
     let sandbox = rfc0027_sandbox(id);
     let known = sandbox.spec.as_ref().unwrap().policy.clone().unwrap();
     let newer = with_unknown_field(known.encode_to_vec(), 900);
-    let reset = || async {
-        store
-            .put(
-                Sandbox::object_type(),
-                id,
-                id,
-                "default",
-                &sandbox_with_raw_policy(&sandbox, &newer),
-                None,
-            )
-            .await
-            .unwrap();
+    let write_raw = |policy: Vec<u8>| {
+        let payload = sandbox_with_raw_policy(&sandbox, &policy);
+        async move {
+            store
+                .put(Sandbox::object_type(), id, id, "default", &payload, None)
+                .await
+                .unwrap();
+        }
     };
     let label_update = || async {
         let mut decoded = store.get_message::<Sandbox>(id).await.unwrap().unwrap();
@@ -3578,16 +3585,19 @@ async fn assert_overlapping_sandbox_writes_never_restore_stale_policy(store: &St
             .insert("team".to_string(), "infra".to_string());
         decoded.encode_to_vec()
     };
+    let version = || async {
+        store
+            .get(Sandbox::object_type(), id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resource_version
+    };
 
-    // Writer A reads the row and prepares an unrelated label update.
-    reset().await;
-    let stale = store
-        .get(Sandbox::object_type(), id)
-        .await
-        .unwrap()
-        .unwrap();
+    // 1. A label update read before a concurrent policy replacement gets a
+    //    conflict instead of overwriting the replacement.
+    write_raw(newer.clone()).await;
     let payload_a = label_update().await;
-    // Writer B replaces the policy before A commits.
     let replacement = SandboxPolicy {
         version: 2,
         ..Default::default()
@@ -3598,37 +3608,54 @@ async fn assert_overlapping_sandbox_writes_never_restore_stale_policy(store: &St
         })
         .await
         .unwrap();
-    // A's splice, computed from the row it read, must not commit.
-    let attempt = store
-        .put_spliced_sandbox(Some(&stale), id, id, "default", &payload_a, None)
-        .await;
+    let error = store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap_err();
     assert!(
-        matches!(attempt, Err(PersistenceError::Conflict { .. })),
-        "{attempt:?}"
+        matches!(error, PersistenceError::Conflict { .. }),
+        "{error}"
     );
     assert_eq!(
         stored_spec_policy(store, id).await,
         Some(replacement.encode_to_vec())
     );
-    // A's full write re-reads; nothing is left to keep, so the earlier
-    // restriction bytes are never restored.
+
+    // 2. A restriction added after the writer's preservation read survives:
+    //    the attempt decided on the earlier row cannot commit, and the retry
+    //    keeps the restriction.
+    write_raw(known.encode_to_vec()).await;
+    let stale = store
+        .get(Sandbox::object_type(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload_a = label_update().await;
+    write_raw(newer.clone()).await;
+    let attempt = store
+        .put_existing_sandbox(&stale, id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(attempt, super::SandboxWriteAttempt::RowChanged),
+        "{attempt:?}"
+    );
     store
         .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
         .await
         .unwrap();
-    assert_eq!(
-        stored_spec_policy(store, id).await,
-        Some(known.encode_to_vec())
-    );
+    assert_eq!(stored_spec_policy(store, id).await, Some(newer.clone()));
 
-    // Two overlapping unrelated updates keep the newer restriction.
-    reset().await;
+    // 3. Two overlapping unrelated updates keep the newer restriction, and an
+    //    unconditional write to an existing row advances its version.
     let payload_a = label_update().await;
     let payload_b = label_update().await;
+    let before = version().await;
     store
         .put(Sandbox::object_type(), id, id, "default", &payload_b, None)
         .await
         .unwrap();
+    assert!(version().await > before);
     store
         .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
         .await

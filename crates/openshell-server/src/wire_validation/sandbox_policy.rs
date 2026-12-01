@@ -48,6 +48,17 @@ pub fn extract_spec_policy(sandbox: &[u8]) -> Result<Option<Vec<u8>>, WireReject
     Ok(policy)
 }
 
+/// The known fields of the encoded sandbox's `spec.policy`, or `None` when it
+/// has no policy.
+pub fn known_spec_policy(sandbox: &[u8]) -> Result<Option<SandboxPolicy>, WireRejection> {
+    extract_spec_policy(sandbox)?
+        .map(|policy| {
+            SandboxPolicy::decode(policy.as_slice())
+                .map_err(|_| WireRejection::Malformed("sandbox policy does not decode"))
+        })
+        .transpose()
+}
+
 /// Replace every `Sandbox.spec.policy` occurrence in `encoded` with `policy`.
 ///
 /// The policy takes the position of the first policy occurrence in the first
