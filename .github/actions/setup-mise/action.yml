@@ -31,12 +31,8 @@ runs:
         # The installer downloads mise from a GitHub release, whose asset
         # redirects intermittently fail (HTTP 618 "jwt:expired").
         for attempt in 1 2 3; do
-          if curl -fsSL https://mise.run | sh; then
-            break
-          fi
-          if [[ "$attempt" == 3 ]]; then
-            exit 1
-          fi
+          curl -fsSL https://mise.run | sh && break
+          (( attempt < 3 )) || exit 1
           echo "::warning::mise installation failed (attempt ${attempt}); retrying."
           sleep $((attempt * 10))
         done
