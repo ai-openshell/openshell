@@ -28,12 +28,7 @@ runs:
         MISE_VERSION: ${{ inputs.version }}
       run: | # zizmor: ignore[github-env] PATH entries are fixed beneath the runner-controlled HOME
         set -euo pipefail
-        for attempt in 1 2 3; do
-          curl -fsSL https://mise.run | sh && break
-          (( attempt < 3 )) || exit 1
-          echo "::warning::mise installation failed (attempt ${attempt}); retrying."
-          sleep $((attempt * 10))
-        done
+        curl https://mise.run | sh
         export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
