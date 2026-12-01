@@ -9,20 +9,26 @@
 # - L4: one.one.one.one:443 is the only raw-TCP allowance; the demo dials
 #   example.org:80 and expects a denial.
 # - L7: on example.com:443 (HTTPS) GET / is allowed and POST / is denied.
-# - No binaries lists: the guest image's applets all execute as
-#   /usr/bin/busybox, so a binary-scoped rule would have to name busybox and
-#   would then grant every applet. The demo keeps its rules host-scoped.
+# - Both policies name /usr/bin/busybox in their binaries lists. The guest
+#   image's applets (`nc`, `wget`, `sh`) are busybox, and the supervisor
+#   resolves the kernel's executable path, so a binary-scoped rule must name
+#   busybox rather than the applet symlink. Naming busybox grants every applet
+#   the filesystem policy allows to run, which is what this lane wants.
 version: 1
 
 network_policies:
   l4_allowed:
     name: l4-allowed
+    binaries:
+      - path: /usr/bin/busybox
     endpoints:
       - host: one.one.one.one
         port: 443
         protocol: tcp
   l7_https:
     name: l7-https
+    binaries:
+      - path: /usr/bin/busybox
     endpoints:
       - host: example.com
         port: 443

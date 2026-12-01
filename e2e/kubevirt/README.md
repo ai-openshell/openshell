@@ -215,23 +215,24 @@ The demo gateway's PKI lives in `.cache/gateway-kubevirt/tls/pki/`; deleting it
 the sandbox namespace's `openshell-server-tls` Secret used by the dedicated
 supervisor Pods (`client_tls_secret_name`).
 
-What one clean `run-demo.sh` run reports (every step fails the run on error —
-there is no Ready-wait tolerance):
+Output of one clean `run-demo.sh` run on KubeVirt v1.9.1 / k3d (k3s
+v1.35.9), gateway logs elided. Every step fails the run on error — there is no
+Ready-wait tolerance.
 
 ```
 === 1/10 create reaching Ready (boundary dials the dedicated supervisor) ===
 Created sandbox: kubevirt-demo
-virtualmachine.kubevirt.io/default--kubevirt-demo   Running   True
-virtualmachineinstance.kubevirt.io/default--kubevirt-demo   Running   True
-secret/default--kubevirt-demo-boot-<gen>   Opaque   1   # <vm>-boot-<generation>
-persistentvolumeclaim/default--kubevirt-demo-workspace   Bound   2Gi   RWO   local-path
-pod/os-supervisor-<id>   1/1   Running
+virtualmachine.kubevirt.io/default--kubevirt-demo                            Running   True
+virtualmachineinstance.kubevirt.io/default--kubevirt-demo                    Running   True
+secret/default--kubevirt-demo-boot-<generation>                              Opaque    1
+persistentvolumeclaim/default--kubevirt-demo-workspace                       Bound     2Gi
+pod/os-supervisor-<id>                                                       1/1       Running
 supervisor Pod UID matches the kubevirt.supervisor_pod_uid claim
 === 2/10 fence NetworkPolicy and its podSelector ===
 exactly one virt-launcher pod matches the fence podSelector
 fence egress selects exactly this sandbox's supervisor Pod
 === 3/10 exec inside the VM ===
-Linux ... 6.12.x-0-virt ... x86_64 Linux
+Linux (none) 6.12.119-0-virt #1-Alpine SMP PREEMPT_DYNAMIC x86_64 Linux
 uid=10001(sandbox) gid=10001(sandbox)
 init
 workload runs as uid 10001 (capability-free boundary)
@@ -247,20 +248,27 @@ L7 POST denied (HTTP 403)
 workload holds no effective capabilities (capability-free boundary)
 direct egress and raw DNS blocked (fail-closed)
 fence check: launcher pod -> 1.1.1.1:443 refused (Connection refused)
-fence check: launcher pod -> supervisor <ip>:5500 reachable (selective)
+fence check: launcher pod -> supervisor 10.43.188.104:5500 reachable (selective)
 === 7/10 stop -> start -> Ready with VM and fence UIDs unchanged ===
-supervisor Pod deleted by stop; VM uid unchanged; fence uid unchanged
+supervisor Pod deleted by stop
+VM uid unchanged; fence uid unchanged
 workspace data survived stop/start and stays writable
 supervisor Pod UID rotated and re-claimed
 one current-generation instance Secret (previous generation pruned)
 === 8/10 fence verification: spec drift fails start, label-only edit passes ===
-spec drift rejected: ... spec drifted from the rendered shape ...
+spec drift rejected: spec drifted from the rendered shape (podSelector, policyTypes, or egress
+M1 reconciler re-fenced the drifted fence (spec restored)
 label-only fence edit accepted (resourceVersion moved, spec unchanged)
 === 9/10 main-process exit -> Error ===
   Last exit code: 137
+main process exit observed through the boundary session (Error, exit code 137)
 === 10/10 delete -> zero leftover managed objects ===
+supervisor Pod gone after delete
 zero leftover vm/vmi/pod/svc/secret/pvc/netpol for sandbox <id>
-demo complete (dedicated supervisor topology, capability-free guest)
+demo complete (dedicated supervisor topology, capability-free guest):
+Ready, exec as the unprivileged workload, clean environment, L4/L7
+policy through the supervisor, bypass blocked, stop/start, fence
+verification, dead-runtime Error, and clean teardown all verified
 ```
 
 Stop semantics: stop waits for the VM's ready flag to clear; the VMI and
@@ -287,6 +295,16 @@ Secret, instance registration) — during that window the VM carries the
 `openshell.ai/kubevirt-create-in-flight` annotation so the watch reports
 `Bootstrapping` (Provisioning) rather than `Suspended` (Stopped, which would
 withdraw the just-registered instance).
+
+### The demo policy and the busybox binary-identity gotcha
+
+`demo-policy.yaml` names `/usr/bin/busybox` in its `binaries` lists, not
+`/usr/bin/nc` or `/usr/bin/wget`. The supervisor matches the kernel-resolved
+executable path, and every busybox applet resolves to `/usr/bin/busybox`, so a
+binary-scoped rule must name busybox — which then grants every applet the
+filesystem policy allows to run. A policy with no `binaries` list allows no
+binary-scoped network access at all, because `require_binary_identity` is on
+for this guest.
 
 Run `e2e/kubevirt/demo.sh` (without `--demo`) to keep the gateway in the
 foreground and drive the CLI by hand; it registers gateway `kubevirt`
