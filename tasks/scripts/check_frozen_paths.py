@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fail when a change adds or modifies a path frozen for the desktop driver move.
 
-Deletions and renames out of a frozen path are allowed. The path list lives in
-.github/frozen-paths.txt.
+Deletions and renames out of a frozen path are allowed. The freezes live in
+.github/frozen-paths.toml.
 
 Input is either a GitHub "list pull request files" JSON document (--files-json,
 or "-" for stdin) or a local git range (--base/--head).
@@ -16,19 +16,18 @@ import argparse
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
-DEFAULT_LIST = Path(__file__).resolve().parents[2] / ".github" / "frozen-paths.txt"
-ISSUE = "https://github.com/ai-openshell/openshell/issues/5200"
+DEFAULT_LIST = Path(__file__).resolve().parents[2] / ".github" / "frozen-paths.toml"
 
 
-def load_paths(text: str) -> list[str]:
-    paths = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            paths.append(line.rstrip("/"))
-    return paths
+def load_freezes(text: str) -> list[dict]:
+    """Parse the freeze config; each freeze has name, message and paths."""
+    freezes = tomllib.loads(text)["freeze"]
+    for f in freezes:
+        f["paths"] = [p.strip("/") for p in f["paths"]]
+    return freezes
 
 
 def is_frozen(path: str, frozen: list[str]) -> bool:
@@ -75,13 +74,19 @@ def git_changes(base: str, head: str) -> list[dict]:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--paths-file", type=Path, default=DEFAULT_LIST)
+    p.add_argument("--config", type=Path, default=DEFAULT_LIST)
+    p.add_argument("--group", action="append", help="freeze name; default: all")
     p.add_argument("--files-json", help="PR files JSON, or - for stdin")
     p.add_argument("--base")
     p.add_argument("--head", default="HEAD")
     args = p.parse_args(argv)
 
-    frozen = load_paths(args.paths_file.read_text())
+    freezes = load_freezes(args.config.read_text())
+    if args.group:
+        known = {f["name"] for f in freezes}
+        if unknown := set(args.group) - known:
+            p.error(f"unknown group(s): {', '.join(sorted(unknown))}")
+        freezes = [f for f in freezes if f["name"] in args.group]
     if args.files_json:
         raw = (
             sys.stdin.read()
@@ -94,20 +99,20 @@ def main(argv: list[str] | None = None) -> int:
     else:
         p.error("pass --files-json or --base")
 
-    bad = violations(changes, frozen)
-    if not bad:
+    failed = False
+    for f in freezes:
+        bad = violations(changes, f["paths"])
+        if not bad:
+            continue
+        failed = True
+        print(f"::error title=Frozen paths ({f['name']})::{f['message']}")
+        print(f"Changed files frozen by '{f['name']}':")
+        for name in bad:
+            print(f"  {name}")
+    if not failed:
         print("No changes to frozen paths.")
         return 0
-    print(
-        "This pull request changes paths that are frozen for the desktop driver move:\n"
-    )
-    for f in bad:
-        print(f"  {f}")
-    print(
-        "\nDriver changes now go to ai-openshell/desktop. See "
-        f"{ISSUE}.\nDeletions are allowed. Maintainers can bypass this check for "
-        "porting and removal PRs with the 'state:allow-frozen-paths' label."
-    )
+    print("\nDeletions are allowed.")
     return 1
 
 

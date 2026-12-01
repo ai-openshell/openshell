@@ -41,7 +41,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             tasks/scripts/check_frozen_paths.py
-            .github/frozen-paths.txt
+            .github/frozen-paths.toml
           sparse-checkout-cone-mode: false
 
       - name: Fail on changes to frozen paths
@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" \
             | jq -s 'add // []' > "${RUNNER_TEMP}/pr-files.json"
-          python3 tasks/scripts/check_frozen_paths.py --files-json "${RUNNER_TEMP}/pr-files.json"
+          python3 tasks/scripts/check_frozen_paths.py --group desktop-drivers --files-json "${RUNNER_TEMP}/pr-files.json"
 
       - name: Bypassed by label
         if: >-

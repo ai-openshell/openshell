@@ -670,7 +670,7 @@ operating-system CVEs remain the responsibility of the standalone scan.
 ### Frozen paths
 
 `Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
-adds or modifies a file under the paths in `.github/frozen-paths.txt`. Those
+adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
 paths are the desktop compute drivers (Docker, Podman, VM) and their support
 files, which are moving to `ai-openshell/desktop` with their git history
 ([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
@@ -681,7 +681,13 @@ Deletions pass, and so does renaming a file out of a frozen path; renaming one
 in fails. The workflow runs on `pull_request_target`, loads
 `tasks/scripts/check_frozen_paths.py` and the path list from the default branch,
 and reads the changed files through the API, so a pull request cannot edit its
-own rules. Edit the list in `.github/frozen-paths.txt` as the move is decided.
+own rules.
+
+`.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
+with its own failure message. It also holds the `python-sdk` freeze, which the
+`Python SDK Freeze` job in `Branch Checks` enforces through the same script
+(`--group python-sdk`); that job has no label bypass. Edit the file as moves
+are decided.
 
 To bypass the check for a porting or removal pull request, a maintainer applies
 the `state:allow-frozen-paths` label; the check re-runs and passes. Run it

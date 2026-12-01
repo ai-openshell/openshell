@@ -8,7 +8,8 @@ import subprocess
 
 import check_frozen_paths as c
 
-FROZEN = c.load_paths(c.DEFAULT_LIST.read_text())
+FREEZES = {f["name"]: f["paths"] for f in c.load_freezes(c.DEFAULT_LIST.read_text())}
+FROZEN = FREEZES["desktop-drivers"]
 
 
 def v(*changes):
@@ -40,6 +41,22 @@ def test_outside_and_prefix_lookalikes_pass():
     assert v(("crates/openshell-core/src/lib.rs", "modified")) == []
     assert v(("tasks/vm.toml.bak", "modified")) == []
     assert v(("crates/openshell-gateway/src/docker.rs", "modified")) == []
+
+
+def test_python_sdk_group():
+    assert c.violations(
+        [{"filename": "python/openshell/x.py", "status": "modified"}],
+        FREEZES["python-sdk"],
+    )
+    assert v(("python/openshell/x.py", "modified")) == []
+
+
+def test_group_selection(tmp_path):
+    f = tmp_path / "f.json"
+    f.write_text(json.dumps([{"filename": "python/a.py", "status": "added"}]))
+    assert c.main(["--files-json", str(f), "--group", "desktop-drivers"]) == 0
+    assert c.main(["--files-json", str(f), "--group", "python-sdk"]) == 1
+    assert c.main(["--files-json", str(f)]) == 1
 
 
 def test_cli_exit_codes(tmp_path):
