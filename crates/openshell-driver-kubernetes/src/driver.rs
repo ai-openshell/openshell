@@ -31,8 +31,8 @@ use k8s_openapi::api::authentication::v1::{
     TokenReview, TokenReviewSpec, TokenReviewStatus, UserInfo,
 };
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Event as KubeEventObj, Namespace, Node, PersistentVolumeClaimVolumeSource, Pod,
-    Secret, Service, ServiceAccount, Volume, VolumeMount,
+    ConfigMap, Event as KubeEventObj, ImageVolumeSource, Namespace, Node,
+    PersistentVolumeClaimVolumeSource, Pod, Secret, Service, ServiceAccount, Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -734,6 +734,7 @@ const POD_UID_EXTRA: &str = "authentication.kubernetes.io/pod-uid";
 
 const GPU_RESOURCE_NAME: &str = "nvidia.com/gpu";
 const SPIFFE_WORKLOAD_API_VOLUME_NAME: &str = "spiffe-workload-api";
+const IMAGE_MOUNT_VOLUME_NAME_PREFIX: &str = "openshell-image-mount-";
 
 struct AgentSandboxApi {
     api: Api<DynamicObject>,
@@ -901,7 +902,7 @@ const KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES: &[&str] = &[
     WORKSPACE_VOLUME_NAME,
 ];
 
-const KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS: &[&str] = &[
+pub(crate) const KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS: &[&str] = &[
     SERVICE_ACCOUNT_TOKEN_MOUNT_PATH,
     SANDBOX_CONTROL_ROOT,
     SANDBOX_PROXY_CA_MOUNT_PATH,
@@ -914,7 +915,9 @@ fn validate_kubernetes_driver_volumes(
     for volume in volumes {
         validate_kubernetes_dns1123_label(&volume.name, "volumes[].name")?;
         let name = volume.name.as_str();
-        if KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES.contains(&name) {
+        if KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES.contains(&name)
+            || name.starts_with(IMAGE_MOUNT_VOLUME_NAME_PREFIX)
+        {
             return Err(format!(
                 "volume name '{name}' is reserved for OpenShell-managed volumes"
             ));
@@ -1066,6 +1069,15 @@ fn validate_stored_kubernetes_pvc_mounts(spec: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+fn validate_stored_kubernetes_mounts(
+    spec: &serde_json::Value,
+    image_mount_record: Option<&openshell_core::resource_admission::ImageMountAdmissionRecord>,
+) -> Result<(), String> {
+    validate_stored_kubernetes_pvc_mounts(spec)?;
+    crate::resource_admission::validate_image_mount_inventory(spec, image_mount_record)
+        .map_err(|status| status.message().to_string())
+}
+
 fn kubernetes_driver_volume_to_k8s(volume: &KubernetesDriverVolumeConfig) -> serde_json::Value {
     serde_json::to_value(Volume::from(volume)).expect("Volume serializes to JSON")
 }
@@ -1074,6 +1086,45 @@ fn kubernetes_driver_volume_mount_to_k8s(
     mount: &KubernetesDriverVolumeMountConfig,
 ) -> serde_json::Value {
     serde_json::to_value(VolumeMount::from(mount)).expect("VolumeMount serializes to JSON")
+}
+
+fn image_mount_volume_name(index: usize) -> String {
+    format!("{IMAGE_MOUNT_VOLUME_NAME_PREFIX}{index}")
+}
+
+fn image_mount_volume_to_k8s(
+    mount: &openshell_core::image_mounts::ValidatedImageMount,
+    index: usize,
+    pull_policy: Option<crate::config::KubernetesImagePullPolicy>,
+) -> serde_json::Value {
+    let image = ImageVolumeSource {
+        reference: Some(format!(
+            "{}/{}@{}",
+            mount.image.identity.registry,
+            mount.image.identity.repository,
+            mount.image.identity.digest
+        )),
+        pull_policy: pull_policy.map(|policy| policy.as_kubernetes_str().to_string()),
+    };
+    serde_json::to_value(Volume {
+        name: image_mount_volume_name(index),
+        image: Some(image),
+        ..Default::default()
+    })
+    .expect("image Volume serializes to JSON")
+}
+
+fn image_mount_volume_mount_to_k8s(
+    mount: &openshell_core::image_mounts::ValidatedImageMount,
+    index: usize,
+) -> serde_json::Value {
+    serde_json::to_value(VolumeMount {
+        name: image_mount_volume_name(index),
+        mount_path: mount.target.clone(),
+        read_only: Some(true),
+        ..Default::default()
+    })
+    .expect("image VolumeMount serializes to JSON")
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,7 +1148,7 @@ const WORKSPACE_VOLUME_NAME: &str = "workspace";
 /// Mount path for the workspace PVC in the **agent** container.  This shadows
 /// the image's `/sandbox` directory — the init container copies the image
 /// contents into the PVC before the agent starts.
-const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
+pub(crate) const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
 
 /// Mount path for the workspace PVC in the **init** container.  A temporary
 /// path so the init container can see the image's original `/sandbox` and
@@ -2028,36 +2079,19 @@ impl KubernetesComputeDriver {
     fn validate_first_class_image_mounts(
         sandbox: &Sandbox,
         admission: &openshell_core::resource_admission::ResourceAdmissionConfig,
-    ) -> Result<(), tonic::Status> {
+    ) -> Result<openshell_core::resource_admission::ImageMountAdmissionRecord, tonic::Status> {
         let Some(template) = sandbox
             .spec
             .as_ref()
             .and_then(|spec| spec.template.as_ref())
         else {
-            return Ok(());
+            return admission.admit_image_mounts(&sandbox.workspace, &[]);
         };
-        if template.image_mounts.is_empty() {
-            return Ok(());
-        }
-
         let driver_config = Self::validate_driver_config_for_sandbox(sandbox)
             .map_err(tonic::Status::invalid_argument)?;
-        let existing_mount_targets = driver_config
-            .containers
-            .agent
-            .volume_mounts
-            .iter()
-            .map(|mount| mount.mount_path.as_str())
-            .collect::<Vec<_>>();
-        let mounts = openshell_core::image_mounts::validate_image_mounts_with_context(
-            &template.image_mounts,
-            Some(WORKSPACE_MOUNT_PATH),
-            KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
-            &existing_mount_targets,
-        )
-        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
-        admission.admit_image_mounts(&sandbox.workspace, &mounts)?;
-        Ok(())
+        let mounts = validated_image_mounts_for_template(template, &driver_config)
+            .map_err(tonic::Status::invalid_argument)?;
+        admission.admit_image_mounts(&sandbox.workspace, &mounts)
     }
 
     fn validate_pod_metadata_for_sandbox(&self, sandbox: &Sandbox) -> Result<(), String> {
@@ -2241,17 +2275,7 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
-        Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)?;
-        if sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.template.as_ref())
-            .is_some_and(|template| !template.image_mounts.is_empty())
-        {
-            return Err(tonic::Status::failed_precondition(
-                "kubernetes compute driver does not support first-class image mounts",
-            ));
-        }
+        let _ = Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -2293,11 +2317,19 @@ impl KubernetesComputeDriver {
     async fn admit_requested_resources(
         &self,
         sandbox: &Sandbox,
-    ) -> Result<crate::resource_admission::Identities, tonic::Status> {
+    ) -> Result<
+        (
+            crate::resource_admission::Identities,
+            openshell_core::resource_admission::ImageMountAdmissionRecord,
+        ),
+        tonic::Status,
+    > {
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
         )?;
+        let image_mount_record =
+            Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)?;
         self.validate_workspace_namespace(&sandbox.workspace)
             .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
         self.wait_for_operator_allowlist().await?;
@@ -2314,45 +2346,71 @@ impl KubernetesComputeDriver {
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
-        crate::resource_admission::admit(
+        let pod_spec = &rendered["spec"]["podTemplate"]["spec"];
+        crate::resource_admission::validate_image_mount_inventory(
+            pod_spec,
+            Some(&image_mount_record),
+        )?;
+        let identities = crate::resource_admission::admit(
             &self.client,
             &self.config.resource_admission,
             &sandbox.workspace,
             &namespace,
-            &rendered["spec"]["podTemplate"]["spec"],
+            pod_spec,
             params.sandbox_secret_name,
+            Some(&image_mount_record),
         )
-        .await
+        .await?;
+        Ok((identities, image_mount_record))
     }
 
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
-        validate_stored_kubernetes_pvc_mounts(&object.data["spec"]["podTemplate"]["spec"])
-            .map_err(tonic::Status::failed_precondition)?;
-        if self.config.allow_driver_config && !self.config.resource_admission.enabled {
-            return Ok(());
-        }
-        let expected = crate::resource_admission::check_record(
-            object.metadata.annotations.as_ref(),
-            self.config.allow_driver_config,
-        )?;
-        if !self.config.resource_admission.enabled {
-            return Ok(());
-        }
+        let spec = &object.data["spec"]["podTemplate"]["spec"];
+        let annotations = object.metadata.annotations.as_ref();
+        let image_mount_record = annotations
+            .and_then(|annotations| annotations.get(crate::resource_admission::IMAGE_MOUNTS))
+            .map(|value| {
+                serde_json::from_str::<
+                        openshell_core::resource_admission::ImageMountAdmissionRecord,
+                    >(value)
+                    .map_err(|_| {
+                        tonic::Status::failed_precondition(
+                            "sandbox has an invalid image-mount admission record; recreate it",
+                        )
+                    })
+            })
+            .transpose()?;
         let workspace = object
             .metadata
             .labels
             .as_ref()
-            .and_then(|labels| labels.get(LABEL_SANDBOX_WORKSPACE))
-            .ok_or_else(|| {
-                tonic::Status::failed_precondition("sandbox lacks workspace identity")
-            })?;
+            .and_then(|labels| labels.get(LABEL_SANDBOX_WORKSPACE));
+        if let Some(record) = image_mount_record.as_ref()
+            && workspace.map(String::as_str) != Some(record.workspace.as_str())
+        {
+            return Err(tonic::Status::failed_precondition(
+                "sandbox image-mount admission record has a different workspace identity; recreate it",
+            ));
+        }
+        validate_stored_kubernetes_mounts(spec, image_mount_record.as_ref())
+            .map_err(tonic::Status::failed_precondition)?;
+        if self.config.allow_driver_config && !self.config.resource_admission.enabled {
+            return Ok(());
+        }
+        let expected =
+            crate::resource_admission::check_record(annotations, self.config.allow_driver_config)?;
+        if !self.config.resource_admission.enabled {
+            return Ok(());
+        }
+        let workspace = workspace.ok_or_else(|| {
+            tonic::Status::failed_precondition("sandbox lacks workspace identity")
+        })?;
         let namespace = object
             .metadata
             .namespace
             .as_deref()
             .ok_or_else(|| tonic::Status::failed_precondition("sandbox lacks namespace"))?;
         sandbox_id_from_object(object).map_err(tonic::Status::failed_precondition)?;
-        let spec = &object.data["spec"]["podTemplate"]["spec"];
         let private_secret = sandbox_bootstrap_secret_name(spec).ok_or_else(|| {
             tonic::Status::failed_precondition(
                 "sandbox pod template is missing its bootstrap Secret volume",
@@ -2365,6 +2423,7 @@ impl KubernetesComputeDriver {
             namespace,
             spec,
             private_secret,
+            image_mount_record.as_ref(),
         )
         .await?;
         if actual != expected {
@@ -2720,18 +2779,8 @@ impl KubernetesComputeDriver {
         &self,
         sandbox: &Sandbox,
     ) -> Result<String, KubernetesDriverError> {
-        Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)
+        let _ = Self::validate_first_class_image_mounts(sandbox, &self.config.resource_admission)
             .map_err(admission_error)?;
-        if sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.template.as_ref())
-            .is_some_and(|template| !template.image_mounts.is_empty())
-        {
-            return Err(KubernetesDriverError::Precondition(
-                "kubernetes compute driver does not support first-class image mounts".into(),
-            ));
-        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -2773,7 +2822,7 @@ impl KubernetesComputeDriver {
             }
         };
 
-        let resource_identities = self
+        let (resource_identities, image_mount_record) = self
             .admit_requested_resources(sandbox)
             .await
             .map_err(admission_error)?;
@@ -2849,6 +2898,11 @@ impl KubernetesComputeDriver {
         annotations.insert(
             crate::resource_admission::IDENTITIES.into(),
             serde_json::to_string(&resource_identities)
+                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
+        );
+        annotations.insert(
+            crate::resource_admission::IMAGE_MOUNTS.into(),
+            serde_json::to_string(&image_mount_record)
                 .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
         );
         annotations.insert(
@@ -8269,6 +8323,26 @@ fn kubernetes_driver_config_for_spec(
     Ok(config)
 }
 
+fn validated_image_mounts_for_template(
+    template: &SandboxTemplate,
+    driver_config: &KubernetesSandboxDriverConfig,
+) -> Result<Vec<openshell_core::image_mounts::ValidatedImageMount>, String> {
+    let existing_mount_targets = driver_config
+        .containers
+        .agent
+        .volume_mounts
+        .iter()
+        .map(|mount| mount.mount_path.as_str())
+        .collect::<Vec<_>>();
+    openshell_core::image_mounts::validate_image_mounts_with_context(
+        &template.image_mounts,
+        Some(WORKSPACE_MOUNT_PATH),
+        KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
+        &existing_mount_targets,
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn sandbox_to_k8s_spec(
     spec: Option<&SandboxSpec>,
     params: &SandboxPodParams<'_>,
@@ -8287,6 +8361,7 @@ fn sandbox_to_k8s_spec(
     if let Some(spec) = spec {
         let pod_env = spec_pod_env(Some(spec));
         if let Some(template) = spec.template.as_ref() {
+            let image_mounts = validated_image_mounts_for_template(template, &driver_config)?;
             root.insert(
                 "podTemplate".to_string(),
                 sandbox_template_to_k8s_with_validated_config(
@@ -8294,6 +8369,7 @@ fn sandbox_to_k8s_spec(
                     driver_gpu_requirements(spec.resource_requirements.as_ref()),
                     &pod_env,
                     &driver_config,
+                    &image_mounts,
                     inject_workspace,
                     params,
                 ),
@@ -8327,6 +8403,7 @@ fn sandbox_to_k8s_spec(
                 driver_gpu_requirements(spec.and_then(|s| s.resource_requirements.as_ref())),
                 &pod_env,
                 &driver_config,
+                &[],
                 inject_workspace,
                 params,
             ),
@@ -8349,11 +8426,14 @@ fn sandbox_template_to_k8s(
     let gpu_requirements = gpu.then_some(GpuResourceRequirements { count: None });
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let image_mounts = validated_image_mounts_for_template(template, &driver_config)
+        .expect("test Kubernetes image mounts should be valid");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements.as_ref(),
         spec_environment,
         &driver_config,
+        &image_mounts,
         inject_workspace,
         params,
     )
@@ -8369,11 +8449,14 @@ fn sandbox_template_to_k8s_with_gpu_requirements(
 ) -> serde_json::Value {
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let image_mounts = validated_image_mounts_for_template(template, &driver_config)
+        .expect("test Kubernetes image mounts should be valid");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements,
         spec_environment,
         &driver_config,
+        &image_mounts,
         inject_workspace,
         params,
     )
@@ -8384,6 +8467,7 @@ fn sandbox_template_to_k8s_with_validated_config(
     gpu_requirements: Option<&GpuResourceRequirements>,
     spec_environment: &std::collections::HashMap<String, String>,
     driver_config: &KubernetesSandboxDriverConfig,
+    image_mounts: &[openshell_core::image_mounts::ValidatedImageMount],
     inject_workspace: bool,
     params: &SandboxPodParams<'_>,
 ) -> serde_json::Value {
@@ -8508,13 +8592,19 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     container.insert("env".to_string(), serde_json::Value::Array(env));
 
-    let volume_mounts = driver_config
+    let mut volume_mounts = driver_config
         .containers
         .agent
         .volume_mounts
         .iter()
         .map(kubernetes_driver_volume_mount_to_k8s)
         .collect::<Vec<_>>();
+    volume_mounts.extend(
+        image_mounts
+            .iter()
+            .enumerate()
+            .map(|(index, mount)| image_mount_volume_mount_to_k8s(mount, index)),
+    );
     container.insert(
         "volumeMounts".to_string(),
         serde_json::Value::Array(volume_mounts),
@@ -8529,11 +8619,16 @@ fn sandbox_template_to_k8s_with_validated_config(
         serde_json::Value::Array(vec![serde_json::Value::Object(container)]),
     );
 
-    let volumes = driver_config
+    let mut volumes = driver_config
         .volumes
         .iter()
         .map(kubernetes_driver_volume_to_k8s)
         .collect::<Vec<_>>();
+    volumes.extend(
+        image_mounts.iter().enumerate().map(|(index, mount)| {
+            image_mount_volume_to_k8s(mount, index, params.image_pull_policy)
+        }),
+    );
     spec.insert("volumes".to_string(), serde_json::Value::Array(volumes));
 
     let mut template_value = serde_json::Map::new();
@@ -9764,6 +9859,7 @@ mod tests {
                 .admit_requested_resources(&sandbox)
                 .await
                 .unwrap()
+                .0
                 .is_empty()
         );
     }
@@ -12095,6 +12191,75 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stored_image_mounts_are_checked_against_the_independent_admission_record() {
+        let reference = format!("registry.example.com/team/tools@sha256:{}", "c".repeat(64));
+        let template = SandboxTemplate {
+            image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                image: reference.clone(),
+                target: "/opt/tools".into(),
+            }],
+            ..SandboxTemplate::default()
+        };
+        let rendered = sandbox_to_k8s_spec(
+            Some(&SandboxSpec {
+                template: Some(template),
+                ..SandboxSpec::default()
+            }),
+            &SandboxPodParams::default(),
+        )
+        .unwrap();
+        let record = openshell_core::resource_admission::ImageMountAdmissionRecord {
+            version: 1,
+            workspace: "team-a".into(),
+            mounts: vec![openshell_core::resource_admission::AdmittedImageMount {
+                identity: openshell_core::image_mounts::ImageIdentity {
+                    registry: "registry.example.com".into(),
+                    repository: "team/tools".into(),
+                    digest: format!("sha256:{}", "c".repeat(64)),
+                },
+                target: "/opt/tools".into(),
+                approval: openshell_core::resource_admission::ImageMountApproval::AdmissionDisabled,
+            }],
+        };
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut saved = DynamicObject::new("saved-image-mount", &resource);
+        saved.data = rendered;
+        saved.metadata.labels = Some(BTreeMap::from([(
+            LABEL_SANDBOX_WORKSPACE.into(),
+            "team-a".into(),
+        )]));
+        saved.metadata.annotations = Some(BTreeMap::from([(
+            crate::resource_admission::IMAGE_MOUNTS.into(),
+            serde_json::to_string(&record).unwrap(),
+        )]));
+
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        driver.admit_stored_resources(&saved).await.unwrap();
+
+        saved.data["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|volume| volume["name"] == image_mount_volume_name(0))
+            .unwrap()["image"]["reference"] =
+            "registry.example.com/team/other@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
+        let error = driver.admit_stored_resources(&saved).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("image-volume inventory"));
+    }
+
     #[test]
     fn driver_config_allows_spiffe_workload_path_without_provider_spiffe() {
         let spec = SandboxSpec {
@@ -12239,6 +12404,7 @@ mod tests {
             SANDBOX_POD_IDENTITY_VOLUME_NAME,
             SANDBOX_PROXY_CA_VOLUME_NAME,
             WORKSPACE_VOLUME_NAME,
+            "openshell-image-mount-0",
         ] {
             let template = SandboxTemplate {
                 driver_config: Some(json_struct(serde_json::json!({
@@ -12305,7 +12471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_create_reject_first_class_image_mounts_until_supported() {
+    async fn validate_and_render_first_class_image_mounts_when_admission_is_disabled() {
         let mut config = KubernetesComputeConfig::default();
         config.resource_admission.enabled = false;
         let driver = KubernetesComputeDriver::new_for_test(config);
@@ -12324,25 +12490,39 @@ mod tests {
             ..Sandbox::default()
         };
 
-        let validation_error = driver
+        driver
             .validate_sandbox_create(&sandbox)
             .await
-            .expect_err("Kubernetes support remains disabled in P1");
-        assert_eq!(validation_error.code(), tonic::Code::FailedPrecondition);
-        assert!(
-            validation_error
-                .message()
-                .contains("does not support first-class image mounts")
+            .expect("valid read-only image mounts pass syntax checks when admission is disabled");
+        let spec =
+            sandbox_to_k8s_spec(sandbox.spec.as_ref(), &SandboxPodParams::default()).unwrap();
+        let pod_spec = &spec["spec"]["podTemplate"]["spec"];
+        let image_volume_name = image_mount_volume_name(0);
+        let volume = pod_spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == image_volume_name)
+            .unwrap();
+        assert_eq!(
+            volume["image"]["reference"],
+            sandbox
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts[0]
+                .image
         );
-
-        let create_error = Box::pin(driver.create_sandbox_inner(&sandbox))
-            .await
-            .expect_err("direct create must also reject unimplemented image mounts");
-        assert!(matches!(
-            create_error,
-            KubernetesDriverError::Precondition(message)
-                if message.contains("does not support first-class image mounts")
-        ));
+        let image_mount = pod_spec["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == image_volume_name)
+            .unwrap();
+        assert_eq!(image_mount["readOnly"], true);
     }
 
     #[tokio::test]
@@ -12415,6 +12595,162 @@ mod tests {
                 .message()
                 .contains("existing mount target '/opt/legacy'")
         );
+    }
+
+    #[tokio::test]
+    async fn approved_image_only_mount_renders_digest_volume_and_keeps_workspace_storage() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut config = KubernetesComputeConfig::default();
+        config.resource_admission.image_mounts = vec![
+            openshell_core::resource_admission::ImageMountAdmissionRule {
+                workspace: "team-a".into(),
+                registry: "registry.example.com".into(),
+                repository: "team/tools".into(),
+                digest: Some(digest.clone()),
+            },
+        ];
+        config.image_pull_policy = Some(crate::config::KubernetesImagePullPolicy::IfNotPresent);
+        let driver = KubernetesComputeDriver::new_for_test(config);
+        let sandbox = Sandbox {
+            workspace: "team-a".into(),
+            name: "image-only".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: format!("registry.example.com/team/tools:stable@{digest}"),
+                        target: "/opt/tools".into(),
+                    }],
+                    ..SandboxTemplate::default()
+                }),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        };
+
+        let (identities, record) = driver.admit_requested_resources(&sandbox).await.unwrap();
+        assert!(identities.is_empty());
+        assert_eq!(record.mounts.len(), 1);
+        assert_eq!(record.mounts[0].target, "/opt/tools");
+        assert_eq!(
+            record.mounts[0].approval,
+            openshell_core::resource_admission::ImageMountApproval::ExactDigest
+        );
+
+        let pull_secret = "openshell-regcred".to_string();
+        let params = SandboxPodParams {
+            image_pull_secrets: &[pull_secret],
+            image_pull_policy: Some(crate::config::KubernetesImagePullPolicy::IfNotPresent),
+            ..Default::default()
+        };
+        let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params).unwrap();
+        let pod = &rendered["spec"]["podTemplate"]["spec"];
+        let name = image_mount_volume_name(0);
+        let image_volume = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == name)
+            .unwrap();
+        assert_eq!(
+            image_volume["image"]["reference"],
+            format!("registry.example.com/team/tools@{digest}")
+        );
+        assert_eq!(image_volume["image"]["pullPolicy"], "IfNotPresent");
+        assert_eq!(pod["imagePullSecrets"][0]["name"], "openshell-regcred");
+        let agent_mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == name)
+            .unwrap();
+        assert_eq!(agent_mount["mountPath"], "/opt/tools");
+        assert_eq!(agent_mount["readOnly"], true);
+        assert!(agent_mount["subPath"].is_null());
+        assert!(
+            rendered["spec"]["volumeClaimTemplates"]
+                .as_array()
+                .is_some_and(|claims| !claims.is_empty()),
+            "an image-only request must retain the default workspace PVC"
+        );
+        crate::resource_admission::validate_image_mount_inventory(pod, Some(&record)).unwrap();
+    }
+
+    #[test]
+    fn mixed_and_multiple_image_mounts_render_without_replacing_pvc_storage() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate {
+                image_mounts: vec![
+                    openshell_core::proto::datamodel::v1::ImageMount {
+                        image: format!("registry.example.com/team/tools@{digest}"),
+                        target: "/opt/tools".into(),
+                    },
+                    openshell_core::proto::datamodel::v1::ImageMount {
+                        image: format!("registry.example.com/team/data@{digest}"),
+                        target: "/opt/data".into(),
+                    },
+                ],
+                driver_config: Some(json_struct(serde_json::json!({
+                    "volumes": [{"name":"legacy-data","persistent_volume_claim":{"claim_name":"team-data"}}],
+                    "containers": {"agent":{"volume_mounts":[{"name":"legacy-data","mount_path":"/data"}]}}
+                }))),
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        };
+        let rendered = sandbox_to_k8s_spec(Some(&spec), &SandboxPodParams::default()).unwrap();
+        let pod = &rendered["spec"]["podTemplate"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        assert!(volumes.iter().any(|volume| {
+            volume["name"] == "legacy-data"
+                && volume["persistentVolumeClaim"]["claimName"] == "team-data"
+        }));
+        for (index, target) in [(0, "/opt/tools"), (1, "/opt/data")] {
+            let name = image_mount_volume_name(index);
+            let volume = volumes
+                .iter()
+                .find(|volume| volume["name"] == name)
+                .unwrap();
+            let repository = if index == 0 { "tools" } else { "data" };
+            assert_eq!(
+                volume["image"]["reference"],
+                format!("registry.example.com/team/{repository}@{digest}")
+            );
+            let mount = pod["containers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mount| mount["name"] == name)
+                .unwrap();
+            assert_eq!(mount["mountPath"], target);
+            assert_eq!(mount["readOnly"], true);
+        }
+        assert!(
+            rendered["spec"]["volumeClaimTemplates"]
+                .as_array()
+                .is_some_and(|claims| !claims.is_empty())
+        );
+        let record = openshell_core::resource_admission::ImageMountAdmissionRecord {
+            version: 1,
+            workspace: "team-a".into(),
+            mounts: ["tools", "data"]
+                .into_iter()
+                .zip(["/opt/tools", "/opt/data"])
+                .map(|(repository, target)| {
+                    openshell_core::resource_admission::AdmittedImageMount {
+                        identity: openshell_core::image_mounts::ImageIdentity {
+                            registry: "registry.example.com".into(),
+                            repository: format!("team/{repository}"),
+                            digest: digest.clone(),
+                        },
+                        target: target.into(),
+                        approval:
+                            openshell_core::resource_admission::ImageMountApproval::Repository,
+                    }
+                })
+                .collect(),
+        };
+        crate::resource_admission::validate_image_mount_inventory(pod, Some(&record)).unwrap();
     }
 
     #[test]
