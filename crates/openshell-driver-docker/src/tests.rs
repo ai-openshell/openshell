@@ -268,6 +268,7 @@ fn admission_defaults_reject_even_gpu_driver_json_but_not_public_gpu_requests() 
 #[test]
 fn validate_rejects_first_class_image_mounts_until_supported() {
     let mut sandbox = test_sandbox();
+    sandbox.workspace = "default".into();
     sandbox
         .spec
         .as_mut()
@@ -281,7 +282,9 @@ fn validate_rejects_first_class_image_mounts_until_supported() {
             target: "/opt/agent-tools".to_string(),
         });
 
-    let error = DockerComputeDriver::validate_sandbox(&sandbox, &runtime_config())
+    let mut config = runtime_config();
+    config.resource_admission.enabled = false;
+    let error = DockerComputeDriver::validate_sandbox(&sandbox, &config)
         .expect_err("Docker support remains disabled in P1");
 
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);

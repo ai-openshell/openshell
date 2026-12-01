@@ -1600,8 +1600,12 @@ impl VmDriver {
             .as_ref()
             .and_then(|spec| spec.template.as_ref())
         {
-            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let mounts =
+                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.config
+                .resource_admission
+                .admit_image_mounts(&sandbox.workspace, &mounts)?;
         }
         if sandbox
             .spec
@@ -15101,8 +15105,10 @@ while :; do sleep 0.05; done"#,
 
     #[test]
     fn validate_rejects_first_class_image_mounts_until_supported() {
-        let driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
+        driver.config.resource_admission.enabled = false;
         let sandbox = Sandbox {
+            workspace: "default".into(),
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {

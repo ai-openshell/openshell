@@ -1470,6 +1470,32 @@ namespace or caller label. Other substitutions and expressions are unsupported.
 At least one fixed label is required so intentionally shared resources still
 need explicit operator approval.
 
+Image attachments use separate positive operator rules. These rules are scoped
+to exact workspace names and parsed registry/repository identities. Omitting
+`digest` approves any digest in that repository; setting it approves only that
+SHA-256 digest. Repeat the table under the selected driver name. Caller
+`driver_config` and image labels do not grant approval.
+
+```toml
+[[openshell.drivers.kubernetes.resource_admission.image_mounts]]
+workspace = "team-a"
+registry = "registry.example.com"
+repository = "team/harness"
+digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[[openshell.drivers.kubernetes.resource_admission.image_mounts]]
+workspace = "team-a"
+registry = "registry.example.com"
+repository = "team/shared-tools"
+# Omit digest to allow any valid digest in this exact repository.
+```
+
+Rules do not match similarly named or nested repositories, other registries, or
+other workspaces. Admission must stay enabled for the rules to authorize image
+attachments. Setting `enabled = false` bypasses approval while preserving image
+reference, target-path, read-only, and capability validation. Image mounts stay
+unavailable unless the selected compute driver advertises the capability.
+
 The following label keys are reserved for driver-owned metadata and cannot be
 used in `required_labels`: `openshell.ai/managed-by`, `openshell.ai/gateway-id`,
 and `openshell.ai/sandbox-workspace`. The default admission key
@@ -1571,8 +1597,11 @@ Helm exposes `server.drivers.kubernetes.allowDriverConfig`,
 map defaults to `null`, which uses code defaults without merging those keys
 into a custom map. The Helm chart grants PVC metadata reads only when
 `allowDriverConfig` is enabled. Split workspace releases must set the matching
-`gateway.allowDriverConfig=true` workspace-chart value. Never mark gateway
-database storage as attachable.
+`gateway.allowDriverConfig=true` workspace-chart value. Put image rules in
+the `openshell.drivers.kubernetes` key in `gatewayConfig`, under
+`resource_admission.image_mounts`;
+the legacy `server.drivers.kubernetes.resourceAdmission` alias does not define
+image rules. Never mark gateway database storage as attachable.
 
 Each example is a complete TOML file for one compute driver. The examples repeat `[openshell]` and `[openshell.gateway]` so they stay copyable, and the driver tables list the accepted driver-specific keys. Drivers receive only their own tables, and the gateway rejects unknown gateway and driver fields.
 

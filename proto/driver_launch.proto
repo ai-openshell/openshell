@@ -52,12 +52,15 @@ message ConfigureRequest {
   ImageOverrides image_overrides = 5;
   Telemetry telemetry = 6;
   // The resource admission policy: `allow_driver_config` and
-  // `resource_admission`, as the JSON of `DriverAdmissionConfig`. This is the
-  // value `GetCapabilities.resource_admission_policy` carries, without its
-  // `v1:` prefix: `protocol_version` already versions it. The gateway owns and
-  // validates it. The driver applies it until `ComputeDriver` reports resolved
-  // resource labels to the gateway. Empty means the defaults. A typed
-  // `resource_admission_policy` is reserved for a later protocol version.
+  // `resource_admission`, as the JSON of `DriverAdmissionConfig`. This remains
+  // the Configure protocol v1 payload. `GetCapabilities.resource_admission_policy`
+  // acknowledges effective policy separately with `v1:` when no image-mount
+  // rules are configured or `v2:` when they are. A driver that cannot parse or
+  // acknowledge v2 cannot be used with image-mount rules. The gateway owns and
+  // validates the policy, then checks image rules before lifecycle RPCs; drivers
+  // apply the same policy at their direct validation boundary. Empty means the
+  // defaults. A typed `resource_admission_policy` is reserved for a later
+  // protocol version.
   string resource_admission_policy_json = 7;
 }
 

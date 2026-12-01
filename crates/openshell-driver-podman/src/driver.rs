@@ -779,8 +779,13 @@ impl PodmanComputeDriver {
             .as_ref()
             .and_then(|spec| spec.template.as_ref())
         {
-            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
-                .map_err(|error| ComputeDriverError::InvalidArgument(error.to_string()))?;
+            let mounts =
+                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                    .map_err(|error| ComputeDriverError::InvalidArgument(error.to_string()))?;
+            self.config
+                .resource_admission
+                .admit_image_mounts(&sandbox.workspace, &mounts)
+                .map_err(|error| ComputeDriverError::Precondition(error.message().into()))?;
         }
         if sandbox
             .spec
@@ -3742,8 +3747,11 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_first_class_image_mounts_until_supported() {
-        let driver = PodmanComputeDriver::for_tests(PodmanComputeConfig::default());
+        let mut config = PodmanComputeConfig::default();
+        config.resource_admission.enabled = false;
+        let driver = PodmanComputeDriver::for_tests(config);
         let mut sandbox = plain_sandbox("sandbox-image-mount", "image-mount");
+        sandbox.workspace = "team-a".into();
         sandbox
             .spec
             .as_mut()
