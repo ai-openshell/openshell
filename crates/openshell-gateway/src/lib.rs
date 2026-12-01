@@ -17,6 +17,8 @@ compile_error!(
 );
 
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+mod cri;
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 mod docker;
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 mod launcher;
@@ -80,6 +82,8 @@ fn install_mxc_compute_driver(registry: &mut ComputeDriverRegistry) {
 #[cfg(target_os = "windows")]
 fn install_unsupported_windows_compute_drivers(registry: &mut ComputeDriverRegistry) {
     let names: &[&str] = &[
+        #[cfg(feature = "driver-launcher")]
+        "cri",
         #[cfg(feature = "driver-launcher")]
         "docker",
         #[cfg(feature = "compute-driver-kubernetes")]
@@ -205,6 +209,11 @@ fn install_in_tree_compute_drivers(registry: &mut ComputeDriverRegistry) {
         #[cfg(feature = "driver-launcher")]
         ComputeDriverRegistration::new("vm", u16::MAX, None, VmFactory).map(|registration| {
             registration.with_telemetry_category(TelemetryComputeDriver::anonymous_category("vm"))
+        }),
+        // Selected only with `compute_driver = "cri"`: no detection probe.
+        #[cfg(feature = "driver-launcher")]
+        ComputeDriverRegistration::new("cri", u16::MAX, None, CriFactory).map(|registration| {
+            registration.with_telemetry_category(TelemetryComputeDriver::anonymous_category("cri"))
         }),
     ];
     for registration in registrations {
@@ -493,6 +502,72 @@ fn podman_launch_plan(
 
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 #[derive(Clone, Copy)]
+struct CriFactory;
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[async_trait::async_trait]
+impl openshell_server::ComputeDriverFactory for CriFactory {
+    fn supports_config_preflight(&self) -> bool {
+        true
+    }
+
+    fn supports_network_supervisor_trust(&self) -> bool {
+        true
+    }
+
+    fn validate_config(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<()> {
+        self.admission_policy(context)?;
+        if context.gateway_bind_address().port() == 0 {
+            return Err(openshell_core::Error::config(
+                "cri compute driver requires a fixed non-zero gateway bind port",
+            ));
+        }
+        cri::CRI.validate(&cri_launch_plan(context)?)
+    }
+
+    async fn build(
+        &self,
+        context: openshell_server::ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
+        let plan = cri_launch_plan(context.config_context())?;
+        require_guest_tls_for_local_driver(&context, "cri")?;
+        let admission = self.admission_policy(context.config_context())?;
+        let inputs = launcher::ConfigureInputs::from_environment(
+            context.gateway_bind_address(),
+            context.guest_tls_ca(),
+            context.gateway_name(),
+            context.network_trust_bundle(),
+            context.otlp_config(),
+            Some(&admission),
+        )
+        .with_configure_timeout(context.image_preparation_timeout());
+        let endpoint = cri::CRI
+            .spawn(
+                &plan,
+                None,
+                &cri::CRI.socket_dir(),
+                context.gateway_log_level(),
+                &inputs,
+            )
+            .await?;
+        Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
+            endpoint,
+        ))
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+fn cri_launch_plan(
+    context: openshell_server::ComputeDriverConfigContext<'_>,
+) -> openshell_core::Result<local_driver::LaunchPlan> {
+    cri::CRI.plan(context.driver_table()?, context.driver_dir())
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+#[derive(Clone, Copy)]
 struct VmFactory;
 
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
@@ -591,13 +666,13 @@ mod local_driver_tests {
             super::install_default_compute_drivers()
                 .installed_driver_names()
                 .collect::<Vec<_>>(),
-            ["docker", "kubernetes", "podman", "vm"]
+            ["cri", "docker", "kubernetes", "podman", "vm"]
         );
     }
 
     #[test]
     fn tls_enabled_local_drivers_require_a_gateway_ca() {
-        for driver_name in ["docker", "podman", "vm"] {
+        for driver_name in ["cri", "docker", "podman", "vm"] {
             let error = validate_local_driver_guest_tls(true, false, driver_name)
                 .expect_err("TLS-enabled local driver must require guest TLS");
             let message = error.to_string();
@@ -649,6 +724,8 @@ mod tests {
     fn default_registry_contains_exactly_the_enabled_compute_drivers() {
         let expected: Vec<&str> = vec![
             #[cfg(feature = "driver-launcher")]
+            "cri",
+            #[cfg(feature = "driver-launcher")]
             "docker",
             #[cfg(feature = "compute-driver-kubernetes")]
             "kubernetes",
@@ -675,6 +752,7 @@ mod tests {
             assert!(<DockerFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&DockerFactory));
             assert!(<PodmanFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&PodmanFactory));
             assert!(<VmFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&VmFactory));
+            assert!(<CriFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&CriFactory));
         }
         #[cfg(feature = "compute-driver-kubernetes")]
         assert!(<KubernetesFactory as openshell_server::ComputeDriverFactory>::supports_network_supervisor_trust(&KubernetesFactory));

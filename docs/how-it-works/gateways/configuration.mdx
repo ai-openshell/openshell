@@ -318,7 +318,7 @@ database_max_connections = 10
 database_lock_max_connections = 4
 
 # When omitted, the gateway auto-detects Kubernetes, then Podman, then Docker.
-# VM is never auto-detected and requires an explicit entry here.
+# VM and CRI are never auto-detected and require an explicit entry here.
 compute_driver        = "kubernetes"
 
 # Optional external provider credential storage backend. Omit this key to use
@@ -1550,7 +1550,7 @@ Kubernetes configurations set `namespace`, `service_account_name`, and `enable_u
 
 ### IPv6 Egress and NAT64
 
-The Kubernetes, Docker, Podman, and MicroVM driver tables accept two keys that the driver passes to each supervisor on its command line:
+The Kubernetes, Docker, Podman, CRI, and MicroVM driver tables accept two keys that the driver passes to each supervisor on its command line:
 
 - `policy_dns_ipv6_egress` sets how mediated policy DNS answers AAAA queries: `auto` (default), `enabled`, or `disabled`. `auto` answers AAAA only when the supervisor network namespace has an IPv6 default route and no IPv4 default route. `disabled` answers AAAA with an empty response so dual-stack clients fall back to IPv4.
 - `nat64_prefixes` lists the NAT64 prefixes of the sandbox network as RFC 6052 CIDRs (`/32`, `/40`, `/48`, `/56`, `/64`, or `/96`). The supervisor applies the IPv4 SSRF rules to the IPv4 address embedded in any destination inside these prefixes. It always recognizes the well-known prefix `64:ff9b::/96` and also discovers the network prefix through `ipv4only.arpa` (RFC 7050), so set this key when the network uses a prefix that discovery cannot find.
@@ -1566,7 +1566,7 @@ nat64_prefixes         = ["2001:db8:64::/96"]
 
 ### Launched drivers
 
-The gateway launches the VM, Podman, and Docker drivers as subprocesses. Each driver reads and validates its own `[openshell.drivers.<name>]` table, so the keys in the table stay the same.
+The gateway launches the VM, Podman, Docker, and CRI drivers as subprocesses. Each driver reads and validates its own `[openshell.drivers.<name>]` table, so the keys in the table stay the same.
 
 The gateway starts `openshell-driver-<name> serve` and passes the table as text on the driver's standard input. After the driver accepts a connection, the gateway sends gateway-owned values over the private socket: the gateway port and listener, gateway name, guest CA path, trusted runtime images from the environment, destination trust, OTLP settings, and the admission policy. The command line carries only the socket path, the gateway's process ID, and the log level. Trace headers and other secrets never appear in arguments or the environment.
 
@@ -1576,7 +1576,7 @@ The gateway owns the admission policy (`allow_driver_config` and `resource_admis
 
 Set `driver_dir` in `[openshell.gateway]`. A `driver_dir` in a driver table is deprecated: the gateway removes it with a warning and uses it only when `[openshell.gateway]` sets none. The gateway looks for the driver binary in `driver_dir`, then in `~/.local/libexec/openshell`, `/usr/libexec/openshell`, `/usr/local/libexec/openshell`, and `/usr/local/libexec`, then next to the gateway binary.
 
-When no driver is selected, the gateway tries Kubernetes, then Podman, then Docker. For Podman and Docker it starts the driver with the operator's table, so a configured `socket_path` is honored. The first driver that binds its socket is kept and configured, so detection never starts a driver it then stops. For Docker it does the same with the Docker table. A table that is invalid, or a socket that is not reachable, moves detection to the next candidate and logs the reason. A driver that crashes or times out stops startup. If a driver is selected by name, any such failure stops startup, except that Podman is started again a few times while its socket is unreachable, as the in-process driver retried.
+When no driver is selected, the gateway tries Kubernetes, then Podman, then Docker. It never selects the VM or CRI driver automatically. For Podman and Docker it starts the driver with the operator's table, so a configured `socket_path` is honored. The first driver that binds its socket is kept and configured, so detection never starts a driver it then stops. For Docker it does the same with the Docker table. A table that is invalid, or a socket that is not reachable, moves detection to the next candidate and logs the reason. A driver that crashes or times out stops startup. If a driver is selected by name, any such failure stops startup, except that Podman is started again a few times while its socket is unreachable, as the in-process driver retried.
 
 On shutdown, the gateway stops sandboxes through each launched driver and then releases the driver with the launch protocol's `Shutdown` call. A driver defers a `SIGTERM` or `SIGINT` that reaches it from elsewhere, such as the signal a service manager sends to every process of the gateway's unit, until the gateway releases it, the gateway exits, or 30 seconds pass. Sandboxes therefore stop even when the whole unit is signalled.
 
@@ -2138,6 +2138,75 @@ Use `ssh_socket_path` for Podman configurations. The legacy
 OpenShell sends no override and Podman applies its runtime-selected profile.
 The setting applies to the workload container; the supervisor retains Podman's
 runtime-selected profile.
+
+### CRI
+
+The CRI driver runs each sandbox directly on a containerd or CRI-O node through the Kubernetes Container Runtime Interface (CRI v1), without a Kubernetes control plane. Each sandbox gets a workload pod with its own network namespace and a host-network supervisor pod. The driver and the gateway that launches it must run as root on the node: the driver connects to the CRI socket and sets the ownership of its per-sandbox state directories. It requires cgroup v2 and a runtime with CRI image volumes, containerd 2.1 or later or CRI-O 1.31 or later. The gateway selects it only when `compute_driver = "cri"`.
+
+```toml
+[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "cri"
+# Gateway-owned CA injected into the supervisor.
+guest_tls_ca   = "/etc/openshell/certs/ca.pem"
+
+[openshell.drivers.cri]
+# CRI socket path or unix:// URL. Unset tries
+# /run/containerd/containerd.sock, then /var/run/crio/crio.sock.
+socket_path        = "unix:///run/containerd/containerd.sock"
+# CRI RuntimeClass handler for both pods, such as runc or crun.
+# Empty (default) uses the runtime's default handler.
+runtime_handler    = ""
+# Driver-owned per-sandbox host directories.
+state_dir          = "/var/lib/openshell/cri"
+default_image      = "nvcr.io/nvidia/base/ubuntu:24.04"
+# always | if_not_present | never. Images are pulled through the CRI image service.
+image_pull_policy  = "if_not_present"
+# Value of the openshell.ai/sandbox-namespace label on driver-owned pods and
+# the state directory name under state_dir.
+sandbox_label      = "default"
+# Optional override. Defaults to the gateway's loopback port.
+# grpc_endpoint = "https://127.0.0.1:17670"
+# Optional override for host.openshell.internal. Defaults to the endpoint host.
+# host_gateway_ip = "127.0.0.1"
+# Workload-side runtime, mounted as a CRI image volume. Defaults to the gateway version.
+# sandbox_runtime_image = "quay.io/ai-openshell/sandbox:<version>"
+# Supervisor runtime. Defaults to the gateway version.
+# supervisor_image = "quay.io/ai-openshell/supervisor:<version>"
+# Unix socket for interactive sandbox access inside the sandbox.
+# ssh_socket_path = "/run/openshell/ssh.sock"
+# Applied as the cgroup v2 pids.max of the workload container. Omit to use
+# OpenShell's 2048-process default. Explicit 0 is invalid.
+sandbox_pids_limit = 2048
+# Corporate TLS egress proxy, with the same meaning as for Docker.
+# https_proxy = "https://proxy.corp.example:8443"
+# no_proxy = ".svc.cluster.local,10.0.0.0/8"
+# proxy_auth_file = "/etc/openshell/secrets/proxy-auth"
+# proxy_auth_allow_insecure = false
+# proxy_connect_by_hostname = false
+# proxy_ca_bundle = "/etc/openshell/tls/proxy-ca.pem"
+# Policy DNS AAAA handling and NAT64 prefixes; see IPv6 Egress and NAT64.
+# policy_dns_ipv6_egress = "auto"
+# nat64_prefixes = ["2001:db8:64::/96"]
+```
+
+The table rejects unknown keys and the gateway-owned `allow_driver_config`, `resource_admission`, and `guest_tls_ca`.
+
+CRI has no "none" network mode, so the operator provides the isolated network. The runtime's CNI configuration directory on the node must contain only a network without a route off the host. This network gives each workload pod a dummy `eth0` with a connected route and no default route:
+
+```json
+{"cniVersion":"1.0.0","name":"openshell-isolated","plugins":[{"type":"dummy","ipam":{"type":"host-local","ranges":[[{"subnet":"198.18.0.0/16"}]]}}]}
+```
+
+A network with only the `loopback` plugin does not work. At startup the driver requires the runtime to report `RuntimeReady` and `NetworkReady`. Before it starts each workload container, it reads the routes of the workload pod's network namespace and rejects a default route or any route through a gateway.
+
+The driver keeps per-sandbox state under `state_dir/<sandbox_label>/<sandbox id>`, created `0700`. It bind-mounts subdirectories into the pods in place of Docker volumes and relabels them for SELinux; both pods of a sandbox share one MCS level. On CRI-O with SELinux, host-network pods run unconfined by default (`hostnetwork_disable_selinux`), so the supervisor dials the workload's channel socket instead of the reverse. Supervisor credentials are written `0400` to a directory that is never mounted into the workload. Delete and failed creates remove the directory, and startup removes directories that have no workload pod.
+
+CRI containers cannot restart, so start replaces the stopped workload container in the same pod. The default `/sandbox` workspace is a host directory and survives stop and start; other changes to the workload's writable layer, including a custom working directory, do not.
+
+The driver rejects GPU requests, `driver_config`, user namespaces, and resource requests before it creates anything. Policy identity selectors must be numeric or `sandbox`, which selects UID and GID `1000`; the driver cannot read image account databases through CRI. An image `USER` that names another account is rejected.
 
 ### MicroVM
 
