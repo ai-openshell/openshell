@@ -218,7 +218,7 @@ Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image,
 
 Repositories send events to the factory, and agents react to them. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
 
-The event delivery RFC decides who provides this layer. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
+The agent orchestration RFC decides who provides this layer. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
 
 ### Supporting components
 
@@ -227,10 +227,10 @@ Below the orchestration layer, the factory incorporates open source agent compon
 | Layer | Possible Components | Status |
 |---|---|---|
 | Sandbox | OpenShell | Fixed by this RFC |
-| Harness abstraction | NeMo Fabric, Agent Client Protocol (ACP), or a thin adapter over each harness's headless CLI | To evaluate |
+| Harness abstraction | Agent Client Protocol (ACP), NeMo Fabric, or a thin adapter over each harness's headless CLI | To evaluate |
 | Telemetry | OpenShell OTel and OCSF streams, with NeMo Relay, Langfuse, or Arize Phoenix for harness sessions | To evaluate |
 | Evals | NeMo Helix, Inspect AI, or promptfoo | To evaluate |
-| Model routing | NeMo Switchyard, LiteLLM, or Envoy AI Gateway | To evaluate |
+| Model routing | Envoy AI Gateway, NeMo Switchyard, or LiteLLM  | To evaluate |
 
 ### Risk and supervision
 
@@ -238,9 +238,9 @@ Three supervision modes match three levels of risk.
 
 | Mode | Low risk | Medium risk | High risk |
 |---|---|---|---|
-| Unsupervised | Allowed | Not allowed | Not allowed |
-| Unsupervised, then reviewed | Not needed | Required | Not allowed |
-| Paired with a human, then reviewed | Not needed | Allowed | Required |
+| Unsupervised implementation and review | Preferred | Not allowed | Not allowed |
+| Unsupervised implementation, human reviewed | Allowed | Preferred | Not allowed |
+| Supervised implementation and review | Not needed | Allowed | Required |
 
 An assessor scores risk before Implementation starts and again when a change widens. Inputs to the score:
 
@@ -253,30 +253,27 @@ The score sets the label. Work in the two unsupervised lanes is `ready-for-agent
 
 Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work.
 
-<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
-
 #### Design review
 
-Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human shapes the design and implementation directly.
+Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human directly shapes the design and implementation directly.
 
-A human reviews every spec. The question is when: before the build starts, or together with the implementation in the PR.
-
-A human reviews the spec before the build starts when any of these hold:
-
-- The work is high risk.
-- The design changes a public contract or a security boundary: proto, CLI, config, policy schema, crypto, or sandbox policy.
-- The design is irreversible, such as a data migration.
-- The design adds a dependency or new architecture.
-- A reviewer agent flags the spec, or the spec writer records open questions.
-
-Otherwise a human reviews the spec and the implementation together in the PR when any of these hold:
+A human reviews every spec. When the work item is medium risk, the spec may be reviewed together with the implementation in the PR when any of these are true:
 
 - **The build is cheap.** Implementing and re-implementing costs little time and few tokens, so a rejected design wastes little.
 - **A human already made the design decision.** The spec implements an accepted RFC, a maintainer-written design in the issue, or one piece of a parent spec a human approved.
 - **The design follows an established pattern.** For example, another provider or driver built on an existing template.
 - **The design is internal and reversible.** It changes no public contract or security boundary, and a revert undoes it.
 
-A spec that fits neither list gets human review before the build starts.
+Human spec review gates implementation when any of these hold:
+
+- **The work is high risk.**
+- **The design changes a public contract or a security boundary:** proto, CLI, config, policy schema, crypto, or sandbox policy.
+- **The design contains an irreversible change,** such as a data migration.
+- **The design adds a dependency or new architecture.**
+- **A reviewer agent flags the spec for review.**
+- **The spec writer records open questions.**
+
+A spec that fits neither list gets human review before implementation.
 
 ### Agent lifecycle and evals
 
@@ -302,53 +299,71 @@ Agents the factory could add beyond the starting set. This list is open: propose
 | Human notifier | Assessor | Tell the right person when work becomes `ready-for-human` |
 | Post-merge refactorer | Implementer | Simplify code a recent merge touched while keeping the same functionality |
 
+<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
+
 ### Metrics and telemetry
 
 Metrics influence both human behavior and agent choices.
 
-| Group | Metrics |
+| Group | Metric | Measures |
+|---|---|---|
+| Flow | Time to disposition | From an issue or PR opening to its accept or decline decision |
+| Flow | Time to first review | From a PR opening to its first review, by an agent or a human |
+| Flow | Time to merge | From a PR opening to its merge |
+| Flow | Time to human decision | From `ready-for-human` to the human's next action |
+| Flow | Work in flight | Open items at each stage, split by routing label |
+| Flow | Check duration | Median and 95th percentile time of pre-commit and of required CI checks |
+| Safety | Safe change rate | Merged changes per week that are not later reverted, by risk tier |
+| Safety | Reverts and escaped defects | Merged changes later reverted, and bugs traced to a merged change, by risk tier and supervision mode |
+| Safety | Days since the last accident | Time since a merged change last caused harm |
+| Safety | Risk score agreement | How often a maintainer overrides the assessor's risk score, and in which direction |
+| Fleet | Run volume | Runs per agent, with skip rate and the rate of runs that reach an iteration cap |
+| Fleet | Run cost | Run time, tokens, and cost per run, by agent, harness, and model |
+| Fleet | Output acceptance | Share of an agent's output that stands without human correction: PRs merged unedited, findings acted on, labels left in place |
+
+Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC, and OpenShell issues track it.
+
+### Companion documents
+
+Companion documents live in this folder.
+
+| Companion document | Scope |
 |---|---|
-| Flow | Time to an accept or decline decision on new issues and PRs, time to first review, time to merge, time to human decision, work in flight, CI speed |
-| Safety | Velocity of safe change, days since the last accident |
-| Fleet | Per-agent run time, token usage, cost, harness, model, and skip rate |
-
-Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. OpenShell issues track that work.
-
-### Follow-on RFCs and companion documents
-
-| Follow-on RFC | Scope |
-|---|---|
-| Agent packaging and runtime | Directory layout, manifest, entrypoint, image build, multiple harnesses. Gator as reference |
-| Agent identity | How an agent authenticates to GitHub and posts as itself across many sandboxes |
-| Event delivery and control plane | Event intake, scheduling, budget and prioritization, multi-repository and extension onboarding, installing OpenShell plus the factory |
-| Branch ownership | Agent branches in the main repository and maintainer takeover |
-
-Companion documents in this folder cover the risk scoring rubric, the reviewer catalog, and the metrics schema.
+| Risk scoring rubric | Inputs to the score, how they combine, and the thresholds for each risk tier |
+| Reviewer catalog | Each reviewer, the one concern it judges, its place in the review order, and its cost |
+| Metrics schema | Metric names, definitions, dimensions, and the stream that carries each |
 
 ## Implementation plan
 
 The project builds the factory incrementally, starting from agents that already run.
 
-1. **Inventory.** Describe the existing agents in the contract's terms: Gator, the labeler, the Issue Triage Gate, the Codex Compatibility Review, and the Codex Security Review. Record where each one departs from the contract.
-2. **Packaging.** Land the packaging RFC and migrate Gator to it, building on [#5723](https://github.com/ai-openshell/openshell/issues/5723).
-3. **Telemetry.** Define the metrics schema and add the OpenShell emission work it needs. Start collecting flow and fleet metrics for existing agents.
-4. **Risk scoring.** Ship the scoring rubric and a risk assessor in advisory mode. Compare its scores with maintainer judgment before it gates anything.
-5. **Orchestration.** Land the event delivery RFC and decide who provides the orchestration layer.
-6. **Fill the pipeline.** Add reviewers and implementers one at a time through the lifecycle, lowest-risk work first. Each new automated trigger starts throttled, with human review on every PR it produces.
-7. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
+1. **Inventory and Conformance.** Describe the existing agents in the contract's terms: Gator, the labeler, the Issue Triage Gate, the Codex Compatibility Review, and the Codex Security Review. Record where each one departs from the contract, then align each in turn.
+2. **Risk scoring.** Ship the scoring rubric and a risk assessor in advisory mode. Compare its scores with maintainer judgment before it gates anything.
+3. **Packaging.** Land the packaging RFC and migrate Gator to it, building on [#5723](https://github.com/ai-openshell/openshell/issues/5723).
+4. **Fill the pipeline.** Add reviewers and implementers one at a time through the lifecycle, lowest-risk work first. Each new automated trigger starts throttled, with human review on every PR it produces.
+5. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
+6. **Orchestration.** Land the agent orchestration RFC and decide who provides the orchestration layer.
+7. **Telemetry.** Define the metrics schema and add the OpenShell emission work it needs. Start collecting flow and fleet metrics for existing agents.
 8. **Widen.** Onboard further repositories, then extensions.
 
 ## Risks
 
-- **Unsafe autonomy.** An agent merges a harmful change. Mitigation: risk tiers, advisory mode before gating, iteration caps, and sandbox policy.
-- **Cost growth.** A fleet of agents spends more than it returns. Mitigation: prechecks, budget gates, and per-agent value-versus-cost review.
-- **Component dependency.** Adopting components the project does not control ties factory progress to other projects' roadmaps. Mitigation: a contract that keeps agents portable, and adopting only what is needed.
-- **Review load.** A factory that produces changes faster than maintainers review them moves the bottleneck instead of removing it. Mitigation: throttled triggers, progressive review before asking a human, and small changes.
-- **Fragmentation.** Many small agents are harder to reason about than a few large ones. Mitigation: evals decide agent scope, and the catalog stays in one place.
-- **Scoring error.** A wrong risk score sends work to the wrong lane. Mitigation: advisory mode, and a human override in both directions.
-- **Public project exposure.** Agents act on input from outside contributors. Mitigation: read-only agents by default, with writes limited to narrow, declared outputs.
+- **Unsafe autonomy.** An agent merges a harmful change.
+  - *Mitigation:* risk tiers, advisory mode before gating, iteration caps, and sandbox policy.
+- **Cost growth.** A fleet of agents spends more than it returns.
+  - *Mitigation:* prechecks, budget gates, and per-agent value-versus-cost review.
+- **Component dependency.** Adopting components the project does not control ties factory progress to other projects' roadmaps.
+  - *Mitigation:* a contract that keeps agents portable, and adopting only what is needed.
+- **Review load.** A factory that produces changes faster than maintainers review them moves the bottleneck instead of removing it.
+  - *Mitigation:* throttled triggers, progressive review before asking a human, and small changes.
+- **Fragmentation.** Many small agents are harder to reason about than a few large ones.
+  - *Mitigation:* evals decide agent scope, and the catalog stays in one place.
+- **Scoring error.** A wrong risk score sends work to the wrong lane.
+  - *Mitigation:* advisory mode, and a human override in both directions.
+- **Public project exposure.** Agents act on input from outside contributors.
+  - *Mitigation:* read-only agents by default, with writes limited to narrow, declared outputs.
 
-## Alternatives
+## Alternatives evaluated
 
 ### Keep driving agents from contributors' machines
 
@@ -356,7 +371,7 @@ This is the current path. It needs no new design. The time and focus of the peop
 
 ### Keep adding bespoke GitHub Actions agents
 
-This extends the few agents that already run in CI. Each agent keeps its own trigger, packaging, and identity, and nothing measures or budgets the fleet. Cost grows with every agent added.
+This extends the few agents that already run in CI. Each agent keeps its own trigger, packaging, credentials, and identity, and nothing measures or budgets the fleet. Cost grows with every agent added.
 
 ### One large general-purpose agent
 
@@ -364,7 +379,7 @@ A single agent handling an issue from intake to merge is simpler to operate. It 
 
 ### Adopt an open source orchestration platform wholesale
 
-Kelos, GitHub Agentic Workflows, and Fabro each cover part of the problem. None runs agents in OpenShell sandboxes, and none offers risk-tiered supervision that this review found. The project pulls patterns from them.
+Kelos, GitHub Agentic Workflows, and Fabro each cover part of the problem. None runs agents in OpenShell sandboxes today, and none ships risk-tiered supervision that this review found. Neither gap rules a platform out. An adapter can run a platform's agents in OpenShell sandboxes, and Fabro appears adaptable to the risk model above. Adopting one unchanged does not meet the factory's needs, so the remaining costs are the adaptation work and a dependency on another project's roadmap. The agent orchestration RFC weighs each platform on those costs.
 
 ### Build the orchestration layer in OpenShell
 
@@ -372,14 +387,23 @@ This gives full control and the strongest dogfooding. It also spends the project
 
 ## Prior art
 
-- **Kelos.** An image contract with a fixed entrypoint and output markers for branch, PR, tokens, and cost. The lesson is a small, checkable agent interface.
-- **GitHub Agentic Workflows.** A read-only agent whose writes go through separate, narrow output jobs with short-lived tokens.
+- **[Kelos](https://github.com/kelos-dev/kelos).** An [image contract](https://github.com/kelos-dev/kelos/blob/main/docs/agent-image-interface.md) with a fixed entrypoint and output markers for branch, PR, tokens, and cost. The lesson is a small, checkable agent interface.
+- **[GitHub Agentic Workflows](https://github.com/github/gh-aw).** An [architecture](https://github.github.com/gh-aw/introduction/architecture/) built on a read-only agent whose writes go through separate, narrow output jobs with short-lived tokens.
 - **Matt Pocock's `software-factory` skill.** A [vocabulary](https://github.com/mattpocock/skills/tree/main/skills/in-progress/software-factory) of tasks, triggers, runs, and runners. The lessons: a run never waits for a human, a cap ends every loop before it asks a human, and triggers arrive one at a time behind checks, automated review, and human review.
 - **Superpowers.** A [development methodology](https://github.com/obra/superpowers) delivered as skills for many harnesses, in which a local session works through a plan by dispatching subagents and reviewing their work. This is the shape of the local session entry.
 - **Prime Radiant's tooling.** [github-triage](https://github.com/prime-radiant-inc/github-triage) runs a read-only security review of a PR before any checkout and has labeler agents only propose, with a deterministic script checking the proposals. [shepherd-pr](https://github.com/prime-radiant-inc/shepherd-pr) takes a PR through CI and review within a bounded number of observations. [superpowers-evals](https://github.com/prime-radiant-inc/superpowers-evals) grades real agent CLIs on workflow compliance across harnesses.
-- **Stripe's Minions.** Blueprints that mix deterministic and agent steps, and a hard cap on CI retry rounds.
-- **Prow.** Chat-command plugins and a merge robot. The lesson is event-driven automation that maintainers steer from the PR.
-- **OpenAI's harness engineering notes.** Scheduled agents that refactor and collect garbage in the codebase.
+- **[Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2).** Blueprints that mix deterministic and agent steps, and a hard cap on CI retry rounds.
+- **[Prow](https://docs.prow.k8s.io/docs/overview/).** Chat-command plugins and a merge robot. The lesson is event-driven automation that maintainers steer from the PR, as well as enhanced ChatOps via Slack.
+- **[OpenAI's harness engineering notes](https://openai.com/index/harness-engineering/).** Scheduled agents that refactor and collect garbage in the codebase.
+
+## Follow-on RFCs
+
+| Follow-on RFC | Scope |
+|---|---|
+| Agent packaging and runtime | Directory layout, manifest, entrypoint, image build, multiple harnesses. Gator as reference |
+| Agent identity | How an agent authenticates to GitHub and posts as itself across many sandboxes |
+| Agent orchestration | Event intake, scheduling, budget and prioritization, multi-repository and extension onboarding, installing OpenShell plus the factory |
+| Branch ownership | Agent branches in the main repository and maintainer takeover |
 
 ## Open questions
 
