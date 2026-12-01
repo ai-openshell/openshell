@@ -1,4 +1,4 @@
-# Metrics schema
+# Metrics catalog
 
 Companion to [RFC 0026](README.md#metrics-and-telemetry). This document is a first draft.
 

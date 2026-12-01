@@ -50,8 +50,6 @@ The factory turns issues and PRs into acceptable code. Its goals:
 
 Humans keep the decisions that matter: whether the project wants the work, how to design it, and whether a risky change lands. A risk score identifies the work that needs them; see [Risk and supervision](#risk-and-supervision).
 
-- **Removing humans from design and acceptance decisions.** The factory routes those decisions to humans faster.
-
 ### Invariants and constraints
 
 - Every factory agent runs in an OpenShell sandbox. Any layer above the sandbox handles orchestration only: event intake, scheduling, queueing, and budget.
@@ -62,6 +60,7 @@ Humans keep the decisions that matter: whether the project wants the work, how t
 
 This RFC explicitly does not intend any of the following:
 
+- **Removing humans from design and acceptance decisions.** The factory routes those decisions to humans faster.
 - **Agent packaging details.** Directory layout, entrypoint, and image build belong to a follow-on RFC.
 - **Agent identity.** How an agent authenticates and posts as itself belongs to a follow-on RFC. Agent identity is distinct from sandbox identity because one agent spans many sandboxes.
 - **Enforced developer workflow.** Developers bring their own tooling and workflow for any work they do, and that work easily enters the factory.
@@ -153,15 +152,15 @@ Examples: spec writer, implementer, rebaser, refactorer, CI optimizer.
 
 #### Review
 
-Reviewers each judge one concern, cheapest first. The risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
+An assessor scores risk again when the PR opens, because a low-risk change can be implemented in a risky way. The PR takes the higher of its own tier and the tier of the work it implements. Reviewers each judge one concern, cheapest first. The PR's risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
 
 ```mermaid
 flowchart LR
-  pr[PR] --> cheap[deterministic checks] --> focused[single-concern reviewers] --> deep[expensive reviewers]
+  pr[PR] --> score[risk scored again] --> cheap[deterministic checks] --> focused[single-concern reviewers] --> deep[expensive reviewers]
   cheap -->|fail| impl[back to Implementation]
   focused -->|changes needed| impl
   deep -->|changes needed| impl
-  deep -->|pass| tier{risk tier}
+  deep -->|pass| tier{PR risk tier}
   tier -->|low| merged[acceptable code]
   tier -->|medium or high| human[human review] --> merged
 ```
@@ -249,7 +248,7 @@ Three supervision modes match three levels of risk.
 | Unsupervised implementation, human reviewed | Allowed | Preferred | Not allowed |
 | Supervised implementation and review | Not needed | Allowed | Required |
 
-An assessor scores risk before Implementation starts and again when a change widens. Inputs to the score:
+An assessor scores risk before Implementation starts, again when the PR opens, and again when a change widens. Inputs to the score:
 
 - Reversibility. Irreversible changes add risk.
 - Blast radius, estimated from leading indicators: how likely the change or defect is to affect the target core configuration, and how crippling it is.
@@ -340,7 +339,7 @@ Companion documents live in this folder.
 |---|---|
 | [Risk scoring rubric](risk-scoring-rubric.md) | Inputs to the score, how they combine, and the thresholds for each risk tier |
 | [Reviewer catalog](reviewer-catalog.md) | Each reviewer, the one concern it judges, its place in the review order, and its cost |
-| [Metrics schema](metrics-schema.md) | Metric names, definitions, dimensions, and the stream that carries each |
+| [Metrics catalog](metrics-catalog.md) | Metric names, definitions, dimensions, and the stream that carries each |
 
 ## Implementation plan
 
@@ -352,7 +351,7 @@ The project builds the factory incrementally, starting from agents that already 
 4. **Fill the pipeline.** Add reviewers and implementers one at a time through the lifecycle, lowest-risk work first. Each new automated trigger starts throttled, with human review on every PR it produces.
 5. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
 6. **Orchestration.** Land the agent orchestration RFC and decide who provides the orchestration layer.
-7. **Telemetry.** Define the metrics schema and file OpenShell issues for the emission it needs. Start collecting flow metrics for existing agents, and add fleet metrics as OpenShell emits them.
+7. **Telemetry.** Define the metrics in the catalog and file OpenShell issues for the emission it needs. Start collecting flow metrics for existing agents, and add fleet metrics as OpenShell emits them.
 8. **Widen.** Onboard further repositories, then extensions.
 
 ## Risks

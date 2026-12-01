@@ -23,4 +23,4 @@ Each reviewer returns pass or changes needed. Changes needed sends the PR back t
 
 ## Cost
 
-Each reviewer's cost in time and tokens comes from the fleet metrics in the [metrics schema](metrics-schema.md). Cost decides a reviewer's tier.
+Each reviewer's cost in time and tokens comes from the fleet metrics in the [metrics catalog](metrics-catalog.md). Cost decides a reviewer's tier.

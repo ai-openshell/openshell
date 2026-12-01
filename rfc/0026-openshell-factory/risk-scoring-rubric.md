@@ -73,7 +73,7 @@ An assessor scores an issue before any code exists. It reads these signals from 
 An assessor scores a piece of work:
 
 - Before Implementation starts.
-- When its PR opens.
+- When its PR opens. A low-risk change can be implemented in a risky way, so the assessor scores the diff itself. The PR takes the higher of its own tier and the tier of the work it implements.
 - When the change widens: the PR touches paths outside the ones the last score covered.
 
 ## Overrides
