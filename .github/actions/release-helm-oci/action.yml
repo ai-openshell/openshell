@@ -177,12 +177,34 @@ runs:
           push_chart "${archive}"
         done
 
+    # The job can still fail after the push. Its rerun keeps the charts and
+    # pushes nothing, so save the digests now for that rerun to sign. A failed
+    # save must not stop this attempt from reporting them.
+    - name: Save pushed chart digests
+      if: inputs.release-kind == 'public' && steps.published.outputs.published != 'true'
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: chart-digests
+        path: ${{ runner.temp }}/helm-push.log
+        overwrite: true
+
+    # Only an earlier attempt of this run has the artifact. A run that keeps the
+    # charts of another run reports no digest and signs none.
+    - name: Restore pushed chart digests
+      if: steps.published.outputs.published == 'true'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: chart-digests
+        path: ${{ runner.temp }}
+        merge-multiple: true
+
     # The signature must cover what Helm pushed, so take the digests it prints
     # on stdout, never a registry lookup. stderr can carry text the registry chose.
     - name: Report pushed chart digests
       id: pushed
-      if: steps.published.outputs.published != 'true'
       shell: bash
       run: |
+        touch "${RUNNER_TEMP}/helm-push.log"
         echo "pushed=$(awk '/^Pushed: /{ref=$2; sub(/:[^:]*$/, "", ref)} /^Digest: /{printf "%s@%s ", ref, $2}' \
           "${RUNNER_TEMP}/helm-push.log")" >> "$GITHUB_OUTPUT"

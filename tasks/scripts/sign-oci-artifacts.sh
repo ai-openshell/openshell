@@ -6,17 +6,18 @@
 set -euo pipefail
 
 # Keyless-sign the images and charts this run built, then require a valid
-# signature on every tag it publishes. Image digests come from the build
-# archives and chart digests from helm push (PUSHED_CHARTS). A tag is verified
-# and never signed, so an artifact this run did not build cannot obtain a
-# signature.
+# signature on each image at IMAGE_TAG and each chart at CHART_VERSIONS. Image
+# digests come from the build archives and chart digests from helm push
+# (PUSHED_CHARTS). A tag is verified and never signed, so an artifact this run
+# did not build cannot obtain a signature.
 
 REGISTRY="quay.io/ai-openshell"
 WORKFLOWS="https://github.com/ai-openshell/openshell/.github/workflows"
 
 # The certificate identity names the workflow file, and any repository can call
 # the reusable release-publish.yml. Also require the repository that ran it and,
-# for a stable release, the main branch.
+# for a stable release, the main branch. Consumers verify with the same flags
+# from docs/security/verify-image-contents.mdx: change both together.
 policy=(--certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository ai-openshell/openshell)
 case "${RELEASE_CHANNEL}" in
   dev) policy+=(--certificate-identity "${WORKFLOWS}/release-dev.yml@refs/heads/main") ;;
@@ -48,8 +49,15 @@ for ref in "${digests[@]}"; do
   # A kept image is another run's build, and a later dev run moves the
   # 0.0.0-dev charts. This run's digest is then not in the registry and stays
   # unsigned; the tag check requires the signature of the run that owns the tag.
-  if docker buildx imagetools inspect "${ref}" >/dev/null 2>&1; then
+  # Only "not found" on the last attempt means missing; any other lookup error
+  # fails the run rather than skip a signature.
+  if lookup_error="$(retry docker buildx imagetools inspect "${ref}" 2>&1 >/dev/null)"; then
     retry cosign sign --yes "${ref}"
+  elif [[ "${lookup_error}" == *"${ref}: not found" ]]; then
+    echo "Not signing ${ref}: it is not in the registry."
+  else
+    echo "::error::Could not check whether ${ref} is in the registry: ${lookup_error##*$'\n'}"
+    exit 1
   fi
 done
 
