@@ -77,18 +77,47 @@ impl StoredPolicySource {
     }
 
     /// Count `rejection` and return the status refusing the stored payload.
-    ///
-    /// `FAILED_PRECONDITION` makes configuration delivery mark the
-    /// configuration not admitted.
     pub fn reject(self, rejection: &WireRejection) -> Status {
         self.count();
-        Status::failed_precondition(format!(
+        incompatible_status(&format!(
             "{} cannot be read safely by this gateway ({}); upgrade the gateway or \
              replace the stored data ({rejection})",
             self.description(),
             openshell_core::VERSION
         ))
     }
+}
+
+/// `FAILED_PRECONDITION` for stored data this build cannot read safely.
+///
+/// Configuration delivery marks such a configuration not admitted. The
+/// `UNKNOWN_PROTOBUF_FIELD` reason lets callers that scan many sandboxes, such
+/// as the startup preflight, set one affected sandbox aside instead of failing.
+pub fn incompatible_status(message: &str) -> Status {
+    use openshell_core::rpc_error::{self, ErrorDetails, StatusExt};
+
+    Status::with_error_details(
+        tonic::Code::FailedPrecondition,
+        message,
+        ErrorDetails::with_error_info(
+            rpc_error::UNKNOWN_PROTOBUF_FIELD,
+            rpc_error::ERROR_DOMAIN,
+            std::collections::HashMap::from([(
+                "gateway_version".to_string(),
+                openshell_core::VERSION.to_string(),
+            )]),
+        ),
+    )
+}
+
+/// Whether `status` refuses stored data this build cannot read safely.
+pub fn is_incompatible(status: &Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && openshell_core::rpc_error::decode_details(status).is_some_and(|details| {
+            details.error_info().is_some_and(|info| {
+                info.reason == openshell_core::rpc_error::UNKNOWN_PROTOBUF_FIELD
+            })
+        })
 }
 
 /// Refuse a stored policy this build cannot scan completely.
@@ -190,6 +219,7 @@ mod tests {
             require_known_stored_policy(&with_unknown(policy, 900), StoredPolicySource::History)
                 .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(is_incompatible(&status));
         assert!(status.message().contains("#900"), "{}", status.message());
         assert!(crate::grpc::policy::is_configuration_rejection(&status));
     }

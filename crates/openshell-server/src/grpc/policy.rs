@@ -2551,8 +2551,24 @@ async fn validate_provider_composition_for_existing_sandboxes(
             let catalog = catalogs
                 .get(&workspace)
                 .expect("catalog was inserted for sandbox workspace");
-            let base_policy =
-                current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
+            // Stored data this build cannot read safely (RFC 0027) refuses only
+            // this sandbox: its configuration is not admitted on delivery. Like
+            // an unsupported Cedar policy, it must not stop the gateway.
+            let base_policy = match current_base_policy_for_sandbox(state.store.as_ref(), &sandbox)
+                .await
+            {
+                Ok(policy) => policy,
+                Err(error) if crate::wire_validation::stored::is_incompatible(&error) => {
+                    warn!(
+                        workspace = %workspace,
+                        sandbox = %sandbox.object_name(),
+                        error = %error.message(),
+                        "skipping provider composition check for a sandbox whose stored policy this gateway cannot read"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             // A provider deleted under a sandbox leaves a dangling reference. The
             // sandbox already fails closed, so warn and validate the rest.
             let (records, missing) = super::provider::load_existing_provider_environment_records(
@@ -2569,6 +2585,22 @@ async fn validate_provider_composition_for_existing_sandboxes(
                     providers = %missing.join(","),
                     "sandbox references providers that no longer exist"
                 );
+            }
+            if let Some(error) = records.iter().find_map(|record| {
+                catalog
+                    .require_compatible_profile(
+                        &record.provider.r#type,
+                        &record.provider.profile_workspace,
+                    )
+                    .err()
+            }) {
+                warn!(
+                    workspace = %workspace,
+                    sandbox = %sandbox.object_name(),
+                    error = %error.message(),
+                    "skipping provider composition check for a sandbox whose provider profile this gateway cannot read"
+                );
+                continue;
             }
             let provider_layers = provider_policy_context_from_records(catalog, &records).layers;
             validate_candidate_effective_policy(&base_policy, &provider_layers).map_err(|error| {
@@ -24075,6 +24107,78 @@ mod tests {
         assert!(error.message().contains("sandbox-delete-policy"));
         let settings = load_global_settings(state.store.as_ref()).await.unwrap();
         assert!(settings.settings.contains_key(POLICY_SETTING_KEY));
+    }
+
+    /// A sandbox with providers whose stored policy revision carries a
+    /// restriction this build does not know.
+    async fn install_sandbox_with_newer_policy(state: &Arc<ServerState>) -> Sandbox {
+        use crate::policy_store::PolicyStoreExt as _;
+
+        state
+            .store
+            .put_message(&test_provider("provider-newer", "newer-profile"))
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sandbox-newer",
+                "sandbox-newer",
+                test_policy_with_rule("base", "api.example.com"),
+                vec!["provider-newer".to_string()],
+            ))
+            .await
+            .unwrap();
+        let mut newer = test_policy_with_rule("base", "api.example.com").encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        state
+            .store
+            .put_policy_revision(
+                "newer-revision",
+                "sandbox-newer",
+                "default",
+                1,
+                &newer,
+                "hash",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .get_message::<Sandbox>("sandbox-newer")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_preflight_sets_aside_a_sandbox_with_an_unreadable_policy() {
+        let state = test_server_state().await;
+        let affected = install_sandbox_with_newer_policy(&state).await;
+        install_dangling_provider_sandbox(&state).await;
+
+        validate_provider_composition_startup_preflight(&state)
+            .await
+            .expect("one unreadable sandbox policy must not stop the gateway");
+
+        // Delivery still refuses the affected sandbox.
+        let error = load_sandbox_config(&state, &affected).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(crate::wire_validation::stored::is_incompatible(&error));
+    }
+
+    #[tokio::test]
+    async fn startup_preflight_still_checks_sandboxes_beside_an_unreadable_policy() {
+        let state = test_server_state().await;
+        install_sandbox_with_newer_policy(&state).await;
+        install_ambiguous_provider_binding(&state, "upgrade").await;
+
+        let error = validate_provider_composition_startup_preflight(&state)
+            .await
+            .expect_err("other sandboxes are still validated");
+
+        assert!(error.message().contains("sandbox-upgrade"), "{error}");
     }
 
     #[tokio::test]

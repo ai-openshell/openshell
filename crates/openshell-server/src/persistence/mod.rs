@@ -344,8 +344,11 @@ pub fn generate_name() -> String {
 pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
+    // Scan before legacy migration, which fails on bytes it cannot walk and
+    // would turn an unreadable profile into a generic decode error. Endpoints
+    // hold no legacy time fields, so the raw and migrated scans agree.
+    require_known_policy_fields(T::object_type(), &record.payload)?;
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
-    require_known_policy_fields(T::object_type(), &payload)?;
     let mut message = T::decode(payload.as_slice())
         .map_err(|e| PersistenceError::Decode(format!("protobuf decode error: {e}")))?;
     message.set_resource_version(record.resource_version);

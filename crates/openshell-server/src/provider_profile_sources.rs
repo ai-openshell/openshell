@@ -844,6 +844,14 @@ impl EffectiveProviderProfileCatalog {
         id: &str,
         profile_workspace: &str,
     ) -> Option<&ScopedProfileEntry> {
+        // An unreadable profile in the resolving scope never falls back to
+        // another scope's profile with the same ID (RFC 0027).
+        if self
+            .require_compatible_profile(id, profile_workspace)
+            .is_err()
+        {
+            return None;
+        }
         let id = normalize_profile_id(id)?;
         let entry = self.profiles.get(&id)?;
 
@@ -892,11 +900,13 @@ impl EffectiveProviderProfileCatalog {
                 || (!readable_workspace && incompatible_in(ProfileScope::Platform))
         };
         if refused {
-            return Err(Status::failed_precondition(format!(
-                "provider profile '{id}' uses endpoint restrictions this gateway ({}) does not \
+            return Err(crate::wire_validation::stored::incompatible_status(
+                &format!(
+                    "provider profile '{id}' uses endpoint restrictions this gateway ({}) does not \
                  know; upgrade the gateway or replace the profile",
-                openshell_core::VERSION
-            )));
+                    openshell_core::VERSION
+                ),
+            ));
         }
         Ok(())
     }

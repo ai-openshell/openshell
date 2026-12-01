@@ -3366,16 +3366,15 @@ pub(super) async fn handle_update_provider_profiles(
         .into_iter()
         .next()
         .ok_or_else(|| Status::internal("validated provider profile update is missing"))?;
-    let mut stored = state
-        .store
-        .get_message_by_name::<StoredProviderProfile>(&workspace, &target_id)
-        .await
-        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    // The profile is replaced whole, so its stored body need not be readable.
+    let metadata = stored_profile_metadata(state.store.as_ref(), &workspace, &target_id)
+        .await?
         .ok_or_else(|| Status::not_found("provider profile not found"))?;
-    let current_version = stored
-        .metadata
-        .as_ref()
-        .map_or(0, |metadata| metadata.resource_version);
+    let current_version = metadata.resource_version;
+    let mut stored = StoredProviderProfile {
+        metadata: Some(metadata),
+        profile: None,
+    };
     if current_version != expected_resource_version {
         return Err(Status::aborted(format!(
             "provider profile was modified concurrently (current resource_version: {current_version})"
@@ -3514,6 +3513,44 @@ pub(super) async fn handle_delete_provider_profile(
     Ok(Response::new(DeleteProviderProfileResponse {
         outcome: openshell_core::proto::DeletionOutcome::Completed.into(),
     }))
+}
+
+/// A stored custom profile's metadata, with the row's resource version.
+///
+/// Only `StoredProviderProfile.metadata` is decoded, so an update can replace
+/// a profile whose body this build cannot read safely (RFC 0027).
+async fn stored_profile_metadata(
+    store: &Store,
+    workspace: &str,
+    id: &str,
+) -> Result<Option<openshell_core::proto::datamodel::v1::ObjectMeta>, Status> {
+    const METADATA: u32 = 1;
+    let Some(record) = store
+        .get_by_name(StoredProviderProfile::object_type(), workspace, id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let corrupt = || Status::internal("stored provider profile metadata is unreadable");
+    let mut fields = crate::wire_validation::FieldIter::new(&record.payload);
+    let mut metadata_only = Vec::new();
+    while let Some(field) = fields.next_field().map_err(|_| corrupt())? {
+        if field.number == METADATA {
+            metadata_only.extend_from_slice(field.raw);
+        }
+    }
+    let migrated = crate::persistence::migrate_legacy_time_fields(
+        StoredProviderProfile::object_type(),
+        &metadata_only,
+    )
+    .map_err(|_| corrupt())?;
+    let mut metadata = StoredProviderProfile::decode(migrated.as_slice())
+        .map_err(|_| corrupt())?
+        .metadata
+        .unwrap_or_default();
+    metadata.resource_version = record.resource_version;
+    Ok(Some(metadata))
 }
 
 pub(super) fn get_provider_type_profile_for_scope(
@@ -4293,10 +4330,8 @@ async fn profile_update_target_diagnostics(
         });
         return Ok(diagnostics);
     }
-    if store
-        .get_message_by_name::<StoredProviderProfile>(workspace, target_id)
-        .await
-        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    if stored_profile_metadata(store, workspace, target_id)
+        .await?
         .is_none()
     {
         diagnostics.push(ProfileValidationDiagnostic {
@@ -7616,6 +7651,87 @@ pub(super) mod tests {
             .unwrap()
             .into_inner();
         assert!(repaired.updated, "{:?}", repaired.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn unreadable_custom_profile_can_be_replaced_in_place() {
+        let state = test_server_state().await;
+        let mut original = stored_provider_profile(custom_profile("custom-api"));
+        original.metadata.as_mut().unwrap().labels =
+            HashMap::from([("team".to_string(), "platform".to_string())]);
+        // A newer gateway added an endpoint restriction this build does not know.
+        let mut endpoint = NetworkEndpoint::default().encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut endpoint);
+        prost::encoding::encode_varint(1, &mut endpoint);
+        let mut body = Vec::new();
+        prost::encoding::bytes::encode(6, &endpoint, &mut body);
+        let mut payload = original.encode_to_vec();
+        prost::encoding::bytes::encode(2, &body, &mut payload);
+        state
+            .store
+            .put(
+                StoredProviderProfile::object_type(),
+                original.object_id(),
+                "custom-api",
+                "default",
+                &payload,
+                Some(r#"{"team":"platform"}"#),
+            )
+            .await
+            .unwrap();
+        assert!(
+            state
+                .store
+                .get_message_by_name::<StoredProviderProfile>("default", "custom-api")
+                .await
+                .is_err(),
+            "the stored profile is unreadable before the repair"
+        );
+        let version = state
+            .store
+            .get_by_name(
+                StoredProviderProfile::object_type(),
+                "default",
+                "custom-api",
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .resource_version;
+        let update = |expected_resource_version| {
+            authed_request(UpdateProviderProfilesRequest {
+                id: "custom-api".into(),
+                workspace_scope: Some(default_workspace_selector()),
+                expected_resource_version,
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(custom_profile("custom-api")),
+                    source: "repair.yaml".into(),
+                }),
+                ..Default::default()
+            })
+        };
+
+        // The version check still guards the replacement.
+        let concurrent = handle_update_provider_profiles(&state, update(version + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(concurrent.code(), Code::Aborted);
+
+        let repaired = handle_update_provider_profiles(&state, update(version))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(repaired.updated, "{:?}", repaired.diagnostics);
+        let after = state
+            .store
+            .get_message_by_name::<StoredProviderProfile>("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap();
+        let metadata = after.metadata.unwrap();
+        assert_eq!(metadata.id, original.object_id());
+        assert_eq!(metadata.labels["team"], "platform");
+        assert!(metadata.resource_version > version);
     }
 
     #[tokio::test]
