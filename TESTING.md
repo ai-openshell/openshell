@@ -377,7 +377,7 @@ it. The environment and the suite share a contract: a set of
 `OPENSHELL_TEST_<SERVICE>_*` environment variables that say how to reach the
 service.
 
-- **Environment.** Add an environment to `tests/tmachine/config.nix` whose
+- **Environment.** Add a feature environment, described below, whose
   setup playbook starts the service (with a restart policy, since setup is
   cached as a disk) and writes the variables as `KEY=VALUE` lines to
   `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
@@ -420,10 +420,11 @@ nix run .#openshell-test-runner -- run \
 
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
-or `ubuntu-docker-rootful-cdi`. `features` in `tests/tmachine/config.nix` lists
-each feature's setup playbooks, the inputs they read, and the bases it supports.
-To add one, add an entry there and use the generated environment name in the
-suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
+or `ubuntu-docker-rootful-cdi`. Each feature is a file,
+`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
+playbooks, the inputs they read, and the bases it supports. To add one, add a
+file there (`git add` it, since the flake only sees tracked files) and use the
+generated environment name in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
