@@ -5064,15 +5064,28 @@ impl KubernetesComputeDriver {
                 .as_deref()
                 .unwrap_or(&self.config.namespace);
             let cr_name = object.metadata.name.as_deref().unwrap_or_default();
+            let names = SandboxRuntimeNames::new(&sandbox_id);
             match sandbox_runtime_bootstrap_phase(&object) {
                 Some(SandboxRuntimeBootstrapPhase::Preparing) => {
                     // The lifecycle request that set Preparing owns the
                     // bootstrap until it has bound and released the
                     // generation. It may run on another replica, outside this
                     // replica's lifecycle gate, so reconciliation only reaps
-                    // it once the grace period runs out.
-                    self.reap_stale_sandbox_runtime_bootstrap(&lookup_api, &object)
-                        .await;
+                    // it once the grace period runs out. The namespace fence
+                    // does not depend on that claim, so it is still enforced.
+                    if self
+                        .reconcile_sandbox_runtime_fence(
+                            &lookup_api,
+                            &object,
+                            &sandbox_id,
+                            namespace,
+                            &names,
+                        )
+                        .await
+                    {
+                        self.reap_stale_sandbox_runtime_bootstrap(&lookup_api, &object)
+                            .await;
+                    }
                     continue;
                 }
                 Some(SandboxRuntimeBootstrapPhase::Releasing) => {
@@ -5099,21 +5112,19 @@ impl KubernetesComputeDriver {
                 }
                 Some(SandboxRuntimeBootstrapPhase::Released) | None => {}
             }
-            let names = SandboxRuntimeNames::new(&sandbox_id);
-            let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
-            match self.create_sandbox_runtime_fence(namespace, &names).await {
-                Ok(()) => {}
-                Err(KubernetesDriverError::Precondition(error)) => {
-                    warn!(sandbox_id, %error, "sandbox-runtime workload fence is altered; suspending workload");
-                    self.suspend_sandbox_runtime_after_dependency_failure(&lookup_api, &object)
-                        .await;
-                    continue;
-                }
-                Err(error) => {
-                    warn!(sandbox_id, %error, "could not verify sandbox-runtime workload fence; reconciliation will retry");
-                    continue;
-                }
+            if !self
+                .reconcile_sandbox_runtime_fence(
+                    &lookup_api,
+                    &object,
+                    &sandbox_id,
+                    namespace,
+                    &names,
+                )
+                .await
+            {
+                continue;
             }
+            let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
             let Ok(Ok(fence)) =
                 tokio::time::timeout(KUBE_API_TIMEOUT, policies.get(&names.workload_policy)).await
             else {
@@ -5495,6 +5506,31 @@ impl KubernetesComputeDriver {
                     sandbox = name,
                     "timed out publishing sandbox-runtime readiness transition"
                 );
+            }
+        }
+    }
+
+    /// Create or verify the namespace workload fence, suspending the sandbox
+    /// if the fence was altered. Returns whether reconciliation may continue.
+    async fn reconcile_sandbox_runtime_fence(
+        &self,
+        lookup_api: &AgentSandboxApi,
+        object: &DynamicObject,
+        sandbox_id: &str,
+        namespace: &str,
+        names: &SandboxRuntimeNames,
+    ) -> bool {
+        match self.create_sandbox_runtime_fence(namespace, names).await {
+            Ok(()) => true,
+            Err(KubernetesDriverError::Precondition(error)) => {
+                warn!(sandbox_id, %error, "sandbox-runtime workload fence is altered; suspending workload");
+                self.suspend_sandbox_runtime_after_dependency_failure(lookup_api, object)
+                    .await;
+                false
+            }
+            Err(error) => {
+                warn!(sandbox_id, %error, "could not verify sandbox-runtime workload fence; reconciliation will retry");
+                false
             }
         }
     }

@@ -344,7 +344,14 @@ mod lifecycle_reconciliation {
         version: &'static str,
         sandbox_reads: Vec<serde_json::Value>,
     ) -> (KubernetesComputeDriver, RecordedRequests) {
-        let (workload_policy, supervisor_policy) = labeled_workload_fence();
+        other_replica_driver_with_fence(version, sandbox_reads, labeled_workload_fence())
+    }
+
+    fn other_replica_driver_with_fence(
+        version: &'static str,
+        sandbox_reads: Vec<serde_json::Value>,
+        (workload_policy, supervisor_policy): (serde_json::Value, serde_json::Value),
+    ) -> (KubernetesComputeDriver, RecordedRequests) {
         let sandboxes = format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes");
         let sandbox = format!("{sandboxes}/sandbox-cr");
         let requests = RecordedRequests::default();
@@ -534,6 +541,29 @@ mod lifecycle_reconciliation {
                     "{version} {operation}"
                 );
             }
+        }
+    }
+
+    // The namespace fence does not depend on the bootstrap claim, so an
+    // altered fence suspends the workload even while the claim is fresh.
+    #[tokio::test]
+    async fn reconciliation_enforces_the_namespace_fence_during_a_fresh_bootstrap() {
+        let (mut workload_policy, supervisor_policy) = labeled_workload_fence();
+        workload_policy["spec"]["policyTypes"] = serde_json::json!(["Egress"]);
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            let sandbox =
+                format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
+            let (driver, requests) = other_replica_driver_with_fence(
+                version,
+                vec![fresh_claim(version, "restart")],
+                (workload_policy.clone(), supervisor_policy.clone()),
+            );
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert_eq!(
+                mutations(&requests),
+                vec![(http::Method::PATCH, sandbox)],
+                "{version}"
+            );
         }
     }
 
