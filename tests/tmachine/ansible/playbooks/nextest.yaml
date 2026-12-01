@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Installs the cargo-nextest release archive the host provides
-# (`cargo_nextest_archive`, pinned and checksummed in tests/tmachine/config.nix).
 ---
 - name: Install cargo-nextest
   hosts: all

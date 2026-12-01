@@ -26,8 +26,16 @@ let
   # The cargo-nextest release the guests run test archives with. The host
   # fetches it (or substitutes it from the binary cache) and the setup copies it
   # in, so guests don't download it from GitHub, whose release-asset redirects
-  # intermittently fail.
-  nextestVersion = "0.9.143";
+  # intermittently fail. It must match the cargo-nextest that builds the
+  # archives.
+  nextestVersion =
+    let
+      version = "0.9.143";
+    in
+    assert pkgs.lib.assertMsg (
+      pkgs.cargo-nextest.version == version
+    ) "the guest cargo-nextest (${version}) must match the host's (${pkgs.cargo-nextest.version})";
+    version;
   nextestReleases = {
     aarch64 = {
       triple = "aarch64-unknown-linux-musl";
@@ -46,6 +54,17 @@ let
   # Inputs every environment's setup reads.
   setupInputs = {
     cargo_nextest_archive = "${cargoNextestArchive}";
+  };
+  # The setup of an environment built on `parent`: its playbooks and inputs,
+  # then `extra`'s. A parent with a compute driver also passes it as
+  # `environment_driver`, for setup that configures the gateway's driver table.
+  setupOf = parent: extra: {
+    inherit (parent) use_galaxy;
+    playbooks = parent.playbooks ++ (extra.playbooks or [ ]);
+    inputs =
+      setupInputs
+      // (if parent ? driver then { environment_driver = parent.driver; } else { })
+      // (extra.inputs or { });
   };
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
@@ -102,9 +121,7 @@ let
     "fedora-podman-rootless"
   ];
   # An environment named <base>-<suffix>: a base with more setup playbooks and
-  # the inputs they read, run after the base's own. A base with a compute driver
-  # also passes it as `environment_driver`, for setup that configures the
-  # gateway's driver table.
+  # the inputs they read, run after the base's own.
   withSetup =
     base: suffix: setup:
     let
@@ -113,14 +130,7 @@ let
     {
       name = "${base}-${suffix}";
       inherit (parent) machine;
-      setup = {
-        inherit (parent) use_galaxy;
-        playbooks = parent.playbooks ++ setup.playbooks;
-        inputs =
-          setupInputs
-          // (if parent ? driver then { environment_driver = parent.driver; } else { })
-          // (setup.inputs or { });
-      };
+      setup = setupOf parent setup;
     };
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # A suite that needs a feature's setup runs in that environment, so the setup
@@ -182,10 +192,7 @@ let
       pkgs.lib.mapAttrsToList (name: base: {
         inherit name;
         inherit (base) machine;
-        setup = {
-          inherit (base) use_galaxy playbooks;
-          inputs = setupInputs;
-        };
+        setup = setupOf base { };
       }) bases
       ++ featureEnvironments
       ++ podmanUsernsEnvironments;
