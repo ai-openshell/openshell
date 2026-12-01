@@ -2504,6 +2504,10 @@ impl KubernetesComputeDriver {
         }
         validate_stored_kubernetes_mounts(spec, image_mount_record.as_ref())
             .map_err(tonic::Status::failed_precondition)?;
+        self.revalidate_stored_image_mount_policy(
+            workspace.map(String::as_str),
+            image_mount_record.as_ref(),
+        )?;
         if self.config.allow_driver_config && !self.config.resource_admission.enabled {
             return Ok(());
         }
@@ -2542,6 +2546,160 @@ impl KubernetesComputeDriver {
             ));
         }
         Ok(())
+    }
+
+    /// Recheck immutable image identities against current operator policy while
+    /// leaving the original admission record untouched as the drift baseline.
+    /// This is deliberately registry-free and runs on every stored-resource
+    /// admission path, including start and periodic runtime reconciliation.
+    fn revalidate_stored_image_mount_policy(
+        &self,
+        workspace: Option<&str>,
+        record: Option<&openshell_core::resource_admission::ImageMountAdmissionRecord>,
+    ) -> Result<(), tonic::Status> {
+        let Some(record) = record else {
+            // Historic no-mount sandboxes have no image-mount provenance.
+            return Ok(());
+        };
+        let workspace = workspace.ok_or_else(|| {
+            tonic::Status::failed_precondition("sandbox lacks workspace identity")
+        })?;
+        let mounts = record
+            .mounts
+            .iter()
+            .map(|mount| openshell_core::proto::datamodel::v1::ImageMount {
+                image: format!(
+                    "{}/{}@{}",
+                    mount.identity.registry, mount.identity.repository, mount.identity.digest
+                ),
+                target: mount.target.clone(),
+            })
+            .collect::<Vec<_>>();
+        let validated = openshell_core::image_mounts::validate_image_mounts_with_context(
+            &mounts,
+            Some(WORKSPACE_MOUNT_PATH),
+            KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS,
+            &[],
+        )
+        .map_err(|_| {
+            tonic::Status::failed_precondition(
+                "sandbox has an invalid image-mount admission record; recreate it",
+            )
+        })?;
+        self.config
+            .resource_admission
+            .admit_image_mounts(workspace, &validated)
+            .map_err(|error| {
+                if error.code() == tonic::Code::PermissionDenied {
+                    // A confirmed policy revocation follows the same path as
+                    // other stored-resource revocations: reject new starts and
+                    // let periodic reconciliation suspend a running workload.
+                    tonic::Status::failed_precondition(
+                        "current operator policy no longer approves a stored image mount",
+                    )
+                } else {
+                    error
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Resolve only a unique, live driver-owned supervisor. Multi-member pool
+    /// resolution must use the HA assignment/member API rather than guess.
+    pub async fn supervisor_app_endpoint(
+        &self,
+        member_id: &str,
+        runtime_address: &str,
+    ) -> Result<
+        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
+        KubernetesDriverError,
+    > {
+        if !self.config.sandbox_runtime.app_listener.common.enabled {
+            return Ok(None);
+        }
+        let Some(shared) = &self.shared_supervisor else {
+            return Ok(None);
+        };
+        let runtime_address = runtime_address
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| {
+                KubernetesDriverError::Precondition("invalid supervisor runtime address".into())
+            })?;
+        let Some(pod) =
+            Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get_opt(member_id)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+        else {
+            return Ok(None);
+        };
+        let service =
+            Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get(&shared.config().service_name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        let Some(selector) = service
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.selector.as_ref())
+            .filter(|selector| !selector.is_empty())
+        else {
+            return Ok(None);
+        };
+        if !selector.iter().all(|(key, value)| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(key))
+                == Some(value)
+        }) || pod.metadata.deletion_timestamp.is_some()
+            || pod.metadata.uid.is_none()
+        {
+            return Ok(None);
+        }
+        let app_port = u32::from(self.config.sandbox_runtime.app_listener.common.port);
+        if !pod
+            .spec
+            .as_ref()
+            .and_then(|spec| {
+                spec.containers
+                    .iter()
+                    .find(|container| container.name == "supervisor")
+            })
+            .is_some_and(|container| {
+                container.ports.as_ref().is_some_and(|ports| {
+                    ports.iter().any(|port| {
+                        port.name.as_deref() == Some("app")
+                            && u32::try_from(port.container_port).ok() == Some(app_port)
+                    })
+                }) && container.env.as_ref().is_some_and(|env| {
+                    env.iter().any(|entry| {
+                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
+                            && entry.value.as_deref() == Some("true")
+                    })
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let Some(status) = pod
+            .status
+            .filter(|status| status.phase.as_deref() == Some("Running"))
+        else {
+            return Ok(None);
+        };
+        let Some(host) = status
+            .pod_ip
+            .filter(|host| host.parse::<std::net::IpAddr>().ok() == Some(runtime_address.ip()))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            openshell_core::proto::compute::v1::SupervisorAppEndpoint {
+                host,
+                port: app_port,
+            },
+        ))
     }
 
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
@@ -13737,15 +13895,23 @@ mod tests {
             SANDBOX_KIND,
         ));
         let mut saved = DynamicObject::new("saved-image-mount", &resource);
+        saved.metadata.namespace = Some("openshell".into());
         saved.data = rendered;
-        saved.metadata.labels = Some(BTreeMap::from([(
-            LABEL_SANDBOX_WORKSPACE.into(),
-            "team-a".into(),
-        )]));
-        saved.metadata.annotations = Some(BTreeMap::from([(
-            crate::resource_admission::IMAGE_MOUNTS.into(),
-            serde_json::to_string(&record).unwrap(),
-        )]));
+        saved.metadata.labels = Some(BTreeMap::from([
+            (LABEL_SANDBOX_ID.into(), "sandbox-id".into()),
+            (LABEL_SANDBOX_WORKSPACE.into(), "team-a".into()),
+        ]));
+        saved.metadata.annotations = Some(BTreeMap::from([
+            (
+                crate::resource_admission::CONFIG_USED.into(),
+                "false".into(),
+            ),
+            (crate::resource_admission::IDENTITIES.into(), "{}".into()),
+            (
+                crate::resource_admission::IMAGE_MOUNTS.into(),
+                serde_json::to_string(&record).unwrap(),
+            ),
+        ]));
 
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
             allow_driver_config: true,
@@ -13756,6 +13922,110 @@ mod tests {
             ..Default::default()
         });
         driver.admit_stored_resources(&saved).await.unwrap();
+
+        // A current repository rule admits the same immutable identity even
+        // though the persisted record records that admission was disabled when
+        // it was created. Approval basis changes do not replace the drift baseline.
+        let approved = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+                image_mounts: vec![
+                    openshell_core::resource_admission::ImageMountAdmissionRule {
+                        workspace: "team-a".into(),
+                        registry: "registry.example.com".into(),
+                        repository: "team/tools".into(),
+                        digest: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        approved.admit_stored_resources(&saved).await.unwrap();
+
+        // Removing the current allow rule revokes new generations without any
+        // registry lookup. Existing no-mount records remain compatible below.
+        let revoked = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            ..Default::default()
+        });
+        let error = revoked.admit_stored_resources(&saved).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("no longer approves"));
+
+        // Saved mounts remain bound to the original reference, target and
+        // read-only mapping even after current-policy revalidation succeeds.
+        for tamper in ["target", "access", "removed", "added", "provenance"] {
+            let mut candidate = saved.clone();
+            match tamper {
+                "target" => {
+                    let mount = candidate.data["spec"]["podTemplate"]["spec"]["containers"][0]
+                        ["volumeMounts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|mount| mount["name"] == image_mount_volume_name(0))
+                        .unwrap();
+                    mount["mountPath"] = "/opt/other".into();
+                }
+                "access" => {
+                    let mount = candidate.data["spec"]["podTemplate"]["spec"]["containers"][0]
+                        ["volumeMounts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|mount| mount["name"] == image_mount_volume_name(0))
+                        .unwrap();
+                    mount["readOnly"] = false.into();
+                }
+                "removed" => {
+                    candidate.data["spec"]["podTemplate"]["spec"]["volumes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|volume| volume["name"] != image_mount_volume_name(0));
+                    candidate.data["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|mount| mount["name"] != image_mount_volume_name(0));
+                }
+                "added" => {
+                    let mut volume = candidate.data["spec"]["podTemplate"]["spec"]["volumes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|volume| volume["name"] == image_mount_volume_name(0))
+                        .unwrap()
+                        .clone();
+                    volume["name"] = image_mount_volume_name(1).into();
+                    candidate.data["spec"]["podTemplate"]["spec"]["volumes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(volume);
+                    candidate.data["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({
+                            "name": image_mount_volume_name(1),
+                            "mountPath": "/opt/extra",
+                            "readOnly": true
+                        }));
+                }
+                "provenance" => {
+                    candidate
+                        .metadata
+                        .annotations
+                        .as_mut()
+                        .unwrap()
+                        .remove(crate::resource_admission::IMAGE_MOUNTS);
+                }
+                _ => unreachable!(),
+            }
+            let error = approved
+                .admit_stored_resources(&candidate)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{tamper}");
+        }
 
         saved.data["spec"]["podTemplate"]["spec"]["volumes"]
             .as_array_mut()
