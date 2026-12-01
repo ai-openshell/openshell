@@ -387,12 +387,18 @@ struct SandboxRuntimeBootstrapClaim<'a> {
 }
 
 impl SandboxRuntimeBootstrapClaim<'_> {
-    /// Fail unless `current` still carries this claim, still `Preparing`.
+    /// Fail unless `current` still carries this claim. `Released` counts, so
+    /// a rollback after a write that timed out but landed still holds it.
     fn ensure_held(&self, current: &DynamicObject) -> Result<(), KubernetesDriverError> {
         let held = current.metadata.uid.as_deref() == Some(self.cr_uid)
             && sandbox_runtime_bootstrap_in_progress(current)
-            && sandbox_runtime_bootstrap_phase(current)
-                == Some(SandboxRuntimeBootstrapPhase::Preparing)
+            && matches!(
+                sandbox_runtime_bootstrap_phase(current),
+                Some(
+                    SandboxRuntimeBootstrapPhase::Preparing
+                        | SandboxRuntimeBootstrapPhase::Released
+                )
+            )
             && sandbox_runtime_bootstrap_operation(current) == Some(self.operation)
             && sandbox_runtime_generation(current) == Some(self.generation);
         if held {
@@ -4640,6 +4646,7 @@ impl KubernetesComputeDriver {
             operation: SandboxRuntimeBootstrapOperation::Restart,
             generation: generation.as_str(),
         };
+        let mut created_supervisor_pod = None;
         let restart = async {
             // Only the lease holder reconciles, and its lifecycle gate does
             // not cover requests served by other replicas. Claim the Sandbox
@@ -4650,8 +4657,8 @@ impl KubernetesComputeDriver {
             })
             .await?;
             let supervisor = match &placement {
-                SupervisorPlacement::Dedicated => GenerationSupervisor::Dedicated {
-                    pod_uid: self
+                SupervisorPlacement::Dedicated => {
+                    let pod_uid = self
                         .create_sandbox_runtime_supervisor(
                             &namespace,
                             &names,
@@ -4669,9 +4676,13 @@ impl KubernetesComputeDriver {
                             &log_level,
                             staged.upstream_proxy_ca_bundle.is_some(),
                         )
-                        .await?,
-                    connection: control_connection,
-                },
+                        .await?;
+                    created_supervisor_pod = Some(pod_uid.clone());
+                    GenerationSupervisor::Dedicated {
+                        pod_uid,
+                        connection: control_connection,
+                    }
+                }
                 SupervisorPlacement::Shared { route } => GenerationSupervisor::Shared {
                     route: route.clone(),
                 },
@@ -4737,7 +4748,17 @@ impl KubernetesComputeDriver {
             Err(error) => {
                 // The restart patch may not have recorded the sandbox instance yet.
                 self.remove_shared_instance(&placement);
-                if let Err(rollback_error) = self.stop_sandbox_inner(sandbox_id).await {
+                if let Err(rollback_error) = self
+                    .roll_back_restart(
+                        &sandbox_api,
+                        cr_name,
+                        claim,
+                        &namespace,
+                        sandbox_id,
+                        created_supervisor_pod.as_deref(),
+                    )
+                    .await
+                {
                     return Err(KubernetesDriverError::Message(format!(
                         "restart failed: {error}; rollback remains pending: {rollback_error}"
                     )));
@@ -4866,6 +4887,52 @@ impl KubernetesComputeDriver {
                 Ok(())
             }
         }
+    }
+
+    /// Roll back a failed restart. A restart that still holds its claim
+    /// suspends the Sandbox and stops it. One whose claim was superseded,
+    /// for example by another replica's restart or the lease holder's
+    /// suspension, leaves the Sandbox to that transition and deletes only
+    /// the supervisor Pod it created, by UID.
+    async fn roll_back_restart(
+        &self,
+        sandbox_api: &AgentSandboxApi,
+        cr_name: &str,
+        claim: SandboxRuntimeBootstrapClaim<'_>,
+        namespace: &str,
+        sandbox_id: &str,
+        created_supervisor_pod: Option<&str>,
+    ) -> Result<(), KubernetesDriverError> {
+        // The suspension is a claimed write, so no other transition can
+        // start between the claim check and the rollback taking over. The
+        // stop that follows is not claim-aware: if another start finishes
+        // the same stop and claims the Sandbox before this stop's final
+        // poll, this stop can still remove that start's supervisor Pod, as
+        // with any two concurrent stops.
+        let held = match patch_claimed_sandbox(&sandbox_api.api, cr_name, claim, |version| {
+            sandbox_runtime_suspension_patch(&sandbox_api.resource.version, version)
+        })
+        .await
+        {
+            Ok(_) => true,
+            Err(KubernetesDriverError::Precondition(_) | KubernetesDriverError::NotFound) => false,
+            Err(error) => return Err(error),
+        };
+        if let Some(uid) = created_supervisor_pod {
+            let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+            if let Some(pod) = pods
+                .get_opt(&SandboxRuntimeNames::new(sandbox_id).supervisor_pod)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+                && pod.metadata.uid.as_deref() == Some(uid)
+            {
+                delete_supervisor_pod_and_wait(&pods, pod).await?;
+            }
+        }
+        if held {
+            self.stop_sandbox_inner(sandbox_id).await?;
+        }
+        Ok(())
     }
 
     async fn delete_sandbox_runtime_supervisor_pod(

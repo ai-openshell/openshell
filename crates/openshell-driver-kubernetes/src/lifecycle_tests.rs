@@ -683,6 +683,43 @@ mod lifecycle_reconciliation {
         assert_eq!(patches(&requests), 2);
     }
 
+    // A slow restart's claim (gen2) was taken over by a restart on another
+    // replica (gen3), which created its own supervisor Pod under the same
+    // name. The superseded restart's rollback must leave both alone.
+    #[tokio::test]
+    async fn superseded_restart_rollback_spares_the_other_restart() {
+        let mut other_restart = our_restart_claim();
+        other_restart["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_GENERATION] =
+            serde_json::json!("gen3");
+        let (driver, requests) = other_replica_driver(SANDBOX_VERSION_V1BETA1, vec![other_restart]);
+        let sandbox_api = KubernetesComputeDriver::agent_sandbox_api(
+            driver.client.clone(),
+            SANDBOX_VERSION_V1BETA1,
+            "openshell",
+        );
+        driver
+            .roll_back_restart(
+                &sandbox_api,
+                "sandbox-cr",
+                restart_claim(),
+                "openshell",
+                "sandbox-1",
+                Some("our-supervisor-uid"),
+            )
+            .await
+            .unwrap();
+        // It looked for its own Pod, found the other restart's, and kept it.
+        assert_eq!(
+            requests_to(
+                &requests,
+                &http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1"
+            ),
+            1
+        );
+        assert_eq!(mutations(&requests), vec![]);
+    }
+
     #[tokio::test]
     async fn supervisor_deletion_does_not_wait_for_a_replacement_pod() {
         let pod = |uid: &str| {
