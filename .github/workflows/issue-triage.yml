@@ -55,3 +55,33 @@ jobs:
               issue_number: context.issue.number,
               labels: ['state:triage-needed'],
             });
+
+  label-accepted-work:
+    name: Label accepted work
+    runs-on: ubuntu-latest
+    if: github.event.repository.fork == false
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Use the merged roster and helpers, never code from the issue author.
+      - name: Check out the maintainer roster and helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            MAINTAINERS.md
+            tasks/scripts/label_accepted_issue.py
+            tasks/scripts/check_review_readiness.py
+            tasks/scripts/check_maintainer_approval.py
+            .agents/agents/labeler/bin/acceptance.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Label maintainer and collaborator issues as accepted
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: python3 tasks/scripts/label_accepted_issue.py --repo "$GH_REPO" --issue "$ISSUE_NUMBER" --apply
