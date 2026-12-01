@@ -410,7 +410,9 @@ replica started a transition such as a suspension, the request fails. A failed
 create deletes its CR. A failed restart that lost its claim leaves the CR to the
 other transition and deletes only the supervisor Pod it created. Stop and
 suspend writes don't check a claim yet
-([#6110](https://github.com/ai-openshell/openshell/issues/6110)). Before it
+([#6110](https://github.com/ai-openshell/openshell/issues/6110)), so a stop,
+including a failed restart's rollback, can remove the supervisor Pod of a start
+that claimed the CR while the stop was finishing. Before it
 deletes the supervisor Pod of a stopped sandbox, reconciliation reads the CR
 again and skips the deletion if the CR changed after its refresh.
 

@@ -588,11 +588,11 @@ mod lifecycle_reconciliation {
     }
 
     fn restart_claim() -> SandboxRuntimeBootstrapClaim<'static> {
-        SandboxRuntimeBootstrapClaim {
-            cr_uid: "cr-uid",
-            operation: SandboxRuntimeBootstrapOperation::Restart,
-            generation: "gen2",
-        }
+        SandboxRuntimeBootstrapClaim::new(
+            "cr-uid",
+            SandboxRuntimeBootstrapOperation::Restart,
+            "gen2",
+        )
     }
 
     fn our_restart_claim() -> serde_json::Value {
@@ -622,11 +622,12 @@ mod lifecycle_reconciliation {
             Some(SandboxRuntimeBootstrapPhase::Suspending),
         );
         let (api, requests) = claimed_sandbox_api(vec![our_restart_claim(), suspended], true);
-        let error = patch_claimed_sandbox(&api, "sandbox-cr", restart_claim(), |version| {
-            sandbox_operating_state_patch(SANDBOX_VERSION_V1BETA1, version, true)
-        })
-        .await
-        .unwrap_err();
+        let error = restart_claim()
+            .patch(&api, "sandbox-cr", |version| {
+                sandbox_operating_state_patch(SANDBOX_VERSION_V1BETA1, version, true)
+            })
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, KubernetesDriverError::Precondition(_)),
             "{error}"
@@ -634,11 +635,7 @@ mod lifecycle_reconciliation {
         assert_eq!(patches(&requests), 1, "only the conflicting write was sent");
 
         let (api, requests) = claimed_sandbox_api(vec![our_restart_claim()], true);
-        patch_claimed_sandbox(&api, "sandbox-cr", restart_claim(), |version| {
-            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
-        })
-        .await
-        .unwrap();
+        restart_claim().release(&api, "sandbox-cr").await.unwrap();
         assert_eq!(patches(&requests), 2, "a held claim retries the conflict");
     }
 
@@ -662,11 +659,10 @@ mod lifecycle_reconciliation {
             ("a running sandbox", running),
         ] {
             let (api, requests) = claimed_sandbox_api(vec![current], false);
-            let error = compare_and_patch_dynamic_object(&api, "sandbox-cr", |current| {
-                restart_claim().begin_patch(current)
-            })
-            .await
-            .unwrap_err();
+            let error = restart_claim()
+                .begin(&api, "sandbox-cr")
+                .await
+                .unwrap_err();
             assert!(
                 matches!(error, KubernetesDriverError::Precondition(_)),
                 "{name}: {error}"
@@ -675,11 +671,7 @@ mod lifecycle_reconciliation {
         }
 
         let (api, requests) = claimed_sandbox_api(vec![snapshot(SANDBOX_VERSION_V1BETA1, None)], true);
-        compare_and_patch_dynamic_object(&api, "sandbox-cr", |current| {
-            restart_claim().begin_patch(current)
-        })
-        .await
-        .unwrap();
+        restart_claim().begin(&api, "sandbox-cr").await.unwrap();
         assert_eq!(patches(&requests), 2);
     }
 
