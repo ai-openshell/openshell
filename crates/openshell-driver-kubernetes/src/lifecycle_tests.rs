@@ -806,10 +806,10 @@ mod image_mount_api_round_trip {
             let mut object = DynamicObject::new("image-mount-test", &resource);
             object.data = sandbox_to_k8s_spec(Some(&spec), &SandboxPodParams::default()).unwrap();
             object.metadata.namespace = Some("openshell".into());
-            object.metadata.labels = Some(BTreeMap::from([(
-                LABEL_SANDBOX_WORKSPACE.into(),
-                "team-a".into(),
-            )]));
+            object.metadata.labels = Some(BTreeMap::from([
+                (LABEL_SANDBOX_ID.into(), "image-mount-sandbox".into()),
+                (LABEL_SANDBOX_WORKSPACE.into(), "team-a".into()),
+            ]));
             let image_record = openshell_core::resource_admission::ImageMountAdmissionRecord {
                 version: 1,
                 workspace: "team-a".into(),
@@ -823,10 +823,17 @@ mod image_mount_api_round_trip {
                     approval: openshell_core::resource_admission::ImageMountApproval::ExactDigest,
                 }],
             };
-            object.metadata.annotations = Some(BTreeMap::from([(
-                crate::resource_admission::IMAGE_MOUNTS.into(),
-                serde_json::to_string(&image_record).unwrap(),
-            )]));
+            object.metadata.annotations = Some(BTreeMap::from([
+                (
+                    crate::resource_admission::CONFIG_USED.into(),
+                    "false".into(),
+                ),
+                (crate::resource_admission::IDENTITIES.into(), "{}".into()),
+                (
+                    crate::resource_admission::IMAGE_MOUNTS.into(),
+                    serde_json::to_string(&image_record).unwrap(),
+                ),
+            ]));
 
             api.create(&PostParams::default(), &object).await.unwrap();
             let fetched = api.get("image-mount-test").await.unwrap();
@@ -850,7 +857,17 @@ mod image_mount_api_round_trip {
             let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
                 allow_driver_config: true,
                 resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
-                    enabled: false,
+                    // The stored record was written under exact-digest
+                    // approval; the current repository-wide rule still admits
+                    // this same immutable digest before its next generation.
+                    image_mounts: vec![
+                        openshell_core::resource_admission::ImageMountAdmissionRule {
+                            workspace: "team-a".into(),
+                            registry: "registry.example.com".into(),
+                            repository: "team/tools".into(),
+                            digest: None,
+                        },
+                    ],
                     ..Default::default()
                 },
                 ..Default::default()
