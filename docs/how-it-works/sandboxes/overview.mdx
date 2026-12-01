@@ -1264,9 +1264,12 @@ After a gateway restart, an existing sandbox can return to `Provisioning`
 temporarily while its supervisor reconnects. Wait for the phase to return to
 `Ready` before you connect to the sandbox or execute commands.
 
-On Kubernetes, `Ready=False` with reason `PodTerminating` describes workload
-Pod teardown. The gateway treats this condition as transitional and moves the
-sandbox to `Stopped` when the backend confirms it has stopped.
+On Kubernetes, deleting a workload Pod while its sandbox is configured to run
+allows the controller to recreate the Pod. The gateway treats `PodTerminating`
+as transitional rather than a terminal error. A connected supervisor can keep
+the sandbox in `Ready` during this interval and replace the workload condition
+with `Ready=True / DependenciesReady`; this does not confirm workload readiness.
+An explicit sandbox stop settles to `Stopped` when the backend confirms it.
 
 The gateway records a successful canonical main-process exit as `Ready=False`
 with reason `MainProcessCompleted`. Nonzero and signal-normalized results use
