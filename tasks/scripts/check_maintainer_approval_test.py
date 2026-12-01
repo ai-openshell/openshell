@@ -11,6 +11,12 @@ sibling script imports directly.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
 
 import check_maintainer_approval as gate
 
@@ -22,6 +28,7 @@ TABLE = """# Maintainers
 | Evan Lezar | [@elezar](https://github.com/elezar) | NVIDIA |
 | Piotr Mlocek | [@pimlock](https://github.com/pimlock) | NVIDIA |
 """
+HEAD_SHA = "a" * 40
 
 
 def review(login: str, state: str) -> dict:
@@ -92,3 +99,108 @@ def test_exits_nonzero_on_non_maintainer_approval(tmp_path) -> None:
 
 def test_fails_closed_on_unparseable_list(tmp_path) -> None:
     assert run(tmp_path, "# Maintainers\n", [review("pimlock", "APPROVED")]) != 0
+
+
+def gator_review(state="APPROVED", review_id=1, commit_id=HEAD_SHA, bot_id=gate.GATOR_BOT_ID):
+    return {
+        "id": review_id,
+        "user": {"login": "gator-review-bot[bot]", "id": bot_id},
+        "state": state,
+        "commit_id": commit_id,
+    }
+
+
+@pytest.fixture
+def pr_metadata(monkeypatch):
+    monkeypatch.setenv("OPENSHELL_PR_HEAD_SHA", HEAD_SHA)
+    monkeypatch.setenv("OPENSHELL_PR_AUTHOR", "PiMlOcK")
+
+
+def test_current_head_app_approval_counts_for_maintainer_author(
+    tmp_path, pr_metadata
+) -> None:
+    assert run(tmp_path, TABLE, [gator_review()]) == 0
+
+
+def test_app_approval_does_not_count_for_contributor(
+    tmp_path, pr_metadata, monkeypatch
+) -> None:
+    monkeypatch.setenv("OPENSHELL_PR_AUTHOR", "outsider")
+    assert run(tmp_path, TABLE, [gator_review()]) != 0
+    assert run(tmp_path, TABLE, [gator_review(), review("pimlock", "APPROVED")]) == 0
+
+
+@pytest.mark.parametrize("missing", ["OPENSHELL_PR_AUTHOR", "OPENSHELL_PR_HEAD_SHA"])
+def test_workflow_without_pr_metadata_keeps_human_approval(
+    tmp_path, pr_metadata, monkeypatch, missing
+) -> None:
+    monkeypatch.delenv(missing)
+    assert run(tmp_path, TABLE, [gator_review()]) != 0
+    assert run(tmp_path, TABLE, [review("pimlock", "APPROVED")]) == 0
+
+
+@pytest.mark.parametrize(
+    "commit_id,bot_id",
+    [("b" * 40, gate.GATOR_BOT_ID), (None, gate.GATOR_BOT_ID), (HEAD_SHA, 123)],
+)
+def test_app_approval_requires_current_head_and_verified_identity(
+    tmp_path, pr_metadata, commit_id, bot_id
+) -> None:
+    assert run(tmp_path, TABLE, [gator_review(commit_id=commit_id, bot_id=bot_id)]) != 0
+
+
+@pytest.mark.parametrize("state", ["DISMISSED", "CHANGES_REQUESTED"])
+def test_later_decisive_app_review_supersedes_approval(
+    tmp_path, pr_metadata, state
+) -> None:
+    reviews = [gator_review(state, review_id=2), gator_review()]
+    assert run(tmp_path, TABLE, reviews) != 0
+
+
+def test_app_comment_does_not_revoke_approval(tmp_path, pr_metadata) -> None:
+    reviews = [gator_review(), gator_review("COMMENTED", review_id=2)]
+    assert run(tmp_path, TABLE, reviews) == 0
+
+
+@pytest.mark.parametrize("event_head", [HEAD_SHA, "b" * 40])
+def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval.yml").read_text()
+    )
+    step = workflow["jobs"]["maintainer-approval"]["steps"][-1]
+    (tmp_path / "MAINTAINERS.md").write_text(TABLE)
+    (tmp_path / "reviews-api.json").write_text(json.dumps([[gator_review()]]))
+    (tmp_path / "pr.json").write_text(
+        json.dumps({"user": {"login": "pimlock"}, "head": {"sha": HEAD_SHA}})
+    )
+    (tmp_path / "tasks").symlink_to(root / "tasks", target_is_directory=True)
+    gh = tmp_path / "gh"
+    gh.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  "api --paginate --slurp repos/ai-openshell/openshell/pulls/42/reviews") cat reviews-api.json ;;\n'
+        '  "api repos/ai-openshell/openshell/pulls/42") cat pr.json ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n'
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env=os.environ
+        | {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GH_REPO": "ai-openshell/openshell",
+            "PR_NUMBER": "42",
+            "EVENT_HEAD_SHA": event_head,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if event_head == HEAD_SHA:
+        assert result.returncode == 0, result.stderr
+        assert "Approved by Gator" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "PR head changed" in result.stdout
