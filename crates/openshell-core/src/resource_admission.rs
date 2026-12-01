@@ -9,17 +9,58 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::driver_utils::{LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_SANDBOX_WORKSPACE};
+use crate::image_mounts::{ImageIdentity, ValidatedImageMount, parse_image_repository};
 
 const WORKSPACE_PLACEHOLDER: &str = "${workspace}";
 const RESERVED_LABEL_KEYS: [&str; 3] =
     [LABEL_MANAGED_BY, LABEL_GATEWAY_ID, LABEL_SANDBOX_WORKSPACE];
 
-/// Label policy shared by every compute driver. A supplied map replaces defaults.
+/// Operator-owned admission policy shared by every compute driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResourceAdmissionConfig {
     pub enabled: bool,
     pub required_labels: BTreeMap<String, String>,
+    /// Positive image-mount allows. Omission preserves the legacy policy JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_mounts: Vec<ImageMountAdmissionRule>,
+}
+
+/// Operator approval for one exact workspace and OCI repository identity.
+/// Omitting `digest` approves any valid digest in the exact repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageMountAdmissionRule {
+    pub workspace: String,
+    pub registry: String,
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// Basis on which an image mount passed operator approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMountApproval {
+    ExactDigest,
+    Repository,
+    AdmissionDisabled,
+}
+
+/// Expected image-mount identities for later comparison with rendered state.
+/// Keep this record separate from a driver's observed resource inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageMountAdmissionRecord {
+    pub version: u32,
+    pub workspace: String,
+    pub mounts: Vec<AdmittedImageMount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedImageMount {
+    pub identity: ImageIdentity,
+    pub target: String,
+    pub approval: ImageMountApproval,
 }
 
 impl Default for ResourceAdmissionConfig {
@@ -33,6 +74,7 @@ impl Default for ResourceAdmissionConfig {
                     WORKSPACE_PLACEHOLDER.into(),
                 ),
             ]),
+            image_mounts: Vec::new(),
         }
     }
 }
@@ -54,24 +96,46 @@ impl DriverAdmissionConfig {
     #[must_use]
     pub fn acknowledgement(&self) -> String {
         // These types contain only strings, booleans and string-keyed maps.
+        let version = if self.resource_admission.image_mounts.is_empty() {
+            "v1"
+        } else {
+            "v2"
+        };
         format!(
-            "v1:{}",
+            "{version}:{}",
             serde_json::to_string(self).expect("serializable admission policy")
         )
     }
 
     pub fn verify_acknowledgement(&self, value: &str) -> Result<(), String> {
         self.validate()?;
-        if !self.resource_admission.enabled && value.is_empty() {
+        if !self.resource_admission.enabled
+            && self.resource_admission.image_mounts.is_empty()
+            && value.is_empty()
+        {
             // Explicit legacy-driver opt-out. The gateway still gates caller JSON.
             return Ok(());
         }
-        let policy: Self = value
-            .strip_prefix("v1:")
-            .ok_or("compute driver does not acknowledge resource admission v1")
-            .and_then(|json| {
-                serde_json::from_str(json).map_err(|_| "invalid driver admission acknowledgement")
-            })?;
+        let (version, json) = value
+            .split_once(':')
+            .ok_or("compute driver does not acknowledge versioned resource admission")?;
+        let policy: Self =
+            serde_json::from_str(json).map_err(|_| "invalid driver admission acknowledgement")?;
+        match version {
+            "v1" if policy.resource_admission.image_mounts.is_empty() => {}
+            "v1" => {
+                return Err("driver acknowledged image-mount policy with admission v1".into());
+            }
+            "v2" if !policy.resource_admission.image_mounts.is_empty() => {}
+            "v2" => {
+                return Err("driver acknowledged admission v2 without image-mount rules".into());
+            }
+            _ => {
+                return Err(
+                    "compute driver does not acknowledge a supported admission version".into(),
+                );
+            }
+        }
         if policy != *self {
             return Err(
                 "compute driver admission policy differs from gateway configuration".into(),
@@ -163,7 +227,101 @@ impl ResourceAdmissionConfig {
                 "resource_admission.required_labels must include a shared approval label".into(),
             );
         }
+        for (index, rule) in self.image_mounts.iter().enumerate() {
+            if !valid_workspace_name(&rule.workspace) {
+                return Err(format!(
+                    "resource_admission.image_mounts[{index}].workspace must be an exact valid workspace name"
+                ));
+            }
+            parse_image_repository(&rule.registry, &rule.repository).map_err(|error| {
+                format!(
+                    "resource_admission.image_mounts[{index}] has an invalid registry/repository: {error}"
+                )
+            })?;
+            if let Some(digest) = &rule.digest
+                && !valid_sha256_digest(digest)
+            {
+                return Err(format!(
+                    "resource_admission.image_mounts[{index}].digest must be sha256 followed by 64 hexadecimal characters"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Admit already-validated image attachments and return their expected
+    /// identities, targets, and approval provenance for later drift checks.
+    pub fn admit_image_mounts(
+        &self,
+        workspace: &str,
+        mounts: &[ValidatedImageMount],
+    ) -> Result<ImageMountAdmissionRecord, tonic::Status> {
+        self.validate()
+            .map_err(tonic::Status::failed_precondition)?;
+        if mounts.is_empty() {
+            return Ok(ImageMountAdmissionRecord {
+                version: 1,
+                workspace: workspace.to_string(),
+                mounts: Vec::new(),
+            });
+        }
+        if !valid_workspace_name(workspace) {
+            return Err(tonic::Status::failed_precondition(
+                "image mount admission requires a valid authorized workspace identity",
+            ));
+        }
+
+        let mut admitted = Vec::with_capacity(mounts.len());
+        for mount in mounts {
+            let approval = if !self.enabled {
+                ImageMountApproval::AdmissionDisabled
+            } else {
+                let mut repository_approval = false;
+                let mut exact_digest_approval = false;
+                for rule in &self.image_mounts {
+                    if rule.workspace != workspace {
+                        continue;
+                    }
+                    let repository = parse_image_repository(&rule.registry, &rule.repository)
+                        .map_err(tonic::Status::failed_precondition)?;
+                    if repository.registry != mount.image.identity.registry
+                        || repository.repository != mount.image.identity.repository
+                    {
+                        continue;
+                    }
+                    match &rule.digest {
+                        Some(digest)
+                            if digest.to_ascii_lowercase()
+                                == mount.image.identity.digest.to_ascii_lowercase() =>
+                        {
+                            exact_digest_approval = true;
+                        }
+                        Some(_) => {}
+                        None => repository_approval = true,
+                    }
+                }
+                if exact_digest_approval {
+                    ImageMountApproval::ExactDigest
+                } else if repository_approval {
+                    ImageMountApproval::Repository
+                } else {
+                    return Err(tonic::Status::permission_denied(format!(
+                        "image mount {}@{} is not approved for workspace '{workspace}'",
+                        mount.image.identity.registry, mount.image.identity.repository
+                    )));
+                }
+            };
+            admitted.push(AdmittedImageMount {
+                identity: mount.image.identity.clone(),
+                target: mount.target.clone(),
+                approval,
+            });
+        }
+        Ok(ImageMountAdmissionRecord {
+            version: 1,
+            workspace: workspace.to_string(),
+            mounts: admitted,
+        })
     }
 
     /// Evaluate labels read from the resource authority, never caller metadata.
@@ -230,6 +388,26 @@ impl ResourceAdmissionConfig {
     }
 }
 
+// Keep this in sync with the gateway's routable workspace-name contract.
+const MAX_WORKSPACE_NAME_BYTES: usize = 19;
+
+fn valid_workspace_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_WORKSPACE_NAME_BYTES
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && !value.contains("--")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn valid_sha256_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|encoded| {
+        encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 fn valid_label_value(value: &str) -> bool {
     value.is_empty()
         || (value.len() <= 63
@@ -276,6 +454,40 @@ fn valid_label_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mount(repository: &str, registry: &str, digest: char, target: &str) -> ValidatedImageMount {
+        let image = format!(
+            "{registry}/{repository}@sha256:{}",
+            digest.to_string().repeat(64)
+        );
+        crate::image_mounts::validate_image_mounts(&[crate::proto::datamodel::v1::ImageMount {
+            image,
+            target: target.to_string(),
+        }])
+        .unwrap()
+        .remove(0)
+    }
+
+    fn rule(
+        workspace: &str,
+        registry: &str,
+        repository: &str,
+        digest: Option<char>,
+    ) -> ImageMountAdmissionRule {
+        ImageMountAdmissionRule {
+            workspace: workspace.into(),
+            registry: registry.into(),
+            repository: repository.into(),
+            digest: digest.map(|value| format!("sha256:{}", value.to_string().repeat(64))),
+        }
+    }
+
+    fn policy_with_rules(image_mounts: Vec<ImageMountAdmissionRule>) -> ResourceAdmissionConfig {
+        ResourceAdmissionConfig {
+            image_mounts,
+            ..ResourceAdmissionConfig::default()
+        }
+    }
 
     fn labels(workspace: &str) -> BTreeMap<String, String> {
         BTreeMap::from([
@@ -370,6 +582,178 @@ mod tests {
     }
 
     #[test]
+    fn exact_digest_and_repository_rules_are_workspace_scoped() {
+        let digest_policy = policy_with_rules(vec![rule(
+            "team-a",
+            "Registry.Example.COM:05000",
+            "team/harness",
+            Some('a'),
+        )]);
+        let admitted = digest_policy
+            .admit_image_mounts(
+                "team-a",
+                &[mount(
+                    "team/harness",
+                    "registry.example.com:5000",
+                    'a',
+                    "/opt/tools/",
+                )],
+            )
+            .unwrap();
+        assert_eq!(admitted.version, 1);
+        assert_eq!(admitted.workspace, "team-a");
+        assert_eq!(admitted.mounts[0].target, "/opt/tools");
+        assert_eq!(admitted.mounts[0].identity.repository, "team/harness");
+        assert_eq!(admitted.mounts[0].approval, ImageMountApproval::ExactDigest);
+        assert!(check_driver_config(false, None).is_ok());
+        for (workspace, registry, repository, digest) in [
+            ("team-a", "registry.example.com:5000", "team/harness", 'b'),
+            ("team-b", "registry.example.com:5000", "team/harness", 'a'),
+            ("team-a", "other.example.com:5000", "team/harness", 'a'),
+            (
+                "team-a",
+                "registry.example.com:5000",
+                "team/harness-extra",
+                'a',
+            ),
+            (
+                "team-a",
+                "registry.example.com:5000",
+                "team/harness/child",
+                'a',
+            ),
+        ] {
+            assert!(
+                digest_policy
+                    .admit_image_mounts(
+                        workspace,
+                        &[mount(repository, registry, digest, "/opt/tools")],
+                    )
+                    .is_err(),
+                "{workspace} {registry}/{repository} {digest}"
+            );
+        }
+
+        let repository_policy = policy_with_rules(vec![rule(
+            "team-a",
+            "registry.example.com:5000",
+            "team/harness",
+            None,
+        )]);
+        for digest in ['a', 'b'] {
+            assert_eq!(
+                repository_policy
+                    .admit_image_mounts(
+                        "team-a",
+                        &[mount(
+                            "team/harness",
+                            "registry.example.com:5000",
+                            digest,
+                            "/opt/tools",
+                        )],
+                    )
+                    .unwrap()
+                    .mounts[0]
+                    .approval,
+                ImageMountApproval::Repository
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_rules_choose_specific_provenance_but_repository_rule_remains_authoritative() {
+        let mounts = [mount(
+            "team/harness",
+            "registry.example.com",
+            'a',
+            "/opt/tools",
+        )];
+        let combined = policy_with_rules(vec![
+            rule("team-a", "registry.example.com", "team/harness", None),
+            rule("team-a", "registry.example.com", "team/harness", Some('a')),
+        ]);
+        assert_eq!(
+            combined
+                .admit_image_mounts("team-a", &mounts)
+                .unwrap()
+                .mounts[0]
+                .approval,
+            ImageMountApproval::ExactDigest
+        );
+        let repository_only = policy_with_rules(vec![rule(
+            "team-a",
+            "registry.example.com",
+            "team/harness",
+            None,
+        )]);
+        assert_eq!(
+            repository_only
+                .admit_image_mounts("team-a", &mounts)
+                .unwrap()
+                .mounts[0]
+                .approval,
+            ImageMountApproval::Repository
+        );
+    }
+
+    #[test]
+    fn image_rules_reject_wildcards_denies_and_malformed_identities() {
+        let invalid = [
+            r#"{"image_mounts":[{"workspace":"*","registry":"registry.example.com","repository":"team/harness"}]}"#,
+            r#"{"image_mounts":[{"workspace":"team-a","registry":"registry.example.com","repository":"team/*"}]}"#,
+            r#"{"image_mounts":[{"workspace":"team-a","registry":"registry.example.com","repository":"team/harness","digest":"sha256:bad"}]}"#,
+            r#"{"image_mounts":[{"workspace":"team-a","registry":"registry.example.com","repository":"team/harness","effect":"deny"}]}"#,
+            r#"{"image_mounts":[{"workspace":"team-a","registry":"https://registry.example.com","repository":"team/harness"}]}"#,
+        ];
+        for config in invalid {
+            match serde_json::from_str::<ResourceAdmissionConfig>(config) {
+                Ok(parsed) => assert!(parsed.validate().is_err(), "{config}"),
+                Err(_) => {} // Unknown deny/effect fields fail during strict decoding.
+            }
+        }
+    }
+
+    #[test]
+    fn labels_do_not_approve_images_and_disabled_admission_only_skips_approval() {
+        let unmatched = mount("team/harness", "registry.example.com", 'a', "/opt/tools");
+        let policy = ResourceAdmissionConfig::default();
+        assert!(
+            policy
+                .admit_image_mounts("team-a", &[unmatched.clone()])
+                .is_err()
+        );
+
+        let disabled = ResourceAdmissionConfig {
+            enabled: false,
+            ..ResourceAdmissionConfig::default()
+        };
+        assert_eq!(
+            disabled
+                .admit_image_mounts("team-a", &[unmatched])
+                .unwrap()
+                .mounts[0]
+                .approval,
+            ImageMountApproval::AdmissionDisabled
+        );
+        assert!(
+            crate::image_mounts::validate_image_mounts(&[
+                crate::proto::datamodel::v1::ImageMount {
+                    image: "registry.example.com/team/harness:latest".into(),
+                    target: "/opt/tools".into(),
+                }
+            ])
+            .is_err()
+        );
+        assert!(
+            policy
+                .admit_image_mounts("team-a", &[])
+                .unwrap()
+                .mounts
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn json_gate_is_independent_of_label_opt_out() {
         let config = prost_types::Struct {
             fields: BTreeMap::from([("gpu_device_ids".into(), prost_types::Value::default())]),
@@ -411,5 +795,46 @@ mod tests {
                 .is_err()
         );
         assert!(unsafe_policy.verify_acknowledgement("").is_ok());
+
+        let image_policy = DriverAdmissionConfig {
+            resource_admission: policy_with_rules(vec![rule(
+                "team-a",
+                "registry.example.com",
+                "team/harness",
+                None,
+            )]),
+            ..DriverAdmissionConfig::default()
+        };
+        assert!(image_policy.acknowledgement().starts_with("v2:"));
+        assert!(
+            image_policy
+                .verify_acknowledgement(&image_policy.acknowledgement())
+                .is_ok()
+        );
+        let old_driver_policy = serde_json::to_string(&DriverAdmissionConfig::default()).unwrap();
+        assert!(
+            image_policy
+                .verify_acknowledgement(&format!("v1:{old_driver_policy}"))
+                .is_err()
+        );
+        let disabled_with_rules = DriverAdmissionConfig {
+            resource_admission: ResourceAdmissionConfig {
+                enabled: false,
+                image_mounts: image_policy.resource_admission.image_mounts.clone(),
+                ..ResourceAdmissionConfig::default()
+            },
+            ..DriverAdmissionConfig::default()
+        };
+        assert!(disabled_with_rules.verify_acknowledgement("").is_err());
+        assert!(
+            DriverAdmissionConfig::default()
+                .acknowledgement()
+                .starts_with("v1:")
+        );
+        assert!(
+            !DriverAdmissionConfig::default()
+                .acknowledgement()
+                .contains("image_mounts")
+        );
     }
 }

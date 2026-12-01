@@ -530,6 +530,23 @@ impl MxcComputeBackend {
             .resource_admission
             .validate()
             .map_err(tonic::Status::failed_precondition)?;
+        if let Some(template) = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+        {
+            let mounts =
+                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+            self.config
+                .resource_admission
+                .admit_image_mounts(&sandbox.workspace, &mounts)?;
+            if !mounts.is_empty() {
+                return Err(tonic::Status::failed_precondition(
+                    "mxc compute driver does not support first-class image mounts",
+                ));
+            }
+        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,

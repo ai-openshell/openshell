@@ -334,6 +334,23 @@ tests:
           path: data["gateway.toml"]
           pattern: '"platform.example.com/source" = "legacy"'
 
+  - it: renders operator image-mount admission rules from schema-v2 gateway config
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes.resource_admission:
+          image_mounts:
+            - workspace: team-a
+              registry: registry.example.com
+              repository: team/harness
+              digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+            - workspace: team-a
+              registry: registry.example.com
+              repository: team/shared-tools
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^image_mounts = \[\{ digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", registry = "registry\.example\.com", repository = "team/harness", workspace = "team-a" \}, \{ registry = "registry\.example\.com", repository = "team/shared-tools", workspace = "team-a" \}\]$'
+
   - it: leaves the workload image pull policy unset when only the global policy is configured
     set:
       global.image.pullPolicy: Always
