@@ -584,6 +584,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "corporate-proxy"
+version = "0.0.0"
+dependencies = [
+ "container-engine-support",
+ "corporate-proxy-support",
+ "host-server-support",
+ "openshell-testkit",
+ "serde_json",
+]
+
+[[package]]
+name = "corporate-proxy-support"
+version = "0.0.0"
+dependencies = [
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1881,9 +1901,12 @@ dependencies = [
 name = "keycloak-support"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "openshell-testkit",
  "serde_json",
+ "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2356,6 +2379,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oidc-auth"
+version = "0.0.0"
+dependencies = [
+ "keycloak-support",
+ "openshell-testkit",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2447,6 +2480,8 @@ dependencies = [
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
+ "h2",
+ "hyper",
  "hyper-util",
  "serde",
  "thiserror 2.0.20",
@@ -2556,6 +2591,7 @@ dependencies = [
  "noyalib",
  "openshell-bootstrap",
  "openshell-core",
+ "openshell-crypto",
  "openshell-policy",
  "openshell-providers",
  "openshell-sdk",
@@ -2563,6 +2599,9 @@ dependencies = [
  "prost-types",
  "quick-junit",
  "rand 0.9.4",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
@@ -3560,6 +3599,14 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "service-exposure"
+version = "0.0.0"
+dependencies = [
+ "openshell-testkit",
+ "serde_json",
 ]
 
 [[package]]

@@ -109,6 +109,18 @@ let
         inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
       };
     };
+    # Keycloak plus a gateway that signs users in with it, for the oidc-auth
+    # suite. Needs the deb or rpm installer, whose gateway runs mTLS.
+    oidc = {
+      bases = dockerBases;
+      setup = {
+        playbooks = [
+          "ansible/playbooks/keycloak.yaml"
+          "ansible/playbooks/oidc.yaml"
+        ];
+        inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
+      };
+    };
     ipv6 = {
       bases = [ "ubuntu-k3s" ];
       setup.playbooks = [ "ansible/playbooks/k3s-ipv6.yaml" ];
@@ -123,6 +135,12 @@ let
     config-push = {
       bases = dockerBases;
       setup.playbooks = [ "ansible/playbooks/config-push.yaml" ];
+    };
+    # A TLS-intercepting corporate proxy with Basic auth that the gateway's
+    # driver sends sandbox egress through, for the corporate-proxy suite.
+    corporate-proxy = {
+      bases = dockerBases ++ podmanBases;
+      setup.playbooks = [ "ansible/playbooks/corporate-proxy.yaml" ];
     };
   };
   featureEnvironments = pkgs.lib.concatMap (

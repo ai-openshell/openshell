@@ -91,21 +91,13 @@ let
     # `enable_bind_mounts`), which the tmachine gateway does not enable. Wrapper
     # lane.
     "driver_config_volume"
-    # The next three self-skip without wrapper-owned gateway metadata (restart
+    # The next two self-skip without wrapper-owned gateway metadata (restart
     # and configuration control), so exclude them rather than report false
     # passes. Wrapper lane.
     "local_driver_token_restart"
-    "podman_corporate_proxy"
     "podman_gateway_start"
-    # Its move to conformance is deferred until the isolation work in #4120; see
-    # #4246.
-    "provider_auto_create"
     # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
     "provider_token_exchange"
-    # Holds only the on-failure restart test until #5507; the rest moved to
-    # testkit. Nextest archive filters cannot select individual tests, so keep
-    # the complete binary in the follow-up bucket.
-    "sandbox_lifecycle"
     # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
     "transparent_tcp"
   ];

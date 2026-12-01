@@ -1642,9 +1642,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -4750,9 +4750,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "openshell-binary-identity"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "openshell-crypto",
  "openshell-isolation-interface",
- "rustix 1.1.6",
 ]
 
 [[package]]
@@ -4826,6 +4826,16 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wiremock",
+]
+
+[[package]]
+name = "openshell-container-runtime"
+version = "0.0.0"
+dependencies = [
+ "nix 0.29.0",
+ "openshell-core",
+ "rustix 1.1.6",
+ "serde_json",
 ]
 
 [[package]]
@@ -5111,6 +5121,7 @@ dependencies = [
  "hyper-util",
  "miette",
  "nix 0.29.0",
+ "openshell-container-runtime",
  "openshell-core",
  "openshell-crypto",
  "openshell-driver-sdk",
@@ -5204,10 +5215,10 @@ dependencies = [
  "miette",
  "nix 0.29.0",
  "oci-client",
+ "openshell-container-runtime",
  "openshell-core",
  "openshell-crypto",
  "openshell-driver-launch",
- "openshell-driver-podman",
  "openshell-driver-sdk",
  "openshell-isolation-interface",
  "openshell-otel",
@@ -5245,7 +5256,9 @@ dependencies = [
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
+ "h2",
  "http 1.4.0",
+ "hyper",
  "hyper-util",
  "openshell-crypto",
  "rcgen",
@@ -5934,7 +5947,6 @@ dependencies = [
  "openshell-binary-identity",
  "openshell-core",
  "openshell-crypto",
- "openshell-driver-vm",
  "openshell-isolation-interface",
  "openshell-ocsf",
  "openshell-ocsf-validate",
