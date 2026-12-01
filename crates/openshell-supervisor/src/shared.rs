@@ -65,15 +65,20 @@ from sandbox runtimes)",
         member_id: name,
         runtime_address: std::net::SocketAddr::new(advertise_ip, runtime_listen.port()),
     };
-    // The supervisor token travels only over TLS; the host verifies the
-    // gateway the way every sandbox instance does, with `OPENSHELL_TLS_CA`
-    // and `OPENSHELL_GATEWAY_TLS_SERVER_NAME`.
-    if !gateway_endpoint.starts_with("https://") {
+    // The supervisor token travels only over TLS or a local socket. Over TLS
+    // the host verifies the gateway the way every sandbox instance does, with
+    // `OPENSHELL_TLS_CA` and `OPENSHELL_GATEWAY_TLS_SERVER_NAME`. A local
+    // socket is served by a compute driver that hosts the assignment stream
+    // itself; the sandbox sessions still dial the gateway, with the same TLS
+    // settings when it uses TLS.
+    let local_socket =
+        openshell_supervisor::shared_host::local_socket_path(&gateway_endpoint).is_some();
+    if !local_socket && !gateway_endpoint.starts_with("https://") {
         return Err(miette::miette!(
-            "--gateway-endpoint must be https for --mode=shared"
+            "--gateway-endpoint must be https or unix:<absolute path> for --mode=shared"
         ));
     }
-    if std::env::var_os(openshell_core::sandbox_env::TLS_CA).is_none() {
+    if !local_socket && std::env::var_os(openshell_core::sandbox_env::TLS_CA).is_none() {
         return Err(miette::miette!(
             "{} is required for --mode=shared",
             openshell_core::sandbox_env::TLS_CA

@@ -20,6 +20,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::SandboxInstanceAssignment;
 
+/// Whether a shared supervisor can serve the instance keyed by `route` over
+/// `transport`. The route keys the instance on the host either way: a runtime
+/// that reaches the shared listener names it on the wire, and one on its own
+/// driver-provisioned Unix socket does not need to.
+fn serves_instance(transport: &SandboxTransport, route: &str) -> bool {
+    match transport {
+        SandboxTransport::RuntimeInitiatedRouted { route: named, .. } => named == route,
+        SandboxTransport::RuntimeInitiatedUnix { socket_path } => {
+            openshell_core::paths::is_posix_absolute(socket_path)
+        }
+        _ => false,
+    }
+}
+
 /// Largest launch material one assignment may carry.
 pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
@@ -143,13 +157,11 @@ impl SandboxInstanceRegistration {
         openshell_sandbox_backend::runtime_routed::validate_route_handle(&self.route)
             .map_err(|error| RegistrationError::new(error.to_string()))?;
         let descriptor = &self.runtime_descriptor;
-        match &descriptor.transport {
-            SandboxTransport::RuntimeInitiatedRouted { route, .. } if *route == self.route => {}
-            _ => {
-                return Err(RegistrationError::new(
-                    "shared supervisor sandbox instances require this route's routed transport",
-                ));
-            }
+        if !serves_instance(&descriptor.transport, &self.route) {
+            return Err(RegistrationError::new(
+                "shared supervisor sandbox instances require this route's routed transport \
+                 or their own runtime-initiated Unix socket",
+            ));
         }
         openshell_sandbox_backend::validate_runtime_coordinates(descriptor)
             .map_err(|error| RegistrationError::new(error.to_string()))?;
