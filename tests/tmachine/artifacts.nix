@@ -96,10 +96,6 @@ let
     # passes. Wrapper lane.
     "local_driver_token_restart"
     "podman_gateway_start"
-    # Holds only the on-failure restart test until #5507; the rest moved to
-    # testkit. Nextest archive filters cannot select individual tests, so keep
-    # the complete binary in the follow-up bucket.
-    "sandbox_lifecycle"
     # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
     "transparent_tcp"
   ];
