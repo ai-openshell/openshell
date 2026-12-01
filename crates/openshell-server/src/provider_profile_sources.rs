@@ -76,6 +76,8 @@ pub struct ProviderProfileSnapshot {
 pub struct IncompatibleProfile {
     pub scope: ProfileScope,
     pub id: String,
+    /// The stored row's version, which a replacement must name.
+    pub resource_version: u64,
 }
 
 #[async_trait]
@@ -155,9 +157,20 @@ impl ProviderProfileSource for UserProviderProfileSource {
                 Ok(stored) => stored,
                 Err(crate::persistence::PersistenceError::UnknownFields(reason)) => {
                     warn_incompatible_profile(id, &reason);
+                    let resource_version = store
+                        .get_by_name(StoredProviderProfile::object_type(), namespace, id)
+                        .await
+                        .map_err(|error| {
+                            crate::grpc::persistence_error_to_status(
+                                error,
+                                "fetch provider profile",
+                            )
+                        })?
+                        .map_or(0, |record| record.resource_version);
                     incompatible.push(IncompatibleProfile {
                         scope,
                         id: id.to_string(),
+                        resource_version,
                     });
                     continue;
                 }
@@ -222,7 +235,11 @@ impl ProviderProfileSource for UserProviderProfileSource {
                 hasher.update(resource_version.to_le_bytes());
                 hasher.update((id.len() as u64).to_le_bytes());
                 hasher.update(id.as_bytes());
-                incompatible.push(IncompatibleProfile { scope, id });
+                incompatible.push(IncompatibleProfile {
+                    scope,
+                    id,
+                    resource_version,
+                });
             }
         }
 
@@ -870,45 +887,60 @@ impl EffectiveProviderProfileCatalog {
         }
     }
 
+    /// The stored profile this build cannot read safely that a lookup of `id`
+    /// for `profile_workspace` would resolve to, if any.
+    ///
+    /// Resolves the way [`Self::get_type_profile_for_scope`] does: a workspace
+    /// profile applies when one exists for a non-empty profile workspace,
+    /// otherwise the platform profile.
+    pub(crate) fn incompatible_profile(
+        &self,
+        id: &str,
+        profile_workspace: &str,
+    ) -> Option<&IncompatibleProfile> {
+        let id = normalize_profile_id(id)?;
+        let incompatible_in = |scope: ProfileScope| {
+            self.incompatible
+                .iter()
+                .find(|profile| profile.scope == scope && profile.id == id)
+        };
+        if profile_workspace.is_empty() {
+            return incompatible_in(ProfileScope::Platform);
+        }
+        let readable_workspace = self
+            .profiles
+            .get(&id)
+            .is_some_and(|entry| entry.effective.scope == ProfileScope::Workspace);
+        incompatible_in(ProfileScope::Workspace).or_else(|| {
+            (!readable_workspace)
+                .then(|| incompatible_in(ProfileScope::Platform))
+                .flatten()
+        })
+    }
+
     /// Refuse a provider whose profile this build cannot read safely.
     ///
-    /// Resolves the profile the way [`Self::get_type_profile_for_scope`]
-    /// does: a workspace profile applies when one exists for a provider with
-    /// a profile workspace, otherwise the platform profile. Returns
-    /// `FAILED_PRECONDITION`, so the configuration is not admitted.
+    /// Returns `FAILED_PRECONDITION` with the stored row's `resource_version`,
+    /// so the configuration is not admitted and an operator can replace it.
     pub(crate) fn require_compatible_profile(
         &self,
         id: &str,
         profile_workspace: &str,
     ) -> Result<(), Status> {
-        let Some(id) = normalize_profile_id(id) else {
-            return Ok(());
-        };
-        let incompatible_in = |scope: ProfileScope| {
-            self.incompatible
-                .iter()
-                .any(|profile| profile.scope == scope && profile.id == id)
-        };
-        let readable_workspace = self
-            .profiles
-            .get(&id)
-            .is_some_and(|entry| entry.effective.scope == ProfileScope::Workspace);
-        let refused = if profile_workspace.is_empty() {
-            incompatible_in(ProfileScope::Platform)
-        } else {
-            incompatible_in(ProfileScope::Workspace)
-                || (!readable_workspace && incompatible_in(ProfileScope::Platform))
-        };
-        if refused {
-            return Err(crate::wire_validation::stored::incompatible_status(
-                &format!(
-                    "provider profile '{id}' uses endpoint restrictions this gateway ({}) does not \
-                 know; upgrade the gateway or replace the profile",
-                    openshell_core::VERSION
-                ),
-            ));
-        }
-        Ok(())
+        self.incompatible_profile(id, profile_workspace)
+            .map_or(Ok(()), |profile| {
+                Err(crate::wire_validation::stored::incompatible_status_with(
+                    &format!(
+                        "provider profile '{}' (resource_version {}) uses endpoint restrictions \
+                         this gateway ({}) does not know; upgrade the gateway or replace the \
+                         profile with that resource_version",
+                        profile.id,
+                        profile.resource_version,
+                        openshell_core::VERSION
+                    ),
+                    [("resource_version", profile.resource_version.to_string())],
+                ))
+            })
     }
 
     /// The non-user source that manages this profile, if any.

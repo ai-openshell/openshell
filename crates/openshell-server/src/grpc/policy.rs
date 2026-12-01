@@ -2485,7 +2485,20 @@ pub(super) async fn validate_candidate_provider_attachments(
 
 pub(super) async fn provider_policy_composition_enabled(store: &Store) -> Result<bool, Status> {
     let global_settings = load_global_settings(store).await?;
-    provider_policy_composition_enabled_in(&global_settings)
+    match provider_policy_composition_enabled_in(&global_settings) {
+        // A global policy this gateway cannot read (RFC 0027) is still an
+        // override, so composition stays off. Configuration delivery refuses
+        // it until an operator replaces it; startup and profile changes must
+        // not fail on it, or the replacement could never be accepted.
+        Err(error) if crate::wire_validation::stored::is_incompatible(&error) => {
+            warn!(
+                error = %error.message(),
+                "treating a global policy this gateway cannot read as a global override"
+            );
+            Ok(false)
+        }
+        result => result,
+    }
 }
 
 fn provider_policy_composition_enabled_in(settings: &StoredSettings) -> Result<bool, Status> {
@@ -24179,6 +24192,67 @@ mod tests {
             .expect_err("other sandboxes are still validated");
 
         assert!(error.message().contains("sandbox-upgrade"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn unreadable_global_policy_starts_the_gateway_and_can_be_replaced() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sandbox-global",
+                "sandbox-global",
+                test_policy_with_rule("base", "api.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox-global")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut newer = test_policy_with_rule("global", "api.example.com").encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        save_global_settings(
+            state.store.as_ref(),
+            &StoredSettings {
+                revision: 1,
+                settings: std::iter::once((
+                    POLICY_SETTING_KEY.to_string(),
+                    StoredSettingValue::Bytes(hex::encode(&newer)),
+                ))
+                .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        validate_provider_composition_startup_preflight(&state)
+            .await
+            .expect("an unreadable global policy must not stop the gateway");
+        let error = load_sandbox_config(&state, &sandbox).await.unwrap_err();
+        assert!(
+            crate::wire_validation::stored::is_incompatible(&error),
+            "{error}"
+        );
+
+        // A compatible replacement through the public API restores delivery.
+        handle_update_config(
+            &state,
+            with_user(Request::new(UpdateConfigRequest {
+                global: true,
+                policy: Some(test_policy_with_rule("global", "api.example.com")),
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect("a compatible global policy replaces the unreadable one");
+        let config = load_sandbox_config(&state, &sandbox).await.unwrap();
+        assert!(config.policy.is_some());
     }
 
     #[tokio::test]

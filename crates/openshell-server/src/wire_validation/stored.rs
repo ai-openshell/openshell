@@ -94,18 +94,33 @@ impl StoredPolicySource {
 /// `UNKNOWN_PROTOBUF_FIELD` reason lets callers that scan many sandboxes, such
 /// as the startup preflight, set one affected sandbox aside instead of failing.
 pub fn incompatible_status(message: &str) -> Status {
+    incompatible_status_with(message, [])
+}
+
+/// [`incompatible_status`] with extra `ErrorInfo` metadata, such as the
+/// affected row's `resource_version` an operator needs to replace it.
+pub fn incompatible_status_with<const N: usize>(
+    message: &str,
+    metadata: [(&str, String); N],
+) -> Status {
     use openshell_core::rpc_error::{self, ErrorDetails, StatusExt};
 
+    let mut details = std::collections::HashMap::from([(
+        "gateway_version".to_string(),
+        openshell_core::VERSION.to_string(),
+    )]);
+    details.extend(
+        metadata
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value)),
+    );
     Status::with_error_details(
         tonic::Code::FailedPrecondition,
         message,
         ErrorDetails::with_error_info(
             rpc_error::UNKNOWN_PROTOBUF_FIELD,
             rpc_error::ERROR_DOMAIN,
-            std::collections::HashMap::from([(
-                "gateway_version".to_string(),
-                openshell_core::VERSION.to_string(),
-            )]),
+            details,
         ),
     )
 }
