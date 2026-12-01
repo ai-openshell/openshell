@@ -27,7 +27,6 @@ PODMAN_CI_TESTS=(
   host_gateway_alias
   ocsf_jsonl_conformance
   otlp_relay
-  podman_corporate_proxy
   podman_gateway_start
   podman_host_gateway
   provider_github_app

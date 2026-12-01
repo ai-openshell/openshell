@@ -89,14 +89,10 @@ let
   podmanE2eFollowUpBinaries = [
     # Holds only the VM gateway restart test, which skips on Podman.
     "local_driver_token_restart"
-    # The next two self-skip without wrapper-owned gateway metadata (restart
-    # and configuration control), so exclude them rather than report false
-    # passes. Wrapper lane.
-    "podman_corporate_proxy"
+    # Self-skips without wrapper-owned gateway metadata (restart and
+    # configuration control), so exclude it rather than report false passes.
+    # Wrapper lane.
     "podman_gateway_start"
-    # Its move to conformance is deferred until the isolation work in #4120; see
-    # #4246.
-    "provider_auto_create"
     # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
     "provider_token_exchange"
     # Holds only the on-failure restart test until #5507; the rest moved to
