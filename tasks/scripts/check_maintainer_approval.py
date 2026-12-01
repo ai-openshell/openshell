@@ -34,6 +34,7 @@ MAINTAINER_RE = re.compile(
 DECISIVE_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 # GitHub's numeric ID for gator-review-bot[bot], independent of review text.
 GATOR_BOT_ID = 363243726
+WEB_FLOW_ID = 19864447
 
 
 def parse_maintainers(markdown: str) -> set[str]:
@@ -65,6 +66,61 @@ def parse_reviews_to_approvers(reviews: list[dict]) -> set[str]:
     }
 
 
+def verify_maintainer_commits(
+    pages: list[dict], maintainers: set[str], head_sha: str
+) -> bool:
+    """Require a complete current-head commit list and verified maintainers."""
+    commits: dict[str, dict] = {}
+    snapshot = None
+    for page in pages:
+        pr = (page.get("data") or {}).get("repository", {}).get("pullRequest")
+        if page.get("errors") or not pr or pr.get("headRefOid") != head_sha:
+            print("Could not verify PR commits for the approved head")
+            return False
+        connection = pr["commits"]
+        current = (pr["baseRefOid"], connection["totalCount"])
+        if snapshot is not None and snapshot != current:
+            print("PR commit list changed while verifying Gator approval")
+            return False
+        snapshot = current
+        for node in connection["nodes"]:
+            commit = node["commit"]
+            oid = commit["oid"]
+            if oid in commits:
+                print("Duplicate commit while verifying Gator approval")
+                return False
+            commits[oid] = commit
+    if snapshot is None or len(commits) != snapshot[1] or head_sha not in commits:
+        print("Could not verify the complete PR commit list for Gator approval")
+        return False
+
+    for oid, commit in commits.items():
+        author = ((commit.get("author") or {}).get("user") or {}).get("login", "")
+        committer = (commit.get("committer") or {}).get("user") or {}
+        signature = commit.get("signature") or {}
+        signer = (signature.get("signer") or {}).get("databaseId")
+        # GitHub-signed web commits can have no mapped committer. Verify the
+        # web-flow signer explicitly instead of trusting a raw committer email.
+        web_commit = (
+            commit.get("committedViaWeb") is True
+            and signature.get("wasSignedByGitHub") is True
+            and signer == WEB_FLOW_ID
+        )
+        maintainer_committer = (
+            committer.get("login", "").lower() in maintainers
+            and signer is not None
+            and signer == committer.get("databaseId")
+        )
+        if (
+            author.lower() not in maintainers
+            or signature.get("isValid") is not True
+            or not (web_commit or maintainer_committer)
+        ):
+            print(f"Commit {oid[:12]} is not a verified maintainer commit")
+            return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -78,6 +134,11 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         type=Path,
         help="JSON array returned by the list-reviews API",
+    )
+    parser.add_argument(
+        "--commit-pages",
+        type=Path,
+        help="Paginated GitHub GraphQL response for the PR commits",
     )
     args = parser.parse_args(argv)
     # PR metadata is passed via env so older workflow revisions can keep using
@@ -104,12 +165,20 @@ def main(argv: list[str] | None = None) -> int:
         and (gator_review.get("user") or {}).get("id") == GATOR_BOT_ID
         and gator_review.get("state", "").upper() == "APPROVED"
         and gator_review.get("commit_id") == head_sha
+        and args.commit_pages is not None
+        and verify_maintainer_commits(
+            json.loads(args.commit_pages.read_text(encoding="utf-8")),
+            maintainers,
+            head_sha,
+        )
     ):
-        print("Approved by Gator on the current head of a maintainer-authored PR")
+        print(
+            "Approved by Gator on the current head of a PR with verified maintainer commits"
+        )
         return 0
 
     print(
-        "Needs maintainer approval or current-head Gator approval of a maintainer-authored PR"
+        "Needs maintainer approval or current-head Gator approval of a maintainer-authored PR with verified maintainer commits"
     )
     return 1
 

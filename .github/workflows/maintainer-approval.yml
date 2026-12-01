@@ -66,7 +66,46 @@ jobs:
             exit 1
           fi
 
+          printf '[]\n' > commit-pages.json
+          if jq -e --arg head "$head_sha" \
+            'any(.[]; .state == "APPROVED" and .commit_id == $head and .user.type == "Bot")' \
+            reviews.json >/dev/null; then
+            # GraphQL exposes the signer and can page through the complete PR history.
+            if ! gh api graphql --paginate --slurp \
+              -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" \
+              -F number="$PR_NUMBER" -f query='
+                query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      headRefOid
+                      baseRefOid
+                      commits(first: 100, after: $endCursor) {
+                        totalCount
+                        pageInfo { hasNextPage endCursor }
+                        nodes {
+                          commit {
+                            oid
+                            author { user { login } }
+                            committer { user { login databaseId } }
+                            committedViaWeb
+                            signature {
+                              isValid
+                              signer { databaseId }
+                              wasSignedByGitHub
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }' > commit-pages.json; then
+              echo "Could not verify PR commits for Gator approval"
+              printf '[]\n' > commit-pages.json
+            fi
+          fi
+
           OPENSHELL_PR_AUTHOR="$pr_author" OPENSHELL_PR_HEAD_SHA="$head_sha" \
             python3 tasks/scripts/check_maintainer_approval.py \
             --maintainers MAINTAINERS.md \
-            --reviews reviews.json
+            --reviews reviews.json \
+            --commit-pages commit-pages.json
