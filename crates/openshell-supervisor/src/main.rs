@@ -1001,6 +1001,34 @@ mod tests {
         });
     }
 
+    /// A compute driver can host the assignment stream itself on a Unix
+    /// socket at an absolute path; the supervisor then needs no TLS CA.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_supervisor_may_dial_a_driver_hosted_unix_socket() {
+        let tls_ca = openshell_core::sandbox_env::TLS_CA;
+        test_environment::Environment::new().remove(tls_ca).run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            // Instance files cannot be created under a regular file, so the
+            // supervisor stops right after its endpoint checks.
+            let blocked = dir.path().join("file");
+            std::fs::write(&blocked, b"").unwrap();
+            let error = |endpoint: &str| {
+                shared::run(shared_args(endpoint, &blocked.join("instances")))
+                    .unwrap_err()
+                    .to_string()
+            };
+            let relative = error("unix:host.sock");
+            assert!(
+                relative.contains("--gateway-endpoint must be"),
+                "{relative}"
+            );
+            let local = error(&format!("unix:{}", dir.path().join("host.sock").display()));
+            assert!(!local.contains("--gateway-endpoint"), "{local}");
+            assert!(!local.contains(tls_ca), "{local}");
+        });
+    }
+
     #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
         assert_eq!(

@@ -1888,6 +1888,185 @@ mod tests {
         }
     }
 
+    /// An instance on its own runtime-initiated Unix socket is served there,
+    /// as a dedicated supervisor serves it, not through the shared runtime
+    /// listener; stopping the instance removes the socket.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_unix_assignment_is_served_on_its_own_socket() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let host = start_test_host(root.path());
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let socket = root.path().join("control.sock");
+        let registration = test_registration(
+            &route,
+            openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedUnix {
+                socket_path: socket.clone(),
+            },
+        );
+        host.reconcile(&assigning(&registration)).await.unwrap();
+        let is_socket = || {
+            std::fs::symlink_metadata(&socket)
+                .is_ok_and(|metadata| metadata.file_type().is_socket())
+        };
+        let mut served = false;
+        for _ in 0..100 {
+            if is_socket() {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            served,
+            "the instance never served its socket: {:?}",
+            host.list()
+        );
+        assert!(
+            host.router
+                .register(&route, &registration.runtime_descriptor.tls)
+                .is_ok(),
+            "the instance holds a route on the shared runtime listener"
+        );
+
+        host.reconcile(&AssignmentSnapshot {
+            revision: 2,
+            pool: true,
+            stop_routes: vec![route.clone()],
+            ..AssignmentSnapshot::default()
+        })
+        .await
+        .unwrap();
+        let mut removed = false;
+        for _ in 0..200 {
+            if !socket.exists() {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(removed, "the stopped instance left its socket");
+    }
+
+    #[test]
+    fn only_absolute_unix_endpoints_are_local_sockets() {
+        assert_eq!(
+            local_socket_path("unix:/run/openshell/host.sock"),
+            Some(Path::new("/run/openshell/host.sock"))
+        );
+        assert_eq!(local_socket_path("unix:host.sock"), None);
+        assert_eq!(local_socket_path("https://gateway.example:8443"), None);
+    }
+
+    /// The local socket is authenticated by the user serving it, since no TLS
+    /// does: only this process's user or root may receive the token.
+    #[test]
+    fn only_this_user_or_root_may_serve_the_local_socket() {
+        assert!(local_socket_server_allowed(1000, 1000));
+        assert!(local_socket_server_allowed(0, 1000));
+        assert!(local_socket_server_allowed(0, 0));
+        assert!(!local_socket_server_allowed(1001, 1000));
+        assert!(!local_socket_server_allowed(1000, 0));
+    }
+
+    /// A driver that hosts the assignment stream itself serves it on a local
+    /// socket. The host dials that socket with its token, even when told to
+    /// redial a network endpoint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unix_endpoint_attaches_over_its_socket_with_the_token() {
+        use openshell_core::proto::supervisor_host::v1::HostAccepted;
+        use openshell_core::proto::supervisor_host::v1::supervisor_host_server::{
+            SupervisorHost, SupervisorHostServer,
+        };
+
+        struct Host {
+            authorization: Arc<Mutex<Option<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl SupervisorHost for Host {
+            type AttachStream = std::pin::Pin<
+                Box<
+                    dyn tokio_stream::Stream<Item = Result<HostGatewayMessage, tonic::Status>>
+                        + Send,
+                >,
+            >;
+
+            async fn attach(
+                &self,
+                request: tonic::Request<tonic::Streaming<HostMessage>>,
+            ) -> Result<tonic::Response<Self::AttachStream>, tonic::Status> {
+                *self.authorization.lock().unwrap() = request
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let accepted = HostGatewayMessage {
+                    payload: Some(host_gateway_message::Payload::Accepted(HostAccepted {
+                        session_id: "session-1".to_string(),
+                        ..HostAccepted::default()
+                    })),
+                };
+                Ok(tonic::Response::new(Box::pin(tokio_stream::iter([Ok(
+                    accepted,
+                )]))))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (connections, incoming) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if connections
+                    .send(Ok::<_, std::io::Error>(stream))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let authorization = Arc::new(Mutex::new(None));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SupervisorHostServer::new(Host {
+                    authorization: authorization.clone(),
+                }))
+                .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming)),
+        );
+
+        // `{"alg":"none"}` . `{"exp":4102444800}` . signature
+        let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnbmF0dXJl";
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, token).unwrap();
+        let link = GatewayLink {
+            endpoint: format!("unix:{}", socket.display()),
+            token_file,
+            limits: test_limits(),
+        };
+
+        let (_outbound, outbound_rx) = tokio::sync::mpsc::channel(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut inbound = link
+            .open(outbound_rx, deadline, Some("https://gateway.invalid"))
+            .await
+            .unwrap();
+        let first = inbound.next().await.unwrap().unwrap();
+        assert!(matches!(
+            first.payload,
+            Some(host_gateway_message::Payload::Accepted(_))
+        ));
+        assert_eq!(
+            authorization.lock().unwrap().as_deref(),
+            Some(format!("Bearer {token}").as_str())
+        );
+    }
+
     #[test]
     fn capacity_admits_new_instances_only_up_to_the_configured_cap() {
         let assignment = |route: &str| SandboxInstanceAssignment {

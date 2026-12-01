@@ -339,6 +339,26 @@ mod tests {
         }
     }
 
+    /// A compute driver that hosts a shared supervisor itself can give an
+    /// instance its own runtime-initiated Unix socket, as a dedicated
+    /// supervisor has, at an absolute path.
+    #[test]
+    fn shared_instances_may_use_their_own_runtime_initiated_unix_socket() {
+        let own_socket = registration(SandboxTransport::RuntimeInitiatedUnix {
+            socket_path: "/run/openshell/sandbox/control.sock".into(),
+        });
+        own_socket.validate().unwrap();
+        let assignment = own_socket.to_assignment().unwrap();
+        SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        assert!(
+            registration(SandboxTransport::RuntimeInitiatedUnix {
+                socket_path: "control.sock".into(),
+            })
+            .validate()
+            .is_err()
+        );
+    }
+
     #[test]
     fn assignments_must_agree_with_their_launch_material() {
         let mismatched = SandboxInstanceAssignment {
