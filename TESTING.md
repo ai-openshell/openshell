@@ -395,10 +395,10 @@ service.
   Nextest runs each test in its own process, so the fixture builds its
   clients there from the variables. A missing variable fails the test; it
   never skips it.
-- **Documentation.** Document the variables in the fixture's module docs, so
-  anyone can run the suite against their own deployment by setting them, and
-  add a row for each to the
-  [environment contract table](tests/support/README.md#environment-contract).
+- **Documentation.** Document the variables, and the environment that sets
+  them, in the fixture's module docs, so anyone can run the suite against
+  their own deployment by setting them. Don't add them to a shared list; see
+  the [environment contract](tests/support/README.md#environment-contract).
 
 The Keycloak fixture is `tests/support/keycloak`. Run the suite that uses it
 with:
