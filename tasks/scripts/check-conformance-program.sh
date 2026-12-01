@@ -55,7 +55,7 @@ while IFS= read -r test_name; do
 done < "${work}/entries"
 
 # Accept tmachine rows of every family and the host lanes.
-known="$("${root}/tasks/scripts/e2e-suite-rows.sh" \
+known="$(uv run -q "${root}/tasks/scripts/e2e_suite_rows.py" \
     | jq -c 'map(.environment + "/" + .installer) + ["docker", "podman", "kubernetes", "vm"]')"
 # shellcheck disable=SC2016 # $name is a yq variable.
 unknown="$(known="${known}" yq -r '[.[].environments[]] | unique | .[]

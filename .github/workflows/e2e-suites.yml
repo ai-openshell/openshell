@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Runs testkit suites in tmachine environments on CI. Each row, from
-# tests/suites/ci-matrix.yaml (expanded by tasks/scripts/e2e-suite-rows.sh),
+# tests/suites/ci-matrix.yaml (expanded by tasks/scripts/e2e_suite_rows.py),
 # names a tmachine environment and installer, the family (the path of a
 # workspace under tests/suites/, such as conformance or drivers/podman) and,
 # optionally, the package in it and the gateway name the installer registers.
@@ -86,6 +86,11 @@ jobs:
           ref: ${{ inputs['source-sha'] }}
           persist-credentials: false
 
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.10.12"
+          python-version: "3.13"
+
       - name: Select the rows to run
         id: rows
         env:
@@ -94,7 +99,7 @@ jobs:
           UPGRADE_SOURCE: ${{ inputs.upgrade-source }}
         run: |
           set -euo pipefail
-          rows="$(tasks/scripts/e2e-suite-rows.sh)"
+          rows="$(uv run -q tasks/scripts/e2e_suite_rows.py)"
           # The workflow picks the runner, and the bundle target to match, so a
           # matrix change can't choose one. Only amd64 for now: CI has no arm64
           # runner with KVM for tmachine, and the caller only builds amd64 inputs.

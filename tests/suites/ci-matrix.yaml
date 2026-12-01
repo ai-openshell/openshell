@@ -4,7 +4,7 @@
 # The E2E suites CI runs in each tmachine environment. Under `environments`,
 # each environment lists its installers, and each installer the suites to run
 # with it. .github/workflows/e2e-suites.yml runs one job per suite, and
-# tasks/scripts/e2e-suite-rows.sh expands this file into those jobs.
+# tasks/scripts/e2e_suite_rows.py expands this file into those jobs.
 #
 # A suite is the path of a workspace under tests/suites/, or of a crate
 # directory in one: `drivers/podman` runs the whole workspace and

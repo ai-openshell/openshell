@@ -346,7 +346,7 @@ out of every environment until it's fixed.
 **CI.** `tests/suites/ci-matrix.yaml` lists, for each environment and
 installer, the suites CI runs there. `.github/workflows/e2e-suites.yml` runs the
 runner once per suite, environment and installer (a row), and picks the runner
-itself. Keep each list sorted; `tasks/scripts/e2e-suite-rows.sh` expands the file
+itself. Keep each list sorted; `tasks/scripts/e2e_suite_rows.py` expands the file
 and rejects unsorted lists and unknown suites or installers. Branch E2E calls it once
 per family when the `test:e2e` label is set, and a failure fails the Core E2E
 result. Release Dev and Release Qualification run the conformance and feature
