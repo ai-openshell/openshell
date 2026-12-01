@@ -692,13 +692,12 @@ pub fn draft_chunk_record_from_parts(
 ) -> PersistenceResult<DraftChunkRecord> {
     // Scan policy fields before prost drops unknown restrictions and the
     // proposed rule is re-encoded (RFC 0027).
-    match crate::wire_validation::stored::scan_draft_chunk_payload(payload) {
-        Ok(()) | Err(crate::wire_validation::WireRejection::Malformed(_)) => {}
-        Err(rejection) => {
-            return Err(PersistenceError::UnknownFields(format!(
-                "draft chunk {id}: {rejection}"
-            )));
-        }
+    // A partial scan never passes, even where prost would decode the bytes.
+    if let Err(rejection) = crate::wire_validation::stored::scan_draft_chunk_payload(payload) {
+        crate::wire_validation::stored::StoredPolicySource::Draft.count();
+        return Err(PersistenceError::UnknownFields(format!(
+            "draft chunk {id}: {rejection}"
+        )));
     }
     let wrapper = DraftChunkPayload::decode(payload)
         .map_err(|e| PersistenceError::Decode(format!("decode draft chunk wrapper failed: {e}")))?;

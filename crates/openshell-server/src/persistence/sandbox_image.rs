@@ -48,11 +48,27 @@ fn decode_state(sandbox_id: &str, payload: &[u8]) -> PersistenceResult<StoredSan
     Ok(state)
 }
 
+#[cfg(test)]
 fn decode_sandbox(
     sandbox_id: &str,
     payload: &[u8],
     resource_version: i64,
 ) -> PersistenceResult<Sandbox> {
+    decode_locked_sandbox(sandbox_id, payload, resource_version).map(|locked| locked.sandbox)
+}
+
+/// A locked sandbox row: the decoded message and the stored bytes it came
+/// from, so a rewrite can keep `spec.policy` fields this build does not know.
+struct LockedSandbox {
+    sandbox: Sandbox,
+    payload: Vec<u8>,
+}
+
+fn decode_locked_sandbox(
+    sandbox_id: &str,
+    payload: &[u8],
+    resource_version: i64,
+) -> PersistenceResult<LockedSandbox> {
     if resource_version < 1 {
         return Err(PersistenceError::Database(
             "invalid sandbox resource version".into(),
@@ -72,7 +88,7 @@ fn decode_sandbox(
     }
     // The SQL column, not a possibly stale protobuf field, is authoritative.
     sandbox.set_resource_version(resource_version.cast_unsigned());
-    Ok(sandbox)
+    Ok(LockedSandbox { sandbox, payload })
 }
 
 fn resource_version(sandbox: &Sandbox) -> u64 {
@@ -360,7 +376,11 @@ ORDER BY id LIMIT $2",
         expected_resource_version: u64,
     ) -> PersistenceResult<bool> {
         let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = match tx.lock_sandbox(sandbox_id).await {
+        let sandbox = match tx
+            .lock_sandbox(sandbox_id)
+            .await
+            .map(|locked| locked.sandbox)
+        {
             Ok(sandbox) => sandbox,
             Err(PersistenceError::Conflict {
                 current_resource_version: None,
@@ -449,18 +469,24 @@ ORDER BY id LIMIT $2",
         intent: &StoredSandboxImageUpdate,
     ) -> PersistenceResult<Sandbox> {
         let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = tx.lock_sandbox(sandbox_id).await?;
+        let locked = tx.lock_sandbox(sandbox_id).await?;
         let state = tx.lock_state(sandbox_id).await?;
-        let previous_version = resource_version(&sandbox);
+        let previous_version = resource_version(&locked.sandbox);
         let (sandbox, state) = project_begin(
-            sandbox,
+            locked.sandbox,
             state,
             expected_sandbox_resource_version,
             expected_revision,
             intent,
         )?;
-        tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
-            .await?;
+        tx.write_projection(
+            sandbox_id,
+            previous_version,
+            &locked.payload,
+            &sandbox,
+            &state,
+        )
+        .await?;
         tx.commit().await?;
         Ok(sandbox)
     }
@@ -472,16 +498,22 @@ ORDER BY id LIMIT $2",
         intent: &StoredSandboxImageUpdate,
     ) -> PersistenceResult<Sandbox> {
         let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = tx.lock_sandbox(sandbox_id).await?;
+        let locked = tx.lock_sandbox(sandbox_id).await?;
         let state = tx.lock_state(sandbox_id).await?;
-        let previous_version = resource_version(&sandbox);
-        let (sandbox, state) = project_complete(sandbox, state, intent)?;
+        let previous_version = resource_version(&locked.sandbox);
+        let (sandbox, state) = project_complete(locked.sandbox, state, intent)?;
         if resource_version(&sandbox) == previous_version {
             tx.commit().await?;
             return Ok(sandbox);
         }
-        tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
-            .await?;
+        tx.write_projection(
+            sandbox_id,
+            previous_version,
+            &locked.payload,
+            &sandbox,
+            &state,
+        )
+        .await?;
         tx.commit().await?;
         Ok(sandbox)
     }
@@ -506,7 +538,7 @@ impl ImageTransaction {
         .map_err(|error| map_db_error(&error))
     }
 
-    async fn lock_sandbox(&mut self, sandbox_id: &str) -> PersistenceResult<Sandbox> {
+    async fn lock_sandbox(&mut self, sandbox_id: &str) -> PersistenceResult<LockedSandbox> {
         let row = match self {
             Self::Sqlite(tx) => {
                 sqlx::query_as::<_, (Vec<u8>, i64)>(
@@ -529,7 +561,7 @@ WHERE object_type = 'sandbox' AND id = $1 FOR UPDATE",
         }
         .map_err(|error| map_db_error(&error))?
         .ok_or_else(|| conflict(None))?;
-        decode_sandbox(sandbox_id, &row.0, row.1)
+        decode_locked_sandbox(sandbox_id, &row.0, row.1)
     }
 
     async fn lock_state(
@@ -563,10 +595,14 @@ WHERE object_type = 'sandbox' AND id = $1 FOR UPDATE",
             .transpose()
     }
 
+    /// `stored_payload` is the locked row's migrated payload. Its
+    /// `spec.policy` bytes are kept when the projection left the policy this
+    /// build understands unchanged (RFC 0027).
     async fn write_projection(
         &mut self,
         sandbox_id: &str,
         previous_version: u64,
+        stored_payload: &[u8],
         sandbox: &Sandbox,
         state: &StoredSandboxImageState,
     ) -> PersistenceResult<()> {
@@ -574,7 +610,12 @@ WHERE object_type = 'sandbox' AND id = $1 FOR UPDATE",
             PersistenceError::Encode("sandbox resource version exceeds database range".into())
         })?;
         let now_ms = current_time_ms();
-        let sandbox_payload = sandbox.encode_to_vec();
+        let sandbox_payload =
+            crate::wire_validation::sandbox_policy::encode_preserving_spec_policy(
+                stored_payload,
+                sandbox,
+            )
+            .unwrap_or_else(|_| sandbox.encode_to_vec());
         let labels = sandbox.metadata.as_ref().map(|metadata| &metadata.labels);
         let labels = serde_json::to_value(labels)
             .map_err(|error| PersistenceError::Encode(error.to_string()))?;
@@ -1090,6 +1131,55 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn image_updates_preserve_newer_spec_policy_bytes() {
+        use crate::wire_validation::sandbox_policy::{extract_spec_policy, splice_spec_policy};
+
+        let store = super::super::test_store().await;
+        let mut original = sandbox();
+        let policy = openshell_core::proto::SandboxPolicy {
+            version: 1,
+            ..Default::default()
+        };
+        original.spec.as_mut().unwrap().policy = Some(policy.clone());
+        // A restriction from a newer gateway that this build does not know.
+        let mut newer = policy.encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        store
+            .put(
+                "sandbox",
+                "sandbox-id",
+                original.metadata.as_ref().unwrap().name.as_str(),
+                original.metadata.as_ref().unwrap().workspace.as_str(),
+                &splice_spec_policy(&original.encode_to_vec(), Some(&newer)).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let stored_policy = || async {
+            let record = store.get("sandbox", "sandbox-id").await.unwrap().unwrap();
+            extract_spec_policy(&record.payload).unwrap()
+        };
+        let current = store
+            .get_message::<Sandbox>("sandbox-id")
+            .await
+            .unwrap()
+            .unwrap();
+
+        store
+            .begin_sandbox_image_update("sandbox-id", resource_version(&current), 0, &intent())
+            .await
+            .unwrap();
+        assert_eq!(stored_policy().await, Some(newer.clone()), "after begin");
+
+        store
+            .complete_sandbox_image_update("sandbox-id", &intent())
+            .await
+            .unwrap();
+        assert_eq!(stored_policy().await, Some(newer), "after complete");
     }
 
     #[tokio::test]

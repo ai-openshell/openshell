@@ -30,7 +30,7 @@ const LEGACY: ScanOptions<'static> = ScanOptions {
     allowed_reserved: LEGACY_STORED_POLICY_RESERVED,
 };
 
-/// Where a stored policy was loaded from.
+/// Where a stored policy-bearing payload was loaded from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoredPolicySource {
     /// A sandbox policy revision.
@@ -39,6 +39,10 @@ pub enum StoredPolicySource {
     Global,
     /// `Sandbox.spec.policy`.
     Spec,
+    /// A policy advisor draft chunk.
+    Draft,
+    /// A custom provider profile's endpoints.
+    ProviderProfile,
 }
 
 impl StoredPolicySource {
@@ -48,6 +52,8 @@ impl StoredPolicySource {
             Self::History => "policy_history",
             Self::Global => "global_policy",
             Self::Spec => "spec_policy",
+            Self::Draft => "draft_chunk",
+            Self::ProviderProfile => "provider_profile",
         }
     }
 
@@ -56,44 +62,45 @@ impl StoredPolicySource {
             Self::History => "sandbox policy history",
             Self::Global => "global policy setting",
             Self::Spec => "sandbox spec policy",
+            Self::Draft => "policy draft chunk",
+            Self::ProviderProfile => "provider profile endpoints",
         }
+    }
+
+    /// Count a stored payload this build refuses.
+    pub fn count(self) {
+        metrics::counter!(
+            "openshell_server_stored_policy_unknown_fields_total",
+            "source" => self.label(),
+        )
+        .increment(1);
+    }
+
+    /// Count `rejection` and return the status refusing the stored payload.
+    ///
+    /// `FAILED_PRECONDITION` makes configuration delivery mark the
+    /// configuration not admitted.
+    pub fn reject(self, rejection: &WireRejection) -> Status {
+        self.count();
+        Status::failed_precondition(format!(
+            "{} cannot be read safely by this gateway ({}); upgrade the gateway or \
+             replace the stored data ({rejection})",
+            self.description(),
+            openshell_core::VERSION
+        ))
     }
 }
 
-/// Count a stored payload this build refuses, by where it was stored.
-fn count(source: &'static str) {
-    metrics::counter!(
-        "openshell_server_stored_policy_unknown_fields_total",
-        "source" => source,
-    )
-    .increment(1);
-}
-
-/// Refuse a stored policy with unknown fields or enum values.
+/// Refuse a stored policy this build cannot scan completely.
 ///
-/// Returns `FAILED_PRECONDITION` so configuration delivery marks the
-/// configuration not admitted. Malformed bytes pass through: the caller's
-/// `prost` decode reports them exactly as before.
+/// Unknown fields, unknown enum values, and bytes the scanner cannot parse
+/// are all refused before `prost` decodes the policy: a partial scan never
+/// passes, even where `prost` itself would decode the bytes.
 pub fn require_known_stored_policy(
     payload: &[u8],
     source: StoredPolicySource,
 ) -> Result<(), Status> {
-    match scan_named(SANDBOX_POLICY, payload, LEGACY) {
-        Ok(()) | Err(WireRejection::Malformed(_)) => Ok(()),
-        Err(rejection) => {
-            count(source.label());
-            Err(stored_rejection(source.description(), &rejection))
-        }
-    }
-}
-
-/// The status for a stored policy this build cannot represent.
-pub fn stored_rejection(source: &str, rejection: &WireRejection) -> Status {
-    Status::failed_precondition(format!(
-        "{source} uses protobuf fields this gateway ({}) does not know; \
-         upgrade the gateway or replace the policy ({rejection})",
-        openshell_core::VERSION
-    ))
+    scan_named(SANDBOX_POLICY, payload, LEGACY).map_err(|rejection| source.reject(&rejection))
 }
 
 /// Scan the policy-bearing fields of a raw `DraftChunkPayload`.
@@ -106,7 +113,7 @@ pub fn scan_draft_chunk_payload(payload: &[u8]) -> Result<(), WireRejection> {
             _ => continue,
         };
         require_len(field.wire_type)?;
-        scan_named(message, field.value, LEGACY).inspect_err(|_| count("draft_chunk"))?;
+        scan_named(message, field.value, LEGACY)?;
     }
     Ok(())
 }
@@ -129,8 +136,7 @@ pub fn scan_stored_provider_profile(payload: &[u8]) -> Result<(), WireRejection>
                 NETWORK_ENDPOINT,
                 profile_field.value,
                 ScanOptions::default(),
-            )
-            .inspect_err(|_| count("provider_profile"))?;
+            )?;
         }
     }
     Ok(())
@@ -207,8 +213,15 @@ mod tests {
     }
 
     #[test]
-    fn malformed_stored_policy_is_left_to_the_decoder() {
-        assert!(require_known_stored_policy(&[0x2a, 0x05], StoredPolicySource::History).is_ok());
+    fn unscannable_stored_policy_is_refused() {
+        // A truncated field, and an unknown group that prost would skip.
+        for payload in [&[0x2a, 0x05][..], &[0xa3, 0x38, 0xa4, 0x38][..]] {
+            let status =
+                require_known_stored_policy(payload, StoredPolicySource::History).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        }
+        // prost accepts the group, so the scanner is the only guard.
+        assert!(<SandboxPolicy as Message>::decode(&[0xa3, 0x38, 0xa4, 0x38][..]).is_ok());
     }
 
     #[test]

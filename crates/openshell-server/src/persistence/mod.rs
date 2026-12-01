@@ -341,7 +341,7 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
+pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
@@ -361,12 +361,11 @@ fn require_known_policy_fields(object_type: &str, payload: &[u8]) -> Persistence
     if object_type != <crate::storage_proto::StoredProviderProfile as ObjectType>::object_type() {
         return Ok(());
     }
-    match crate::wire_validation::stored::scan_stored_provider_profile(payload) {
-        Ok(()) | Err(crate::wire_validation::WireRejection::Malformed(_)) => Ok(()),
-        Err(rejection) => Err(PersistenceError::UnknownFields(format!(
-            "provider profile endpoints: {rejection}"
-        ))),
-    }
+    // A partial scan never passes, even where prost would decode the bytes.
+    crate::wire_validation::stored::scan_stored_provider_profile(payload).map_err(|rejection| {
+        crate::wire_validation::stored::StoredPolicySource::ProviderProfile.count();
+        PersistenceError::UnknownFields(format!("provider profile endpoints: {rejection}"))
+    })
 }
 
 /// Dispatch a method call to the underlying store implementation.

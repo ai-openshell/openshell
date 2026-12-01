@@ -3483,9 +3483,11 @@ pub(super) async fn handle_delete_provider_profile(
         )));
     }
 
+    // Read the row without decoding it: a profile this build cannot read
+    // safely (RFC 0027) must still be removable.
     let existing = state
         .store
-        .get_message_by_name::<StoredProviderProfile>(&workspace, &id)
+        .get_by_name(StoredProviderProfile::object_type(), &workspace, &id)
         .await
         .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?;
     let Some(existing) = existing else {
@@ -3504,7 +3506,7 @@ pub(super) async fn handle_delete_provider_profile(
 
     state
         .store
-        .delete(StoredProviderProfile::object_type(), existing.object_id())
+        .delete(StoredProviderProfile::object_type(), &existing.id)
         .await
         .map_err(|e| Status::internal(format!("delete provider profile failed: {e}")))?;
     publish_provider_profile_change(state, &workspace);

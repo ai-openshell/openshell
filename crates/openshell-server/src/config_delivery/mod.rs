@@ -1836,6 +1836,59 @@ mod tests {
         assert_eq!(error.code(), Code::FailedPrecondition);
     }
 
+    #[tokio::test]
+    async fn unreadable_provider_profile_rejects_only_dependent_configurations() {
+        use openshell_core::proto::{NetworkEndpoint, ProviderProfile};
+        use prost::Message as _;
+
+        let state = push_state().await;
+        // A platform profile for `github` whose endpoint carries a restriction
+        // from a newer gateway.
+        let mut endpoint = NetworkEndpoint {
+            host: "api.github.com".into(),
+            port: 443,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut endpoint);
+        prost::encoding::encode_varint(1, &mut endpoint);
+        let mut profile = ProviderProfile {
+            id: "github".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::bytes::encode(6, &endpoint, &mut profile);
+        let mut stored = Vec::new();
+        prost::encoding::bytes::encode(2, &profile, &mut stored);
+        state
+            .store
+            .put(
+                "provider_profile",
+                "github-profile",
+                "github",
+                "",
+                &stored,
+                None,
+            )
+            .await
+            .unwrap();
+        put_provider(&state, "gh").await;
+        put_sandbox(&state, "uses-profile", &["gh"]).await;
+        put_sandbox(&state, "unrelated", &[]).await;
+
+        assert_not_admitted(
+            build_sandbox_config(&state, "uses-profile", Vec::new())
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            build_sandbox_config(&state, "unrelated", Vec::new())
+                .await
+                .unwrap(),
+            Some(BuiltSandboxConfig::Built(..))
+        ));
+    }
+
     #[test]
     fn fanout_marks_ten_thousand_sessions_once_each() {
         let delivery = ConfigDelivery::for_db_connections(5);

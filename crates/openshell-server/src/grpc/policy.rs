@@ -1152,7 +1152,7 @@ async fn reconcile_pending_chunks_covered_by_policy(
         .store
         .list_draft_chunks(sandbox_id, Some("pending"))
         .await
-        .map_err(|error| Status::internal(format!("list pending chunks failed: {error}")))?;
+        .map_err(|error| super::persistence_error_to_status(error, "list pending chunks"))?;
     let mut reconciled = 0;
     for chunk in pending {
         let Some(rule) = decode_draft_chunk_rule(&chunk)? else {
@@ -1230,7 +1230,7 @@ async fn refresh_pending_chunk_evaluations(
         .store
         .list_draft_chunks(sandbox.object_id(), Some("pending"))
         .await
-        .map_err(|error| Status::internal(format!("list pending chunks failed: {error}")))?;
+        .map_err(|error| super::persistence_error_to_status(error, "list pending chunks"))?;
     if pending.len() > MAX_PENDING_REFRESH_PER_POLICY_CHANGE {
         debug!(
             sandbox_id = %sandbox.object_id(),
@@ -1824,7 +1824,7 @@ async fn auto_approve_chunk(
         .store
         .get_draft_chunk(chunk_id)
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+        .map_err(|e| super::persistence_error_to_status(e, "fetch chunk"))?
         .ok_or_else(|| Status::not_found("chunk not found"))?;
 
     // The chunk may have been superseded or rejected by something else
@@ -2002,9 +2002,13 @@ async fn current_effective_policy_from_records(
             .await
             .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?
     };
-    if global_policy.is_none() && latest_policy.is_none() {
-        require_known_spec_policy(state.store.as_ref(), sandbox).await?;
-    }
+    let checked;
+    let sandbox = if global_policy.is_none() && latest_policy.is_none() {
+        checked = Box::pin(with_known_spec_policy(state.store.as_ref(), sandbox)).await?;
+        &checked
+    } else {
+        sandbox
+    };
     effective_policy_from_captured_inputs(
         catalog,
         records,
@@ -2439,11 +2443,10 @@ pub(super) async fn current_base_policy_for_sandbox(
         let (policy, _) = canonical_policy_record_identity(&record)?;
         return Ok(policy);
     }
-    require_known_spec_policy(store, sandbox).await?;
-    sandbox
+    Box::pin(with_known_spec_policy(store, sandbox))
+        .await?
         .spec
-        .as_ref()
-        .and_then(|spec| spec.policy.clone())
+        .and_then(|spec| spec.policy)
         .map_or_else(
             || Ok(ProtoSandboxPolicy::default()),
             |policy| validate_and_canonicalize_stored_policy(policy, STORED_POLICY_SOURCE_SPEC),
@@ -3014,10 +3017,17 @@ async fn build_sandbox_config_snapshot_with_sources(
                 .as_ref()
                 .ok_or_else(|| Status::internal("sandbox has no spec"))?;
 
-            match spec.policy.clone() {
+            let spec_policy = if spec.policy.is_some() {
+                Box::pin(with_known_spec_policy(state.store.as_ref(), sandbox))
+                    .await?
+                    .spec
+                    .and_then(|spec| spec.policy)
+            } else {
+                None
+            };
+            match spec_policy {
                 None => (None, 0, String::new(), PolicySource::Sandbox),
                 Some(spec_policy) => {
-                    require_known_spec_policy(state.store.as_ref(), sandbox).await?;
                     let spec_policy = validate_and_canonicalize_stored_policy(
                         spec_policy,
                         STORED_POLICY_SOURCE_SPEC,
@@ -3230,9 +3240,14 @@ pub async fn initialize_policy_history(
     sandbox: &Sandbox,
     status: InitialPolicyHistoryStatus,
 ) -> Result<bool, Status> {
-    let Some(policy) = sandbox.spec.as_ref().and_then(|spec| spec.policy.as_ref()) else {
+    if sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.policy.as_ref())
+        .is_none()
+    {
         return Ok(false);
-    };
+    }
     if store
         .get_latest_policy(sandbox.object_id())
         .await
@@ -3241,9 +3256,14 @@ pub async fn initialize_policy_history(
     {
         return Ok(false);
     }
-    require_known_spec_policy(store, sandbox).await?;
-    let policy =
-        validate_and_canonicalize_stored_policy(policy.clone(), STORED_POLICY_SOURCE_SPEC)?;
+    let Some(policy) = with_known_spec_policy(store, sandbox)
+        .await?
+        .spec
+        .and_then(|spec| spec.policy)
+    else {
+        return Ok(false);
+    };
+    let policy = validate_and_canonicalize_stored_policy(policy, STORED_POLICY_SOURCE_SPEC)?;
     store
         .put_initial_policy_revision(
             &PolicyRecord {
@@ -4669,7 +4689,7 @@ async fn handle_update_config_inner(
             super::persistence_error_to_status(error, "acquire policy mutation lock")
         })?;
     // Merges build on, and replacements compare against, the spec baseline.
-    require_known_spec_policy(state.store.as_ref(), &sandbox).await?;
+    let sandbox = with_known_spec_policy(state.store.as_ref(), &sandbox).await?;
     if has_merge_ops {
         let global_settings = load_global_settings(state.store.as_ref()).await?;
         if global_settings.settings.contains_key(POLICY_SETTING_KEY) {
@@ -5954,7 +5974,7 @@ pub(super) async fn handle_submit_policy_analysis(
                 .list_draft_chunks(&sandbox_id, None)
                 .await
                 .map_err(|error| {
-                    Status::internal(format!("list draft chunks for dedup failed: {error}"))
+                    super::persistence_error_to_status(error, "list draft chunks for dedup")
                 })?;
             incoming_observation_key
                 .as_ref()
@@ -6213,7 +6233,7 @@ pub(super) async fn handle_get_draft_policy(
         .store
         .list_draft_chunks(&sandbox_id, status_filter)
         .await
-        .map_err(|e| Status::internal(format!("list draft chunks failed: {e}")))?;
+        .map_err(|e| super::persistence_error_to_status(e, "list draft chunks"))?;
 
     let draft_version = state
         .store
@@ -6286,7 +6306,7 @@ async fn handle_approve_draft_chunk_inner(
         .store
         .get_draft_chunk(&req.chunk_id)
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+        .map_err(|e| super::persistence_error_to_status(e, "fetch chunk"))?
         .ok_or_else(|| Status::not_found("chunk not found"))?;
     ensure_chunk_belongs_to_sandbox(&chunk, &sandbox_id)?;
 
@@ -6432,7 +6452,7 @@ async fn handle_reject_draft_chunk_inner(
         .store
         .get_draft_chunk(&req.chunk_id)
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+        .map_err(|e| super::persistence_error_to_status(e, "fetch chunk"))?
         .ok_or_else(|| Status::not_found("chunk not found"))?;
     ensure_chunk_belongs_to_sandbox(&chunk, &sandbox_id)?;
 
@@ -6537,7 +6557,7 @@ async fn handle_approve_all_draft_chunks_inner(
         .store
         .list_draft_chunks(&sandbox_id, Some("pending"))
         .await
-        .map_err(|e| Status::internal(format!("list draft chunks failed: {e}")))?;
+        .map_err(|e| super::persistence_error_to_status(e, "list draft chunks"))?;
 
     if pending_chunks.is_empty() {
         return Err(Status::failed_precondition("no pending chunks to approve"));
@@ -6845,7 +6865,7 @@ pub(super) async fn handle_edit_draft_chunk(
         .store
         .get_draft_chunk(&req.chunk_id)
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+        .map_err(|e| super::persistence_error_to_status(e, "fetch chunk"))?
         .ok_or_else(|| Status::not_found("chunk not found"))?;
     ensure_chunk_belongs_to_sandbox(&chunk, &sandbox_id)?;
 
@@ -6918,7 +6938,7 @@ async fn handle_undo_draft_chunk_inner(
         .store
         .get_draft_chunk(&req.chunk_id)
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+        .map_err(|e| super::persistence_error_to_status(e, "fetch chunk"))?
         .ok_or_else(|| Status::not_found("chunk not found"))?;
     ensure_chunk_belongs_to_sandbox(&chunk, &sandbox_id)?;
 
@@ -7038,7 +7058,7 @@ pub(super) async fn handle_get_draft_history(
         .store
         .list_draft_chunks(&sandbox_id, None)
         .await
-        .map_err(|e| Status::internal(format!("list draft chunks failed: {e}")))?;
+        .map_err(|e| super::persistence_error_to_status(e, "list draft chunks"))?;
 
     let mut entries: Vec<DraftHistoryEntry> = Vec::new();
 
@@ -7090,38 +7110,62 @@ pub(super) async fn handle_get_draft_history(
 // Policy helper functions
 // ---------------------------------------------------------------------------
 
-/// Refuse a sandbox spec policy whose stored bytes carry restrictions this
-/// build would drop (RFC 0027).
+/// Check `sandbox.spec.policy` against the raw stored row before it is used
+/// (RFC 0027).
 ///
-/// The decoded `Sandbox` has already lost unknown fields, so read the raw
-/// row. Call before evaluating, canonicalizing, comparing, or delivering a
-/// spec policy.
-pub async fn require_known_spec_policy(store: &Store, sandbox: &Sandbox) -> Result<(), Status> {
-    if sandbox
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.policy.as_ref())
-        .is_none()
-    {
-        return Ok(());
-    }
+/// A decoded `Sandbox` has already lost unknown fields, so the raw row decides:
+///
+/// - When the caller's policy equals the known fields of the stored policy,
+///   it came from that row. The row is scanned and a policy with restrictions
+///   this build does not know is refused.
+/// - When a sandbox read from storage no longer matches the row, the row
+///   changed after the read and the check cannot vouch for the caller's copy:
+///   `ABORTED`, so the caller reads again. Resource versions are not enough
+///   here, because unconditional writes keep them.
+/// - An unsaved sandbox (resource version 0) holds a policy this build
+///   constructed, which no stored bytes back.
+///
+/// Call before evaluating, canonicalizing, comparing, or delivering a spec
+/// policy, and use the returned sandbox.
+pub async fn with_known_spec_policy(store: &Store, sandbox: &Sandbox) -> Result<Sandbox, Status> {
+    use crate::wire_validation::stored::{StoredPolicySource, require_known_stored_policy};
+
+    let Some(policy) = sandbox.spec.as_ref().and_then(|spec| spec.policy.as_ref()) else {
+        return Ok(sandbox.clone());
+    };
+    let read_version = openshell_core::GetResourceVersion::get_resource_version(sandbox);
     let Some(record) = store
         .get(Sandbox::object_type(), sandbox.object_id())
         .await
         .map_err(|error| super::persistence_error_to_status(error, "fetch sandbox"))?
     else {
-        return Ok(());
+        if read_version == 0 {
+            return Ok(sandbox.clone());
+        }
+        return Err(Status::not_found(
+            "sandbox was deleted while its policy was loaded",
+        ));
     };
     let payload =
         crate::persistence::migrate_legacy_time_fields(Sandbox::object_type(), &record.payload)
             .map_err(|error| Status::internal(format!("decode sandbox failed: {error}")))?;
-    match crate::wire_validation::sandbox_policy::extract_spec_policy(&payload) {
-        Ok(Some(policy)) => crate::wire_validation::stored::require_known_stored_policy(
-            &policy,
-            crate::wire_validation::stored::StoredPolicySource::Spec,
-        ),
-        Ok(None) | Err(_) => Ok(()),
+    let raw = crate::wire_validation::sandbox_policy::extract_spec_policy(&payload)
+        .map_err(|rejection| StoredPolicySource::Spec.reject(&rejection))?;
+    let stored = raw
+        .as_deref()
+        .map(ProtoSandboxPolicy::decode)
+        .transpose()
+        .map_err(|error| Status::internal(format!("decode sandbox spec policy failed: {error}")))?;
+    if stored.as_ref() == Some(policy) {
+        if let Some(raw) = raw {
+            require_known_stored_policy(&raw, StoredPolicySource::Spec)?;
+        }
+    } else if read_version != 0 {
+        return Err(Status::aborted(
+            "sandbox policy changed while it was loaded; retry",
+        ));
     }
+    Ok(sandbox.clone())
 }
 
 /// Rebuilds a policy revision's identity from its checked canonical payload.
@@ -17693,6 +17737,163 @@ mod tests {
                 .status,
             "pending"
         );
+    }
+
+    #[tokio::test]
+    async fn spec_policy_check_and_use_share_one_stored_row() {
+        let state = test_server_state().await;
+        let policy = |version| ProtoSandboxPolicy {
+            version,
+            ..Default::default()
+        };
+        let newer = {
+            let mut bytes = policy(1).encode_to_vec();
+            prost::encoding::encode_varint(900 << 3, &mut bytes);
+            prost::encoding::encode_varint(1, &mut bytes);
+            bytes
+        };
+        let base = test_sandbox("sb-race", "race", policy(1), vec![]);
+        let write_raw = |payload: Vec<u8>| {
+            let store = state.store.clone();
+            async move {
+                store
+                    .put("sandbox", "sb-race", "race", "default", &payload, None)
+                    .await
+                    .unwrap();
+            }
+        };
+        let splice = |policy: &[u8]| {
+            crate::wire_validation::sandbox_policy::splice_spec_policy(
+                &base.encode_to_vec(),
+                Some(policy),
+            )
+            .unwrap()
+        };
+
+        // The decoded copy of a row with a newer restriction is refused.
+        write_raw(splice(&newer)).await;
+        let stripped = state
+            .store
+            .get_message::<Sandbox>("sb-race")
+            .await
+            .unwrap()
+            .unwrap();
+        let error = with_known_spec_policy(state.store.as_ref(), &stripped)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+
+        // The row is replaced by a clean, different policy after the read: the
+        // stripped copy must not pass on the strength of the newer row.
+        write_raw(splice(&policy(2).encode_to_vec())).await;
+        let error = with_known_spec_policy(state.store.as_ref(), &stripped)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
+
+        // A fresh read of the replacement passes.
+        let current = state
+            .store
+            .get_message::<Sandbox>("sb-race")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            with_known_spec_policy(state.store.as_ref(), &current)
+                .await
+                .is_ok()
+        );
+
+        // An unsaved sandbox with its own policy is not tied to the row.
+        let unsaved = test_sandbox("sb-race", "race", policy(3), vec![]);
+        let checked = with_known_spec_policy(state.store.as_ref(), &unsaved)
+            .await
+            .unwrap();
+        assert_eq!(checked.spec.unwrap().policy, Some(policy(3)));
+
+        // A deleted row fails a stored read; an unsaved sandbox has no row.
+        state.store.delete("sandbox", "sb-race").await.unwrap();
+        let error = with_known_spec_policy(state.store.as_ref(), &current)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::NotFound);
+        assert!(
+            with_known_spec_policy(state.store.as_ref(), &base)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_rpcs_refuse_drafts_with_newer_restrictions() {
+        let state = test_server_state().await;
+        let sandbox_id = "sb-newer-draft";
+        let sandbox_name = "newer-draft";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                sandbox_name,
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let chunk = pending_draft_chunk("newer-draft-chunk", sandbox_id);
+        state
+            .store
+            .put_draft_chunk(&chunk, None, "default")
+            .await
+            .unwrap();
+
+        // A newer gateway stored a proposed rule restriction this build does
+        // not know. Protobuf merges the extra proposed_rule occurrence.
+        let mut rule = NetworkPolicyRule {
+            name: chunk.rule_name.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut rule);
+        prost::encoding::encode_varint(1, &mut rule);
+        let mut payload = crate::policy_store::draft_chunk_payload_from_record(&chunk).unwrap();
+        prost::encoding::bytes::encode(2, &rule, &mut payload);
+        let sql = format!(
+            "UPDATE objects SET payload = X'{}' WHERE id = '{}'",
+            hex::encode(&payload),
+            chunk.id
+        );
+        state
+            .store
+            .execute_for_test(Box::leak(sql.into_boxed_str()))
+            .await;
+
+        let workspace_scope = Some(openshell_core::proto::workspace_selector(
+            "default".to_string(),
+        ));
+        let error = handle_get_draft_policy(
+            &state,
+            with_user(Request::new(GetDraftPolicyRequest {
+                sandbox: sandbox_name.to_string(),
+                workspace_scope: workspace_scope.clone(),
+                status_filter: String::new(),
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
+
+        let error = Box::pin(handle_approve_draft_chunk(
+            &state,
+            with_user(Request::new(ApproveDraftChunkRequest {
+                sandbox: sandbox_name.to_string(),
+                workspace_scope,
+                chunk_id: chunk.id.clone(),
+                ..Default::default()
+            })),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
     }
 
     #[tokio::test]

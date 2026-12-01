@@ -65,6 +65,17 @@ impl ObjectType for StoredProviderProfile {
 pub struct ProviderProfileSnapshot {
     revision: String,
     profiles: Vec<ScopedSnapshotProfile>,
+    /// Stored profiles this build cannot read without dropping endpoint
+    /// restrictions (RFC 0027). They stay out of the catalog, and only
+    /// configurations whose providers resolve to them are refused.
+    incompatible: Vec<IncompatibleProfile>,
+}
+
+/// A stored profile whose endpoint restrictions this build does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatibleProfile {
+    pub scope: ProfileScope,
+    pub id: String,
 }
 
 #[async_trait]
@@ -98,6 +109,9 @@ pub trait ProviderProfileSource: Send + Sync + std::fmt::Debug {
         snapshot
             .profiles
             .retain(|profile| normalize_profile_id(&profile.profile.id).as_deref() == Some(id));
+        snapshot
+            .incompatible
+            .retain(|profile| normalize_profile_id(&profile.id).as_deref() == Some(id));
         Ok(snapshot)
     }
 }
@@ -126,6 +140,7 @@ impl ProviderProfileSource for UserProviderProfileSource {
         id: &str,
     ) -> Result<ProviderProfileSnapshot, Status> {
         let mut profiles = Vec::with_capacity(2);
+        let mut incompatible = Vec::new();
         for (namespace, scope) in [
             ("", ProfileScope::Platform),
             (workspace, ProfileScope::Workspace),
@@ -133,13 +148,27 @@ impl ProviderProfileSource for UserProviderProfileSource {
             if namespace.is_empty() && scope == ProfileScope::Workspace {
                 continue;
             }
-            if let Some(stored) = store
+            let stored = match store
                 .get_message_by_name::<StoredProviderProfile>(namespace, id)
                 .await
-                .map_err(|error| {
-                    crate::grpc::persistence_error_to_status(error, "fetch provider profile")
-                })?
             {
+                Ok(stored) => stored,
+                Err(crate::persistence::PersistenceError::UnknownFields(reason)) => {
+                    warn_incompatible_profile(id, &reason);
+                    incompatible.push(IncompatibleProfile {
+                        scope,
+                        id: id.to_string(),
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    return Err(crate::grpc::persistence_error_to_status(
+                        error,
+                        "fetch provider profile",
+                    ));
+                }
+            };
+            if let Some(stored) = stored {
                 let version = stored_profile_resource_version(&stored);
                 if let Some(profile) = stored.profile {
                     let mut profile = profile_response_payload(profile, version);
@@ -154,7 +183,11 @@ impl ProviderProfileSource for UserProviderProfileSource {
                 .map(|entry| entry.profile.clone())
                 .collect::<Vec<_>>(),
         );
-        Ok(ProviderProfileSnapshot { revision, profiles })
+        Ok(ProviderProfileSnapshot {
+            revision,
+            profiles,
+            incompatible,
+        })
     }
 
     async fn snapshot(
@@ -166,51 +199,37 @@ impl ProviderProfileSource for UserProviderProfileSource {
         let mut hasher = Sha256::new();
         hasher.update(b"openshell-user-provider-profile-source-v1");
 
-        let platform_stored: Vec<StoredProviderProfile> = store
-            .collect_messages(ObjectListQuery::Workspace(""))
-            .await
-            .map_err(|e| {
-                crate::grpc::persistence_error_to_status(e, "list platform provider profiles")
-            })?;
-        for stored in platform_stored {
-            let resource_version = stored_profile_resource_version(&stored);
-            hasher.update(resource_version.to_le_bytes());
-            if let Some(profile) = stored.profile {
-                let mut profile = profile_response_payload(profile, resource_version);
-                normalize_provider_profile_mcp_fields(&mut profile);
-                hasher.update(canonical_provider_profile_bytes(&profile));
-                profiles.push(ScopedSnapshotProfile {
-                    scope: ProfileScope::Platform,
-                    profile,
-                });
-            }
-        }
-
+        let mut incompatible = Vec::new();
+        let mut scopes = vec![(ProfileScope::Platform, "")];
         if !workspace.is_empty() {
-            let ws_stored: Vec<StoredProviderProfile> = store
-                .collect_messages(ObjectListQuery::Workspace(workspace))
-                .await
-                .map_err(|e| {
-                    crate::grpc::persistence_error_to_status(e, "list workspace provider profiles")
-                })?;
-            for stored in ws_stored {
+            scopes.push((ProfileScope::Workspace, workspace));
+        }
+        for (scope, namespace) in scopes {
+            let (stored_profiles, unreadable) = collect_stored_profiles(store, namespace).await?;
+            for stored in stored_profiles {
                 let resource_version = stored_profile_resource_version(&stored);
                 hasher.update(resource_version.to_le_bytes());
                 if let Some(profile) = stored.profile {
                     let mut profile = profile_response_payload(profile, resource_version);
                     normalize_provider_profile_mcp_fields(&mut profile);
                     hasher.update(canonical_provider_profile_bytes(&profile));
-                    profiles.push(ScopedSnapshotProfile {
-                        scope: ProfileScope::Workspace,
-                        profile,
-                    });
+                    profiles.push(ScopedSnapshotProfile { scope, profile });
                 }
+            }
+            for (id, resource_version) in unreadable {
+                // A profile becoming readable again must change the revision.
+                hasher.update(b"incompatible");
+                hasher.update(resource_version.to_le_bytes());
+                hasher.update((id.len() as u64).to_le_bytes());
+                hasher.update(id.as_bytes());
+                incompatible.push(IncompatibleProfile { scope, id });
             }
         }
 
         Ok(ProviderProfileSnapshot {
             revision: format!("sha256:{:x}", hasher.finalize()),
             profiles,
+            incompatible,
         })
     }
 }
@@ -252,7 +271,11 @@ impl ProviderProfileSource for GatewayInterceptorProfileSource {
                 profile,
             })
             .collect();
-        Ok(ProviderProfileSnapshot { revision, profiles })
+        Ok(ProviderProfileSnapshot {
+            revision,
+            profiles,
+            incompatible: Vec::new(),
+        })
     }
 }
 
@@ -363,6 +386,7 @@ impl ProviderProfileSource for CachedProviderProfileSource {
         Ok(ProviderProfileSnapshot {
             revision: cached.snapshot.revision.clone(),
             profiles: cached.profiles_by_id.get(id).cloned().unwrap_or_default(),
+            incompatible: Vec::new(),
         })
     }
 
@@ -427,6 +451,8 @@ pub struct EffectiveProviderProfileCatalog {
     profiles: BTreeMap<String, EffectiveProfileEntry>,
     revision: String,
     source_count: usize,
+    /// Stored profiles left out because this build cannot read them safely.
+    incompatible: Vec<IncompatibleProfile>,
 }
 
 impl ProviderProfileSources {
@@ -555,6 +581,7 @@ impl ProviderProfileSources {
             snapshot: ProviderProfileSnapshot {
                 revision,
                 profiles: scoped,
+                incompatible: Vec::new(),
             },
         })])
     }
@@ -592,6 +619,7 @@ impl ProviderProfileSources {
                             profile,
                         })
                         .collect(),
+                    incompatible: Vec::new(),
                 })
                 .collect(),
             fetch_count,
@@ -603,8 +631,9 @@ impl ProviderProfileSources {
         store: &Store,
         workspace: &str,
     ) -> Result<EffectiveProviderProfileCatalog, Status> {
-        let snapshots = self.snapshots(store, workspace).await?;
-        let catalog = build_effective_profiles(snapshots)?;
+        let (snapshots, incompatible) = self.snapshots(store, workspace).await?;
+        let mut catalog = build_effective_profiles(snapshots)?;
+        catalog.incompatible = incompatible;
         debug!(
             catalog_revision = %catalog.revision(),
             source_fetch_count = catalog.source_count(),
@@ -623,8 +652,10 @@ impl ProviderProfileSources {
         let id = normalize_profile_id(id)
             .ok_or_else(|| Status::failed_precondition("invalid provider profile id"))?;
         let mut snapshots = Vec::with_capacity(self.sources.len());
+        let mut incompatible = Vec::new();
         for source in &self.sources {
             let snapshot = source.snapshot_profile(store, workspace, &id).await?;
+            incompatible.extend(snapshot.incompatible);
             snapshots.push(CollectedProviderProfileSnapshot {
                 source_id: source.source_id().to_string(),
                 revision: snapshot.revision,
@@ -634,17 +665,27 @@ impl ProviderProfileSources {
                 allow_empty: true,
             });
         }
-        build_effective_profiles(snapshots)
+        let mut catalog = build_effective_profiles(snapshots)?;
+        catalog.incompatible = incompatible;
+        Ok(catalog)
     }
 
     async fn snapshots(
         &self,
         store: &Store,
         workspace: &str,
-    ) -> Result<Vec<CollectedProviderProfileSnapshot>, Status> {
+    ) -> Result<
+        (
+            Vec<CollectedProviderProfileSnapshot>,
+            Vec<IncompatibleProfile>,
+        ),
+        Status,
+    > {
         let mut snapshots = Vec::with_capacity(self.sources.len());
+        let mut incompatible = Vec::new();
         for source in &self.sources {
             let snapshot = source.snapshot(store, workspace).await?;
+            incompatible.extend(snapshot.incompatible);
             snapshots.push(CollectedProviderProfileSnapshot {
                 source_id: source.source_id().to_string(),
                 revision: snapshot.revision,
@@ -653,8 +694,56 @@ impl ProviderProfileSources {
                 allow_empty: source.allow_empty(),
             });
         }
-        Ok(snapshots)
+        Ok((snapshots, incompatible))
     }
+}
+
+/// Stored profiles in one workspace namespace, decoded row by row.
+///
+/// A profile whose endpoint restrictions this build does not know is
+/// returned by name and resource version instead of failing the listing, so
+/// it affects only configurations that use it (RFC 0027).
+async fn collect_stored_profiles(
+    store: &Store,
+    namespace: &str,
+) -> Result<(Vec<StoredProviderProfile>, Vec<(String, u64)>), Status> {
+    let records = store
+        .collect_records(
+            StoredProviderProfile::object_type(),
+            ObjectListQuery::Workspace(namespace),
+        )
+        .await
+        .map_err(|error| {
+            crate::grpc::persistence_error_to_status(error, "list provider profiles")
+        })?;
+    let mut profiles = Vec::with_capacity(records.len());
+    let mut incompatible = Vec::new();
+    for record in records {
+        let (name, resource_version) = (record.name.clone(), record.resource_version);
+        match crate::persistence::decode_record::<StoredProviderProfile>(record) {
+            Ok(profile) => profiles.push(profile),
+            Err(crate::persistence::PersistenceError::UnknownFields(reason)) => {
+                warn_incompatible_profile(&name, &reason);
+                incompatible.push((name, resource_version));
+            }
+            Err(error) => {
+                return Err(crate::grpc::persistence_error_to_status(
+                    error,
+                    "decode provider profile",
+                ));
+            }
+        }
+    }
+    Ok((profiles, incompatible))
+}
+
+fn warn_incompatible_profile(id: &str, reason: &str) {
+    warn!(
+        profile = %id,
+        reason = %reason,
+        "provider profile uses endpoint restrictions this gateway does not know; \
+         configurations that use it are not admitted"
+    );
 }
 
 fn record_refresh(outcome: &'static str) {
@@ -771,6 +860,45 @@ impl EffectiveProviderProfileCatalog {
         } else {
             Some(&entry.effective)
         }
+    }
+
+    /// Refuse a provider whose profile this build cannot read safely.
+    ///
+    /// Resolves the profile the way [`Self::get_type_profile_for_scope`]
+    /// does: a workspace profile applies when one exists for a provider with
+    /// a profile workspace, otherwise the platform profile. Returns
+    /// `FAILED_PRECONDITION`, so the configuration is not admitted.
+    pub(crate) fn require_compatible_profile(
+        &self,
+        id: &str,
+        profile_workspace: &str,
+    ) -> Result<(), Status> {
+        let Some(id) = normalize_profile_id(id) else {
+            return Ok(());
+        };
+        let incompatible_in = |scope: ProfileScope| {
+            self.incompatible
+                .iter()
+                .any(|profile| profile.scope == scope && profile.id == id)
+        };
+        let readable_workspace = self
+            .profiles
+            .get(&id)
+            .is_some_and(|entry| entry.effective.scope == ProfileScope::Workspace);
+        let refused = if profile_workspace.is_empty() {
+            incompatible_in(ProfileScope::Platform)
+        } else {
+            incompatible_in(ProfileScope::Workspace)
+                || (!readable_workspace && incompatible_in(ProfileScope::Platform))
+        };
+        if refused {
+            return Err(Status::failed_precondition(format!(
+                "provider profile '{id}' uses endpoint restrictions this gateway ({}) does not \
+                 know; upgrade the gateway or replace the profile",
+                openshell_core::VERSION
+            )));
+        }
+        Ok(())
     }
 
     /// The non-user source that manages this profile, if any.
@@ -1024,6 +1152,7 @@ fn build_effective_profiles(
         profiles,
         revision: format!("sha256:{:x}", catalog_hasher.finalize()),
         source_count,
+        incompatible: Vec::new(),
     })
 }
 
@@ -2718,6 +2847,7 @@ mod tests {
                     scope: ProfileScope::Static,
                     profile: profile("github"),
                 }],
+                incompatible: Vec::new(),
             })
         }
     }

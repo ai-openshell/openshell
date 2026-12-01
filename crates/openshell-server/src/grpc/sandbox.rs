@@ -3282,7 +3282,9 @@ async fn bridge_forward_tcp_stream<S>(
 
     let sandbox_id_in = sandbox_id.to_string();
     let channel_id_in = channel_id.to_string();
-    let tx_in = tx.clone();
+    // A weak sender: the response stream must still end when the relay reader
+    // below finishes, even while the client keeps its request stream open.
+    let tx_in = tx.downgrade();
     tokio::spawn(async move {
         loop {
             match inbound.message().await {
@@ -3308,8 +3310,10 @@ async fn bridge_forward_tcp_stream<S>(
                     debug!(sandbox_id = %sandbox_id_in, channel_id = %channel_id_in, error = %err, "ForwardTcp: inbound stream ended");
                     // Report request-frame rejections (RFC 0027 ingress
                     // validation) to the client instead of a silent close.
-                    if is_request_frame_rejection(&err) {
-                        let _ = tx_in.send(Err(err)).await;
+                    if is_request_frame_rejection(&err)
+                        && let Some(tx) = tx_in.upgrade()
+                    {
+                        let _ = tx.send(Err(err)).await;
                     }
                     break;
                 }
@@ -4531,6 +4535,60 @@ mod tests {
 
         drop(relay);
         bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_tcp_response_ends_at_relay_eof_while_request_stream_stays_open() {
+        use http_body_util::StreamBody;
+        use openshell_core::proto::tcp_forward_frame::Payload;
+
+        struct Decode;
+        impl tonic::codec::Decoder for Decode {
+            type Item = TcpForwardFrame;
+            type Error = Status;
+            fn decode(
+                &mut self,
+                buf: &mut tonic::codec::DecodeBuf<'_>,
+            ) -> Result<Option<TcpForwardFrame>, Status> {
+                TcpForwardFrame::decode(buf)
+                    .map(Some)
+                    .map_err(|error| Status::internal(error.to_string()))
+            }
+        }
+
+        // The client keeps its request stream open for the whole test.
+        let (request_tx, request_rx) = mpsc::channel::<
+            Result<http_body::Frame<bytes::Bytes>, Box<dyn std::error::Error + Send + Sync>>,
+        >(1);
+        let inbound = tonic::Streaming::new_request(
+            Decode,
+            StreamBody::new(ReceiverStream::new(request_rx)),
+            None,
+            None,
+        );
+        let (mut relay, gateway_side) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let bridge = tokio::spawn(async move {
+            bridge_forward_tcp_stream(inbound, gateway_side, tx, "sb", "ch").await;
+        });
+
+        tokio::io::AsyncWriteExt::write_all(&mut relay, b"bye")
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut relay)
+            .await
+            .unwrap();
+        let first = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(first.payload, Some(Payload::Data(data)) if data == b"bye"));
+
+        // Relay EOF ends the response even though the request stream is open.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(rx.recv().await.is_none());
+        })
+        .await
+        .expect("response stream ends at relay EOF");
+        bridge.await.unwrap();
+        drop(request_tx);
     }
 
     #[test]

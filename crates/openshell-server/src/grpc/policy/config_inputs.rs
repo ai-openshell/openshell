@@ -68,14 +68,23 @@ pub async fn load_sandbox_config_inputs(
                 .map_err(|e| Status::internal(format!("fetch policy history failed: {e}")))
         },
     )?;
+    // Only sandboxes whose providers use an unreadable profile are refused.
+    for record in &provider_records {
+        catalog.require_compatible_profile(
+            &record.provider.r#type,
+            &record.provider.profile_workspace,
+        )?;
+    }
     // Without history or a global override, the spec policy is the source.
-    if latest_policy.is_none()
+    let sandbox = if latest_policy.is_none()
         && !global_settings
             .settings
             .contains_key(super::POLICY_SETTING_KEY)
     {
-        super::require_known_spec_policy(store, &sandbox).await?;
-    }
+        Box::pin(super::with_known_spec_policy(store, &sandbox)).await?
+    } else {
+        sandbox
+    };
     Ok(SandboxConfigInputs {
         sandbox,
         catalog,

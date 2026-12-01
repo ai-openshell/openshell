@@ -664,7 +664,7 @@ mod tests {
                 // decode_record scans profile endpoints.
                 ".openshell.storage.v1.StoredProviderProfile",
                 // Store writes preserve spec.policy bytes; policy readers
-                // call require_known_spec_policy.
+                // read through with_known_spec_policy.
                 ".openshell.v1.Sandbox",
             ],
             "a durable root that reaches a policy type needs RFC 0027 persistence-boundary protection"
