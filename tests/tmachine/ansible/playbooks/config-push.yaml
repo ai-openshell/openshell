@@ -23,3 +23,10 @@
         gateway_overrides_content: |
           [openshell.gateway]
           config_delivery_mode = "push"
+
+    - name: Publish configuration push test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: config-push
+        test_env_vars:
+          OPENSHELL_TEST_CONFIG_DELIVERY_MODE: push
