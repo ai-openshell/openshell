@@ -168,6 +168,10 @@ flowchart LR
 
 Examples: spec, architecture, code, security, compatibility, end-to-end acceptance, and concision reviewers.
 
+The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it.
+
+The rebaser acts only on merge-ready PRs. It resolves conflicts with the base as soon as they block landing. Before a PR is merge-ready, conflicts belong to whoever is implementing the change.
+
 #### Division of labor
 
 All work in the factory is either waiting for a human or an agent to drive the next action to move it forward, and it's marked accordingly as either `ready-for-human` or `ready-for-agent`.
@@ -215,11 +219,13 @@ The [labeler agent](../../.agents/agents/labeler/) is a good reference for this.
 
 Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. The packaging RFC will generalize that shape and define how it expresses the contract above.
 
+An agent declares the harness or harnesses it runs on. No agent is required to run on several, and none is prohibited from it.
+
 ### Triggering and orchestration
 
 Repositories send events to the factory, and agents react to them. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
 
-The agent orchestration RFC will decide who provides this layer. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
+The agent orchestration RFC will decide who provides this layer. It will evaluate each option against these criteria: GitHub issue, PR, and comment event intake; an access model that works with outside contributors; budget and queueing controls; iteration caps; and approval gates. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
 
 ### Supporting components
 
@@ -253,6 +259,10 @@ An assessor scores risk before Implementation starts and again when a change wid
 The score sets the label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs agents, factory or otherwise, from a local session.
 
 Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work.
+
+The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the agent makes the split and labels each item by its risk. Each resulting item is a full vertical slice that stands on its own. A split never ships the docs in one item and the code they describe in another.
+
+The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores below the risk bar, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval.
 
 #### Design review
 
@@ -402,19 +412,9 @@ This gives full control and the strongest dogfooding. It also spends the project
 | Agent packaging and runtime | Directory layout, manifest, entrypoint, image build, multiple harnesses. Gator as reference |
 | Agent identity | How an agent authenticates to GitHub and posts as itself across many sandboxes |
 | Agent orchestration | Event intake, scheduling, budget and prioritization, multi-repository and extension onboarding, installing OpenShell plus the factory |
-| Branch ownership | Agent branches in the main repository and maintainer takeover |
 
 ## Open questions
 
-- When does work require a human? The matrix allows paired work at medium risk and discourages it. Should the matrix disallow it?
-- Which transitions between `ready-for-agent` and `ready-for-human` may an agent make, and which belong to maintainers alone?
-- What are the gates, and where do budget and prioritization live?
-- The orchestration layer needs GitHub issue, PR, and comment event intake, an access model that works with outside contributors, budget and queueing controls, iteration caps, and approval gates. Which option provides them?
-- Which of NeMo Fabric, Relay, Helix, and Switchyard does the factory need, and in what order?
-- What work does OpenShell need to emit per-agent tokens, cost, and run time?
-- How does the factory run more than one harness?
-- How does agent identity on GitHub work when one agent spans many sandboxes?
-- Agent branches in the main repository let maintainers take over. Is there another way to get the same takeover?
-- When does the rebase agent run?
-- How do vendors and extensions engage with the factory, and how do they supply the resources to run it against their extensions?
-- Which leading indicators of severity and blast radius can an assessor compute from an issue alone?
+- What unit does a budget cap: a run, an agent, a work item, or a day? Who sets it? The agent orchestration RFC will answer this.
+- Which supporting layers must exist before the first new agent ships? The working answer is telemetry and evals. Harness abstraction and model routing wait until a second harness or model needs them.
+- Who pays for factory runs against an extension's repository: the project, or the extension's owner with their own credentials and compute?
