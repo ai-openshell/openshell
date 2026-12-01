@@ -1631,8 +1631,8 @@ pub fn render_kubevirt_bootstrap(
     // unprivileged workload account; the rendered identity is the one source
     // of truth for both the boundary config and the guest init's launch
     // arguments.
-    let workload_identity = guest_workload_identity(vm_uid)
-        .map_err(|error| format!("workload identity: {error}"))?;
+    let workload_identity =
+        guest_workload_identity(vm_uid).map_err(|error| format!("workload identity: {error}"))?;
 
     let spec = KubeVirtBoundarySpec {
         boundary_id: sandbox_id.to_string(),
