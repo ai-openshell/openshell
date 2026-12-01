@@ -4661,7 +4661,7 @@ async fn volume_removal_retries_after_removing_managed_users() {
         (
             "GET",
             // Only this sandbox's managed containers may be removed.
-            "sandbox-id%3Dsandbox-1".to_string(),
+            "managed-by%3Dopenshell%22%2C%22openshell.ai%2Fsandbox-namespace%3Ddefault%22%2C%22openshell.ai%2Fsandbox-id%3Dsandbox-1".to_string(),
             200,
             serde_json::json!([{"Id": "c1"}]),
         ),
