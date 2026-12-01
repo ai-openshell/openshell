@@ -52,7 +52,8 @@ fn selected_workspace(
         openshell_core::proto::datamodel::v1::workspace_selector::Selection::Workspace(
             workspace,
         ) => Some(workspace),
-        openshell_core::proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_) => {
+        openshell_core::proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_)
+        | openshell_core::proto::datamodel::v1::workspace_selector::Selection::Workspaces(_) => {
             None
         }
     }

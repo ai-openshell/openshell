@@ -58,12 +58,11 @@ async fn authorize_with_chain(
     workspace: &str,
     chain: Option<AuthenticatorChain>,
 ) -> Result<Principal, Status> {
-    if peer.identity.as_ref().is_some_and(|identity| {
-        super::discovery::is_certificate(
-            identity,
-            state.config.auth.discovery_grants_file.as_deref(),
-        )
-    }) {
+    if peer
+        .identity
+        .as_ref()
+        .is_some_and(crate::auth::discovery::is_certificate)
+    {
         return Err(Status::permission_denied(
             "discovery certificates cannot access applications",
         ));
@@ -427,7 +426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_ou_restricts_application_access_only_when_grants_are_configured() {
+    async fn discovery_ou_always_restricts_application_access() {
         let mut state = state().await;
         Arc::get_mut(&mut state).unwrap().config.mtls_auth.enabled = true;
         member(&state).await;
@@ -440,7 +439,7 @@ mod tests {
         };
         authorize_with_chain(&state, &HeaderMap::new(), &peer, "default", None)
             .await
-            .unwrap();
+            .expect_err("discovery identity must not fall back to an ordinary mTLS user");
         let directory = tempfile::tempdir().unwrap();
         Arc::get_mut(&mut state)
             .unwrap()

@@ -34,7 +34,8 @@ fn selected_workspace(scope: &Option<proto::datamodel::v1::WorkspaceSelector>) -
         proto::datamodel::v1::workspace_selector::Selection::Workspace(workspace) => {
             Some(workspace)
         }
-        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_) => None,
+        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_)
+        | proto::datamodel::v1::workspace_selector::Selection::Workspaces(_) => None,
     }
 }
 
@@ -3387,7 +3388,6 @@ async fn raw_discovery_shares_transport_and_refreshes_the_live_auth_slot() {
     let client = OpenShellClient::connect(config).await.unwrap();
     let mut discovery = client.raw_service_discovery();
     let request = proto::GetServiceRouteSnapshotRequest {
-        workspaces: Vec::new(),
         workspace_scope: Some(proto::workspace_selector("team")),
     };
     assert_eq!(

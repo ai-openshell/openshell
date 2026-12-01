@@ -4265,8 +4265,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_certificate_restriction_requires_configured_grants_over_verified_tls() {
-        for restricted in [false, true] {
+    async fn discovery_certificates_never_gain_user_or_operator_authority_without_grants() {
+        for (restricted, mixed_operator) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             use rustls::pki_types::CertificateDer;
             let dir = tempdir().unwrap();
             let (ca, ca_key) = generate_test_certs_with_ca(dir.path());
@@ -4277,6 +4279,13 @@ mod tests {
             params
                 .distinguished_name
                 .push(rcgen::DnType::OrganizationalUnitName, "discovery");
+            if mixed_operator {
+                params
+                    .distinguished_name
+                    // A second OU with the same OID; using the named enum again
+                    // would replace the discovery OU in rcgen's map.
+                    .push(rcgen::DnType::CustomDnType(vec![2, 5, 4, 11]), "operator");
+            }
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             let client_key = openshell_crypto::pki::generate_keypair().unwrap();
             let client =
@@ -4291,7 +4300,9 @@ mod tests {
             let mut state = test_state(addr, false).await;
             let inner = Arc::get_mut(&mut state).unwrap();
             inner.config.auth.allow_unauthenticated_users = false;
-            inner.config.mtls_auth.enabled = !restricted;
+            inner.config.mtls_auth.enabled = true;
+            inner.config.mtls_auth.operator_enabled = mixed_operator;
+            inner.admin_role.clear();
             inner.config.auth.discovery_grants_file =
                 restricted.then(|| dir.path().join("grants.json"));
             inner.config.supervisor_app_listener.enabled = true;
@@ -4348,20 +4359,60 @@ mod tests {
                     channel.clone(),
                 );
             let mut client = OpenShellClient::new(channel);
+            let request = || openshell_core::proto::GetServiceRouteSnapshotRequest {
+                workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
+            };
+            assert_eq!(
+                client
+                    .get_provider_credentials(
+                        openshell_core::proto::GetProviderCredentialsRequest {
+                            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                                "default"
+                            )),
+                            name: "provider".into(),
+                            credential_keys: vec!["api_key".into()],
+                            ..Default::default()
+                        }
+                    )
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "restricted={restricted}, mixed_operator={mixed_operator}"
+            );
             if !restricted {
-                assert!(
+                assert_eq!(
                     client
                         .get_current_user(openshell_core::proto::GetCurrentUserRequest {})
                         .await
-                        .is_ok()
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+                assert_eq!(
+                    discovery
+                        .get_service_route_snapshot(request())
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
                 );
                 stop_listener(shutdown, handle).await;
                 continue;
             }
-            let request = || openshell_core::proto::GetServiceRouteSnapshotRequest {
-                workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
-                ..Default::default()
-            };
+            let mut conflicting = tonic::Request::new(request());
+            conflicting.metadata_mut().insert(
+                "authorization",
+                "Bearer must-not-upgrade-authority".parse().unwrap(),
+            );
+            assert_eq!(
+                discovery
+                    .get_service_route_snapshot(conflicting)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
             assert!(
                 discovery
                     .get_service_route_snapshot(request())
@@ -4379,7 +4430,6 @@ mod tests {
             let mut watch = discovery
                 .watch_service_routes(openshell_core::proto::WatchServiceRoutesRequest {
                     workspace_scope: request().workspace_scope,
-                    ..Default::default()
                 })
                 .await
                 .unwrap()

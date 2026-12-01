@@ -438,8 +438,8 @@ or starting a watch.
 
 `openshell.v1.ServiceDiscovery.GetServiceRouteSnapshot` and `WatchServiceRoutes` expose accepted installations
 for one explicit active workspace. They require `sandbox:read` and workspace
-user access; omitted/all-workspaces selectors and sandbox principals are rejected.
-Dedicated discovery machine grants are separate work.
+user access. Omitted selectors and sandbox principals are rejected. Dedicated
+reader grants and cross-workspace scopes are described below.
 
 Each successful response replaces the complete view. Consumers preserve the
 returned hostname as TLS SNI and HTTP authority when dialing the supervisor
@@ -468,7 +468,9 @@ failure, configuration changes during collection or timeout return `UNAVAILABLE`
 malformed records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
-Each gateway allows 32 watches, at most four per principal and 16 per workspace.
+Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
+16-watch per-workspace limits apply only to explicit single-workspace requests;
+finite and all-workspace consumers use caller/global limits independently.
 Cache reuse adds at most one refresh interval to collection freshness; consumers
 must independently honor the advertised lease expiry.
 Reconnect and relist on stream termination; revisions are opaque
@@ -533,8 +535,9 @@ name change changes configuration identity, withdrawing old discovery evidence
 until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
-Discovery accepts an explicit workspace, up to 64 distinct `workspaces`, or the
-existing all-workspaces selector. Omission and combined selectors fail.
+Discovery accepts an explicit workspace, a `WorkspaceSelector.workspaces`
+variant containing 1–64 distinct `WorkspaceSet.names`, or the existing
+all-workspaces selector. The oneof enforces exclusivity; omission fails.
 Workspace users retain role/scope/membership authorization for every requested
 workspace; all-workspaces access requires platform administration or a dedicated
 certificate grant. Discovery certificates carry `OU=discovery`, use the configured
@@ -543,12 +546,13 @@ mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
 principals. Certificate expiry and grant removal are rechecked on active watches.
 
 All-workspaces collection includes future active workspaces and omits terminating
-ones, with a 64-workspace scan bound. Selected-workspace collection does not scan
-unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+ones, without a fixed workspace-count ceiling. Active workspace metadata is
+bounded to 4 MiB within the collection deadline. Selected-workspace collection
+does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
 and ten-second deadline covering setup, collection, and final reauthorization.
 Caller/global capacity is reserved before workspace lookups. Watches retain
-caller capacity while updating workspace reservations, and each refresh has
-the same ten-second deadline. Each workspace scan retains its existing
+caller capacity, with tenant-local permits only for single-workspace requests.
+Each refresh has the same ten-second deadline. Each workspace scan retains its existing
 1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.

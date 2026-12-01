@@ -1000,6 +1000,11 @@ async fn run_from_args(
 ) -> Result<()> {
     let prepared = prepare_server_config_with_drivers(&mut args, &matches, &compute_drivers)?;
     validate_user_auth(&prepared.config)?;
+    crate::auth::discovery::validate_configured(
+        prepared.config.auth.discovery_grants_file.as_deref(),
+    )
+    .await
+    .map_err(|error| miette::miette!("{error}"))?;
 
     openshell_ocsf::register_trace_correlation_extractor(
         openshell_otel::current_ocsf_trace_correlation,

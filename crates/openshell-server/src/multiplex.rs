@@ -293,15 +293,9 @@ impl MultiplexService {
     {
         let discovery = peer_identity
             .as_ref()
-            .filter(|identity| {
-                crate::auth::discovery::is_certificate(
-                    identity,
-                    self.state.config.auth.discovery_grants_file.as_deref(),
-                )
-            })
-            .and(certificate_sha256.as_ref())
-            .map(|fingerprint| crate::auth::principal::DiscoveryPrincipal {
-                certificate_sha256: fingerprint.clone(),
+            .filter(|identity| crate::auth::discovery::is_certificate(identity))
+            .map(|_| crate::auth::principal::DiscoveryPrincipal {
+                certificate_sha256: certificate_sha256.clone().unwrap_or_default(),
                 expires_at_ms: certificate_expires_at_ms.unwrap_or(0),
             });
         let operator = if discovery.is_none() && self.state.config.mtls_auth.operator_enabled {
@@ -1399,12 +1393,11 @@ where
                 if let Err(status) =
                     crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
                 {
-                    audit::emit_authorization_denial_for(
-                        &path,
-                        &origin(req.headers()),
-                        &Principal::Discovery(reader),
-                        AuthzDenial::MethodNotPermitted,
-                    );
+                    let principal = Principal::Discovery(reader);
+                    let status = audit::with_request(path.clone(), origin(req.headers()), async {
+                        crate::auth::discovery::audit_failure(&principal, status)
+                    })
+                    .await;
                     return Ok(status_response(status));
                 }
                 Principal::Discovery(reader)

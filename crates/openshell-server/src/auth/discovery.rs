@@ -1,27 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Operator-managed grants for verified discovery client certificates.
+//! Administrator-managed grants for verified discovery certificates.
 
 use super::{
     identity::{Identity, IdentityProvider},
     principal::DiscoveryPrincipal,
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::atomic::{AtomicI64, Ordering},
+};
 use tokio::io::AsyncReadExt as _;
 use tonic::Status;
 
 pub const MAX_WORKSPACES: usize = 64;
 const MAX_FILE_BYTES: usize = 256 * 1024;
+static NEXT_WARNING_MS: AtomicI64 = AtomicI64::new(0);
 
-/// Configuring grants opts into the restricted OU, never an authority grant.
-/// Missing or unreadable configured files must not restore ordinary mTLS access.
-pub fn is_certificate(identity: &Identity, grants_file: Option<&Path>) -> bool {
-    grants_file.is_some()
-        && identity.provider == IdentityProvider::Mtls
-        && identity.roles.iter().any(|r| r == "discovery")
+/// The reserved OU is always restricted, even if its grant configuration is absent.
+pub fn is_certificate(identity: &Identity) -> bool {
+    identity.provider == IdentityProvider::Mtls
+        && identity.roles.iter().any(|role| role == "discovery")
 }
 
 pub fn is_method(path: &str) -> bool {
@@ -53,39 +55,48 @@ pub struct Grant {
     pub all_workspaces: bool,
 }
 
-pub async fn grant(path: Option<&Path>, principal: &DiscoveryPrincipal) -> Result<Grant, Status> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        load_grant(path, principal),
-    )
-    .await
-    .map_err(|_| Status::unavailable("discovery grant read timed out"))?
+struct ConfigError {
+    client: Status,
+    diagnostic: String,
+}
+fn invalid(message: impl Into<String>) -> ConfigError {
+    ConfigError {
+        client: Status::unavailable("discovery grants unavailable or invalid"),
+        diagnostic: message.into(),
+    }
 }
 
-async fn load_grant(path: Option<&Path>, principal: &DiscoveryPrincipal) -> Result<Grant, Status> {
-    if principal.expires_at_ms <= crate::persistence::current_time_ms() {
-        return Err(Status::unauthenticated("discovery certificate expired"));
+async fn read_file(path: &Path) -> Result<Grants, ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid("discovery grants path is empty"));
     }
-    let path = path.ok_or_else(|| Status::permission_denied("discovery grant required"))?;
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| invalid(format!("cannot inspect grants file: {:?}", error.kind())))?;
+    if !metadata.is_file() {
+        return Err(invalid("discovery grants must be a regular file"));
+    }
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|_| Status::unavailable("discovery grants unavailable"))?;
+        .map_err(|error| invalid(format!("cannot open grants file: {:?}", error.kind())))?;
     let mut bytes = Vec::new();
-    file.take(
-        u64::try_from(MAX_FILE_BYTES + 1).map_err(|_| Status::internal("invalid file limit"))?,
-    )
-    .read_to_end(&mut bytes)
-    .await
-    .map_err(|_| Status::unavailable("discovery grants unavailable"))?;
+    file.take(u64::try_from(MAX_FILE_BYTES + 1).map_err(|_| invalid("invalid file bound"))?)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| invalid(format!("cannot read grants file: {:?}", error.kind())))?;
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(Status::resource_exhausted(
-            "discovery grants file too large",
-        ));
+        return Err(invalid("discovery grants exceed the 256 KiB limit"));
     }
-    let grants: Grants = serde_json::from_slice(&bytes)
-        .map_err(|_| Status::unavailable("invalid discovery grants"))?;
+    let grants: Grants = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid(format!(
+            "invalid grants JSON/schema at line {}, column {} ({:?})",
+            error.line(),
+            error.column(),
+            error.classify()
+        ))
+    })?;
     if grants.readers.len() > 1024 {
-        return Err(Status::resource_exhausted("too many discovery grants"));
+        return Err(invalid("discovery grants exceed the 1024-reader limit"));
     }
     let mut fingerprints = BTreeSet::new();
     for reader in &grants.readers {
@@ -93,32 +104,149 @@ async fn load_grant(path: Option<&Path>, principal: &DiscoveryPrincipal) -> Resu
             || !reader
                 .certificate_sha256
                 .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            || !fingerprints.insert(&reader.certificate_sha256)
-            || reader.workspaces.len() > MAX_WORKSPACES
-            || reader.all_workspaces != reader.workspaces.is_empty()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(Status::unavailable("invalid discovery grant mapping"));
+            return Err(invalid(
+                "certificate_sha256 must contain 64 lowercase hexadecimal digits",
+            ));
+        }
+        if !fingerprints.insert(&reader.certificate_sha256) {
+            return Err(invalid("duplicate discovery certificate fingerprint"));
+        }
+        if reader.workspaces.len() > MAX_WORKSPACES {
+            return Err(invalid(
+                "finite discovery grants accept at most 64 workspaces",
+            ));
+        }
+        if reader.all_workspaces != reader.workspaces.is_empty() {
+            return Err(invalid(
+                "select either all_workspaces or a nonempty workspaces list",
+            ));
         }
         let mut names = BTreeSet::new();
         for workspace in &reader.workspaces {
             crate::grpc::workspace::validate_workspace_name(workspace)
-                .map_err(|_| Status::unavailable("invalid discovery workspace grant"))?;
+                .map_err(|_| invalid("invalid workspace name in discovery grant"))?;
             if !names.insert(workspace) {
-                return Err(Status::unavailable("duplicate discovery workspace grant"));
+                return Err(invalid("duplicate workspace in discovery grant"));
             }
         }
     }
+    Ok(grants)
+}
+
+async fn read_config(path: &Path) -> Result<Grants, ConfigError> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), read_file(path))
+        .await
+        .map_err(|_| invalid("reading discovery grants exceeded two seconds"))?
+}
+
+/// Validate initial configuration before the gateway starts serving requests.
+pub async fn validate_configured(path: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = path {
+        read_config(path).await.map_err(|error| {
+            format!("discovery grants {}: {}", path.display(), error.diagnostic)
+        })?;
+    }
+    Ok(())
+}
+
+pub async fn grant(path: Option<&Path>, principal: &DiscoveryPrincipal) -> Result<Grant, Status> {
+    if principal.expires_at_ms <= crate::persistence::current_time_ms() {
+        return Err(Status::unauthenticated("discovery certificate expired"));
+    }
+    let path = path.ok_or_else(|| Status::permission_denied("discovery grant required"))?;
+    let grants = read_config(path).await.map_err(|error| {
+        let now = crate::persistence::current_time_ms();
+        let next = NEXT_WARNING_MS.load(Ordering::Relaxed);
+        if now >= next && NEXT_WARNING_MS.compare_exchange(next, now.saturating_add(30_000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            tracing::warn!(path = %path.display(), error = %error.diagnostic, "discovery grants reload failed; access denied");
+        }
+        error.client
+    })?;
     grants
         .readers
         .into_iter()
-        .find(|g| g.certificate_sha256 == principal.certificate_sha256)
+        .find(|reader| reader.certificate_sha256 == principal.certificate_sha256)
         .ok_or_else(|| Status::permission_denied("discovery grant revoked or missing"))
+}
+
+/// Return the original status while recording the appropriate denial category.
+pub fn audit_failure(principal: &super::principal::Principal, status: Status) -> Status {
+    use super::{
+        audit,
+        authenticator::{AuthFailureReason, AuthMechanism, AuthRejection},
+    };
+    match status.code() {
+        tonic::Code::Unauthenticated => audit::reject_credential(
+            None,
+            AuthRejection::new(
+                AuthMechanism::Mtls,
+                AuthFailureReason::ExpiredCredential,
+                status,
+            ),
+        ),
+        tonic::Code::PermissionDenied => audit::deny(
+            principal,
+            audit::AuthzDenial::DiscoveryGrantRequired,
+            status.message(),
+        ),
+        _ => status,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn initial_configuration_requires_a_regular_valid_mapping_but_allows_no_readers() {
+        assert!(validate_configured(None).await.is_ok());
+        assert!(
+            validate_configured(Some(Path::new("")))
+                .await
+                .unwrap_err()
+                .contains("empty")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grants.json");
+        assert!(
+            validate_configured(Some(&path))
+                .await
+                .unwrap_err()
+                .contains("NotFound")
+        );
+        std::fs::write(&path, r#"{"readers":[{"all_workspace":true}]}"#).unwrap();
+        assert!(
+            validate_configured(Some(&path))
+                .await
+                .unwrap_err()
+                .contains("JSON/schema")
+        );
+        std::fs::write(&path, r#"{"readers":[]}"#).unwrap();
+        validate_configured(Some(&path)).await.unwrap();
+        assert!(
+            validate_configured(Some(dir.path()))
+                .await
+                .unwrap_err()
+                .contains("regular file")
+        );
+    }
+
+    #[test]
+    fn reserved_discovery_ou_is_restricted_independently_of_other_roles() {
+        let identity = Identity {
+            subject: "reader".into(),
+            display_name: None,
+            roles: vec!["discovery".into(), "operator".into()],
+            scopes: vec![],
+            provider: IdentityProvider::Mtls,
+        };
+        assert!(is_certificate(&identity));
+        assert!(!is_certificate(&Identity {
+            provider: IdentityProvider::Oidc,
+            ..identity
+        }));
+    }
     #[tokio::test]
     async fn fingerprint_grants_reload_and_never_derive_authority_from_subject_roles() {
         let dir = tempfile::tempdir().unwrap();

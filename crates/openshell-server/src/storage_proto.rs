@@ -248,11 +248,12 @@ mod tests {
     // updates use a separate capability/service and add one classified RPC.
     // Discovery RPCs move to ServiceDiscovery. Application URL maps add two
     // public-only messages alongside main's public APIs; durable schemas
-    // and the public/durable overlap remain unchanged.
+    // and the public/durable overlap remain unchanged. WorkspaceSet adds one
+    // public-only message; discovery reserves its former request field 2.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "4b98df90311df26ec072d4fe426659137cbf4b5fb67078c91e02e321915fc7e5";
+        "cd37435b54fb5fdef1de1f839098aa00f3fe5a50a03314f1ff78fab83ad67d73";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -820,7 +821,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
+                (370, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
