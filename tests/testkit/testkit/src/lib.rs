@@ -44,6 +44,7 @@ mod provider;
 mod ready;
 mod registry;
 mod run;
+pub mod service;
 mod workspace;
 mod yaml_file;
 
@@ -67,6 +68,7 @@ pub use provider::ProviderBuilder;
 pub use ready::check as check_ready;
 pub use registry::Test;
 pub use run::{TestInfo, run};
+pub use service::{SERVICE_REQUEST_TIMEOUT, ServiceResponse};
 pub use testkit_macros::test;
 pub use tonic::Code as GrpcCode;
 pub use workspace::Workspace;
