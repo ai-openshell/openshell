@@ -65,6 +65,7 @@ This RFC explicitly does not intend any of the following:
 - **Agent packaging details.** Directory layout, entrypoint, and image build belong to a follow-on RFC.
 - **Agent identity.** How an agent authenticates and posts as itself belongs to a follow-on RFC. Agent identity is distinct from sandbox identity because one agent spans many sandboxes.
 - **Enforced developer workflow.** Developers bring their own tooling and workflow for any work they do, and that work easily enters the factory.
+- **Telemetry emission in OpenShell.** Emitting per-agent tokens, cost, and run time is OpenShell work, tracked in OpenShell issues.
 - **A complete agent catalog.** This RFC names categories and a starting set.
 - **Replacing GitHub as the system of record for issues, PRs, and reviews.**
 
@@ -212,13 +213,13 @@ The [labeler agent](../../.agents/agents/labeler/) is a good reference for this.
 
 #### Agent packaging
 
-Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. The packaging RFC generalizes that shape and defines how it expresses the contract above.
+Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. The packaging RFC will generalize that shape and define how it expresses the contract above.
 
 ### Triggering and orchestration
 
 Repositories send events to the factory, and agents react to them. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
 
-The agent orchestration RFC decides who provides this layer. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
+The agent orchestration RFC will decide who provides this layer. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
 
 ### Supporting components
 
@@ -257,7 +258,7 @@ Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work 
 
 Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human directly shapes the design and implementation directly.
 
-A human reviews every spec. When the work item is medium risk, the spec may be reviewed together with the implementation in the PR when any of these are true:
+A human reviews every design spec. When the work item is medium risk, the spec may be reviewed together with the implementation in the PR when any of these are true:
 
 - **The build is cheap.** Implementing and re-implementing costs little time and few tokens, so a rejected design wastes little.
 - **A human already made the design decision.** The spec implements an accepted RFC, a maintainer-written design in the issue, or one piece of a parent spec a human approved.
@@ -299,29 +300,27 @@ Agents the factory could add beyond the starting set. This list is open: propose
 | Human notifier | Assessor | Tell the right person when work becomes `ready-for-human` |
 | Post-merge refactorer | Implementer | Simplify code a recent merge touched while keeping the same functionality |
 
-<!-- Jim's review marker: I'm reading carefully and have gotten this far -->
-
 ### Metrics and telemetry
 
 Metrics influence both human behavior and agent choices.
 
-| Group | Metric | Measures |
+| Metric | Group | Measures |
 |---|---|---|
-| Flow | Time to disposition | From an issue or PR opening to its accept or decline decision |
-| Flow | Time to first review | From a PR opening to its first review, by an agent or a human |
-| Flow | Time to merge | From a PR opening to its merge |
-| Flow | Time to human decision | From `ready-for-human` to the human's next action |
-| Flow | Work in flight | Open items at each stage, split by routing label |
-| Flow | Check duration | Median and 95th percentile time of pre-commit and of required CI checks |
-| Safety | Safe change rate | Merged changes per week that are not later reverted, by risk tier |
-| Safety | Reverts and escaped defects | Merged changes later reverted, and bugs traced to a merged change, by risk tier and supervision mode |
-| Safety | Days since the last accident | Time since a merged change last caused harm |
-| Safety | Risk score agreement | How often a maintainer overrides the assessor's risk score, and in which direction |
-| Fleet | Run volume | Runs per agent, with skip rate and the rate of runs that reach an iteration cap |
-| Fleet | Run cost | Run time, tokens, and cost per run, by agent, harness, and model |
-| Fleet | Output acceptance | Share of an agent's output that stands without human correction: PRs merged unedited, findings acted on, labels left in place |
+| Time to disposition | Flow | From an issue or PR opening to its accept or decline decision |
+| Time to first review | Flow | From a PR opening to its first review, by an agent or a human |
+| Time to merge | Flow | From a PR opening to its merge |
+| Time to human response | Flow | From `ready-for-human` to the human's next action |
+| Work in flight | Flow | Open items at each stage, split by routing label |
+| Check duration | Flow | Median and 95th percentile time of pre-commit and of required CI checks |
+| Safe change rate | Safety | Merged changes per week that are not later reverted, by risk tier |
+| Reverts and escaped defects | Safety | Merged changes later reverted, and bugs traced to a merged change, by risk tier and supervision mode |
+| Days since the last accident | Safety | Time since a merged change last caused harm |
+| Risk score agreement | Safety | How often a maintainer overrides the assessor's risk score, and in which direction |
+| Run volume | Fleet | Runs per agent, with skip rate and the rate of runs that reach an iteration cap |
+| Run cost | Fleet | Run time, tokens, and cost per run, by agent, harness, and model |
+| Output acceptance | Fleet | Share of an agent's output that stands without human correction: PRs merged unedited, findings acted on, labels left in place |
 
-Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC, and OpenShell issues track it.
+Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC; instead, it should be tracked in OpenShell issues.
 
 ### Companion documents
 
@@ -329,9 +328,9 @@ Companion documents live in this folder.
 
 | Companion document | Scope |
 |---|---|
-| Risk scoring rubric | Inputs to the score, how they combine, and the thresholds for each risk tier |
-| Reviewer catalog | Each reviewer, the one concern it judges, its place in the review order, and its cost |
-| Metrics schema | Metric names, definitions, dimensions, and the stream that carries each |
+| [Risk scoring rubric](risk-scoring-rubric.md) | Inputs to the score, how they combine, and the thresholds for each risk tier |
+| [Reviewer catalog](reviewer-catalog.md) | Each reviewer, the one concern it judges, its place in the review order, and its cost |
+| [Metrics schema](metrics-schema.md) | Metric names, definitions, dimensions, and the stream that carries each |
 
 ## Implementation plan
 
@@ -343,7 +342,7 @@ The project builds the factory incrementally, starting from agents that already 
 4. **Fill the pipeline.** Add reviewers and implementers one at a time through the lifecycle, lowest-risk work first. Each new automated trigger starts throttled, with human review on every PR it produces.
 5. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
 6. **Orchestration.** Land the agent orchestration RFC and decide who provides the orchestration layer.
-7. **Telemetry.** Define the metrics schema and add the OpenShell emission work it needs. Start collecting flow and fleet metrics for existing agents.
+7. **Telemetry.** Define the metrics schema and file OpenShell issues for the emission it needs. Start collecting flow metrics for existing agents, and add fleet metrics as OpenShell emits them.
 8. **Widen.** Onboard further repositories, then extensions.
 
 ## Risks
@@ -379,7 +378,7 @@ A single agent handling an issue from intake to merge is simpler to operate. It 
 
 ### Adopt an open source orchestration platform wholesale
 
-Kelos, GitHub Agentic Workflows, and Fabro each cover part of the problem. None runs agents in OpenShell sandboxes today, and none ships risk-tiered supervision that this review found. Neither gap rules a platform out. An adapter can run a platform's agents in OpenShell sandboxes, and Fabro appears adaptable to the risk model above. Adopting one unchanged does not meet the factory's needs, so the remaining costs are the adaptation work and a dependency on another project's roadmap. The agent orchestration RFC weighs each platform on those costs.
+Kelos, GitHub Agentic Workflows, and Fabro each cover part of the problem. None runs agents in OpenShell sandboxes today, and none ships risk-tiered supervision that this review found. Neither gap rules a platform out. An adapter can run a platform's agents in OpenShell sandboxes, and Fabro appears adaptable to the risk model above. Adopting one unchanged does not meet the factory's needs, so the remaining costs are the adaptation work and a dependency on another project's roadmap. The agent orchestration RFC will weigh each platform on those costs.
 
 ### Build the orchestration layer in OpenShell
 
