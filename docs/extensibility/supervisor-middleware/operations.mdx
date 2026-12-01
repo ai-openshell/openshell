@@ -148,8 +148,6 @@ Denials include the policy entry's `middleware` name and the validated `reason_c
 | `middleware_hook_versions_mixed` | The chain mixed HTTP hook versions. |
 
 No free-form service error text reaches the sandbox. If evaluation capacity remains full for the chain budget, OpenShell returns `503 Service Unavailable`. A stalled request upload receives `408 Request Timeout` with `error: request_timeout`.
-The runtime distinguishes local request deadlines from remote gRPC status codes.
-For live uploads, it records the first upstream write attempt and final flush.
 
 ### Service Restarts
 

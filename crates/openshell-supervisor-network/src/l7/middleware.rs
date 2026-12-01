@@ -1261,8 +1261,8 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         context: ctx.clone(),
         action: req.action.clone(),
         target: req.target.clone(),
-        preflight: std::mem::take(&mut preflight.diagnostics),
-        terminal_reason: None,
+        preflight: Some(std::mem::take(&mut preflight.diagnostics)),
+        terminal_kind: None,
         span: Some(span.clone()),
     };
     if !preflight.allowed {
@@ -1487,7 +1487,7 @@ async fn feed_request_body<C: AsyncRead + Unpin>(
             Err(_) if client.timed_out => return Err(BodyRunError::ClientTimeout),
             Err(error) => {
                 let kind = if error.is::<crate::policy_types::StalePolicyGeneration>() {
-                    HttpRequestFailureKind::Cancelled
+                    HttpRequestFailureKind::StalePolicyGeneration
                 } else {
                     HttpRequestFailureKind::Io
                 };
@@ -1576,9 +1576,9 @@ struct RequestEvents {
     context: L7EvalContext,
     action: String,
     target: String,
-    preflight: HttpStageDiagnostics,
-    /// Reason the events were emitted with, empty for an allowed request.
-    terminal_reason: Option<String>,
+    /// Consumed when the first terminal outcome is recorded.
+    preflight: Option<HttpStageDiagnostics>,
+    terminal_kind: Option<HttpRequestFailureKind>,
     span: Option<tracing::Span>,
 }
 
@@ -1591,12 +1591,11 @@ impl RequestEvents {
         body: HttpStageDiagnostics,
         correlation: Option<&super::correlation::RequestCorrelation>,
     ) {
-        if self.terminal_reason.is_some() {
+        let Some(mut diagnostics) = self.preflight.take() else {
             return;
-        }
-        self.terminal_reason = Some(reason.to_string());
-        let mut diagnostics = std::mem::take(&mut self.preflight);
+        };
         diagnostics.extend(body);
+        self.terminal_kind = diagnostics.failure_kind;
         let events = request_middleware_events(
             &self.context,
             &self.action,
@@ -1610,6 +1609,20 @@ impl RequestEvents {
         span.in_scope(|| emit_request_events(correlation, events));
     }
 
+    fn middleware_failed(
+        &mut self,
+        failure: &mut HttpMiddlewareFailure,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) {
+        self.emit(
+            false,
+            &failure.reason,
+            failure.denial.as_ref(),
+            std::mem::take(&mut *failure.diagnostics),
+            correlation,
+        );
+    }
+
     /// Record a failed body run and return the result the relay acts on.
     fn body_failed(
         &mut self,
@@ -1617,14 +1630,8 @@ impl RequestEvents {
         correlation: Option<&super::correlation::RequestCorrelation>,
     ) -> Result<MiddlewareApplyResult> {
         match error {
-            BodyRunError::Middleware(failure) => {
-                self.emit(
-                    false,
-                    &failure.reason,
-                    failure.denial.as_ref(),
-                    *failure.diagnostics,
-                    correlation,
-                );
+            BodyRunError::Middleware(mut failure) => {
+                self.middleware_failed(&mut failure, correlation);
                 Ok(MiddlewareApplyResult::Denied {
                     denial: failure.denial,
                     failure: failure.failure.map(|failure| *failure),
@@ -1750,7 +1757,7 @@ impl RequestBodyStream {
             }
             Err(error) => error,
         };
-        let error = match error {
+        let failure = match error {
             BodyRunError::Middleware(failure)
                 if failure.end_reason == MiddlewareSessionEndReason::Cancellation
                     && upstream_failed.load(Ordering::Acquire) =>
@@ -1766,19 +1773,22 @@ impl RequestBodyStream {
                 );
                 return Err(miette!("upstream stopped accepting the request body"));
             }
-            error => error,
-        };
-        let failure = match &error {
-            BodyRunError::Middleware(failure) => crate::l7::rest::LiveRequestFailure::Middleware {
-                kind: failure.kind,
-                delivery: self.delivery.clone(),
-                reason: failure.reason.clone(),
-                denial: failure.denial.clone(),
-                failure: failure.failure.as_deref().cloned(),
-            },
-            BodyRunError::ClientTimeout => crate::l7::rest::LiveRequestFailure::ClientTimeout {
-                delivery: self.delivery.clone(),
-            },
+            BodyRunError::Middleware(mut failure) => {
+                self.events.middleware_failed(&mut failure, correlation);
+                crate::l7::rest::LiveRequestFailure::Middleware {
+                    kind: self.events.terminal_kind,
+                    delivery: self.delivery.clone(),
+                    reason: failure.reason,
+                    denial: failure.denial,
+                    failure: failure.failure.map(|failure| *failure),
+                }
+            }
+            BodyRunError::ClientTimeout => {
+                self.events.body_failed(error, correlation)?;
+                crate::l7::rest::LiveRequestFailure::ClientTimeout {
+                    delivery: self.delivery.clone(),
+                }
+            }
             BodyRunError::Client { .. } => {
                 return self
                     .events
@@ -1786,7 +1796,6 @@ impl RequestBodyStream {
                     .map(|_| unreachable!());
             }
         };
-        self.events.body_failed(error, correlation)?;
         Err(miette::Report::new(failure))
     }
 
@@ -1830,27 +1839,18 @@ pub(super) fn request_middleware_events(
     middleware_events(
         ctx,
         &req,
-        &request_middleware_outcome(allowed, reason, denial, diagnostics),
+        &openshell_supervisor_middleware::ChainOutcome {
+            failure_kind: diagnostics.failure_kind,
+            allowed,
+            reason: reason.to_string(),
+            body: Vec::new(),
+            header_mutations: Vec::new(),
+            findings: diagnostics.findings.clone(),
+            metadata: diagnostics.metadata.clone(),
+            applied: diagnostics.applied(),
+            denial: denial.cloned(),
+        },
     )
-}
-
-fn request_middleware_outcome(
-    allowed: bool,
-    reason: &str,
-    denial: Option<&openshell_supervisor_middleware::MiddlewareDenial>,
-    diagnostics: &HttpStageDiagnostics,
-) -> openshell_supervisor_middleware::ChainOutcome {
-    openshell_supervisor_middleware::ChainOutcome {
-        failure_kind: diagnostics.failure_kind,
-        allowed,
-        reason: reason.to_string(),
-        body: Vec::new(),
-        header_mutations: Vec::new(),
-        findings: diagnostics.findings.clone(),
-        metadata: diagnostics.metadata.clone(),
-        applied: diagnostics.applied(),
-        denial: denial.cloned(),
-    }
 }
 
 /// The sandbox stopped sending a request body that DUPLEX request
@@ -2689,6 +2689,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_body_keeps_its_terminal_cause_after_successful_preflight() {
+        use super::{BodyRunError, MiddlewareApplyResult, RequestBodyStream, RequestEvents};
+        use crate::policy_types::generation_guard_for;
+        use openshell_supervisor_middleware::{
+            HttpRequestFailureKind, HttpStageDiagnostics, HttpStageInvocation, HttpStageOutcome,
+        };
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        let request =
+            forwarded_request("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n\r\n");
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _) = tokio::sync::watch::channel(1);
+        let request_events = || RequestEvents {
+            context: L7EvalContext::default(),
+            action: request.action.clone(),
+            target: request.target.clone(),
+            preflight: Some(HttpStageDiagnostics {
+                invocations: vec![HttpStageInvocation {
+                    config_name: "guard".into(),
+                    implementation: "test/guard".into(),
+                    outcome: HttpStageOutcome::Duplex,
+                    input_bytes: 0,
+                    output_bytes: None,
+                    transformed: false,
+                    failed: false,
+                    failure_kind: None,
+                    reason_code: None,
+                    failure_reason: None,
+                }],
+                ..Default::default()
+            }),
+            terminal_kind: None,
+            span: None,
+        };
+        let mut body = RequestBodyStream {
+            delivery: crate::l7::request_delivery::RequestDelivery::default(),
+            reader: crate::l7::rest::RequestBodyReader::None,
+            session: None,
+            events: request_events(),
+            generation_guard: generation_guard_for(1, 1, &generation, &tx).unwrap(),
+            injected_headers: crate::l7::token_grant_injection::InjectedHeaders::default(),
+            forwarded_head: super::ForwardedRequestHead::new(&request),
+        };
+        body.cancelled("upstream_response", None);
+        assert_eq!(
+            body.events.terminal_kind,
+            Some(HttpRequestFailureKind::Cancelled)
+        );
+
+        let mut events = request_events();
+        assert!(matches!(
+            events.body_failed(BodyRunError::ClientTimeout, None),
+            Ok(MiddlewareApplyResult::RequestTimeout)
+        ));
+        assert_eq!(
+            events.terminal_kind,
+            Some(HttpRequestFailureKind::RequestBodyTimeout)
+        );
+    }
+
     fn header_pairs(headers: &[openshell_core::proto::HttpHeader]) -> Vec<(&str, &str)> {
         headers
             .iter()
@@ -3358,7 +3419,7 @@ mod failure_cause_tests {
         for (mut client, expected_kind, expected_message) in [
             (
                 b"x".as_slice(),
-                HttpRequestFailureKind::Cancelled,
+                HttpRequestFailureKind::StalePolicyGeneration,
                 "policy generation is stale [captured_generation:1 current_generation:2]",
             ),
             (
@@ -3383,48 +3444,16 @@ mod failure_cause_tests {
                 context: L7EvalContext::default(),
                 action: "POST".into(),
                 target: "/".into(),
-                preflight: HttpStageDiagnostics::default(),
-                terminal_reason: None,
+                preflight: Some(HttpStageDiagnostics::default()),
+                terminal_kind: None,
                 span: None,
             };
             let error = events.body_failed(failure, None).err().unwrap();
             assert_eq!(error.to_string(), expected_message);
             assert_eq!(
                 error.is::<StalePolicyGeneration>(),
-                kind == HttpRequestFailureKind::Cancelled
+                kind == HttpRequestFailureKind::StalePolicyGeneration
             );
-        }
-    }
-
-    #[test]
-    fn request_terminal_cause_survives_successful_stage_records() {
-        for kind in [
-            HttpRequestFailureKind::RequestBodyTimeout,
-            HttpRequestFailureKind::Cancelled,
-        ] {
-            let diagnostics = HttpStageDiagnostics {
-                failure_kind: Some(kind),
-                invocations: vec![openshell_supervisor_middleware::HttpStageInvocation {
-                    failure_kind: None,
-                    config_name: "guard".into(),
-                    implementation: "test/guard".into(),
-                    outcome: openshell_supervisor_middleware::HttpStageOutcome::Duplex,
-                    input_bytes: 0,
-                    output_bytes: None,
-                    transformed: false,
-                    failed: false,
-                    reason_code: None,
-                    failure_reason: None,
-                }],
-                ..Default::default()
-            };
-            let outcome =
-                request_middleware_outcome(false, "unchanged diagnostic", None, &diagnostics);
-            assert_eq!(outcome.failure_kind, Some(kind));
-            assert!(!outcome.allowed);
-            assert!(outcome.denial.is_none());
-            assert!(!outcome.applied[0].failed);
-            assert_eq!(outcome.applied[0].failure_kind, None);
         }
     }
 }

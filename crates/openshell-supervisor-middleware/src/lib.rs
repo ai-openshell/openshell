@@ -10,6 +10,7 @@ mod http_hooks;
 mod remote;
 mod request_failure;
 pub use request_failure::HttpRequestFailureKind;
+use request_failure::PlatformFailure;
 mod response;
 mod websocket;
 
@@ -793,10 +794,15 @@ enum MiddlewareDispatch {
 }
 
 impl MiddlewareDispatch {
-    fn status_failure_kind(&self, code: tonic::Code) -> HttpRequestFailureKind {
+    fn status_failure_kind(&self, status: &tonic::Status) -> HttpRequestFailureKind {
         match self {
             Self::InProcess(_) => HttpRequestFailureKind::InProcessService,
-            Self::Grpc(_) => HttpRequestFailureKind::RemoteStatus(code),
+            // Tonic preserves the local error source for channel and HTTP/2 failures.
+            // A gRPC status decoded from the peer carries no Rust error source.
+            Self::Grpc(_) if std::error::Error::source(status).is_some() => {
+                HttpRequestFailureKind::Unavailable
+            }
+            Self::Grpc(_) => HttpRequestFailureKind::RemoteStatus(status.code()),
         }
     }
 
@@ -1325,45 +1331,53 @@ fn normalize_untrusted_diagnostics(
     }
 }
 
-fn validate_request_view(request: HttpRequestView<'_>) -> std::result::Result<(), &'static str> {
+fn validate_request_view(request: HttpRequestView<'_>) -> std::result::Result<(), PlatformFailure> {
     if request.body().len() > MAX_MIDDLEWARE_PAYLOAD_BYTES {
-        return Err("request_body_over_capacity");
+        return Err(PlatformFailure::Capacity("request_body_over_capacity"));
     }
     if request.config().encoded_len() > MAX_MIDDLEWARE_CONFIG_BYTES {
-        return Err("request_config_over_capacity");
+        return Err(PlatformFailure::Capacity("request_config_over_capacity"));
     }
     if request.context().encoded_len() > MAX_MIDDLEWARE_CONTEXT_BYTES {
-        return Err("request_context_over_capacity");
+        return Err(PlatformFailure::Capacity("request_context_over_capacity"));
     }
     if request.target().encoded_len() > MAX_MIDDLEWARE_TARGET_BYTES {
-        return Err("request_target_over_capacity");
+        return Err(PlatformFailure::Capacity("request_target_over_capacity"));
     }
     if request.headers().len() > MAX_MIDDLEWARE_HEADERS {
-        return Err("request_header_count_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "request_header_count_over_capacity",
+        ));
     }
     let header_bytes = request.headers().iter().fold(0usize, |total, header| {
         total.saturating_add(header.encoded_len())
     });
     if header_bytes > MAX_MIDDLEWARE_HEADER_BYTES {
-        return Err("request_header_bytes_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "request_header_bytes_over_capacity",
+        ));
     }
     Ok(())
 }
 
 fn validate_response_envelope(
     result: &openshell_core::proto::HttpRequestResult,
-) -> std::result::Result<(), &'static str> {
+) -> std::result::Result<(), PlatformFailure> {
     if result.body.len() > MAX_MIDDLEWARE_PAYLOAD_BYTES {
-        return Err("response_body_over_capacity");
+        return Err(PlatformFailure::Capacity("response_body_over_capacity"));
     }
     if result.reason.len() > MAX_MIDDLEWARE_REASON_BYTES {
-        return Err("response_reason_over_capacity");
+        return Err(PlatformFailure::Capacity("response_reason_over_capacity"));
     }
     if !result.reason_code.is_empty() && !is_stable_reason_code(&result.reason_code) {
-        return Err("response_reason_code_invalid");
+        return Err(PlatformFailure::InvalidResult(
+            "response_reason_code_invalid",
+        ));
     }
     if result.header_mutations.len() > headers::MAX_HEADER_MUTATIONS {
-        return Err("header_mutation_count_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "header_mutation_count_over_capacity",
+        ));
     }
     let mutation_bytes = result
         .header_mutations
@@ -1372,29 +1386,35 @@ fn validate_response_envelope(
             total.saturating_add(mutation.encoded_len())
         });
     if mutation_bytes > MAX_MIDDLEWARE_HEADER_MUTATION_WIRE_BYTES {
-        return Err("header_mutation_bytes_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "header_mutation_bytes_over_capacity",
+        ));
     }
     if result.findings.len() > MAX_MIDDLEWARE_FINDINGS_PER_STAGE {
-        return Err("response_findings_over_capacity");
+        return Err(PlatformFailure::Capacity("response_findings_over_capacity"));
     }
     if result
         .findings
         .iter()
         .any(|finding| finding.encoded_len() > MAX_MIDDLEWARE_FINDING_BYTES)
     {
-        return Err("response_finding_over_capacity");
+        return Err(PlatformFailure::Capacity("response_finding_over_capacity"));
     }
     if result.metadata.len() > MAX_MIDDLEWARE_METADATA_ENTRIES {
-        return Err("response_metadata_count_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "response_metadata_count_over_capacity",
+        ));
     }
     let metadata_bytes = result.metadata.iter().fold(0usize, |total, (key, value)| {
         total.saturating_add(key.len()).saturating_add(value.len())
     });
     if metadata_bytes > MAX_MIDDLEWARE_METADATA_BYTES {
-        return Err("response_metadata_bytes_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "response_metadata_bytes_over_capacity",
+        ));
     }
     if result.encoded_len() > MIDDLEWARE_GRPC_MESSAGE_BYTES {
-        return Err("response_envelope_over_capacity");
+        return Err(PlatformFailure::Capacity("response_envelope_over_capacity"));
     }
     Ok(())
 }
@@ -2301,13 +2321,9 @@ impl ChainRunner {
                 &body,
                 &entry.entry.implementation,
             );
-            if let Err(reason) = validate_request_view(request) {
-                match apply_on_error(
-                    entry,
-                    reason,
-                    HttpRequestFailureKind::of_platform_reason(reason),
-                    &mut applied,
-                ) {
+            if let Err(failure) = validate_request_view(request) {
+                let (reason, _, kind) = failure.details();
+                match apply_on_error(entry, reason, kind, &mut applied) {
                     OnErrorAction::FailOpen => continue,
                     OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
@@ -2369,7 +2385,7 @@ impl ChainRunner {
                     } else {
                         service.diagnostic_policy.error_reason(&status)
                     };
-                    Err((reason, service.service.status_failure_kind(status.code())))
+                    Err((reason, service.service.status_failure_kind(&status)))
                 }
                 Err(_) => {
                     let failure_kind = if remaining <= entry.timeout {
@@ -2402,13 +2418,9 @@ impl ChainRunner {
                 }
             };
 
-            if let Err(reason) = validate_response_envelope(&result) {
-                match apply_on_error(
-                    entry,
-                    reason,
-                    HttpRequestFailureKind::of_platform_reason(reason),
-                    &mut applied,
-                ) {
+            if let Err(failure) = validate_response_envelope(&result) {
+                let (reason, _, kind) = failure.details();
+                match apply_on_error(entry, reason, kind, &mut applied) {
                     OnErrorAction::FailOpen => continue,
                     OnErrorAction::FailClosed(reason, failure_kind) => {
                         return Ok(ChainOutcome {
@@ -4937,7 +4949,7 @@ mod tests {
             .expect("bind test middleware");
         let address = listener.local_addr().expect("test middleware address");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (fail_requests, failure_enabled) = tokio::sync::watch::channel(false);
+        let (fail_requests, failure_code) = tokio::sync::watch::channel(None);
         let server = tonic::transport::Server::builder()
             .add_service(SupervisorMiddlewareServer::with_interceptor(
                 ScriptedService {
@@ -4946,8 +4958,9 @@ mod tests {
                     result: allow_result(),
                 },
                 move |request: Request<()>| {
-                    if *failure_enabled.borrow() {
-                        return Err(tonic::Status::deadline_exceeded("service deadline"));
+                    let code = *failure_code.borrow();
+                    if let Some(code) = code {
+                        return Err(tonic::Status::new(code, "service diagnostic"));
                     }
                     Ok(request)
                 },
@@ -5017,26 +5030,40 @@ mod tests {
         assert_eq!(outcome.applied[0].implementation, registration.name);
         assert_eq!(outcome.applied[1].implementation, second_registration.name);
 
-        fail_requests.send_replace(true);
-        let failure = runner
-            .evaluate(&entries, input("hello"))
-            .await
-            .expect("remote status");
-        assert!(!failure.allowed);
-        assert_eq!(
-            failure.failure_kind,
-            Some(HttpRequestFailureKind::RemoteStatus(
-                tonic::Code::DeadlineExceeded
-            ))
-        );
-        assert_eq!(failure.applied[0].failure_kind, failure.failure_kind);
-        assert_eq!(failure.reason, "middleware_failed: middleware_timeout");
+        for (code, reason) in [
+            (
+                tonic::Code::DeadlineExceeded,
+                "middleware_failed: middleware_timeout",
+            ),
+            (
+                tonic::Code::Unavailable,
+                "middleware_failed: external_service_error",
+            ),
+        ] {
+            fail_requests.send_replace(Some(code));
+            let failure = runner.evaluate(&entries, input("hello")).await.unwrap();
+            assert!(!failure.allowed);
+            assert_eq!(
+                failure.failure_kind,
+                Some(HttpRequestFailureKind::RemoteStatus(code))
+            );
+            assert_eq!(failure.applied[0].failure_kind, failure.failure_kind);
+            assert_eq!(failure.reason, reason);
+        }
 
         let _ = shutdown_tx.send(());
         server_task
             .await
             .expect("join test middleware")
             .expect("serve");
+        let offline = runner.evaluate(&entries, input("hello")).await.unwrap();
+        assert!(!offline.allowed);
+        assert_eq!(
+            offline.failure_kind,
+            Some(HttpRequestFailureKind::Unavailable)
+        );
+        assert_eq!(offline.applied[0].failure_kind, offline.failure_kind);
+        assert_eq!(offline.reason, "middleware_failed: external_service_error");
     }
 
     #[tokio::test]
@@ -5220,6 +5247,10 @@ mod tests {
             .expect("evaluate invalid reason code");
 
         assert!(!outcome.allowed);
+        assert_eq!(
+            outcome.failure_kind,
+            Some(HttpRequestFailureKind::InvalidResult)
+        );
         assert_eq!(
             outcome.reason,
             "middleware_failed: response_reason_code_invalid"

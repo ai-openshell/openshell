@@ -22,45 +22,12 @@ pub enum HttpRequestFailureKind {
     HeaderMutation,
     Io,
     Cancelled,
+    /// The relay stopped the request after its policy generation changed.
+    StalePolicyGeneration,
     PolicyEvaluation,
 }
 
 impl HttpRequestFailureKind {
-    pub(crate) fn of_platform_reason(reason: &str) -> Self {
-        match reason {
-            "middleware_timeout" => Self::StageTimeout,
-            "middleware_chain_timeout" => Self::ChainTimeout,
-            "middleware_body_timeout" => Self::WholeBodyTimeout,
-            "middleware_stall_timeout" => Self::StreamIdleTimeout,
-            "binding_not_described" => Self::Unavailable,
-            "head_input_over_capacity"
-            | "buffered_input_over_capacity"
-            | "buffered_output_over_capacity"
-            | "request_output_over_capacity"
-            | "session_capacity_exhausted"
-            | "diagnostics_reason_over_capacity"
-            | "diagnostics_findings_over_capacity"
-            | "diagnostics_metadata_over_capacity"
-            | "request_body_over_capacity"
-            | "request_config_over_capacity"
-            | "request_context_over_capacity"
-            | "request_target_over_capacity"
-            | "request_header_count_over_capacity"
-            | "request_header_bytes_over_capacity"
-            | "response_body_over_capacity"
-            | "response_reason_over_capacity"
-            | "header_mutation_count_over_capacity"
-            | "header_mutation_bytes_over_capacity"
-            | "response_findings_over_capacity"
-            | "response_finding_over_capacity"
-            | "response_metadata_count_over_capacity"
-            | "response_metadata_bytes_over_capacity"
-            | "response_envelope_over_capacity" => Self::Capacity,
-            "middleware_stream_closed" | "middleware_result_stream_closed" => Self::Io,
-            _ => Self::InvalidResult,
-        }
-    }
-
     /// Returns a fixed category safe for operator diagnostics and span attributes.
     #[must_use]
     pub const fn category(self) -> &'static str {
@@ -78,6 +45,7 @@ impl HttpRequestFailureKind {
             Self::HeaderMutation => "header_mutation",
             Self::Io => "io",
             Self::Cancelled => "cancelled",
+            Self::StalePolicyGeneration => "stale_policy_generation",
             Self::PolicyEvaluation => "policy_evaluation",
         }
     }
@@ -103,3 +71,77 @@ impl std::fmt::Display for HttpRequestFailureKind {
 }
 
 impl std::error::Error for HttpRequestFailureKind {}
+
+/// A platform failure identified where it occurs. The sandbox response code
+/// and the diagnostic cause can differ for the same failure.
+#[derive(Clone, Copy, Debug)]
+pub enum PlatformFailure {
+    StageTimeout,
+    ChainTimeout,
+    WholeBodyTimeout,
+    StreamIdleTimeout,
+    BindingNotDescribed,
+    SessionCapacityExhausted,
+    HeadInputOverCapacity,
+    ResponseInputUnrepresentable,
+    HookVersionsMixed,
+    BodyOverLimit(&'static str),
+    Capacity(&'static str),
+    InvalidResult(&'static str),
+    StreamClosed(&'static str),
+}
+
+impl PlatformFailure {
+    pub fn details(self) -> (&'static str, crate::HttpFailureCode, HttpRequestFailureKind) {
+        use crate::HttpFailureCode as Code;
+        use HttpRequestFailureKind as Kind;
+
+        match self {
+            Self::StageTimeout => ("middleware_timeout", Code::Timeout, Kind::StageTimeout),
+            Self::ChainTimeout => (
+                "middleware_chain_timeout",
+                Code::Timeout,
+                Kind::ChainTimeout,
+            ),
+            Self::WholeBodyTimeout => (
+                "middleware_body_timeout",
+                Code::Timeout,
+                Kind::WholeBodyTimeout,
+            ),
+            Self::StreamIdleTimeout => (
+                "middleware_stall_timeout",
+                Code::StreamIdleTimeout,
+                Kind::StreamIdleTimeout,
+            ),
+            Self::BindingNotDescribed => (
+                "binding_not_described",
+                Code::Unavailable,
+                Kind::Unavailable,
+            ),
+            Self::SessionCapacityExhausted => (
+                "session_capacity_exhausted",
+                Code::Unavailable,
+                Kind::Capacity,
+            ),
+            Self::HeadInputOverCapacity => (
+                "head_input_over_capacity",
+                Code::CannotInspect,
+                Kind::Capacity,
+            ),
+            Self::ResponseInputUnrepresentable => (
+                "response_input_unrepresentable",
+                Code::CannotInspect,
+                Kind::InvalidResult,
+            ),
+            Self::HookVersionsMixed => (
+                crate::MIDDLEWARE_HOOK_VERSIONS_MIXED,
+                Code::HookVersionsMixed,
+                Kind::InvalidResult,
+            ),
+            Self::BodyOverLimit(reason) => (reason, Code::BodyOverLimit, Kind::Capacity),
+            Self::Capacity(reason) => (reason, Code::LifecycleViolation, Kind::Capacity),
+            Self::InvalidResult(reason) => (reason, Code::LifecycleViolation, Kind::InvalidResult),
+            Self::StreamClosed(reason) => (reason, Code::LifecycleViolation, Kind::Io),
+        }
+    }
+}
