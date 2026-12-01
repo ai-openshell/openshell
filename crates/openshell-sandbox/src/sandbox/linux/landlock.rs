@@ -461,17 +461,35 @@ impl std::fmt::Display for DegradedCause {
 /// it restricts the calling thread and its future children.
 ///
 /// Respects the same `best_effort` / `hard_requirement` compatibility as
-/// [`prepare`]. A `hard_requirement` failure returns `Err` and may allocate
-/// like any aborting error path. A `best_effort` failure returns
+/// [`prepare`]. A `hard_requirement` failure returns an errno-based
+/// `io::Error`: std reports a `pre_exec` error by raw errno across the
+/// fork pipe (non-os errors surface as EINVAL), so the real errno reaches
+/// the parent without allocating. A `best_effort` failure returns
 /// [`LandlockOutcome::Degraded`] built without formatting or logging: the
 /// spawn surfaces forward it to the parent through a
 /// [`LandlockReportPipe`]. Fresh-process callers that can format the error
 /// use [`enforce_fresh`] instead.
-pub fn enforce(prepared: PreparedRuleset) -> Result<LandlockOutcome> {
+pub fn enforce(prepared: PreparedRuleset) -> std::io::Result<LandlockOutcome> {
     match restrict_self_with_compatibility(prepared) {
         Ok(RestrictSelfOutcome::Enforced) => Ok(LandlockOutcome::Enforced),
         Ok(RestrictSelfOutcome::Degraded { cause, .. }) => Ok(LandlockOutcome::Degraded(cause)),
-        Err(error) => Err(error).into_diagnostic(),
+        Err(error) => Err(hard_requirement_error(&error)),
+    }
+}
+
+/// Map a hard-requirement failure to the errno-based `io::Error` std's
+/// pre-exec error pipe carries.
+///
+/// std forwards a `pre_exec` error to the parent by raw errno only (non-os
+/// errors surface as EINVAL), so extracting the innermost errno keeps the
+/// real failure visible. Both `RestrictSelfError` variants wrap an
+/// `io::Error` today; the no-errno fallback only guards future non-io
+/// variants, whose rendering is lost to the pipe's errno-only transport
+/// anyway.
+fn hard_requirement_error(error: &RulesetError) -> std::io::Error {
+    match degraded_cause(error) {
+        DegradedCause::Errno(errno) => std::io::Error::from_raw_os_error(errno),
+        DegradedCause::NoErrno => std::io::Error::other(error.to_string()),
     }
 }
 

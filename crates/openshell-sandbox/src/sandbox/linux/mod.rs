@@ -6,7 +6,7 @@
 mod landlock;
 mod seccomp;
 
-use miette::Result;
+use miette::{IntoDiagnostic, Result};
 use openshell_core::policy::SandboxPolicy;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -85,7 +85,7 @@ pub fn enforce(prepared: PreparedSandbox) -> Result<()> {
     for ruleset in prepared.landlock {
         landlock::enforce_fresh(ruleset)?;
     }
-    prepared.seccomp.install()?;
+    prepared.seccomp.install().into_diagnostic()?;
     Ok(())
 }
 
@@ -99,21 +99,21 @@ pub fn enforce(prepared: PreparedSandbox) -> Result<()> {
 /// is written to the report pipe as one fixed-size, async-signal-safe record
 /// before the child self-protection filter is installed, so the `write(2)`
 /// cannot block on the seccomp broker and the parent reports the finding
-/// after spawn.
+/// after spawn. A hard failure returns an errno-based `io::Error`: std
+/// reports a `pre_exec` error by raw errno across the fork pipe (non-os
+/// errors surface as EINVAL), so the real errno reaches the parent.
 pub fn enforce_capability_free(
     prepared: PreparedSandbox,
     child_hardening: &mut crate::linux::child_seccomp::ChildHardeningProgram,
     report: LandlockReportFd,
-) -> Result<()> {
+) -> std::io::Result<()> {
     for ruleset in prepared.landlock {
         match landlock::enforce(ruleset)? {
             landlock::LandlockOutcome::Enforced => {}
             landlock::LandlockOutcome::Degraded(cause) => report.report_degraded(cause),
         }
     }
-    child_hardening
-        .install()
-        .map_err(|error| miette::miette!("install child self-protection filter: {error}"))?;
+    child_hardening.install()?;
     prepared.seccomp.install()?;
     Ok(())
 }
@@ -152,8 +152,9 @@ impl ChildSandboxInstall {
     ///
     /// A no-op when no sandbox was prepared, matching the previous optional
     /// plumbing: the child hardening program is only installed alongside a
-    /// prepared sandbox.
-    pub(crate) fn enforce(&mut self) -> Result<()> {
+    /// prepared sandbox. A hard failure returns an errno-based `io::Error`
+    /// for std's non-allocating pre-exec error pipe.
+    pub(crate) fn enforce(&mut self) -> std::io::Result<()> {
         let Some(prepared) = self.prepared.take() else {
             return Ok(());
         };

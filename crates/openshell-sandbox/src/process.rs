@@ -336,9 +336,12 @@ fn compose_canonical_process_environment(
 }
 
 #[cfg(unix)]
-pub fn harden_child_process() -> Result<()> {
+pub fn harden_child_process() -> std::io::Result<()> {
     use rustix::process::{Resource, Rlimit, setrlimit};
 
+    // Called between fork and exec: errors must stay errno-based and
+    // allocation-free so std's pre_exec error pipe carries the real errno
+    // to the parent instead of the EINVAL fallback for non-os errors.
     setrlimit(
         Resource::Core,
         Rlimit {
@@ -346,13 +349,12 @@ pub fn harden_child_process() -> Result<()> {
             maximum: Some(0),
         },
     )
-    .map_err(|e| miette::miette!("Failed to disable core dumps: {e}"))?;
+    .map_err(std::io::Error::from)?;
 
     #[cfg(target_os = "linux")]
     {
         use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-        set_dumpable_behavior(DumpableBehavior::NotDumpable)
-            .map_err(|e| miette::miette!("Failed to set PR_SET_DUMPABLE=0: {e}"))?;
+        set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(std::io::Error::from)?;
     }
 
     Ok(())
@@ -637,9 +639,10 @@ impl ProcessHandle {
         // TTY syscalls plus harden_child_process (rlimit/prctl), then installs
         // only parent-prebuilt sandbox state; a best-effort Landlock failure
         // crosses to the parent as one fixed-size pipe record. The success and
-        // degradation paths allocate nothing and emit no tracing or OCSF; only
-        // a hard error return may allocate, like std's own pre_exec error
-        // reporting.
+        // degradation paths allocate nothing and emit no tracing or OCSF; a
+        // hard error returns an errno-based io::Error, which std reports
+        // across the fork pipe without allocating (it forwards the raw errno
+        // and falls back to EINVAL for non-os errors).
         {
             // Rebind as mut so the FnMut closure can run the install, which
             // takes the prepared sandbox out of its Option.
@@ -661,16 +664,14 @@ impl ProcessHandle {
                         return Err(std::io::Error::last_os_error());
                     }
 
-                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
+                    harden_child_process()?;
 
                     // Phase 2 (as unprivileged user): Enforce the prepared
                     // Landlock ruleset via restrict_self() and install the
                     // prebuilt seccomp filters.
                     // restrict_self() does not require root.
                     #[cfg(target_os = "linux")]
-                    child_install
-                        .enforce()
-                        .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    child_install.enforce()?;
 
                     Ok(())
                 });
@@ -803,7 +804,7 @@ impl ProcessHandle {
                         return Err(std::io::Error::last_os_error());
                     }
 
-                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
+                    harden_child_process()?;
                     sandbox::apply(&policy, workdir.as_deref())
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
 

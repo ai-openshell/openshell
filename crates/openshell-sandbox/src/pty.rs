@@ -69,11 +69,13 @@ pub fn install_pre_exec(
     // parent-prebuilt sandbox state (Landlock rulesets, seccomp filters);
     // a best-effort Landlock failure crosses to the parent as one
     // fixed-size pipe record. The success and degradation paths allocate
-    // nothing and emit no tracing or OCSF; only a hard error return may
-    // allocate, like std's own pre_exec error reporting.
+    // nothing and emit no tracing or OCSF; a hard error returns an
+    // errno-based io::Error, which std reports across the fork pipe
+    // without allocating (it forwards the raw errno and falls back to
+    // EINVAL for non-os errors).
     unsafe {
         command.pre_exec(move || {
-            setsid().map_err(|error| std::io::Error::other(error.to_string()))?;
+            setsid().map_err(std::io::Error::from)?;
             set_controlling_tty(slave_fd)?;
             enter_sandbox(
                 &policy,
@@ -103,8 +105,10 @@ pub fn install_pre_exec_no_pty(
     // parent-prebuilt sandbox state (Landlock rulesets, seccomp filters);
     // a best-effort Landlock failure crosses to the parent as one
     // fixed-size pipe record. The success and degradation paths allocate
-    // nothing and emit no tracing or OCSF; only a hard error return may
-    // allocate, like std's own pre_exec error reporting.
+    // nothing and emit no tracing or OCSF; a hard error returns an
+    // errno-based io::Error, which std reports across the fork pipe
+    // without allocating (it forwards the raw errno and falls back to
+    // EINVAL for non-os errors).
     unsafe {
         command.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
@@ -124,13 +128,10 @@ fn enter_sandbox(
     policy: &SandboxPolicy,
     #[cfg(target_os = "linux")] install: &mut crate::sandbox::linux::ChildSandboxInstall,
 ) -> std::io::Result<()> {
-    crate::process::harden_child_process()
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    crate::process::harden_child_process()?;
 
     #[cfg(target_os = "linux")]
-    install
-        .enforce()
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    install.enforce()?;
 
     #[cfg(not(target_os = "linux"))]
     crate::sandbox::apply(policy, None)

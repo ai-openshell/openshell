@@ -67,7 +67,7 @@ use libc::SYS_kexec_file_load;
 /// longer needs once bootstrap is complete.
 pub fn apply_supervisor_prelude() -> Result<()> {
     let filter = build_supervisor_prelude_filter()?;
-    set_no_new_privs()?;
+    set_no_new_privs().into_diagnostic()?;
     apply_filter_all_threads(&filter).into_diagnostic()?;
     Ok(())
 }
@@ -97,10 +97,11 @@ impl PreparedSeccomp {
     /// Install the prebuilt filters in the required order.
     ///
     /// This runs in the forked child before `exec` and must stay free of
-    /// allocation, tracing, and OCSF emission on the success path. Only the
-    /// hard-error return may allocate (std's `pre_exec` machinery allocates
-    /// on `Err` anyway).
-    pub fn install(&self) -> Result<()> {
+    /// allocation, tracing, and OCSF emission on the success path. A hard
+    /// failure returns an errno-based `io::Error`: std reports a `pre_exec`
+    /// error by raw errno across a CLOEXEC pipe (non-os errors surface as
+    /// EINVAL), so the real errno reaches the parent without allocating.
+    pub fn install(&self) -> std::io::Result<()> {
         set_no_new_privs()?;
         apply_runtime_filters(&self.main, &self.compatibility)
     }
@@ -154,7 +155,7 @@ fn build_supervisor_prelude_rules() -> BTreeMap<i64, Vec<SeccompRule>> {
     rules
 }
 
-fn set_no_new_privs() -> Result<()> {
+fn set_no_new_privs() -> std::io::Result<()> {
     // libc/syscall FFI requires unsafe
     #[allow(unsafe_code)]
     // SAFETY: prctl receives only scalar arguments; PR_SET_NO_NEW_PRIVS is
@@ -162,10 +163,7 @@ fn set_no_new_privs() -> Result<()> {
     // irreversible.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if rc != 0 {
-        return Err(miette::miette!(
-            "Failed to set no_new_privs: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
 
     Ok(())
@@ -213,10 +211,23 @@ fn build_compatibility_filter() -> Result<seccompiler::BpfProgram> {
 fn apply_runtime_filters(
     main_filter: seccompiler::BpfProgramRef<'_>,
     compatibility_filter: seccompiler::BpfProgramRef<'_>,
-) -> Result<()> {
-    apply_filter(compatibility_filter).into_diagnostic()?;
-    apply_filter(main_filter).into_diagnostic()?;
+) -> std::io::Result<()> {
+    apply_filter(compatibility_filter).map_err(seccomp_install_error)?;
+    apply_filter(main_filter).map_err(seccomp_install_error)?;
     Ok(())
+}
+
+/// Map a seccompiler failure to an errno-based `io::Error` for std's
+/// pre-exec error pipe.
+///
+/// The `Prctl` and `Seccomp` variants wrap the kernel's `io::Error`; the
+/// remaining variants (empty filter, thread sync, backend) carry no errno,
+/// and their rendering is lost to the pipe's errno-only transport anyway.
+fn seccomp_install_error(error: seccompiler::Error) -> std::io::Error {
+    match error {
+        seccompiler::Error::Prctl(source) | seccompiler::Error::Seccomp(source) => source,
+        _ => std::io::Error::other(error.to_string()),
+    }
 }
 
 fn build_filter_rules(allow_inet: bool) -> Result<BTreeMap<i64, Vec<SeccompRule>>> {
