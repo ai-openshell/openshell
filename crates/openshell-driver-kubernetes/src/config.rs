@@ -762,7 +762,7 @@ impl KubernetesComputeConfig {
     /// The `KubeVirt` runtime supports one supervisor topology: a dedicated
     /// supervisor Pod per sandbox, which is what an unset
     /// `supervisor_topology` selects. The gateway-shared supervisor is
-    /// refused: it has never run against a KubeVirt guest, and the mode is
+    /// refused: it has never run against a `KubeVirt` guest, and the mode is
     /// not a place to start.
     ///
     /// `grpc_endpoint` is therefore required — the dedicated supervisor Pod
