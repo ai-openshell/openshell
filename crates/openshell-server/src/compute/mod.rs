@@ -1883,11 +1883,13 @@ impl ComputeRuntime {
         &self,
         template: Option<&SandboxTemplate>,
     ) -> Result<(), Status> {
+        if let Some(template) = template {
+            openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         self.validate_caller_driver_config(template)?;
         if template.is_some_and(|template| !template.image_mounts.is_empty())
-            && !supports_image_mounts(
-                &self.driver_info.negotiated_extension.supported_capabilities,
-            )
+            && !supports_image_mounts(&self.driver_info.negotiated_extension.supported_capabilities)
         {
             return Err(Status::failed_precondition(format!(
                 "compute driver '{}' does not support first-class image mounts",
@@ -11309,7 +11311,7 @@ mod tests {
         sandbox.spec = Some(SandboxSpec {
             template: Some(SandboxTemplate {
                 image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
-                    image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                     target: "/opt/agent-tools".to_string(),
                 }],
                 ..SandboxTemplate::default()
@@ -11323,13 +11325,19 @@ mod tests {
             .expect_err("an older driver must not receive an image-mount request");
 
         assert_eq!(error.code(), Code::FailedPrecondition);
-        assert!(error.message().contains("does not support first-class image mounts"));
+        assert!(
+            error
+                .message()
+                .contains("does not support first-class image mounts")
+        );
         assert_eq!(driver.validate_create_calls.load(Ordering::SeqCst), 0);
-        assert!(driver
-            .validated_sandboxes
-            .lock()
-            .expect("validated sandbox observation lock poisoned")
-            .is_empty());
+        assert!(
+            driver
+                .validated_sandboxes
+                .lock()
+                .expect("validated sandbox observation lock poisoned")
+                .is_empty()
+        );
 
         let error = runtime
             .create_sandbox_with_runtime_inputs(
@@ -11345,6 +11353,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_image_mounts_fail_in_gateway_before_driver_rpcs() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(
+            "sb-image-mount-invalid",
+            "image-mount-invalid",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(SandboxTemplate {
+                image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                    target: "/opt/agent-tools".to_string(),
+                }],
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        });
+
+        let error = runtime
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("malformed image references must fail in the gateway");
+
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(error.message().contains("image_mounts[0].image"));
+        assert_eq!(driver.validate_create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn unadvertised_image_mounts_fail_before_driver_start_rpc() {
         let driver = ControlledDriver::new();
         let runtime = test_runtime(driver.clone()).await;
@@ -11356,7 +11395,7 @@ mod tests {
         sandbox.spec = Some(SandboxSpec {
             template: Some(SandboxTemplate {
                 image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
-                    image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+                    image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                     target: "/opt/agent-tools".to_string(),
                 }],
                 ..SandboxTemplate::default()
@@ -11383,7 +11422,11 @@ mod tests {
             .expect_err("an older driver must not start an image-mount sandbox");
 
         assert_eq!(error.code(), Code::FailedPrecondition);
-        assert!(error.message().contains("does not support first-class image mounts"));
+        assert!(
+            error
+                .message()
+                .contains("does not support first-class image mounts")
+        );
         assert_eq!(driver.start_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -19884,7 +19927,7 @@ mod tests {
     #[test]
     fn driver_template_preserves_user_namespace_and_image_mount_intent() {
         let image_mount = openshell_core::proto::datamodel::v1::ImageMount {
-            image: "registry.example.com/team/harness@sha256:0123456789abcdef".to_string(),
+            image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             target: "/opt/agent-tools".to_string(),
         };
         let template = SandboxTemplate {
