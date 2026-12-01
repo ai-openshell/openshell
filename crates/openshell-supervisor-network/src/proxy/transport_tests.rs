@@ -62,6 +62,14 @@ network_policies:
         .unwrap();
     let (server, peer) = listener.accept().await.unwrap();
     let addresses = Some((peer, server.local_addr().unwrap()));
+    let (_, resolver) = SecretResolver::from_provider_env(
+        [(
+            "TRANSPORT_TEST_TOKEN".to_string(),
+            "test-origin-token".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    );
     let task = tokio::spawn(Box::pin(handle_mediated_connection(
         tokio::io::BufReader::new(Box::new(server)),
         Some(Ok(identity)),
@@ -77,12 +85,12 @@ network_policies:
         Arc::new(Some("127.0.0.1".parse().unwrap())), // backend-pinned gateway
         Arc::new(None),                               // trusted_host_gateway
         Arc::new(upstream_proxy),
-        None, // provider_credentials
-        None, // secret_resolver
-        None, // denial_tx
-        None, // activity_tx
-        None, // endpoint_observation_tx
-        None, // required_proxy_authorization
+        None,                   // provider_credentials
+        resolver.map(Arc::new), // secret_resolver
+        None,                   // denial_tx
+        None,                   // activity_tx
+        None,                   // endpoint_observation_tx
+        None,                   // required_proxy_authorization
     )));
     (client, task)
 }
@@ -113,13 +121,23 @@ fn request(port: u16, absolute_form: bool) -> Vec<u8> {
     } else {
         "/status".to_string()
     };
-    format!("GET {target} HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: close\r\n\r\n")
+    format!("GET {target} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAuthorization: Bearer openshell:resolve:env:TRANSPORT_TEST_TOKEN\r\nConnection: close\r\n\r\n")
         .into_bytes()
 }
 
 async fn respond_from_origin(mut stream: impl TokioAsyncRead + TokioAsyncWrite + Unpin) {
     let headers = read_headers(&mut stream).await;
     assert!(headers.starts_with(b"GET /status HTTP/1.1\r\n"));
+    let headers = String::from_utf8_lossy(&headers);
+    let auth: Vec<_> = headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim())
+        })
+        .collect();
+    assert_eq!(auth, ["Bearer test-origin-token"]);
     stream.write_all(ORIGIN_RESPONSE).await.unwrap();
     stream.shutdown().await.unwrap();
 }

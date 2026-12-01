@@ -153,6 +153,10 @@ on any port where the endpoint uses provider credentials, a credential binding,
 or request signing. Other inspected HTTP endpoints accept both transports.
 The default applies separately to each port in `ports`.
 
+Upgrade the gateway and supervisors before relying on this field. An older
+gateway cannot preserve the new field. An upgraded gateway refuses to deliver
+a policy that requires transport enforcement to an incompatible supervisor.
+
 When upgrading, check clients that send plaintext to those endpoints. Allow
 `plaintext` explicitly only if the route is trusted to carry the request and
 any credentials it uses without encryption. A failed TLS handshake never
