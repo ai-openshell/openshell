@@ -587,14 +587,19 @@ async fn delete_supervisor_pod_and_wait(
     pods: &Api<Pod>,
     pod: Pod,
 ) -> Result<(), KubernetesDriverError> {
-    let name = pod.metadata.name.clone().unwrap_or_default();
-    let uid = pod.metadata.uid.clone();
+    // A stored Pod always has both. Without a UID the delete below would
+    // not be pinned to this Pod and could remove a replacement.
+    let (Some(name), Some(uid)) = (pod.metadata.name.clone(), pod.metadata.uid.clone()) else {
+        return Err(KubernetesDriverError::Message(
+            "supervisor Pod has no name or UID".to_string(),
+        ));
+    };
     let deletion_timeout = kubernetes_pod_termination_timeout(&pod);
     match pods
         .delete(
             &name,
             &DeleteParams::foreground().preconditions(Preconditions {
-                uid: uid.clone(),
+                uid: Some(uid.clone()),
                 resource_version: None,
             }),
         )
@@ -610,7 +615,7 @@ async fn delete_supervisor_pod_and_wait(
             .get_opt(&name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        if current.is_none_or(|current| current.metadata.uid != uid) {
+        if current.is_none_or(|current| current.metadata.uid.as_deref() != Some(uid.as_str())) {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
