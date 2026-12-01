@@ -16,7 +16,8 @@ use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_core::secrets::{SecretResolver, contains_reserved_credential_marker};
 use openshell_ocsf::{
-    ActionId, ActivityId, DispositionId, Endpoint, NetworkActivityBuilder, SeverityId, StatusId,
+    ActionId, ActivityId, DispositionId, Endpoint, FirewallRule, NetworkActivityBuilder,
+    SeverityId, StatusId,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -1391,12 +1392,11 @@ fn inspect_websocket_text_message(
     emit_websocket_l7_event(
         host,
         port,
-        policy_name,
+        websocket_rule(policy_name).with_policy_generation(inspector.engine.captured_generation()),
         &request_info,
         decision,
         &reason,
         None,
-        Some(inspector.engine.captured_generation()),
     );
     if !allowed && inspector.enforcement == EnforcementMode::Enforce {
         return Err(terminate(
@@ -1426,11 +1426,10 @@ fn inspect_graphql_websocket_message(
             emit_websocket_l7_event(
                 host,
                 port,
-                policy_name,
+                websocket_rule(policy_name),
                 &request_info,
                 "allow",
                 &format!("GraphQL WebSocket control message {message_type}"),
-                None,
                 None,
             );
             Ok(())
@@ -1467,13 +1466,17 @@ fn inspect_graphql_websocket_message(
             emit_websocket_l7_event(
                 host,
                 port,
-                policy_name,
+                // A parse error rejects the message before policy evaluation.
+                if force_deny {
+                    websocket_rule(policy_name)
+                } else {
+                    websocket_rule(policy_name)
+                        .with_policy_generation(inspector.engine.captured_generation())
+                },
                 &request_info,
                 decision,
                 &reason,
                 Some(&graphql),
-                // A parse error rejects the message before policy evaluation.
-                (!force_deny).then(|| inspector.engine.captured_generation()),
             );
             if (!allowed && inspector.enforcement == EnforcementMode::Enforce) || force_deny {
                 return Err(terminate(
@@ -2047,24 +2050,27 @@ fn rewrite_event_message(host: &str, port: u16, replacements: usize) -> String {
     )
 }
 
-/// `policy_generation` is the tunnel policy generation that evaluated the
-/// message, or `None` for messages passed without policy evaluation.
-#[allow(clippy::too_many_arguments)]
-fn emit_websocket_l7_event(
-    host: &str,
-    port: u16,
-    policy_name: &str,
-    request_info: &L7RequestInfo,
-    decision: &str,
-    reason: &str,
-    graphql: Option<&crate::l7::graphql::GraphqlRequestInfo>,
-    policy_generation: Option<u64>,
-) {
-    let policy_name = if policy_name.is_empty() {
+/// Firewall rule for a WebSocket message event; an unnamed policy is recorded
+/// as `-`. Add the generation with [`FirewallRule::with_policy_generation`]
+/// for a policy decision; a rejection made before policy evaluation omits it.
+fn websocket_rule(policy_name: &str) -> FirewallRule {
+    let name = if policy_name.is_empty() {
         "-"
     } else {
         policy_name
     };
+    FirewallRule::new(name, "l7-websocket")
+}
+
+fn emit_websocket_l7_event(
+    host: &str,
+    port: u16,
+    rule: FirewallRule,
+    request_info: &L7RequestInfo,
+    decision: &str,
+    reason: &str,
+    graphql: Option<&crate::l7::graphql::GraphqlRequestInfo>,
+) {
     let (action_id, disposition_id, severity) = match decision {
         "deny" => (ActionId::Denied, DispositionId::Blocked, SeverityId::Medium),
         "allow" | "audit" => (
@@ -2089,7 +2095,7 @@ fn emit_websocket_l7_event(
         .severity(severity)
         .status(StatusId::Success)
         .dst_endpoint(Endpoint::from_domain(host, port))
-        .firewall_rule_at_generation(policy_name, "l7-websocket", policy_generation);
+        .firewall_rule_value(rule);
     let event = builder
         .message(format!(
             "WEBSOCKET_L7_REQUEST {decision} {} {host}:{port}{}{} reason={reason}",

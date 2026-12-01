@@ -36,7 +36,8 @@ use openshell_core::endpoint_status::{EndpointObservationSender, EndpointResult}
 use openshell_core::secrets::{self, SecretResolver};
 use openshell_ocsf::{
     ActionId, ActivityId, DetectionFindingBuilder, DispositionId, Endpoint, FindingInfo,
-    HttpActivityBuilder, HttpRequest, NetworkActivityBuilder, SeverityId, StatusId, Url as OcsfUrl,
+    FirewallRule, HttpActivityBuilder, HttpRequest, NetworkActivityBuilder, SeverityId, StatusId,
+    Url as OcsfUrl,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -398,10 +399,9 @@ where
                     &request.action,
                     redacted_target,
                     "deny",
-                    "l7-mcp",
+                    l7_rejection_rule(ctx, "l7-mcp"),
                     &reason,
                     summary.as_deref(),
-                    None,
                 );
                 if let Some(correlation) = correlation {
                     correlation.record_rejection(400, HttpOutcome::Denied, None);
@@ -501,10 +501,9 @@ where
         &request.action,
         redacted_target,
         "deny",
-        "l7-mcp",
+        l7_rejection_rule(ctx, "l7-mcp"),
         &reason,
         summary.as_deref(),
-        None,
     );
     if let Some(correlation) = correlation {
         let status = match error {
@@ -1725,10 +1724,9 @@ where
                 &req.action,
                 &route_target,
                 "deny",
-                "l7",
+                l7_decision_rule(ctx, "l7", engine.captured_generation()),
                 reason,
                 None,
-                Some(engine.captured_generation()),
             );
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
@@ -1967,11 +1965,14 @@ where
             &request_info.action,
             &redacted_target,
             decision_str,
-            engine_type,
+            // A hard deny rejects the request before policy evaluation.
+            if force_deny {
+                l7_rejection_rule(ctx, engine_type)
+            } else {
+                l7_decision_rule(ctx, engine_type, engine.captured_generation())
+            },
             &reason,
             protocol_summary.as_deref(),
-            // A hard deny rejects the request before policy evaluation.
-            (!force_deny).then(|| engine.captured_generation()),
         );
 
         if allowed || (config.enforcement == EnforcementMode::Audit && !force_deny) {
@@ -2286,44 +2287,49 @@ pub(crate) fn select_l7_config_for_path<'a>(
     openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Firewall rule for an L7 policy decision made under `generation`.
+fn l7_decision_rule(ctx: &L7EvalContext, rule_type: &str, generation: u64) -> FirewallRule {
+    FirewallRule::new(&ctx.policy_name, rule_type).with_policy_generation(generation)
+}
+
+/// Firewall rule for an L7 rejection made before policy evaluation, such as
+/// protocol validation or a hard-deny parse failure. It records no generation.
+fn l7_rejection_rule(ctx: &L7EvalContext, rule_type: &str) -> FirewallRule {
+    FirewallRule::new(&ctx.policy_name, rule_type)
+}
+
 fn emit_l7_request_log(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
     decision_str: &str,
-    engine_type: &str,
+    rule: FirewallRule,
     reason: &str,
     protocol_summary: Option<&str>,
-    policy_generation: Option<u64>,
 ) {
     let event = build_l7_request_event(
         ctx,
         action,
         redacted_target,
         decision_str,
-        engine_type,
+        rule,
         reason,
         protocol_summary,
-        policy_generation,
     );
     egress_emit!(event);
     emit_activity(ctx, decision_str == "deny", "l7_policy");
 }
 
-/// `policy_generation` is the policy engine generation that produced the
-/// decision. Rejections made before policy evaluation, such as protocol
-/// validation and hard-deny parse failures, pass `None`.
-#[allow(clippy::too_many_arguments)]
+/// `rule` comes from [`l7_decision_rule`] for a policy decision, or from
+/// [`l7_rejection_rule`] for a rejection made before policy evaluation.
 fn build_l7_request_event(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
     decision_str: &str,
-    engine_type: &str,
+    rule: FirewallRule,
     reason: &str,
     protocol_summary: Option<&str>,
-    policy_generation: Option<u64>,
 ) -> openshell_ocsf::OcsfEvent {
     let (action_id, disposition_id, severity) = match decision_str {
         "deny" => (ActionId::Denied, DispositionId::Blocked, SeverityId::Medium),
@@ -2351,7 +2357,7 @@ fn build_l7_request_event(
         .severity(severity)
         .http_request(HttpRequest::new(action, ctx.ocsf_url(redacted_target)))
         .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-        .firewall_rule_at_generation(&ctx.policy_name, engine_type, policy_generation);
+        .firewall_rule_value(rule);
     builder.message(message).build()
 }
 
@@ -3827,12 +3833,12 @@ where
                     ctx.ocsf_url(&redacted_target),
                 ))
                 .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-                .firewall_rule_at_generation(
-                    &ctx.policy_name,
-                    "l7-graphql",
-                    // A hard deny rejects the request before policy evaluation.
-                    (!force_deny).then(|| engine.captured_generation()),
-                )
+                // A hard deny rejects the request before policy evaluation.
+                .firewall_rule_value(if force_deny {
+                    l7_rejection_rule(ctx, "l7-graphql")
+                } else {
+                    l7_decision_rule(ctx, "l7-graphql", engine.captured_generation())
+                })
                 .message(format!(
                     "GRAPHQL_L7_REQUEST {decision_str} {} {}:{}{} {gql_summary} reason={}",
                     request_info.action, ctx.host, ctx.port, redacted_target, reason,
@@ -4925,7 +4931,13 @@ mod trace_tests {
                 ..Default::default()
             };
             egress_emit!(build_l7_request_event(
-                &ctx, "GET", "/", "deny", "l7-rest", "denied", None, None
+                &ctx,
+                "GET",
+                "/",
+                "deny",
+                l7_rejection_rule(&ctx, "l7-rest"),
+                "denied",
+                None,
             ));
         })
         .await;
@@ -11400,10 +11412,9 @@ network_policies:
             "GET",
             "/other",
             "deny",
-            "l7",
+            l7_decision_rule(&ctx, "l7", 6),
             "no L7 endpoint path matched request",
             None,
-            Some(6),
         );
 
         assert_eq!(event.class_uid(), 4002);
@@ -11433,9 +11444,8 @@ network_policies:
             "POST",
             "/mcp",
             "deny",
-            "l7-mcp",
+            l7_rejection_rule(&ctx, "l7-mcp"),
             "unsupported MCP protocol version",
-            None,
             None,
         );
 
@@ -11548,7 +11558,15 @@ network_policies:
                 ..Default::default()
             };
 
-            let event = build_l7_request_event(&ctx, "GET", "/v1", "allow", "l7", "ok", None, None);
+            let event = build_l7_request_event(
+                &ctx,
+                "GET",
+                "/v1",
+                "allow",
+                l7_rejection_rule(&ctx, "l7"),
+                "ok",
+                None,
+            );
 
             let json = event.to_json().unwrap();
             assert_eq!(json["http_request"]["url"]["scheme"], scheme);

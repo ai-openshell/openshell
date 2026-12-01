@@ -251,9 +251,8 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
         8443,
         &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
-        5,
+        DecisionProvenance::new("opa", 5),
         true,
-        "opa",
     ))
     .unwrap();
     assert_eq!(connect["class_name"], "Network Activity");
@@ -278,8 +277,7 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
         "/v1/items",
         &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
-        5,
-        "opa",
+        DecisionProvenance::new("opa", 5),
     ))
     .unwrap();
     assert_eq!(forward["class_name"], "HTTP Activity");

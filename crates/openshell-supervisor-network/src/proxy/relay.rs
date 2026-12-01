@@ -3,7 +3,9 @@
 
 //! Shared relay primitives for authorized explicit-proxy egress.
 
-use super::{EgressDecision, L7RouteSnapshot, emit_l7_tunnel_close_after_policy_change};
+use super::{
+    DecisionProvenance, EgressDecision, L7RouteSnapshot, emit_l7_tunnel_close_after_policy_change,
+};
 use crate::l7::relay::L7EvalContext;
 use crate::policy_engine::{PassthroughMiddleware, PolicyEngine, TunnelPolicyEngine};
 use crate::policy_types::{NetworkAction, PolicyGenerationGuard};
@@ -216,8 +218,7 @@ pub(super) fn prepare_http_relay<'a>(
         emit_l7_tunnel_close_after_policy_change(
             &decision.intent.destination.host,
             decision.intent.destination.port,
-            decision.engine,
-            decision.policy_generation,
+            decision.provenance(),
             error,
         );
     };
@@ -254,8 +255,7 @@ pub(super) fn prepare_http_relay<'a>(
                 emit_l7_tunnel_close_after_policy_change(
                     &decision.intent.destination.host,
                     decision.intent.destination.port,
-                    decision.engine,
-                    decision.policy_generation,
+                    decision.provenance(),
                     error,
                 );
                 return None;
@@ -306,8 +306,7 @@ pub(super) fn prepare_raw_relay(
             emit_l7_tunnel_close_after_policy_change(
                 &decision.intent.destination.host,
                 decision.intent.destination.port,
-                decision.engine,
-                decision.policy_generation,
+                decision.provenance(),
                 error,
             );
             None
@@ -389,7 +388,7 @@ where
 
 async fn close_stale_http_relay(
     request: &L7EvalContext,
-    engine: &str,
+    engine: &'static str,
     guard: &PolicyGenerationGuard,
 ) {
     guard.wait_until_stale().await;
@@ -437,7 +436,7 @@ pub(super) async fn relay_tcp<C, U>(
     upstream: &mut U,
     generation_guard: &PolicyGenerationGuard,
     request: &L7EvalContext,
-    engine: &str,
+    engine: &'static str,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -454,12 +453,17 @@ where
     Ok(())
 }
 
-fn emit_stale_relay_close(request: &L7EvalContext, engine: &str, guard: &PolicyGenerationGuard) {
+/// The relay's guard carries the last generation that authorized it; an
+/// unrelated reload that re-validated the relay moves it forward.
+fn emit_stale_relay_close(
+    request: &L7EvalContext,
+    engine: &'static str,
+    guard: &PolicyGenerationGuard,
+) {
     emit_l7_tunnel_close_after_policy_change(
         &request.host,
         request.port,
-        engine,
-        guard.captured_generation(),
+        DecisionProvenance::new(engine, guard.captured_generation()),
         miette::miette!(
             "policy generation is stale [captured_generation:{} current_generation:{}]",
             guard.captured_generation(),

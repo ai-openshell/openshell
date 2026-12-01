@@ -153,7 +153,7 @@ let event = NetworkActivityBuilder::new(crate::ocsf_ctx())
     .status(StatusId::Failure)
     .dst_endpoint(Endpoint::from_domain(&host, port))
     .actor_process(Process::new(&binary, pid))
-    .firewall_rule(&policy_name, &engine_type)
+    .firewall_rule_at_generation(&policy_name, decision.engine, decision.policy_generation)
     .message(format!("CONNECT denied {host}:{port}"))
     .build();
 ocsf_emit!(event);
@@ -161,6 +161,7 @@ ocsf_emit!(event);
 
 ### Key points
 
+- Allow, audit, and deny decision events must record the policy generation that made them (`firewall_rule_at_generation`, or a `FirewallRule` built with `with_policy_generation`), so consumers can join each decision to its policy. Use plain `firewall_rule` only for events that are not policy decisions, such as rejections made before policy evaluation.
 - `crate::ocsf_ctx()` returns the process-wide `EventContext`. It is always available (falls back to defaults in tests).
 - `ocsf_emit!()` is non-blocking and cannot panic. It stores the event in a thread-local and emits via `tracing::info!()`.
 - In `openshell-supervisor-network`, the inspected request scope automatically correlates all OCSF records at emission, including findings, and uses the request span without creating a denial-only span. Emit through `crate::telemetry::egress_emit!` or `crate::telemetry::emit_decision`; Clippy rejects direct `ocsf_emit!` calls there.

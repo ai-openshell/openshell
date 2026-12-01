@@ -207,20 +207,25 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
     /// Set the firewall rule and the policy generation that evaluated it.
     ///
     /// Use this for allow and deny decisions so the event names the exact
-    /// policy generation, not only the rule name. Pass `None` for a rejection
-    /// made before policy evaluation; the event then omits `version`.
+    /// policy generation, not only the rule name.
     #[must_use]
     pub fn firewall_rule_at_generation(
         mut self,
         name: &str,
         rule_type: &str,
-        generation: impl Into<Option<u64>>,
+        generation: u64,
     ) -> Self {
-        let rule = FirewallRule::new(name, rule_type);
-        self.firewall_rule = Some(match generation.into() {
-            Some(generation) => rule.with_policy_generation(generation),
-            None => rule,
-        });
+        self.firewall_rule =
+            Some(FirewallRule::new(name, rule_type).with_policy_generation(generation));
+        self
+    }
+
+    /// Set a prepared firewall rule, such as one built with
+    /// [`FirewallRule::with_policy_generation`] for a decision or without a
+    /// generation for a rejection made before policy evaluation.
+    #[must_use]
+    pub fn firewall_rule_value(mut self, rule: FirewallRule) -> Self {
+        self.firewall_rule = Some(rule);
         self
     }
 }
