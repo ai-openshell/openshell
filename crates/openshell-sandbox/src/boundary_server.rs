@@ -367,7 +367,13 @@ mod linux {
     }
 
     fn create_termination_wake_pipe() -> Result<(), String> {
-        if BOUNDARY_TERMINATION_WAKE_READ.load(Ordering::Acquire) >= 0 {
+        let wake = BOUNDARY_TERMINATION_WAKE_READ.load(Ordering::Acquire);
+        if wake >= 0 {
+            // A stale wakeup would turn every idle wait into a busy loop.
+            let mut buf = [0u8; 64];
+            // SAFETY: `buf` is valid for `buf.len()` bytes and the pipe is
+            // nonblocking, so the loop ends once it is empty.
+            while unsafe { libc::read(wake, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
             return Ok(());
         }
         let mut fds = [-1; 2];
