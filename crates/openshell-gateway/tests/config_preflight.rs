@@ -299,3 +299,70 @@ async fn unrelated_driver_does_not_require_vm_tools() {
     assert!(output.status.success(), "{}", combined(&output));
     assert!(!combined(&output).contains("VM host tool"));
 }
+
+impl Fixture {
+    /// A shared config with Docker and Podman tables and no VM table.
+    fn write_docker_podman_config(&self, driver: Option<&str>) {
+        let selector =
+            driver.map_or_else(String::new, |name| format!("compute_driver = {name:?}\n"));
+        let driver_dir = toml::Value::try_from(&self.tools).expect("serialize driver directory");
+        fs::write(&self.config, format!(
+            "[openshell]\nversion = 2\n[openshell.gateway]\ndisable_tls = true\ndriver_dir = {driver_dir}\n{selector}[openshell.drivers.docker]\n[openshell.drivers.podman]\n"
+        )).expect("gateway configuration");
+    }
+
+    fn driver_script(&self, name: &str, accept_table: bool) {
+        let verdict = if accept_table {
+            "test \"$1\" = preflight"
+        } else {
+            "echo 'unknown field' >&2\nexit 3"
+        };
+        self.tool(
+            &format!("openshell-driver-{name}"),
+            &format!("while read -r _; do :; done\n{verdict}"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninstalled_auto_detect_driver_is_skipped_without_selection() {
+    let fixture = Fixture::new();
+    fixture.write_docker_podman_config(None);
+    fixture.driver_script("docker", true);
+    let output = fixture.run(&[]).await;
+    assert!(output.status.success(), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("skipping the podman compute driver"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn explicitly_selected_uninstalled_driver_fails() {
+    let fixture = Fixture::new();
+    fixture.write_docker_podman_config(Some("podman"));
+    fixture.driver_script("docker", true);
+    let output = fixture.run(&[]).await;
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(
+        normalized_diagnostic(&output).contains("openshell-driver-podman not found"),
+        "{}",
+        combined(&output)
+    );
+}
+
+#[tokio::test]
+async fn installed_auto_detect_driver_with_invalid_table_still_fails() {
+    let fixture = Fixture::new();
+    fixture.write_docker_podman_config(None);
+    fixture.driver_script("docker", true);
+    fixture.driver_script("podman", false);
+    let output = fixture.run(&[]).await;
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(
+        normalized_diagnostic(&output).contains("invalid [openshell.drivers.podman] table"),
+        "{}",
+        combined(&output)
+    );
+}

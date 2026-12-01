@@ -93,12 +93,20 @@ impl VmLaunchPlan {
 /// Resolution order: `driver_dir` from `[openshell.drivers.vm]`, or when it
 /// is unset the conventional install directories, then the directory of the
 /// gateway's own executable so development builds work out of the box.
-pub fn resolve_compute_driver_bin(driver_dir: Option<&Path>) -> Result<PathBuf> {
+pub fn resolve_compute_driver_bin(
+    driver_dir: Option<&Path>,
+) -> std::result::Result<PathBuf, launcher::BinaryNotFound> {
     launcher::resolve_binary(
         DRIVER_BIN_NAME,
         &launcher::driver_search_dirs(driver_dir),
         DRIVER_BIN_HINT,
     )
+}
+
+/// Whether the `openshell-driver-vm` binary can be found for this plan.
+#[must_use]
+pub fn is_installed(plan: &VmLaunchPlan) -> bool {
+    resolve_compute_driver_bin(plan.driver_dir.as_deref()).is_ok()
 }
 
 /// Validate the table with the driver's own `preflight`, which contacts no

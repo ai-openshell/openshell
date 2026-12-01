@@ -1391,6 +1391,22 @@ fn run_effective_config_preflight(
                     ..driver_startup
                 };
                 validate_preflight_isolation_backend(&candidate_file, driver_name)?;
+                // Runtime detection skips a driver that is not installed, so
+                // a shared config naming one must not fail preflight. A
+                // present binary with an invalid table still fails below.
+                if !crate::auto_detect_candidate_installed(
+                    compute_drivers,
+                    driver_name,
+                    run.name.trim(),
+                    SocketAddr::new(run.bind_address, run.port),
+                    &run.log_level,
+                    candidate_startup,
+                ) {
+                    eprintln!(
+                        "note: skipping the {driver_name} compute driver in preflight: its driver binary is not installed"
+                    );
+                    continue;
+                }
                 crate::validate_compute_driver_config(
                     compute_drivers,
                     driver_name,
