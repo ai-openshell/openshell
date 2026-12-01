@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import check_maintainer_approval as gate
 import pytest
@@ -41,12 +42,15 @@ def run(
     maintainers.write_text(table, encoding="utf-8")
     reviews_file = tmp_path / "reviews.json"
     reviews_file.write_text(json.dumps(reviews), encoding="utf-8")
-    args = ["--maintainers", str(maintainers), "--reviews", str(reviews_file)]
+    commit_pages_path = ""
     if pages is not None:
         commit_file = tmp_path / "commit-pages.json"
         commit_file.write_text(json.dumps(pages), encoding="utf-8")
-        args.extend(["--commit-pages", str(commit_file)])
-    return gate.main(args)
+        commit_pages_path = str(commit_file)
+    with patch.dict(os.environ, {"OPENSHELL_PR_COMMIT_PAGES": commit_pages_path}):
+        return gate.main(
+            ["--maintainers", str(maintainers), "--reviews", str(reviews_file)]
+        )
 
 
 def test_parse_maintainers_extracts_linked_logins() -> None:

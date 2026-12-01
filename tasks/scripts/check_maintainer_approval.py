@@ -135,16 +135,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="JSON array returned by the list-reviews API",
     )
-    parser.add_argument(
-        "--commit-pages",
-        type=Path,
-        help="Paginated GitHub GraphQL response for the PR commits",
-    )
     args = parser.parse_args(argv)
-    # PR metadata is passed via env so older workflow revisions can keep using
-    # the human-only gate when they check out this helper from main.
+    # Keep the CLI compatible with the workflow and helper on different
+    # revisions. Older helpers on main can ignore the App-only metadata.
     pr_author = os.environ.get("OPENSHELL_PR_AUTHOR", "").lower()
     head_sha = os.environ.get("OPENSHELL_PR_HEAD_SHA", "")
+    commit_pages_path = os.environ.get("OPENSHELL_PR_COMMIT_PAGES", "")
 
     maintainers = parse_maintainers(args.maintainers.read_text(encoding="utf-8"))
     if not maintainers:
@@ -165,9 +161,9 @@ def main(argv: list[str] | None = None) -> int:
         and (gator_review.get("user") or {}).get("id") == GATOR_BOT_ID
         and gator_review.get("state", "").upper() == "APPROVED"
         and gator_review.get("commit_id") == head_sha
-        and args.commit_pages is not None
+        and commit_pages_path
         and verify_maintainer_commits(
-            json.loads(args.commit_pages.read_text(encoding="utf-8")),
+            json.loads(Path(commit_pages_path).read_text(encoding="utf-8")),
             maintainers,
             head_sha,
         )

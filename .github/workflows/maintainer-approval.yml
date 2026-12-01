@@ -105,7 +105,7 @@ jobs:
           fi
 
           OPENSHELL_PR_AUTHOR="$pr_author" OPENSHELL_PR_HEAD_SHA="$head_sha" \
+            OPENSHELL_PR_COMMIT_PAGES=commit-pages.json \
             python3 tasks/scripts/check_maintainer_approval.py \
             --maintainers MAINTAINERS.md \
-            --reviews reviews.json \
-            --commit-pages commit-pages.json
+            --reviews reviews.json
