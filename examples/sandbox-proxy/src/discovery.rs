@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::Parser;
 use openshell_core::proto::{
     GetServiceRouteSnapshotRequest, WatchServiceRoutesRequest, WorkspaceSelector,
-    all_workspaces_selector, workspace_selector,
+    all_workspaces_selector, workspace_selector, workspaces_selector,
 };
 use openshell_sdk::{AuthConfig, ClientConfig, ClientIdentity, OpenShellClient};
 use tonic::{Code, Status};
@@ -56,13 +56,13 @@ impl Args {
         Ok(())
     }
 
-    fn selection(&self) -> (Option<WorkspaceSelector>, Vec<String>) {
+    fn selection(&self) -> WorkspaceSelector {
         if self.all_workspaces {
-            (Some(all_workspaces_selector()), vec![])
+            all_workspaces_selector()
         } else if self.workspace.len() == 1 {
-            (Some(workspace_selector(&self.workspace[0])), vec![])
+            workspace_selector(&self.workspace[0])
         } else {
-            (None, self.workspace.clone())
+            workspaces_selector(self.workspace.clone())
         }
     }
 
@@ -95,12 +95,11 @@ async fn consume(args: &Args, routes: &cache::RouteCache) -> Result<(), Status> 
         .await
         .map_err(|_| Status::unavailable("discovery connection failed"))?;
     let mut grpc = client.raw_service_discovery();
-    let (workspace_scope, workspaces) = args.selection();
+    let workspace_scope = Some(args.selection());
     let initial = tokio::time::timeout(
         Duration::from_secs(10),
         grpc.get_service_route_snapshot(GetServiceRouteSnapshotRequest {
             workspace_scope: workspace_scope.clone(),
-            workspaces: workspaces.clone(),
         }),
     )
     .await
@@ -117,10 +116,7 @@ async fn consume(args: &Args, routes: &cache::RouteCache) -> Result<(), Status> 
     .map_err(Status::data_loss)?;
 
     let mut stream = grpc
-        .watch_service_routes(WatchServiceRoutesRequest {
-            workspace_scope,
-            workspaces,
-        })
+        .watch_service_routes(WatchServiceRoutesRequest { workspace_scope })
         .await?
         .into_inner();
     // Watch messages contain complete views, not incremental changes. The first
