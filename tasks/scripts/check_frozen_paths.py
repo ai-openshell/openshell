@@ -64,7 +64,10 @@ def git_changes(base: str, head: str) -> list[dict]:
             i += 3
         else:
             changes.append(
-                {"filename": out[i + 1], "status": "removed" if code == "D" else "modified"}
+                {
+                    "filename": out[i + 1],
+                    "status": "removed" if code == "D" else "modified",
+                }
             )
             i += 2
     return changes
@@ -80,7 +83,11 @@ def main(argv: list[str] | None = None) -> int:
 
     frozen = load_paths(args.paths_file.read_text())
     if args.files_json:
-        raw = sys.stdin.read() if args.files_json == "-" else Path(args.files_json).read_text()
+        raw = (
+            sys.stdin.read()
+            if args.files_json == "-"
+            else Path(args.files_json).read_text()
+        )
         changes = json.loads(raw)
     elif args.base:
         changes = git_changes(args.base, args.head)
@@ -91,7 +98,9 @@ def main(argv: list[str] | None = None) -> int:
     if not bad:
         print("No changes to frozen paths.")
         return 0
-    print("This pull request changes paths that are frozen for the desktop driver move:\n")
+    print(
+        "This pull request changes paths that are frozen for the desktop driver move:\n"
+    )
     for f in bad:
         print(f"  {f}")
     print(

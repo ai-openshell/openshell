@@ -44,16 +44,26 @@ def test_outside_and_prefix_lookalikes_pass():
 
 def test_cli_exit_codes(tmp_path):
     bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps([{"filename": "e2e/configs/gateway/podman.toml", "status": "modified"}]))
+    bad.write_text(
+        json.dumps(
+            [{"filename": "e2e/configs/gateway/podman.toml", "status": "modified"}]
+        )
+    )
     ok = tmp_path / "ok.json"
-    ok.write_text(json.dumps([{"filename": "e2e/configs/gateway/podman.toml", "status": "removed"}]))
+    ok.write_text(
+        json.dumps(
+            [{"filename": "e2e/configs/gateway/podman.toml", "status": "removed"}]
+        )
+    )
     assert c.main(["--files-json", str(bad)]) == 1
     assert c.main(["--files-json", str(ok)]) == 0
 
 
-def test_git_range(tmp_path):
+def test_git_range(tmp_path, monkeypatch):
     def git(*a):
-        subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *a], check=True, capture_output=True
+        )
 
     git("init", "-q", "-b", "main")
     git("config", "user.email", "t@example.com")
@@ -68,11 +78,5 @@ def test_git_range(tmp_path):
     (tmp_path / "other.txt").write_text("o\n")
     git("add", "-A")
     git("commit", "-qm", "delete")
-    import os
-
-    cwd = os.getcwd()
-    os.chdir(tmp_path)
-    try:
-        assert c.violations(c.git_changes("main", "pr"), FROZEN) == []
-    finally:
-        os.chdir(cwd)
+    monkeypatch.chdir(tmp_path)
+    assert c.violations(c.git_changes("main", "pr"), FROZEN) == []
