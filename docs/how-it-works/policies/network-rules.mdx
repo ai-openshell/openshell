@@ -121,57 +121,54 @@ protocol combine. Rules using another protocol cannot authorize the request;
 for example, a broader REST rule cannot allow a method excluded by a JSON-RPC
 route. Matching deny rules still take precedence over allows.
 
-### Allowed Transports
+### Transport
 
-Use `allowed_transports` to choose how a client connects to an inspected HTTP
-endpoint. Use `protocol` and `rules` to choose which requests it can send.
+Use `transport` to require TLS or plaintext HTTP on an inspected HTTP endpoint.
+Use `protocol` and `rules` to choose which requests the client can send.
 
 ```yaml
 endpoints:
   - host: api.example.com
     port: 8443
-    allowed_transports: [tls]
+    transport: tls
     protocol: rest
     access: read-only
     enforcement: enforce
-  - host: legacy.example.com
-    port: 443
-    allowed_transports: [tls, plaintext]
+  - host: internal.example.com
+    port: 8080
+    transport: plaintext
     protocol: rest
     access: read-only
     enforcement: enforce
 ```
 
-| `allowed_transports` | Accepted connections |
+| `transport` | Accepted connections |
 |---|---|
-| `[tls]` | The client must use TLS. OpenShell terminates it and verifies the upstream server over a separate TLS connection. |
-| `[plaintext]` | The client must send plaintext HTTP. |
-| `[tls, plaintext]` | The client can use either. OpenShell still inspects the request. |
+| `tls` | The client must use TLS. OpenShell terminates it and verifies the upstream server over a separate TLS connection. |
+| `plaintext` | The client must send plaintext HTTP, which OpenShell forwards over plaintext HTTP (no upstream TLS origination). |
 
-If you omit the field, inspected HTTP endpoints require TLS on port 443 and
+If you omit `transport`, inspected HTTP endpoints require TLS on port 443 and
 on any port where the endpoint uses provider credentials, a credential binding,
-or request signing. Other inspected HTTP endpoints accept both transports.
-The default applies separately to each port in `ports`.
+or request signing. Other inspected HTTP endpoints continue to accept either
+TLS or plaintext. The default applies separately to each port in `ports`.
 
-Upgrade supervisors before upgrading the gateway. The default TLS-only rule on
-port 443 and credentialed endpoints requires supervisor transport enforcement
-even when `allowed_transports` is omitted. During a gateway-first rolling
-upgrade, any sandbox whose effective policy contains an inspected HTTP endpoint
-on port 443, a credentialed inspected HTTP endpoint, or an explicit
-`allowed_transports` list receives a fail-closed unadmitted configuration until
-its supervisor is upgraded. Older gateways also cannot preserve explicit
-`allowed_transports` fields.
+An older gateway cannot preserve an explicit `transport` field, and an upgraded
+gateway refuses to deliver a policy with an explicit `transport` value to an
+older supervisor (returning a fail-closed unadmitted configuration). Policies
+that omit `transport` remain compatible with older supervisors during a
+gateway-first rolling upgrade; newly created or upgraded supervisors enforce
+the TLS-by-default rule on port 443 and credentialed endpoints automatically.
 
-When upgrading, check clients that send plaintext to those endpoints. Allow
-`plaintext` explicitly only if the route is trusted to carry the request and
-any credentials it uses without encryption. A failed TLS handshake never
-retries in plaintext. Transport restrictions apply even in `audit` mode, and
-inspected HTTP endpoints fail closed on the raw transparent TCP path instead of
-bypassing HTTP/TLS inspection.
+When upgrading supervisors, check clients that send plaintext to port 443 or
+credentialed endpoints. Set `transport: plaintext` only when the route is
+trusted to carry the request and any credentials it uses without encryption. A
+failed TLS handshake never retries in plaintext. Transport restrictions apply
+even in `audit` mode, and inspected HTTP endpoints fail closed on the raw
+transparent TCP path instead of bypassing HTTP/TLS inspection.
 
-Use this field with `rest`, `graphql`, `websocket`, `json-rpc`, or `mcp`.
+Use `transport` with `rest`, `graphql`, `websocket`, `json-rpc`, or `mcp`.
 Native TCP and opaque `tls: skip` rules keep their existing behavior and do
-not accept `allowed_transports`.
+not accept `transport`.
 
 ### HTTP Connection Failures
 
@@ -224,7 +221,7 @@ request access. Endpoints that can match the same host and port must also agree
 on settings such as `tls` and `allowed_ips`. Inspected HTTP endpoints that
 overlap on the same host and port intersect their effective transports (for
 example, a credentialed or `tls`-only endpoint tightens a shared port to TLS),
-while disjoint transport sets (`[tls]` versus `[plaintext]`) and mixing `sql`
+while disjoint effective transports (`tls` versus `plaintext`) and mixing `sql`
 with inspected HTTP on the same host and port are rejected.
 
 For example, suppose one rule allows `GET /repos/**` on a host and another rule
