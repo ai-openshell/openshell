@@ -41,7 +41,7 @@ static BPF_OBJECT_BYTES: &[u8] =
 pub struct SealConfig {
     pub active: u32,
     pub shim_tgid: u32,
-    pub launcher_tgid: u32,
+    pub holder_tgid: u32,
     pub runtime_sb_dev: u32,
     pub runtime_root_dev: u32,
     pub init_net_inum: u32,
@@ -148,7 +148,13 @@ const LSM_HOOKS: &[(&str, &str)] = &[
     ("openshell_lsm_inode_unlink", "inode_unlink"),
     ("openshell_lsm_inode_rename", "inode_rename"),
     ("openshell_lsm_inode_setattr", "inode_setattr"),
+    ("openshell_lsm_inode_link", "inode_link"),
+    ("openshell_lsm_inode_mkdir", "inode_mkdir"),
+    ("openshell_lsm_inode_rmdir", "inode_rmdir"),
+    ("openshell_lsm_inode_symlink", "inode_symlink"),
+    ("openshell_lsm_inode_mknod", "inode_mknod"),
     ("openshell_lsm_sb_mount", "sb_mount"),
+    ("openshell_lsm_move_mount", "move_mount"),
     ("openshell_lsm_bprm_check", "bprm_check_security"),
     ("openshell_lsm_task_alloc", "task_alloc"),
     ("openshell_lsm_task_free", "task_free"),
@@ -209,6 +215,11 @@ impl BpfLsmHandle {
             anyhow::bail!("BPF LSM failed to record kernel shim TGID");
         }
         cfg.shim_tgid = kernel_tgid;
+        // `holder_tgid` passed by caller is in our PID namespace; only use it
+        // in root-PID-namespace comparisons when we are in the root PID ns.
+        if kernel_tgid != std::process::id() {
+            cfg.holder_tgid = 0;
+        }
         cfg.guest_parent_tgid = if kernel_tgid > 1 {
             guest_parent_tgid
         } else {
@@ -225,21 +236,21 @@ impl BpfLsmHandle {
                 .set(0, cfg, 0)
                 .map_err(|e| anyhow::anyhow!("write seal_cfg BPF map: {e}"))?;
         }
-        {
+        for map_name in ["seal_cfg", "shim_id"] {
             let map = ebpf
-                .map("seal_cfg")
-                .ok_or_else(|| anyhow::anyhow!("missing seal_cfg BPF map"))?;
+                .map(map_name)
+                .ok_or_else(|| anyhow::anyhow!("missing {map_name} BPF map"))?;
             let aya::maps::Map::Array(data) = map else {
-                anyhow::bail!("seal_cfg BPF map is not an array");
+                anyhow::bail!("{map_name} BPF map is not an array");
             };
             let info = data
                 .info()
-                .map_err(|e| anyhow::anyhow!("read seal_cfg BPF map info: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("read {map_name} BPF map info: {e}"))?;
             let map_fd = info
                 .fd()
-                .map_err(|e| anyhow::anyhow!("open seal_cfg BPF map fd: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("open {map_name} BPF map fd: {e}"))?;
             freeze_map_fd(map_fd.as_fd().as_raw_fd())
-                .map_err(|e| anyhow::anyhow!("freeze seal_cfg BPF map: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("freeze {map_name} BPF map: {e}"))?;
         }
 
         tracing::info!(

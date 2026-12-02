@@ -241,7 +241,19 @@ impl LocalBoundaryExec {
                 command.env(key, value);
             }
         }
-        if let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref()) {
+        let skip_pre_setns_current_dir = {
+            #[cfg(target_os = "linux")]
+            {
+                self.launcher.privileged_placement().is_some()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+        if !skip_pre_setns_current_dir
+            && let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref())
+        {
             command.current_dir(workdir);
         }
         Ok(command)
@@ -536,6 +548,14 @@ impl BoundaryExec for LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         if spec.runtime_helper.is_some() {
             if self.launcher.privileged_placement().is_some() {
+                if spec.pty
+                    || spec.runtime_helper
+                        != Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp)
+                {
+                    return Err(BackendError::Process(
+                        "unsupported sandbox runtime helper request".to_string(),
+                    ));
+                }
                 let root = spec
                     .workdir
                     .as_deref()
@@ -544,8 +564,12 @@ impl BoundaryExec for LocalBoundaryExec {
                         BackendError::Process("SFTP requires a workload directory".to_string())
                     })?
                     .to_string();
+                // Execute `/proc/self/exe` (the kernel-pinned trusted shim
+                // binary from the read-only runtime root) inside the workload
+                // namespaces rather than a path inside the writable workload
+                // rootfs.
                 let helper_spec = ExecSpec {
-                    program: "/opt/openshell/bin/openshell-sandbox".to_string(),
+                    program: "/proc/self/exe".to_string(),
                     args: vec![
                         crate::privileged::SFTP_ROLE.to_string(),
                         "--root".to_string(),

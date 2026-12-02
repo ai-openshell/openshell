@@ -103,6 +103,42 @@ fn drop_kernel_escape_capabilities() -> io::Result<()> {
     Ok(())
 }
 
+/// Drop ALL Linux capabilities (bounding, ambient, effective, permitted,
+/// inheritable) for the long-lived `workload-hold` PID 1 reaper.
+fn drop_all_capabilities() -> io::Result<()> {
+    for cap in 0u32..64 {
+        // SAFETY: PR_CAPBSET_DROP takes scalar capability numbers.
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, libc::c_ulong::from(cap), 0, 0, 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            return Err(err);
+        }
+    }
+    // SAFETY: PR_CAP_AMBIENT_CLEAR_ALL takes no pointers.
+    let _ = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    let mut header = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapUserData::default(); 2];
+    // SAFETY: `header` and `data` are valid v3 capability buffers.
+    if unsafe { libc::syscall(libc::SYS_capset, &raw mut header, data.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Bring up `lo` in the calling process's current network namespace.
 pub fn loopback_up() -> io::Result<()> {
     // SAFETY: AF_INET datagram socket used only for `lo` SIOCGIFFLAGS/SIOCSIFFLAGS.
@@ -388,11 +424,11 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     let root_dir = File::open(&pivot_target)?;
     let root_fd = root_dir.as_raw_fd();
 
-    // Bind /dev and /sys from host guest into the workload root, plus read-only
-    // CA bundle from runtime-owned /run/openshell/tls.
-    for path in ["/dev", "/sys"] {
-        bind_onto_pinned(root_fd, path, path, false, true)?;
-    }
+    // Non-recursively bind `/dev` so host `/dev/pts` and `/dev/shm` do not
+    // leak beneath the workload's fresh mounts. `/sys` is mounted fresh after
+    // `pivot_root` so host `/sys/fs/{cgroup,bpf}`, `/sys/kernel/security`, and
+    // `init_net` interfaces are never exposed.
+    bind_onto_pinned(root_fd, "/dev", "/dev", false, false)?;
     if container_root_mode {
         // Preserve non-runtime container submounts (kubelet /etc/hosts,
         // /etc/resolv.conf, /etc/hostname, /sandbox PVC, user volume mounts)
@@ -463,40 +499,74 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount /proc: {e}")))?;
 
-    // Ensure /dev/pts, /dev/shm (needed by Chrome!), and /tmp are mounted.
+    // Mount a fresh /sys for the workload's isolated network namespace so no
+    // host submounts (/sys/fs/cgroup, /sys/fs/bpf, /sys/kernel/security) or
+    // init_net interfaces leak into the workload.
+    let sys_t = cstring("/sys")?;
+    let sys_fs = cstring("sysfs")?;
+    let _ = std::fs::create_dir_all("/sys");
+    mount_call(
+        Some(&sys_fs),
+        &sys_t,
+        Some(&sys_fs),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        None,
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount /sys: {e}")))?;
+
+    // Mount fresh /dev/pts, /dev/shm (needed by Chrome), and /sys/fs/cgroup.
     let _ = std::fs::create_dir_all("/dev/pts");
     let _ = std::fs::create_dir_all("/dev/shm");
     let _ = std::fs::create_dir_all("/tmp");
     let devpts = cstring("devpts")?;
     let devpts_t = cstring("/dev/pts")?;
     let devpts_opts = cstring("newinstance,ptmxmode=0666,mode=0620")?;
-    let _ = mount_call(
+    mount_call(
         Some(&devpts),
         &devpts_t,
         Some(&devpts),
         libc::MS_NOSUID | libc::MS_NOEXEC,
         Some(&devpts_opts),
-    );
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount /dev/pts: {e}")))?;
     let tmpfs = cstring("tmpfs")?;
     let shm_t = cstring("/dev/shm")?;
     let shm_opts = cstring("mode=1777,size=512m")?;
-    let _ = mount_call(
+    mount_call(
         Some(&tmpfs),
         &shm_t,
         Some(&tmpfs),
         libc::MS_NOSUID | libc::MS_NODEV,
         Some(&shm_opts),
-    );
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount /dev/shm: {e}")))?;
     let cgroup2 = cstring("cgroup2")?;
     let cgroup_t = cstring("/sys/fs/cgroup")?;
     let _ = std::fs::create_dir_all("/sys/fs/cgroup");
-    let _ = mount_call(
+    mount_call(
         Some(&cgroup2),
         &cgroup_t,
         Some(&cgroup2),
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         None,
-    );
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount /sys/fs/cgroup: {e}")))?;
+
+    // Harden workload PID 1 before signaling readiness: install the privileged
+    // seccomp filter, disable core dumps / privilege escalation, and drop all
+    // Linux capabilities since the reaper loop only calls `waitpid(-1)`.
+    let mut hardening: ChildHardeningProgram = child_seccomp::prepare_privileged()?;
+    // SAFETY: scalar prctl + seccomp install before dropping capabilities.
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        hardening.install_privileged()?;
+    }
+    drop_all_capabilities()?;
 
     // Signal readiness to openshell-sandbox on stdout, then stay alive as
     // workload PID 1 reaping any orphaned descendants.
@@ -595,9 +665,14 @@ impl PrivilegedPlacement {
                         if let Some(ref procs_path) = cg_procs_pre {
                             let fd =
                                 libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                            if fd >= 0 {
-                                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                                libc::close(fd);
+                            if fd < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            let written = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                            let write_err = io::Error::last_os_error();
+                            libc::close(fd);
+                            if written != 2 {
+                                return Err(write_err);
                             }
                         }
                         let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWNET;
@@ -721,9 +796,14 @@ impl PrivilegedPlacement {
                 // entering the child's cgroup namespace.
                 if let Some(ref procs_path) = cgroup_procs {
                     let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    if fd >= 0 {
-                        let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                        libc::close(fd);
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let written = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                    let write_err = io::Error::last_os_error();
+                    libc::close(fd);
+                    if written != 2 {
+                        return Err(write_err);
                     }
                 }
                 if let Some(cg_fd) = cgroup_fd

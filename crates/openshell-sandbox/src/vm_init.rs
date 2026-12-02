@@ -297,6 +297,26 @@ fn prepare_privileged_launch(
     log: &Logger,
 ) -> Result<ChildLaunchSpec, String> {
     let run_dir = Path::new("/run/openshell");
+    fs::create_dir_all(run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
+    // Mount a dedicated runtime-private tmpfs on `/run/openshell` so its
+    // superblock (`runtime_sb_dev`) is distinct from `/run` and `/` and holds
+    // bootstrap secrets before `openshell-sandbox --privileged` starts.
+    let run_dev = fs::metadata(run_dir)
+        .map_err(|e| format!("stat {}: {e}", run_dir.display()))?
+        .dev();
+    let parent_dev = fs::metadata("/run")
+        .map_err(|e| format!("stat /run: {e}"))?
+        .dev();
+    if run_dev == parent_dev {
+        mount_call(
+            Some("tmpfs"),
+            run_dir,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0700"),
+        )
+        .map_err(|e| format!("mount tmpfs on {}: {e}", run_dir.display()))?;
+    }
     let bootstrap_dir = run_dir.join("bootstrap");
     let tls_dir = run_dir.join("tls");
     fs::create_dir_all(&bootstrap_dir)
@@ -571,6 +591,16 @@ fn bind_mount_into_root(source: &Path, newroot: &Path) {
     }
 }
 
+fn remove_path_entry(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path).map_err(|e| format!("remove_dir_all {}: {e}", path.display()))?;
+    } else {
+        fs::remove_file(path).map_err(|e| format!("remove_file {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn wipe_privileged_overlay_upper(upper: &Path) -> Result<(), String> {
     for entry in fs::read_dir(upper).map_err(|e| format!("read {}: {e}", upper.display()))? {
         let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
@@ -579,14 +609,35 @@ fn wipe_privileged_overlay_upper(upper: &Path) -> Result<(), String> {
             continue;
         }
         let path = entry.path();
-        let meta =
-            fs::symlink_metadata(&path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(&path)
-                .map_err(|e| format!("remove_dir_all {}: {e}", path.display()))?;
-        } else {
-            fs::remove_file(&path).map_err(|e| format!("remove_file {}: {e}", path.display()))?;
+        // Preserve driver-staged `opt/openshell/init.d` and the fail-closed
+        // shadowing `opt/openshell/init.d.manifest`, while wiping everything
+        // else under `/opt` so restarts start from a clean rootfs.
+        if name == "opt" && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            for opt_entry in
+                fs::read_dir(&path).map_err(|e| format!("read {}: {e}", path.display()))?
+            {
+                let opt_entry = opt_entry.map_err(|e| format!("read dir entry: {e}"))?;
+                let opt_path = opt_entry.path();
+                if opt_entry.file_name() == "openshell"
+                    && fs::symlink_metadata(&opt_path).is_ok_and(|m| m.file_type().is_dir())
+                {
+                    for os_entry in fs::read_dir(&opt_path)
+                        .map_err(|e| format!("read {}: {e}", opt_path.display()))?
+                    {
+                        let os_entry = os_entry.map_err(|e| format!("read dir entry: {e}"))?;
+                        let os_name = os_entry.file_name();
+                        if os_name == "init.d" || os_name == "init.d.manifest" {
+                            continue;
+                        }
+                        remove_path_entry(&os_entry.path())?;
+                    }
+                    continue;
+                }
+                remove_path_entry(&opt_path)?;
+            }
+            continue;
         }
+        remove_path_entry(&path)?;
     }
     Ok(())
 }
@@ -1461,6 +1512,15 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
         let upper = tempfile::tempdir().unwrap();
         fs::create_dir_all(upper.path().join("sandbox")).unwrap();
         fs::create_dir_all(upper.path().join(".openshell/state")).unwrap();
+        fs::create_dir_all(upper.path().join("opt/openshell/init.d")).unwrap();
+        fs::write(upper.path().join("opt/openshell/init.d/00-ext.sh"), b"ok").unwrap();
+        fs::write(
+            upper.path().join("opt/openshell/init.d.manifest"),
+            b"00-ext.sh\n",
+        )
+        .unwrap();
+        fs::write(upper.path().join("opt/openshell/extra"), b"wipe").unwrap();
+        fs::create_dir_all(upper.path().join("opt/other")).unwrap();
         fs::create_dir_all(upper.path().join("etc")).unwrap();
         fs::write(upper.path().join("etc/shadow"), b"mutated").unwrap();
         fs::write(upper.path().join(".hidden"), b"tmp").unwrap();
@@ -1468,6 +1528,15 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
         wipe_privileged_overlay_upper(upper.path()).unwrap();
         assert!(upper.path().join("sandbox").is_dir());
         assert!(upper.path().join(".openshell/state").is_dir());
+        assert!(
+            upper
+                .path()
+                .join("opt/openshell/init.d/00-ext.sh")
+                .is_file()
+        );
+        assert!(upper.path().join("opt/openshell/init.d.manifest").is_file());
+        assert!(!upper.path().join("opt/openshell/extra").exists());
+        assert!(!upper.path().join("opt/other").exists());
         assert!(!upper.path().join("etc").exists());
         assert!(!upper.path().join(".hidden").exists());
     }

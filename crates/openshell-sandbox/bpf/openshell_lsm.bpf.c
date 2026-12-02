@@ -38,6 +38,9 @@ typedef __u16 umode_t;
 #define MS_REMOUNT 32UL
 #define CLONE_THREAD 0x00010000UL
 #define CGROUP2_SUPER_MAGIC 0x63677270UL
+#define S_IFMT 0170000U
+#define S_IFDIR 0040000U
+#define S_IFBLK 0060000U
 
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_ARRAY 2
@@ -133,7 +136,7 @@ static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 struct seal_config {
     __u32 active;
     __u32 shim_tgid;
-    __u32 launcher_tgid;
+    __u32 holder_tgid;
     __u32 runtime_sb_dev;
     __u32 runtime_root_dev;
     __u32 init_net_inum;
@@ -270,7 +273,7 @@ static __always_inline int is_shim_tgid(const struct seal_config *cfg, __u32 tgi
     if (!cfg || tgid == 0) {
         return 0;
     }
-    return tgid == cfg->shim_tgid || (cfg->launcher_tgid != 0 && tgid == cfg->launcher_tgid);
+    return tgid == cfg->shim_tgid;
 }
 
 static __always_inline int current_is_shim(const struct seal_config *cfg) {
@@ -301,6 +304,16 @@ static __always_inline int task_is_shim(const struct seal_config *cfg, struct ta
     pid_t tgid = 0;
     CORE_READ(tgid, task, tgid);
     return is_shim_tgid(cfg, (__u32)tgid);
+}
+
+static __always_inline int task_is_protected(const struct seal_config *cfg, struct task_struct *task) {
+    if (!cfg || !task) {
+        return 0;
+    }
+    pid_t tgid = 0;
+    CORE_READ(tgid, task, tgid);
+    return is_shim_tgid(cfg, (__u32)tgid) ||
+           (cfg->holder_tgid != 0 && (__u32)tgid == cfg->holder_tgid);
 }
 
 static __always_inline __u32 current_parent_tgid(void) {
@@ -391,35 +404,43 @@ static __always_inline int is_protected_runtime_dentry(
     }
     *out_ino = (__u64)ino;
 
-    if (is_write && ((cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
-                     (cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev))) {
+    // Block ALL access (reads and writes) to the runtime-private tmpfs
+    // (/run/openshell) so bootstrap secrets cannot be read via open_by_handle_at.
+    if (cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) {
+        return SEAL_REASON_RUNTIME_FS;
+    }
+    if (is_write && cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) {
         return SEAL_REASON_RUNTIME_FS;
     }
 
-    // Protect the runtime-owned workload freezer cgroup directory (and its
-    // control files such as cgroup.freeze) from any write by unmarked tasks.
+    // Protect the runtime-owned workload freezer cgroup directory itself
+    // (`openshell-workload`) and its direct control files (`cgroup.freeze`,
+    // `cgroup.procs`, `cgroup.kill`, etc.), while allowing the workload's
+    // cgroupns root directory (`openshell-workload/init`, S_IFDIR, e.g. for
+    // `bwrap --ro-bind / /` remounting `/sys/fs/cgroup`) and everything under
+    // `openshell-workload/init/*`.
     if (is_write && cfg->freezer_cgroup_ino != 0 && s_magic == CGROUP2_SUPER_MAGIC) {
-        struct dentry *cur = dentry;
-        #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            if (!cur) {
-                break;
-            }
-            struct inode *ci = 0;
-            CORE_READ(ci, cur, d_inode);
-            if (ci) {
-                unsigned long cino = 0;
-                CORE_READ(cino, ci, i_ino);
-                if (cino == cfg->freezer_cgroup_ino) {
-                    return SEAL_REASON_FREEZER;
+        if (ino == cfg->freezer_cgroup_ino) {
+            return SEAL_REASON_FREEZER;
+        }
+        umode_t mode = 0;
+        if (inode) {
+            CORE_READ(mode, inode, i_mode);
+        }
+        if ((mode & S_IFMT) != S_IFDIR) {
+            struct dentry *parent = 0;
+            CORE_READ(parent, dentry, d_parent);
+            if (parent && parent != dentry) {
+                struct inode *pi = 0;
+                CORE_READ(pi, parent, d_inode);
+                if (pi) {
+                    unsigned long pino = 0;
+                    CORE_READ(pino, pi, i_ino);
+                    if (pino == cfg->freezer_cgroup_ino) {
+                        return SEAL_REASON_FREEZER;
+                    }
                 }
             }
-            struct dentry *parent = 0;
-            CORE_READ(parent, cur, d_parent);
-            if (!parent || parent == cur) {
-                break;
-            }
-            cur = parent;
         }
     }
     return 0;
@@ -554,7 +575,7 @@ int openshell_lsm_ptrace(unsigned long long *ctx) {
         return 0;
     }
     struct task_struct *child = (struct task_struct *)ctx[0];
-    if (task_is_shim(cfg, child)) {
+    if (task_is_protected(cfg, child)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_PTRACE, 0, (__u64)ctx[1]);
         return -EACCES;
     }
@@ -586,7 +607,7 @@ int openshell_lsm_task_kill(unsigned long long *ctx) {
         return 0;
     }
     struct task_struct *target = (struct task_struct *)ctx[0];
-    if (task_is_shim(cfg, target)) {
+    if (task_is_protected(cfg, target)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_KILL, 0, (__u64)ctx[2]);
         return -EPERM;
     }
@@ -604,7 +625,7 @@ int openshell_lsm_task_setrlimit(unsigned long long *ctx) {
         return 0;
     }
     struct task_struct *target = (struct task_struct *)ctx[0];
-    if (task_is_shim(cfg, target)) {
+    if (task_is_protected(cfg, target)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_RLIMIT, 0, (__u64)ctx[1]);
         return -EPERM;
     }
@@ -774,6 +795,122 @@ int openshell_lsm_inode_setattr(unsigned long long *ctx) {
     }
     struct dentry *dentry = (struct dentry *)ctx[1];
     return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_link")
+int openshell_lsm_inode_link(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *old_dentry = (struct dentry *)ctx[0];
+    int rc = check_dentry_access(old_dentry, 1);
+    if (rc != 0) {
+        return rc;
+    }
+    struct dentry *new_dentry = (struct dentry *)ctx[2];
+    return check_dentry_access(new_dentry, 1);
+}
+
+SEC("lsm/inode_mkdir")
+int openshell_lsm_inode_mkdir(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_rmdir")
+int openshell_lsm_inode_rmdir(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[2]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_symlink")
+int openshell_lsm_inode_symlink(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_mknod")
+int openshell_lsm_inode_mknod(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[4]);
+    if (ret != 0) {
+        return ret;
+    }
+    const struct seal_config *cfg = get_seal_cfg();
+    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+        return 0;
+    }
+    umode_t mode = (umode_t)ctx[2];
+    if ((mode & S_IFMT) == S_IFBLK) {
+        emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, 0, (__u64)mode);
+        return -EPERM;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/move_mount")
+int openshell_lsm_move_mount(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[2]);
+    if (ret != 0) {
+        return ret;
+    }
+    const struct seal_config *cfg = get_seal_cfg();
+    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+        return 0;
+    }
+    const struct path *from_path = (const struct path *)ctx[0];
+    if (from_path) {
+        struct dentry *src = 0;
+        CORE_READ(src, from_path, dentry);
+        if (src) {
+            __u32 dev = 0;
+            __u64 ino = 0;
+            if (is_protected_runtime_dentry(cfg, src, 1, &dev, &ino) != 0) {
+                emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, dev, ino);
+                return -EPERM;
+            }
+        }
+    }
+    const struct path *to_path = (const struct path *)ctx[1];
+    if (!to_path) {
+        return 0;
+    }
+    struct dentry *target = 0;
+    CORE_READ(target, to_path, dentry);
+    if (!target) {
+        return 0;
+    }
+    __u32 dev = 0;
+    __u64 ino = 0;
+    if (is_protected_runtime_dentry(cfg, target, 1, &dev, &ino) != 0) {
+        emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, dev, ino);
+        return -EPERM;
+    }
+    const struct policy_config *pcfg = get_policy_cfg();
+    if (!pcfg || !pcfg->fs_enabled) {
+        return 0;
+    }
+    __u32 mdev = dev;
+    __u64 mino = ino;
+    __u32 rule = lookup_fs_rule(target, &mdev, &mino);
+    if (rule == FS_RULE_DENY || rule == FS_RULE_RO) {
+        emit_event(EVT_DENY_FS, rule, mdev, mino);
+        return -EPERM;
+    }
+    return 0;
 }
 
 SEC("lsm/sb_mount")

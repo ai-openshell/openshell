@@ -3436,7 +3436,13 @@ mod linux {
                 && let Err(error) = Self::terminate_process_tree(&process, true).await
             {
                 tracing::error!(%error, "sandbox workload did not terminate after recovery loss");
+                if let Some(priv_rt) = &self.privileged {
+                    priv_rt.kill_workload();
+                }
                 return;
+            }
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.kill_workload();
             }
             *lock(&self.supervisor_connection) = SupervisorConnectionState::Terminal;
         }

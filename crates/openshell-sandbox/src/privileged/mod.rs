@@ -229,11 +229,14 @@ impl PrivilegedRuntime {
         }
 
         // Ensure /run/openshell is a dedicated runtime-private tmpfs mount
-        // (distinct from `/`) so BPF LSM guards it even when the container's
-        // `/` is itself the workload rootfs (e.g. Kata Containers on k8s).
+        // (distinct from its parent `/run` and `/`) so BPF LSM guards it even
+        // when `/run` is already a tmpfs or `/` is itself the workload rootfs
+        // (e.g. Kata Containers on k8s).
         fs::create_dir_all(RUNTIME_BASE_DIR)?;
         let root_dev_raw = fs::metadata("/")?.dev();
-        if fs::metadata(RUNTIME_BASE_DIR)?.dev() == root_dev_raw {
+        let parent_dev_raw = fs::metadata("/run").map_or(root_dev_raw, |m| m.dev());
+        let runtime_dir_dev = fs::metadata(RUNTIME_BASE_DIR)?.dev();
+        if runtime_dir_dev == root_dev_raw || runtime_dir_dev == parent_dev_raw {
             let src = std::ffi::CString::new("tmpfs").expect("static");
             let dst = std::ffi::CString::new(RUNTIME_BASE_DIR).expect("static");
             let opts = std::ffi::CString::new("mode=0700").expect("static");
@@ -252,6 +255,28 @@ impl PrivilegedRuntime {
             }
         }
         fs::create_dir_all(RUNTIME_TLS_DIR)?;
+        // Mount a dedicated tmpfs on `/run/openshell/tls` (distinct from
+        // `/run/openshell` `runtime_sb_dev`) so the workload can read CA certs
+        // at `/etc/openshell-tls` while BPF LSM denies all access (reads and
+        // writes) to `runtime_sb_dev` (`/run/openshell/bootstrap/*`).
+        if fs::metadata(RUNTIME_TLS_DIR)?.dev() == fs::metadata(RUNTIME_BASE_DIR)?.dev() {
+            let src = std::ffi::CString::new("tmpfs").expect("static");
+            let dst = std::ffi::CString::new(RUNTIME_TLS_DIR).expect("static");
+            let opts = std::ffi::CString::new("size=256k,mode=0755").expect("static");
+            // SAFETY: all pointers are NUL-terminated static strings.
+            if unsafe {
+                libc::mount(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    src.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    opts.as_ptr().cast(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
         fs::set_permissions(RUNTIME_TLS_DIR, fs::Permissions::from_mode(0o755))?;
 
         let container_root_mode = workload_root == Path::new("/");
@@ -308,7 +333,7 @@ impl PrivilegedRuntime {
         let mut bpf_lsm = BpfLsmHandle::load_and_seal(SealConfig {
             active: 1,
             shim_tgid,
-            launcher_tgid: 0,
+            holder_tgid: placement.holder_pid(),
             runtime_sb_dev,
             runtime_root_dev,
             init_net_inum,

@@ -616,7 +616,21 @@ impl ProcessHandle {
             otlp_relay_active,
         );
 
-        if let Some(dir) = workspace.root() {
+        // In privileged mode `PrivilegedPlacement::install` calls `chdir` inside
+        // `pre_exec` *after* `setns(mnt_fd, CLONE_NEWNS)`. Setting `current_dir`
+        // here would run before `pre_exec` in the runtime mount namespace and
+        // fail with ENOENT for workload-only directories.
+        let skip_pre_setns_current_dir = {
+            #[cfg(target_os = "linux")]
+            {
+                launcher.privileged_placement().is_some()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+        if !skip_pre_setns_current_dir && let Some(dir) = workspace.root() {
             cmd.current_dir(dir);
         }
 
