@@ -938,6 +938,9 @@ pub struct SandboxInstanceConfig {
     /// the session dials instead of `openshell_endpoint` when set and
     /// nonempty.
     pub gateway_home: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    /// Publishes the endpoint of the gateway that accepted the latest
+    /// supervisor session, which the log push dials.
+    pub accepted_gateway: Option<tokio::sync::watch::Sender<Option<String>>>,
     pub policy_rules: Option<String>,
     pub policy_data: Option<String>,
     pub ssh_socket_path: Option<String>,
@@ -1118,6 +1121,7 @@ pub async fn run_sandbox_instance(
         container_image_uid: _,
         openshell_endpoint,
         gateway_home,
+        accepted_gateway,
         policy_rules,
         policy_data,
         ssh_socket_path,
@@ -1796,6 +1800,7 @@ pub async fn run_sandbox_instance(
             running.loopback_connector(),
             agent.clone(),
             Some(supervisor_session_updates),
+            accepted_gateway,
             config_apply_tx,
             config_push_updates,
             supported_policy_capabilities(),
@@ -4839,6 +4844,7 @@ mod tests {
             container_image_uid: Some("sha256:workload".into()),
             openshell_endpoint: None,
             gateway_home: None,
+            accepted_gateway: None,
             policy_rules: None,
             policy_data: None,
             ssh_socket_path: None,

@@ -19,13 +19,15 @@ use uuid::Uuid;
 
 use openshell_core::jwt::CredentialEpoch;
 use openshell_core::proto::{
-    GatewayMessage, GetSandboxProviderStatusRequest, GetSandboxProviderStatusResponse,
-    PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse, PeerRelayFrame, PeerRelayInit,
-    ProviderReadinessObservation, RelayFrame, RelayInit, RelayOpen, ReportEndpointStatusRequest,
-    ReportEndpointStatusResponse, ReportMainProcessExitRequest, ReportMainProcessExitResponse,
-    ReportProviderReadinessRequest, ReportProviderReadinessResponse, Sandbox, SandboxPhase,
-    SessionAccepted, SessionRedirect, SshRelayTarget, SupervisorHello, SupervisorMessage,
-    gateway_message, open_shell_client, peer_relay_frame, relay_open, supervisor_message,
+    GatewayMessage, GetSandboxLogsResponse, GetSandboxProviderStatusRequest,
+    GetSandboxProviderStatusResponse, PeerGetSandboxLogsRequest, PeerNotifyConfigUpdateRequest,
+    PeerNotifyConfigUpdateResponse, PeerPublishSandboxEventsRequest, PeerRelayFrame, PeerRelayInit,
+    PeerWatchSandboxRequest, ProviderReadinessObservation, RelayFrame, RelayInit, RelayOpen,
+    ReportEndpointStatusRequest, ReportEndpointStatusResponse, ReportMainProcessExitRequest,
+    ReportMainProcessExitResponse, ReportProviderReadinessRequest, ReportProviderReadinessResponse,
+    Sandbox, SandboxPhase, SandboxStreamEvent, SessionAccepted, SessionRedirect, SshRelayTarget,
+    SupervisorHello, SupervisorMessage, gateway_message, open_shell_client, peer_relay_frame,
+    relay_open, supervisor_message,
 };
 use openshell_core::transport_errors::is_expected_transport_close_status;
 
@@ -1525,6 +1527,45 @@ pub(crate) async fn forward_config_notify_to_peer(
         .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
 }
 
+pub(crate) async fn forward_sandbox_events_to_peer(
+    state: &Arc<ServerState>,
+    endpoint: &str,
+    request: PeerPublishSandboxEventsRequest,
+) -> Result<(), Status> {
+    let mut client = peer_rpc_client(state, endpoint).await?;
+    client
+        .peer_publish_sandbox_events(request)
+        .await
+        .map(drop)
+        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
+pub(crate) async fn forward_sandbox_logs_to_peer(
+    state: &Arc<ServerState>,
+    endpoint: &str,
+    request: PeerGetSandboxLogsRequest,
+) -> Result<GetSandboxLogsResponse, Status> {
+    let mut client = peer_rpc_client(state, endpoint).await?;
+    client
+        .peer_get_sandbox_logs(request)
+        .await
+        .map(Response::into_inner)
+        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
+pub(crate) async fn open_peer_watch(
+    state: &Arc<ServerState>,
+    endpoint: &str,
+    request: PeerWatchSandboxRequest,
+) -> Result<tonic::Streaming<SandboxStreamEvent>, Status> {
+    let mut client = peer_rpc_client(state, endpoint).await?;
+    client
+        .peer_watch_sandbox(request)
+        .await
+        .map(Response::into_inner)
+        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
 pub(crate) async fn remote_supervisor_owner(
     state: &Arc<ServerState>,
     sandbox_id: &str,
@@ -1823,6 +1864,51 @@ async fn resolve_owner(
 
 fn owner_is_fresh(owner: &crate::supervisor_owner::OwnerRecord) -> bool {
     owner.is_fresh(OWNER_TTL)
+}
+
+/// Peer endpoint of the replica that keeps `sandbox_id`'s logs and platform
+/// events, or `None` when this replica keeps them.
+///
+/// That replica is the sandbox's parent: the one holding its supervisor
+/// session, else the last live one to hold it, else the one expected to get
+/// it. It changes only when another replica takes the session.
+pub(crate) async fn log_home_peer(state: &Arc<ServerState>, sandbox_id: &str) -> Option<String> {
+    if state.store.is_single_replica() || state.supervisor_sessions.has_session(sandbox_id) {
+        return None;
+    }
+    let owner_index = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
+    match resolve_owner(state, &owner_index, sandbox_id).await {
+        Ok(Some(owner)) if owner_is_fresh(&owner) => {
+            return (owner.owner_replica_id != state.replica_id)
+                .then(|| owner.peer_endpoint().map(str::to_string))
+                .flatten();
+        }
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let live_replica = |replica: &str| -> Option<Option<String>> {
+        if replica == state.replica_id {
+            return Some(None);
+        }
+        let endpoint = state.gateway_peers.read().ok()?.get(replica).cloned()?;
+        Some(Some(endpoint))
+    };
+    if let Some(home) = crate::log_routing::last_home(state, sandbox_id)
+        .await
+        .as_deref()
+        .and_then(live_replica)
+    {
+        return home;
+    }
+    if let Some(home) = state
+        .supervisor_spread
+        .sandbox_replica(sandbox_id)
+        .as_deref()
+        .and_then(live_replica)
+    {
+        return home;
+    }
+    preferred_peer_redirect(state, sandbox_id).map(|redirect| redirect.peer_endpoint)
 }
 
 /// Whether this sandbox's supervisor is connected to any replica.
@@ -2360,6 +2446,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
             ));
         }
     }
+    crate::log_routing::record_home(&state, &sandbox_id);
     if let Some(bootstrap) = bootstrap_in_flight {
         state.supervisor_sessions.begin_config_bootstrap(
             &sandbox_id,

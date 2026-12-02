@@ -36,6 +36,8 @@ struct Inner {
     homes: HashMap<String, String>,
     /// Replica each member was placed on here, and when.
     placed: HashMap<String, (String, Instant)>,
+    /// Replica serving the member that owns each pooled sandbox.
+    sandboxes: HashMap<String, String>,
 }
 
 impl SupervisorSpread {
@@ -45,7 +47,7 @@ impl SupervisorSpread {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Inner { homes, placed } = &mut *inner;
+        let Inner { homes, placed, .. } = &mut *inner;
         *homes = members
             .iter()
             .filter(|member| !member.leaving)
@@ -54,6 +56,33 @@ impl SupervisorSpread {
         placed.retain(|member, (replica, at)| {
             at.elapsed() < PLACEMENT_TTL && homes.get(member) != Some(replica)
         });
+    }
+
+    /// Take the pool's owners as `(sandbox_id, member_id)` pairs, after
+    /// [`Self::observe`] took the members.
+    pub fn observe_owners<'a>(&self, owners: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Inner {
+            homes, sandboxes, ..
+        } = &mut *inner;
+        *sandboxes = owners
+            .into_iter()
+            .filter_map(|(sandbox, member)| Some((sandbox.to_string(), homes.get(member)?.clone())))
+            .collect();
+    }
+
+    /// The replica serving the shared supervisor of `sandbox_id`, by the
+    /// pool's records.
+    pub fn sandbox_replica(&self, sandbox_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sandboxes
+            .get(sandbox_id)
+            .cloned()
     }
 
     /// The replica on `ring` that `member_id` should move to from `here`, or
@@ -136,6 +165,20 @@ mod tests {
             *counts.entry(replica.as_str()).or_default() += 1;
         }
         counts
+    }
+
+    #[test]
+    fn a_pooled_sandbox_maps_to_its_owners_replica() {
+        let spread = SupervisorSpread::default();
+        spread.observe(&[member("sup-1", "gw-a"), member("sup-2", "gw-b")]);
+        spread.observe_owners([("sb-1", "sup-1"), ("sb-2", "sup-2"), ("sb-3", "sup-gone")]);
+        assert_eq!(spread.sandbox_replica("sb-1").as_deref(), Some("gw-a"));
+        assert_eq!(spread.sandbox_replica("sb-2").as_deref(), Some("gw-b"));
+        assert_eq!(spread.sandbox_replica("sb-3"), None);
+
+        spread.observe_owners([("sb-2", "sup-1")]);
+        assert_eq!(spread.sandbox_replica("sb-1"), None);
+        assert_eq!(spread.sandbox_replica("sb-2").as_deref(), Some("gw-a"));
     }
 
     #[test]

@@ -37,12 +37,13 @@ use openshell_core::proto::{
     ExecSandboxEvent, ExecSandboxExit, ExecSandboxInput, ExecSandboxRequest, ExecSandboxStderr,
     ExecSandboxStdout, GetSandboxRequest, GetSandboxTemplateRequest, ListSandboxProvidersRequest,
     ListSandboxProvidersResponse, ListSandboxTemplatesRequest, ListSandboxTemplatesResponse,
-    ListSandboxesRequest, ListSandboxesResponse, Provider, ProviderMutationKind,
-    ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest, RevokeSshSessionResponse,
-    SandboxResources, SandboxResponse, SandboxSpec, SandboxStreamEvent, SandboxTemplateResponse,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance, SshRelayTarget,
-    StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame,
-    TcpForwardInit, TcpRelayTarget, WatchSandboxRequest, relay_open, tcp_forward_init,
+    ListSandboxesRequest, ListSandboxesResponse, PeerWatchSandboxRequest, Provider,
+    ProviderMutationKind, ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest,
+    RevokeSshSessionResponse, SandboxResources, SandboxResponse, SandboxSpec, SandboxStreamEvent,
+    SandboxTemplateResponse, SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance,
+    SshRelayTarget, StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest,
+    TcpForwardFrame, TcpForwardInit, TcpRelayTarget, WatchSandboxRequest, relay_open,
+    tcp_forward_init,
 };
 use openshell_core::proto::{
     BeginRootfsTarStagingRequest, BeginRootfsTarStagingResponse, Sandbox, SandboxPhase,
@@ -2213,6 +2214,51 @@ pub(super) async fn handle_watch_sandbox(
     .await?;
     let sandbox_id = sandbox.object_id().to_string();
 
+    if (req.follow_logs || req.follow_events)
+        && let Some(endpoint) = crate::supervisor_session::log_home_peer(state, &sandbox_id).await
+    {
+        let request = PeerWatchSandboxRequest {
+            sandbox_id: sandbox_id.clone(),
+            request: Some(req.clone()),
+        };
+        match crate::supervisor_session::open_peer_watch(state, &endpoint, request).await {
+            Ok(mut upstream) => {
+                let (tx, rx) = mpsc::channel(256);
+                let producer = tokio::spawn(async move {
+                    while let Some(item) = futures::StreamExt::next(&mut upstream).await {
+                        if tx.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                return Ok(Response::new(WatchSandboxStream::new(rx, producer)));
+            }
+            Err(status) => {
+                debug!(endpoint, error = %status, "log home unreachable; watching locally");
+            }
+        }
+    }
+    watch_sandbox_here(state, sandbox_id, req)
+}
+
+pub(super) fn handle_peer_watch_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<PeerWatchSandboxRequest>,
+) -> Result<Response<WatchSandboxStream>, Status> {
+    super::provider_readiness::ensure_peer_request(&request)?;
+    let PeerWatchSandboxRequest {
+        sandbox_id,
+        request,
+    } = request.into_inner();
+    let req = request.ok_or_else(|| Status::invalid_argument("request is required"))?;
+    watch_sandbox_here(state, sandbox_id, req)
+}
+
+fn watch_sandbox_here(
+    state: &Arc<ServerState>,
+    sandbox_id: String,
+    req: WatchSandboxRequest,
+) -> Result<Response<WatchSandboxStream>, Status> {
     let follow_status = req.follow_status;
     let follow_logs = req.follow_logs;
     let follow_events = req.follow_events;

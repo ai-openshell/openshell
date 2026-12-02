@@ -31,6 +31,7 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod log_routing;
 mod middleware;
 mod multiplex;
 mod network_trust;
@@ -1353,6 +1354,7 @@ pub(crate) async fn run_server(
             state.tracing_log_bus.clone(),
             shutdown_rx.clone(),
         );
+        log_routing::spawn(state.clone(), shutdown_rx.clone());
     }
     let membership_worker = gateway_members::spawn_membership_worker(
         state.clone(),

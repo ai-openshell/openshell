@@ -596,6 +596,7 @@ fn main() -> Result<()> {
 
     let exit_code = runtime.block_on(async move {
         openshell_crypto::tls::ensure_default_provider();
+        let (accepted_gateway, parent_gateway) = tokio::sync::watch::channel(None);
         let log_push_state = if let (Some(sandbox_id), Some(endpoint), Some(credentials)) = (
             &args.sandbox_id,
             &args.openshell_endpoint,
@@ -609,6 +610,7 @@ fn main() -> Result<()> {
                     credentials.clone(),
                 ),
                 sandbox_id.clone(),
+                Some(parent_gateway),
             );
             let layer =
                 openshell_supervisor_process::log_push::LogPushLayer::new(sandbox_id.clone(), tx);
@@ -718,6 +720,7 @@ fn main() -> Result<()> {
                     .filter(|uid| !uid.trim().is_empty()),
                     openshell_endpoint: args.openshell_endpoint,
                     gateway_home: None,
+                    accepted_gateway: Some(accepted_gateway),
                     policy_rules: args.policy_rules,
                     policy_data: args.policy_data,
                     ssh_socket_path: args.ssh_socket_path,

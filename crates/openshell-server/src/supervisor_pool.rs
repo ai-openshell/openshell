@@ -2172,6 +2172,12 @@ impl SupervisorPool {
         // never removes a row a new term wrote meanwhile.
         let report_rows = self.report_rows().await?;
         let mut owners = self.owners().await?;
+        self.spread.observe_owners(owners.values().map(|record| {
+            (
+                record.payload.sandbox_id.as_str(),
+                record.payload.member_id.as_str(),
+            )
+        }));
         // Listed after the owners: an instance is published before its owner
         // is recorded, so every owner listed has its instance listed unless
         // it was withdrawn.

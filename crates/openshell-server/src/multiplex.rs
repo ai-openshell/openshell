@@ -75,6 +75,7 @@ const POLLED_PATHS: &[&str] = &[
     "/openshell.v1.OpenShell/GetSandboxConfig",
     "/openshell.v1.OpenShell/ReportProviderReadiness",
     "/openshell.v1.OpenShell/PeerReportProviderReadiness",
+    "/openshell.v1.OpenShell/PeerPublishSandboxEvents",
 ];
 
 /// Build a tracing span for an inbound request, recording the `request_id`

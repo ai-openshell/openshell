@@ -771,6 +771,30 @@ service OpenShell {
     };
   }
 
+  // Internal routing of sandbox logs and platform events to the replica that
+  // holds them: the one serving the sandbox's supervisor session, or the one
+  // expected to. The receiver serves these from its own buffers only.
+  rpc PeerPublishSandboxEvents(PeerPublishSandboxEventsRequest)
+      returns (PeerPublishSandboxEventsResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "peer"
+    };
+  }
+
+  rpc PeerGetSandboxLogs(PeerGetSandboxLogsRequest)
+      returns (GetSandboxLogsResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "peer"
+    };
+  }
+
+  rpc PeerWatchSandbox(PeerWatchSandboxRequest)
+      returns (stream SandboxStreamEvent) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "peer"
+    };
+  }
+
   // Watch a sandbox and stream updates.
   //
   // This stream can include:
@@ -3737,6 +3761,30 @@ message PeerRelayFrame {
     PeerRelayInit init = 1;
     bytes data = 2;
   }
+}
+
+message PeerSandboxEvent {
+  string sandbox_id = 1;
+  // Cursor is unset; the receiver assigns one.
+  SandboxStreamEvent event = 2;
+}
+
+message PeerPublishSandboxEventsRequest {
+  repeated PeerSandboxEvent events = 1;
+}
+
+message PeerPublishSandboxEventsResponse {}
+
+// The sending replica already authorized `request` and resolved its sandbox.
+message PeerGetSandboxLogsRequest {
+  string sandbox_id = 1;
+  GetSandboxLogsRequest request = 2;
+}
+
+// The sending replica already authorized `request` and resolved its sandbox.
+message PeerWatchSandboxRequest {
+  string sandbox_id = 1;
+  WatchSandboxRequest request = 2;
 }
 
 message PeerConfigSandboxTarget {

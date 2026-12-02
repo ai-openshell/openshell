@@ -887,6 +887,7 @@ impl SharedHost {
             container_image_uid: None,
             openshell_endpoint: Some(self.gateway_endpoint.clone()),
             gateway_home: Some(self.gateway_home.subscribe()),
+            accepted_gateway: None,
             policy_rules: None,
             policy_data: None,
             ssh_socket_path: Some(ssh_socket.to_string_lossy().into_owned()),

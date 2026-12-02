@@ -6986,6 +6986,9 @@ impl ComputeRuntime {
             )
             .await
             .map_err(|e| format!("delete sandbox settings: {e}"))?;
+        crate::log_routing::delete_home(&self.store, sandbox.object_id())
+            .await
+            .map_err(|e| format!("delete sandbox log home: {e}"))?;
 
         for (object_type, label) in [
             (POLICY_OBJECT_TYPE, "policy revisions"),
