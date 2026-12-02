@@ -21,10 +21,10 @@ ledger="$1"
 shift
 
 jq -e '
-    .schema_version == 4 and
+    .schema_version == 5 and
     (.threads | type == "array")
 ' "$ledger" >/dev/null || {
-    echo "invalid gator review feedback ledger" >&2
+    echo "invalid gator review feedback ledger; regenerate it before resolving threads" >&2
     exit 2
 }
 

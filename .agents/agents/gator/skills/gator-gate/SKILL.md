@@ -133,7 +133,7 @@ review-head context:
 review-feedback-ledger ai-openshell openshell <pr-number> \
   > /tmp/gator-review-feedback-ledger.json
 jq -e '
-  .schema_version == 4 and
+  .schema_version == 5 and
   (.dispositions | type == "array") and
   (.threads | type == "array") and
   (.review_scope.mode |
@@ -167,6 +167,9 @@ Treat the ledger as required reviewer input, not optional background:
   findings.
 - Carry every still-open finding forward as an existing obligation. Do not post
   a new thread or semantically equivalent general finding for it.
+- The ledger includes inline threads whose first comment has the Gator marker
+  and was authored by the Gator App or the authenticated Gator operator.
+  Leave other threads to their reviewers.
 - A Gator thread resolved by a verified maintainer is addressed. If the resolver is only the PR author, inspect the trusted reply and latest diff to decide whether the finding was fixed; resolution alone does not grant a non-maintainer author waiver authority.
 - When a later commit demonstrably fixes an open inline Gator finding, resolve
   that Gator-owned GitHub review thread as part of the same reconciliation
@@ -205,8 +208,8 @@ resolve-gator-review-threads \
   GATOR-<origin-sha-prefix>-<ordinal> [...]
 ```
 
-The resolver accepts only exact threads from the feedback ledger whose first
-comment carries the Gator marker. Never resolve a human-owned review thread, a
+The resolver accepts only exact threads from a feedback ledger that verifies
+the first comment's author. Never resolve an unrelated review thread, a
 still-open finding, or a thread whose disposition is ambiguous. General
 findings and issue comments have no review thread to resolve; retain their
 durable disposition in the ledger.

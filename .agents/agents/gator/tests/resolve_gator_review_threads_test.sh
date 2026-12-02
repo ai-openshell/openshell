@@ -41,7 +41,7 @@ chmod +x "$tmp/bin/gh"
 
 cat > "$tmp/ledger.json" <<'JSON'
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "threads": [
     {
       "thread_id": "thread-open",
@@ -91,6 +91,14 @@ if PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/ledger.json" GATOR-22222222-01 >/dev/
     echo "expected human-owned thread resolution to fail" >&2
     exit 1
 fi
+
+# Version 4 trusted the text marker alone.
+jq '.schema_version = 4' "$tmp/ledger.json" > "$tmp/unverified.json"
+: > "$tmp/gh.log"
+status=0
+PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/unverified.json" GATOR-11111111-01 \
+    >/dev/null 2>&1 || status=$?
+[[ "$status" == 2 && ! -s "$tmp/gh.log" ]]
 
 if MOCK_FAIL_THREAD=thread-open PATH="$tmp/bin:$PATH" \
     "$RESOLVER" "$tmp/ledger.json" GATOR-11111111-01 >/dev/null 2>&1; then

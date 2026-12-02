@@ -39,7 +39,8 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 3668742319,
                     "author": {
-                      "login": "drew"
+                      "login": "gator-review-bot",
+                      "databaseId": 363243726
                     },
                     "authorAssociation": "MEMBER",
                     "body": "> **gator-agent**\n\n**Warning:** Keep the package smoke test.",
@@ -89,7 +90,8 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 3669570338,
                     "author": {
-                      "login": "drew"
+                      "login": "drew",
+                      "databaseId": 42
                     },
                     "authorAssociation": "MEMBER",
                     "body": "> **gator-agent**\n\n**Warning — GATOR-11111111-03:** Document only paths present in this PR.",
@@ -109,7 +111,7 @@ cat > "$tmp/review-threads.json" <<'JSON'
             },
             {
               "id": "human-only-thread",
-              "isResolved": true,
+              "isResolved": false,
               "isOutdated": false,
               "path": "README.md",
               "line": 1,
@@ -121,10 +123,11 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 1,
                     "author": {
-                      "login": "reviewer"
+                      "login": "reviewer",
+                      "databaseId": 43
                     },
                     "authorAssociation": "MEMBER",
-                    "body": "This is an ordinary human review thread.",
+                    "body": "> **gator-agent**\n\nGATOR-11111111-04 — An unrelated review with a copied marker.",
                     "createdAt": "2026-07-28T18:00:00Z",
                     "updatedAt": "2026-07-28T18:00:00Z",
                     "url": "https://example.test/discussion/1",
@@ -208,6 +211,7 @@ jq -n \
   --slurpfile review_pages "$tmp/reviews.json" \
   --slurpfile issue_comment_pages "$tmp/issue-comments.json" \
   '{
+    operator_id: 42,
     thread_pages: $thread_pages,
     review_pages: $review_pages,
     issue_comment_pages: $issue_comment_pages,
@@ -234,7 +238,7 @@ jq -e '
 jq -e 'all(.dispositions[]; .specialist_consults == null)' "$tmp/ledger.json" >/dev/null
 
 jq -e '
-    .schema_version == 4 and
+    .schema_version == 5 and
     .pr_author == "drew" and
     .current_head_sha == "2222222222222222222222222222222222222222" and
     .current_base_sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" and
@@ -277,7 +281,24 @@ jq -e '
       | .first_seen_head_sha ==
         "1111111111111111111111111111111111111111"
     )
-' "$tmp/ledger.json" >/dev/null
+ ' "$tmp/ledger.json" >/dev/null
+
+cat > "$tmp/follow-up.json" <<'JSON'
+{
+  "schema_version": 1,
+  "reviewed_head_sha": "2222222222222222222222222222222222222222",
+  "review_mode": "follow_up",
+  "findings": [],
+  "fix_checks": [
+    {"finding_id": "GATOR-11111111-03", "verdict": "fixed", "checked_at": ["README.md:1"]}
+  ]
+}
+JSON
+"$SCRIPT_DIR/validate-review-findings" "$tmp/follow-up.json" "$tmp/ledger.json" >/dev/null
+
+jq 'del(.operator_id)' "$tmp/raw-ledger-input.json" > "$tmp/app-input.json"
+"$LEDGER" --input "$tmp/app-input.json" > "$tmp/app-ledger.json"
+jq -e '[.threads[].thread_id] == ["resolved-gator-thread"]' "$tmp/app-ledger.json" >/dev/null
 
 jq '
   .review_pages = [] |
@@ -377,6 +398,8 @@ cat > "$tmp/mock-bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
+  'api user') printf '{"id":42}\n' ;;
+  *'mutation ResolveGatorReviewThread'*) touch "$LEDGER_TEST_TMP/unexpected-write"; exit 1 ;;
   *graphql*) cat "$LEDGER_TEST_TMP/live-threads.json" ;;
   *compare/*) echo "$LEDGER_TEST_BASE" ;;
   *reviews\?*) cat "$LEDGER_TEST_TMP/reviews.json" ;;
@@ -398,10 +421,18 @@ done
 exec "$LEDGER_TEST_REAL_GIT" "${args[@]}"
 SH
 chmod +x "$tmp/mock-bin/gh" "$tmp/mock-bin/git"
-PATH="$tmp/mock-bin:$PATH" "$LEDGER" ai-openshell openshell 4288 > "$tmp/live-ledger.json"
+OPENSHELL_AGENT_OPTION_GITHUB=user PATH="$tmp/mock-bin:$PATH" \
+    "$LEDGER" ai-openshell openshell 4288 > "$tmp/live-ledger.json"
 jq -e --arg patch "$expected_patch" --arg head "$head" '
-  .current_patch_id == $patch and .review_scope.current_head_sha == $head
+  .current_patch_id == $patch and .review_scope.current_head_sha == $head and
+  [.threads[].thread_id] == ["open-gator-thread", "resolved-gator-thread"]
 ' "$tmp/live-ledger.json" >/dev/null
+if PATH="$tmp/mock-bin:$PATH" "$SCRIPT_DIR/resolve-gator-review-threads" \
+    "$tmp/live-ledger.json" GATOR-11111111-04 >/dev/null 2>&1; then
+    echo "expected the unrelated thread with a copied marker to be refused" >&2
+    exit 1
+fi
+[[ ! -e "$tmp/unexpected-write" ]]
 PATH="$tmp/mock-bin:$PATH" LEDGER_TEST_FETCH_FAIL=1 \
     "$LEDGER" ai-openshell openshell 4288 > "$tmp/no-patch-ledger.json"
 jq -e '
@@ -438,7 +469,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 19
+   abort unless manifest.fetch("payload_version") == 20
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
