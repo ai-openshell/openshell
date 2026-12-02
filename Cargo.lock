@@ -5905,13 +5905,18 @@ dependencies = [
  "miette",
  "openshell-core",
  "openshell-extension-core",
+ "openshell-otel",
+ "openshell-otel-test-support",
  "openshell-supervisor-middleware-builtins",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "prost",
  "prost-types",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
