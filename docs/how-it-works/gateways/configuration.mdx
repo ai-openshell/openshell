@@ -1107,10 +1107,11 @@ In-process compute drivers read their backend-specific settings from `[openshell
 
 ### OTLP Metrics
 
-Set `enabled = true` in `[openshell.gateway.otlp.metrics]` to push gateway and
-supervisor metrics over OTLP. It defaults to `false`. Both use the table's
-collector settings, or inherit the shared endpoint, protocol, headers, and TLS
-settings from `[openshell.gateway.otlp]` when the metrics table omits `endpoint`.
+Set `enabled = true` in `[openshell.gateway.otlp.metrics]` to export both gateway
+and supervisor metrics over OTLP. Metrics export is disabled by default. Both
+use the table's collector settings or inherit the shared endpoint, protocol,
+headers, and TLS settings from `[openshell.gateway.otlp]` when the metrics table
+omits `endpoint`.
 
 ```toml
 [openshell.gateway.otlp.metrics]
@@ -1118,10 +1119,9 @@ enabled = true
 # endpoint = "https://metrics-collector:4317" # optional override
 ```
 
-If you already enable gateway metrics over OTLP, this setting now also enables
-supervisor export. Make the collector reachable from the gateway and its
-supervisors. See [Supervisor Metrics](/observability/gateway-metrics#supervisor-metrics)
-for the egress metrics catalog.
+Make the collector reachable from the gateway and its supervisors. See
+[Supervisor Metrics](/observability/gateway-metrics#supervisor-metrics) for the
+egress metrics catalog.
 
 Metric export works with or without the Prometheus listener. Gateway metric
 names and labels are preserved. The OTLP export sends

@@ -1640,10 +1640,6 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for ResponseProgress<'_, C> {
     }
 }
 
-/// Upstream-only I/O adapter that cannot accidentally classify client errors.
-///
-/// Once a valid response status consumes the observation token, later stream
-/// failures are ignored and cannot overwrite the endpoint's first network result.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpstreamState {
     Open,
@@ -1686,6 +1682,10 @@ impl RequestSpanState {
     }
 }
 
+/// Upstream-only I/O adapter that cannot accidentally classify client errors.
+///
+/// Once a valid response status consumes the observation token, later stream
+/// failures are ignored and cannot overwrite the endpoint's first network result.
 struct ObservedUpstream<'a, U> {
     upstream: &'a mut U,
     observer: Option<&'a EndpointObserver>,
