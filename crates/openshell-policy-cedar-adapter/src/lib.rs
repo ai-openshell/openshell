@@ -95,9 +95,6 @@ pub fn analyze_engine_provider_transports<S: BuildHasher>(
     let mut requires_transport_support = false;
 
     for (port, cedar_entries) in &cedar_by_port {
-        if *port == 443 {
-            requires_transport_support = true;
-        }
         let mut inspected_providers: Vec<(&str, usize, &NetworkEndpoint, AllowedTransports)> =
             Vec::new();
         for &(rule_name, endpoint_index, endpoint) in &providers {
@@ -122,8 +119,8 @@ pub fn analyze_engine_provider_transports<S: BuildHasher>(
                 u32::from(*port),
             ) {
                 Ok(Some(transports)) => {
-                    if endpoint.transport != openshell_core::proto::NetworkTransport::Unspecified as i32
-                        || transports == AllowedTransports::Tls
+                    if endpoint.transport
+                        != openshell_core::proto::NetworkTransport::Unspecified as i32
                     {
                         requires_transport_support = true;
                     }
@@ -280,7 +277,18 @@ when { context.method == "GET" };
 "#;
         let analysis = analyze_provider_transports(cedar_443, &HashMap::new()).unwrap();
         assert!(analysis.conflicts.is_empty());
-        assert!(analysis.requires_transport_support);
+        assert!(!analysis.requires_transport_support);
+
+        let explicit_tls = NetworkEndpoint {
+            host: "api.example.com".to_string(),
+            port: 443,
+            transport: NetworkTransport::Tls as i32,
+            ..Default::default()
+        };
+        let explicit_analysis =
+            analyze_provider_transports(cedar_443, &provider_rules(vec![explicit_tls])).unwrap();
+        assert!(explicit_analysis.conflicts.is_empty());
+        assert!(explicit_analysis.requires_transport_support);
 
         let partial_plaintext = NetworkEndpoint {
             host: "api.example.com".to_string(),

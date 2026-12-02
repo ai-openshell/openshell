@@ -13694,7 +13694,9 @@ mod tests {
 
         let state = test_server_state().await;
         for (port, explicit, requires_support) in [
-            (443, NetworkTransport::Unspecified as i32, true),
+            (443, NetworkTransport::Unspecified as i32, false),
+            (443, NetworkTransport::Tls as i32, true),
+            (8443, NetworkTransport::Tls as i32, true),
             (8443, NetworkTransport::Plaintext as i32, true),
             (8443, NetworkTransport::Unspecified as i32, false),
         ] {
@@ -13755,6 +13757,7 @@ mod tests {
         endpoint.protocol = "rest".to_string();
         endpoint.access = openshell_core::proto::NetworkAccessPreset::Full as i32;
         endpoint.port = 443;
+        endpoint.transport = openshell_core::proto::NetworkTransport::Tls as i32;
         let snapshot = SandboxConfigSnapshot {
             policy: Some(policy),
             configuration_admitted: false,
@@ -13808,9 +13811,15 @@ mod tests {
     #[cfg(feature = "experimental")]
     #[test]
     fn cedar_endpoint_transport_detection_uses_derived_inspection() {
-        for (port, credentialed, requires_support) in
-            [(443, false, true), (8443, true, true), (8443, false, false)]
-        {
+        use openshell_core::proto::NetworkTransport;
+
+        for (port, credentialed, explicit_transport, requires_support) in [
+            (443, false, NetworkTransport::Unspecified as i32, false),
+            (8443, true, NetworkTransport::Unspecified as i32, false),
+            (8443, true, NetworkTransport::Tls as i32, true),
+            (443, true, NetworkTransport::Plaintext as i32, true),
+            (8443, false, NetworkTransport::Unspecified as i32, false),
+        ] {
             let mut policy = ProtoSandboxPolicy {
                 cedar_policy: Some(openshell_core::proto::CedarPolicy {
                     source: format!(
@@ -13832,6 +13841,7 @@ when {{ context.method == "GET" }};"#
                     .endpoints[0];
                 endpoint.port = port;
                 endpoint.provider_credentialed = true;
+                endpoint.transport = explicit_transport;
                 policy.provider_credential_rules = provider.network_policies;
             }
             assert_eq!(

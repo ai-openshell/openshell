@@ -2639,17 +2639,35 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
 
     #[tokio::test]
     async fn endpoint_transport_push_bootstrap_requires_a_capable_supervisor() {
-        let policy = openshell_policy::parse_sandbox_policy(
+        let sandbox_id = "sb-push-transports";
+
+        // Omitted transport on port 443 remains deliverable to older supervisors
+        // during gateway-first rolling upgrades.
+        let default_443 = openshell_policy::parse_sandbox_policy(
             "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: rest\n        access: full\n    binaries:\n      - path: /usr/bin/curl\n",
         )
         .unwrap();
-        let sandbox_id = "sb-push-transports";
-        let state = push_state_with_policy(sandbox_id, policy.clone()).await;
+        let state = push_state_with_policy(sandbox_id, default_443).await;
+        let legacy_default = accepted_bootstrap(
+            &state,
+            sandbox_id,
+            StreamFeatures::ApplyWithoutEndpointTransports,
+        )
+        .await;
+        assert!(legacy_default.configuration_admitted, "{legacy_default:?}");
+        assert!(legacy_default.policy.is_some());
+
+        // Explicit transport requires POLICY_ENDPOINT_TRANSPORTS_V1.
+        let explicit_tls = openshell_policy::parse_sandbox_policy(
+            "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        transport: tls\n        protocol: rest\n        access: full\n    binaries:\n      - path: /usr/bin/curl\n",
+        )
+        .unwrap();
+        let state = push_state_with_policy(sandbox_id, explicit_tls.clone()).await;
         let capable = accepted_bootstrap(&state, sandbox_id, StreamFeatures::Apply).await;
         assert!(capable.configuration_admitted, "{capable:?}");
         assert!(capable.policy.is_some());
 
-        let state = push_state_with_policy(sandbox_id, policy).await;
+        let state = push_state_with_policy(sandbox_id, explicit_tls).await;
         let incapable = accepted_bootstrap(
             &state,
             sandbox_id,

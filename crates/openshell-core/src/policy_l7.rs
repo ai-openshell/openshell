@@ -156,15 +156,17 @@ pub fn endpoint_allowed_transports(
     .flatten()
 }
 
-/// Whether `endpoint` requires a supervisor that enforces endpoint transport
-/// restrictions (either an explicit `transport` or a TLS-only default on any
-/// selected port).
+/// Whether `endpoint` requires a supervisor that advertises
+/// `POLICY_ENDPOINT_TRANSPORTS_V1`.
+///
+/// Only explicit `transport` values trigger capability gating so that
+/// gateway-first rolling upgrades (such as Helm/Docker deployments with
+/// long-lived sandboxes) do not fail-close existing sandboxes whose policies
+/// omit `transport`. Upgraded supervisors still enforce the TLS-by-default
+/// rule on port 443 and credentialed endpoints automatically.
 #[must_use]
 pub fn endpoint_requires_transport_enforcement(endpoint: &NetworkEndpoint) -> bool {
     endpoint.transport != NetworkTransport::Unspecified as i32
-        || selector_ports(endpoint).iter().any(|&port| {
-            endpoint_allowed_transports(endpoint, port) == Some(AllowedTransports::Tls)
-        })
 }
 
 pub fn network_enforcement_mode_from_str(value: &str) -> Option<NetworkEnforcementMode> {
@@ -382,7 +384,7 @@ mod transport_tests {
     }
 
     #[test]
-    fn transport_enforcement_requirement_tracks_defaults_and_explicit_lists() {
+    fn transport_enforcement_requirement_tracks_explicit_transport_only() {
         let mut endpoint = NetworkEndpoint {
             protocol: "rest".into(),
             port: 8443,
@@ -390,14 +392,20 @@ mod transport_tests {
         };
         assert!(!endpoint_requires_transport_enforcement(&endpoint));
 
+        // Omitted transport on port 443 or credentialed endpoints relies on
+        // supervisor defaults without fail-closing legacy supervisors during a
+        // gateway-first rolling upgrade.
         endpoint.port = 443;
-        assert!(endpoint_requires_transport_enforcement(&endpoint));
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
 
         endpoint.port = 8443;
         endpoint.provider_credentialed = true;
-        assert!(endpoint_requires_transport_enforcement(&endpoint));
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
 
         endpoint.provider_credentialed = false;
+        endpoint.transport = NetworkTransport::Tls as i32;
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
+
         endpoint.transport = NetworkTransport::Plaintext as i32;
         assert!(endpoint_requires_transport_enforcement(&endpoint));
     }
