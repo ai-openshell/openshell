@@ -93,3 +93,51 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+
+  - it: grants only create and delete on Secrets by default (no caller image-pull admission)
+    template: templates/role.yaml
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: adds get on Secrets when caller image-pull Secret admission is enabled
+    template: templates/role.yaml
+    set:
+      server.drivers.kubernetes.allowDriverConfig: true
+      server.drivers.kubernetes.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: withholds get on Secrets when caller driver config is disabled
+    template: templates/role.yaml
+    set:
+      server.drivers.kubernetes.allowDriverConfig: false
+      server.drivers.kubernetes.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]

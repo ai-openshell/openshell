@@ -145,6 +145,24 @@ tests:
             resources: ["secrets"]
             verbs: ["create", "delete"]
 
+  - it: never grants get on Secrets in managed mode even with caller image-pull Secrets enabled
+    set:
+      server.drivers.kubernetes.workspaceMode: managed
+      server.drivers.kubernetes.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
   - it: omits secrets rule entirely in shared mode
     set:
       server.drivers.kubernetes.workspaceMode: shared

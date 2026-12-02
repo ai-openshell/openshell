@@ -1044,7 +1044,10 @@ tests:
     asserts:
       - notMatchRegex:
           path: data["gateway.toml"]
-          pattern: 'image_pull_secrets\s*='
+          # Anchored to the start of a line so the opt-in flag
+          # `allow_driver_config_image_pull_secrets` is not a false match; this
+          # guards only the driver's sandbox `image_pull_secrets` list field.
+          pattern: '(?m)^\s*image_pull_secrets\s*='
 
   - it: renders allowed pod annotations and labels for the Kubernetes driver
     template: templates/gateway-config.yaml
