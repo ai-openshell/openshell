@@ -3004,9 +3004,14 @@ async fn run_session_loop(
                             bootstrap_complete = true;
                         }
                         if let Some(supervisor_message::Payload::ServiceAdvertisement(report)) = &msg.payload {
-                            if let Some(lease) = app_lease.claim(report.lease_sequence)
-                                && !matches!(tokio::time::timeout(Duration::from_secs(2), crate::grpc::service_advertisement::accept_lease(state, owner_guard, report, lease)).await, Ok(Ok(()))) {
-                                debug!(sandbox_id, "service installation report rejected or unavailable");
+                            if let Some(lease) = app_lease.claim(report.lease_sequence) {
+                                match tokio::time::timeout(Duration::from_secs(2), crate::grpc::service_advertisement::accept_lease(state, owner_guard, report, lease)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => debug!(sandbox_id, sequence = report.lease_sequence, %error, "service installation report rejected"),
+                                    Err(_) => debug!(sandbox_id, sequence = report.lease_sequence, "service installation report acceptance timed out"),
+                                }
+                            } else {
+                                debug!(sandbox_id, sequence = report.lease_sequence, "service installation report lease is stale or already claimed");
                             }
                             continue;
                         }
@@ -3041,9 +3046,22 @@ async fn run_session_loop(
                 }
             }
             _ = app_timer.tick(), if session.advertises_services => {
-                let Ok(Ok(Some(authority))) = tokio::time::timeout(Duration::from_secs(2),
-                    crate::grpc::service_advertisement::prepare_lease(state, owner_guard)).await
-                    else { continue; };
+                let authority = match tokio::time::timeout(Duration::from_secs(2),
+                    crate::grpc::service_advertisement::prepare_lease(state, owner_guard)).await {
+                    Ok(Ok(Some(authority))) => authority,
+                    Ok(Ok(None)) => {
+                        debug!(sandbox_id, "service installation lease authority unavailable");
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        debug!(sandbox_id, %error, "service installation lease preparation failed");
+                        continue;
+                    }
+                    Err(_) => {
+                        debug!(sandbox_id, "service installation lease preparation timed out");
+                        continue;
+                    }
+                };
                 let Some(lease) = app_lease.issue(authority) else { break; };
                 let message = GatewayMessage { payload: Some(gateway_message::Payload::ServiceRouteLease(lease)) };
                 if tx.try_send(message).is_err() { break; }

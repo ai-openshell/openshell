@@ -2508,10 +2508,19 @@ sandbox connection. [Expose long-running services](/how-it-works/sandboxes/overv
 enabled = true
 port = 9443
 base_url = "https://services.example.com"
+max_connections = 1024
+max_connections_per_sandbox = 64
 
 [openshell.drivers.kubernetes.sandbox_runtime.app_listener]
 tls_secret_name = "openshell-app-tls"
 ```
+
+`max_connections` bounds concurrent accepted TLS connections per supervisor
+listener and defaults to 1024. `max_connections_per_sandbox` bounds connections
+and concurrent backend relays for each sandbox and defaults to 64. Both must be
+positive, and the per-sandbox budget cannot exceed the listener budget. Size
+these budgets with CPU, memory, and socket capacity when increasing shared
+supervisor load. The Helm chart and Kubernetes driver pass them to supervisors.
 
 `base_url = "https://<domain>"` replaces `domain`. Remove the old key when
 updating an existing app-listener configuration.

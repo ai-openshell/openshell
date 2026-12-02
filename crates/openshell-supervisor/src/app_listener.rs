@@ -35,7 +35,9 @@ use tokio_rustls::TlsAcceptor;
 const FRESHNESS: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_INSTANCE_CONNECTIONS: usize = 64;
+#[cfg(test)]
+const MAX_INSTANCE_CONNECTIONS: usize =
+    openshell_core::app_listener::DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX;
 const MAX_HTTP2_STREAMS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,22 @@ pub struct Config {
     domain: String,
     certificate: PathBuf,
     key: PathBuf,
+    limits: ConnectionLimits,
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionLimits {
+    total: usize,
+    per_sandbox: usize,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            total: openshell_core::app_listener::DEFAULT_APP_MAX_CONNECTIONS,
+            per_sandbox: openshell_core::app_listener::DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX,
+        }
+    }
 }
 
 impl Config {
@@ -110,10 +128,25 @@ impl Config {
             ));
         };
         let address: SocketAddr = address.parse().into_diagnostic()?;
+        let limit = |name: &str, default: usize| -> Result<usize> {
+            read(name).map_or(Ok(default), |value| {
+                value
+                    .parse()
+                    .map_err(|_| miette::miette!("{name} must be a positive integer"))
+            })
+        };
         let listener = openshell_core::app_listener::AppListenerConfig {
             enabled: true,
             port: address.port(),
             base_url: Some(base_url),
+            max_connections: limit(
+                "OPENSHELL_APP_MAX_CONNECTIONS",
+                ConnectionLimits::default().total,
+            )?,
+            max_connections_per_sandbox: limit(
+                "OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX",
+                ConnectionLimits::default().per_sandbox,
+            )?,
         };
         listener
             .validate()
@@ -124,6 +157,10 @@ impl Config {
             domain,
             certificate: certificate.into(),
             key: key.into(),
+            limits: ConnectionLimits {
+                total: listener.max_connections,
+                per_sandbox: listener.max_connections_per_sandbox,
+            },
         }))
     }
 
@@ -146,6 +183,7 @@ impl Config {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(tls)),
             domain: self.domain,
+            limits: self.limits,
         })
     }
 }
@@ -504,6 +542,7 @@ pub struct BoundListener {
     listener: tokio::net::TcpListener,
     acceptor: TlsAcceptor,
     domain: String,
+    limits: ConnectionLimits,
 }
 
 /// Host-level dispatcher. It never shares a sandbox connector or policy
@@ -512,6 +551,7 @@ pub struct BoundListener {
 pub struct Router {
     domain: String,
     requires_authority: bool,
+    limits: ConnectionLimits,
     registrations: Arc<Mutex<BTreeMap<String, mpsc::Sender<Accepted>>>>,
 }
 
@@ -660,6 +700,7 @@ pub struct InstanceListener {
     pub(crate) routes: Routes,
     receiver: mpsc::Receiver<Accepted>,
     domain: String,
+    limits: ConnectionLimits,
 }
 
 pub struct Handle {
@@ -685,7 +726,7 @@ impl Router {
                 "app listener requires a canonical sandbox name"
             ));
         }
-        let (sender, receiver) = mpsc::channel(16);
+        let (sender, receiver) = mpsc::channel(self.limits.per_sandbox);
         let registration = Arc::new(Registration {
             router: self.clone(),
             sandbox: sandbox.to_string(),
@@ -701,6 +742,7 @@ impl Router {
             },
             receiver,
             domain: self.domain.clone(),
+            limits: self.limits,
         })
     }
 }
@@ -710,11 +752,12 @@ impl BoundListener {
     pub fn start(self) -> HostHandle {
         let router = Router {
             domain: self.domain.clone(),
+            limits: self.limits,
             ..Default::default()
         };
         let dispatch = router.clone();
         let task = tokio::spawn(async move {
-            let permits = Arc::new(Semaphore::new(1024));
+            let permits = Arc::new(Semaphore::new(self.limits.total));
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
@@ -763,9 +806,9 @@ impl InstanceListener {
         let retained_routes = self.routes.clone();
         let task = tokio::spawn(async move {
             let routes = self.routes.clone();
-            let permits = Arc::new(Semaphore::new(MAX_INSTANCE_CONNECTIONS));
+            let permits = Arc::new(Semaphore::new(self.limits.per_sandbox));
             // Multiplexed requests share the previous per-instance relay budget.
-            let relays = Arc::new(Semaphore::new(MAX_INSTANCE_CONNECTIONS));
+            let relays = Arc::new(Semaphore::new(self.limits.per_sandbox));
             let mut connections = JoinSet::new();
             ocsf_emit!(
                 AppLifecycleBuilder::new(crate::ocsf_ctx())
@@ -1392,6 +1435,20 @@ mod tests {
             .unwrap();
         assert_eq!(configured.address.port(), 9443);
         assert_eq!(configured.domain, "services.example.com");
+        assert_eq!(configured.limits.total, 1024);
+        assert_eq!(configured.limits.per_sandbox, 64);
+        values.insert("OPENSHELL_APP_MAX_CONNECTIONS", "16384");
+        values.insert("OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX", "256");
+        let configured = Config::from_values(|name| values.get(name).map(ToString::to_string))
+            .unwrap()
+            .unwrap();
+        assert_eq!(configured.limits.total, 16384);
+        assert_eq!(configured.limits.per_sandbox, 256);
+        for invalid in ["0", "-1", "invalid", "20000"] {
+            values.insert("OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX", invalid);
+            assert!(Config::from_values(|name| values.get(name).map(ToString::to_string)).is_err());
+        }
+        values.insert("OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX", "256");
         values.remove("OPENSHELL_APP_TLS_KEY");
         assert!(Config::from_values(|name| values.get(name).map(ToString::to_string)).is_err());
         assert!(
@@ -1703,6 +1760,7 @@ mod tests {
             domain: "svc.openshell.internal".into(),
             certificate: cert_path,
             key: key_path,
+            limits: ConnectionLimits::default(),
         };
         let bound = config.bind().unwrap();
         let address = bound.listener.local_addr().unwrap();
