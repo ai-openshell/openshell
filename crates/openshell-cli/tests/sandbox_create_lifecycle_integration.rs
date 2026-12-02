@@ -122,6 +122,9 @@ struct SandboxState {
     providers: Arc<Mutex<Vec<Provider>>>,
     template_create_requests: Arc<Mutex<Vec<CreateSandboxTemplateRequest>>>,
     template_get_requests: Arc<Mutex<Vec<GetSandboxTemplateRequest>>>,
+    template_image_mounts: Arc<Mutex<Vec<openshell_core::proto::datamodel::v1::ImageMount>>>,
+    capability_requests: Arc<Mutex<Vec<openshell_core::proto::GetSandboxCapabilitiesRequest>>>,
+    supports_image_mounts: Arc<AtomicBool>,
     template_list_requests: Arc<Mutex<Vec<ListSandboxTemplatesRequest>>>,
     template_delete_requests: Arc<Mutex<Vec<DeleteSandboxTemplateRequest>>>,
 }
@@ -159,6 +162,26 @@ enum GetSandboxOutcome {
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    async fn get_sandbox_capabilities(
+        &self,
+        request: tonic::Request<openshell_core::proto::GetSandboxCapabilitiesRequest>,
+    ) -> Result<Response<openshell_core::proto::GetSandboxCapabilitiesResponse>, Status> {
+        self.state
+            .capability_requests
+            .lock()
+            .await
+            .push(request.into_inner());
+        Ok(Response::new(
+            openshell_core::proto::GetSandboxCapabilitiesResponse {
+                gateway_supports_image_mounts: true,
+                selected_driver_supports_image_mounts: self
+                    .state
+                    .supports_image_mounts
+                    .load(Ordering::SeqCst),
+            },
+        ))
+    }
+
     // The rejected-suspend test checks that this error preserves active forwards.
     async fn suspend_sandbox(
         &self,
@@ -420,7 +443,13 @@ impl OpenShell for TestOpenShell {
                         .to_string(),
                     deletion_time: None,
                 }),
-                spec: None,
+                spec: Some(openshell_core::proto::SandboxWorkloadTemplateSpec {
+                    workload: Some(openshell_core::proto::SandboxWorkloadConfig {
+                        image_mounts: self.state.template_image_mounts.lock().await.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
             }),
         }))
     }
@@ -1521,6 +1550,247 @@ fn test_config() -> run::SandboxCreateConfig<'static> {
     }
 }
 
+fn test_image_mount() -> openshell_core::proto::datamodel::v1::ImageMount {
+    openshell_core::proto::datamodel::v1::ImageMount {
+        image: format!("registry.example.com/tools/agent@sha256:{}", "d".repeat(64)),
+        target: "/opt/agent-tools".into(),
+    }
+}
+
+#[tokio::test]
+async fn sandbox_create_mount_only_uses_gateway_default_image() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .supports_image_mounts
+        .store(true, Ordering::SeqCst);
+    let tls = test_tls(&server);
+    let mounts = vec![test_image_mount()];
+
+    run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("mount-only"),
+            image_mounts: &mounts,
+            detach: true,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .expect("mount-only sandbox create should succeed");
+
+    let requests = create_requests(&server).await;
+    let template = requests[0]
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .expect("mount-only create must send an inline template");
+    assert!(
+        template.image.is_empty(),
+        "the gateway chooses its default image"
+    );
+    assert_eq!(template.image_mounts, mounts);
+    let capability_requests = server.openshell.state.capability_requests.lock().await;
+    assert_eq!(capability_requests.len(), 1);
+    assert_eq!(
+        selected_workspace(&capability_requests[0].workspace_scope),
+        Some("default")
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_rejects_mounts_when_selected_driver_lacks_support() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let mounts = vec![test_image_mount()];
+
+    let error = run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("unsupported-mount"),
+            image_mounts: &mounts,
+            detach: true,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .expect_err("unsupported driver must fail before create");
+
+    assert!(error.to_string().contains("selected compute driver"));
+    assert!(create_requests(&server).await.is_empty());
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .capability_requests
+            .lock()
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_from_mount_template_checks_stored_mounts() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .supports_image_mounts
+        .store(true, Ordering::SeqCst);
+    *server.openshell.state.template_image_mounts.lock().await = vec![test_image_mount()];
+    let tls = test_tls(&server);
+
+    run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("from-mounted-template"),
+            template: Some("mounted-template"),
+            detach: true,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .expect("saved-template create should preflight its stored mounts");
+
+    let requests = create_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].workload_template, "mounted-template");
+    assert!(requests[0].spec.as_ref().unwrap().template.is_none());
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .capability_requests
+            .lock()
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_from_mount_template_rejects_unsupported_driver() {
+    let server = run_server().await;
+    *server.openshell.state.template_image_mounts.lock().await = vec![test_image_mount()];
+    let tls = test_tls(&server);
+
+    let error = run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("from-unsupported-template"),
+            template: Some("mounted-template"),
+            detach: true,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .expect_err("saved-template mounts need selected-driver support");
+
+    assert!(error.to_string().contains("selected compute driver"));
+    assert!(create_requests(&server).await.is_empty());
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .capability_requests
+            .lock()
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sandbox_template_create_preflights_and_persists_mounts() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .supports_image_mounts
+        .store(true, Ordering::SeqCst);
+    let tls = test_tls(&server);
+    let mounts = vec![test_image_mount()];
+
+    run::sandbox_template_create(
+        &server.endpoint,
+        "mounted-template",
+        None,
+        &mounts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        "json",
+        "team-a",
+        &tls,
+        true,
+    )
+    .await
+    .expect("mount-bearing template create should succeed");
+
+    let requests = template_create_requests(&server).await;
+    let workload = requests[0]
+        .template
+        .as_ref()
+        .and_then(|template| template.spec.as_ref())
+        .and_then(|spec| spec.workload.as_ref())
+        .expect("template workload must be present");
+    assert_eq!(workload.image_mounts, mounts);
+    let capability_requests = server.openshell.state.capability_requests.lock().await;
+    assert_eq!(capability_requests.len(), 1);
+    assert_eq!(
+        selected_workspace(&capability_requests[0].workspace_scope),
+        Some("team-a")
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_rejects_template_mount_overrides_for_non_cli_callers() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let mounts = vec![test_image_mount()];
+
+    let error = run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            template: Some("saved-template"),
+            image_mounts: &mounts,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .expect_err("saved templates do not accept mount overrides");
+
+    assert!(
+        error
+            .to_string()
+            .contains("mounts belong to the saved workload template")
+    );
+    assert!(create_requests(&server).await.is_empty());
+}
+
 #[tokio::test]
 async fn sandbox_stop_accepts_terminal_results_without_waiting_for_stopped() {
     let server = run_server().await;
@@ -2135,6 +2405,7 @@ async fn sandbox_template_create_sends_non_default_workspace_in_scope_and_metada
                 &server.endpoint,
                 "gpu-kata",
                 Some("registry.example.com/agent:latest"),
+                &[],
                 Some("2"),
                 Some("4Gi"),
                 Some(GpuResourceRequirements { count: Some(1) }),
@@ -2270,6 +2541,7 @@ async fn sandbox_template_create_allows_omitted_image() {
                 &server.endpoint,
                 "base",
                 None,
+                &[],
                 None,
                 None,
                 None,

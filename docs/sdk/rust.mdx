@@ -69,7 +69,7 @@ workspace.
 use std::time::Duration;
 
 use openshell_sdk::{
-    ClientConfig, DeleteOptions, ExecOptions, OpenShellClient, SandboxSpec,
+    ClientConfig, DeleteOptions, ExecOptions, ImageMount, OpenShellClient, SandboxSpec,
 };
 
 #[tokio::main]
@@ -86,6 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "registry.example.com/team/python-agent:1.0"
                     .to_string(),
             ),
+            image_mounts: vec![ImageMount {
+                image: "registry.example.com/team/tools@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                target: "/opt/tools".to_string(),
+            }],
             ..Default::default()
         })
         .await?;
@@ -121,6 +125,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Use `raw_grpc_fresh()` for RPCs that the curated API does not yet wrap. The raw
 client returns generated protobuf types and requires callers to assemble full
 requests.
+
+Image mounts require a gateway and selected compute driver that support the
+feature. The curated SDK checks `GetSandboxCapabilities` with workspace
+`sandbox:read` permission before creating a sandbox or a mount-bearing template.
+It rejects an older gateway that returns `UNIMPLEMENTED` and a driver that
+reports no support. Upgrade every gateway instance before using image mounts,
+because the capability check and create request can reach different instances.
+
+Raw and third-party clients that send image mounts must call
+`GetSandboxCapabilities` for the target workspace first and reject an
+`UNIMPLEMENTED` response or either false support field. The gateway still
+enforces the selected driver's negotiated capability during create; unknown
+protobuf fields do not provide a compatibility guarantee.
 
 ## Next Steps
 
