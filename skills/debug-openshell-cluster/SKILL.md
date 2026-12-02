@@ -2068,7 +2068,6 @@ credential, and PostgreSQL role mapping; do not suggest CLI login, node identity
 or a password fallback. Sandbox ServiceAccounts must not carry gateway database
 federation. See the published gateway configuration documentation for setup.
 
-
 For application route renewal failures, `service installation lease preparation timed out`
 means no renewal challenge was issued. Check Kubernetes API flow-control queues
 as well as database latency. Endpoint resolution uses a metadata watch for a
