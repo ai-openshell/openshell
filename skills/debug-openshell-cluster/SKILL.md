@@ -2067,3 +2067,18 @@ fails or stalls. Check Entra egress, the federated
 credential, and PostgreSQL role mapping; do not suggest CLI login, node identity,
 or a password fallback. Sandbox ServiceAccounts must not carry gateway database
 federation. See the published gateway configuration documentation for setup.
+
+
+For application route renewal failures, `service installation lease preparation timed out`
+means no renewal challenge was issued. Check Kubernetes API flow-control queues
+as well as database latency. Endpoint resolution uses a metadata watch for a
+Sandbox locator, then a fresh GET with UID, labels, and deletion checks. Watch
+errors and incomplete relists make lookup unavailable. Do not extend expiry at
+read time to repair an overloaded lookup path.
+
+Size supervisor app-listener connection budgets using
+`supervisor.app_listener.max_connections` (default 1024) and
+`max_connections_per_sandbox` (default 64). The Kubernetes driver and Helm chart
+pass both budgets to supervisors. Keep the per-sandbox budget positive and at
+most the listener-wide budget, and provide CPU, memory, and socket capacity for
+higher budgets.

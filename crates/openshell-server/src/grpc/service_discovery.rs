@@ -41,6 +41,7 @@ pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, St
 // them indefinitely by varying subjects or workspace names.
 const MAX_UNARY: usize = 16;
 const MAX_COLLECTIONS: usize = 4;
+const RECORD_CONCURRENCY: usize = 4;
 const MAX_CACHED_WORKSPACES: usize = 16;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
@@ -443,6 +444,8 @@ async fn selected_snapshot(
     selection: &Selection,
     admitted_workspaces: &[String],
 ) -> Result<ServiceRouteSnapshot, Status> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
     tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
         authorize_selection(state, principal, selection).await?;
         let before = selection_workspaces(state, selection).await?;
@@ -454,8 +457,10 @@ async fn selected_snapshot(
         let names = before.clone();
         let mut result = ServiceRouteSnapshot::default();
         let mut bytes = 0usize;
-        for name in names {
-            let part = cached_snapshot(state, &name).await?;
+        let mut parts = futures::stream::iter(names)
+            .map(|name| async move { cached_snapshot(state, &name).await })
+            .buffered(MAX_COLLECTIONS);
+        while let Some(part) = parts.try_next().await? {
             bytes = bytes.saturating_add(part.encoded_len());
             if bytes > MAX_BYTES - 128 || result.routes.len() + part.routes.len() > MAX_ROUTES {
                 return Err(Status::resource_exhausted(
@@ -692,25 +697,31 @@ async fn validate_installations(
     inputs: &DiscoveryConfigInputs,
     before: Vec<ObjectRecord>,
 ) -> Result<Vec<ValidatedInstallation>, Status> {
-    let mut validated = Vec::new();
-    for object in before {
-        let installation: Installation = serde_json::from_slice(&object.payload)
-            .map_err(|_| Status::internal("invalid service installation record"))?;
-        let Some((sandbox, routes)) = validated_routes(state, &installation, Some(inputs)).await?
-        else {
-            continue;
-        };
-        if sandbox.object_workspace() != workspace {
-            return Err(Status::internal("installation workspace mismatch"));
-        }
-        validated.push(ValidatedInstallation {
-            id: object.id,
-            installation,
-            sandbox,
-            routes,
-        });
-    }
-    Ok(validated)
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    futures::stream::iter(before)
+        .map(|object| async move {
+            let installation: Installation = serde_json::from_slice(&object.payload)
+                .map_err(|_| Status::internal("invalid service installation record"))?;
+            let Some((sandbox, routes)) =
+                validated_routes(state, &installation, Some(inputs)).await?
+            else {
+                return Ok(None);
+            };
+            if sandbox.object_workspace() != workspace {
+                return Err(Status::internal("installation workspace mismatch"));
+            }
+            Ok(Some(ValidatedInstallation {
+                id: object.id,
+                installation,
+                sandbox,
+                routes,
+            }))
+        })
+        .buffer_unordered(RECORD_CONCURRENCY)
+        .try_filter_map(|item| async move { Ok(item) })
+        .try_collect()
+        .await
 }
 
 async fn publish_installations(
@@ -719,6 +730,8 @@ async fn publish_installations(
     inputs: &DiscoveryConfigInputs,
     validated: Vec<ValidatedInstallation>,
 ) -> Result<ServiceRouteSnapshot, Status> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
     // Refresh receipts after expensive validation. Lease resource-version churn
     // is expected: compare serving identity, not a transaction-wide row version.
     let mut latest: std::collections::HashMap<_, _> = records(state, workspace)
@@ -726,90 +739,112 @@ async fn publish_installations(
         .into_iter()
         .map(|r| (r.id.clone(), r))
         .collect();
+    let mut parts = futures::stream::iter(validated)
+        .map(|previous| {
+            let record = latest.remove(&previous.id);
+            publish_installation(state, workspace, inputs, previous, record)
+        })
+        .buffer_unordered(RECORD_CONCURRENCY);
     let mut routes = Vec::new();
-    for previous in validated {
-        let Some(record) = latest.remove(&previous.id) else {
-            continue;
-        };
-        let installation: Installation = serde_json::from_slice(&record.payload)
-            .map_err(|_| Status::internal("invalid service installation record"))?;
-        if !previous.installation.same_identity(&installation)
-            || installation.sequence < previous.installation.sequence
-            || (installation.sequence == previous.installation.sequence
-                && installation.expires_at_ms != previous.installation.expires_at_ms)
-        {
-            continue;
+    while let Some(part) = parts.try_next().await? {
+        if routes.len() + part.len() > MAX_ROUTES {
+            return Err(Status::resource_exhausted(
+                "too many discovered service routes",
+            ));
         }
-        let Some(sandbox) = current_sandbox(state, &installation).await? else {
-            continue;
-        };
-        let installed_routes = if installation.sequence != previous.installation.sequence
-            || sandbox.metadata != previous.sandbox.metadata
-        {
-            // A renewed lease is reused only after checking its configuration
-            // and live authority too. Never manufacture a new expiry at read time.
-            let Some((_, routes)) = validated_routes(state, &installation, Some(inputs)).await?
-            else {
-                continue;
-            };
-            routes
-        } else {
-            previous.routes
-        };
-        for (bytes, route) in installation.routes.iter().zip(installed_routes) {
-            let hostname = if route.application_hostname.is_empty() {
-                // Legacy reports can only be current against legacy configuration.
-                state
-                    .config
-                    .supervisor_app_listener
-                    .service_hostname(
-                        workspace,
-                        sandbox.object_name(),
-                        &route.name,
-                        state.config.service_routing_discriminator(),
-                    )
-                    .ok_or_else(|| {
-                        Status::failed_precondition("application listener hostname unavailable")
-                    })?
-            } else {
-                route.application_hostname.clone()
-            };
-            let label = hostname
-                .strip_suffix(&format!(".{}", installation.service_domain))
-                .ok_or_else(|| Status::internal("installed hostname domain mismatch"))?;
-            if !openshell_core::app_listener::valid_dns_label(label) {
-                return Err(Status::failed_precondition(
-                    "service hostname exceeds DNS label limit",
-                ));
-            }
-            let version = installation_version(&installation, bytes)?;
-            routes.push(DiscoveredServiceRoute {
-                workspace: workspace.to_string(),
-                sandbox: sandbox.object_name().to_string(),
-                name: route.name,
-                hostname,
-                endpoint: Some(ServiceRouteEndpoint {
-                    host: installation.host.clone(),
-                    port: installation.port,
-                }),
-                installation_version: version,
-                declaration_revision: route.resource_version,
-                expires_at: Some(
-                    openshell_core::time::timestamp_from_millis(installation.expires_at_ms)
-                        .map_err(|_| Status::internal("invalid installation expiry"))?,
-                ),
-            });
-            if routes.len() > MAX_ROUTES {
-                return Err(Status::resource_exhausted(
-                    "too many discovered service routes",
-                ));
-            }
-        }
+        routes.extend(part);
     }
     // Shared catalog, global settings and bulk declarations are collection-local.
     // Changes invalidate the view; normal serving-lease renewal does not.
     inputs.ensure_current(state).await?;
     finish_snapshot(routes)
+}
+
+async fn publish_installation(
+    state: &ServerState,
+    workspace: &str,
+    inputs: &DiscoveryConfigInputs,
+    previous: ValidatedInstallation,
+    record: Option<ObjectRecord>,
+) -> Result<Vec<DiscoveredServiceRoute>, Status> {
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    let installation: Installation = serde_json::from_slice(&record.payload)
+        .map_err(|_| Status::internal("invalid service installation record"))?;
+    if !previous.installation.same_identity(&installation)
+        || installation.sequence < previous.installation.sequence
+        || (installation.sequence == previous.installation.sequence
+            && installation.expires_at_ms != previous.installation.expires_at_ms)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(sandbox) = current_sandbox(state, &installation).await? else {
+        return Ok(Vec::new());
+    };
+    let installed_routes = if installation.sequence != previous.installation.sequence
+        || sandbox.metadata != previous.sandbox.metadata
+    {
+        // A renewed lease is reused only after checking its configuration
+        // and live authority too. Never manufacture a new expiry at read time.
+        let Some((_, routes)) = validated_routes(state, &installation, Some(inputs)).await? else {
+            return Ok(Vec::new());
+        };
+        routes
+    } else {
+        previous.routes
+    };
+    let mut routes = Vec::new();
+    for (bytes, route) in installation.routes.iter().zip(installed_routes) {
+        let hostname = if route.application_hostname.is_empty() {
+            // Legacy reports can only be current against legacy configuration.
+            state
+                .config
+                .supervisor_app_listener
+                .service_hostname(
+                    workspace,
+                    sandbox.object_name(),
+                    &route.name,
+                    state.config.service_routing_discriminator(),
+                )
+                .ok_or_else(|| {
+                    Status::failed_precondition("application listener hostname unavailable")
+                })?
+        } else {
+            route.application_hostname.clone()
+        };
+        let label = hostname
+            .strip_suffix(&format!(".{}", installation.service_domain))
+            .ok_or_else(|| Status::internal("installed hostname domain mismatch"))?;
+        if !openshell_core::app_listener::valid_dns_label(label) {
+            return Err(Status::failed_precondition(
+                "service hostname exceeds DNS label limit",
+            ));
+        }
+        let version = installation_version(&installation, bytes)?;
+        routes.push(DiscoveredServiceRoute {
+            workspace: workspace.to_string(),
+            sandbox: sandbox.object_name().to_string(),
+            name: route.name,
+            hostname,
+            endpoint: Some(ServiceRouteEndpoint {
+                host: installation.host.clone(),
+                port: installation.port,
+            }),
+            installation_version: version,
+            declaration_revision: route.resource_version,
+            expires_at: Some(
+                openshell_core::time::timestamp_from_millis(installation.expires_at_ms)
+                    .map_err(|_| Status::internal("invalid installation expiry"))?,
+            ),
+        });
+        if routes.len() > MAX_ROUTES {
+            return Err(Status::resource_exhausted(
+                "too many discovered service routes",
+            ));
+        }
+    }
+    Ok(routes)
 }
 
 fn route_is_live(route: &DiscoveredServiceRoute) -> bool {

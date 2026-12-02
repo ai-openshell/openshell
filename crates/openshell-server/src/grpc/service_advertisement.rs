@@ -230,6 +230,7 @@ pub async fn prepare_lease(
     state: &ServerState,
     owner: &OwnerGuard,
 ) -> Result<Option<LeaseAuthority>, Status> {
+    let started = std::time::Instant::now();
     let Some(sandbox) = state
         .store
         .get_message::<Sandbox>(&owner.sandbox_id)
@@ -261,16 +262,17 @@ pub async fn prepare_lease(
     if !state.config.supervisor_app_listener.enabled {
         return Ok(None);
     }
-    Ok(current_endpoint(state, &sandbox, owner)
-        .await?
-        .map(|endpoint| LeaseAuthority {
-            sandbox_id: owner.sandbox_id.clone(),
-            session_id: owner.session_id.clone(),
-            supervisor_instance_id: owner.supervisor_instance_id.clone(),
-            connection_epoch: owner.connection_epoch,
-            auth_epoch: owner.auth_epoch,
-            endpoint,
-        }))
+    tracing::debug!(sandbox_id = %owner.sandbox_id, elapsed_ms = started.elapsed().as_millis(), "service installation lease resolving endpoint");
+    let endpoint = current_endpoint(state, &sandbox, owner).await?;
+    tracing::debug!(sandbox_id = %owner.sandbox_id, elapsed_ms = started.elapsed().as_millis(), available = endpoint.is_some(), "service installation lease endpoint resolved");
+    Ok(endpoint.map(|endpoint| LeaseAuthority {
+        sandbox_id: owner.sandbox_id.clone(),
+        session_id: owner.session_id.clone(),
+        supervisor_instance_id: owner.supervisor_instance_id.clone(),
+        connection_epoch: owner.connection_epoch,
+        auth_epoch: owner.auth_epoch,
+        endpoint,
+    }))
 }
 
 pub async fn accept_lease(
@@ -1240,6 +1242,7 @@ pub(super) mod test_support {
             base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
+            ..Default::default()
         };
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.name = gateway.into();

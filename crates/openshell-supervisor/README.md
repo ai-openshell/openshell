@@ -312,6 +312,13 @@ instance's configuration from process environment. TLS configuration uses
 `openshell-crypto`; certificates are read at process startup. Restart the
 supervisor to reload application certificates.
 
+`OPENSHELL_APP_MAX_CONNECTIONS` bounds accepted connections for the process
+listener (default 1024). `OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX` bounds each
+sandbox's connections and backend relays (default 64). Both must be positive,
+and the per-sandbox limit cannot exceed the process limit. The gateway's
+`supervisor.app_listener` configuration and Kubernetes Helm templates propagate
+these budgets; increase supervisor resources before raising them.
+
 This path uses application or trusted-edge authentication independently from
 gateway authentication. It validates Host against SNI, preserves public
 Host/Origin and application cookies, strips gateway/edge identity material, and
