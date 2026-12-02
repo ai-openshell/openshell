@@ -16,7 +16,10 @@
     group: "{{ openshell_gateway_user }}"
     mode: "0700"
 
+# The VM driver and other drivers that run no container engine have no images
+# to load.
 - name: Load candidate runtime images
+  when: openshell_packaged_gateway_driver is not defined
   ansible.builtin.include_role:
     name: openshell_gateway
     tasks_from: "{{ openshell_gateway_driver }}.yaml"
