@@ -514,10 +514,22 @@ repository (`ai-openshell/desktop`).
 Sandbox updates do not require a gateway setting. For mixed-version deployments,
 follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
 Image-update clients must call the separate `SandboxUpdates` service on the
-existing gateway listener, not add a method to the baseline `OpenShell` service or inspect new
-public `SandboxStatus` image fields. Resume a pending operation with
-`SandboxUpdates.UpdateSandbox`, the current resource version, and no selected
-fields, following the documented request-ID semantics.
+existing gateway listener, not add a method to the baseline `OpenShell` service
+or inspect new public `SandboxStatus` image fields. Resume a pending operation
+with `SandboxUpdates.UpdateSandbox`, the current resource version, and no
+selected fields, following the documented request-ID semantics.
+
+For Kubernetes OCI image mounts, run
+`mise run e2e:kubernetes:image-mounts`. The task applies
+`deploy/helm/openshell/ci/values-image-mounts-e2e.yaml`, disables caller driver
+configuration, and approves the pinned Alpine 3.22 fixture plus one isolated
+`registry.k8s.io/pause` digest used to verify missing-image pull failures. The
+suite reads the rendered gateway TOML from the deployed ConfigMap before it
+creates sandboxes, then checks the advertised capability, CLI, Rust SDK, saved
+templates, admission boundaries, stop/start and primary-image replacement, and
+the mounted filesystem's read-only behavior. It runs in both Agent Sandbox
+API-version lanes; the cluster's Kubernetes/runtime support for image volumes
+must be enabled.
 
 
 For the opt-in application listener, build/import matching branch images and run

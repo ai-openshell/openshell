@@ -1524,6 +1524,7 @@ impl KubernetesComputeDriver {
                 "openshell/kubernetes",
                 openshell_core::VERSION,
                 [
+                    openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS.to_string(),
                     openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
                         .to_string(),
                 ],
