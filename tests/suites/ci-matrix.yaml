@@ -41,6 +41,8 @@ installers:
   k3s-credentials-vault:      {}
   k3s-external-driver:        { kubernetes_driver: true }
   k3s-ha:                     {}
+  k3s-image-mounts:           {}
+  k3s-image-mounts-v1alpha1:  {}
   k3s-middleware-http-hooks:  {}
   k3s-shared-supervisor:      {}
   k3s-shared-supervisor-ha:   {}
@@ -74,6 +76,7 @@ suites:
   drivers/kubernetes/app-listener:    { family: drivers/kubernetes, package: app-listener, test_threads: 1, test_timeout: 420 }
   drivers/kubernetes/app-listener-disabled: { family: drivers/kubernetes, package: app-listener-disabled, test_timeout: 300 }
   drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
+  drivers/kubernetes/image-mounts:    { family: drivers/kubernetes, package: image-mounts, test_threads: 1, test_timeout: 600 }
   drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime, test_timeout: 300 }
   drivers/kubernetes/shared-supervisor: { family: drivers/kubernetes, package: shared-supervisor, test_timeout: 300 }
   drivers/kubernetes/spire:           { family: drivers/kubernetes, package: spire, test_timeout: 300 }
@@ -123,6 +126,8 @@ rows:
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
+  - { suite: drivers/kubernetes/image-mounts,    environment: ubuntu-k3s,                                  installer: k3s-image-mounts }
+  - { suite: drivers/kubernetes/image-mounts,    environment: ubuntu-k3s,                                  installer: k3s-image-mounts-v1alpha1 }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener }
   - { suite: drivers/kubernetes/app-listener-disabled, environment: ubuntu-k3s,                            installer: k3s-app-listener-disabled }
   - { suite: features/service-exposure,          environment: ubuntu-k3s,                                  installer: k3s-app-listener-disabled }
