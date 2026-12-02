@@ -14,10 +14,10 @@ use openshell_core::proto::sandbox_updates_server::{SandboxUpdates, SandboxUpdat
 use openshell_core::replica_routing;
 use openshell_core::rpc_error::{ErrorDetails, StatusExt};
 use openshell_sdk::{
-    AuthConfig, ClientConfig, CreateRetryOptions, ExecOptions, ListOptions, OpenShellClient,
-    Refresh, RefreshError, RefreshedToken, SandboxPhase, SandboxSpec, SandboxTemplateCreateSpec,
-    SandboxTemplateListOptions, ServiceAuthorizationMode, ServiceExposure,
-    ServiceStatus as SdkServiceStatus, WatchEvent, WatchOptions,
+    AuthConfig, ClientConfig, CreateRetryOptions, ExecOptions, ImageMount, ListOptions,
+    OpenShellClient, Refresh, RefreshError, RefreshedToken, SandboxPhase, SandboxSpec,
+    SandboxTemplateCreateSpec, SandboxTemplateListOptions, ServiceAuthorizationMode,
+    ServiceExposure, ServiceStatus as SdkServiceStatus, WatchEvent, WatchOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +61,10 @@ struct MockState {
     create_errors: Vec<Status>,
     last_template_create: Mutex<Option<proto::CreateSandboxTemplateRequest>>,
     last_template_get: Mutex<Option<proto::GetSandboxTemplateRequest>>,
+    template_image_mounts: Vec<proto::datamodel::v1::ImageMount>,
+    last_capability_request: Mutex<Option<proto::GetSandboxCapabilitiesRequest>>,
+    supports_image_mounts: bool,
+    capability_error: Option<Status>,
     last_template_list: Mutex<Option<proto::ListSandboxTemplatesRequest>>,
     last_template_delete: Mutex<Option<proto::DeleteSandboxTemplateRequest>>,
     last_delete_name: Mutex<Option<String>>,
@@ -369,6 +373,20 @@ impl OpenShell for TestOpenShell {
         }))
     }
 
+    async fn get_sandbox_capabilities(
+        &self,
+        request: tonic::Request<proto::GetSandboxCapabilitiesRequest>,
+    ) -> Result<Response<proto::GetSandboxCapabilitiesResponse>, Status> {
+        *self.state.last_capability_request.lock().await = Some(request.into_inner());
+        if let Some(status) = &self.state.capability_error {
+            return Err(status.clone());
+        }
+        Ok(Response::new(proto::GetSandboxCapabilitiesResponse {
+            gateway_supports_image_mounts: true,
+            selected_driver_supports_image_mounts: self.state.supports_image_mounts,
+        }))
+    }
+
     async fn update_provider_profiles(
         &self,
         _: tonic::Request<proto::UpdateProviderProfilesRequest>,
@@ -436,7 +454,14 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<proto::SandboxTemplateResponse>, Status> {
         let request = request.into_inner();
         let workspace = selected_workspace(&request.workspace_scope).unwrap_or_default();
-        let template = workload_template_proto(&request.name, workspace);
+        let mut template = workload_template_proto(&request.name, workspace);
+        if let Some(workload) = template
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.workload.as_mut())
+        {
+            workload.image_mounts = self.state.template_image_mounts.clone();
+        }
         *self.state.last_template_get.lock().await = Some(request);
         Ok(Response::new(proto::SandboxTemplateResponse {
             template: Some(template),
@@ -1440,6 +1465,270 @@ async fn create_sandbox_passes_spec_through() {
         observed_spec.template.as_ref().unwrap().image,
         "ghcr.io/foo:bar"
     );
+}
+
+fn image_mount() -> ImageMount {
+    ImageMount {
+        image: format!("registry.example.com/tools/agent@sha256:{}", "a".repeat(64)),
+        target: "/opt/agent-tools".into(),
+    }
+}
+
+#[tokio::test]
+async fn image_mount_create_preflights_default_workspace_and_carries_mount() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    client
+        .create_sandbox(SandboxSpec {
+            name: Some("mounted".into()),
+            image_mounts: vec![image_mount()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("default")
+    );
+    let create = state.last_create.lock().await.clone().unwrap();
+    let spec = create.spec.unwrap();
+    let template = spec.template.unwrap();
+    assert!(
+        template.image.is_empty(),
+        "mount-only create keeps the server default image"
+    );
+    assert_eq!(template.image_mounts[0].target, "/opt/agent-tools");
+    assert_eq!(state.create_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn default_image_mount_retry_preflights_before_create() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    client
+        .create_sandbox_with_retry(
+            SandboxSpec {
+                name: Some("mounted-retry".into()),
+                image_mounts: vec![image_mount()],
+                ..Default::default()
+            },
+            retry_options(),
+        )
+        .await
+        .unwrap();
+
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("default")
+    );
+    let create = state.last_create.lock().await.clone().unwrap();
+    assert_eq!(create.spec.unwrap().template.unwrap().image_mounts.len(), 1);
+}
+
+#[tokio::test]
+async fn workspace_image_mount_retry_preflights_and_preserves_workspace() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    client
+        .workspace("team-a")
+        .create_sandbox_with_retry(
+            SandboxSpec {
+                name: Some("mounted".into()),
+                image_mounts: vec![image_mount()],
+                ..Default::default()
+            },
+            retry_options(),
+        )
+        .await
+        .unwrap();
+
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("team-a")
+    );
+    let create = state.last_create.lock().await.clone().unwrap();
+    assert_eq!(selected_workspace(&create.workspace_scope), Some("team-a"));
+    assert_eq!(create.spec.unwrap().template.unwrap().image_mounts.len(), 1);
+}
+
+#[tokio::test]
+async fn saved_template_mounts_are_preflighted_for_workspace_retry() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        template_image_mounts: vec![proto::datamodel::v1::ImageMount {
+            image: image_mount().image,
+            target: "/opt/agent-tools".into(),
+        }],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    client
+        .workspace("team-b")
+        .create_sandbox_from_template_with_retry(
+            SandboxTemplateCreateSpec {
+                template_name: "mounted-template".into(),
+                ..Default::default()
+            },
+            retry_options(),
+        )
+        .await
+        .unwrap();
+
+    let template_get = state.last_template_get.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&template_get.workspace_scope),
+        Some("team-b")
+    );
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("team-b")
+    );
+    let create = state.last_create.lock().await.clone().unwrap();
+    assert_eq!(create.workload_template, "mounted-template");
+    assert_eq!(selected_workspace(&create.workspace_scope), Some("team-b"));
+}
+
+#[tokio::test]
+async fn default_saved_template_mount_retry_preflights_default_workspace() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        template_image_mounts: vec![proto::datamodel::v1::ImageMount {
+            image: image_mount().image,
+            target: "/opt/agent-tools".into(),
+        }],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    client
+        .create_sandbox_from_template_with_retry(
+            SandboxTemplateCreateSpec {
+                template_name: "mounted-template".into(),
+                ..Default::default()
+            },
+            retry_options(),
+        )
+        .await
+        .unwrap();
+
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("default")
+    );
+    let create = state.last_create.lock().await.clone().unwrap();
+    assert_eq!(create.workload_template, "mounted-template");
+}
+
+#[tokio::test]
+async fn saved_template_mount_create_fails_closed_when_gateway_lacks_capability() {
+    let state = Arc::new(MockState {
+        template_image_mounts: vec![proto::datamodel::v1::ImageMount {
+            image: image_mount().image,
+            target: "/opt/agent-tools".into(),
+        }],
+        capability_error: Some(Status::unimplemented("old gateway")),
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    let error = client
+        .create_sandbox_from_template(SandboxTemplateCreateSpec {
+            template_name: "mounted-template".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("upgrade every gateway instance"));
+    assert_eq!(state.create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn creating_template_with_mounts_preflights_and_persists_them() {
+    let state = Arc::new(MockState {
+        supports_image_mounts: true,
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let mut template = workload_template_proto("mounted-template", "default");
+    template
+        .spec
+        .as_mut()
+        .unwrap()
+        .workload
+        .as_mut()
+        .unwrap()
+        .image_mounts = vec![proto::datamodel::v1::ImageMount {
+        image: image_mount().image,
+        target: "/opt/agent-tools".into(),
+    }];
+
+    client.create_sandbox_template(template).await.unwrap();
+
+    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspace(&capability_request.workspace_scope),
+        Some("default")
+    );
+    let create = state.last_template_create.lock().await.clone().unwrap();
+    let mount = &create
+        .template
+        .unwrap()
+        .spec
+        .unwrap()
+        .workload
+        .unwrap()
+        .image_mounts[0];
+    assert_eq!(mount.target, "/opt/agent-tools");
+}
+
+#[tokio::test]
+async fn unsupported_or_old_gateway_blocks_image_mount_create_before_create_rpc() {
+    for state in [
+        MockState {
+            capability_error: Some(Status::unimplemented("old gateway")),
+            ..Default::default()
+        },
+        MockState::default(),
+    ] {
+        let state = Arc::new(state);
+        let endpoint = start_mock(state.clone()).await;
+        let client = connect(&endpoint).await;
+        let error = client
+            .create_sandbox(SandboxSpec {
+                image_mounts: vec![image_mount()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("image mount"));
+        assert_eq!(state.create_calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

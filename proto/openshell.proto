@@ -44,6 +44,17 @@ service OpenShell {
     };
   }
 
+  // Report the public image-mount capability for the selected compute driver.
+  // This deliberately excludes operator admission policy and digest approvals.
+  rpc GetSandboxCapabilities(GetSandboxCapabilitiesRequest)
+      returns (GetSandboxCapabilitiesResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:read"
+      workspace_role: "user"
+    };
+  }
+
   // Create a new sandbox.
   rpc CreateSandbox(CreateSandboxRequest) returns (SandboxResponse) {
     option (openshell.options.v1.authorization) = {
@@ -1116,6 +1127,17 @@ message GetGatewayInfoResponse {
 
   // Negotiated non-secret metadata for every initialized extension.
   repeated NegotiatedExtensionInfo extensions = 4;
+}
+
+// Query the feature support relevant to sandbox creation in one workspace.
+message GetSandboxCapabilitiesRequest {
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+}
+
+// Public sandbox feature support. Does not expose operator configuration.
+message GetSandboxCapabilitiesResponse {
+  bool gateway_supports_image_mounts = 1;
+  bool selected_driver_supports_image_mounts = 2;
 }
 
 enum ExtensionKind {

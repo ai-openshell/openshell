@@ -253,8 +253,9 @@ mod tests {
     // endpoint records omit it and continue to use HTTP/1.1.
     // First-class image mounts add ImageMount to public workload APIs and
     // durable Sandbox records. Existing rows decode an empty repeated field.
+    // Sandbox capability preflight adds one workspace-authorized public RPC.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "a77f4cdde9bd0e3ca2ec27206a3d1a644a7064cfcd753ae35fafe1d3c70c27ee";
+        "76bf1c3798a0bd68813305e6877e01d4df2d0be0e7eb0d3875e10768125af7c5";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -751,7 +752,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -761,7 +762,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -771,7 +772,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -822,7 +823,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (370, 32),
+                (372, 32),
                 (105, 23),
                 (89, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,

@@ -191,6 +191,9 @@ impl OpenShellClient {
 
     /// Create a new sandbox from a curated [`SandboxSpec`].
     pub async fn create_sandbox(&self, spec: SandboxSpec) -> Result<SandboxRef> {
+        if !spec.image_mounts.is_empty() {
+            self.require_image_mount_support("default").await?;
+        }
         let request = create_sandbox_request(spec);
         let response = self
             .unary(|mut grpc| {
@@ -206,6 +209,12 @@ impl OpenShellClient {
         &self,
         spec: SandboxTemplateCreateSpec,
     ) -> Result<SandboxRef> {
+        if self
+            .template_uses_image_mounts("default", &spec.template_name)
+            .await?
+        {
+            self.require_image_mount_support("default").await?;
+        }
         let request = create_sandbox_from_template_request(spec);
         let response = self
             .unary(|mut grpc| {
@@ -229,6 +238,9 @@ impl OpenShellClient {
         spec: SandboxSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        if !spec.image_mounts.is_empty() {
+            self.require_image_mount_support("default").await?;
+        }
         let request = create_sandbox_request(spec);
         self.create_with_retry(request, "default", options).await
     }
@@ -244,6 +256,12 @@ impl OpenShellClient {
         spec: SandboxTemplateCreateSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        if self
+            .template_uses_image_mounts("default", &spec.template_name)
+            .await?
+        {
+            self.require_image_mount_support("default").await?;
+        }
         let request = create_sandbox_from_template_request(spec);
         self.create_with_retry(request, "default", options).await
     }
@@ -253,6 +271,9 @@ impl OpenShellClient {
         &self,
         template: SandboxWorkloadTemplate,
     ) -> Result<SandboxWorkloadTemplate> {
+        if template_has_image_mounts(&template) {
+            self.require_image_mount_support("default").await?;
+        }
         let response = self
             .unary(|mut grpc| {
                 let request = proto::CreateSandboxTemplateRequest {
@@ -919,6 +940,53 @@ impl OpenShellClient {
         }
     }
 
+    async fn require_image_mount_support(&self, workspace: &str) -> Result<()> {
+        let response = self
+            .unary(|mut grpc| {
+                let request = proto::GetSandboxCapabilitiesRequest {
+                    workspace_scope: Some(proto::workspace_selector(workspace)),
+                };
+                async move { grpc.get_sandbox_capabilities(request).await }
+            })
+            .await
+            .map_err(|error| {
+                if error
+                    .grpc_status()
+                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
+                {
+                    SdkError::invalid_config(image_mount_upgrade_message())
+                } else {
+                    error
+                }
+            })?;
+
+        if !response.gateway_supports_image_mounts {
+            return Err(SdkError::invalid_config(image_mount_upgrade_message()));
+        }
+        if !response.selected_driver_supports_image_mounts {
+            return Err(SdkError::invalid_config(
+                "the selected compute driver does not support image mounts",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn template_uses_image_mounts(&self, workspace: &str, name: &str) -> Result<bool> {
+        let response = self
+            .unary(|mut grpc| {
+                let request = proto::GetSandboxTemplateRequest {
+                    name: name.to_string(),
+                    workspace_scope: Some(proto::workspace_selector(workspace)),
+                };
+                async move { grpc.get_sandbox_template(request).await }
+            })
+            .await?;
+        Ok(response
+            .template
+            .as_ref()
+            .is_some_and(template_has_image_mounts))
+    }
+
     /// Errors that exec would hit anyway are returned; any other failed lookup
     /// leaves the call unrouted.
     async fn owner_of(&self, workspace: &str, name: &str) -> Result<Option<AsciiMetadataValue>> {
@@ -1343,6 +1411,11 @@ impl WorkspaceScopedClient {
 
     /// Create a new sandbox in this workspace.
     pub async fn create_sandbox(&self, spec: SandboxSpec) -> Result<SandboxRef> {
+        if !spec.image_mounts.is_empty() {
+            self.client
+                .require_image_mount_support(&self.workspace)
+                .await?;
+        }
         let mut request = create_sandbox_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         let response = self
@@ -1360,6 +1433,15 @@ impl WorkspaceScopedClient {
         &self,
         spec: SandboxTemplateCreateSpec,
     ) -> Result<SandboxRef> {
+        if self
+            .client
+            .template_uses_image_mounts(&self.workspace, &spec.template_name)
+            .await?
+        {
+            self.client
+                .require_image_mount_support(&self.workspace)
+                .await?;
+        }
         let mut request = create_sandbox_from_template_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         let response = self
@@ -1382,6 +1464,11 @@ impl WorkspaceScopedClient {
         spec: SandboxSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        if !spec.image_mounts.is_empty() {
+            self.client
+                .require_image_mount_support(&self.workspace)
+                .await?;
+        }
         let mut request = create_sandbox_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         self.client
@@ -1396,6 +1483,15 @@ impl WorkspaceScopedClient {
         spec: SandboxTemplateCreateSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        if self
+            .client
+            .template_uses_image_mounts(&self.workspace, &spec.template_name)
+            .await?
+        {
+            self.client
+                .require_image_mount_support(&self.workspace)
+                .await?;
+        }
         let mut request = create_sandbox_from_template_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         self.client
@@ -1408,6 +1504,11 @@ impl WorkspaceScopedClient {
         &self,
         template: SandboxWorkloadTemplate,
     ) -> Result<SandboxWorkloadTemplate> {
+        if template_has_image_mounts(&template) {
+            self.client
+                .require_image_mount_support(&self.workspace)
+                .await?;
+        }
         let response = self
             .client
             .unary(|mut grpc| {
@@ -1833,6 +1934,7 @@ fn create_sandbox_request(spec: SandboxSpec) -> proto::CreateSandboxRequest {
     let SandboxSpec {
         name,
         image,
+        image_mounts,
         labels,
         environment,
         providers,
@@ -1842,8 +1944,16 @@ fn create_sandbox_request(spec: SandboxSpec) -> proto::CreateSandboxRequest {
         service_exposures,
         restart_policy,
     } = spec;
-    let template = image.map(|image| proto::SandboxTemplate {
-        image,
+    let image_mounts = image_mounts
+        .into_iter()
+        .map(|mount| proto::datamodel::v1::ImageMount {
+            image: mount.image,
+            target: mount.target,
+        })
+        .collect::<Vec<_>>();
+    let template = (image.is_some() || !image_mounts.is_empty()).then(|| proto::SandboxTemplate {
+        image: image.unwrap_or_default(),
+        image_mounts,
         ..proto::SandboxTemplate::default()
     });
     let resource_requirements = gpu.then_some(proto::ResourceRequirements {
@@ -1878,6 +1988,18 @@ fn create_sandbox_request(spec: SandboxSpec) -> proto::CreateSandboxRequest {
             })
             .collect(),
     }
+}
+
+fn template_has_image_mounts(template: &SandboxWorkloadTemplate) -> bool {
+    template
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.workload.as_ref())
+        .is_some_and(|workload| !workload.image_mounts.is_empty())
+}
+
+fn image_mount_upgrade_message() -> &'static str {
+    "the gateway does not support image mounts; upgrade every gateway instance before using image mounts"
 }
 
 fn create_sandbox_from_template_request(
