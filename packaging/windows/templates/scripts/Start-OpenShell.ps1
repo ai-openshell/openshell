@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$AllowUnsigned, [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA 'OpenShell\Windows-0.1.9'))
+param([switch]$AllowUnsigned, [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA 'OpenShell\Windows-0.1.11'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $state = (Resolve-Path -LiteralPath $StateDirectory).Path

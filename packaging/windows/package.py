@@ -11,7 +11,7 @@ import zipfile
 
 ROOT = Path(os.environ['GITHUB_WORKSPACE'])
 SOURCE = os.environ['SOURCE_SHA']
-VERSION = '0.1.9'
+VERSION = '0.1.11'
 RUN = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 TEMPLATES = Path(__file__).parent / 'templates'
 PE_FILES = ('openshell.exe', 'openshell-gateway.exe', 'openshell-supervisor.exe', 'openshell-windows-sandbox.exe')
@@ -92,11 +92,11 @@ for arch, machine in (('arm64', 0xAA64), ('x64', 0x8664)):
         shutil.copy2(binary, kit / 'bin' / name)
         inventory.append({'architecture': arch, 'file': f'{kit.name}/bin/{name}', 'sha256': digest(binary), 'authenticode': 'pending'})
     shutil.copytree(ROOT / 'inputs/sdk', kit / 'sdk')
-    assert sorted(p.name for p in (kit / 'sdk').iterdir()) == ['nvidia-openshell-sdk-0.1.9.tgz', 'openshell-0.1.9-py3-none-any.whl']
+    assert sorted(p.name for p in (kit / 'sdk').iterdir()) == ['nvidia-openshell-sdk-0.1.11.tgz', 'openshell-0.1.11-py3-none-any.whl']
     (kit / 'BUILD.md').write_text(f'''# Build record
 
-Product source: NVIDIA/OpenShell windows branch, commit `{SOURCE}`.
-Version: {VERSION}, stamped in the workspace manifest. This is different from the main-branch v0.1.9 tag.
+Product source: ai-openshell/openshell windows branch, commit `{SOURCE}`.
+Version: {VERSION}, stamped in the workspace manifest. This is different from the main-branch v0.1.11 tag.
 Workflow: {RUN}
 Automation commit: `{os.environ['GITHUB_SHA']}`.
 
@@ -117,7 +117,7 @@ Authenticode signing and testing of the final signed bytes remain pending. Passi
 This package is prepared for Authenticode signing. Its executables and scripts are unsigned, so it is not a signed release. GitHub Actions attests the candidate ZIP after assembly; verify the detached bundle before using it:
 
 ```powershell
-gh attestation verify <candidate.zip> --repo NVIDIA/OpenShell --signer-workflow NVIDIA/OpenShell/.github/workflows/windows-packages.yml --bundle github-attestation.sigstore.json
+gh attestation verify <candidate.zip> --repo ai-openshell/openshell --signer-workflow ai-openshell/openshell/.github/workflows/windows-packages.yml --bundle github-attestation.sigstore.json
 ```
 
 The workflow compiles the pinned Windows source and records its commit in BUILD.md and release-manifest.json. A GitHub attestation verifies provenance and package identity; it is not an Authenticode signature or runtime qualification.
@@ -127,9 +127,9 @@ For finalization, obtain valid timestamped Authenticode signatures on all four E
     manifest = {
         'schemaVersion': 1, 'version': VERSION, 'architecture': arch,
         'packageStatus': 'unsigned-candidate-not-release-ready',
-        'source': {'repository': 'https://github.com/NVIDIA/OpenShell', 'branch': 'windows', 'commit': SOURCE, 'versionStamp': VERSION},
+        'source': {'repository': 'https://github.com/ai-openshell/openshell', 'branch': 'windows', 'commit': SOURCE, 'versionStamp': VERSION},
         'build': {'workflowRun': RUN, 'automationCommit': os.environ['GITHUB_SHA'], 'builtByThisWorkflow': True, 'runtime': 'static-crt-and-z3', 'staticRuntimeAudit': 'passed', 'z3BuildMode': record['z3BuildMode']},
-        'intendedRelease': {'repository': 'NVIDIA/OpenShell', 'tag': 'v0.1.9', 'matchesReleaseTagSource': False},
+        'intendedRelease': {'repository': 'ai-openshell/openshell', 'tag': 'v0.1.11', 'matchesReleaseTagSource': False},
         'signing': {'authenticode': 'pending', 'githubArchiveAttestation': 'detached-verify-after-download'},
         'validation': {'nativeLaunchChecks': 'passed', 'runtimeReport': 'external-bound-to-sha256', 'finalSignedBytesValidated': False},
         'files': [{'path': p.relative_to(kit).as_posix(), 'size': p.stat().st_size, 'sha256': digest(p)} for p in sorted(kit.rglob('*')) if p.is_file()],

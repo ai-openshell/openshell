@@ -1,8 +1,8 @@
-# OpenShell Windows 0.1.9 (arm64)
+# OpenShell Windows 0.1.11 (arm64)
 
 **Unsigned candidate, not ready for release.** See VALIDATION.md for passed checks and remaining limitations.
 
-This portable kit is built from [NVIDIA/OpenShell's windows branch](https://github.com/NVIDIA/OpenShell/tree/@SOURCE_SHA@), commit `@SOURCE_SHA@`. The Rust binaries and SDKs are versioned `0.1.9`. These Windows sources differ from the main-branch `v0.1.9` tag.
+This portable kit is built from [ai-openshell/openshell's windows branch](https://github.com/ai-openshell/openshell/tree/@SOURCE_SHA@), commit `@SOURCE_SHA@`. The Rust binaries and SDKs are versioned `0.1.11`. These Windows sources differ from the main-branch `v0.1.11` tag.
 
 Read KNOWN-LIMITATIONS.md before running workloads. The Windows runtime is under development and is not a production-qualified isolation boundary. Consult release-manifest.json and VALIDATION.md for this kit's actual signing and validation status.
 
@@ -27,9 +27,15 @@ Verify the downloaded ZIP using its GitHub attestation and checksum as described
 .\scripts\Start-OpenShell.ps1
 ```
 
-Initialization creates private per-installation keys and state under `%LOCALAPPDATA%\OpenShell\Windows-0.1.9`. Existing initialization is not overwritten. Use `-StateDirectory` consistently for another installation, and `-Port` during initialization if 17670 is occupied.
+Initialization creates private per-installation keys and state under `%LOCALAPPDATA%\OpenShell\Windows-0.1.11`. Existing initialization is not overwritten. Use `-StateDirectory` consistently for another installation, and `-Port` during initialization if 17670 is occupied.
 
 The foreground gateway listens on `http://127.0.0.1:17670` without user authentication. Any local process can call it. Use only on a trusted development host and do not expose it on a network. Internal supervisor authentication uses the generated keys. Gateway exit ends its sandbox processes, including after a hard kill. The gateway database is in memory; delete sandboxes before stopping the gateway and recreate them after restart. MXC does not recover running workloads after a gateway restart.
+
+## Additional commands and sandbox restart
+
+Use `sandbox exec <name> --no-tty -- <executable> [args...]` to run an additional command in a Ready ProcessContainer sandbox. It preserves arguments, working directory, environment, and Windows exit codes, and streams stdin, stdout, and stderr. A timed-out command and its child processes are stopped together.
+
+While the gateway is running, `sandbox start <name>` relaunches a Completed or Stopped sandbox with its workspace retained. This does not provide recovery after gateway exit. See WINDOWS-UPSTREAM.md for the command examples and runtime requirements.
 
 ## Harness examples
 
@@ -43,7 +49,7 @@ For TypeScript:
 
 ```powershell
 Push-Location .\examples\typescript
-npm install ..\..\sdk\nvidia-openshell-sdk-0.1.9.tgz
+npm install ..\..\sdk\nvidia-openshell-sdk-0.1.11.tgz
 node .\harness.mjs
 Pop-Location
 ```
@@ -54,7 +60,7 @@ For the Python health check, select an interpreter supported by grpcio:
 
 ```powershell
 uv venv .venv
-uv pip install --python .venv\Scripts\python.exe .\sdk\openshell-0.1.9-py3-none-any.whl
+uv pip install --python .venv\Scripts\python.exe .\sdk\openshell-0.1.11-py3-none-any.whl
 uv run --no-project --python .venv\Scripts\python.exe .\examples\python\health.py
 ```
 
