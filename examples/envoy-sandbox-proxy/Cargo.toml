@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+
+[package]
+name = "openshell-envoy-proxy"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Example Envoy dynamic module for OpenShell L4 TLS passthrough via ORIGINAL_DST"
+publish = false
+
+[lib]
+name = "openshell_envoy_proxy"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23" }
+openshell-core = { path = "../../crates/openshell-core" }
+openshell-crypto = { path = "../../crates/openshell-crypto" }
+openshell-sdk = { path = "../../crates/openshell-sdk" }
+rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.53.3", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = "0.14"
+url = "2"
+
+[dev-dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23", features = ["mock"] }

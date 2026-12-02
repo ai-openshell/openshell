@@ -2135,3 +2135,9 @@ pass both budgets to supervisors. Keep the per-sandbox budget positive and at
 most the listener-wide budget, and provide CPU, memory, and socket capacity for
 higher budgets. An explicit zero is passed through and rejected at startup,
 rather than silently replaced by a Helm default.
+
+For the Envoy discovery proxy example, configure discovery credentials in the
+mounted Envoy bootstrap and keep application certificates on supervisors. Match
+the loaded dynamic module ABI to the pinned Envoy image. Discovery
+readiness and the Envoy admin listener serve different purposes; keep both
+private and check an advertised application after rollout.
