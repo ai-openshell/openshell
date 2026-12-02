@@ -398,12 +398,16 @@ impl<'a> Transfer<'a> {
         write(&repository.join("tracked.txt"), "should-not-upload")?;
         write(&repository.join("ignored.log"), "ignored")?;
 
-        git(&repository, &["add", "nested/config.txt"])?;
+        git(&repository, &["add", "nested/config.txt", "tracked.txt"])?;
         let destination_name = "renamed-config.txt";
-        let remote = format!("{}/{destination_name}", self.remote_root);
-        self.upload(&repository.join("nested/config.txt"), &remote, false)
-            .await?
-            .success()?;
+        let remote = format!("{}/single-from-repo", self.remote_root);
+        self.upload(
+            &repository.join("nested/config.txt"),
+            &format!("{remote}/{destination_name}"),
+            false,
+        )
+        .await?
+        .success()?;
         let destination = self.local("single-repo-download");
         create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;

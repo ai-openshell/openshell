@@ -5754,10 +5754,14 @@ pub fn git_sync_files(local_path: &Path) -> Result<(PathBuf, Vec<String>)> {
         .into_diagnostic()
         .wrap_err("failed to canonicalize local upload path")?;
     let repo_root = git_repo_root(&local_path)?;
-    git_sync_files_in_repo(&local_path, &repo_root)
+    git_sync_files_in_repo(&local_path, &repo_root, local_path.is_file())
 }
 
-fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBuf, Vec<String>)> {
+fn git_sync_files_in_repo(
+    local_path: &Path,
+    repo_root: &Path,
+    is_file: bool,
+) -> Result<(PathBuf, Vec<String>)> {
     let repo_root = std::fs::canonicalize(repo_root)
         .into_diagnostic()
         .wrap_err("failed to canonicalize git repository root")?;
@@ -5772,7 +5776,6 @@ fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBu
             )
         })?;
 
-    let is_file = local_path.is_file();
     let base_dir = if is_file {
         local_path
             .parent()
@@ -5781,15 +5784,13 @@ fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBu
     } else {
         local_path.to_path_buf()
     };
-    let pathspec = if relative_path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(relative_path.to_string_lossy().into_owned())
-    };
+    let pathspec = (!relative_path.as_os_str().is_empty()).then_some(relative_path);
 
     let mut command = Command::new("git");
     scrub_git_env(&mut command);
     let output = command
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .args([
             "--literal-pathspecs",
             "ls-files",
@@ -5798,7 +5799,7 @@ fn git_sync_files_in_repo(local_path: &Path, repo_root: &Path) -> Result<(PathBu
             "-z",
             "--",
         ])
-        .args(pathspec.as_deref())
+        .args(pathspec)
         .current_dir(&repo_root)
         .output()
         .into_diagnostic()
@@ -5862,7 +5863,7 @@ fn sandbox_upload_plan(local_path: &Path, git_ignore: bool) -> Result<SandboxUpl
         return Ok(SandboxUploadPlan::Regular);
     }
 
-    let plan = git_filtered_upload_plan(local_path).wrap_err_with(|| {
+    let plan = git_filtered_upload_plan(local_path, metadata.is_file()).wrap_err_with(|| {
         format!(
             "Git filtering failed for {}; upload stopped.\nUse --no-git-ignore to upload intentionally without filtering",
             local_path.display(),
@@ -5879,7 +5880,7 @@ fn sandbox_upload_plan(local_path: &Path, git_ignore: bool) -> Result<SandboxUpl
     Ok(plan)
 }
 
-fn git_filtered_upload_plan(local_path: &Path) -> Result<SandboxUploadPlan> {
+fn git_filtered_upload_plan(local_path: &Path, is_file: bool) -> Result<SandboxUploadPlan> {
     let canonical_path = std::fs::canonicalize(local_path)
         .into_diagnostic()
         .wrap_err("failed to canonicalize local upload path")?;
@@ -5890,9 +5891,9 @@ fn git_filtered_upload_plan(local_path: &Path) -> Result<SandboxUploadPlan> {
         );
         return Ok(SandboxUploadPlan::Regular);
     };
-    let (base_dir, files) = git_sync_files_in_repo(&canonical_path, &repo_root)?;
-    if canonical_path.is_file() && !files.is_empty() {
-        return Ok(SandboxUploadPlan::GitFilteredFile(canonical_path));
+    let (base_dir, files) = git_sync_files_in_repo(&canonical_path, &repo_root, is_file)?;
+    if is_file && let Some(name) = files.first() {
+        return Ok(SandboxUploadPlan::GitFilteredFile(base_dir.join(name)));
     }
     Ok(SandboxUploadPlan::GitAware { base_dir, files })
 }
@@ -9232,22 +9233,48 @@ mod tests {
         fs::create_dir_all(repo.join("nested")).expect("create repo");
         init_git_repo(&repo);
 
-        fs::write(repo.join("tracked.txt"), "tracked").expect("write tracked.txt");
+        let source = repo.join("config[1].txt");
+        fs::write(&source, "selected").expect("write literal filename");
+        fs::write(repo.join("config1.txt"), "other").expect("write glob-matched sibling");
         fs::write(repo.join("nested/other.txt"), "other").expect("write other.txt");
 
-        let source = repo.join("tracked.txt");
         let result = git_sync_files(&source);
         let (base_dir, files) = result.expect("git_sync_files should succeed");
         assert_eq!(
             base_dir,
             fs::canonicalize(&repo).expect("canonicalize repo path")
         );
-        assert_eq!(files, vec!["tracked.txt"]);
+        assert_eq!(files, vec!["config[1].txt"]);
         assert_eq!(
             sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
             super::SandboxUploadPlan::GitFilteredFile(
                 fs::canonicalize(&source).expect("canonicalize upload path")
             )
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_upload_plan_preserves_git_precomposed_basename() {
+        let repo = tempfile::tempdir().expect("create repo");
+        init_git_repo(repo.path());
+        let mut config = Command::new("git");
+        super::scrub_git_env(&mut config);
+        assert!(
+            config
+                .args(["config", "core.precomposeunicode", "true"])
+                .current_dir(repo.path())
+                .status()
+                .expect("set Git filename normalization")
+                .success()
+        );
+        let source = repo.path().join("cafe\u{301}.txt");
+        fs::write(&source, "selected").expect("write decomposed filename");
+        let base_dir = fs::canonicalize(repo.path()).expect("canonicalize repo path");
+
+        assert_eq!(
+            sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
+            super::SandboxUploadPlan::GitFilteredFile(base_dir.join("caf\u{e9}.txt"))
         );
     }
 
@@ -9342,10 +9369,27 @@ mod tests {
 
         fs::create_dir(repo.join("empty")).expect("create empty directory");
 
+        let replaced = repo.join("replaced");
+        fs::create_dir(&replaced).expect("create directory to replace");
+        fs::write(replaced.join("tracked.txt"), "tracked").expect("write tracked child");
+        let mut add = Command::new("git");
+        super::scrub_git_env(&mut add);
+        assert!(
+            add.args(["add", "replaced/tracked.txt"])
+                .current_dir(&repo)
+                .status()
+                .expect("stage tracked child")
+                .success()
+        );
+        fs::remove_dir_all(&replaced).expect("remove directory with tracked child");
+        fs::write(&replaced, "ignored").expect("replace directory with a regular file");
+        fs::write(repo.join(".gitignore"), "runs/\n/replaced\n").expect("write ignore rules");
+
         for path in [
             repo.join("runs"),
             repo.join("runs/test.json"),
             repo.join("empty"),
+            replaced,
         ] {
             let err =
                 sandbox_upload_plan(&path, true).expect_err("empty selection must stop upload");
