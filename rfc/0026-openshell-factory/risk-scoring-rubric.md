@@ -8,9 +8,10 @@ An assessor rates each input as low, medium, or high.
 
 | Input | Low | Medium | High |
 |---|---|---|---|
-| Reversibility | A revert undoes the change | A revert needs a follow-up step, such as a config or cache change | Irreversible: a data migration, a published release, or a protocol change |
-| Criticality of impact | An operator sees wrong or missing information, or a build step breaks visibly | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. PRs or releases are blocked | Enforcement or isolation fails |
+| Reversibility | A revert undoes the change | A revert needs a follow-up step, such as a config or cache change | Irreversible: a data migration, a change to an already published artifact, or a protocol change |
+| Criticality of impact | An operator sees wrong or missing information, or a build step breaks visibly. A release is blocked until the change is reverted, or fails and spends a version number | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. PRs are blocked, so the revert needs a maintainer to bypass a required check | Enforcement or isolation fails |
 | Size of change | Up to 200 lines added and up to 10 files touched | More than that, up to 1,000 lines added and 30 files touched | More than 1,000 lines added, or more than 30 files touched |
+| Architecture | The change follows existing structure and patterns | The change adds a module or a new pattern inside one crate | The change adds new architecture: a crate, a service or process, a boundary between components, or a pattern that replaces an existing one |
 | Coupling | Little other code depends on the touched code | Several crates or many callers depend on it | Most of the workspace depends on it |
 | Widening | The change stays inside the scope the issue states | The change touches adjacent functionality | The change expands the range of affected functionality |
 | Contracts and boundaries | No public contract, security boundary, or dependency changes | An additive change to a public contract, or a dependency update | A breaking change to a public contract, any change to a security boundary, or a new dependency |
@@ -31,8 +32,8 @@ Criticality rates what fails if the change is wrong.
 | Rating | What fails if the change is wrong | Examples |
 |---|---|---|
 | High | Enforcement or isolation: a policy decision, the sandbox boundary, credentials | Policy evaluation, L7 enforcement, seccomp mediation, credential injection |
-| Medium | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. Contributors cannot put up a PR, or the project cannot ship a release | Sandbox creation, compute drivers, supervisor session, provisioning, policy DNS lookups, required PR checks, release workflows |
-| Low | An operator sees wrong or missing information, or a build or CI step breaks in a way that is easy to see and quick to fix | Listing sandboxes, gateways, and workspaces, TUI display, CLI help, docs, most build and CI changes |
+| Medium | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. Contributors cannot merge a PR, so the revert cannot flow through the normal checks and needs a maintainer to bypass one | Sandbox creation, compute drivers, supervisor session, provisioning, policy DNS lookups, required PR checks |
+| Low | An operator sees wrong or missing information, or a build or CI step breaks in a way that is easy to see and quick to fix. The project cannot ship a release until the change is reverted, or a release fails and spends a version number | Listing sandboxes, gateways, and workspaces, TUI display, CLI help, docs, most build and CI changes, release workflows |
 
 How often the code runs adjusts the rating. Code that runs on every request, connection, lookup, or syscall raises a low rating to medium, because an intermittent failure there is close to a complete one. Frequency never raises a rating to high.
 
@@ -54,7 +55,7 @@ An agent never moves work from `ready-for-human` to `ready-for-agent` without a 
 
 ### Starting point
 
-This rubric is strict by design. Every input must rate low for work to be low risk, ambiguity rounds up, and two inputs, coupling and testing, rest on judgment. Most work scores medium at first, so a human reviews nearly every agent PR before it lands.
+This rubric is strict by design. Every input must rate low for work to be low risk, ambiguity rounds up, and three inputs, architecture, coupling, and testing, rest on judgment. Most work scores medium at first, so a human reviews nearly every agent PR before it lands.
 
 The project loosens the rubric from evidence. The risk score agreement metric shows where humans approve medium-risk work without changes, and those cases justify relaxing a specific input.
 
