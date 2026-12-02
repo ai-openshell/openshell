@@ -59,12 +59,17 @@ environments:
     deb:
       - conformance
       - continuity/gateway-restart
+      - drivers/docker
       - features/connect-ssh-supervision
+      - features/gateway-mtls
       - features/host-gateway
       - features/oci-image
+      - features/ocsf
       - features/otlp-relay-inactive
+      - features/resource-limits
       - features/routable-host-ip
       - features/service-exposure
+      - features/transparent-tcp
     deb-external-docker-driver:
       - conformance
     deb-upgrade-source:
@@ -75,6 +80,9 @@ environments:
   ubuntu-docker-rootful-corporate-proxy:
     deb:
       - features/corporate-proxy
+  ubuntu-docker-rootful-driver-config:
+    deb:
+      - features/driver-config
   ubuntu-docker-rootful-keycloak:
     deb:
       - features/keycloak-provider-refresh
@@ -88,14 +96,20 @@ environments:
       - conformance
       - features/host-gateway
       - features/oci-image
+      - features/ocsf
+      - features/resource-limits
       - features/routable-host-ip
       - features/service-exposure
+      - features/transparent-tcp
   fedora-podman-rootful-cdi:
     rpm:
       - features/cdi
   fedora-podman-rootful-corporate-proxy:
     rpm:
       - features/corporate-proxy
+  fedora-podman-rootful-driver-config:
+    rpm:
+      - features/driver-config
   fedora-podman-rootful-keycloak:
     rpm:
       - features/keycloak-provider-refresh
@@ -116,13 +130,19 @@ environments:
       - conformance
       - features/host-gateway
       - features/oci-image
+      - features/ocsf
+      - features/resource-limits
       - features/service-exposure
+      - features/transparent-tcp
   fedora-podman-rootless-cdi:
     rpm:
       - features/cdi
   fedora-podman-rootless-corporate-proxy:
     rpm:
       - features/corporate-proxy
+  fedora-podman-rootless-driver-config:
+    rpm:
+      - features/driver-config
   fedora-podman-rootless-keycloak:
     rpm:
       - features/keycloak-provider-refresh
