@@ -336,6 +336,17 @@ let
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
       })
+      # Admission is scoped to the pinned image-mount fixtures. Run on both
+      # Agent Sandbox APIs supported by the Kubernetes driver.
+      (k3sInstaller {
+        name = "k3s-image-mounts";
+        values = [ (chartValues "values-image-mounts-e2e.yaml") ];
+      })
+      (k3sInstaller {
+        name = "k3s-image-mounts-v1alpha1";
+        agentSandbox = "v1alpha1";
+        values = [ (chartValues "values-image-mounts-e2e.yaml") ];
+      })
       # The default install on the other Agent Sandbox releases CI tests.
       (k3sInstaller {
         name = "k3s-agent-sandbox-v1alpha1";
