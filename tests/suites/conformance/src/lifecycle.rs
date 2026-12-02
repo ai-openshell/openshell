@@ -121,6 +121,20 @@ async fn delete_is_prompt_when_workload_is_slow_to_handle_term(
     .await
 }
 
+/// Delete works in any phase: a sandbox deleted right after create, without
+/// waiting for Ready, is gone from get and list.
+#[testkit::test]
+async fn delete_before_ready(cx: &mut Context) -> testkit::Result {
+    let sandbox = cx
+        .sandbox("dbr")
+        .command(["sleep", "infinity"])
+        .create()
+        .await?;
+
+    sandbox.delete().await?;
+    sandbox.expect_absent().await
+}
+
 /// A sandbox whose main command exits 0, with restart policy Never, reaches
 /// Completed with exit code 0 and is not restarted. It is gone from get and
 /// list after delete.
