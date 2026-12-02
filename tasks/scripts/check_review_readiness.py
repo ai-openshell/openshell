@@ -28,8 +28,13 @@ import sys
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parents[2] / ".agents" / "agents" / "labeler" / "bin"),
+)
+
+from acceptance import ACCEPTED_LABEL, evaluate_pr_accepted_work
 from check_maintainer_approval import parse_maintainers
-from label_accepted_work import ACCEPTED_LABEL, evaluate_pr_accepted_work
 
 HEADER = ["Name", "GitHub ID", "Company/Organization"]
 LABEL = re.compile(r"(?:area|topic):[a-z0-9]+(?:[-:][a-z0-9]+)*")
@@ -42,6 +47,25 @@ ADD_LABEL = """mutation($input: AddLabelsToLabelableInput!) {
 
 class LabelRoutingError(ValueError):
     """The PR's area or topic labels prevent requesting reviewers."""
+
+
+class MaintainerEditsError(ValueError):
+    """A ready PR from a personal fork does not allow edits by maintainers."""
+
+
+def needs_maintainer_edits(pr: dict, repository: str) -> bool:
+    """Whether a ready PR must allow maintainer edits but does not.
+
+    GitHub only offers the setting on PRs from personal forks, so PRs from
+    branches in the target repository and from organization-owned forks are
+    exempt, as are PRs whose fork was deleted.
+    """
+    head_repo = (pr.get("head") or {}).get("repo")
+    if pr["draft"] or not head_repo or head_repo.get("full_name") == repository:
+        return False
+    if (head_repo.get("owner") or {}).get("type") == "Organization":
+        return False
+    return not pr.get("maintainer_can_modify")
 
 
 def _api_action(method: str, path: str) -> str:
@@ -73,6 +97,8 @@ def describe_failure(exc: Exception) -> tuple[str, str]:
     """Return a short category and an actionable message for a failure."""
     if isinstance(exc, LabelRoutingError):
         return "PR labels", str(exc)
+    if isinstance(exc, MaintainerEditsError):
+        return "Maintainer edits", str(exc)
     if isinstance(exc, subprocess.CalledProcessError):
         command = [str(part) for part in exc.cmd]
         method = "GET"
@@ -417,6 +443,13 @@ def check_review_readiness(
             add_labels = (ACCEPTED_LABEL,)
             if apply:
                 _add_accepted_label(repository, pr, evidence)
+    if needs_maintainer_edits(pr, repository):
+        raise MaintainerEditsError(
+            "Allow edits by maintainers is off, so this PR is not ready for review. "
+            "Turn on 'Allow edits by maintainers' in the PR sidebar, or run "
+            f"`gh api -X PATCH {pull} -F maintainer_can_modify=true`, then re-run "
+            "this check. Create PRs with `gh pr create`, which enables it by default."
+        )
     if pr["draft"] or not any(label.startswith("area:") for label in labels):
         if pr["draft"] and not label_accepted_work:
             return None

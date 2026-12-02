@@ -234,8 +234,18 @@ sandbox_name="gtr-pr-${pr_number}-watch"
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
-  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying the test:e2e label."
+  "Review and monitor PR #${pr_number} in ai-openshell/openshell through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow. Do not approve PRs, merge, push, rerun workflows, or dispatch workflows."
 ```
+
+Native GitHub Actions approval replaces `/ok to test`; a test label selects the
+suite but does not approve an external contributor's run. The guarded helper
+refuses PRs changing `.github/`, which need manual inspection and approval.
+Do not reuse an old launch assignment's `/ok to test` authorization as permission
+to approve workflow runs. Request explicit workflow-approval authorization.
+
+When payload 16 is published, replace still-active older watchers after checking
+their current state. Baked skills cannot update in place. Keep private-advisory
+watchers scoped to their private repository and review-only authorization.
 
 ## Model Or Image Experiments
 
@@ -380,7 +390,7 @@ Symptoms: Dockerfile step failure, missing package, incompatible Codex CLI, regi
 Actions:
 
 - Confirm the build context is `.agents/agents/gator/` or the intended temporary `--from` context.
-- Confirm Docker or the selected gateway runtime can pull `nvcr.io/nvidia/base/ubuntu:noble-20251013`.
+- Confirm Docker or the selected gateway runtime can pull `docker.io/library/ubuntu:24.04`.
 - For Codex CLI version experiments, adjust a temporary Docker context first.
 - Do not commit Dockerfile version changes unless the repo should permanently use that version.
 
@@ -391,7 +401,7 @@ Symptoms: host `gh` auth fails, Codex refresh fails, in-sandbox GitHub calls rep
 Actions:
 
 - Re-run the GitHub and Codex preflight checks.
-- Existing refresh-managed providers are reused without an ordinary credential update; the launcher rotates their gateway-managed credential instead.
+- Existing refresh-managed providers are reused without reading host refresh material or forcing rotation. Errors fail closed; the launcher never automatically reseeds from host auth.
 - If host Codex auth changed, relaunch with `--reset-refresh` once.
 - `--reset-refresh` removes the old refresh ownership before rediscovering host credentials, then configures and rotates the replacement refresh state.
 - If Entra or Microsoft auth is involved in a future provider, use the relevant auth skill. Gator's default providers are GitHub and Codex.
@@ -409,6 +419,7 @@ The wrapper intentionally blocks duplicate same-head-SHA gator dispositions. A r
 - The earlier attempt failed before posting.
 - The prior marked disposition was only a reviewer infrastructure failure.
 - The prior marked disposition was only a draft blocker and the PR is now ready for review.
+- A process-only report explicitly deferred review, all process blockers cleared, and no code review exists for that head. The gate and wrapper permit the first `PR Review Status`, not repeated process reports.
 - A state-specific TTL nudge is due after 48 business hours. The nudge may request
   the pending human action, but it must not repeat the review disposition or
   trigger another reviewer run.

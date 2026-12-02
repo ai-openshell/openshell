@@ -59,11 +59,11 @@ Do not start substantial issue-backed work until a maintainer has accepted the i
 
 Use agents and the repository skills as needed to understand the affected code, evaluate tradeoffs, implement the smallest coherent change, and verify it. The pull request should explain what changed and how it was tested; it should not substitute an agent transcript for the contributor's understanding.
 
-Every pull request must be approved by someone listed in [MAINTAINERS.md](MAINTAINERS.md) before it can merge. This is enforced by the `OpenShell / Maintainer Approval` status check, which turns green once one of those reviewers approves. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
+The `OpenShell / Maintainer Approval` check accepts an approval from someone listed in [MAINTAINERS.md](MAINTAINERS.md). It also accepts a Gator App approval on the current head of a maintainer-authored pull request if every commit is authored by a listed maintainer and verified as signed by a maintainer or by GitHub when made on the web. The commits can come from different maintainers. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
 
 Pull requests that touch the enforcement machinery or reviewer routing — anything under `.github/workflows/`, `.github/actions/`, `MAINTAINERS.md`, `REVIEWERS.md`, `.github/CODEOWNERS`, or the enforcement and reviewer-routing scripts in `tasks/scripts/` — additionally require a code owner's approval, listed in [.github/CODEOWNERS](.github/CODEOWNERS). The status check reads its inputs from `main`, but a workflow triggered by a review runs the pull request's own copy of the workflow file, so GitHub's native code owner requirement is what keeps a change from disabling the gate that would have blocked it.
 
-Once your pull request represents [accepted work](#accepted-work), it needs exactly one `area:` label and any relevant `topic:` labels; see [Labeling and Notifications](#labeling-and-notifications) for guidance. The [reviewer routing workflow](.github/workflows/review-readiness.yml) adds reviewers from [REVIEWERS.md](REVIEWERS.md) based on these labels.
+Once your pull request represents [accepted work](#accepted-work), it needs exactly one `area:` label and any relevant `topic:` labels; see [Labeling and Notifications](#labeling-and-notifications) for guidance. Choose labels from the `area:*` and `topic:*` headings in [REVIEWERS.md](REVIEWERS.md); labels without a matching heading do not route reviewers. The [reviewer routing workflow](.github/workflows/review-readiness.yml) adds reviewers from that file based on these labels. The same workflow fails a ready PR from a personal fork that does not allow edits by maintainers; `gh pr create` enables that setting by default.
 
 Branch Checks requires accounts in `REVIEWERS.md` to appear in the repository collaborator list or have confirmed write or admin permission. Public read access alone does not qualify; read and triage accounts must appear in the collaborator list.
 
@@ -137,7 +137,7 @@ A PR represents accepted work when either:
 
 Use GitHub closing references such as `Closes #123` or `Fixes #123`.
 
-The definition of accepted work is encoded in `tasks/scripts/label_accepted_work.py` and should be directly imported where needed.
+The definition of accepted work is encoded in `.agents/agents/labeler/bin/acceptance.py` and should be directly imported where needed.
 
 Acceptance classifies work, not implementation quality or approval to merge. Existing issue-linking rules, the separate `PR Issue Acceptance` check (which requires every linked issue to be accepted for community authors), and maintainer/code-owner approvals still apply. Acceptance does not certify that the diff implements the issue, and the existing Dependabot gate exemption does not automatically qualify a PR as accepted work.
 
@@ -145,7 +145,7 @@ Acceptance classifies work, not implementation quality or approval to merge. Exi
 
 Labels drive notification streams as well as classification. Contributors use the GitHub app in Slack, and other integrations, to follow issues and PRs filtered by area or topic. Applying those labels can notify subscribers immediately, before they have chosen to follow the individual item.
 
-Apply `area:` and `topic:` classification labels only after the issue or PR meets the shared [accepted-work definition](#accepted-work). Once accepted, apply the relevant classification labels using the [label-issue skill](.agents/skills/label-issue/SKILL.md) so subscribers can find the work.
+Apply `area:` and `topic:` classification labels only after the issue or PR meets the shared [accepted-work definition](#accepted-work). Once accepted, apply the relevant classification labels using the [label-issue skill](.agents/agents/labeler/skills/label-issue/SKILL.md) so subscribers can find the work.
 
 Do not classify an issue merely because it was filed or its subject is clear. Waiting until acceptance keeps label-filtered streams focused on work the project intends to pursue and avoids sending unaccepted intake to subscribers. Workflow labels such as `state:triage-needed` still record intake status; they do not establish acceptance.
 
@@ -197,7 +197,7 @@ echo 'eval "$(~/.local/bin/mise activate zsh)"' >> ~/.zshrc
 
 Linux/macOS development requirements:
 
-- Rust 1.94+
+- Rust 1.95+
 - Python 3.11+
 - Docker (running)
 
@@ -346,6 +346,18 @@ mise trust
 mise run gateway
 ```
 
+The workspace build, check, lint, and test tasks (`build:rust:workspace`,
+`rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
+`experimental` feature flag. Standalone launchers such as `mise run gateway`
+and direct Cargo builds leave it off unless you pass `--features experimental`;
+prerelease and stable builds leave it off as well.
+
+Workspace builds select the Cedar runtime member and unify its shared policy
+features, so use per-package checks to verify that Cedar is excluded.
+
+The `experimental` build flag includes Cedar. Build the gateway and supervisor
+with `--features experimental`, or use published Release Dev artifacts.
+
 ## Building the `openshell` CLI
 
 Inside this repository, `openshell` is a local shortcut script at `scripts/bin/openshell`. The script will
@@ -415,22 +427,23 @@ These are the primary `mise` tasks for day-to-day development:
 | `mise run monitoring:check` | Check and render the monitoring mixin            |
 | `mise run clean`     | Clean build artifacts                                   |
 
-## TypeScript SDK contributions
-
-The TypeScript SDK moved to [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript); open TypeScript SDK PRs there.
-
 ## Project Structure
 
 | Path            | Purpose                                       |
 | --------------- | --------------------------------------------- |
 | `crates/`       | Rust crates                                   |
 | `crates/openshell-policy-schema/` | Canonical authored policy DTOs and bounded YAML/JSON parser |
+| `crates/openshell-policy-cedar/` | Validation and evaluation for Cedar-authored sandbox policies, enabled by the development `experimental` feature |
+| `crates/openshell-policy-cedar-schema/` | Canonical Cedar schema and entity, action, and context names, linked only with the `experimental` feature |
+| `crates/openshell-policy-cedar-adapter/` | Cedar analysis adapted to policy messages for gateway and runtime composition |
+| `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
+| `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
 | `python/`       | Python SDK (frozen, moved to ai-openshell/sdk-python) |
-| `sdk/typescript/` | Deprecated `@nvidia/openshell-sdk` stub re-exporting `@ai-openshell/sdk` (moved to ai-openshell/sdk-typescript) |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
 | `tasks/`        | `mise` task definitions and build scripts     |
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |
+| `tests/policy-conformance/` | Policy backend conformance through production networking paths |
 | `tests/suites/` | End-to-end suites, grouped by test family |
 | `tests/tmachine/` | QEMU test machines provisioned with Ansible, and the `Session` API that drives them |
 | `tests/runner/` | `openshell-test-runner`: builds a test family for tmachine guests, runs it in a tmachine environment and checks the results |
@@ -560,7 +573,7 @@ chore(deps): bump tokio to 1.40
 
 ### DCO
 
-All human contributions must include a `Signed-off-by` line in each commit message. This certifies you have the right to submit the work under the project license. Dependabot-authored dependency update PRs are allowlisted because the bot cannot sign commits.
+All human contributions must include a `Signed-off-by` line in each commit message. This certifies you have the right to submit the work under the project license. The DCO check fails a PR if any of its commits lacks the trailer; add it with `git rebase --signoff` and force-push.
 
 The project uses version 1.1 of the [Developer Certificate of Origin](https://developercertificate.org/):
 
@@ -607,7 +620,7 @@ git commit --signoff --message "feat(sandbox): add new capability"
 
 DCO sign-off is separate from cryptographic commit signing, and the two have different requirements:
 
-- **DCO sign-off** (`--signoff`) adds the `Signed-off-by` trailer to each commit. It applies to every contributor. The DCO Assistant bot also asks you to sign the DCO once, by commenting on your PR.
+- **DCO sign-off** (`--signoff`) adds the `Signed-off-by` trailer to each commit. It applies to every contributor and every commit.
 - **Cryptographic commit signing** applies to org members and collaborators only; see [CI.md](CI.md#commit-signing) for setup.
 
 ### PR testing checklist

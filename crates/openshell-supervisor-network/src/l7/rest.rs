@@ -30,7 +30,7 @@ use crate::l7::EndpointObserver;
 use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
-use crate::opa::PolicyGenerationGuard;
+use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
 use base64::Engine as _;
 use miette::{IntoDiagnostic, Result, miette};
@@ -327,7 +327,7 @@ async fn parse_http_request_with_receipt_protection<C: AsyncRead + Unpin>(
         buf = rewrite_request_line_target(
             &buf,
             &method,
-            &canonical.path,
+            &canonical.wire_path,
             raw_query.as_deref(),
             version,
         )?;
@@ -4423,6 +4423,8 @@ fn is_benign_close(err: &std::io::Error) -> bool {
     reason = "Test code: test fixtures and explicit value-shape assertions are idiomatic in tests."
 )]
 mod tests {
+    mod path_credentials;
+
     use super::*;
     use crate::opa::OpaEngine;
     use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
@@ -6629,6 +6631,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parse_http_request_forwards_encoded_reserved_path_bytes_as_sent() {
+        let options = crate::l7::path::CanonicalizeOptions {
+            allow_encoded_slash: true,
+            ..crate::l7::path::CanonicalizeOptions::default()
+        };
+        for (sent, policy, forwarded) in [
+            // Already canonical: forwarded byte-for-byte, so a signature over
+            // the path still verifies upstream.
+            (
+                "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo",
+                "/tags/urn:example:region-1:cluster%2Fdemo",
+                "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo",
+            ),
+            // Structural canonicalization still rewrites the path, but keeps
+            // the reserved bytes the client encoded.
+            (
+                "/v1/../tags/urn%3Aexample%3Atopic",
+                "/tags/urn:example:topic",
+                "/tags/urn%3Aexample%3Atopic",
+            ),
+        ] {
+            let (mut client, mut writer) = tokio::io::duplex(4096);
+            writer
+                .write_all(
+                    format!("GET {sent}?x=1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let req = parse_http_request(&mut client, &options)
+                .await
+                .expect("request should parse")
+                .expect("request should exist");
+            assert_eq!(req.target, policy);
+            assert_eq!(
+                String::from_utf8_lossy(&req.raw_header),
+                format!("GET {forwarded}?x=1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n"),
+                "outbound request line must keep the client's encoding of {sent}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn parse_http_request_rejects_absolute_authority_mismatched_with_host() {
         let (mut client, mut peer) = tokio::io::duplex(1024);
         peer.write_all(
@@ -6977,7 +7021,7 @@ mod tests {
             .expect("install MCP test inventory");
         let reset = receiver.recv().await.expect("inventory reset");
         assert!(matches!(reset, EndpointStatusCommand::Reset { .. }));
-        let value = regorus::Value::from_json_str(&format!(
+        let value = serde_json::from_str::<crate::policy_types::EndpointConfig>(&format!(
             r#"{{"protocol":"mcp","mcp_versions":["2025-11-25"],"endpoint_id":"{endpoint_id}","policy_hash":"policy","provider_credentialed":true}}"#
         ))
         .expect("parse MCP config JSON");
@@ -6992,7 +7036,7 @@ mod tests {
         for disconnect_client in [false, true] {
             let (observer, mut receiver) = test_endpoint_observer().await;
             let config = crate::l7::parse_l7_config(
-                &regorus::Value::from_json_str(
+                &serde_json::from_str::<crate::policy_types::EndpointConfig>(
                     r#"{"protocol":"mcp","mcp_versions":["2025-11-25"]}"#,
                 )
                 .expect("parse MCP config JSON"),
@@ -11284,7 +11328,7 @@ mod tests {
                 match *style {
                     "header" => credential.header_name = (*selector).into(),
                     "query" => credential.query_param = (*selector).into(),
-                    "path" => credential.path_template = (*selector).into(),
+                    "path" | "path_subtree" => credential.path_template = (*selector).into(),
                     _ => panic!("fixture needs an explicit placement"),
                 }
                 (
@@ -12260,6 +12304,85 @@ mod tests {
             "Upstream should see real token in URL path, got: {forwarded}"
         );
         assert!(!forwarded.contains("openshell:resolve:env:"));
+    }
+
+    #[tokio::test]
+    async fn relay_injects_subtree_path_credential_for_every_method() {
+        let (child_env, resolver) = placed_test_resolver(
+            [(
+                "TELEGRAM_TOKEN".to_string(),
+                "123456:ABC-DEF1234ghIkl".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            "api.telegram.org",
+            &[("TELEGRAM_TOKEN", "path_subtree", "/bot{credential}")],
+        );
+        let placeholder = child_env.get("TELEGRAM_TOKEN").unwrap();
+
+        for method in ["sendMessage", "getUpdates", "answerCallbackQuery"] {
+            let raw = format!(
+                "POST /bot{placeholder}/{method} HTTP/1.1\r\n\
+                 Host: api.telegram.org\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            );
+            let forwarded = relay_and_capture(
+                raw.into_bytes(),
+                BodyLength::ContentLength(2),
+                resolver.as_ref(),
+            )
+            .await
+            .expect("every method below the credential prefix should relay");
+
+            assert!(
+                forwarded.contains(&format!(
+                    "POST /bot123456:ABC-DEF1234ghIkl/{method} HTTP/1.1"
+                )),
+                "Upstream should see the real token for {method}, got: {forwarded}"
+            );
+            assert!(!forwarded.contains("openshell:resolve:env:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_rejects_subtree_path_credential_outside_the_declared_slot() {
+        let (child_env, resolver) = placed_test_resolver(
+            [(
+                "TELEGRAM_TOKEN".to_string(),
+                "123456:ABC-DEF1234ghIkl".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            "api.telegram.org",
+            &[("TELEGRAM_TOKEN", "path_subtree", "/bot{credential}")],
+        );
+        let placeholder = child_env.get("TELEGRAM_TOKEN").unwrap();
+
+        for target in [
+            // The client wrote `{credential}` itself, so the real token would
+            // land in the wildcard tail.
+            format!("/bot%7Bcredential%7D/echo/{placeholder}"),
+            format!("/bot{placeholder}/echo/{placeholder}"),
+            format!("/echo/bot{placeholder}/getMe"),
+        ] {
+            let raw = format!(
+                "POST {target} HTTP/1.1\r\n\
+                 Host: api.telegram.org\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            );
+            let error = relay_and_capture(
+                raw.into_bytes(),
+                BodyLength::ContentLength(2),
+                resolver.as_ref(),
+            )
+            .await
+            .expect_err("a credential outside its declared slot must not relay");
+
+            assert!(
+                !format!("{error:?}").contains("123456:ABC-DEF1234ghIkl"),
+                "the rejection must not carry the credential"
+            );
+        }
     }
 
     #[tokio::test]

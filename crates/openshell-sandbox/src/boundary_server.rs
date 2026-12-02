@@ -109,7 +109,8 @@ mod linux {
     /// Bounds connecting to one supervisor address and negotiating the route
     /// there, so an unreachable cached owner leaves time for the configured
     /// addresses.
-    const RUNTIME_ROUTE_HOP_TIMEOUT: Duration = Duration::from_secs(2);
+    const RUNTIME_ROUTE_HOP_TIMEOUT: Duration =
+        openshell_sandbox_backend::runtime_routed::ROUTE_HOP_TIMEOUT;
     /// Redirects followed from each supervisor address a dial starts at.
     const MAX_RUNTIME_ROUTE_REDIRECTS: usize = 2;
     /// Spares a routed runtime keeps unused at once: one at its owner, and in
@@ -310,6 +311,7 @@ mod linux {
         runtime: Arc<BoundaryRuntime>,
     ) -> Result<(), String> {
         let result = serve(config, runtime);
+        crate::process_events::log().close();
         process_runtime.shutdown_timeout(PROCESS_RUNTIME_SHUTDOWN_TIMEOUT);
         result
     }
@@ -1155,7 +1157,7 @@ mod linux {
         stream: tokio::net::TcpStream,
         /// The supervisor named itself, as only a pool member does.
         named: bool,
-        /// A member's route directory led here.
+        /// A member's redirect led here.
         redirected: bool,
     }
 
@@ -1820,10 +1822,12 @@ mod linux {
         // Do not retain the response sender while the client request direction
         // stays open: finite exchanges must still observe the server's EOF.
         let invalid_frames = outbound.downgrade();
+        let (cancel_inbound, inbound_cancelled) = tokio::sync::oneshot::channel();
         let mut inbound_closed = connection_closed.clone();
         tokio::spawn(async move {
             tokio::select! {
             _ = inbound_closed.changed() => {},
+            Ok(()) = inbound_cancelled => {},
             () = async {
             let mut mode = openshell_sandbox_backend::stream_adapter::Mode::Request;
             loop {
@@ -1860,6 +1864,7 @@ mod linux {
         tokio::spawn(async move {
             tokio::select! {
             _ = outbound_closed.changed() => {},
+            () = outbound.closed() => {},
             () = async {
             let mut mode = openshell_sandbox_backend::stream_adapter::Mode::Response;
             loop {
@@ -1870,6 +1875,11 @@ mod linux {
                 }
             }
             } => {},
+            }
+            // A reset must release both halves even if the inbound pump is
+            // blocked writing to the local stream. Backend EOF keeps it open.
+            if outbound.is_closed() {
+                let _ = cancel_inbound.send(());
             }
         });
         (application, ReceiverStream::new(outbound_rx))
@@ -2960,7 +2970,7 @@ mod linux {
                     .map(|()| true)
                     .map_err(|error| error.to_string()),
                 // Waiting reads status and may block for the process lifetime.
-                Request::Wait { .. } => self
+                Request::Wait { .. } | Request::ReadProcessEvents { .. } => self
                     .connections
                     .require_active(principal)
                     .map(|()| true)
@@ -3476,6 +3486,21 @@ mod linux {
                     provider_files,
                 ),
                 Request::Wait { process_id } => self.wait(&process_id),
+                Request::ReadProcessEvents {
+                    after_sequence,
+                    wait,
+                } => {
+                    let (events, lost) = crate::process_events::log().read(
+                        after_sequence,
+                        crate::process_events::MAX_READ,
+                        if wait {
+                            crate::process_events::READ_WAIT
+                        } else {
+                            Duration::ZERO
+                        },
+                    );
+                    Response::ProcessEvents { events, lost }
+                }
                 Request::Signal { process_id, signal } => self.signal(&process_id, signal),
                 Request::Terminate { process_id } => self.terminate(&process_id),
                 Request::Resize {
@@ -9315,6 +9340,26 @@ mod linux {
                     .all(|process| process.kind == ProcessKindWire::Main)
             );
 
+            // Reading process events holds no ownership guard, so a long
+            // poll never delays a promotion. Only the owner in force starts a
+            // read; one already waiting at promotion can still return events
+            // to the previous owner.
+            let read_events = Request::ReadProcessEvents {
+                after_sequence: None,
+                wait: true,
+            };
+            assert!(
+                boundary
+                    .authorize_request(&old, &read_events)
+                    .expect("the owner reads process events")
+                    .is_none()
+            );
+            assert!(
+                boundary
+                    .authorize_request(&candidate, &read_events)
+                    .is_err()
+            );
+
             // The owner is authorized for an operation and, still holding
             // that authorization, starts an exec the replacement's staged
             // snapshot does not show.
@@ -9388,9 +9433,16 @@ mod linux {
                     provider_files: std::collections::HashMap::new(),
                 },
                 Request::TerminateBoundary,
+                read_events.clone(),
             ] {
                 assert!(boundary.authorize_request(&old, &request).is_err());
             }
+            assert!(
+                boundary
+                    .authorize_request(&candidate, &read_events)
+                    .expect("the promoted owner reads process events")
+                    .is_none()
+            );
             let resumed = boundary.running_process(&process_id).expect("workload");
             assert!(!resumed.has_exited());
 

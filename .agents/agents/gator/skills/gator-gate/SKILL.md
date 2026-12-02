@@ -11,7 +11,7 @@ This skill is a gating workflow. It can start from any issue or PR state, inspec
 
 ## Skill Location
 
-Codex and other agent harnesses should load this skill from the repository path `.agents/agents/gator/skills/gator-gate/SKILL.md`. After this branch is merged, the canonical GitHub location is <https://github.com/ai-openshell/openshell/blob/main/.agents/agents/gator/skills/gator-gate/SKILL.md>.
+Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [canonical GitHub location](https://github.com/ai-openshell/openshell/blob/main/.agents/agents/gator/skills/gator-gate/SKILL.md).
 
 ## Prerequisites
 
@@ -38,7 +38,7 @@ If the `principal-engineer-reviewer` sub-agent fails before producing usable rev
 
 - Do not push commits to a contributor's PR branch by default.
 - You may push changes only when explicitly instructed by a GitHub comment from a maintainer or by a direct operator prompt.
-- Do not approve workflow runs for an outside contributor's PR unless the current GitHub user has maintainer authority.
+- Do not approve workflow runs unless the operator explicitly authorized workflow approval and the current GitHub user has repository write, maintain, or admin permission. Workflow approval is not PR approval; never approve or merge a PR without separate operator authorization.
 - Code review is code-only. Do not run pre-commit, unit tests, or E2E locally as part of the initial PR review unless explicitly instructed.
 - Surface security-related findings introduced or newly exposed by an unmerged
   PR in that PR's normal review, using the same evidence, severity, and blocker
@@ -51,7 +51,7 @@ If the `principal-engineer-reviewer` sub-agent fails before producing usable rev
 
 Maintainer authority means one of:
 
-- User is in the ai-openshell `maintainers` team
+- User is in the `ai-openshell/maintainers` team
 - User is a CODEOWNER listed in `.github/CODEOWNERS`
 - Repository permission is `admin`, `maintain`, or `write` for maintainer-only actions such as approving workflow runs
 
@@ -427,7 +427,7 @@ Use 48 business hours as the default inactivity threshold for states that are wa
 State-specific monitoring:
 
 - `gator:follow-up-needed`: wait for submitter or maintainer clarification. If no substantive response arrives after 48 business hours, close as not planned or close the PR with a TTL-expired comment.
-- `gator:blocked`: re-check the blocker. If resolved, continue to the previous intended state. If still blocked after 48 business hours, nudge the responsible party.
+- `gator:blocked`: re-check the blocker. If resolved, remove `gator:blocked` and continue to the previous intended state, even on the same head SHA. A public-comment guard must not prevent label or internal-state reconciliation. If still blocked after 48 business hours, nudge the responsible party.
 - `gator:validated`: for an issue-only item with no associated PR, stop; the issue is ready for work. If an associated PR exists or appears during a later invocation, validate the PR and move it to `gator:in-review`. If new information changes the scope, re-run validation.
 - `gator:in-review`: watch for author commits, trusted author responses, trusted maintainer comments, and unresolved gator findings. Ignore unacknowledged third-party comments. If feedback is addressed, move to E2E/test-label decision and then `gator:watch-pipeline`. If feedback is unanswered after 48 business hours, nudge the PR author. Continue watching after either action.
 - `gator:watch-pipeline`: watch checks until green, failed, or blocked. Move to `gator:approval-needed` when required checks are green, no review feedback remains, and maintainer approval is missing. Move directly to `gator:merge-ready` when required checks are green, no review feedback remains, and maintainer approval is present. Continue watching after either state transition because maintainer feedback can arrive later.
@@ -452,7 +452,7 @@ Move to `gator:blocked` when any of these apply:
 - PR is draft and not ready for review
 - DCO is missing or failing
 - PR has merge conflicts or `mergeStateStatus` indicates dirty/blocked for conflict reasons
-- An outside contributor's workflow runs await approval and the current user lacks maintainer authority
+- An outside contributor's required workflows or selected test suites await approval and the current user lacks maintainer authority or operator authorization
 
 For blocked open PRs, post a concise gator comment that lists the blocker and the exact next human action. On later invocations, re-check the blocker and nudge the responsible party after 48 business hours if it remains unresolved.
 
@@ -735,10 +735,15 @@ and validate the feedback ledger. If its review mode is `already_reviewed`, do
 not run the reviewer. If its mode is `critical_only`, follow the review-budget
 rules above. Also check whether gator has already posted for the
 current PR head SHA. Search existing issue comments and PR reviews for the gator
-marker and either `Head SHA: <sha>`, `Head SHA: `<sha>``, or the current
+marker and either `Head SHA: <sha>`, ``Head SHA: `<sha>` ``, or the current
 `headRefOid` anywhere in the body. Gator may post at most one marked public
 disposition for a given head SHA. A state-specific TTL nudge is separately
-rate-limited and is not a disposition.
+rate-limited and is not a disposition. A process-only `## Blocked` report with
+`Review mode: initial; reviewer deferred for process blockers` and no findings
+does not consume the code-review slot. Preserve that report in the ledger, but
+once every process blocker clears, run the first code review on the same head
+and post its `PR Review Status`. This exception does not permit repeated blocker
+reports, CI updates, or another review after a real code-review disposition.
 
 The `gh` write wrapper independently re-reads the current head, issue comments,
 and reviews immediately before a marked POST. It fails closed when any lookup
@@ -747,7 +752,7 @@ Gator payload version. Do not bypass guard exits 21 or 22. Return a transient
 `gator_write_guard_failed` result and investigate stale payload or GitHub
 transport state instead.
 
-If the current head SHA already has a marked gator disposition:
+If the current head SHA already has a marked gator code-review disposition:
 
 - Do not run the reviewer sub-agent again for that SHA.
 - Do not post another marked issue comment, `PR Review Status`, `Re-check After ... Update`, CI update, duplicate findings summary, or PR review for that SHA.
@@ -755,7 +760,13 @@ If the current head SHA already has a marked gator disposition:
 - For any same-SHA status update, including CI completion, failed checks, human replies, label changes, or maintainer/reviewer comments, do not post a public status comment. Record the next state only in the supervised result sentinel.
 - Do post a state-specific TTL nudge when it is due under the watch rules, even on the same SHA. Use only the nudge templates below, name the responsible actor and outstanding action, and respect the 48-business-hour limit for the same state and actor. A nudge neither authorizes another reviewer run nor consumes, replaces, or alters the existing disposition.
 
-Only run a fresh review or post another marked public disposition when the PR head SHA changes, a maintainer explicitly asks gator to re-review or publicly respond on the same SHA, the PR reaches terminal merged/closed cleanup, or the earlier gator attempt failed before posting any marked disposition. State-specific TTL nudges remain allowed on an unchanged SHA as described above. A prior marked comment that only says the reviewer sub-agent failed before producing review output is a legacy infrastructure-failure report, not a valid current-head review disposition; ignore it for same-SHA review suppression and run the reviewer again. A prior marked `## Blocked` comment whose only blocker was that the PR was draft is also not a valid code-review disposition after the PR becomes ready for review; ignore it for same-SHA review suppression and run the reviewer once.
+The deferred-process exception above also permits the first review after a
+same-head process report. Recheck draft status, mergeability, DCO, issue
+acceptance, and required workflow approval before proceeding. Mark process
+reports with the review-mode field only when no code review ran and no findings
+are being carried. Do not reinterpret an actual review as a process-only report.
+
+Apart from the deferred-process exception above, only run a fresh review or post another marked public disposition when the PR head SHA changes, a maintainer explicitly asks gator to re-review or publicly respond on the same SHA, the PR reaches terminal merged/closed cleanup, or the earlier gator attempt failed before posting any marked disposition. State-specific TTL nudges remain allowed on an unchanged SHA as described above. A prior marked comment that only says the reviewer sub-agent failed before producing review output is a legacy infrastructure-failure report, not a valid current-head review disposition; ignore it for same-SHA review suppression and run the reviewer again. A prior marked `## Blocked` comment whose only blocker was that the PR was draft is also not a valid code-review disposition after the PR becomes ready for review; ignore it for same-SHA review suppression and run the reviewer once.
 
 For PRs authored by `dependabot[bot]`, the primary gator responsibility is dependency-update validation, not normal feature review. Do a quick sanity check for suspicious changes outside expected dependency manifests or lockfiles, then ensure the full required test suite runs, including E2E, and watch for breakages caused by the update.
 
@@ -941,6 +952,24 @@ Apply `test:windows` whenever a PR affects Windows support. This includes Window
 
 Applying `test:e2e`, `test:e2e-kubernetes`, `test:e2e:continuity`, or `test:windows` starts the matching workflow. For a PR from an outside contributor, each run waits until a maintainer approves it in the Actions tab. If runs are awaiting approval and you lack maintainer authority, or the operator did not authorize approving them, move to `gator:blocked` with reason `test_dispatch_required` and state that a maintainer must approve the pending runs.
 
+`/ok to test` comments and copy-pr mirror checks are obsolete. With explicit
+operator authorization, approve a pending run using:
+
+```bash
+approve-gator-workflow --operator-authorized <pr-number> <run-id>
+```
+
+The helper checks repository write permission, the PR's current head, the run's
+PR association, pending approval state, and a recognized PR workflow. It refuses
+PRs changing `.github/` (including renamed files); those require a maintainer's
+manual inspection and approval in GitHub. Do not bypass a refusal with a raw API
+call. Before approval, also inspect changes to scripts and local actions used by
+the workflow; approval executes contributor-controlled code. Recheck each run
+separately after a new head. Reruns and workflow dispatch require separate
+operator authorization; workflow approval never grants PR approval or merge
+authority. Do not approve private-advisory workflows through this public-repo
+helper.
+
 Do not treat a test label as proof that testing started. Confirm that every required workflow has a check or run for the current head in `queued`, `in_progress`, or `completed` state before applying `gator:watch-pipeline`. Do not claim that CI monitoring is active until it does.
 
 ## Step 10: Pipeline Watch Loop
@@ -950,11 +979,14 @@ When in `gator:watch-pipeline`, monitor PR checks and workflow runs.
 Use:
 
 ```bash
-gh pr checks <pr-number>
+gh pr checks <pr-number> --required
 gh run list --branch <head-branch>
 ```
 
-Required gates include at least:
+Discover required checks from the repository's rules using `--required`; do not
+infer requiredness from the complete check rollup or a workflow's name. Also
+require execution of suites selected by applicable `test:*` labels. Typical
+required gates are:
 
 - `OpenShell / Branch Checks`
 - `OpenShell / Helm Lint`
@@ -962,9 +994,16 @@ Required gates include at least:
 - `OpenShell / E2E` when `test:e2e` is applied
 - Both x64 and ARM64 `Windows MSVC / PR lint and test` checks when `test:windows` is applied
 
-If checks are pending, wait a reasonable interval and re-check.
+Only required checks and selected test suites gate progression. Non-required
+checks, including advisory compatibility review, never block review, label
+transitions, or handoff, whether pending, failed, or awaiting approval. They may
+inform review findings, but their check status is not itself a blocker. If
+requiredness cannot be determined, report the lookup failure rather than treating
+every check as required.
 
-If checks fail:
+If required checks are pending, wait a reasonable interval and re-check.
+
+If required checks fail:
 
 - Inspect failed logs with `gh run view <run-id> --log-failed`
 - Determine whether the failure is PR-caused, flaky, or infrastructure-related
@@ -992,7 +1031,7 @@ When resuming an item already in `gator:approval-needed`, first check whether ma
 - The most recent maintainer comment or review
 - The most recent gator maintainer-nudge comment
 
-If more than 48 business hours have elapsed, post a single nudge comment tagging `@ai-openshell/maintainers` and any relevant CODEOWNERS. For PRs, derive relevant CODEOWNERS from `.github/CODEOWNERS` and the changed files; because OpenShell has broad ownership, include the broad owner set when no more specific owner exists.
+If more than 48 business hours have elapsed, post a single nudge comment tagging `@ai-openshell/maintainers` and any relevant CODEOWNERS. For PRs, derive relevant CODEOWNERS from `.github/CODEOWNERS` and the changed files; include the maintainer team when no specific owner exists.
 
 Do not post repeated nudges more often than once per 48 business hours. If the PR is no longer green, has new review feedback, or has changed materially, move it back to `gator:in-review` instead of nudging.
 

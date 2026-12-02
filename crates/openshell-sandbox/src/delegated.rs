@@ -18,6 +18,7 @@ use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, LaunchTypeId, Process as OcsfProcess,
     ProcessActivityBuilder, SeverityId, StatusId, ocsf_emit, sanitize_cmd_line_for_audit,
 };
+use openshell_sandbox_backend::boundary_protocol::ExitStatusWire;
 
 use crate::process::{ProcessHandle, ProcessStatus, ResolvedWorkspace};
 
@@ -27,7 +28,12 @@ fn ocsf_ctx() -> openshell_ocsf::ContextRef<'static> {
 
 /// The Process Activity event for a launched workload. `cmd_line` is bounded and
 /// redacted; the arguments stay out of `message`.
-fn process_launch_event(program: &str, args: &[String], pid: u32) -> openshell_ocsf::OcsfEvent {
+fn process_launch_event(
+    executable: &str,
+    program: &str,
+    args: &[String],
+    pid: u32,
+) -> openshell_ocsf::OcsfEvent {
     let cmd_line = sanitize_cmd_line_for_audit(
         std::iter::once(program).chain(args.iter().map(String::as_str)),
     );
@@ -38,7 +44,7 @@ fn process_launch_event(program: &str, args: &[String], pid: u32) -> openshell_o
         .severity(SeverityId::Informational)
         .status(StatusId::Success)
         .launch_type(LaunchTypeId::Spawn)
-        .process(OcsfProcess::new(program, i64::from(pid)).with_cmd_line(&cmd_line))
+        .process(OcsfProcess::new(executable, i64::from(pid)).with_cmd_line(&cmd_line))
         .actor_process(crate::process::ocsf_launcher_process())
         .message(format!("Process started: pid={pid}"))
         .build()
@@ -148,10 +154,20 @@ pub async fn spawn_workload(
         .register_process_group(handle.pid(), terminal.clone(), signal_lock.clone())
         .map_err(|error| miette::miette!(error.to_string()))?;
 
-    ocsf_emit!(process_launch_event(program, args, handle.pid()));
+    let recorded_launch = crate::process_events::record_launch(handle.pid(), program);
+    let executable = recorded_launch
+        .as_ref()
+        .map_or(program, crate::process_events::Launched::executable);
+    ocsf_emit!(process_launch_event(
+        executable,
+        program,
+        args,
+        handle.pid()
+    ));
 
     Ok(SpawnedAgent {
         handle,
+        launched: recorded_launch,
         timeout_secs,
         terminal,
         signal_lock,
@@ -165,6 +181,7 @@ pub async fn spawn_workload(
 /// Owned workload process and its live boundary capabilities.
 pub struct SpawnedAgent {
     handle: ProcessHandle,
+    launched: Option<crate::process_events::Launched>,
     timeout_secs: u64,
     terminal: Arc<AtomicBool>,
     signal_lock: Arc<std::sync::Mutex<()>>,
@@ -220,6 +237,12 @@ impl SpawnedAgent {
         };
         self.boundary_runtime
             .unregister_process_group(self.handle.pid(), &self.terminal);
+        if let Some(launched) = self.launched.take() {
+            launched.record_exit(status.signal().map_or_else(
+                || ExitStatusWire::Exited(status.code()),
+                ExitStatusWire::Signaled,
+            ));
+        }
         let _ = self.main_session.finish(status.code(), false).await;
         self.main_session.mark_terminal_reported();
         Ok(status)
@@ -282,7 +305,7 @@ mod tests {
             "two words".to_string(),
             "--token=s3cret".to_string(),
         ];
-        let event = process_launch_event("/usr/bin/agent", &args, 42);
+        let event = process_launch_event("/usr/bin/agent", "/usr/bin/agent", &args, 42);
         let json = event.to_json().unwrap();
 
         assert_eq!(json["process"]["name"], "/usr/bin/agent");
