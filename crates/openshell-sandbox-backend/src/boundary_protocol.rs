@@ -1070,6 +1070,9 @@ pub struct ProcessEventWire {
     pub kind: ProcessEventKindWire,
     /// When the runtime observed the event, in milliseconds since the epoch.
     pub time_ms: i64,
+    /// Redacted, bounded command line of a launch; empty when not recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cmd_line: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

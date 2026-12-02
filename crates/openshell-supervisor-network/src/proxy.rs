@@ -10152,6 +10152,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &Process::from_bypass("/usr/bin/python3", "42", "/usr/bin/bash"),
             "allow_example",
             false,
+            "opa",
         );
         for event in [denied, allowed] {
             let json = serde_json::to_value(event).unwrap();
