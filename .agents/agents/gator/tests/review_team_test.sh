@@ -97,6 +97,11 @@ fi
 if [[ "$id" == review-networking && " ${FAKE_NO_ANALYSIS:-} " != *" $id "* ]]; then
     extra="$(jq -c --argjson n "$FAKE_RULES" '. + {checklist: [range(1; $n + 1) | {rule: ., applies: false, verdict: "not_applicable"}]}' <<<"$extra")"
 fi
+if [[ "$id" == principal-engineer-reviewer && "$prompt" == *'## Specialist consult available'* &&
+      -z "${FAKE_NO_CONSULT_FIELD:-}" ]]; then
+    extra="$(jq -c --argjson consults "${FAKE_CONSULTS:-[]}" '. + {consults: $consults}' <<<"$extra")"
+fi
+[[ "$id" != "${FAKE_TIMEOUT_MEMBER:-}" ]] || exit 124
 jq -n --arg h "$head" --arg m "$mode" --argjson f "$findings" --argjson x "$extra" \
     '{schema_version: 1, reviewed_head_sha: $h, review_mode: $m, findings: $f} + $x' > "$out"
 echo "tokens used"
@@ -107,13 +112,18 @@ export FAKE_RULES="$(grep -cE '^[0-9]+\. ' "$GATOR_DIR/skills/gator-gate/referen
 export REVIEW_TEAM_SUBAGENT="$tmp/fake-subagent" FAKE_HEAD="$head" FAKE_CALLS="$tmp/calls"
 
 run_team() {
+    local args=()
+    [[ "${TEST_FULL:-}" != 1 ]] || args+=(--full)
     : > "$FAKE_CALLS"
     : > "$FAKE_CALLS.reasoning"
     rm -f "$tmp/out.json"
-    FAKE_MODE="$1" "$TEAM" --task "$tmp/task.md" --ledger "$tmp/ledger.json" \
+    FAKE_MODE="$1" "$TEAM" "${args[@]}" --task "$tmp/task.md" --ledger "$tmp/ledger.json" \
         --diff "$tmp/$2" --out "$tmp/out.json" 2> "$tmp/stderr"
 }
 calls() { sort "$FAKE_CALLS" | tr '\n' ' '; }
+
+# The original parallel roster remains available for replay.
+TEST_FULL=1
 
 # Initial review without networking changes: no networking member; no findings
 # from focused members skips the merge and returns the generalist output.
@@ -248,6 +258,85 @@ REVIEW_TEAM_MEMBERS="review-networking" run_team initial net-path.diff
 [[ "$(calls)" == "principal-engineer-reviewer review-networking " ]]
 REVIEW_TEAM_MEMBERS="review-security review-correctness review-networking" run_team initial plain.diff
 [[ "$(calls)" == "principal-engineer-reviewer review-correctness review-security " ]]
+
+unset TEST_FULL
+
+# Networking changes alone don't trigger a consult; the generalist decides.
+ledger initial
+run_team initial net-path.diff
+[[ "$(cat "$FAKE_CALLS")" == principal-engineer-reviewer ]]
+jq -e '.specialist_consults == [] and (has("consults") | not)' "$tmp/out.json" >/dev/null
+
+cat "$tmp/net-path.diff" "$tmp/plain.diff" > "$tmp/mixed.diff"
+net_path=crates/openshell-supervisor-network/src/l7/rest.rs
+consults="$(jq -nc --arg path "$net_path" '[{
+    member:"review-networking", question:"Check the changed proxy path for reload ordering.", paths:[$path]
+}]')"
+FAKE_CONSULTS="$consults" FAKE_FINDINGS=review-networking \
+    REVIEW_TEAM_WORKDIR="$tmp/scoped" run_team initial mixed.diff
+[[ "$(cat "$FAKE_CALLS")" == $'principal-engineer-reviewer\nreview-networking\nreview-merge' ]]
+grep -q '# Networking review checklist' "$tmp/scoped/review-networking.prompt.md"
+grep -q 'Check the changed proxy path for reload ordering.' "$tmp/scoped/review-networking.prompt.md"
+cmp "$tmp/net-path.diff" "$tmp/scoped/review-networking.diff"
+jq -e '.specialist_consults == ["review-networking"] and
+    .merge_report.merged[0].sources == ["review-networking:review-networking-01"]' "$tmp/out.json" >/dev/null
+
+# A concrete question can select a specialist even when the old path and
+# added-line heuristics would not have triggered it.
+manual="$(jq -c '.[0].paths = ["crates/openshell-server/src/grpc/sandbox.rs"]' <<<"$consults")"
+FAKE_CONSULTS="$manual" run_team initial plain.diff
+[[ "$(cat "$FAKE_CALLS")" == $'principal-engineer-reviewer\nreview-networking' ]]
+jq -e '.specialist_consults == ["review-networking"]' "$tmp/out.json" >/dev/null
+
+two_consults="$(jq -c '. + [.[0] | .member = "review-contracts" |
+    .paths = ["crates/openshell-server/src/grpc/sandbox.rs"]]' <<<"$consults")"
+for budget in 2 any -1 99999999999999999999999999999999999999999999; do
+    OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET="$budget" FAKE_CONSULTS="$two_consults" \
+        REVIEW_TEAM_WORKDIR="$tmp/two" run_team initial mixed.diff
+    [[ "$(calls)" == "principal-engineer-reviewer review-contracts review-networking " ]]
+    [[ "$(head -n 1 "$FAKE_CALLS")" == principal-engineer-reviewer ]]
+    cmp "$tmp/net-path.diff" "$tmp/two/review-networking.diff"
+    cmp "$tmp/plain.diff" "$tmp/two/review-contracts.diff"
+    jq -e '.specialist_consults == ["review-networking", "review-contracts"]' "$tmp/out.json" >/dev/null
+done
+OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET=0 run_team initial mixed.diff
+[[ "$(cat "$FAKE_CALLS")" == principal-engineer-reviewer ]]
+if OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET=0 FAKE_CONSULTS="$consults" run_team initial mixed.diff; then
+    echo "expected budget zero to reject a consult" >&2
+    exit 1
+fi
+if OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET=any FAKE_CONSULTS="$(jq -c '. + .' <<<"$consults")" \
+    run_team initial mixed.diff; then
+    echo "expected duplicate specialists to be rejected even with an uncapped budget" >&2
+    exit 1
+fi
+
+for invalid in \
+    "$(jq -c '.[0].member = "not-a-reviewer"' <<<"$consults")" \
+    "$(jq -c '.[0].paths = ["../outside.rs"]' <<<"$consults")" \
+    "$(jq -c '.[0].question = " "' <<<"$consults")" \
+    "$two_consults"; do
+    if FAKE_CONSULTS="$invalid" run_team initial mixed.diff; then
+        echo "expected invalid consult to fail" >&2
+        exit 1
+    fi
+    [[ "$(cat "$FAKE_CALLS")" == $'principal-engineer-reviewer\nprincipal-engineer-reviewer' ]]
+    [[ ! -e "$tmp/out.json" ]]
+done
+
+ledger critical_only GATOR-aaaaaaaa-01
+ineligible="$(jq -c '.[0].member = "review-compatibility"' <<<"$consults")"
+if FAKE_CONSULTS="$ineligible" run_team critical_only net-path.diff; then
+    echo "expected specialist unavailable in critical_only to be rejected" >&2
+    exit 1
+fi
+if FAKE_CONSULTS="$consults" FAKE_TIMEOUT_MEMBER=review-networking run_team critical_only net-path.diff; then
+    echo "expected timed-out consult to fail without a review" >&2
+    exit 1
+fi
+[[ "$(cat "$FAKE_CALLS")" == $'principal-engineer-reviewer\nreview-networking' ]]
+grep -q 'consult timed out' "$tmp/stderr"
+[[ ! -e "$tmp/out.json" ]]
 
 # Modes that do not need a review are rejected.
 ledger already_reviewed

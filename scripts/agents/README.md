@@ -49,7 +49,8 @@ sections:
   reasoning effort.
 - `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval,
   transient failure logging threshold, and `options`: named runtime choices
-  with their allowed `values` and a `default`. Select one at launch with
+  with a `default` and allowed `values`, a `min_integer` for a numeric range,
+  or both. Select one at launch with
   `--option NAME=VALUE`; the prompt reads it as `{{OPTION_<NAME>}}`.
 - `profile_paths`: ordered directories to scan for provider profile YAML files.
 - `settings`: sandbox-scoped settings to apply after the sandbox is created.

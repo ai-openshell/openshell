@@ -51,10 +51,12 @@ only the account ID from local Codex auth, or you can set `CODEX_ACCOUNT_ID`.
 It deletes each sandbox when review or grading completes, including after an
 execution timeout. Use a new output directory for every run.
 
-Pass `--team` to replay `bin/review-team` with the payload's team
-configuration. `REVIEW_TEAM_MEMBERS` and `REVIEW_TEAM_MEMBER_REASONING` override
-the roster and focused-member reasoning for that run. Otherwise the run replays
-the subagent that `agent.yaml` exposes as
+Pass `--team` to replay selective consults, or `--full-team` to compare with
+the original parallel roster. For selective consults, pass
+`--specialist-budget N` (default `1`; `any` or `-1` allows all eligible
+specialists). `REVIEW_TEAM_MEMBERS` overrides the roster for
+`--full-team`; `REVIEW_TEAM_MEMBER_REASONING` applies to either team option.
+Without a team option, the run replays the subagent that `agent.yaml` exposes as
 `REVIEWER_COMMAND`, with the manifest's harness model and reasoning. Use
 `--manifest` to replay another manifest, `--expose` for another exposed
 command, or `--reviewer-command` for an arbitrary command. A reviewer command

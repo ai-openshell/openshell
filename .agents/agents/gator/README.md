@@ -104,7 +104,7 @@ The manifest-driven launcher at `scripts/agents/run.sh` reads `agent.yaml`, whic
 The launcher:
 
 - Scans `profile_paths` in manifest order and imports or updates `providers/github-gator.yaml`.
-- Creates or updates the `github-gator` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
+- Creates or updates the `github-gator` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-v2` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
 - For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
@@ -136,9 +136,19 @@ Set `GATOR_CODEX_ACCESS_CREDENTIAL_KEY` or pass `--codex-access-key` if the gato
 
 To run Gator as the `gator-review-bot` GitHub App, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the App PEM and pass `--option github=app`. The gateway mints installation tokens scoped to `ai-openshell/openshell` with the permissions in `agent.yaml`; the sandbox sees only a placeholder. App launches cannot reach private advisory forks.
 
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write** for the App to resolve review threads. Approve updated permissions on the installation before launching. Relaunch older watchers with the default `github-gator-app-v2` provider, or choose a fresh custom provider name. Refreshing an older provider keeps its original token scopes. The sandbox policy still permits thread resolution and blocks push and merge routes.
+
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
-Use `--once` for a single reconciliation cycle. Use `--poll-interval <seconds>` to change the default 15-minute watch cadence. Use `--option reviewer=team` to review with the review team instead of the single `principal-engineer-reviewer` (`--option reviewer=single`, the default).
+Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
+to change the default 15-minute watch cadence. Use `--option reviewer=team`
+to let the generalist request scoped specialist consults. Set
+`--option specialist_budget=N` to cap the number per review (default `1`;
+`0` skips consults; `any` or `-1` allows every eligible specialist). Gator
+records which specialists ran in the PR review's collapsed metadata. The
+default `--option reviewer=single` runs the generalist alone.
+The specialist budget counts consults per review. It is separate from the
+three-round budget for posting new Warnings.
 
 The launcher preserves gateway-owned Codex refresh material without reading host refresh material or forcing rotation on subsequent launches. Lookup, configuration, and rotation errors fail the launch rather than triggering an automatic reset. After reauthenticating Codex locally, pass `--reset-refresh` only when you intend to replace the shared provider's refresh ownership; this affects other sandboxes using that provider.
 
@@ -153,8 +163,8 @@ approval. PR approval, merging, reruns, and dispatch require separate authorizat
 With `--option github=app`, Gator directly approves the reviewed head of a
 maintainer-authored PR once it has cleared review and CI. The
 `OpenShell / Maintainer Approval` check independently verifies the App review,
-author, and head. Required CI and CODEOWNER reviews still apply. The PR author
-merges in GitHub.
+author, head, and provenance of every PR commit. Required CI and CODEOWNER
+reviews still apply. The PR author merges in GitHub.
 
 Before enabling this flow, require `OpenShell / Maintainer Approval` from
 GitHub Actions in the `main` ruleset and verify that GitHub counts the App

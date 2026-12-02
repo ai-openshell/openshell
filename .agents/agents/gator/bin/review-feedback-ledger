@@ -63,6 +63,7 @@ query(
           id
           isResolved
           isOutdated
+          viewerCanResolve
           path
           line
           resolvedBy {
@@ -195,6 +196,9 @@ read_input "$@" | jq '
         ([capture("Patch ID: `?(?<id>[0-9A-Fa-f]{40})`?").id][0] // null);
     def marked_payload_version:
         ([capture("Gator payload: `?(?<version>[0-9]+)`?").version | tonumber][0] // null);
+    def marked_specialist_consults:
+        ([capture("(?m)^- Specialist consults: (?<members>none|review-[a-z]+(?:, review-[a-z]+)*)\\r?$").members][0] // null)
+        | if . == "none" then [] elif . == null then null else split(", ") end;
     def is_code_review_body:
         contains("## PR Review Status") or contains("## Re-check After");
 
@@ -238,6 +242,7 @@ read_input "$@" | jq '
                     merge_base_sha: ((.body // "") | marked_sha("Merge base SHA")),
                     patch_id: ((.body // "") | marked_patch_id),
                     payload_version: ((.body // "") | marked_payload_version),
+                    specialist_consults: ((.body // "") | marked_specialist_consults),
                     author: (.user.login // null),
                     author_association: (.author_association // null),
                     state: (.state // null),
@@ -263,6 +268,7 @@ read_input "$@" | jq '
                     merge_base_sha: ((.body // "") | marked_sha("Merge base SHA")),
                     patch_id: ((.body // "") | marked_patch_id),
                     payload_version: ((.body // "") | marked_payload_version),
+                    specialist_consults: ((.body // "") | marked_specialist_consults),
                     author: (.user.login // null),
                     author_association: (.author_association // null),
                     submitted_at: (.created_at // null),
@@ -289,6 +295,7 @@ read_input "$@" | jq '
                     ),
                     is_resolved: .isResolved,
                     is_outdated: .isOutdated,
+                    viewer_can_resolve: .viewerCanResolve,
                     path,
                     line,
                     resolved_by: (.resolvedBy.login // null),

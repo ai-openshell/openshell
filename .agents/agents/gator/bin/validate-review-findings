@@ -53,7 +53,11 @@ jq -es --slurpfile ledger "$2" '
         ($scope.mode | IN("initial", "follow_up", "critical_only") | not) or
         .reviewed_head_sha != $scope.current_head_sha or
         .review_mode != $scope.mode or
-        (.findings | type != "array")
+        (.findings | type != "array") or
+        (has("specialist_consults") and
+            (.specialist_consults |
+                (type == "array" and length == (unique | length) and
+                    all(.[]; type == "string" and test("^review-[a-z]+$"))) | not))
     ) then
         error("invalid review findings envelope")
     else

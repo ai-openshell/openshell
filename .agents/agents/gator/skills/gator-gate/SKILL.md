@@ -126,7 +126,8 @@ history or reopen the unchanged PR.
 
 Before every fresh reviewer run, collect Gator review summaries, general
 findings, issue-comment dispositions, inline review threads, replies, resolution
-state, resolver, stable finding IDs, and review-head context:
+state, viewer resolution permission, resolver, stable finding IDs, and
+review-head context:
 
 ```bash
 review-feedback-ledger ai-openshell openshell <pr-number> \
@@ -143,6 +144,8 @@ jq -e '
 
 Treat the ledger as required reviewer input, not optional background:
 
+- Before invoking the reviewer, check for a same-head
+  `review_thread_resolution_required` result as described below.
 - Verify whether the PR author, resolver, or replying actor is trusted under the rules above.
 - Treat `review_scope.mode` and `previous_reviewed_sha` as authoritative. Use
   `initial` for a complete PR review, `follow_up` for an unresolved-feedback
@@ -208,12 +211,29 @@ still-open finding, or a thread whose disposition is ambiguous. General
 findings and issue comments have no review thread to resolve; retain their
 durable disposition in the ledger.
 
+In App mode, use the resolver even if the ledger reports
+`viewer_can_resolve: false`; GitHub's mutation response determines whether
+the installation can resolve the thread.
+
 Thread resolution is required housekeeping for an addressed inline finding,
 not a new review disposition, and does not consume the one-disposition-per-head
-SHA slot. If GitHub does not confirm every requested resolution, do not advance
-the Gator state or post the follow-up disposition. Return
+SHA slot. If the resolver exits 3, GitHub requires a permitted user to close
+a thread. Keep `gator:in-review` and do not post a follow-up disposition.
+Return `status: blocked` with `reason: review_thread_resolution_required`,
+`next_poll_seconds: 900`, and fields `pr_number`, `head_sha`, and
+`finding_ids` identifying the denied resolutions. In `notes`, link or name
+the threads a maintainer needs to resolve.
+
+On later cycles, check the most recent matching resolution block in
+`/sandbox/.openshell-agent/history.jsonl` before invoking the reviewer. If
+the PR head is unchanged and a listed thread is still open and cannot be
+resolved by the current identity, repeat the blocked result without rerunning
+the reviewer or retrying the mutation. Resume reconciliation once a permitted
+user resolves those threads, the permission changes, or the head changes.
+
+If GitHub does not confirm every requested resolution for any other reason,
+keep the current state and retry reconciliation later. Return
 `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"review_thread_resolution_failed","notes":"GitHub did not confirm every requested Gator thread resolution. Retry reconciliation before advancing the PR state."}`
-and retry the reconciliation later.
 
 ## Labels
 
@@ -791,8 +811,9 @@ For PRs authored by `dependabot[bot]`, the primary gator responsibility is depen
 
 Use the reviewer the sandbox prompt selects: the `principal-engineer-reviewer`
 sub-agent for `single`, or the review team for `team`. The team runs the same
-reviewer as its generalist plus focused members chosen by
-`references/review-team.json`, and merges their findings into one envelope.
+generalist first. It may request scoped specialist consults within the
+operator's budget, to answer concrete questions or cover broad or sensitive
+changed surfaces. The runner combines the findings into one envelope.
 In both cases, include in `task.md`:
 
 - PR title, body, linked issues, labels, and files
@@ -829,7 +850,7 @@ In both cases, include in `task.md`:
   `LEFT` for a deleted line), severity, finding ID, and concise comment body
 - Instruction not to rely on local test execution
 
-When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. For the review team, save the mode-appropriate diff from `task.md` to `review.diff` (the full PR diff for `initial`, `<previous_reviewed_sha>..HEAD` otherwise); the team uses its changed paths and added lines to choose members. Run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run:
+When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. For the review team, save the mode-appropriate diff to `review.diff` (the full PR diff for `initial`, `<previous_reviewed_sha>..HEAD` otherwise); the runner uses it to scope any consult. Run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run:
 
 ```bash
 validate-review-findings review-findings.raw.json /tmp/gator-review-feedback-ledger.json > review-findings.json
@@ -885,6 +906,16 @@ Post findings using these rules:
   machine-readable blocked reason. Keep the canonical `Head SHA: <sha>` and
   `Gator payload: <version>` text intact inside the block so the write guard
   and feedback ledger can parse them.
+- In team mode, include the exact `- Specialist consults: <names or none>`
+  line in this block, including when the review has no findings. Generate it
+  from the runner's validated report, never from the requested consults:
+
+  ```bash
+  jq -er '.specialist_consults | if length == 0 then "none" else join(", ") end |
+    "- Specialist consults: \(.)"' review-findings.json
+  ```
+
+  Omit this line in single mode. The ledger reads it back on later rounds.
 - Do not hide an action a person must take. When blocked, approval-needed, or
   awaiting clarification, put one plain-language `Action required:` sentence
   in the visible summary. Keep the redundant state code and operational detail
@@ -1198,6 +1229,7 @@ Non-blocking suggestions:
 - Patch ID: `<stable patch id>`
 - Gator payload: `<payload version>`
 - Review mode: `<initial|follow_up|critical_only>`
+- Specialist consults: <comma-separated specialist IDs or none; omit in single mode>
 - Previous reviewed SHA: `<sha or none>`
 - Review budget exhausted: `<yes|no>`
 - Maintainer decision required: `<yes|no — concrete reason when yes>`

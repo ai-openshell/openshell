@@ -48,11 +48,13 @@ gateway_cmd sandbox upload --no-git-ignore "$name" "$REPLAY_PAYLOAD" /sandbox/re
     --env "CODEX_REASONING=${CODEX_REASONING:-high}" \
     --env "REVIEW_TEAM_MEMBERS=${REVIEW_TEAM_MEMBERS:-}" \
     --env "REVIEW_TEAM_MEMBER_REASONING=${REVIEW_TEAM_MEMBER_REASONING:-}" \
+    --env "REVIEW_TEAM_SPECIALIST_BUDGET=${REPLAY_SPECIALIST_BUDGET:-1}" \
     "$name" -- bash -c '
         set -euo pipefail
         export HOME=/sandbox/replay-home CODEX_HOME=/sandbox/replay-home/.codex
         export OPENSHELL_AGENT_PAYLOAD_DIR=/sandbox/replay-payload/payload
         export OPENSHELL_AGENT_HARNESS="$3"
+        export OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET="$REVIEW_TEAM_SPECIALIST_BUDGET"
         export PATH="$OPENSHELL_AGENT_PAYLOAD_DIR/bin:$PATH"
         if [[ -n "$CODEX_ACCOUNT_ID" ]]; then
             source "$OPENSHELL_AGENT_PAYLOAD_DIR/runtime/harnesses/codex/prepare-auth.sh"

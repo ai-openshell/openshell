@@ -8,7 +8,7 @@ supported consumer. Buf checks structural protobuf compatibility separately;
 review what descriptor checks cannot establish, such as runtime semantics and
 SDK exposure.
 
-Read the complete changed-file list first. Public behavior changes are not
+Read the supplied changed-file list first. Public behavior changes are not
 limited to SDK directories. Compare the base and head revisions of each
 affected contract, and follow callers, consumers, tests, and docs at both.
 

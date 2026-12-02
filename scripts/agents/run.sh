@@ -263,13 +263,23 @@ ARGV.drop(2).each do |pair|
   end
   chosen_options[name] = value
 end
+def validate_option(name, spec, value)
+  values = Array(spec.fetch("values", [])).map(&:to_s)
+  minimum = spec["min_integer"]
+  return if values.include?(value)
+  return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
+
+  supported = values.dup
+  supported << "integer >= #{minimum}" if minimum
+  abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
+end
 resolved_options = declared_options.to_h do |name, spec|
   abort "invalid option name '#{name}': expected [a-z][a-z0-9_]*" unless name.to_s.match?(/\A[a-z][a-z0-9_]*\z/)
-  values = Array(spec.fetch("values")).map(&:to_s)
   value = chosen_options.fetch(name, spec.fetch("default").to_s)
-  unless values.include?(value)
-    abort "unsupported value '#{value}' for option '#{name}' (supported: #{values.join(', ')})"
+  if spec.key?("min_integer") && !spec["min_integer"].is_a?(Integer)
+    abort "min_integer for option '#{name}' must be an integer"
   end
+  validate_option(name, spec, value)
   [name, value]
 end
 emit_array "OPTION_ENV_ARGS", resolved_options.map { |name, value| "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}" }
@@ -289,9 +299,7 @@ providers = manifest.fetch("providers", []).select do |provider|
   when_options = provider.fetch("option", {})
   when_options.each do |name, value|
     abort "provider #{provider.fetch('id')} uses undeclared option '#{name}'" unless declared_options.key?(name)
-    unless Array(declared_options[name].fetch("values")).map(&:to_s).include?(value.to_s)
-      abort "provider #{provider.fetch('id')} uses unsupported value '#{value}' for option '#{name}'"
-    end
+    validate_option(name, declared_options[name], value.to_s)
   end
   (provider["harness"].nil? || provider["harness"] == harness) &&
     when_options.all? { |name, value| resolved_options[name] == value.to_s }

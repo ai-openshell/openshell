@@ -267,13 +267,20 @@ GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
 
 In App mode, Gator submits a separate approving review on the current head of
 a maintainer-authored PR after review and CI are complete. The required
-`OpenShell / Maintainer Approval` check decides whether it counts. When that
-check, required CI, and any CODEOWNER reviews are satisfied, the PR author can
-merge in GitHub. The default `user` identity never approves PRs.
+`OpenShell / Maintainer Approval` check decides whether it counts, including
+whether every commit has verified maintainer provenance. When that check,
+required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
+in GitHub. The default `user` identity never approves PRs.
 
-If the launch fails while configuring or rotating `github-gator-app` refresh,
-check that the app installation grants every permission in `agent.yaml`. To
-replace the key, launch with the new key and a new `--github-provider NAME`.
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
+for the App to resolve review threads. Approve the updated permissions on the
+installation before launching. Relaunch older watchers with the default
+`github-gator-app-v2` provider, or use a fresh `--github-provider NAME` if you
+use a custom name. Rotating an older provider keeps its original scopes.
+
+If App token minting fails, check that the installation grants every
+permission in `agent.yaml`. To replace the key, launch with the new key and a
+new `--github-provider NAME`.
 This keeps the old provider serving while the replacement mints its first
 token. After the new launch succeeds, use the new provider name on subsequent
 launches. `--reset-refresh` does not reset the App provider. App launches cover only
@@ -282,9 +289,12 @@ launches. `--reset-refresh` does not reset the App provider. App launches cover 
 ### Review With The Team
 
 Gator reviews with the single `principal-engineer-reviewer` by default. Add
-`--option reviewer=team` to review with the review team instead: the same
-reviewer plus focused members chosen by review mode and changed code, merged
-into one review. The team costs several times the tokens of a single review.
+`--option reviewer=team` to let the generalist request focused specialist
+consults for concrete questions or broad or sensitive changed surfaces.
+Use `--option specialist_budget=N` to cap consults per review (default `1`;
+`0` skips consults; `any` or `-1` allows every eligible specialist). Gator
+lists the specialists that ran in its review metadata. This cap counts
+consults, independently of the PR's Warning-round budget.
 
 ```bash
 ./.agents/agents/gator/run.sh \
@@ -393,6 +403,10 @@ Prefer the state snapshot over scraping transient `/tmp` cycle output. Use the
 history file to tell whether a failure is repeating or whether the supervisor
 has begun a fresh cycle. Runtime logs remain useful for full command output and
 transport diagnostics.
+
+For `review_thread_resolution_required`, GitHub will not let the current
+identity resolve a fixed or waived thread. A permitted user can resolve the
+thread in GitHub; Gator keeps watching without repeating the review on that head.
 
 ## Restarting A Gator
 

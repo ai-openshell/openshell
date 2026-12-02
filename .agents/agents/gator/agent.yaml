@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 id: gator
-payload_version: 18
+payload_version: 19
 display_name: Gator Gate Agent
 description: Validate and monitor OpenShell GitHub issues and pull requests through the gator state machine.
 
@@ -23,10 +23,14 @@ runtime:
   poll_interval_seconds: 900
   max_transient_failures: 5
   options:
-    # single: the principal-engineer-reviewer alone. team: bin/review-team.
+    # single: generalist only. team: generalist with scoped specialist consults.
     reviewer:
       values: [single, team]
       default: single
+    specialist_budget:
+      min_integer: 0
+      values: [any, "-1"]
+      default: 1
     # user: the operator's `gh auth token`. app: the gator-review-bot GitHub App,
     # with the private key path in GATOR_GITHUB_APP_PRIVATE_KEY_FILE.
     github:
@@ -56,7 +60,8 @@ providers:
         export: true
 
   - id: github-app
-    name: github-gator-app
+    # The old provider keeps its read-only Contents scope on refresh.
+    name: github-gator-app-v2
     profile: github-app-gator
     option: {github: app}
     credential_mode: runtime
@@ -72,7 +77,8 @@ providers:
         - name: repository_ids
           value: "[1166129534]"
         - name: permissions
-          value: '{"actions":"write","checks":"read","contents":"read","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
+          # GitHub requires Contents write for resolveReviewThread.
+          value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
         - name: private_key
           secret: true
           source:

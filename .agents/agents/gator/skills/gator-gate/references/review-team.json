@@ -4,6 +4,7 @@
   "merge": "review-merge",
   "member_rules": "review-team-member.md",
   "retries": 1,
+  "consult_timeout_seconds": 300,
   "members": [
     {
       "id": "review-correctness",

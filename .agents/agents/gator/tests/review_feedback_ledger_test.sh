@@ -220,6 +220,18 @@ jq -n \
   }' > "$tmp/raw-ledger-input.json"
 
 "$LEDGER" --input "$tmp/raw-ledger-input.json" > "$tmp/ledger.json"
+jq '
+  .review_pages[0][0].body += "\n- Specialist consults: review-networking, review-security\n" |
+  .issue_comment_pages[0][0].body += "\n- Specialist consults: none\n" |
+  .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes[0].viewerCanResolve = false
+' "$tmp/raw-ledger-input.json" > "$tmp/consult-input.json"
+"$LEDGER" --input "$tmp/consult-input.json" > "$tmp/consult-ledger.json"
+jq -e '
+    any(.reviews[]; .specialist_consults == ["review-networking", "review-security"]) and
+    any(.issue_comments[]; .specialist_consults == []) and
+    any(.threads[]; .viewer_can_resolve == false)
+' "$tmp/consult-ledger.json" >/dev/null
+jq -e 'all(.dispositions[]; .specialist_consults == null)' "$tmp/ledger.json" >/dev/null
 
 jq -e '
     .schema_version == 4 and
@@ -426,7 +438,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 18
+   abort unless manifest.fetch("payload_version") == 19
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
