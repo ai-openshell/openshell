@@ -308,6 +308,9 @@ pub struct SandboxSpec {
     pub name: Option<String>,
     /// Container image reference (e.g. `registry.example.com/agents/python:latest`).
     pub image: Option<String>,
+    /// Digest-pinned, read-only OCI images attached at absolute paths for the
+    /// sandbox lifetime. The effective filesystem policy must allow each target.
+    pub image_mounts: Vec<ImageMount>,
     /// Labels attached to the sandbox.
     pub labels: HashMap<String, String>,
     /// Environment variables injected into the sandbox runtime.
@@ -325,6 +328,15 @@ pub struct SandboxSpec {
     pub service_exposures: Vec<ServiceExposure>,
     /// Restart behavior after the canonical main process exits.
     pub restart_policy: SandboxRestartPolicy,
+}
+
+/// A digest-pinned, read-only OCI image attached to a sandbox at an absolute path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageMount {
+    /// OCI image reference pinned by a SHA-256 digest.
+    pub image: String,
+    /// Absolute sandbox path where the image is attached.
+    pub target: String,
 }
 
 /// A loopback HTTP service to expose during sandbox creation.
