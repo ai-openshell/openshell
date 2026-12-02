@@ -927,7 +927,7 @@ async fn build_config_bootstrap(
             Err(error) => return Err(error),
         };
         if let Err(error) =
-            require_policy_capabilities(&supported_capabilities, sandbox_config.policy.as_ref())
+            require_policy_capabilities(state, &supported_capabilities, &sandbox_config)
         {
             if !reject_unsupported_endpoint_transport(&mut sandbox_config, &error) {
                 sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
@@ -2309,7 +2309,7 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
         let bootstrap = build_config_bootstrap(
             state,
             &sandbox,
-            vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+            openshell_core::extension_protocol::policy_capabilities(true),
         )
         .await
         .unwrap();

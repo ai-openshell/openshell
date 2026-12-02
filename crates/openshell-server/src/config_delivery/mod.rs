@@ -455,7 +455,7 @@ async fn build_sandbox_config(
     };
     match built {
         Ok((inputs, mut snapshot)) => Ok(Some(
-            match require_policy_capabilities(&supported_capabilities, snapshot.policy.as_ref()) {
+            match require_policy_capabilities(state, &supported_capabilities, &snapshot) {
                 Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
                 Err(error) => {
                     if !reject_unsupported_endpoint_transport(&mut snapshot, &error) {
@@ -2027,9 +2027,7 @@ mod tests {
             provider_environment: bootstrap.and_then(|bootstrap| bootstrap.provider_environment),
             captured_seq: 0,
             rebuild: false,
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: openshell_core::extension_protocol::policy_capabilities(true),
         });
         (harness, record)
     }

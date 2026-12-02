@@ -208,19 +208,6 @@ pub fn analyze_provider_transports<S: BuildHasher>(
     Ok(analyze_engine_provider_transports(&engine, provider_rules))
 }
 
-/// Derive the host and port selectors of a policy's inspected HTTP endpoints.
-///
-/// # Errors
-/// Returns an error if the policy cannot be loaded.
-pub fn http_endpoint_selectors(source: &str) -> Result<Vec<(String, u16)>> {
-    let engine =
-        CedarEngine::from_policy_str(source).map_err(|error| miette::miette!("{error}"))?;
-    Ok(engine
-        .configured_l7_endpoints()
-        .map(|(host, port, _, _)| (host, port))
-        .collect())
-}
-
 /// Returns the first inspected `host:port` that `endpoint` selects when it
 /// sets `tls: skip`.
 ///
