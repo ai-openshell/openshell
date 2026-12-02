@@ -637,7 +637,7 @@ fn build_request_authority_mismatch_finding(ctx: &L7EvalContext) -> openshell_oc
         .build()
 }
 
-fn build_credential_resolution_event(
+pub(crate) fn build_credential_resolution_event(
     ctx: &L7EvalContext,
     method: &str,
     endpoint_mismatch: bool,

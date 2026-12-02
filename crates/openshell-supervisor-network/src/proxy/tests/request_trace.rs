@@ -515,8 +515,10 @@ network_policies:
     };
     let response = String::from_utf8(response).unwrap();
     let records = capture.events.json_events();
-    let expected_records = if policy_denied || credential_failure {
+    let expected_records = if policy_denied {
         1
+    } else if credential_failure {
+        2
     } else if upstream_failure {
         3
     } else {
@@ -544,7 +546,12 @@ network_policies:
     assert!(record.get("status_id").is_none());
     assert!(record.get("status_detail").is_none());
     for (index, control) in records.iter().enumerate() {
-        if upstream_failure && index == 1 {
+        if credential_failure && index == 1 {
+            assert_eq!(control["status_detail"], "credential_unavailable");
+            assert_eq!(control["firewall_rule"]["type"], "credential-binding");
+            assert_eq!(control["action_id"], 2);
+            assert_eq!(control["http_response"]["code"], 500);
+        } else if upstream_failure && index == 1 {
             assert_eq!(control["status_detail"], "upstream_http_transport_failure");
             assert_eq!(control["status_id"], 2);
             assert_eq!(control["http_request"]["http_method"], "GET");

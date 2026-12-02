@@ -5554,6 +5554,21 @@ fn rewrite_forward_request_reported(
     Ok((output, substitutions))
 }
 
+/// Record a forward request answered with 500 because its credential
+/// placeholder could not be resolved.
+fn emit_forward_credential_unavailable(
+    l7_ctx: &crate::l7::relay::L7EvalContext,
+    method: &str,
+    correlation: Option<&crate::l7::correlation::RequestCorrelation>,
+) {
+    crate::l7::correlation::emit_request_events(
+        correlation,
+        [crate::l7::relay::build_credential_resolution_event(
+            l7_ctx, method, false,
+        )],
+    );
+}
+
 fn initial_forward_body_prefix_len(header_str: &str, overflow: &[u8]) -> usize {
     match crate::l7::rest::parse_body_length(header_str) {
         Ok(crate::l7::provider::BodyLength::None) => 0,
@@ -7186,6 +7201,7 @@ async fn handle_forward_proxy_inner(
                     HttpOutcome::PlatformError,
                     Some("credential_injection_failed"),
                 );
+                emit_forward_credential_unavailable(&l7_ctx, method, request_correlation);
                 respond(
                     client,
                     &build_json_error_response_with_request_id(
