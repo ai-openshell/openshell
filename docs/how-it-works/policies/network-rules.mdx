@@ -153,14 +153,21 @@ on any port where the endpoint uses provider credentials, a credential binding,
 or request signing. Other inspected HTTP endpoints accept both transports.
 The default applies separately to each port in `ports`.
 
-Upgrade the gateway and supervisors before relying on this field. An older
-gateway cannot preserve the new field. An upgraded gateway refuses to deliver
-a policy that requires transport enforcement to an incompatible supervisor.
+Upgrade supervisors before upgrading the gateway. The default TLS-only rule on
+port 443 and credentialed endpoints requires supervisor transport enforcement
+even when `allowed_transports` is omitted. During a gateway-first rolling
+upgrade, any sandbox whose effective policy contains an inspected HTTP endpoint
+on port 443, a credentialed inspected HTTP endpoint, or an explicit
+`allowed_transports` list receives a fail-closed unadmitted configuration until
+its supervisor is upgraded. Older gateways also cannot preserve explicit
+`allowed_transports` fields.
 
 When upgrading, check clients that send plaintext to those endpoints. Allow
 `plaintext` explicitly only if the route is trusted to carry the request and
 any credentials it uses without encryption. A failed TLS handshake never
-retries in plaintext. Transport restrictions apply even in `audit` mode.
+retries in plaintext. Transport restrictions apply even in `audit` mode, and
+inspected HTTP endpoints fail closed on the raw transparent TCP path instead of
+bypassing HTTP/TLS inspection.
 
 Use this field with `rest`, `graphql`, `websocket`, `json-rpc`, or `mcp`.
 Native TCP and opaque `tls: skip` rules keep their existing behavior and do
@@ -214,8 +221,11 @@ matching deny rule takes precedence over any allow, regardless of where either
 appears in the file. If one matching rule inspects requests and another does
 not, OpenShell inspects the connection, and the rule without `protocol` adds no
 request access. Endpoints that can match the same host and port must also agree
-on settings such as `tls` and `allowed_ips`. Inspected HTTP endpoints must agree
-on the effective transports for each shared port, even across different paths.
+on settings such as `tls` and `allowed_ips`. Inspected HTTP endpoints that
+overlap on the same host and port intersect their effective transports (for
+example, a credentialed or `tls`-only endpoint tightens a shared port to TLS),
+while disjoint transport sets (`[tls]` versus `[plaintext]`) and mixing `sql`
+with inspected HTTP on the same host and port are rejected.
 
 For example, suppose one rule allows `GET /repos/**` on a host and another rule
 for the same host, port, and binary denies `GET /repos/private/**`. OpenShell
