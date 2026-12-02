@@ -84,6 +84,7 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
         |snapshot| snapshot.state,
     );
     state.entries.push(WarmPoolEntry {
+        namespace: None,
         session_id: request.registration.runtime_descriptor.session_id,
         created_at_ms: now_ms(),
         last_attempt_at_ms: None,
@@ -1964,6 +1965,82 @@ async fn warm_claim_collection_and_retirement_fence_delayed_intent_publication()
 }
 
 #[tokio::test]
+async fn a_stalled_credential_overwrite_retains_its_cleanup_handle() {
+    let (fixture, pool, prepared) = setup().await;
+    let candidate = "interrupted-claim";
+    let mut payload = pool
+        .assignment(&prepared.registration.route)
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    let handle = pool
+        .write_material(&payload, candidate, b"pending", None)
+        .await
+        .unwrap();
+    payload.material_handle = handle.encode_to_vec();
+    payload.activation_candidate = true;
+    payload.phase = RecordPhase::WritingMaterial;
+    pool.store
+        .put_if(
+            MATERIAL_CANDIDATE_OBJECT_TYPE,
+            candidate,
+            candidate,
+            "",
+            &serde_json::to_vec(&payload).unwrap(),
+            None,
+            WriteCondition::MustCreate,
+        )
+        .await
+        .unwrap();
+
+    pool.remove_stale_candidates().await;
+    assert_eq!(fixture.candidates().await, 1);
+    pool.write_material(&payload, candidate, b"test launch", Some(handle))
+        .await
+        .unwrap();
+    // No publication or confirmation follows the backend write.
+    pool.remove_stale_candidates().await;
+    assert_eq!(fixture.candidates().await, 0);
+    assert!(pool.load_material(&payload).await.is_err());
+}
+
+#[tokio::test]
+async fn a_journal_retirement_fences_a_staged_claim() {
+    use openshell_supervisor_control::warm_pool::WarmPoolUpdate;
+    let (_, pool, prepared) = setup().await;
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    *lock(&pool.staged_gate) = Some((reached, resumed));
+    let worker = pool.clone();
+    let intent = claim_intent(&prepared, "sandbox-a");
+    let task = tokio::spawn(async move { worker.reserve_warm_claim("default", intent).await });
+    wait.await.unwrap();
+    let mut snapshot = pool
+        .warm_pool_state("default", &prepared.pool_id)
+        .await
+        .unwrap()
+        .unwrap();
+    snapshot.state.entries[0].retiring = true;
+    assert!(
+        pool.update_warm_pool(WarmPoolUpdate {
+            workspace: "default".into(),
+            pool_id: prepared.pool_id,
+            state: snapshot.state,
+            expected_version: Some(snapshot.resource_version),
+            finish_drain: false,
+        })
+        .await
+        .unwrap()
+    );
+    resume.send(()).unwrap();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        openshell_supervisor_control::WarmClaimReservation::Unavailable
+    ));
+}
+
+#[tokio::test]
 async fn caller_annotation_cannot_block_or_replace_a_launch_decision() {
     let (_, pool, prepared) = setup().await;
     let intent = claim_intent(&prepared, "sandbox-a");
@@ -2303,4 +2380,138 @@ async fn retirement_cleanup_is_bounded_and_preserves_active_assignments() {
         .await;
     assert_eq!(pool.all_assignments().await.unwrap().len(), 1);
     assert_eq!(fixture.candidates().await, 0);
+}
+
+#[tokio::test]
+async fn status_only_conflict_retries_warm_admission_without_leaking_material() {
+    let (fixture, pool, prepared) = setup().await;
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    *lock(&pool.staged_gate) = Some((reached, resumed));
+    let worker = pool.clone();
+    let intent = claim_intent(&prepared, "sandbox-a");
+    let task = tokio::spawn(async move { worker.record_warm_claim("default", intent).await });
+    wait.await.unwrap();
+    fixture
+        .sandbox("sandbox-a", "generation-1", SandboxPhase::Starting)
+        .await;
+    resume.send(()).unwrap();
+    assert!(task.await.unwrap().is_ok());
+    assert_eq!(fixture.candidates().await, 0);
+    assert!(
+        pool.warm_claim("default", &prepared.registration.route)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn activated_and_retired_sessions_detach_without_physical_inventory() {
+    for dedicated in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+            .await;
+        let mut pool = fixture.replica("gateway-a");
+        Arc::get_mut(&mut pool).unwrap().dedicated = dedicated;
+        let mut prepared = preparation(&fixture, "").await;
+        if dedicated {
+            prepared
+                .registration
+                .runtime_descriptor
+                .resource_claims
+                .insert(
+                    "kubernetes.supervisor_pod_uid".into(),
+                    "supervisor-1".into(),
+                );
+        }
+        let physical = prepared
+            .registration
+            .runtime_descriptor
+            .session_id
+            .to_string();
+        prepared.registration.runtime_descriptor.generation = physical.clone();
+        prepared
+            .registration
+            .runtime_descriptor
+            .provisioning_evidence
+            .generation = physical;
+        pool.prepare_runtime(prepared.clone()).await.unwrap();
+        pool.record_warm_claim("default", claim_intent(&prepared, "sandbox-a"))
+            .await
+            .unwrap();
+        let refresh = async || {
+            let snapshot = pool
+                .warm_pool_state("default", "test-pool")
+                .await
+                .unwrap()
+                .unwrap();
+            pool.update_warm_pool(openshell_supervisor_control::warm_pool::WarmPoolUpdate {
+                finish_drain: false,
+                workspace: "default".into(),
+                pool_id: "test-pool".into(),
+                expected_version: Some(snapshot.resource_version),
+                state: snapshot.state,
+            })
+            .await
+            .unwrap();
+        };
+        refresh().await;
+        assert_eq!(
+            pool.warm_pool_state("default", "test-pool")
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .entries
+                .len(),
+            1
+        );
+        pool.activate_runtime(activation(&prepared, "sandbox-a"))
+            .await
+            .unwrap();
+        let record = pool
+            .assignment(&prepared.registration.route)
+            .await
+            .unwrap()
+            .unwrap();
+        pool.retire_assignment(&record).await.unwrap();
+        refresh().await;
+        assert!(
+            pool.warm_pool_state("default", "test-pool")
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .entries
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn retired_tombstones_do_not_consume_live_withdrawal_batch() {
+    let (fixture, pool, prepared) = setup().await;
+    pool.activate_runtime(activation(&prepared, "sandbox-a"))
+        .await
+        .unwrap();
+    fixture
+        .sandbox("sandbox-a", "generation-1", SandboxPhase::Stopped)
+        .await;
+    let live = pool
+        .assignment(&prepared.registration.route)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut records = BTreeMap::new();
+    for index in 0..70 {
+        let mut tombstone = live.clone();
+        tombstone.payload.phase = RecordPhase::Retired;
+        tombstone.payload.route = format!("aa-retired-{index:03}");
+        records.insert(tombstone.payload.route.clone(), tombstone);
+    }
+    records.insert(live.payload.route.clone(), live.clone());
+    pool.sweep_ended_instances(&records).await;
+    assert_eq!(pool.controller.pool_withdrawals(), vec![live.payload.route]);
 }

@@ -353,8 +353,19 @@ impl KubernetesComputeDriver {
     ) -> Result<Vec<WarmRuntimeResource>, KubernetesDriverError> {
         self.check_warm_runtime_support()?;
         let namespace = self.warm_runtime_namespace(workspace).await?;
+        self.list_pool_in_namespace(workspace, &namespace, pool_id, unclaimed_only)
+            .await
+    }
+
+    async fn list_pool_in_namespace(
+        &self,
+        workspace: &str,
+        namespace: &str,
+        pool_id: Option<&str>,
+        unclaimed_only: bool,
+    ) -> Result<Vec<WarmRuntimeResource>, KubernetesDriverError> {
         let api = self
-            .supported_agent_sandbox_api(self.client.clone(), &namespace)
+            .supported_agent_sandbox_api(self.client.clone(), namespace)
             .await
             .map_err(KubernetesDriverError::Message)?;
         let pool_selector =
@@ -396,13 +407,19 @@ impl KubernetesComputeDriver {
         &self,
         resource: &WarmRuntimeResource,
     ) -> Result<WarmRuntimeRetirement, KubernetesDriverError> {
-        self.check_warm_runtime_support()?;
-        let namespace = self.warm_runtime_namespace(&resource.workspace).await?;
-        if namespace != resource.namespace {
+        if self.warm_runtime_namespace(&resource.workspace).await? != resource.namespace {
             return Err(invalid("warm runtime namespace changed"));
         }
+        self.retire_recorded_warm_runtime(resource).await
+    }
+
+    async fn retire_recorded_warm_runtime(
+        &self,
+        resource: &WarmRuntimeResource,
+    ) -> Result<WarmRuntimeRetirement, KubernetesDriverError> {
+        self.check_warm_runtime_support()?;
         let api = self
-            .supported_agent_sandbox_api(self.client.clone(), &namespace)
+            .supported_agent_sandbox_api(self.client.clone(), &resource.namespace)
             .await
             .map_err(KubernetesDriverError::Message)?;
         let Some(mut object) = api
@@ -523,7 +540,13 @@ impl KubernetesComputeDriver {
         let ns = Api::<Namespace>::all(self.client.clone())
             .get(namespace)
             .await
-            .map_err(KubernetesDriverError::from_kube)?;
+            .map_err(|error| match error {
+                KubeError::Api(ref response) if matches!(response.code, 429 | 500..=599) => {
+                    KubernetesDriverError::Message(error.to_string())
+                }
+                KubeError::Api(_) => KubernetesDriverError::Precondition(error.to_string()),
+                other => KubernetesDriverError::from_kube(other),
+            })?;
         Ok(self.warm_pod_identity(&ns))
     }
 
@@ -858,7 +881,7 @@ fn validate_pod(
 ) -> Result<(), KubernetesDriverError> {
     ensure_unclaimed(object)?;
     if pod.metadata.deletion_timestamp.is_some() {
-        return Err(invalid("warm Pod is terminating"));
+        return Err(KubernetesDriverError::StalePreparation);
     }
     if annotation(object, RELEASE_AUTHORIZED) != Some("true")
         && pod

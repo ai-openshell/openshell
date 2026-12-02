@@ -164,6 +164,16 @@ impl SupervisorPool {
                         return matching_claim(intent, previous)
                             .map(|intent| WarmClaimReservation::Reserved(Box::new(intent)));
                     }
+                    if self
+                        .claim_journal_fence(
+                            &record.payload,
+                            intent.registration.runtime_descriptor.session_id,
+                        )
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(WarmClaimReservation::Unavailable);
+                    }
                 }
                 let sandbox = self
                     .store
@@ -457,6 +467,113 @@ impl SupervisorPool {
         workspace: &str,
         intent: WarmClaimIntent,
     ) -> Result<WarmClaimIntent, String> {
+        self.record_warm_claim_attempt(workspace, intent, TRANSITION_ATTEMPTS)
+            .await
+    }
+
+    /// Journal the opaque backend handle before writing launch credentials into it.
+    /// Allocating a slot writes only a non-secret marker.
+    async fn stage_warm_material(
+        &self,
+        payload: &mut AssignmentPayload,
+        material: &[u8],
+    ) -> Result<(String, crate::persistence::WriteResult), String> {
+        let candidate = Uuid::new_v4().to_string();
+        let handle = self
+            .write_material(payload, &candidate, b"pending", None)
+            .await?;
+        payload.material_handle = handle.encode_to_vec();
+        payload.activation_candidate = true;
+        payload.phase = RecordPhase::WritingMaterial;
+        let staged = match self
+            .store
+            .put_if(
+                MATERIAL_CANDIDATE_OBJECT_TYPE,
+                &candidate,
+                &candidate,
+                "",
+                &encode(payload)?,
+                None,
+                WriteCondition::MustCreate,
+            )
+            .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.discard_candidate(&candidate, payload).await;
+                return Err(format!("stage warm launch material: {error}"));
+            }
+        };
+        let written = self
+            .write_material(payload, &candidate, material, Some(handle.clone()))
+            .await?;
+        if written != handle {
+            self.delete_material(payload, written).await?;
+            return Err("credential driver changed the staged launch material handle".into());
+        }
+        // The confirmed row can now be collected without reading the backend.
+        payload.phase = RecordPhase::Admitting;
+        let staged = match self
+            .store
+            .put_if(
+                MATERIAL_CANDIDATE_OBJECT_TYPE,
+                &candidate,
+                &candidate,
+                "",
+                &encode(payload)?,
+                None,
+                WriteCondition::MatchResourceVersion(staged.resource_version),
+            )
+            .await
+        {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                self.discard_candidate(&candidate, payload).await;
+                return Err(format!("confirm warm launch material: {error}"));
+            }
+        };
+        Ok((candidate, staged))
+    }
+
+    async fn claim_journal_fence(
+        &self,
+        payload: &AssignmentPayload,
+        session: openshell_core::SandboxSessionId,
+    ) -> Result<Option<AtomicWrite>, String> {
+        let pool = payload
+            .pool_id
+            .as_deref()
+            .ok_or("missing preparation pool")?;
+        let Some(snapshot) = self.warm_pool_state(&payload.workspace, pool).await? else {
+            return Ok(None);
+        };
+        if snapshot
+            .state
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.target_size == 0)
+            || !snapshot
+                .state
+                .entries
+                .iter()
+                .any(|e| e.session_id == session && !e.retiring)
+        {
+            return Ok(None);
+        }
+        Ok(Some(AtomicWrite::Update {
+            object_type: warm_pool::OBJECT_TYPE.into(),
+            id: warm_pool::identity(&payload.workspace, pool)?,
+            payload: encode(&snapshot.state)?,
+            expected_version: snapshot.resource_version,
+        }))
+    }
+
+    async fn record_warm_claim_attempt(
+        &self,
+        workspace: &str,
+        intent: WarmClaimIntent,
+        retries: usize,
+    ) -> Result<WarmClaimIntent, String> {
         intent.registration.validate().map_err(|e| e.to_string())?;
         let route = &intent.registration.route;
         let record = self
@@ -535,6 +652,13 @@ impl SupervisorPool {
             })
             .map_err(|e| e.to_string())?,
         );
+        let journal = self
+            .claim_journal_fence(
+                &record.payload,
+                intent.registration.runtime_descriptor.session_id,
+            )
+            .await?
+            .ok_or("warm pool no longer offers this spare")?;
         let bytes = encode(&intent)?;
         if bytes.len() > openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES {
             return Err("warm claim intent is too large".into());
@@ -542,30 +666,9 @@ impl SupervisorPool {
         // Use the physical route's owner even after activation. Each writer gets
         // a fresh credential path, and the staging row fences late publication.
         let mut staged_payload = claim_material(&record.payload);
-        let handle = self.store_material(&staged_payload, &bytes).await?;
-        staged_payload.material_handle = handle.encode_to_vec();
-        staged_payload.activation_candidate = true;
-        staged_payload.phase = RecordPhase::Admitting;
-        let candidate = Uuid::new_v4().to_string();
-        let staged = match self
-            .store
-            .put_if(
-                MATERIAL_CANDIDATE_OBJECT_TYPE,
-                &candidate,
-                &candidate,
-                "",
-                &encode(&staged_payload)?,
-                None,
-                WriteCondition::MustCreate,
-            )
-            .await
-        {
-            Ok(staged) => staged,
-            Err(error) => {
-                let _ = self.delete_material(&staged_payload, handle).await;
-                return Err(format!("stage warm claim: {error}"));
-            }
-        };
+        let (candidate, staged) = self
+            .stage_warm_material(&mut staged_payload, &bytes)
+            .await?;
         #[cfg(test)]
         {
             let gate = lock(&self.staged_gate).take();
@@ -587,6 +690,7 @@ impl SupervisorPool {
         let result = self
             .store
             .write_atomically(&[
+                journal,
                 AtomicWrite::Update {
                     object_type: ASSIGNMENT_OBJECT_TYPE.into(),
                     id: assignment_object_id(route, &payload.writer),
@@ -603,16 +707,25 @@ impl SupervisorPool {
                 },
                 AtomicWrite::Delete {
                     object_type: MATERIAL_CANDIDATE_OBJECT_TYPE.into(),
-                    id: candidate,
+                    id: candidate.clone(),
                     expected_version: staged.resource_version,
                 },
             ])
             .await;
         match result {
             Ok(_) => Ok(intent),
-            Err(PersistenceError::Conflict { .. }) => {
-                let previous = self.warm_claim(workspace, route).await?;
-                matching_claim(intent, previous)
+            Err(error @ PersistenceError::Conflict { .. }) if retries > 0 => {
+                let candidate_unchanged = self
+                    .store
+                    .get(MATERIAL_CANDIDATE_OBJECT_TYPE, &candidate)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|row| row.resource_version == staged.resource_version);
+                if !candidate_unchanged {
+                    return Err(format!("persist warm claim: {error}"));
+                }
+                self.discard_candidate(&candidate, &staged_payload).await;
+                Box::pin(self.record_warm_claim_attempt(workspace, intent, retries - 1)).await
             }
             Err(error) => Err(format!("persist warm claim: {error}")),
         }
@@ -1206,39 +1319,13 @@ impl SupervisorPool {
             prepared: false,
             ..record.payload.clone()
         };
-        let handle = self
-            .store_material(&payload, &assignment.launch_material)
+        let mut staged_payload = payload.clone();
+        let (candidate, staged) = self
+            .stage_warm_material(&mut staged_payload, &assignment.launch_material)
             .await?;
-        payload.material_handle = handle.encode_to_vec();
-        let candidate = Uuid::new_v4().to_string();
-        let staged_payload = AssignmentPayload {
-            activation_candidate: true,
-            phase: RecordPhase::Admitting,
-            ..payload.clone()
-        };
-        let staged = self
-            .store
-            .put_if(
-                MATERIAL_CANDIDATE_OBJECT_TYPE,
-                &candidate,
-                &candidate,
-                "",
-                &encode(&staged_payload)?,
-                None,
-                WriteCondition::MustCreate,
-            )
-            .await;
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                // This task can no longer publish. If the staging write was
-                // ambiguous, its candidate remains safe for later collection.
-                if let Err(cleanup) = self.delete_material(&payload, handle).await {
-                    warn!(route = %assignment.route, %cleanup, "could not remove unstaged activation material");
-                }
-                return Err(format!("stage runtime activation: {error}"));
-            }
-        };
+        payload
+            .material_handle
+            .clone_from(&staged_payload.material_handle);
         #[cfg(test)]
         {
             let gate = lock(&self.staged_gate).take();
@@ -1330,6 +1417,7 @@ impl SupervisorPool {
                 },
             );
         }
+        self.reconcile_requested.notify_one();
         self.discard_candidate(&obsolete, &record.payload).await;
         Ok(assignment.clone())
     }
@@ -1341,6 +1429,18 @@ impl SupervisorPool {
         candidate: &ObjectRecord,
         mut payload: AssignmentPayload,
     ) {
+        // A paused backend overwrite can still recreate a deleted slot. Keep its
+        // handle until the value proves that the write reached the backend.
+        if payload.phase == RecordPhase::WritingMaterial {
+            match self.load_material(&payload).await {
+                Ok(value) if value != b"pending" => {}
+                Ok(_) => return,
+                Err(error) => {
+                    warn!(%error, route = %payload.route, "could not inspect pending credential write");
+                    return;
+                }
+            }
+        }
         if payload.phase != RecordPhase::Reserved {
             payload.phase = RecordPhase::Reserved;
             let Ok(bytes) = encode(&payload) else {

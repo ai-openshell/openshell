@@ -119,6 +119,10 @@ replica, independent of which replica runs the compute driver's watch:
   under the assignment, owner, and Sandbox record versions. The member,
   process, and capacity slot remain unchanged. A material staging row also fences
   activation, so collection of a stalled attempt cannot race its publication.
+  The gateway allocates a credential slot with a non-secret marker and journals
+  its handle before storing the claim or activation credentials. A collector
+  keeps the handle while it sees the marker, since a delayed overwrite can
+  still complete. An interrupted allocation can leave a marker in the backend.
   The old material becomes collectible in the same transaction. A losing claim
   leaves the reservation intact; an exact retry of the winner is idempotent.
   A lost or leaving prepared owner requires withdrawal and replacement by the
@@ -135,10 +139,10 @@ replica, independent of which replica runs the compute driver's watch:
   atomically with a version check of its live journal entry and bootstrap epoch,
   so delayed requests cannot recreate a collected route. Existing preparations
   remain recoverable without a new admission.
-  The Kubernetes driver's default-on warm-pool reconciler derives capacity from
-  templates with startup tuning. It stores bounded creation intents in
-  `warm_pool_journal`, scoped by workspace and immutable template ID. Template
-  deletion leaves drain targets for restart-safe cleanup; sandbox creates are
+  The Kubernetes driver's warm pooling is disabled by default. When enabled, its
+  reconciler derives capacity from templates with startup tuning. It stores bounded
+  creation intents in `warm_pool_journal`, scoped by workspace and immutable
+  template ID. Template deletion leaves drain targets for restart-safe cleanup; sandbox creates are
   restricted to their original template ID, recorded in a gateway-owned annotation.
   Compare-and-swap updates and monotonically increasing configuration revisions
   prevent replica overfill and stale configuration rollback. Public runtime

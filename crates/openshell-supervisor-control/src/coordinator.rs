@@ -742,6 +742,8 @@ impl SharedSupervision {
             .await?;
         let activated = SandboxInstanceRegistration::from_assignment(&assignment)
             .map_err(|error| error.to_string())?;
+        self.controller
+            .await_activation(&activated.route, &activated.sandbox_id);
         // Publication belongs to durable pool reconciliation. An assign after
         // this await could revive a claim another replica already stopped.
         Ok(activated)
@@ -927,6 +929,15 @@ impl SharedSupervision {
     pub fn supervision(&self, route: &str, sandbox_id: &str) -> InstanceSupervision {
         match self.controller.observed(route) {
             ObservedInstance::Reported(status) => {
+                // Activation preserves the physical owner. A PREPARED report
+                // can therefore precede the activated snapshot on local and
+                // remote streams; it is not a verdict on the logical launch.
+                if !sandbox_id.is_empty()
+                    && status.sandbox_id.is_empty()
+                    && status.phase == crate::proto::SandboxInstancePhase::Prepared as i32
+                {
+                    return InstanceSupervision::Degraded;
+                }
                 let status = SandboxInstanceStatusReport::from_proto(&status);
                 if status.sandbox_id != sandbox_id || status.phase.is_terminal() {
                     InstanceSupervision::Unavailable

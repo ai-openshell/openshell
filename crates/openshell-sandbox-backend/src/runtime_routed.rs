@@ -31,6 +31,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tracing::instrument::WithSubscriber as _;
 
 use async_trait::async_trait;
 
@@ -364,7 +365,7 @@ impl RuntimeRouter {
         })?;
         let routes = Arc::new(Mutex::new(Routes::default()));
         let accept_task = runtime
-            .spawn(accept_loop(listener, routes.clone()))
+            .spawn(accept_loop(listener, routes.clone()).with_current_subscriber())
             .abort_handle();
         tracing::info!(%local_addr, "Routed runtime-initiated Sandbox Protocol listener ready");
         Ok(Arc::new(Self {
@@ -584,7 +585,7 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
                     if let Err(error) = route_connection(stream, &routes, permit).await {
                         tracing::debug!(%error, "rejected routed runtime connection");
                     }
-                });
+                }.with_current_subscriber());
             }
             Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
         }
@@ -680,7 +681,7 @@ async fn route_connection(
     queue.push_back(ParkedConnection { claim });
     drop(queue);
     spares.changed.notify_one();
-    tokio::spawn(monitor_parked(authenticated, receive, guard));
+    tokio::spawn(monitor_parked(authenticated, receive, guard).with_current_subscriber());
     Ok(())
 }
 
@@ -799,6 +800,52 @@ mod tests {
     use super::*;
     use crate::boundary_protocol::{SandboxTlsMaterial, generate_sandbox_tls_material};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_worker_diagnostics_keep_the_scoped_subscriber() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone)]
+        struct Capture(Arc<AtomicBool>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Message<'a>(&'a AtomicBool);
+                impl tracing::field::Visit for Message<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message"
+                            && format!("{value:?}").contains("rejected routed runtime connection")
+                        {
+                            self.0.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                event.record(&mut Message(&self.0));
+            }
+        }
+        let captured = Arc::new(AtomicBool::new(false));
+        let subscriber = tracing_subscriber::registry().with(Capture(captured.clone()));
+        let router = tracing::subscriber::with_default(subscriber, || {
+            RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+        });
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(router.local_addr())
+            .await
+            .unwrap();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !captured.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     /// A runtime: dial the router, name `route`, and serve `identity`'s TLS.
     async fn runtime_dial(

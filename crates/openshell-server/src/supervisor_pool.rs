@@ -236,6 +236,8 @@ struct OwnerRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RecordPhase {
+    /// A warm material candidate has a durable slot with a backend overwrite outstanding.
+    WritingMaterial,
     /// A recording reserved the route; nothing is published.
     Reserved,
     /// A launch recorded the instance and its launch material, and is
@@ -426,6 +428,7 @@ enum Reconciled {
 
 /// One gateway replica's view and maintenance of the pool.
 pub struct SupervisorPool {
+    reconcile_requested: tokio::sync::Notify,
     dedicated: bool,
     pub(crate) registrations: Arc<registration_watch::RegistrationWatch>,
     store: Arc<Store>,
@@ -458,6 +461,7 @@ pub struct SupervisorPool {
     sweep_from: Mutex<usize>,
     /// See [`MATERIAL_CANDIDATE_GRACE`].
     candidate_grace: Duration,
+    candidate_cursor: Mutex<Option<ObjectCursor>>,
     /// See [`RESERVATION_GRACE`].
     reservation_grace: Duration,
     /// Pauses the next recording once its material is staged.
@@ -859,6 +863,7 @@ impl SupervisorPool {
         spread: Arc<SupervisorSpread>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            reconcile_requested: tokio::sync::Notify::new(),
             dedicated: false,
             registrations: Arc::default(),
             store,
@@ -878,6 +883,7 @@ impl SupervisorPool {
             withdrawn_since: Mutex::new(HashMap::new()),
             sweep_from: Mutex::new(0),
             candidate_grace: MATERIAL_CANDIDATE_GRACE,
+            candidate_cursor: Mutex::new(None),
             reservation_grace: RESERVATION_GRACE,
             #[cfg(test)]
             staged_gate: Mutex::new(None),
@@ -1024,6 +1030,7 @@ impl SupervisorPool {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
+                    () = pool.reconcile_requested.notified() => {}
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             return;
@@ -1559,15 +1566,30 @@ impl SupervisorPool {
         payload: &AssignmentPayload,
         material: &[u8],
     ) -> Result<CredentialHandle, String> {
+        self.write_material(payload, &Uuid::new_v4().to_string(), material, None)
+            .await
+    }
+
+    async fn write_material(
+        &self,
+        payload: &AssignmentPayload,
+        object_id: &str,
+        material: &[u8],
+        slot: Option<CredentialHandle>,
+    ) -> Result<CredentialHandle, String> {
+        let existing = slot
+            .into_iter()
+            .map(|handle| (LAUNCH_MATERIAL_KEY.to_string(), handle))
+            .collect();
         let value = std::str::from_utf8(material)
             .map_err(|_| "sandbox instance launch material is not UTF-8".to_string())?;
         let handles = self
             .credentials
             .store_secrets_with_object_id(
                 material_owner(payload),
-                &Uuid::new_v4().to_string(),
+                object_id,
                 &HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]),
-                &HashMap::new(),
+                &existing,
             )
             .await
             .map_err(|status| {
@@ -1694,12 +1716,12 @@ impl SupervisorPool {
             RecordPhase::Published | RecordPhase::Admitting => {
                 Err("the sandbox instance route is recorded for another generation".to_string())
             }
-            RecordPhase::Reserved => {
+            RecordPhase::WritingMaterial | RecordPhase::Reserved => {
                 Err("the sandbox instance is being recorded by another gateway task".to_string())
             }
             RecordPhase::Retired => Err("the physical runtime has been retired".into()),
         };
-        if let Some(record) = self.assignment(&assignment.route).await.map_err(read)? {
+        let validate_existing = async |record: AssignmentRecord| {
             if record.payload.dedicated != self.dedicated {
                 return Err(
                     "runtime preparation belongs to a different supervisor topology".into(),
@@ -1710,17 +1732,21 @@ impl SupervisorPool {
             }
             if record.payload.prepared != assignment.prepared
                 || (assignment.prepared
-                    && (preparation.map(|(workspace, epoch, _)| (workspace, epoch))
+                    && (preparation.map(|(workspace, epoch, pool)| (workspace, epoch, Some(pool)))
                         != Some((
                             record.payload.workspace.as_str(),
                             record.payload.prepared_epoch,
+                            record.payload.pool_id.as_deref(),
                         ))
                         || self.load_material(&record.payload).await?
                             != assignment.launch_material))
             {
                 return Err("the runtime route is already reserved with different material".into());
             }
-            return existing(record);
+            existing(record)
+        };
+        if let Some(record) = self.assignment(&assignment.route).await.map_err(read)? {
+            return validate_existing(record).await;
         }
         let workspace = if let Some((workspace, _, _)) = preparation {
             workspace.to_string()
@@ -1786,14 +1812,15 @@ impl SupervisorPool {
             Ok(written) => written.resource_version,
             // Another recording reserved or published the route first.
             Err(PersistenceError::UniqueViolation { .. } | PersistenceError::Conflict { .. }) => {
-                return existing(
+                return validate_existing(
                     self.assignment(&payload.route)
                         .await
                         .map_err(read)?
                         .ok_or_else(|| {
                             "the sandbox instance record was concurrently removed".to_string()
                         })?,
-                );
+                )
+                .await;
             }
             Err(error) => return Err(format!("reserve supervisor pool instance: {error}")),
         };
@@ -1987,13 +2014,11 @@ impl SupervisorPool {
     /// other recording ever writes and that is never recreated once removed,
     /// so this check cannot race a publication. A bounded number per pass.
     async fn remove_stale_candidates(&self) {
+        let limit = u32::try_from(CLEANUP_PER_PASS).unwrap_or(u32::MAX);
+        let after = lock(&self.candidate_cursor).clone();
         let candidates = match self
             .store
-            .list_by_type(
-                MATERIAL_CANDIDATE_OBJECT_TYPE,
-                u32::try_from(CLEANUP_PER_PASS).unwrap_or(u32::MAX),
-                0,
-            )
+            .list_by_type_after(MATERIAL_CANDIDATE_OBJECT_TYPE, after.as_ref(), limit)
             .await
         {
             Ok(candidates) => candidates,
@@ -2001,6 +2026,11 @@ impl SupervisorPool {
                 warn!(%error, "could not list supervisor pool material candidates");
                 return;
             }
+        };
+        *lock(&self.candidate_cursor) = if candidates.len() == CLEANUP_PER_PASS {
+            candidates.last().map(ObjectCursor::from)
+        } else {
+            None
         };
         let grace_ms = i64::try_from(self.candidate_grace.as_millis()).unwrap_or(i64::MAX);
         for candidate in candidates {
@@ -2575,6 +2605,12 @@ impl SupervisorPool {
     /// of records per pass, so an instance whose withdrawal was lost with a
     /// gateway replica does not stay desired.
     async fn sweep_ended_instances(&self, desired: &BTreeMap<String, AssignmentRecord>) {
+        let desired: Vec<_> = desired
+            .values()
+            .filter(|record| {
+                record.payload.phase == RecordPhase::Published && !record.payload.prepared
+            })
+            .collect();
         if desired.is_empty() {
             return;
         }
@@ -2585,16 +2621,13 @@ impl SupervisorPool {
             start
         };
         let batch = desired
-            .values()
+            .iter()
             .cycle()
             .skip(start)
             .take(CLEANUP_PER_PASS.min(desired.len()))
-            .cloned()
+            .map(|record| (*record).clone())
             .collect::<Vec<_>>();
         for record in batch {
-            if record.payload.prepared {
-                continue;
-            }
             let sandbox = match self
                 .store
                 .get_message::<Sandbox>(&record.payload.sandbox_id)

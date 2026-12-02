@@ -23,6 +23,8 @@ pub struct WarmRuntimeTrust {
 #[serde(deny_unknown_fields)]
 pub struct WarmPoolEntry {
     pub session_id: SandboxSessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub created_at_ms: i64,
     pub last_attempt_at_ms: Option<i64>,
     pub last_ready_at_ms: Option<i64>,
@@ -45,17 +47,6 @@ pub struct WarmPoolPolicy {
     pub preparation_timeout_secs: u64,
 }
 
-impl WarmPoolPolicy {
-    /// Disabling is the only policy change permitted without a new revision.
-    #[must_use]
-    pub fn is_drain_of(&self, previous: &Self) -> bool {
-        self.target_size == 0
-            && self.max_size == previous.max_size
-            && self.max_age_secs == previous.max_age_secs
-            && self.preparation_timeout_secs == previous.preparation_timeout_secs
-    }
-}
-
 /// Bounded pool journal. Every replica acts on the same physical identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +66,7 @@ pub struct WarmPoolState {
 pub mod metrics {
     pub const CLAIMS_TOTAL: &str = "openshell_warm_pool_claims_total";
     pub const CLAIM_DURATION_SECONDS: &str = "openshell_warm_pool_claim_duration_seconds";
+    pub const OBSERVATION_INCOMPLETE: &str = "openshell_warm_pool_observation_incomplete";
     pub const SPARES: &str = "openshell_warm_pool_spares";
     pub const SUSPENDED_POOLS: &str = "openshell_warm_pool_suspended_pools";
     pub const LABEL_OUTCOME: &str = "outcome";

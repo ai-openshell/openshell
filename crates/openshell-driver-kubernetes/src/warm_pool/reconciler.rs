@@ -12,6 +12,7 @@ const BURST: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_MS: i64 = 30_000;
 const DISCONNECTED_MS: i64 = 60_000;
+const READY_OBSERVATION_MS: i64 = 15_000;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Snapshot of one successful inventory/plan pass. Readiness is observed from
@@ -86,13 +87,20 @@ fn plan(
         } else if let Some(resource) = resources.get(&entry.session_id) {
             entry.resource_uid = Some(resource.uid.clone());
         }
-        if ready.contains(&entry.session_id) {
+        if ready.contains(&entry.session_id)
+            && entry
+                .last_ready_at_ms
+                .is_none_or(|last| now.saturating_sub(last) >= READY_OBSERVATION_MS)
+        {
             entry.last_ready_at_ms = Some(now);
         }
         let age = now.saturating_sub(entry.created_at_ms);
         let unhealthy = entry.last_ready_at_ms.map_or_else(
             || age >= i64::try_from(pool.preparation_timeout_secs * 1000).unwrap_or(i64::MAX),
-            |last| now.saturating_sub(last) >= DISCONNECTED_MS,
+            |last| {
+                !ready.contains(&entry.session_id)
+                    && now.saturating_sub(last) >= DISCONNECTED_MS + READY_OBSERVATION_MS
+            },
         );
         entry.retiring |= age >= i64::try_from(pool.max_age_secs * 1000).unwrap_or(i64::MAX)
             || unhealthy
@@ -124,6 +132,7 @@ fn plan(
         .min(burst);
     for _ in 0..if prepare.is_some() { refill } else { 0 } {
         state.entries.push(WarmPoolEntry {
+            namespace: None,
             session_id: SandboxSessionId::new(),
             created_at_ms: now,
             last_attempt_at_ms: None,
@@ -139,6 +148,7 @@ fn plan(
     for resource in orphans.into_iter().take(burst) {
         actions.push(Action {
             entry: WarmPoolEntry {
+                namespace: None,
                 session_id: resource.session_id,
                 created_at_ms: now,
                 last_attempt_at_ms: None,
@@ -197,15 +207,30 @@ fn plan(
 /// inventory. Pools whose pass failed keep no stale contribution.
 fn record_pass(reports: &[WarmPoolReport]) {
     use openshell_supervisor_control::warm_pool::metrics::{
-        LABEL_STATE, SPARES, STATE_PENDING, STATE_READY, STATE_RETIRING, SUSPENDED_POOLS,
+        LABEL_STATE, OBSERVATION_INCOMPLETE, SPARES, STATE_PENDING, STATE_READY, STATE_RETIRING,
+        SUSPENDED_POOLS,
     };
     let total = |count: fn(&WarmPoolReport) -> usize| {
-        f64::from(u32::try_from(reports.iter().map(count).sum::<usize>()).unwrap_or(u32::MAX))
+        f64::from(
+            u32::try_from(
+                reports
+                    .iter()
+                    .filter(|report| !report.conflicted)
+                    .map(count)
+                    .sum::<usize>(),
+            )
+            .unwrap_or(u32::MAX),
+        )
     };
     metrics::gauge!(SPARES, LABEL_STATE => STATE_READY).set(total(|r| r.ready));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_PENDING).set(total(|r| r.pending));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_RETIRING).set(total(|r| r.retiring));
     metrics::gauge!(SUSPENDED_POOLS).set(total(|r| usize::from(r.suspended)));
+    metrics::gauge!(OBSERVATION_INCOMPLETE).set(if reports.iter().any(|r| r.conflicted) {
+        1.0
+    } else {
+        0.0
+    });
 }
 
 impl KubernetesComputeDriver {
@@ -275,14 +300,6 @@ impl KubernetesComputeDriver {
             // Another replica finished this drain after target discovery.
             return Ok(WarmPoolReport::default());
         }
-        if snapshot
-            .as_ref()
-            .is_some_and(|s| s.state.revision > pool.revision)
-        {
-            return Err(invalid(
-                "warm pool has a newer revision; this replica cannot change it",
-            ));
-        }
         if pool.target_size > 0
             && self.config.workspace_mode == WorkspaceMode::Managed
             && (snapshot.is_none()
@@ -306,9 +323,22 @@ impl KubernetesComputeDriver {
             Ok(trust) => self.warm_pool_fingerprint(pool, trust).await,
             Err(error) => Err(invalid(&error.to_string())),
         };
+        let namespace = self.warm_runtime_namespace(&pool.workspace).await?;
         let mut inventory = self
-            .list_warm_runtime_inventory(&pool.workspace, Some(&pool.name), false)
+            .list_pool_in_namespace(&pool.workspace, &namespace, Some(&pool.name), false)
             .await?;
+        let previous_namespaces: BTreeSet<_> = snapshot
+            .iter()
+            .flat_map(|s| &s.state.entries)
+            .filter_map(|e| e.namespace.as_deref())
+            .filter(|ns| *ns != namespace)
+            .collect();
+        for previous in previous_namespaces {
+            inventory.extend(
+                self.list_pool_in_namespace(&pool.workspace, previous, Some(&pool.name), false)
+                    .await?,
+            );
+        }
         let recovering = self
             .recover_pending_warm_claims(&pool.workspace, &pool.name, &mut inventory, claims)
             .await?;
@@ -354,6 +384,7 @@ impl KubernetesComputeDriver {
                 ready.insert(session);
             }
         }
+        let original = snapshot.as_ref().map(|snapshot| snapshot.state.clone());
         let expected_version = snapshot.as_ref().map(|snapshot| snapshot.resource_version);
         let mut state = match snapshot {
             Some(snapshot) => snapshot.state,
@@ -381,12 +412,6 @@ impl KubernetesComputeDriver {
             if let Ok(fingerprint) = &fingerprint {
                 state.fingerprint.clone_from(fingerprint);
             }
-            state.policy = Some(desired_policy.clone());
-        } else if pool.target_size == 0 {
-            // A same-revision disable is monotonic: enabled replicas cannot undo it.
-            let stored = state.policy.get_or_insert_with(|| desired_policy.clone());
-            stored.target_size = 0;
-        } else if compatible && state.policy.is_none() {
             state.policy = Some(desired_policy.clone());
         }
         let suspended = !fingerprint
@@ -447,26 +472,33 @@ impl KubernetesComputeDriver {
             now_ms(),
             prepare,
         );
+        for entry in &mut state.entries {
+            entry.namespace.get_or_insert_with(|| namespace.clone());
+        }
         report.suspended = suspended;
         let finish_drain = pool.revision == u64::MAX
             && state.entries.is_empty()
             && actions.is_empty()
             && !recovering
             && inventory.iter().all(|resource| resource.claimed);
-        if !supervision
-            .update_warm_pool(WarmPoolUpdate {
-                finish_drain,
-                workspace: pool.workspace.clone(),
-                pool_id: pool.name.clone(),
-                expected_version,
-                state,
-            })
-            .await
-            .map_err(KubernetesDriverError::Message)?
+        if (finish_drain || original.as_ref() != Some(&state))
+            && !supervision
+                .update_warm_pool(WarmPoolUpdate {
+                    finish_drain,
+                    workspace: pool.workspace.clone(),
+                    pool_id: pool.name.clone(),
+                    expected_version,
+                    state,
+                })
+                .await
+                .map_err(KubernetesDriverError::Message)?
         {
-            report.conflicted = true;
-            report.attempted = 0;
-            return Ok(report);
+            // The proposed inventory never committed; do not export it.
+            return Ok(WarmPoolReport {
+                conflicted: true,
+                suspended,
+                ..Default::default()
+            });
         }
         for session_id in newly_ready {
             info!(workspace = %pool.workspace, pool = %pool.name, %session_id, "warm runtime ready for claim");
@@ -485,13 +517,81 @@ impl KubernetesComputeDriver {
         .buffer_unordered(pool.refill_per_pass as usize)
         .collect::<Vec<_>>()
         .await;
+        let mut completed = Vec::new();
         for result in results {
+            if let Ok(Some(entry)) = &result {
+                completed.push(entry.clone());
+            }
             if let Err(error) = result {
                 report.failed += 1;
                 warn!(workspace = %pool.workspace, pool = %pool.name, %error, "warm pool operation will be reconciled");
             }
         }
+        if !completed.is_empty() {
+            report.conflicted |= !self.complete_retirements(pool, &completed).await?;
+        }
+        let committed = supervision
+            .warm_pool_state(&pool.workspace, &pool.name)
+            .await
+            .map_err(KubernetesDriverError::Message)?;
+        report.ready = 0;
+        report.pending = 0;
+        report.retiring = 0;
+        if let Some(committed) = committed {
+            for entry in committed.state.entries {
+                if entry.retiring {
+                    report.retiring += 1;
+                } else if ready.contains(&entry.session_id) {
+                    report.ready += 1;
+                } else {
+                    report.pending += 1;
+                }
+            }
+        }
         Ok(report)
+    }
+
+    async fn complete_retirements(
+        &self,
+        pool: &WarmPoolConfig,
+        completed: &[WarmPoolEntry],
+    ) -> Result<bool, KubernetesDriverError> {
+        let supervision = self.warm_supervision()?;
+        for _ in 0..8 {
+            let Some(mut snapshot) = supervision
+                .warm_pool_state(&pool.workspace, &pool.name)
+                .await
+                .map_err(KubernetesDriverError::Message)?
+            else {
+                return Ok(true);
+            };
+            let before = snapshot.state.entries.len();
+            snapshot.state.entries.retain(|entry| {
+                !completed.iter().any(|done| {
+                    entry.retiring
+                        && entry.session_id == done.session_id
+                        && entry.auth_epoch == done.auth_epoch
+                        && entry.resource_uid == done.resource_uid
+                })
+            });
+            if before == snapshot.state.entries.len() {
+                return Ok(true);
+            }
+            if supervision
+                .update_warm_pool(WarmPoolUpdate {
+                    finish_drain: false,
+                    workspace: pool.workspace.clone(),
+                    pool_id: pool.name.clone(),
+                    expected_version: Some(snapshot.resource_version),
+                    state: snapshot.state,
+                })
+                .await
+                .map_err(KubernetesDriverError::Message)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn execute_warm_action(
@@ -499,7 +599,7 @@ impl KubernetesComputeDriver {
         pool: &WarmPoolConfig,
         action: Action,
         trust: Option<&WarmRuntimeTrust>,
-    ) -> Result<(), KubernetesDriverError> {
+    ) -> Result<Option<WarmPoolEntry>, KubernetesDriverError> {
         if !action.entry.retiring {
             let trust =
                 trust.ok_or_else(|| invalid("preparation requires current runtime trust"))?;
@@ -515,12 +615,12 @@ impl KubernetesComputeDriver {
                 })
                 .await?;
             }
-            return Ok(());
+            return Ok(None);
         }
         if let Some(resource) = &action.resource
-            && self.retire_warm_runtime(resource).await? != WarmRuntimeRetirement::Absent
+            && self.retire_recorded_warm_runtime(resource).await? != WarmRuntimeRetirement::Absent
         {
-            return Ok(());
+            return Ok(None);
         }
         let supervision = self.warm_supervision()?;
         // Fence even an intent whose create never reached Kubernetes. A delayed
@@ -541,28 +641,56 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::Message)?
             != PreparationRelease::Released
         {
-            return Ok(());
+            return Ok(None);
         }
-        // A conflict simply leaves the retired entry for the next pass.
-        if let Some(mut snapshot) = supervision
-            .warm_pool_state(&pool.workspace, &pool.name)
+        Ok(Some(action.entry))
+    }
+
+    pub(super) async fn sweep_unjournaled_spares(
+        &self,
+        supervision: &SharedSupervision,
+    ) -> Result<(), KubernetesDriverError> {
+        let api = self
+            .supported_sandbox_api_for_lookup(self.client.clone())
             .await
-            .map_err(KubernetesDriverError::Message)?
-        {
-            snapshot
-                .state
-                .entries
-                .retain(|entry| entry.session_id != action.entry.session_id || !entry.retiring);
-            supervision
-                .update_warm_pool(WarmPoolUpdate {
-                    finish_drain: false,
-                    workspace: pool.workspace.clone(),
-                    pool_id: pool.name.clone(),
-                    expected_version: Some(snapshot.resource_version),
-                    state: snapshot.state,
-                })
+            .map_err(KubernetesDriverError::Message)?;
+        let selector = format!(
+            "{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE},{LABEL_GATEWAY_ID}={},{POOL_LABEL},!{LABEL_SANDBOX_ID}",
+            self.config.gateway_id
+        );
+        let objects = api
+            .api
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        let mut live = BTreeSet::new();
+        for object in objects {
+            let record = match read_record(&object, &self.config.gateway_id) {
+                Ok(record) => record,
+                Err(error) => {
+                    warn!(%error, name = ?object.metadata.name, "cannot inspect warm spare for cleanup");
+                    continue;
+                }
+            };
+            let key = (record.workspace.clone(), record.pool_id.clone());
+            if live.contains(&key) {
+                continue;
+            }
+            if supervision
+                .warm_pool_state(&key.0, &key.1)
                 .await
-                .map_err(KubernetesDriverError::Message)?;
+                .map_err(KubernetesDriverError::Message)?
+                .is_some()
+            {
+                live.insert(key);
+                continue;
+            }
+            if let Err(error) = self
+                .retire_warm_runtime(&resource_from_object(&object, &record)?)
+                .await
+            {
+                warn!(%error, pool = %record.pool_id, "could not collect unjournaled spare");
+            }
         }
         Ok(())
     }
@@ -572,31 +700,22 @@ impl KubernetesComputeDriver {
         &self,
         supervision: &SharedSupervision,
     ) -> Result<Vec<WarmPoolConfig>, KubernetesDriverError> {
-        let enabled = self.config.warm_pool.enabled;
-        let pools = async {
-            let pools = self.template_warm_pools(None).await?;
-            if enabled {
-                return Ok(pools);
-            }
-            let mut recorded = Vec::new();
-            for pool in pools {
-                if supervision
-                    .warm_pool_state(&pool.workspace, &pool.name)
-                    .await
-                    .map_err(KubernetesDriverError::Message)?
-                    .is_some()
-                {
-                    recorded.push(pool);
-                }
-            }
-            Ok(recorded)
+        let pools = self.template_warm_pools(None).await?;
+        if self.config.warm_pool.enabled {
+            return Ok(pools);
         }
-        .await;
-        self.warm_pools_absent.store(
-            !enabled && pools.as_ref().is_ok_and(Vec::is_empty),
-            std::sync::atomic::Ordering::Release,
-        );
-        pools
+        let mut recorded = Vec::new();
+        for pool in pools {
+            if supervision
+                .warm_pool_state(&pool.workspace, &pool.name)
+                .await
+                .map_err(KubernetesDriverError::Message)?
+                .is_some()
+            {
+                recorded.push(pool);
+            }
+        }
+        Ok(recorded)
     }
 
     pub(in crate::driver) fn spawn_warm_pool_reconciler(
@@ -608,6 +727,8 @@ impl KubernetesComputeDriver {
         };
         let driver = self.clone();
         tokio::spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_mins(1));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut interval = tokio::time::interval(INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -616,6 +737,11 @@ impl KubernetesComputeDriver {
                 }
                 tokio::select! {
                     result = shutdown.changed() => { if result.is_err() || *shutdown.borrow() { break; } }
+                    _ = sweep.tick() => {
+                        if let Err(error) = driver.sweep_unjournaled_spares(&supervision).await {
+                            warn!(%error, "warm orphan discovery deferred");
+                        }
+                    }
                     _ = interval.tick() => {
                         let pools = match driver.pools_to_reconcile(&supervision).await {
                             Ok(pools) => pools,

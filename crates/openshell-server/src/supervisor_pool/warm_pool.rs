@@ -12,11 +12,11 @@ use crate::persistence::ObjectListQuery;
 use openshell_core::proto::{Sandbox, SandboxWorkloadTemplate};
 use openshell_supervisor_control::warm_pool::WarmPoolTarget;
 
-const OBJECT_TYPE: &str = "warm_pool_journal";
+pub(super) const OBJECT_TYPE: &str = "warm_pool_journal";
 const MAX_JOURNAL_BYTES: usize = 128 * 1024;
 const RETIREMENT_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn identity(workspace: &str, pool: &str) -> Result<String, String> {
+pub(super) fn identity(workspace: &str, pool: &str) -> Result<String, String> {
     if workspace.is_empty() || workspace.len() > 63 || pool.is_empty() || pool.len() > 63 {
         return Err("warm-pool journal requires bounded workspace and pool names".into());
     }
@@ -308,7 +308,10 @@ impl SupervisorPool {
         .transpose()
     }
 
-    pub(super) async fn update_warm_pool(&self, update: WarmPoolUpdate) -> Result<bool, String> {
+    pub(super) async fn update_warm_pool(
+        &self,
+        mut update: WarmPoolUpdate,
+    ) -> Result<bool, String> {
         let id = identity(&update.workspace, &update.pool_id)?;
         validate(&update.state)?;
         if let Some(id) = update.pool_id.strip_prefix("tpl-") {
@@ -335,6 +338,31 @@ impl SupervisorPool {
         if current.as_ref().map(|snapshot| snapshot.resource_version) != update.expected_version {
             return Ok(false);
         }
+        // Activation irreversibly transfers this physical session out of spare
+        // capacity. Its CR may already be gone; retain pending reservations until
+        // activation, and require the original scope and epoch before detaching.
+        let mut claimed = BTreeSet::new();
+        for entry in &update.state.entries {
+            if let Some(record) = self
+                .assignment(&format!("rt-{}", entry.session_id))
+                .await
+                .map_err(|e| e.to_string())?
+                && !record.payload.prepared
+                && !record.payload.sandbox_id.is_empty()
+                && record.payload.workspace == update.workspace
+                && record.payload.pool_id.as_deref() == Some(update.pool_id.as_str())
+                && record.payload.generation == entry.session_id.to_string()
+                && entry
+                    .auth_epoch
+                    .is_some_and(|epoch| epoch.get() == record.payload.prepared_epoch)
+            {
+                claimed.insert(entry.session_id);
+            }
+        }
+        update
+            .state
+            .entries
+            .retain(|entry| !claimed.contains(&entry.session_id));
         if update.finish_drain {
             let version = update
                 .expected_version
@@ -365,17 +393,12 @@ impl SupervisorPool {
                 || (current.state.revision == update.state.revision
                     && current.state.fingerprint != update.state.fingerprint)
                 || (current.state.revision == update.state.revision
-                    && current.state.policy.as_ref().is_some_and(|old| {
-                        update
-                            .state
-                            .policy
-                            .as_ref()
-                            .is_none_or(|new| new != old && !new.is_drain_of(old))
-                    }))
+                    && current.state.policy != update.state.policy)
                 || current.state.entries.iter().any(|old| {
                     update.state.entries.iter().any(|new| {
                         new.session_id == old.session_id
                             && ((old.retiring && !new.retiring)
+                                || (old.namespace.is_some() && old.namespace != new.namespace)
                                 || (old.auth_epoch.is_some() && old.auth_epoch != new.auth_epoch))
                     })
                 }))
@@ -488,6 +511,7 @@ mod tests {
                 fingerprint: "a".repeat(64),
                 policy: None,
                 entries: vec![WarmPoolEntry {
+                    namespace: None,
                     session_id: openshell_core::SandboxSessionId::new(),
                     created_at_ms: 1,
                     retiring: false,
@@ -732,7 +756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inventory_policy_requires_revision_except_for_monotonic_drain() {
+    async fn inventory_policy_requires_revision_including_disable() {
         use openshell_supervisor_control::warm_pool::WarmPoolPolicy;
 
         let fixture = Fixture::new().await;
@@ -763,6 +787,8 @@ mod tests {
             .unwrap();
         next.expected_version = Some(stored.resource_version);
         next.state.policy.as_mut().unwrap().target_size = 0;
+        assert!(pool.update_warm_pool(next.clone()).await.is_err());
+        next.state.revision += 1;
         assert!(pool.update_warm_pool(next.clone()).await.unwrap());
         let stored = pool
             .warm_pool_state("team", "agents")

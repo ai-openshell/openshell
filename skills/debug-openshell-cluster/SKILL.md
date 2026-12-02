@@ -1450,7 +1450,10 @@ storage leave recovery pending. Incomplete unclaimed preparations expire and are
 replaced with fresh physical identities.
 A running warm Pod is not proof of an authenticated parked connection.
 Delete a template to drain its unclaimed pool, or set `warm_pool.enabled=false`
-on all replicas to drain all pools even after a runtime configuration mismatch.
+with a higher `warm_pool.revision` on all replicas to drain all pools even after a
+runtime configuration mismatch. First enablement also needs a revision increase
+from the disabled default. Disabled replicas still arbitrate launch ownership in
+gateway storage to recover claims reserved by another replica.
 Draining is recorded in the journal; re-enable with a higher `warm_pool.revision`.
 Retired route records remain for at least 24 hours and are collected once their
 physical sessions leave the pool journal. Journal read failures defer cleanup;

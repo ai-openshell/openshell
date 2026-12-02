@@ -64,9 +64,12 @@ pub async fn wait_for_claim(
         .warm_prepared_file
         .as_deref()
         .expect("checked by caller");
-    let listen = args
+    let mut listen = args
         .runtime_listen
         .ok_or_else(|| miette::miette!("--runtime-listen is required for a warm supervisor"))?;
+    if let Ok(pod_ip) = std::env::var("OPENSHELL_WARM_POD_IP") {
+        listen.set_ip(pod_ip.parse().into_diagnostic()?);
+    }
     let prepared: PreparedRuntimeRegistration = serde_json::from_slice(
         &read_bounded(prepared_path)?
             .ok_or_else(|| miette::miette!("warm preparation is missing"))?,
@@ -127,6 +130,7 @@ async fn register(
                 .register_supervisor(request)
                 .await?
                 .into_inner();
+            delay = Duration::from_millis(200);
             accepted.send_replace(true);
             // No deadline or retry while an unclaimed registration is pending.
             stream
@@ -191,7 +195,7 @@ async fn park_until_claim(
                 && let Some(port) = args.warm_health_port
             {
                 health = Some(
-                    tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+                    tokio::net::TcpListener::bind((listen.ip(), port))
                         .await
                         .into_diagnostic()?,
                 );
@@ -210,7 +214,7 @@ async fn park_until_claim(
                 && let Some(port) = args.health_port
             {
                 ready = Some(
-                    tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+                    tokio::net::TcpListener::bind((listen.ip(), port))
                         .await
                         .into_diagnostic()?,
                 );
@@ -264,28 +268,29 @@ mod tests {
 
     #[tokio::test]
     async fn dedicated_wait_keeps_the_authenticated_connection_until_claim() {
-        dedicated_wait(false).await;
+        dedicated_wait(false, "127.0.0.1:0").await;
+        dedicated_wait(false, "[::1]:0").await;
     }
 
     #[tokio::test]
     async fn dedicated_wait_exits_when_the_authenticated_runtime_disconnects() {
-        dedicated_wait(true).await;
+        dedicated_wait(true, "127.0.0.1:0").await;
     }
 
     // BackendSetup is local to the dedicated supervisor's runtime; both callers
     // use Tokio's current-thread test runtime.
     #[allow(clippy::future_not_send)]
-    async fn dedicated_wait(disconnect: bool) {
+    async fn dedicated_wait(disconnect: bool, bind_address: &str) {
         let root = tempfile::tempdir().unwrap();
         let session = openshell_core::SandboxSessionId::new();
         let tls = generate_sandbox_tls_material(session).unwrap();
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpListener::bind(bind_address).unwrap();
         let address = socket.local_addr().unwrap();
         drop(socket);
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpListener::bind(bind_address).unwrap();
         let health = socket.local_addr().unwrap();
         drop(socket);
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpListener::bind(bind_address).unwrap();
         let readiness = socket.local_addr().unwrap();
         drop(socket);
         let (accepted, registration) = tokio::sync::watch::channel(false);

@@ -611,11 +611,13 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                     {
                         return Ok::<_, std::convert::Infallible>(error(*code));
                     }
-                    if path == SANDBOXES {
+                    if path == SANDBOXES
+                        || path == SANDBOXES.replace("/openshell/", "/replacement/")
+                    {
                         let items: Vec<_> = state
                             .objects
                             .iter()
-                            .filter(|(key, _)| key.starts_with(&format!("{SANDBOXES}/")))
+                            .filter(|(key, _)| key.starts_with(&format!("{path}/")))
                             .filter(|(_, value)| {
                                 selector.split(',').filter(|clause| !clause.is_empty()).all(
                                     |clause| match clause.split_once('=') {
@@ -1082,9 +1084,10 @@ async fn warm_runtime_resources_on_kubernetes() {
             driver.warm_runtime_inventory(&pool.workspace).await?,
             resources
         );
-        // A relevant mismatch suspends provisioning, but disabling still drains.
+        // A relevant mismatch suspends provisioning; a higher revision permits draining.
         driver.config.sandbox_runtime_image = "unused-during-drain:v2".into();
         assert!(driver.reconcile_warm_pool(&pool).await?.suspended);
+        pool.revision += 1;
         pool.target_size = 0;
         Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
             loop {
@@ -1387,13 +1390,23 @@ async fn competing_creates_try_another_spare_or_allow_cold_fallback() {
 
 #[tokio::test]
 async fn discovery_failures_commit_cold_launch_before_falling_back() {
-    for failure in ["targets", "inventory", "journal", "missing candidate"] {
+    for failure in [
+        "targets",
+        "inventory",
+        "journal",
+        "namespace",
+        "missing candidate",
+    ] {
         let state = Arc::new(Mutex::new(State::default()));
-        let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+        let (mut driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
         let sandbox = claiming_sandbox(&request, "logical-fallback");
         {
             let mut state = state.lock().unwrap();
             match failure {
+                "namespace" => {
+                    driver.config.sandbox_uid = None;
+                    state.fail_read = Some(("/api/v1/namespaces/openshell".into(), 503));
+                }
                 "targets" => state.fail_placement = Some("targets"),
                 "inventory" => state.fail_pool_inventory = Some(503),
                 "journal" => state.fail_journal_read = true,
@@ -1528,7 +1541,7 @@ async fn discovery_fallback_resumes_claim_that_wins_the_cold_launch_fence() {
 }
 
 #[tokio::test]
-async fn disabled_pools_skip_claim_lookups_only_after_a_pass_finds_no_journal() {
+async fn disabled_pools_arbitrate_even_after_a_pass_finds_no_journal() {
     let state = Arc::new(Mutex::new(State::default()));
     let mut driver = fixture(state.clone());
     driver.config.warm_pool.enabled = false;
@@ -1560,7 +1573,7 @@ async fn disabled_pools_skip_claim_lookups_only_after_a_pass_finds_no_journal() 
             .unwrap()
             .is_none()
     );
-    assert_eq!(cold_launches(), 1);
+    assert_eq!(cold_launches(), 2);
     assert!(state.lock().unwrap().journal.is_none());
 
     state.lock().unwrap().fail_journal_read = true;
@@ -1573,7 +1586,7 @@ async fn disabled_pools_skip_claim_lookups_only_after_a_pass_finds_no_journal() 
             .unwrap()
             .is_none()
     );
-    assert_eq!(cold_launches(), 2);
+    assert_eq!(cold_launches(), 3);
 }
 
 #[tokio::test]
@@ -1663,6 +1676,25 @@ async fn claim_ignores_invalid_records_outside_its_unclaimed_pool_and_skips_prov
 }
 
 #[tokio::test]
+async fn a_recreated_launch_skips_bootstrap_epoch_spares() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let (driver, request, _) = Box::pin(ready_pool(state.clone(), 1)).await;
+    let mut sandbox = claiming_sandbox(&request, "recreated");
+    let bytes = &mut sandbox.spec.as_mut().unwrap().launch_authentication;
+    let mut auth: Value = serde_json::from_slice(bytes).unwrap();
+    auth["supervisor"]["auth_epoch"] = json!(2);
+    *bytes = serde_json::to_vec(&auth).unwrap();
+    assert!(
+        driver
+            .try_claim_warm_runtime(&sandbox, "openshell")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.lock().unwrap().cold_launches.len(), 1);
+}
+
+#[tokio::test]
 async fn changed_control_policy_version_retires_the_spare_before_launch_selection_continues() {
     for ready in [1, 2] {
         let state = Arc::new(Mutex::new(State::default()));
@@ -1748,6 +1780,13 @@ async fn claim_metrics_count_pooled_creates_by_outcome() {
             .await
             .unwrap();
     }
+    state.lock().unwrap().fail_placement = Some("cold launch");
+    assert!(
+        driver
+            .try_claim_warm_runtime(&claiming_sandbox(&request, "fence-failure"), "openshell")
+            .await
+            .is_err()
+    );
     // Discovery failures fall back to cold before any pool is known.
     state.lock().unwrap().fail_placement = Some("targets");
     driver
@@ -1769,11 +1808,15 @@ async fn claim_metrics_count_pooled_creates_by_outcome() {
             _ => {}
         }
     }
-    let expected = BTreeMap::from([("cold".to_string(), 1), ("warm".to_string(), 1)]);
+    let expected = BTreeMap::from([
+        ("cold".to_string(), 1),
+        ("warm".to_string(), 1),
+        ("error".to_string(), 1),
+    ]);
     assert_eq!(claims, expected);
     assert_eq!(
         timings,
-        BTreeMap::from([("cold".into(), 1), ("warm".into(), 1)])
+        BTreeMap::from([("cold".into(), 1), ("warm".into(), 1), ("error".into(), 1)])
     );
 }
 
@@ -1968,47 +2011,111 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
 }
 
 #[tokio::test]
-async fn recovery_cancels_a_missing_pod_then_collects_the_reserved_cr() {
+async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_cr() {
+    for changed_policy in [false, true] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let driver = fixture(state.clone());
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let sandbox = claiming_sandbox(&request, "logical-lost");
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        state.lock().unwrap().lose_intent_response = true;
+        assert!(
+            driver
+                .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+                .await
+                .is_err()
+        );
+        {
+            let mut state = state.lock().unwrap();
+            state.claim_sandboxes.insert(sandbox.id.clone(), sandbox);
+            if changed_policy {
+                let policy = state
+                    .objects
+                    .values_mut()
+                    .find(|o| {
+                        o["kind"] == "NetworkPolicy"
+                            && o["metadata"]["name"] == record.control_policy_name(false)
+                    })
+                    .unwrap();
+                policy["metadata"]["resourceVersion"] = json!("changed");
+            } else {
+                state
+                    .objects
+                    .remove(&format!("{PODS}/{}", prepared.resource.name));
+            }
+        }
+        for _ in 0..2 {
+            driver
+                .recover_pending_warm_claims(
+                    &request.workspace,
+                    &request.pool_id,
+                    &mut [prepared.resource.clone()],
+                    driver
+                        .warm_supervision()
+                        .unwrap()
+                        .pool_claim_inventory(&request.workspace, &request.pool_id, None)
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let state = state.lock().unwrap();
+        assert!(state.activated.is_empty());
+        assert!(
+            !state
+                .objects
+                .contains_key(&format!("{SANDBOXES}/{}", prepared.resource.name))
+        );
+    }
+}
+
+#[tokio::test]
+async fn namespace_migration_drains_original_resources() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let (mut driver, _, prepared) = Box::pin(ready_pool(state.clone(), 0)).await;
+    for entry in &mut state
+        .lock()
+        .unwrap()
+        .journal
+        .as_mut()
+        .unwrap()
+        .state
+        .entries
+    {
+        entry.last_attempt_at_ms = None;
+    }
+    driver.config.namespace = "replacement".into();
+    let mut pool = pool_config();
+    pool.revision += 1;
+    pool.target_size = 0;
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    for spare in prepared {
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key(&format!("{SANDBOXES}/{}", spare.resource.name))
+        );
+    }
+}
+
+#[tokio::test]
+async fn collect_a_late_preparation_after_its_journal_disappears() {
     let state = Arc::new(Mutex::new(State::default()));
     let driver = fixture(state.clone());
-    let request = request();
-    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
-    let sandbox = claiming_sandbox(&request, "logical-lost");
-    let (api, object, record) = claim_object(&driver, &prepared.resource).await;
-    state.lock().unwrap().lose_intent_response = true;
-    assert!(
-        driver
-            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
-            .await
-            .is_err()
-    );
-    {
-        let mut state = state.lock().unwrap();
-        state.claim_sandboxes.insert(sandbox.id.clone(), sandbox);
-        state
-            .objects
-            .remove(&format!("{PODS}/{}", prepared.resource.name));
-    }
-    for _ in 0..2 {
-        driver
-            .recover_pending_warm_claims(
-                &request.workspace,
-                &request.pool_id,
-                &mut [prepared.resource.clone()],
-                driver
-                    .warm_supervision()
-                    .unwrap()
-                    .pool_claim_inventory(&request.workspace, &request.pool_id, None)
-                    .await
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-    }
-    let state = state.lock().unwrap();
-    assert!(state.activated.is_empty());
+    let prepared = driver.prepare_warm_runtime(&request()).await.unwrap();
+    assert!(state.lock().unwrap().journal.is_none());
+    driver
+        .sweep_unjournaled_spares(driver.warm_supervision().unwrap())
+        .await
+        .unwrap();
     assert!(
         !state
+            .lock()
+            .unwrap()
             .objects
             .contains_key(&format!("{SANDBOXES}/{}", prepared.resource.name))
     );
@@ -2125,7 +2232,13 @@ async fn pool_replicas_provision_one_inventory_then_drain_without_refill() {
             .entries
             .is_empty()
     );
-    assert!(driver.reconcile_warm_pool(&pool_config()).await.is_err());
+    assert!(
+        driver
+            .reconcile_warm_pool(&pool_config())
+            .await
+            .unwrap()
+            .suspended
+    );
 }
 
 #[tokio::test]
@@ -3232,3 +3345,82 @@ async fn corrupt_warm_records_do_not_enable_workspace_secret_recovery() {
 
 #[path = "compatibility_tests.rs"]
 mod compatibility_tests;
+
+#[tokio::test]
+async fn terminating_candidate_is_skipped_before_claim_admission() {
+    for count in [1, 2] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), count)).await;
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .get_mut(&format!("{PODS}/{}", prepared[0].resource.name))
+            .unwrap()["metadata"]["deletionTimestamp"] = json!("2026-12-02T00:00:00Z");
+        let result = driver
+            .try_claim_warm_runtime(&claiming_sandbox(&request, "terminating"), "openshell")
+            .await
+            .unwrap();
+        assert_eq!(result.is_some(), count == 2);
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .claims
+                .contains_key(&prepared[0].registration.route)
+        );
+    }
+}
+
+#[tokio::test]
+async fn dedicated_resume_fences_missing_replaced_or_terminating_supervisor_before_binding() {
+    for loss in ["missing", "replaced", "terminating"] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = dedicated_fixture(state.clone());
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "lost-supervisor");
+        state.lock().unwrap().lose_intent_response = true;
+        assert!(
+            driver
+                .claim_warm_object(
+                    &sandbox,
+                    &api,
+                    &object,
+                    &record,
+                    prepared.registration.clone()
+                )
+                .await
+                .is_err()
+        );
+        let path = format!("{PODS}/{}", record.names().supervisor_pod);
+        {
+            let mut state = state.lock().unwrap();
+            match loss {
+                "missing" => {
+                    state.objects.remove(&path);
+                }
+                "replaced" => {
+                    state.objects.get_mut(&path).unwrap()["metadata"]["uid"] = json!("replacement");
+                }
+                _ => {
+                    state.objects.get_mut(&path).unwrap()["metadata"]["deletionTimestamp"] =
+                        json!("2026-12-02T00:00:00Z");
+                }
+            }
+        }
+        driver.config.warm_pool.enabled = false;
+        assert!(
+            driver
+                .try_claim_warm_runtime(&sandbox, "openshell")
+                .await
+                .is_err()
+        );
+        let state = state.lock().unwrap();
+        assert!(state.activated.is_empty());
+        assert!(state.cold_launches.is_empty());
+        assert!(state.retired.contains_key(&record.route()));
+        assert!(state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)]["metadata"]["annotations"][claim::CLAIM].is_null());
+    }
+}

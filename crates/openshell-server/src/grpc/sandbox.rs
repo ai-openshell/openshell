@@ -732,6 +732,7 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
     };
+    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     if let Some(template_id) = workload_template_id {
         sandbox
             .metadata
@@ -777,8 +778,6 @@ async fn handle_create_sandbox_inner(
     .map_err(Status::internal)?;
     crate::compute::apply_configuration_readiness(&mut sandbox);
 
-    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
-    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     super::policy::validate_candidate_provider_attachments(
         state,
         sandbox.object_workspace(),
@@ -8646,6 +8645,48 @@ mod tests {
             .unwrap();
         assert!(process.run_as_user.is_empty());
         assert_eq!(process.run_as_group, "1234");
+    }
+
+    #[tokio::test]
+    async fn template_annotation_does_not_consume_user_annotation_allowance() {
+        let state = test_server_state().await;
+        handle_create_sandbox_template(
+            &state,
+            authed_request(CreateSandboxTemplateRequest {
+                template: Some(test_workload_template("annotation-template")),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for count in [128, 129] {
+            let result = handle_create_sandbox(
+                &state,
+                authed_request(CreateSandboxRequest {
+                    name: format!("annotations-{count}"),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    workload_template: "annotation-template".into(),
+                    annotations: (0..count)
+                        .map(|index| (format!("user-{index}"), "value".into()))
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            if count == 128 {
+                let sandbox = result.unwrap().into_inner().sandbox.unwrap();
+                assert!(
+                    sandbox
+                        .metadata
+                        .unwrap()
+                        .annotations
+                        .contains_key(crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION)
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+        }
     }
 
     #[test]

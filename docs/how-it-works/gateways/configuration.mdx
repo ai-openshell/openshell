@@ -1793,12 +1793,13 @@ template do not consume template pools. `ready_within` is a requested service le
 not a guaranteed startup deadline.
 
 The following driver settings enable pooling and control operator limits, not
-pool definitions. All except `enabled` show their defaults:
+pool definitions. The example increments the default revision from 1 to 2 for
+first enablement; the size and timing values show their defaults:
 
 ```toml
 [openshell.drivers.kubernetes.warm_pool]
 enabled = true
-revision = 1
+revision = 2
 max_size = 16
 max_age_secs = 3600
 preparation_timeout_secs = 300
@@ -1816,7 +1817,7 @@ across templates and workspaces. Supervisors retry with backoff when that limit 
 reached.
 `max_age_secs` accepts 60–86400 seconds; `preparation_timeout_secs` accepts
 30–3600 seconds and must not exceed the maximum age. Increase `revision` when
-changing these limits or the effective runtime configuration, including runtime
+enabling or disabling pooling, changing these limits, or changing the effective runtime configuration, including runtime
 images and gateway verification keys. Gateway upgrades can change the default
 OpenShell runtime images, so include a revision increase in those deployments.
 Use a higher revision for rollbacks too; older replicas cannot overwrite a newer
@@ -1841,12 +1842,15 @@ spare counts, suspended pools, and warm and cold creates.
 
 Deleting a template drains its unclaimed capacity automatically, including after
 a gateway restart. Recreating the same template name creates a distinct pool.
-Set `warm_pool.enabled = false` on all gateway replicas to stop claims and drain
+When moving a shared workspace to another Kubernetes namespace, retain gateway
+access to the previous namespace until its spares drain. For journals created
+before the gateway recorded physical namespaces, drain before moving.
+Set `warm_pool.enabled = false` with a higher `revision` on all gateway replicas to stop claims and drain
 all pools, even if runtime configuration no longer matches. Disabling is recorded
 in the pool journal so another replica cannot refill it. Set `enabled = true` with
 a higher `revision` to re-enable pooling. Claimed sandboxes continue through their
-normal lifecycle. A disabled gateway with no recorded pools creates every sandbox
-without warm pool lookups.
+normal lifecycle. Disabled gateways still check durable launch ownership so retries
+can recover a warm claim reserved by another replica.
 
 Warm pooling supports managed, operator and shared workspaces without additional
 workspace Secret-read permissions. The gateway persists preparation and claim

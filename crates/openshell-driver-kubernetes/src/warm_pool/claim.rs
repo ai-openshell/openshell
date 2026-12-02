@@ -60,38 +60,33 @@ impl KubernetesComputeDriver {
         }
         let started = std::time::Instant::now();
         let mut pooled = false;
-        let selected = self
-            .select_warm_runtime(sandbox, namespace, &mut pooled)
-            .await;
-        if pooled {
-            record_claim(&selected, started.elapsed());
-        }
-        if let Some(identity) = selected? {
-            return Ok(Some(identity));
-        }
-        if self.warm_pools_inactive() {
-            return Ok(None);
-        }
-        // Fence delayed warm selection before creating cold infrastructure.
-        if let Some(intent) = self
-            .warm_supervision()?
-            .choose_cold_launch(launch_lookup(sandbox)?)
-            .await
-            .map_err(KubernetesDriverError::Message)?
-        {
-            return self
-                .resume_warm_claim(sandbox, namespace, intent)
+        let result = async {
+            if let Some(identity) = self
+                .select_warm_runtime(sandbox, namespace, &mut pooled)
+                .await?
+            {
+                return Ok(Some(identity));
+            }
+            // Every replica arbitrates against durable launch ownership, even
+            // when its local configuration has pooling disabled.
+            if let Some(intent) = self
+                .warm_supervision()?
+                .choose_cold_launch(launch_lookup(sandbox)?)
                 .await
-                .map(Some);
+                .map_err(KubernetesDriverError::Message)?
+            {
+                return self
+                    .resume_warm_claim(sandbox, namespace, intent)
+                    .await
+                    .map(Some);
+            }
+            Ok(None)
         }
-        Ok(None)
-    }
-
-    fn warm_pools_inactive(&self) -> bool {
-        !self.config.warm_pool.enabled
-            && self
-                .warm_pools_absent
-                .load(std::sync::atomic::Ordering::Acquire)
+        .await;
+        if pooled {
+            record_claim(&result, started.elapsed());
+        }
+        result
     }
 
     /// Sets `pooled` once a pool with a positive target could serve this
@@ -131,9 +126,6 @@ impl KubernetesComputeDriver {
                     "the sandbox already owns another runtime generation",
                 ));
             }
-            return Ok(None);
-        }
-        if self.warm_pools_inactive() {
             return Ok(None);
         }
         if let Some(intent) = supervision
@@ -189,8 +181,18 @@ impl KubernetesComputeDriver {
                 .as_ref()
                 .is_some_and(|policy| policy.target_size == 0)
                 || snapshot.state.revision != pool.revision
-                || snapshot.state.fingerprint != self.warm_pool_fingerprint(pool, &trust).await?
             {
+                continue;
+            }
+            let Some(fingerprint) = optional_pool_discovery(
+                self.warm_pool_fingerprint(pool, &trust).await,
+                sandbox,
+                "compatibility",
+            )?
+            else {
+                continue;
+            };
+            if snapshot.state.fingerprint != fingerprint {
                 continue;
             }
             let Some(inventory) = optional_pool_discovery(
@@ -389,6 +391,25 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    async fn reserved_claim_policies(
+        &self,
+        record: &Record,
+        namespace: &str,
+        descriptor: &SandboxRuntimeDescriptor,
+    ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
+        let result = self.claim_policies(record, namespace, descriptor).await;
+        if matches!(
+            result,
+            Err(KubernetesDriverError::StalePreparation | KubernetesDriverError::NotFound)
+        ) {
+            self.warm_supervision()?
+                .cancel_warm_claim(&record.workspace, &record.route())
+                .await
+                .map_err(KubernetesDriverError::Message)?;
+        }
+        result
+    }
+
     async fn claim_policies(
         &self,
         record: &Record,
@@ -445,7 +466,20 @@ impl KubernetesComputeDriver {
             .get_opt(&name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        if claims.get("kubernetes.sandbox_resource_uid") != object.metadata.uid.as_ref()
+        let supervisor_lost = if self.shared_supervisor.is_none() {
+            Api::<Pod>::namespaced(self.client.clone(), namespace)
+                .get_opt(&record.names().supervisor_pod)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+                .is_none_or(|pod| {
+                    pod.metadata.deletion_timestamp.is_some()
+                        || claims.get("kubernetes.supervisor_pod_uid") != pod.metadata.uid.as_ref()
+                })
+        } else {
+            false
+        };
+        if supervisor_lost
+            || claims.get("kubernetes.sandbox_resource_uid") != object.metadata.uid.as_ref()
             || object.metadata.deletion_timestamp.is_some()
             || pod.as_ref().is_none_or(|pod| {
                 claims.get("kubernetes.workload_pod_uid") != pod.metadata.uid.as_ref()
@@ -496,13 +530,16 @@ impl KubernetesComputeDriver {
         let mut recovering = false;
         for pending in claims.pending {
             let session = pending.intent.registration.runtime_descriptor.session_id;
-            if let Some(resource) = resources.iter_mut().find(|r| r.session_id == session) {
-                resource.claimed = true;
-                recovering |= resource.pool_id == pool_id;
-            } else {
-                // Missing inventory cannot identify the pool of an unresolved reservation.
-                recovering = true;
-            }
+            let physical_namespace =
+                if let Some(resource) = resources.iter_mut().find(|r| r.session_id == session) {
+                    resource.claimed = true;
+                    recovering |= resource.pool_id == pool_id;
+                    Some(resource.namespace.clone())
+                } else {
+                    // Missing inventory cannot identify the pool of an unresolved reservation.
+                    recovering = true;
+                    None
+                };
             let Ok(_guard) = self
                 .lifecycle_gates
                 .gate_for(&pending.sandbox.id)
@@ -510,7 +547,10 @@ impl KubernetesComputeDriver {
             else {
                 continue;
             };
-            let namespace = self.warm_runtime_namespace(workspace).await?;
+            let namespace = match physical_namespace {
+                Some(ns) => ns,
+                None => self.warm_runtime_namespace(workspace).await?,
+            };
             if let Err(error) = self
                 .resume_warm_claim(&pending.sandbox, &namespace, pending.intent)
                 .await
@@ -643,9 +683,7 @@ impl KubernetesComputeDriver {
         let expected_auth_epoch = auth.supervisor.auth_epoch;
         // Only a fresh launch can adopt the bootstrap epoch.
         if expected_auth_epoch != record.trust.auth_epoch {
-            return Err(invalid(
-                "warm claim credential epoch differs from bootstrap",
-            ));
+            return Ok(false);
         }
         auth.supervisor.runtime_generation = SandboxGenerationId::parse(record.physical_id())
             .map_err(|_| invalid("invalid generation"))?;
@@ -736,7 +774,7 @@ impl KubernetesComputeDriver {
         );
         let intent_name = record.route();
         let (fence, control) = self
-            .claim_policies(
+            .reserved_claim_policies(
                 record,
                 &resource.namespace,
                 &intent.registration.runtime_descriptor,
@@ -899,7 +937,7 @@ impl KubernetesComputeDriver {
         self.admit_stored_resources(object)
             .await
             .map_err(admission_error)?;
-        self.claim_policies(
+        self.reserved_claim_policies(
             &record,
             &resource.namespace,
             &intent.registration.runtime_descriptor,

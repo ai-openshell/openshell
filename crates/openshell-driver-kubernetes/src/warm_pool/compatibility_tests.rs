@@ -224,7 +224,13 @@ async fn policy_revision_preserves_compatible_spares_and_fences_stale_replicas()
     assert!(!report.suspended);
     assert_eq!(report.retiring, 0);
     assert_eq!(sessions(&state), original);
-    assert!(driver.reconcile_warm_pool(&pool_config()).await.is_err());
+    assert!(
+        driver
+            .reconcile_warm_pool(&pool_config())
+            .await
+            .unwrap()
+            .suspended
+    );
 
     // A new runtime image still needs a revision and replaces incompatible spares.
     let mut upgraded = driver.clone();
@@ -285,6 +291,9 @@ async fn mismatched_disable_drains_and_requires_new_revision_to_reenable() {
     disabled.config.sandbox_runtime_image = "runtime:v2".into();
     disabled.config.warm_pool.enabled = false;
     pool.target_size = 0;
+    assert!(disabled.reconcile_warm_pool(&pool).await.unwrap().suspended);
+    assert!(!sessions(&state).is_empty());
+    pool.revision += 1;
     for _ in 0..4 {
         permit_next_attempt(&state);
         assert_eq!(disabled.reconcile_warm_pool(&pool).await.unwrap().failed, 0);
@@ -294,7 +303,7 @@ async fn mismatched_disable_drains_and_requires_new_revision_to_reenable() {
     assert!(report.suspended);
     assert!(sessions(&state).is_empty());
     pool = pool_config();
-    pool.revision += 1;
+    pool.revision += 2;
     assert!(!driver.reconcile_warm_pool(&pool).await.unwrap().suspended);
     assert_eq!(sessions(&state).len(), 2);
 }

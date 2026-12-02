@@ -435,14 +435,21 @@ fn auth_bundle(args: &Args) -> Result<SupervisorAuthBundle> {
 }
 
 fn validate_role_arguments(args: &Args) -> Result<()> {
+    if args.warm_prepared_file.is_some()
+        && (args.mode != SupervisorMode::Dedicated || args.role != SupervisorRole::IsolationBackend)
+    {
+        return Err(miette::miette!(
+            "warm preparation requires a dedicated isolation supervisor"
+        ));
+    }
     match args.role {
         SupervisorRole::IsolationBackend => {
-            if args.backend_descriptor_file.is_none() {
+            if args.backend_descriptor_file.is_none() && args.warm_prepared_file.is_none() {
                 return Err(miette::miette!(
                     "--backend-descriptor-file is required for --role=isolation-backend"
                 ));
             }
-            if args.auth_bundle_file.is_none() {
+            if args.auth_bundle_file.is_none() && args.warm_prepared_file.is_none() {
                 return Err(miette::miette!(
                     "--auth-bundle-file is required for --role=isolation-backend"
                 ));
@@ -555,40 +562,35 @@ fn main() -> Result<()> {
         ));
     }
     validate_role_arguments(&args)?;
+    openshell_crypto::tls::ensure_default_provider();
     arm_parent_liveness(args.parent_liveness_stdin)?;
     validate_main_exit_marker(args.main_exit_marker.as_deref())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .into_diagnostic()?;
-    let warm_claim = if args.warm_prepared_file.is_some() {
-        if args.mode != SupervisorMode::Dedicated || args.role != SupervisorRole::IsolationBackend {
-            return Err(miette::miette!(
-                "warm preparation requires a dedicated isolation supervisor"
-            ));
-        }
+    let (warm_claim, _warm_log_guards) = if args.warm_prepared_file.is_some() {
         // Claim credentials are needed to build the final export layers. Use a
         // scoped subscriber for the wait, then install the normal subscriber
         // once the sandbox identity and credentials are available.
         let console_filter =
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&args.log_level));
-        let (layers, _guards, file_available) = logging::layers(
+        let (layers, guards, file_available) = logging::layers(
             std::io::stderr(),
             Path::new("/var/log"),
             console_filter,
             Arc::new(AtomicBool::new(false)),
         );
-        Some(tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(layers),
-            || {
+        let claim =
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layers), || {
                 if !file_available {
                     warn!("Could not open /var/log for log rotation; using stderr-only logging");
                 }
                 runtime.block_on(warm::wait_for_claim(&mut args))
-            },
-        )?)
+            })?;
+        (Some(claim), Some(guards))
     } else {
-        None
+        (None, None)
     };
     // Claim-specific CA material arrives on the authenticated stream. Keep it
     // in a private process-owned directory for the existing proxy TLS reader.
@@ -1461,6 +1463,22 @@ mod tests {
                 .payload,
             vec![0]
         );
+    }
+
+    #[test]
+    fn warm_arguments_supply_material_without_cold_files() {
+        let args = Args::try_parse_from([
+            "openshell-supervisor",
+            "--warm-prepared-file",
+            "/prepared.json",
+            "--runtime-listen",
+            "0.0.0.0:5500",
+        ])
+        .unwrap();
+        assert!(validate_role_arguments(&args).is_ok());
+        let mut invalid = args;
+        invalid.role = SupervisorRole::NetworkProxy;
+        assert!(validate_role_arguments(&invalid).is_err());
     }
 
     #[test]

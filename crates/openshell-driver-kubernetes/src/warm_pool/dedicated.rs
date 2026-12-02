@@ -88,6 +88,20 @@ pub(in crate::driver) fn configure_dedicated_pod(
     let spec = pod.spec.as_mut().expect("supervisor spec");
     let container = &mut spec.containers[0];
     let health_port = if port == 5502 { 5503 } else { 5502 };
+    container
+        .env
+        .get_or_insert_default()
+        .push(k8s_openapi::api::core::v1::EnvVar {
+            name: "OPENSHELL_WARM_POD_IP".into(),
+            value_from: Some(k8s_openapi::api::core::v1::EnvVarSource {
+                field_ref: Some(k8s_openapi::api::core::v1::ObjectFieldSelector {
+                    api_version: Some("v1".into()),
+                    field_path: "status.podIP".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
     container.startup_probe = Some(k8s_openapi::api::core::v1::Probe {
         tcp_socket: Some(k8s_openapi::api::core::v1::TCPSocketAction {
             port: IntOrString::Int(health_port),
@@ -182,8 +196,10 @@ pub(in crate::driver) fn validate_dedicated_pod(
             .expect("Pod spec")
             .remove("imagePullSecrets");
     }
-    if stored.metadata.deletion_timestamp.is_some()
-        || stored.metadata.owner_references != expected.metadata.owner_references
+    if stored.metadata.deletion_timestamp.is_some() {
+        return Err(KubernetesDriverError::StalePreparation);
+    }
+    if stored.metadata.owner_references != expected.metadata.owner_references
         || !requested_shape_matches(&expected_spec["spec"], &actual["spec"])
     {
         return Err(invalid("warm supervisor Pod changed"));
@@ -671,29 +687,44 @@ impl KubernetesComputeDriver {
         let uid = annotation(object, ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID)
             .ok_or_else(|| invalid("warm supervisor UID missing"))?;
         let pods = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace);
-        let pod = pods
-            .get(&names.supervisor_pod)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
-        if pod.metadata.uid.as_deref() != Some(uid) || pod.metadata.deletion_timestamp.is_some() {
-            return Err(invalid("claimed supervisor Pod was replaced"));
-        }
-        // Publish the logical identity before making credentials available, so
-        // Pod identity consumers (including SPIFFE registration) see the claim.
-        if pod
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(claim::CLAIM))
-            != Some(&registration.sandbox_id)
-        {
-            pods.patch(&names.supervisor_pod, &PatchParams::default(), &Patch::Merge(&serde_json::json!({
+        for _ in 0..4 {
+            let pod = pods
+                .get_opt(&names.supervisor_pod)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+            let Some(pod) = pod.filter(|pod| {
+                pod.metadata.uid.as_deref() == Some(uid)
+                    && pod.metadata.deletion_timestamp.is_none()
+            }) else {
+                self.warm_supervision()?
+                    .cancel_warm_claim(&record.workspace, &registration.route)
+                    .await
+                    .map_err(KubernetesDriverError::Message)?;
+                return Err(invalid("claimed supervisor Pod was lost or replaced"));
+            };
+            if let Some(claim) = pod
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(claim::CLAIM))
+            {
+                return if claim == &registration.sandbox_id {
+                    Ok(())
+                } else {
+                    Err(invalid("supervisor Pod belongs to another claim"))
+                };
+            }
+            match pods.patch(&names.supervisor_pod, &PatchParams::default(), &Patch::Merge(&serde_json::json!({
                 "metadata": {"uid": uid, "resourceVersion": pod.metadata.resource_version,
                     "annotations": {claim::CLAIM: registration.sandbox_id, LABEL_SANDBOX_ID: registration.sandbox_id},
                     "labels": {LABEL_SANDBOX_ID: registration.sandbox_id}}
-            }))).await.map_err(KubernetesDriverError::from_kube)?;
+            }))).await {
+                Ok(_) => return Ok(()),
+                Err(KubeError::Api(error)) if error.code == 409 => {},
+                Err(error) => return Err(KubernetesDriverError::from_kube(error)),
+            }
         }
-        Ok(())
+        Err(invalid("supervisor claim identity remained busy"))
     }
 }
 

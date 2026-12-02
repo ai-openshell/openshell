@@ -386,7 +386,7 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
     describe_histogram!(
         warm_pool::CLAIM_DURATION_SECONDS,
         Unit::Seconds,
-        "Time a create spent selecting and claiming a warm spare, including the search before a cold fallback."
+        "Time an eligible claim attempt spent selecting, claiming, and arbitrating launch ownership, including recovery and cold fencing."
     );
     describe_gauge!(
         warm_pool::SPARES,
@@ -398,6 +398,13 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         Unit::Count,
         "Template pools this replica cannot refill because its configuration differs from the recorded pool."
     );
+
+    describe_gauge!(
+        warm_pool::OBSERVATION_INCOMPLETE,
+        Unit::Count,
+        "Whether journal contention omitted pools from this replica's spare observation."
+    );
+    gauge!(warm_pool::OBSERVATION_INCOMPLETE).increment(0.0);
 
     // `increment(0)` registers a series without overwriting a value recorded earlier.
     gauge!(SUPERVISOR_SESSIONS).increment(0.0);

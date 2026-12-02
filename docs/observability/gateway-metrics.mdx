@@ -332,8 +332,9 @@ record how creates use it:
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `openshell_warm_pool_claims_total` | Counter | `outcome` | Creates from a template whose pool has a positive target. `outcome` is `warm` (claimed a spare), `cold` (no usable spare, so the create continued cold), or `error` (the create failed). Creates without a pool and pool discovery failures are not counted. |
-| `openshell_warm_pool_claim_duration_seconds` | Histogram | `outcome` | Time those creates spent selecting and claiming a spare. For `cold`, the time spent searching before cold creation started. |
+| `openshell_warm_pool_claims_total` | Counter | `outcome` | Claim attempts from a template whose pool has a positive target. `outcome` is `warm` (claimed a spare), `cold` (no usable spare, so the create continued cold), or `error` (the create failed). Recovery-only calls and calls that do not discover a positive-target pool are not counted. Retries can contribute multiple attempts. |
+| `openshell_warm_pool_claim_duration_seconds` | Histogram | `outcome` | Time each eligible attempt spent selecting, claiming, and arbitrating launch ownership, including recovery or the cold-launch fence. This is not sandbox startup latency. |
+| `openshell_warm_pool_observation_incomplete` | Gauge | None | 1 when journal contention omitted a pool from this replica's last spare-count observation; otherwise 0. |
 | `openshell_warm_pool_spares` | Gauge | `state` | Unclaimed spares across all template pools after this replica's last reconcile pass. `state` is `ready`, `pending`, or `retiring`. |
 | `openshell_warm_pool_suspended_pools` | Gauge | None | Pools this replica cannot refill because its configuration differs from the recorded pool. |
 

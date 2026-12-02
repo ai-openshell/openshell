@@ -93,6 +93,7 @@ fn refill_per_pass_bounds_new_spares_and_operations() {
     let mut state = state();
     state.entries = (0..5)
         .map(|_| WarmPoolEntry {
+            namespace: None,
             session_id: SandboxSessionId::new(),
             created_at_ms: 0,
             last_attempt_at_ms: None,
@@ -109,7 +110,9 @@ fn refill_per_pass_bounds_new_spares_and_operations() {
 #[test]
 fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-    use openshell_supervisor_control::warm_pool::metrics::{SPARES, SUSPENDED_POOLS};
+    use openshell_supervisor_control::warm_pool::metrics::{
+        OBSERVATION_INCOMPLETE, SPARES, SUSPENDED_POOLS,
+    };
 
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -135,6 +138,7 @@ fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
             (spares("pending"), pending),
             (spares("retiring"), retiring),
             ((SUSPENDED_POOLS.to_string(), None), suspended),
+            ((OBSERVATION_INCOMPLETE.to_string(), None), 0.0),
         ])
     };
     metrics::with_local_recorder(&recorder, || {
@@ -170,7 +174,7 @@ fn readiness_requires_connection_and_disconnect_expiry_retires_without_exceeding
     let ready = BTreeSet::from([state.entries[0].session_id]);
     let (_, report) = plan(&pool, &mut state, &resources, &ready, &empty, 1000, epoch);
     assert_eq!((report.ready, report.pending), (1, 1));
-    let (_, report) = plan(&pool, &mut state, &resources, &empty, &empty, 62_000, epoch);
+    let (_, report) = plan(&pool, &mut state, &resources, &empty, &empty, 77_000, epoch);
     assert_eq!((report.ready, report.pending, report.retiring), (0, 1, 1));
     assert_eq!(state.entries.len(), 2);
     let (actions, report) = plan(
@@ -282,4 +286,24 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     assert!(config.validate_warm_pools().is_ok());
     config.warm_pool.refill_per_pass = 0;
     assert!(config.validate_warm_pools().is_err());
+}
+
+#[test]
+fn readiness_refresh_is_coalesced_without_shortening_disconnect_grace() {
+    let mut pool = pool();
+    pool.target_size = 1;
+    let mut state = state();
+    let empty = BTreeSet::new();
+    let epoch = Some(CredentialEpoch::new(1).unwrap());
+    plan(&pool, &mut state, &[], &empty, &empty, 0, epoch);
+    let resources: Vec<_> = state.entries.iter().map(resource).collect();
+    let ready = BTreeSet::from([state.entries[0].session_id]);
+    plan(&pool, &mut state, &resources, &ready, &empty, 1000, epoch);
+    let before = state.clone();
+    plan(&pool, &mut state, &resources, &ready, &empty, 6000, epoch);
+    assert_eq!(state, before);
+    plan(&pool, &mut state, &resources, &empty, &empty, 75000, epoch);
+    assert!(!state.entries[0].retiring);
+    plan(&pool, &mut state, &resources, &empty, &empty, 76000, epoch);
+    assert!(state.entries[0].retiring);
 }

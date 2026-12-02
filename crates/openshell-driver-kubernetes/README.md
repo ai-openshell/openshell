@@ -242,9 +242,9 @@ preparation and claim recovery. Inventory includes preparing, retiring and delet
 resources; a released gate does not prove that a runtime is claimable.
 
 Template-driven pooling is disabled by default; operators opt in with
-`warm_pool.enabled`. A disabled reconciler only drains pools that already have a
-journal. After a pass finds none, creates skip warm lookups and the cold-launch
-fence because no claim can exist.
+`warm_pool.enabled`. A disabled reconciler drains recorded pools. It also checks Kubernetes
+for late-created spares whose pool journal has already been removed. Creates always arbitrate durable launch ownership, including when a
+replica has observed no pools, because another replica may have reserved a claim.
 The gateway supplies stored template targets through the existing in-process
 supervision coordinator. Only templates with `startup.ready_within` and positive
 `startup.max_burst` request spares; the target is capped by `warm_pool.max_size`.
@@ -265,8 +265,9 @@ preparation but still apply the recorded cleanup policy. Entries retain their
 original credential epoch so retirement can finish after trust changes and
 physical deletion. Deleted templates leave journal
 tombstones that drain old inventory, even after restart. Recreating a name gets a
-new pool. Disabling pooling persists a zero target without affecting claimed
-sandboxes; a higher revision is required to re-enable it.
+new pool. Enabling and disabling pooling both require a higher revision, including
+first enablement from the disabled default. Disabling persists a zero target
+without affecting claimed sandboxes.
 
 Each pool attempts at most `warm_pool.refill_per_pass` (default four)
 operations concurrently per pass, retries unfinished operations no sooner than
