@@ -1632,8 +1632,8 @@ mod tests {
     #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
     async fn postgres_root_delete_waits_for_a_child_create_on_another_replica() {
         let schema = TestSchema::create("rootdel").await;
-        let replica_a = postgres_runtime(&schema).await;
-        let replica_b = postgres_runtime(&schema).await;
+        let replica_a = postgres_runtime(&schema).await.with_child_sandboxes(true);
+        let replica_b = postgres_runtime(&schema).await.with_child_sandboxes(true);
         let lead_id = format!("lead-{}", Uuid::new_v4());
         let worker_id = format!("worker-{}", Uuid::new_v4());
         replica_a
