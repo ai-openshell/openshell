@@ -10,8 +10,8 @@ An assessor rates each input as low, medium, or high.
 |---|---|---|---|
 | Reversibility | A revert undoes the change | A revert needs a follow-up step, such as a config or cache change | Irreversible: a data migration, a published release, or a protocol change |
 | Criticality of impact | An operator sees wrong or missing information, or a build step breaks visibly | A sandbox or gateway cannot start, stop, or stay connected, or works unreliably. PRs or releases are blocked | Enforcement or isolation fails |
-| Complexity | The touched functions are simple and the change adds little | The touched functions branch heavily, or the change adds substantial logic | The change adds new architecture or rewrites complex code |
-| Dependents | Little other code depends on the touched code | Several crates or many callers depend on it | Most of the workspace depends on it |
+| Size of change | Up to 200 lines added and up to 10 files touched | More than that, up to 1,000 lines added and 30 files touched | More than 1,000 lines added, or more than 30 files touched |
+| Coupling | Little other code depends on the touched code | Several crates or many callers depend on it | Most of the workspace depends on it |
 | Widening | The change stays inside the scope the issue states | The change touches adjacent functionality | The change expands the range of affected functionality |
 | Contracts and boundaries | No public contract, security boundary, or dependency changes | An additive change to a public contract, or a dependency update | A breaking change to a public contract, any change to a security boundary, or a new dependency |
 | Testing | Reliable tests exercise the changed code | Tests exercise part of the changed code, or some of them are flaky or skipped | No tests exercise the changed code |
@@ -20,7 +20,9 @@ Public contracts are proto, CLI, config, and policy schema. Security boundaries 
 
 The testing input rates how much of the changed code the tests exercise and how reliable those tests are. The project measures neither test coverage nor test reliability today, so the assessor judges both from the change and the test history.
 
-Complexity rates the code being changed, by the cyclomatic complexity of the touched functions and by how much the change adds. Dependents rates how much other code relies on the touched code, counted as dependent crates and callers. The project measures neither today. `cargo metadata` gives dependent crates, and the assessor judges the rest.
+Size of change counts the lines added and the files touched, leaving out tests, lockfiles, and generated files. A script computes both from the diff. A change rates low only when both counts are within the low limit. Size is rated on a PR only: an issue has no size, so this input never raises an issue's tier. The thresholds are a starting point taken from the sizes of changes merged to main, where about half fall within the low limit and about one in five exceeds the high one.
+
+Coupling rates how much other code relies on the touched code, counted as dependent crates and callers. The project does not measure it today. `cargo metadata` gives dependent crates, and the assessor judges the rest.
 
 ### Criticality of impact
 
@@ -52,7 +54,7 @@ An agent never moves work from `ready-for-human` to `ready-for-agent` without a 
 
 ### Starting point
 
-This rubric is strict by design. Every input must rate low for work to be low risk, ambiguity rounds up, and three inputs rest on judgment. Most work scores medium at first, so a human reviews nearly every agent PR before it lands.
+This rubric is strict by design. Every input must rate low for work to be low risk, ambiguity rounds up, and two inputs, coupling and testing, rest on judgment. Most work scores medium at first, so a human reviews nearly every agent PR before it lands.
 
 The project loosens the rubric from evidence. The risk score agreement metric shows where humans approve medium-risk work without changes, and those cases justify relaxing a specific input.
 
@@ -68,13 +70,14 @@ An assessor scores an issue before any code exists. It reads these signals from 
 - Words that signal irreversibility, such as migration, breaking, or removal.
 - Whether the issue asks for new behavior or a change to existing behavior.
 
-## Scoring again
+## Re-scoring
 
 An assessor scores a piece of work:
 
-- Before Implementation starts.
-- When its PR opens. A low-risk change can be implemented in a risky way, so the assessor scores the diff itself. The PR takes the higher of its own tier and the tier of the work it implements.
-- When the change widens: the PR touches paths outside the ones the last score covered.
+- Before Implementation starts. This score comes from the issue and projects the risk of the work.
+- At the start of each pass through Review. The assessor scores the diff itself, because a low-risk change can be implemented in a risky way and a fix made during review can change the risk.
+
+Each Review score replaces the one from the pass before, so a PR that widens rates higher and a PR that shrinks or drops a risky piece rates lower. The PR's tier is the higher of its latest score and the tier of the work it implements.
 
 ## Overrides
 
