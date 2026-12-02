@@ -11,10 +11,10 @@
     openshell_gateway_driver: "{{ tmachine_container_runtime_name }}"
     openshell_gateway_user: >-
       {{ 'root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else 'tmachine' }}
+         and not tmachine_container_runtime_is_rootless else tmachine_user | default('tmachine') }}
     openshell_gateway_home: >-
       {{ '/root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else '/home/tmachine' }}
+         and not tmachine_container_runtime_is_rootless else '/home/' ~ (tmachine_user | default('tmachine')) }}
     openshell_gateway_uid: >-
       {{ '0' if tmachine_container_runtime_name == 'podman'
          and not tmachine_container_runtime_is_rootless else tmachine_container_runtime_tmachine_uid.stdout }}

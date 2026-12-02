@@ -20,7 +20,7 @@
   become: true
   ansible.builtin.copy:
     dest: /etc/openshell-test/env.d/{{ test_env_name }}.env
-    owner: tmachine
-    group: tmachine
+    owner: "{{ tmachine_user | default('tmachine') }}"
+    group: "{{ tmachine_user | default('tmachine') }}"
     mode: "0600"
     content: "{% for key, value in test_env_vars.items() %}{{ key }}={{ value }}\n{% endfor %}"

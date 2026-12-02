@@ -230,6 +230,26 @@ let
     "keep-id"
     "private"
   ];
+  # Environments on the machine tmachine runs on, for a disposable Ubuntu CI
+  # runner that already has what the lane needs (such as /dev/kvm, which a
+  # QEMU guest can't offer without nested virtualization). Running one needs
+  # TMACHINE_ALLOW_HOST=1, because the setup and the installer change the host
+  # and nothing undoes it. It installs the test tooling and leaves the
+  # container engine and the compute driver to the runner and the installer.
+  hostEnvironments = [
+    {
+      name = "host-ubuntu-kvm";
+      machine = "host";
+      setup = {
+        use_galaxy = false;
+        playbooks = [
+          "ansible/playbooks/nextest.yaml"
+          "ansible/playbooks/test-tools.yaml"
+        ];
+        inputs = setupInputs;
+      };
+    }
+  ];
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
     machines = [
       {
@@ -240,6 +260,12 @@ let
         name = "fedora";
         base_image = "${images.fedora}";
       }
+      {
+        # The machine tmachine runs on, not a VM. Only the host-* environments
+        # use it; see `hostEnvironments`.
+        name = "host";
+        kind = "host";
+      }
     ];
 
     environments =
@@ -249,7 +275,8 @@ let
         setup = setupOf base { };
       }) bases
       ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+      ++ podmanUsernsEnvironments
+      ++ hostEnvironments;
 
     installers = [
       {

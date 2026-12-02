@@ -15,13 +15,13 @@ const SETUP_CACHE_VERSION: &[u8] = b"tmachine-disk-blake3-v1";
 
 pub async fn setup(machine: &Machine, environment: &Environment) -> Result<PathBuf> {
     if environment.setup.playbooks.is_empty() {
-        return Ok(machine.base_image.clone());
+        return Ok(machine.qemu_image()?.to_path_buf());
     }
 
     let hash = setup_layer_key(machine, environment)?;
     cached_layer(
         SETUP_DISKS,
-        &machine.base_image,
+        machine.qemu_image()?,
         &hash,
         environment.setup.use_galaxy,
         &environment.setup.playbooks,
@@ -34,7 +34,7 @@ pub async fn setup(machine: &Machine, environment: &Environment) -> Result<PathB
 pub fn setup_layer_key(machine: &Machine, environment: &Environment) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(SETUP_CACHE_VERSION);
-    hash_file(&mut hasher, &machine.base_image)
+    hash_file(&mut hasher, machine.qemu_image()?)
         .with_context(|| format!("failed to hash base image for machine {:?}", machine.name))?;
     hasher.update(&[u8::from(environment.setup.use_galaxy)]);
     hash_sources(&mut hasher).context("failed to hash Ansible sources")?;

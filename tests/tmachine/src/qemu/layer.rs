@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use blake3::Hasher;
 use directories::ProjectDirs;
 
+use crate::ansible::Target;
+
 use super::img::QemuImage;
 use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
@@ -47,7 +49,7 @@ pub(super) async fn cached_layer(
 
     let image = QemuImage::create(base_image, temporary_disk.clone()).await;
     let vm = QemuVm::start(&image).await?;
-    run_playbooks(playbooks, inputs).await?;
+    run_playbooks(&Target::Vm, playbooks, inputs).await?;
     // A layer is only cached after a clean power-off, so failing here is an
     // error rather than something to log and move past.
     vm.shutdown().await.context("power off the VM")?;
@@ -58,11 +60,12 @@ pub(super) async fn cached_layer(
 }
 
 pub(super) async fn run_playbooks(
+    target: &Target,
     playbooks: &[PathBuf],
     inputs: &BTreeMap<String, PathBuf>,
 ) -> Result<()> {
     for playbook in playbooks {
-        crate::ansible::run(playbook, inputs)
+        crate::ansible::run(target, playbook, inputs)
             .await
             .with_context(|| format!("failed to run playbook {}", playbook.display()))?;
     }
