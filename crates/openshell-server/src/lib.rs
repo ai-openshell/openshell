@@ -319,6 +319,8 @@ use tracing_bus::TracingLogBus;
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
     pub config_file: Option<config_file::ConfigFile>,
+    /// Files merged into `config_file`, base first, then drop-in configs.
+    pub config_sources: Vec<PathBuf>,
     pub guest_tls: Option<compute::driver_config::GuestTlsPaths>,
     pub network_trust: Option<NetworkSupervisorTrustBundle>,
     pub compute_driver: ComputeDriverSelection,
@@ -812,6 +814,7 @@ pub(crate) async fn run_server(
     let ServerStartupConfig {
         config,
         config_file,
+        config_sources: _,
         guest_tls,
         network_trust,
         compute_driver,
@@ -4653,7 +4656,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_store_serves_probes_while_the_database_is_unreachable() {
-        let url = crate::persistence::PostgresStore::refusing_url_for_tests().await;
+        let (_listener, url) =
+            crate::persistence::PostgresStore::unresponsive_url_for_tests().await;
         let health_address = reserved_loopback_address().await;
         let mut health = super::HealthListener::new(Some(health_address));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
