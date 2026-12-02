@@ -5256,7 +5256,9 @@ dependencies = [
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
+ "h2",
  "http 1.4.0",
+ "hyper",
  "hyper-util",
  "openshell-crypto",
  "rcgen",
@@ -5752,6 +5754,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "socket2",
  "spiffe",
