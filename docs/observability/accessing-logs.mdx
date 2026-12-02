@@ -88,7 +88,7 @@ The supervisor writes shorthand logs to `openshell.YYYY-MM-DD.log` and, when ena
 |---|---|---|
 | Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume, removed with the pod. |
 | Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, lost when the container stops. |
-| VM | `logs/` in the sandbox's driver state directory on the host | Removed with the sandbox. The driver also captures stderr in `supervisor.err.log` beside it. |
+| VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
 | Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-json-export#windows-mxc-gateways). |
 
 Use platform tooling with access to the supervisor resources. For Podman, copy the current supervisor files to a local directory while the container is running:
