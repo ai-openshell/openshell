@@ -1471,13 +1471,7 @@ async fn handle_transparent_tcp_connection(
         return Ok(());
     }
 
-    if query_allowed_transports(&decision)?.is_some() {
-        emit_transport_denial(
-            &decision,
-            workload_addr,
-            "Inspected transport is unavailable on the raw transparent TCP adapter",
-        );
-        emit_activity(&activity_tx, true, "transport_not_allowed");
+    if reject_inspected_transparent_tcp(&decision, workload_addr, &activity_tx)? {
         return Ok(());
     }
 
@@ -1636,6 +1630,24 @@ struct TransparentTcpAllowAudit<'a> {
     policy_name: &'a str,
     /// Engine that made the decision (`opa` or `cedar`).
     engine: &'a str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reject_inspected_transparent_tcp(
+    decision: &EgressDecision,
+    workload_addr: SocketAddr,
+    activity_tx: &Option<ActivitySender>,
+) -> Result<bool> {
+    if query_allowed_transports(decision)?.is_some() {
+        emit_transport_denial(
+            decision,
+            workload_addr,
+            "Inspected transport is unavailable on the raw transparent TCP adapter",
+        );
+        emit_activity(activity_tx, true, "transport_not_allowed");
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3486,18 +3498,31 @@ async fn handle_mediated_connection(
         // Clients send the tunnel payload only after this acknowledgement.
         // Classify before dialing so a transport refusal cannot reach the origin.
         respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        let mut stale_during_peek = false;
         let peeked = tokio::select! {
             peeked = peek_tunnel_protocol(&mut client) => peeked?,
-            () = connect_generation_guard.wait_until_stale() => None,
+            () = connect_generation_guard.wait_until_stale() => {
+                stale_during_peek = true;
+                None
+            }
         };
         let Some((protocol, prefix)) = peeked else {
+            if stale_during_peek {
+                emit_l7_tunnel_close_after_policy_change(
+                    &host_lc,
+                    port,
+                    miette::miette!(
+                        "policy changed while CONNECT was classifying transport \
+                         [captured_generation:{} current_generation:{}]",
+                        connect_generation_guard.captured_generation(),
+                        connect_generation_guard.current_generation(),
+                    ),
+                );
+                emit_activity_simple(activity_tx.as_ref(), true, "policy_stale");
+            }
             return Ok(());
         };
-        let rejection = transport_rejection(transports, protocol).or_else(|| {
-            (protocol == TunnelProtocol::Tls && tls_state.is_none())
-                .then_some(TLS_TERMINATION_UNAVAILABLE_DETAIL)
-        });
-        if let Some(detail) = rejection {
+        if let Some(detail) = transport_rejection(transports, protocol) {
             if let Some(observer) = connect_endpoint_observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
@@ -3510,6 +3535,38 @@ async fn handle_mediated_connection(
                 )
                 .await?;
             }
+            return Ok(());
+        }
+        if protocol == TunnelProtocol::Tls && tls_state.is_none() {
+            if let Some(observer) = connect_endpoint_observer.as_ref() {
+                observer.observe(EndpointResult::TlsFailed);
+            }
+            let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .activity(ActivityId::Open)
+                .action(ActionId::Denied)
+                .disposition(DispositionId::Blocked)
+                .severity(SeverityId::High)
+                .status(StatusId::Failure)
+                .dst_endpoint(Endpoint::from_domain(&host_lc, port))
+                .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
+                .actor_process(actor.clone())
+                .firewall_rule(policy_str, "tls")
+                .message(format!(
+                    "CONNECT refused for {host_lc}:{port}: {TLS_TERMINATION_UNAVAILABLE_DETAIL}"
+                ))
+                .status_detail(TLS_TERMINATION_UNAVAILABLE_DETAIL)
+                .build();
+            egress_emit!(event);
+            emit_activity_simple(activity_tx.as_ref(), true, "tls_termination_unavailable");
+            emit_denial(
+                &denial_tx,
+                &host_lc,
+                port,
+                &binary_str,
+                &decision,
+                TLS_TERMINATION_UNAVAILABLE_DETAIL,
+                "connect-tls-termination-unavailable",
+            );
             return Ok(());
         }
         client = replay_tunnel_prefix(client, prefix);
@@ -4430,8 +4487,8 @@ fn hydrate_l7_route(decision: &mut EgressDecision, http_transport: bool) {
     let port = decision.intent.destination.port;
     let mut route = query_l7_route_snapshot(decision, &host, port);
     if http_transport && let Some(route) = route.as_mut() {
-        // The legacy SQL adapter can copy opaque bytes. It must not become
-        // the relay for a connection with an inspected HTTP transport policy.
+        // Defense in depth: admission rejects sql+HTTP on shared ports, and
+        // the SQL passthrough adapter must never relay an inspected HTTP port.
         route
             .configs
             .retain(|snapshot| snapshot.config.protocol != crate::l7::L7Protocol::Sql);
@@ -4439,11 +4496,11 @@ fn hydrate_l7_route(decision: &mut EgressDecision, http_transport: bool) {
     decision.endpoint.l7_route = route;
 }
 
-/// A connection picks a transport before its HTTP path is known. Read all
-/// inspected configs from the captured authorization, without letting a bare
-/// L4 sibling hide the transport policy.
+/// A connection picks a transport before its HTTP path is known. Intersect all
+/// inspected configs from the captured authorization so a stricter sibling
+/// tightens the connection without letting a bare L4 grant hide the policy.
 fn query_allowed_transports(decision: &EgressDecision) -> Result<Option<AllowedTransports>> {
-    let mut effective = None;
+    let mut effective: Option<AllowedTransports> = None;
     let port = decision.intent.destination.port;
     for config in &decision.endpoint.policy_configs {
         let Some(allowed) = config
@@ -4452,14 +4509,12 @@ fn query_allowed_transports(decision: &EgressDecision) -> Result<Option<AllowedT
         else {
             continue;
         };
-        if effective
-            .replace(allowed)
-            .is_some_and(|previous| previous != allowed)
-        {
-            return Err(miette::miette!(
-                "matched endpoints disagree on allowed_transports"
-            ));
-        }
+        effective = match effective {
+            None => Some(allowed),
+            Some(previous) => Some(previous.intersect(allowed).ok_or_else(|| {
+                miette::miette!("matched endpoints have disjoint allowed_transports")
+            })?),
+        };
     }
     Ok(effective)
 }

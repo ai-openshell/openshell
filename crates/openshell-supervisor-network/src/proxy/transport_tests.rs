@@ -387,3 +387,162 @@ async fn mixed_transports_never_fall_back_to_an_opaque_tunnel() {
         .unwrap();
     assert_no_origin_connection(&listener).await;
 }
+
+#[tokio::test]
+async fn credentialed_sibling_intersects_to_tls_across_paths() {
+    let port = 8443;
+    let policy = policy_with_native_executable_paths(&format!(
+        r#"
+network_policies:
+  auth_api:
+    name: auth_api
+    endpoints:
+      - host: {HOST}
+        port: {port}
+        path: /auth/**
+        protocol: rest
+        enforcement: enforce
+        provider_credentialed: true
+        rules:
+          - allow: {{ method: GET, path: /auth/token }}
+    binaries:
+      - path: /usr/bin/test-client
+  public_api:
+    name: public_api
+    endpoints:
+      - host: {HOST}
+        port: {port}
+        path: /status
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: GET, path: /status }}
+    binaries:
+      - path: /usr/bin/test-client
+"#,
+    ));
+    let engine = Arc::new(
+        OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
+            .expect("load sibling transport policy"),
+    );
+    let identity = ContractBinaryIdentity {
+        executable: ContractExecutableIdentity {
+            path: executable_path("/usr/bin/test-client"),
+            digest: Some("00".repeat(32).parse().unwrap()),
+        },
+        ancestors: Vec::new(),
+        cmdline_paths: Vec::new(),
+        process: None,
+    };
+    let (listener, upstream) = upstream_listener().await;
+    let ca = SandboxCa::generate().unwrap();
+    let roots = trust_ca(&ca);
+    let tls_state = Arc::new(ProxyTlsState::new(CertCache::new(ca), roots));
+    let proxy_listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let mut client = connect_tcp_nodelay_best_effort(proxy_listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, peer) = proxy_listener.accept().await.unwrap();
+    let addresses = Some((peer, server.local_addr().unwrap()));
+    let proxy = tokio::spawn(Box::pin(handle_mediated_connection(
+        tokio::io::BufReader::new(Box::new(server)),
+        Some(Ok(identity)),
+        addresses,
+        None,
+        None,
+        engine.into(),
+        Arc::new(BinaryIdentityCache::new()),
+        Arc::new(AtomicU32::new(0)),
+        Some(tls_state),
+        None,
+        AgentProposals::default(),
+        Arc::new(Some("127.0.0.1".parse().unwrap())),
+        Arc::new(None),
+        Arc::new(Some(upstream)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )));
+
+    start_connect(&mut client, port).await;
+    client.write_all(&request(port, false)).await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert_transport_denial(&response);
+    proxy.await.unwrap().unwrap();
+    assert_no_origin_connection(&listener).await;
+}
+
+#[test]
+fn raw_transparent_tcp_fails_closed_for_inspected_http_endpoints() {
+    let binary_path = executable_path("/usr/bin/test-client");
+    for (port, endpoint_yaml, expected_rejected) in [
+        (443, "        protocol: rest\n        access: full\n", true),
+        (8443, "        protocol: rest\n        access: full\n", true),
+        (
+            8443,
+            "        protocol: rest\n        access: full\n        allowed_transports: [plaintext]\n",
+            true,
+        ),
+        (8443, "        protocol: tcp\n", false),
+        (8443, "", false),
+        (8443, "        tls: skip\n", false),
+    ] {
+        let policy = policy_with_native_executable_paths(&format!(
+            r#"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: {HOST}
+        port: {port}
+{endpoint_yaml}    binaries:
+      - path: /usr/bin/test-client
+"#,
+        ));
+        let engine: PolicyEngine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
+                .expect("load transparent policy"),
+        )
+        .into();
+        let input = crate::policy_types::NetworkInput {
+            host: HOST.to_string(),
+            port,
+            binary_path: binary_path.clone(),
+            binary_sha256: String::new(),
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+        };
+        let authorization = engine.authorize_egress(&input).expect("authorize");
+        assert!(
+            matches!(authorization.action, NetworkAction::Allow { .. }),
+            "expected allow for {endpoint_yaml:?}"
+        );
+        let decision = EgressDecision {
+            intent: EgressIntent::transparent_tcp(HOST.to_string(), port),
+            action: authorization.action.clone(),
+            policy_generation: authorization.generation,
+            engine: "opa",
+            identity: ProcessIdentityEvidence::Available,
+            endpoint: EndpointDecision::from_authorization(&authorization),
+            binary: Some(binary_path.clone()),
+            binary_pid: None,
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
+        let rejected = reject_inspected_transparent_tcp(
+            &decision,
+            SocketAddr::from(([127, 0, 0, 1], 40_000)),
+            &None,
+        )
+        .expect("transport check");
+        assert_eq!(
+            rejected, expected_rejected,
+            "transparent TCP rejection mismatch for port {port} ({endpoint_yaml:?})"
+        );
+    }
+}

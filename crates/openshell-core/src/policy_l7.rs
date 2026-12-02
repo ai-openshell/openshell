@@ -42,6 +42,24 @@ pub enum AllowedTransports {
     Both,
 }
 
+impl AllowedTransports {
+    /// Intersect two transport allowlists on a shared `host:port`.
+    ///
+    /// Returns `None` when the sets are disjoint (`Tls` vs `Plaintext`) and
+    /// no single connection transport can satisfy both.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Tls, Self::Tls | Self::Both) | (Self::Both, Self::Tls) => Some(Self::Tls),
+            (Self::Plaintext, Self::Plaintext | Self::Both) | (Self::Both, Self::Plaintext) => {
+                Some(Self::Plaintext)
+            }
+            (Self::Both, Self::Both) => Some(Self::Both),
+            (Self::Tls, Self::Plaintext) | (Self::Plaintext, Self::Tls) => None,
+        }
+    }
+}
+
 pub fn network_transport_from_str(value: &str) -> Option<NetworkTransport> {
     match value {
         "tls" => Some(NetworkTransport::Tls),
@@ -58,21 +76,23 @@ pub fn network_transport_to_str(value: i32) -> Option<&'static str> {
     }
 }
 
+/// Returns the inspected L7 protocol when `tls` does not skip termination.
+#[must_use]
+pub fn inspected_l7_protocol(protocol: &str, tls: i32) -> Option<L7Protocol> {
+    if tls == NetworkTlsMode::Unspecified as i32 {
+        L7Protocol::parse(protocol)
+    } else {
+        None
+    }
+}
+
 /// Validate the authored set without assigning defaults to an omitted field.
 pub fn validate_allowed_transports(
     explicit: &[i32],
     protocol: &str,
     tls: i32,
 ) -> Option<&'static str> {
-    parse_allowed_transports(explicit, inspected_protocol(protocol, tls)).err()
-}
-
-fn inspected_protocol(protocol: &str, tls: i32) -> Option<L7Protocol> {
-    if tls == NetworkTlsMode::Unspecified as i32 {
-        L7Protocol::parse(protocol)
-    } else {
-        None
-    }
+    parse_allowed_transports(explicit, inspected_l7_protocol(protocol, tls)).err()
 }
 
 fn parse_allowed_transports(
@@ -142,12 +162,23 @@ pub fn endpoint_allowed_transports(
 ) -> Option<AllowedTransports> {
     effective_allowed_transports(
         &endpoint.allowed_transports,
-        inspected_protocol(&endpoint.protocol, endpoint.tls),
+        inspected_l7_protocol(&endpoint.protocol, endpoint.tls),
         endpoint_is_credentialed(endpoint),
         port,
     )
     .ok()
     .flatten()
+}
+
+/// Whether `endpoint` requires a supervisor that enforces endpoint transport
+/// restrictions (either an explicit allowlist or a TLS-only default on any
+/// selected port).
+#[must_use]
+pub fn endpoint_requires_transport_enforcement(endpoint: &NetworkEndpoint) -> bool {
+    !endpoint.allowed_transports.is_empty()
+        || selector_ports(endpoint).iter().any(|&port| {
+            endpoint_allowed_transports(endpoint, port) == Some(AllowedTransports::Tls)
+        })
 }
 
 pub fn network_enforcement_mode_from_str(value: &str) -> Option<NetworkEnforcementMode> {
@@ -232,7 +263,10 @@ impl L7Protocol {
         }
     }
 
-    fn is_http(self) -> bool {
+    /// Returns `true` for protocols carried over HTTP (`rest`, `websocket`,
+    /// `graphql`, `json-rpc`, `mcp`).
+    #[must_use]
+    pub const fn is_http(self) -> bool {
         matches!(
             self,
             Self::Rest | Self::Websocket | Self::Graphql | Self::JsonRpc | Self::Mcp
@@ -343,11 +377,47 @@ mod transport_tests {
         for protocol in ["", "tcp", "sql", "ssh"] {
             assert!(validate_allowed_transports(&[tls], protocol, 0).is_some());
             assert_eq!(
-                effective_allowed_transports(&[], inspected_protocol(protocol, 0), false, 443),
+                effective_allowed_transports(&[], inspected_l7_protocol(protocol, 0), false, 443),
                 Ok(None)
             );
         }
         assert!(validate_allowed_transports(&[tls], "rest", NetworkTlsMode::Skip as i32).is_some());
+    }
+
+    #[test]
+    fn intersect_tightens_compatible_sets_and_rejects_disjoint_sets() {
+        use AllowedTransports::{Both, Plaintext, Tls};
+
+        assert_eq!(Tls.intersect(Tls), Some(Tls));
+        assert_eq!(Tls.intersect(Both), Some(Tls));
+        assert_eq!(Both.intersect(Tls), Some(Tls));
+        assert_eq!(Plaintext.intersect(Plaintext), Some(Plaintext));
+        assert_eq!(Plaintext.intersect(Both), Some(Plaintext));
+        assert_eq!(Both.intersect(Plaintext), Some(Plaintext));
+        assert_eq!(Both.intersect(Both), Some(Both));
+        assert_eq!(Tls.intersect(Plaintext), None);
+        assert_eq!(Plaintext.intersect(Tls), None);
+    }
+
+    #[test]
+    fn transport_enforcement_requirement_tracks_defaults_and_explicit_lists() {
+        let mut endpoint = NetworkEndpoint {
+            protocol: "rest".into(),
+            port: 8443,
+            ..Default::default()
+        };
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.port = 443;
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.port = 8443;
+        endpoint.provider_credentialed = true;
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.provider_credentialed = false;
+        endpoint.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
     }
 }
 
