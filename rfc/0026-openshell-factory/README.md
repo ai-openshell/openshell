@@ -52,7 +52,8 @@ Humans keep the decisions that matter: whether the project wants the work, how t
 
 ### Invariants and constraints
 
-- Every factory agent runs in an OpenShell sandbox. Any layer above the sandbox handles orchestration only: event intake, scheduling, queueing, and budget.
+- Every factory agent runs in an OpenShell sandbox.
+- Any layer above the sandbox handles orchestration only: event intake, scheduling, queueing, and budget.
   - The project adopts an open source orchestration layer or builds its own. It does not buy one.
 - The factory serves the project's repositories as a shared service. It is not a single-repository tool.
 
@@ -65,7 +66,7 @@ This RFC explicitly does not intend any of the following:
 - **Agent identity.** How an agent authenticates and posts as itself belongs to a follow-on RFC. Agent identity is distinct from sandbox identity because one agent spans many sandboxes.
 - **Enforced developer workflow.** Developers bring their own tooling and workflow for any work they do, and that work easily enters the factory.
 - **Telemetry emission in OpenShell.** Emitting per-agent tokens, cost, and run time is OpenShell work, tracked in OpenShell issues.
-- **A complete agent catalog.** This RFC names categories and lists agents that could staff each stage.
+- **A complete agent catalog.** This RFC names categories; the supporting agent catalog document lists potential agents in each stage. The catalog is meant as illustration and is not intended to be exhaustive nor complete.
 - **Replacing GitHub as the system of record for issues, PRs, and reviews.**
 
 ### Acceptable code
@@ -74,15 +75,15 @@ This RFC explicitly does not intend any of the following:
 
 ### Factory model
 
-The factory has three stages: Assessment, Implementation, and Review. Agents suited to each stage staff it. Each stage below lists agents that could staff it. The lists are open: propose additions in review.
+**The factory has three stages: Assessment, Implementation, and Review.** Agents suited to each stage staff it; examples of agents in each stage are listed below, as well as in the [agent catalog supporting document](agent-catalog.md).
 
 #### Principles
 
-- **Decompose into focused agents.** Each agent has one job. We use evals to decide the appropriate boundaries for each agent, judged by quality of work, time taken, and tokens consumed.
+- **Decompose factory work into focused agents.** Each agent has one job. We use evals to decide the appropriate boundaries for each agent, judged by quality of work, time taken, and tokens consumed.
 - **A run never waits for a human.** An agent that needs a decision records what it needs, sets `ready-for-human`, and ends.
 - **Assess, Implement, and Review progressively.** A change receives expensive attention only after it passes the cheaper gates.
-- **Shift left.** Deterministic, fast checks move into pre-commit. Adding a check triggers a review of the pre-commit time budget.
-- **Agents sit on a spectrum.** Some are highly deterministic, almost like a triggered cron job. Others are model-driven with tool use. The factory serves all of them using the same standards and contract.
+- **Shift left.** Seek to provide actionable feedback quickly and as early in the process as possible. Deterministic, fast checks move into pre-commit hooks. Some less expensive agents may run locally during supervised implementation work.
+- **Agents cover a spectrum from deterministic to not.** Some are highly deterministic, almost like a triggered cron job. Others are model-driven with tool use. The factory serves all of them using the same standards and contract.
 - **Agents can be triggered manually, by events, or on a schedule.** A developer may invoke a labeling or merge conflict resolving agent as part of an interactive coding session. Triage and review agents will be triggered by GitHub Actions. A refactoring agent or a flaky test finder may run on a scheduled basis. Their code changes progress through the factory like any others.
 
 #### Workflow
@@ -96,9 +97,9 @@ Work enters at any stage:
 - **A PR** enters at Review. It loops between Implementation and Review, with or without human involvement depending on the level of defect found in review and whether or not it can be rememdied by an agent without significant risk, until it lands.
   - Any PR judged as medium or high risk requires maintainer approval to land.
 - **A local coding session** enters at Implementation. A contributor's agent can direct factory agents as subagents in its own session; the resulting PR enters at Review.
-- **A scheduled agent** starts in that agent's stage of work, and its output progresses from there like any other work in the workflow.
-  - A flaky-test finder is an assessor that files an issue for each flaky test it finds. The issue is assessed like any other. When it scores low risk it is set `ready-for-agent`, an implementer fixes the test and opens a PR, and the PR enters Review.
-  - A refactorer is an implementer that opens PRs with more efficient implementations that keep the same functionality. Its PRs enter Review.
+- **A scheduled agent** starts in that agent's stage of work, and its output progresses from there like any other work in the factory.
+  - A flaky-test finder is an assessor that files an issue for each flaky test it finds. The issue is then triaged like any other. If it's low risk, it's labeled `ready-for-agent`, an implementer fixes the test and opens a PR, and the PR enters Review.
+  - A refactorer is an implementer that opens PRs with more efficient implementations with the same functionality. Its PRs enter Review like any other proposed code changes.
 
 ```mermaid
 flowchart LR
@@ -129,20 +130,20 @@ flowchart LR
   accept -->|accept, high risk| rfh[ready-for-human]
 ```
 
-Agents that could staff Assessment:
+Potential Assessment agents:
 
 - **Labeler.** Applies area and topic labels to issues and PRs.
-- **Triage agent.** Checks that a submission is well formed and asks its author for what is missing.
+- **Triage agent.** Checks that a submission is well formed and asks its author for anything that's missing.
 - **Risk assessor.** Scores the risk of an issue or PR against the [risk scoring rubric](risk-scoring-rubric.md).
 - **Acceptance classifier.** Weighs value against risk and recommends whether the project accepts the work.
 - **Failed-test analyzer.** Works out whether a failed test run points to broken code, a broken test, or a flaky test.
 - **Flaky-test finder.** Finds tests that fail intermittently and files an issue for each.
-- **Upgrade tester.** Exercises upgrades from released versions to a candidate build and files issues for regressions.
-- **Human notifier.** Tells the right person when work becomes `ready-for-human`.
+- **Install/Upgrade tester.** Exercises fresh installs and upgrades from released versions to a candidate build and files issues for regressions.
+- **Notifier.** Tells the right person when work becomes `ready-for-human`.
 
 #### Implementation
 
-Implementers produce a change and open a PR. Work that needs a design gets a spec first. A spec is a design document that spells out the architectural and implementation choices that guide the build, and it is much lighter than an RFC. A spec lives in the issue its PRs implement and not in the repository, so that agents do not pick up stale guidance from old specs. A human reviews the spec before the build starts or together with the PR; see [Design review](#design-review).
+Implementers produce a change and open a PR. Work that needs a design gets a spec first that spells out the architectural and implementation choices that guide the build. A human reviews the spec before the build starts or together with the PR; see [Design review](#design-review).
 
 ```mermaid
 flowchart LR
@@ -157,22 +158,24 @@ flowchart LR
   checks -->|yes| pr[open PR]
 ```
 
-Agents that could staff Implementation:
+Potential Implementation agents:
 
 - **Spec writer.** Writes the spec for work that needs a design.
-- **Implementer.** Builds the change and opens a PR.
-- **Rebaser.** Resolves conflicts with the base on merge-ready PRs.
+- **Coder.** Builds the change and opens a PR.
+- **Merge Conflict Resolver.** Resolves conflicts with the base on merge-ready PRs.
 - **Refactorer.** Opens PRs that simplify code while keeping the same functionality.
-- **Post-merge refactorer.** Simplifies code a recent merge touched while keeping the same functionality.
-- **CI optimizer.** Makes CI faster while keeping the same coverage and risk.
+- **CI optimizer.** Finds the fastest CI that provides the same protection.
+- **Agent tuner.** Tunes a factory agent's model, effort, and prompts against its evals and metrics. Bespoke agents benefit most, though it can tune any configurable agent.
 
 #### Review
 
-An assessor scores risk again when the PR opens, because a low-risk change can be implemented in a risky way. The PR takes the higher of its own tier and the tier of the work it implements. Reviewers each judge one concern, cheapest first. The PR's risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
+Reviewers each judge one concern, cheapest first. The PR's risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
+
+An assessor scores the PR's risk at the beginning of each pass through Review to be sure that the PR's implementation matches its projected risk, or the measured risk of its previous implementation.
 
 ```mermaid
 flowchart LR
-  pr[PR] --> score[risk scored again] --> cheap[deterministic checks] --> focused[single-concern reviewers] --> deep[expensive reviewers]
+  pr[PR] --> score[PR risk scored] --> cheap[deterministic checks] --> focused[single-concern reviewers] --> deep[expensive reviewers]
   cheap -->|fail| impl[back to Implementation]
   focused -->|changes needed| impl
   deep -->|changes needed| impl
@@ -181,7 +184,7 @@ flowchart LR
   tier -->|medium or high| human[human review] --> merged
 ```
 
-Agents that could staff Review. The [reviewer catalog](reviewer-catalog.md) places each in a tier:
+Potential Review agents:
 
 - **Spec reviewer.** Checks that the change does what its spec says, and no more.
 - **Code reviewer.** Checks that the change is correct and maintainable.
@@ -192,9 +195,9 @@ Agents that could staff Review. The [reviewer catalog](reviewer-catalog.md) plac
 - **End-to-end acceptance reviewer.** Checks that the change does what the issue asks in a running system.
 - **Red team reviewer.** Attacks a change's sandbox and policy boundaries before it merges.
 
-The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it.
+The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it. The [agent catalog's Review agents section](agent-catalog.md#review-agents) places each in a tier.
 
-The rebaser acts only on merge-ready PRs. It resolves conflicts with the base as soon as they block landing. Before a PR is merge-ready, conflicts belong to whoever is implementing the change.
+As an example, the Merge Conflict Resolver acts only on merge-ready PRs. It resolves conflicts with the base as soon as they block landing. Before a PR is merge-ready, conflicts belong to whoever is implementing the change.
 
 #### Division of labor
 
@@ -204,6 +207,10 @@ The labels are chosen to follow the triage labels in [Matt Pocock's skills](http
 
 ### Agents
 
+We expect to use open source, commercial, and bespoke agents in the factory.
+
+These agents are spelled out more completely in the [agent catalog](agent-catalog.md).
+
 #### Agent contract
 
 Every agent declares:
@@ -211,7 +218,7 @@ Every agent declares:
 | Element | Meaning |
 |---|---|
 | Purpose | The one job it does |
-| Trigger | GitHub event, another agent, schedule, or manual invocation |
+| Trigger | GitHub event, another agent, schedule, and/or manual invocation |
 | Preconditions | What must hold before it does any work |
 | End conditions and limits | When it stops, including iteration caps |
 | Outputs | A defined result, plus provenance metadata on anything it writes |
@@ -241,23 +248,38 @@ The [labeler agent](../../.agents/agents/labeler/) is a good reference for this.
 
 #### Agent packaging
 
-Gator is the reference for packaging: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. The packaging RFC will generalize that shape and define how it expresses the contract above.
+Agents are packaged with what's needed to run them in a factory sandbox: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. An agent declares the harness or harnesses it runs on. No agent is required to run on several, nor prohibited from it.
 
-An agent declares the harness or harnesses it runs on. No agent is required to run on several, and none is prohibited from it.
+The packaging RFC will generalize that shape and define how it expresses the contract above. Gator is an excellent example and is used as the reference for agent packaging.
 
-### Triggering and orchestration
+#### Agent lifecycle and evals
 
-Repositories send events to the factory, and agents react to them. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
+An agent joins the factory in steps:
+
+1. Build a skill.
+2. Wrap it as an invocable agent that meets the contract.
+3. Tune and test it with direct manual invocation.
+4. Build evals that judge its output.
+5. Tune model, effort, and prompts against the evals.
+6. Measure its value against its cost for as long as it runs.
+
+The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
+
+Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC; instead, it should be tracked in OpenShell issues.
+
+### Factory orchestration and triggering
+
+Events reach the factory from repositories, people, schedules, and other agents, and agents react to them. Other sources, such as CI, release pipelines, and security feeds, plug in the same way. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
 
 The agent orchestration RFC will decide who provides this layer. It will evaluate each option against these criteria: GitHub issue, PR, and comment event intake; an access model that works with outside contributors; budget and queueing controls; iteration caps; and approval gates. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
 
 ### Supporting components
 
-Below the orchestration layer, the factory incorporates open source agent components where it needs them, and chooses another option only where it is superior. Where a component falls short, the project records the gap and raises it with the owning project.
+Below the orchestration layer, the factory incorporates open source agent components where it needs them, and chooses another option only where it is superior. While there's some intention to make it possible to configure the factory to use different components at each layer, this is a loosely held philosophy and not a requirement.
 
 | Layer | Possible Components | Status |
 |---|---|---|
-| Sandbox | OpenShell | Fixed by this RFC |
+| Sandbox | OpenShell | Defined by this RFC |
 | Harness abstraction | Agent Client Protocol (ACP), NeMo Fabric, or a thin adapter over each harness's headless CLI | To evaluate |
 | Telemetry | OpenShell OTel and OCSF streams, with NeMo Relay, Langfuse, or Arize Phoenix for harness sessions | To evaluate |
 | Evals | NeMo Helix, Inspect AI, or promptfoo | To evaluate |
@@ -273,33 +295,24 @@ Three supervision modes match three levels of risk.
 | Unsupervised implementation, human reviewed | Allowed | Preferred | Not allowed |
 | Supervised implementation and review | Not needed | Allowed | Required |
 
-An assessor scores risk before Implementation starts, again when the PR opens, and again when a change widens. Inputs to the score:
+A risk assessor scores each issue and PR as low, medium, or high risk. The [risk scoring rubric](risk-scoring-rubric.md) defines the inputs to the score, how they combine, and when work is scored. Scoring sets a `risk:*` label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs agents, factory or otherwise, from a local session.
 
-- Reversibility. Irreversible changes add risk.
-- Blast radius, estimated from leading indicators: how likely the change or defect is to affect the target core configuration, and how crippling it is.
-- Complexity and dependencies.
-- Expanding range of affected functionality. A change that widens triggers deeper review.
+Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work. The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the agent makes the split and labels each item by its risk. Each item resulting from a split is a full vertical slice that stands on its own; a split never ships the docs in one item and the code they describe in another.
 
-The score sets the label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs agents, factory or otherwise, from a local session.
-
-Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work.
-
-The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the agent makes the split and labels each item by its risk. Each resulting item is a full vertical slice that stands on its own. A split never ships the docs in one item and the code they describe in another.
-
-The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores low or medium risk, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval.
+The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores low or medium risk, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval. An agent never picks up `risk:high` items unsupervised.
 
 #### Design review
 
-Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human directly shapes the design and implementation directly.
+Work that needs a design is at least medium risk. Low-risk work needs no design, so the unsupervised lane has no spec other than the issue description. High-risk work is handled by a human paired with an agent, so a human shapes the design and implementation directly.
 
-A human reviews every design spec. When the work item is medium risk, the spec may be reviewed together with the implementation in the PR when any of these are true:
+A human reviews every design spec. When the work item is medium risk, factory agents may write the spec and immediately implement it when any of these are true:
 
 - **The build is cheap.** Implementing and re-implementing costs little time and few tokens, so a rejected design wastes little.
 - **A human already made the design decision.** The spec implements an accepted RFC, a maintainer-written design in the issue, or one piece of a parent spec a human approved.
 - **The design follows an established pattern.** For example, another provider or driver built on an existing template.
 - **The design is internal and reversible.** It changes no public contract or security boundary, and a revert undoes it.
 
-Human spec review gates implementation when any of these hold:
+Human spec review is required before implementation when any of these hold:
 
 - **The work is high risk.**
 - **The design changes a public contract or a security boundary:** proto, CLI, config, policy schema, crypto, or sandbox policy.
@@ -309,19 +322,6 @@ Human spec review gates implementation when any of these hold:
 - **The spec writer records open questions.**
 
 A spec that fits neither list gets human review before implementation.
-
-### Agent lifecycle and evals
-
-An agent joins the factory in steps:
-
-1. Build a skill.
-2. Wrap it as an invocable agent that meets the contract.
-3. Tune and test it with direct invocation.
-4. Build evals that judge its output.
-5. Tune model, effort, and prompts against the evals.
-6. Measure its value against its cost for as long as it runs.
-
-The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
 
 ### Metrics and telemetry
 
@@ -337,13 +337,11 @@ Metrics influence both human behavior and agent choices.
 | Check duration | Flow | Median and 95th percentile time of pre-commit and of required CI checks |
 | Safe change rate | Safety | Merged changes per week that are not later reverted, by risk tier |
 | Reverts and escaped defects | Safety | Merged changes later reverted, and bugs traced to a merged change, by risk tier and supervision mode |
-| Days since the last accident | Safety | Time since a merged change last caused harm |
+| Days since the last incident | Safety | Time since a merged change last caused harm |
 | Risk score agreement | Safety | How often a maintainer overrides the assessor's risk score, and in which direction |
 | Run volume | Fleet | Runs per agent, with skip rate and the rate of runs that reach an iteration cap |
 | Run cost | Fleet | Run time, tokens, and cost per run, by agent, harness, and model |
 | Output acceptance | Fleet | Share of an agent's output that stands without human correction: PRs merged unedited, findings acted on, labels left in place |
-
-Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC; instead, it should be tracked in OpenShell issues.
 
 ### Companion documents
 
@@ -352,7 +350,7 @@ Companion documents live in this folder.
 | Companion document | Scope |
 |---|---|
 | [Risk scoring rubric](risk-scoring-rubric.md) | Inputs to the score, how they combine, and the thresholds for each risk tier |
-| [Reviewer catalog](reviewer-catalog.md) | Each reviewer, the one concern it judges, its place in the review order, and its cost |
+| [Agent catalog](agent-catalog.md) | Each agent by stage: its job, trigger, output, and whether it runs today. For reviewers, the concern each judges, its tier, and its cost |
 | [Metrics catalog](metrics-catalog.md) | Metric names, definitions, dimensions, and the stream that carries each |
 
 ## Implementation plan

@@ -1,6 +1,6 @@
 # Risk scoring rubric
 
-Companion to [RFC 0026](README.md#risk-and-supervision). This document is a first draft.
+Companion to [RFC 0026](README.md#risk-and-supervision).
 
 ## Inputs
 
