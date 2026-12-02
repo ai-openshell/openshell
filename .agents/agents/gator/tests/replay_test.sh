@@ -85,18 +85,23 @@ case "$1" in
         ;;
     exec)
         [[ " $* " == *' --workdir /sandbox/replay/reviewer '* && " $* " != *' --env OPENSHELL_'* ]]
-        timeout_seconds="$5"
+        env_args=()
         while [[ "$1" != -- ]]; do
+            if [[ "$1" == --env ]]; then
+                env_args+=("$2")
+                shift
+            fi
             name="$1"
             shift
         done
-        command="${@: -3:1}"
-        output="${@: -2:1}"
         cd "$(cat "$MOCK_GATEWAY/$name/input")"
-        env -i PATH="$PATH" timeout --kill-after=1 "$timeout_seconds" bash -c "$command" >&2
-        cat "$output"
+        exec env -i PATH="$PATH" "${env_args[@]}" "${@:2}"
         ;;
     delete)
+        if [[ "${MOCK_STALL_DELETE:-0}" == 1 ]]; then
+            trap '' TERM
+            exec sleep 60
+        fi
         rm -rf "$MOCK_GATEWAY/$2"
         ;;
 esac
@@ -182,14 +187,41 @@ GATOR_REPLAY_CACHE="$tmp/cache.git" "${runner[@]}" \
 jq -e '.cases[0].status == "reviewer_failed"' "$tmp/slow/summary.json" >/dev/null
 [[ -z "$(ls -A "$tmp/gateway")" ]]
 
-# A reviewer that ignores SIGTERM is killed after the grace period.
+# The real guest watchdog kills both the reviewer and its TERM-resistant child.
 started=$SECONDS
 GATOR_REPLAY_CACHE="$tmp/cache.git" "${runner[@]}" \
     --cases "$tmp/cases.jsonl" --case ok-case \
-    --reviewer-command 'trap "" TERM; sleep 60; sleep 60' --judge-command 'false' \
+    --reviewer-command 'trap "" TERM; sleep 60 & printf "%s %s\n" "$$" "$!" > reviewer.pids; wait "$!"' \
+    --judge-command 'false' \
     --label stubborn --out "$tmp/stubborn" --timeout 2 > /dev/null
 (( SECONDS - started < 30 ))
 jq -e '.cases[0].status == "reviewer_failed"' "$tmp/stubborn/summary.json" >/dev/null
+grep -Fq 'sent SIGKILL to remaining reviewer processes' "$tmp/stubborn/cases/ok-case/reviewer.stderr"
+read -r parent_pid child_pid < "$tmp/stubborn/cases/ok-case/reviewer/reviewer.pids"
+for pid in "$parent_pid" "$child_pid"; do
+    state="$(ps -o stat= -p "$pid" || true)"
+    [[ -z "$state" || "$state" == Z* ]]
+done
 [[ -z "$(ls -A "$tmp/gateway")" ]]
+
+# Shorten only the host's cleanup deadline so a hung delete can be tested fast.
+{
+    printf '#!/usr/bin/env bash\nreal_timeout=%q\n' "$(command -v timeout)"
+    cat <<'EOF'
+if [[ "$1 $2" == '--kill-after=5 30' && " $* " == *' sandbox delete '* ]]; then
+    set -- --kill-after=1 1 "${@:3}"
+fi
+exec "$real_timeout" "$@"
+EOF
+} > "$tmp/timeout"
+chmod +x "$tmp/timeout"
+MOCK_STALL_DELETE=1 GATOR_REPLAY_CACHE="$tmp/cache.git" \
+    "${runner[@]}" --cases "$tmp/cases.jsonl" --case ok-case \
+    --reviewer-command 'exit 124' --judge-command 'false' \
+    --label stalled-delete --out "$tmp/stalled-delete" --timeout 2 > /dev/null
+jq -e '.cases[0] | .status == "reviewer_failed" and .reviewer_exit == 124' \
+    "$tmp/stalled-delete/summary.json" >/dev/null
+grep -Eq 'could not delete sandbox .* \(exit 137\)' \
+    "$tmp/stalled-delete/cases/ok-case/reviewer.stderr"
 
 echo "replay_test: ok"

@@ -48,8 +48,10 @@ when Gator originally found the defect's code in a follow-up round.
 Use a Gator tooling image available to the selected gateway and GNU `timeout`
 (`gtimeout` on macOS). The launcher reads
 only the account ID from local Codex auth, or you can set `CODEX_ACCOUNT_ID`.
-It deletes each sandbox when review or grading completes, including after an
-execution timeout. Use a new output directory for every run.
+On execution timeout, the sandbox runner sends TERM to the command's process
+group and kills remaining members after five seconds. Sandbox deletion has its
+own deadline; a failed delete is logged without masking the execution failure
+or stalling the batch. Use a new output directory for every run.
 
 Pass `--team` to replay selective consults, or `--full-team` to compare with
 the original parallel roster. For selective consults, pass
