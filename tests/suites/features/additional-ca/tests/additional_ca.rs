@@ -75,8 +75,15 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
     let identity = TestCa::from_env()?.leaf(&[TEST_HOST])?;
     let server = HttpRecorder::start_tls(&identity, BODY).await?;
 
+    let untrusted_identity = TestCa::new()?.leaf(&[TEST_HOST])?;
+    let untrusted = HttpRecorder::start_tls(&untrusted_identity, BODY).await?;
+
     let mut policy = policy::base();
     allow_host(&mut policy, "additional_ca", server.port)
+        .rest(Access::Full)
+        .enforce()
+        .path("/**");
+    allow_host(&mut policy, "untrusted_issuer", untrusted.port)
         .rest(Access::Full)
         .enforce()
         .path("/**");
@@ -119,6 +126,12 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
         "a handshake with {TEST_HOST}'s server as {MISMATCH_HOST} should fail the hostname \
          check, not: {rejected}"
     );
+
+    sandbox
+        .run_python(FETCH, &[&format!("https://{TEST_HOST}:{}/", untrusted.port)])
+        .await?
+        .failure()
+        .context("a policy-permitted host signed by an unrelated CA must be rejected")?;
 
     sandbox
         .run_python(FETCH, &[&format!("https://{PUBLIC_HOST}/")])
