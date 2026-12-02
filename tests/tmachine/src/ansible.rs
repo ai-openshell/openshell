@@ -26,7 +26,46 @@ pub async fn install_roles() -> Result<()> {
     Ok(())
 }
 
-pub async fn run(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<()> {
+/// The machine a playbook runs against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The booted QEMU VM, which the inventory describes.
+    Vm,
+    /// The machine tmachine runs on, as `user`.
+    Host { user: String },
+}
+
+impl Target {
+    /// The `ansible-playbook` arguments that select this target.
+    fn args(&self) -> Vec<String> {
+        let extra = |var: String| ["--extra-vars".to_string(), var];
+        match self {
+            // The VM's SSH forward may not be the inventory's default port.
+            Self::Vm => extra(format!("ansible_port={}", crate::ssh_port())).into(),
+            // A single-host inventory and no SSH. The playbooks name the
+            // test user `tmachine` unless `tmachine_user` says otherwise, and
+            // the apt module needs the system Python.
+            Self::Host { user } => [
+                "--inventory".to_string(),
+                "localhost,".to_string(),
+                "--connection".to_string(),
+                "local".to_string(),
+            ]
+            .into_iter()
+            .chain(extra(
+                "ansible_python_interpreter=/usr/bin/python3".to_string(),
+            ))
+            .chain(extra(format!("tmachine_user={user}")))
+            .collect(),
+        }
+    }
+}
+
+pub async fn run(
+    target: &Target,
+    playbook: &Path,
+    inputs: &BTreeMap<String, PathBuf>,
+) -> Result<()> {
     let mut command = Command::new("ansible-playbook");
     // Newer systemd guests (Fedora) print OSC 3008 shell-integration markers
     // on every terminal session: from a profile script for login shells and
@@ -35,10 +74,7 @@ pub async fn run(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<
     // data". Both emitters skip a dumb terminal, so don't forward the caller's
     // TERM.
     command.env("TERM", "dumb");
-    // The VM's SSH forward may not be the inventory's default port.
-    command
-        .arg("--extra-vars")
-        .arg(format!("ansible_port={}", crate::ssh_port()));
+    command.args(target.args());
     for (name, path) in inputs {
         let value = match std::fs::canonicalize(path) {
             Ok(path) => path,
@@ -69,4 +105,38 @@ pub async fn run(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<
         playbook.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_target_runs_locally_as_the_given_user() {
+        let args = Target::Host {
+            user: "runner".to_string(),
+        }
+        .args();
+        assert_eq!(
+            args,
+            [
+                "--inventory",
+                "localhost,",
+                "--connection",
+                "local",
+                "--extra-vars",
+                "ansible_python_interpreter=/usr/bin/python3",
+                "--extra-vars",
+                "tmachine_user=runner",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_vm_target_passes_the_ssh_port() {
+        let args = Target::Vm.args();
+        assert_eq!(args[0], "--extra-vars");
+        assert!(args[1].starts_with("ansible_port="), "{args:?}");
+        assert!(!args.contains(&"--connection".to_string()));
+    }
 }

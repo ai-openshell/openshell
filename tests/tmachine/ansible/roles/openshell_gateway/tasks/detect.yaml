@@ -2,19 +2,43 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
+# A packaged gateway that runs a driver which needs no container engine, such as
+# the VM driver, names it in `openshell_packaged_gateway_driver`. Its gateway
+# runs as the test user, and no engine has to be present.
+- name: Resolve the test user's UID
+  when: openshell_packaged_gateway_driver is defined
+  ansible.builtin.command:
+    argv:
+      - id
+      - -u
+      - "{{ tmachine_user | default('tmachine') }}"
+  changed_when: false
+  register: openshell_gateway_user_uid
+
+- name: Set OpenShell gateway values for a driver without a container engine
+  when: openshell_packaged_gateway_driver is defined
+  ansible.builtin.set_fact:
+    openshell_gateway_driver: "{{ openshell_packaged_gateway_driver }}"
+    openshell_gateway_user: "{{ tmachine_user | default('tmachine') }}"
+    openshell_gateway_home: "/home/{{ tmachine_user | default('tmachine') }}"
+    openshell_gateway_uid: "{{ openshell_gateway_user_uid.stdout }}"
+    openshell_gateway_bind_address: 127.0.0.1:17670
+
 - name: Detect tmachine container runtime
+  when: openshell_packaged_gateway_driver is not defined
   ansible.builtin.include_role:
     name: tmachine_container_runtime
 
 - name: Set OpenShell gateway runtime values
+  when: openshell_packaged_gateway_driver is not defined
   ansible.builtin.set_fact:
     openshell_gateway_driver: "{{ tmachine_container_runtime_name }}"
     openshell_gateway_user: >-
       {{ 'root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else 'tmachine' }}
+         and not tmachine_container_runtime_is_rootless else tmachine_user | default('tmachine') }}
     openshell_gateway_home: >-
       {{ '/root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else '/home/tmachine' }}
+         and not tmachine_container_runtime_is_rootless else '/home/' ~ (tmachine_user | default('tmachine')) }}
     openshell_gateway_uid: >-
       {{ '0' if tmachine_container_runtime_name == 'podman'
          and not tmachine_container_runtime_is_rootless else tmachine_container_runtime_tmachine_uid.stdout }}

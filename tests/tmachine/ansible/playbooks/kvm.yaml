@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Let every user open /dev/kvm, as the VM E2E lane's setup does, so the VM
+# driver can run as the test user. Fails when the machine has no KVM.
+- name: Allow access to KVM
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Check for /dev/kvm
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: kvm_device
+
+    - name: Require /dev/kvm
+      ansible.builtin.assert:
+        that: kvm_device.stat.exists and kvm_device.stat.ischr
+        fail_msg: This machine does not expose /dev/kvm
+
+    - name: Make /dev/kvm world-accessible
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/99-kvm4all.rules
+        content: |
+          KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"
+        mode: "0644"
+
+    - name: Apply the udev rule
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - udevadm control --reload-rules
+        - udevadm trigger --settle --name-match=kvm
+      changed_when: true

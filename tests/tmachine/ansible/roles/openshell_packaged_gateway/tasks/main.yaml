@@ -16,7 +16,10 @@
     group: "{{ openshell_gateway_user }}"
     mode: "0700"
 
+# The VM driver and other drivers that run no container engine have no images
+# to load.
 - name: Load candidate runtime images
+  when: openshell_packaged_gateway_driver is not defined
   ansible.builtin.include_role:
     name: openshell_gateway
     tasks_from: "{{ openshell_gateway_driver }}.yaml"
@@ -132,14 +135,14 @@
 
     - name: Create test client credential directory
       ansible.builtin.file:
-        path: /home/tmachine/.config/openshell/gateways/openshell/mtls
+        path: "/home/{{ tmachine_user | default('tmachine') }}/.config/openshell/gateways/openshell/mtls"
         state: directory
         mode: "0700"
 
     - name: Install test client credentials
       ansible.builtin.copy:
         content: "{{ item.content | b64decode }}"
-        dest: "/home/tmachine/.config/openshell/gateways/openshell/mtls/{{ item.item | basename }}"
+        dest: "/home/{{ tmachine_user | default('tmachine') }}/.config/openshell/gateways/openshell/mtls/{{ item.item | basename }}"
         mode: "0600"
       loop: "{{ openshell_packaged_gateway_client_credentials.results }}"
       no_log: true

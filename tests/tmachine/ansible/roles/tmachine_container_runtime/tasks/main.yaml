@@ -7,7 +7,7 @@
     argv:
       - id
       - -u
-      - tmachine
+      - "{{ tmachine_user | default('tmachine') }}"
   changed_when: false
   register: tmachine_container_runtime_tmachine_uid
 

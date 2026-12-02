@@ -236,6 +236,27 @@ let
     "keep-id"
     "private"
   ];
+  # Environments on the machine tmachine runs on, for a disposable Ubuntu CI
+  # runner that already has what the lane needs (such as /dev/kvm, which a
+  # QEMU guest can't offer without nested virtualization). Running one needs
+  # TMACHINE_ALLOW_HOST=1, because the setup and the installer change the host
+  # and nothing undoes it. It installs the test tooling and leaves the
+  # container engine and the compute driver to the runner and the installer.
+  hostEnvironments = [
+    {
+      name = "host-ubuntu-kvm";
+      machine = "host";
+      setup = {
+        use_galaxy = false;
+        playbooks = [
+          "ansible/playbooks/nextest.yaml"
+          "ansible/playbooks/test-tools.yaml"
+          "ansible/playbooks/kvm.yaml"
+        ];
+        inputs = setupInputs;
+      };
+    }
+  ];
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
     machines = [
       {
@@ -246,6 +267,12 @@ let
         name = "fedora";
         base_image = "${images.fedora}";
       }
+      {
+        # The machine tmachine runs on, not a VM. Only the host-* environments
+        # use it; see `hostEnvironments`.
+        name = "host";
+        kind = "host";
+      }
     ];
 
     environments =
@@ -255,7 +282,8 @@ let
         setup = setupOf base { };
       }) bases
       ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+      ++ podmanUsernsEnvironments
+      ++ hostEnvironments;
 
     installers = [
       {
@@ -304,6 +332,18 @@ let
           openshell_e2e_python_image = e2ePythonImage;
           openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
           openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+        };
+      }
+      {
+        # The deb installer with the VM compute driver the package ships, which
+        # needs /dev/kvm and no container engine. The packaged gateway's
+        # driver comes from gateway.env, so no sandbox image is loaded: the
+        # driver pulls what a test asks for.
+        name = "deb-vm";
+        use_galaxy = false;
+        playbooks = [ "ansible/playbooks/openshell-deb-vm.yaml" ];
+        inputs = {
+          openshell_deb = "../../artifacts/packages/openshell.deb";
         };
       }
       {

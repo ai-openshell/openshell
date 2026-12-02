@@ -3,6 +3,7 @@
 
 mod ansible_hash;
 mod cleanup;
+mod host;
 mod img;
 mod install;
 mod layer;
@@ -12,6 +13,7 @@ mod test;
 mod vm;
 
 pub use cleanup::until_signal;
+pub use host::ALLOW_HOST_VAR;
 pub use install::install;
 pub use session::Session;
 pub use setup::{setup, setup_layer_key};

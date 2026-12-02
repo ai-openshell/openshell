@@ -340,6 +340,32 @@ need different `TMACHINE_SSH_PORT` values (default 2222). The installer
 inputs, such as the Debian package and the images, come from `artifacts/`,
 built by `nix run .#build-artifacts` or downloaded by CI.
 
+#### Running on the host (`host-*` environments)
+
+An environment whose machine has `kind = "host"` is the machine the runner is
+on, not a VM. The runner runs the environment's and the installer's playbooks
+against localhost (`-i localhost, -c local`), runs the tests and collects the
+results locally, and tears nothing down: what the playbooks installed stays.
+`host-ubuntu-kvm` is the one defined environment. It installs `cargo-nextest`
+and Git and opens `/dev/kvm` to every user, failing if the machine has none.
+Pair it with the `deb-vm` installer, which installs the Debian package and runs
+its gateway with the VM compute driver the package ships, so no container
+engine is needed. The `deb` installer also works on a runner that already has
+Docker.
+
+Because it changes the machine for good, the runner refuses to provision a
+host environment unless `TMACHINE_ALLOW_HOST=1` is set. Set it only on a
+disposable machine such as a CI runner. Run as a non-root user with
+passwordless `sudo`; the playbooks name that user instead of `tmachine`
+(through the `tmachine_user` variable) and use `/home/<user>` for its state.
+The rpm, Fedora and SELinux rows stay on QEMU. `--keep` and `TMACHINE_SSH_PORT`
+don't apply.
+
+```shell
+TMACHINE_ALLOW_HOST=1 nix run .#openshell-test-runner -- run \
+  --environment host-ubuntu-kvm --installer deb-vm --family conformance
+```
+
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 

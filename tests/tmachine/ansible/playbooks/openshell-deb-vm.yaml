@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# The Debian package's gateway with the VM compute driver the package ships,
+# for a machine with /dev/kvm. It needs no container engine.
+- name: Install OpenShell Debian package with the VM driver
+  ansible.builtin.import_playbook: openshell-deb.yaml
+  vars:
+    openshell_packaged_gateway_driver: vm
