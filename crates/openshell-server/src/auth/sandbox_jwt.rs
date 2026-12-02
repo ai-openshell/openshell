@@ -305,6 +305,37 @@ impl SandboxSessionJwtAuthority {
         })
     }
 
+    /// Inspect gateway-owned launch material after the physical supervisor has
+    /// authenticated. Preserve signature, profile and lineage checks even when
+    /// the originally issued pair needs replacing before its first delivery.
+    pub(crate) fn stored_launch_principal(
+        &self,
+        auth: &SupervisorAuthBundle,
+    ) -> Result<(AuthenticatedSandboxSession, bool), SessionJwtError> {
+        struct AtExpiry(i64);
+        impl openshell_core::jwt::JwtClock for AtExpiry {
+            fn now_unix_seconds(&self) -> i64 {
+                self.0
+            }
+        }
+        let token = auth.gateway_token.expose_secret();
+        let expires = auth.gateway_expires_at;
+        if expires == 0 || expires > now_secs() {
+            return self.gateway_verifier.verify(token).map(|p| (p, false));
+        }
+        let verifier = SessionJwtVerifier::new(
+            &self.gateway_id,
+            SessionTokenProfile::Gateway,
+            self.verification_keys.clone(),
+            Arc::new(AtExpiry(expires)),
+        )?;
+        let principal = verifier.verify(token)?;
+        if principal.expires_at != expires {
+            return Err(SessionJwtError::InvalidLifetime);
+        }
+        Ok((principal, true))
+    }
+
     /// Mint the shared supervisor's token for the assignment stream. Its
     /// lifetime is bounded on its own; the session lifetime may be
     /// non-expiring.

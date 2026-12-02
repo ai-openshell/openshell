@@ -1781,7 +1781,8 @@ enforcement.
 Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every
 gateway replica to use it for Kubernetes in `managed`, `shared` or `operator`
 workspace mode, with dedicated or shared supervisors. It requires gateway TLS and
-JWT signing. No capacity is created until a sandbox template sets both
+JWT signing. Dedicated warm supervisors reserve port 5501 for readiness. Choose a
+different `sandbox_runtime.boundary_port`. No capacity is created until a sandbox template sets both
 `desired_service_level.startup.ready_within` and a positive `max_burst`.
 See [Sandbox Templates](/how-it-works/sandboxes/templates) for the CLI configuration.
 A create from that template claims a ready spare with matching Pod configuration

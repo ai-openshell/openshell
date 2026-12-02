@@ -44,7 +44,7 @@ fn now_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-fn policy(pool: &WarmPoolConfig) -> WarmPoolPolicy {
+pub(super) fn policy(pool: &WarmPoolConfig) -> WarmPoolPolicy {
     WarmPoolPolicy {
         target_size: pool.target_size,
         max_size: pool.max_size,
@@ -240,7 +240,7 @@ impl KubernetesComputeDriver {
     ) -> Result<Vec<WarmPoolConfig>, KubernetesDriverError> {
         let settings = &self.config.warm_pool;
         self.warm_supervision()?
-            .warm_pool_targets(sandbox_id)
+            .warm_pool_targets(sandbox_id, !settings.enabled)
             .await
             .map_err(KubernetesDriverError::Message)
             .map(|targets| {
@@ -296,7 +296,7 @@ impl KubernetesComputeDriver {
             .warm_pool_state(&pool.workspace, &pool.name)
             .await
             .map_err(KubernetesDriverError::Message)?;
-        if snapshot.is_none() && pool.revision == u64::MAX {
+        if snapshot.is_none() && pool.target_size == 0 {
             // Another replica finished this drain after target discovery.
             return Ok(WarmPoolReport::default());
         }
@@ -695,29 +695,6 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    /// A disabled driver only drains pools that already have a journal.
-    pub(super) async fn pools_to_reconcile(
-        &self,
-        supervision: &SharedSupervision,
-    ) -> Result<Vec<WarmPoolConfig>, KubernetesDriverError> {
-        let pools = self.template_warm_pools(None).await?;
-        if self.config.warm_pool.enabled {
-            return Ok(pools);
-        }
-        let mut recorded = Vec::new();
-        for pool in pools {
-            if supervision
-                .warm_pool_state(&pool.workspace, &pool.name)
-                .await
-                .map_err(KubernetesDriverError::Message)?
-                .is_some()
-            {
-                recorded.push(pool);
-            }
-        }
-        Ok(recorded)
-    }
-
     pub(in crate::driver) fn spawn_warm_pool_reconciler(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -743,7 +720,7 @@ impl KubernetesComputeDriver {
                         }
                     }
                     _ = interval.tick() => {
-                        let pools = match driver.pools_to_reconcile(&supervision).await {
+                        let pools = match driver.template_warm_pools(None).await {
                             Ok(pools) => pools,
                             Err(error) => { warn!(%error, "warm template inventory unavailable"); continue; }
                         };

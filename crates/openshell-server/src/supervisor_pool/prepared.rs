@@ -471,21 +471,31 @@ impl SupervisorPool {
             .await
     }
 
-    /// Journal the opaque backend handle before writing launch credentials into it.
-    /// Allocating a slot writes only a non-secret marker.
+    /// Write the ciphertext once. Only the journal and its eventual owner
+    /// retain the key, so an interrupted allocation cannot expose credentials.
     async fn stage_warm_material(
         &self,
         payload: &mut AssignmentPayload,
         material: &[u8],
     ) -> Result<(String, crate::persistence::WriteResult), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let candidate = Uuid::new_v4().to_string();
+        let key = openshell_crypto::random_bytes::<32>().map_err(|e| e.to_string())?;
+        let sealed = openshell_crypto::aead::seal(&key, payload.route.as_bytes(), material)
+            .map_err(|e| e.to_string())?;
+        let ciphertext = STANDARD.encode(sealed.ciphertext);
         let handle = self
-            .write_material(payload, &candidate, b"pending", None)
+            .write_material(payload, &candidate, ciphertext.as_bytes(), None)
             .await?;
-        payload.material_handle = handle.encode_to_vec();
+        payload.material_handle = WarmMaterialHandle {
+            handle: Some(handle),
+            key: key.to_vec(),
+            nonce: sealed.nonce.to_vec(),
+        }
+        .encode_to_vec();
         payload.activation_candidate = true;
-        payload.phase = RecordPhase::WritingMaterial;
-        let staged = match self
+        payload.phase = RecordPhase::Admitting;
+        match self
             .store
             .put_if(
                 MATERIAL_CANDIDATE_OBJECT_TYPE,
@@ -498,41 +508,12 @@ impl SupervisorPool {
             )
             .await
         {
-            Ok(staged) => staged,
+            Ok(staged) => Ok((candidate, staged)),
             Err(error) => {
                 self.discard_candidate(&candidate, payload).await;
-                return Err(format!("stage warm launch material: {error}"));
+                Err(format!("stage warm launch material: {error}"))
             }
-        };
-        let written = self
-            .write_material(payload, &candidate, material, Some(handle.clone()))
-            .await?;
-        if written != handle {
-            self.delete_material(payload, written).await?;
-            return Err("credential driver changed the staged launch material handle".into());
         }
-        // The confirmed row can now be collected without reading the backend.
-        payload.phase = RecordPhase::Admitting;
-        let staged = match self
-            .store
-            .put_if(
-                MATERIAL_CANDIDATE_OBJECT_TYPE,
-                &candidate,
-                &candidate,
-                "",
-                &encode(payload)?,
-                None,
-                WriteCondition::MatchResourceVersion(staged.resource_version),
-            )
-            .await
-        {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                self.discard_candidate(&candidate, payload).await;
-                return Err(format!("confirm warm launch material: {error}"));
-            }
-        };
-        Ok((candidate, staged))
     }
 
     async fn claim_journal_fence(
@@ -798,11 +779,11 @@ impl SupervisorPool {
         if payload.prepared {
             return Ok((stamp, None));
         }
-        let registration =
+        let mut registration =
             SandboxInstanceRegistration::from_assignment(&assignment).map_err(|_| refused())?;
-        let authenticated = self
+        let (authenticated, expired) = self
             .authority
-            .verify_gateway_token(registration.auth.gateway_token.expose_secret())
+            .stored_launch_principal(&registration.auth)
             .map_err(|_| refused())?;
         if authenticated.sandbox_id.as_str() != payload.sandbox_id {
             return Err(refused());
@@ -830,6 +811,21 @@ impl SupervisorPool {
             })
         {
             return Err(refused());
+        }
+        if expired {
+            let issued = self
+                .authority
+                .mint_persisted_launch(&payload.sandbox_id, &identity)?;
+            replace_session_tokens(&mut registration.auth, issued.supervisor);
+            return Ok((
+                stamp,
+                Some(
+                    registration
+                        .to_assignment()
+                        .map_err(|_| refused())?
+                        .launch_material,
+                ),
+            ));
         }
         Ok((stamp, Some(material)))
     }
@@ -1429,8 +1425,8 @@ impl SupervisorPool {
         candidate: &ObjectRecord,
         mut payload: AssignmentPayload,
     ) {
-        // A paused backend overwrite can still recreate a deleted slot. Keep its
-        // handle until the value proves that the write reached the backend.
+        // Older writers overwrite a marker after journaling it. Retain legacy
+        // handles until that overwrite lands, including during rolling upgrades.
         if payload.phase == RecordPhase::WritingMaterial {
             match self.load_material(&payload).await {
                 Ok(value) if value != b"pending" => {}

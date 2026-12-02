@@ -193,6 +193,7 @@ impl SupervisorPool {
     pub(super) async fn warm_pool_targets(
         &self,
         sandbox_id: Option<&str>,
+        recorded_only: bool,
     ) -> Result<Vec<WarmPoolTarget>, String> {
         if let Some(sandbox_id) = sandbox_id {
             let sandbox = self
@@ -226,11 +227,14 @@ impl SupervisorPool {
                 .transpose()
                 .map(|target| target.flatten().into_iter().collect());
         }
-        let templates = self
-            .store
-            .collect_messages::<SandboxWorkloadTemplate>(ObjectListQuery::AllWorkspaces)
-            .await
-            .map_err(|e| e.to_string())?;
+        let templates = if recorded_only {
+            Vec::new()
+        } else {
+            self.store
+                .collect_messages::<SandboxWorkloadTemplate>(ObjectListQuery::AllWorkspaces)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let mut targets = templates
             .iter()
             .map(template_target)
@@ -274,6 +278,27 @@ impl SupervisorPool {
                     target: 0,
                     spec: None,
                 });
+            }
+        }
+        let mut terminating = BTreeMap::new();
+        for target in &mut targets {
+            let stopped = if let Some(value) = terminating.get(&target.workspace) {
+                *value
+            } else {
+                let workspace = self
+                    .store
+                    .get_message_by_name::<openshell_core::proto::Workspace>("", &target.workspace)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let stopped = workspace
+                    .and_then(|w| w.metadata)
+                    .is_some_and(|m| m.deletion_time.is_some());
+                terminating.insert(target.workspace.clone(), stopped);
+                stopped
+            };
+            if stopped {
+                target.spec = None;
+                target.target = 0;
             }
         }
         Ok(targets)
@@ -603,13 +628,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_discovery_skips_unjournaled_templates_and_termination_drains() {
+        use openshell_core::proto::{Workspace, datamodel::v1::ObjectMeta};
+        let fixture = Fixture::new().await;
+        let pool = fixture.replica("a");
+        pool.store.put_message(&template()).await.unwrap();
+        assert!(pool.warm_pool_targets(None, true).await.unwrap().is_empty());
+        let workspace = Workspace {
+            metadata: Some(ObjectMeta {
+                id: "workspace-id".into(),
+                name: "team".into(),
+                deletion_time: Some(prost_types::Timestamp::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        pool.store.put_message(&workspace).await.unwrap();
+        let targets = pool.warm_pool_targets(None, false).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, 0);
+        assert!(targets[0].spec.is_none());
+    }
+
+    #[tokio::test]
     async fn template_deletion_drains_after_restart_and_recreation_cannot_steal_claims() {
         use crate::persistence::ObjectType;
         let fixture = Fixture::new().await;
         let pool = fixture.replica("a");
         let mut template = template();
         pool.store.put_message(&template).await.unwrap();
-        let targets = pool.warm_pool_targets(None).await.unwrap();
+        let targets = pool.warm_pool_targets(None, false).await.unwrap();
         assert_eq!(targets.len(), 1);
         let mut journal = update();
         journal.pool_id = targets[0].pool_id.clone();
@@ -625,7 +673,7 @@ mod tests {
         };
         pool.store.put_message(&sandbox).await.unwrap();
         assert!(
-            pool.warm_pool_targets(Some("sandbox"))
+            pool.warm_pool_targets(Some("sandbox"), false)
                 .await
                 .unwrap()
                 .is_empty()
@@ -636,7 +684,10 @@ mod tests {
         );
         pool.store.put_message(&sandbox).await.unwrap();
         assert_eq!(
-            pool.warm_pool_targets(Some("sandbox")).await.unwrap().len(),
+            pool.warm_pool_targets(Some("sandbox"), false)
+                .await
+                .unwrap()
+                .len(),
             1
         );
         let mut other = sandbox.clone();
@@ -644,7 +695,7 @@ mod tests {
         other.metadata.as_mut().unwrap().id = "other-sandbox".into();
         pool.store.put_message(&other).await.unwrap();
         assert!(
-            pool.warm_pool_targets(Some("other-sandbox"))
+            pool.warm_pool_targets(Some("other-sandbox"), false)
                 .await
                 .unwrap()
                 .is_empty()
@@ -657,7 +708,7 @@ mod tests {
         template.metadata.as_mut().unwrap().id = "replacement-template".into();
         pool.store.put_message(&template).await.unwrap();
         let restarted = fixture.replica("restarted");
-        let targets = restarted.warm_pool_targets(None).await.unwrap();
+        let targets = restarted.warm_pool_targets(None, false).await.unwrap();
         assert_eq!(targets.len(), 2);
         assert!(
             targets
@@ -671,7 +722,7 @@ mod tests {
         );
         assert!(
             restarted
-                .warm_pool_targets(Some("sandbox"))
+                .warm_pool_targets(Some("sandbox"), false)
                 .await
                 .unwrap()
                 .is_empty()
@@ -709,7 +760,7 @@ mod tests {
         drain.finish_drain = false;
         drain.expected_version = None;
         assert!(!restarted.update_warm_pool(drain).await.unwrap());
-        let targets = restarted.warm_pool_targets(None).await.unwrap();
+        let targets = restarted.warm_pool_targets(None, false).await.unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].pool_id, "tpl-replacement-template");
     }

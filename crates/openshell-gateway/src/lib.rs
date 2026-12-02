@@ -322,6 +322,11 @@ fn kubernetes_config(
 ) -> openshell_core::Result<openshell_driver_kubernetes::KubernetesComputeConfig> {
     let mut config: openshell_driver_kubernetes::KubernetesComputeConfig =
         context.driver_config()?;
+    if config.warm_pool.enabled && !context.gateway_tls_enabled() {
+        return Err(openshell_core::Error::config(
+            "warm_pool.enabled requires gateway TLS",
+        ));
+    }
     config.sandbox_runtime.app_listener.common = context.app_listener_config();
     config.sandbox_runtime_image = prefer_environment(
         config.sandbox_runtime_image,

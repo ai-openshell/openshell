@@ -1253,6 +1253,12 @@ impl KubernetesComputeDriver {
         supervision: Option<SharedSupervision>,
         network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     ) -> Result<Self, KubernetesDriverError> {
+        if config.warm_pool.enabled && supervision.is_none() {
+            return Err(KubernetesDriverError::Precondition(
+                "warm_pool.enabled requires gateway TLS, launch signing and in-process supervision"
+                    .into(),
+            ));
+        }
         config
             .validate_warm_pools()
             .map_err(KubernetesDriverError::Precondition)?;

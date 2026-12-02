@@ -1336,6 +1336,82 @@ async fn dedicated_registration_is_pending_until_commit_and_recovers_the_same_la
 }
 
 #[tokio::test]
+async fn expired_committed_launch_is_renewed_only_for_its_current_lineage() {
+    use crate::auth::sandbox_session::RefreshRequestHash;
+    let (_, pool, prepared) = dedicated_setup().await;
+    let physical = registration_identity(&prepared);
+    let assignment = pool
+        .activate_runtime(activation(&prepared, "sandbox-a"))
+        .await
+        .unwrap();
+    let mut registration = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+    let mut sandbox = pool
+        .store
+        .get_message::<Sandbox>("sandbox-a")
+        .await
+        .unwrap()
+        .unwrap();
+    let annotations = &mut sandbox.metadata.as_mut().unwrap().annotations;
+    let current = PersistedSandboxIdentity::read(annotations).unwrap();
+    let mut historical = current
+        .next_gateway_token(
+            RefreshRequestHash::from_extension_services(&[]).unwrap(),
+            now_ms() / 1000 - 7200,
+            60,
+        )
+        .unwrap();
+    historical.gateway_token_id = current.gateway_token_id;
+    let expired = pool
+        .authority
+        .mint_persisted_launch("sandbox-a", &historical)
+        .unwrap();
+    registration.auth = expired.supervisor;
+    assert!(
+        pool.authority
+            .verify_gateway_token(registration.auth.gateway_token.expose_secret())
+            .is_err()
+    );
+    let mut record = pool.assignment(&physical.route).await.unwrap().unwrap();
+    record.payload.material_handle = pool
+        .store_material(
+            &record.payload,
+            &registration.to_assignment().unwrap().launch_material,
+        )
+        .await
+        .unwrap()
+        .encode_to_vec();
+    pool.store
+        .put_if(
+            ASSIGNMENT_OBJECT_TYPE,
+            &assignment_object_id(&physical.route, &record.payload.writer),
+            &physical.route,
+            "",
+            &serde_json::to_vec(&record.payload).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(record.resource_version),
+        )
+        .await
+        .unwrap();
+    let bytes = pool
+        .dedicated_registration(&physical)
+        .await
+        .unwrap()
+        .unwrap();
+    let renewed: SandboxInstanceRegistration = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        pool.authority
+            .verify_gateway_token(renewed.auth.gateway_token.expose_secret())
+            .unwrap()
+            .token_id,
+        current.gateway_token_id
+    );
+    historical.gateway_token_id = Uuid::new_v4();
+    historical.write(annotations);
+    pool.store.put_message(&sandbox).await.unwrap();
+    assert!(pool.dedicated_registration(&physical).await.is_err());
+}
+
+#[tokio::test]
 async fn dedicated_registration_rejects_retirement_and_credential_epoch_changes() {
     let (_, pool, prepared) = dedicated_setup().await;
     let identity = registration_identity(&prepared);

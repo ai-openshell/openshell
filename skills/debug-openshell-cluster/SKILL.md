@@ -1449,6 +1449,7 @@ Recovery uses gateway assignment and credential storage; failures reading that
 storage leave recovery pending. Incomplete unclaimed preparations expire and are
 replaced with fresh physical identities.
 A running warm Pod is not proof of an authenticated parked connection.
+A terminating workspace drains its template pools. Dedicated warm supervisors reserve port 5501 for readiness.
 Delete a template to drain its unclaimed pool, or set `warm_pool.enabled=false`
 with a higher `warm_pool.revision` on all replicas to drain all pools even after a
 runtime configuration mismatch. First enablement also needs a revision increase

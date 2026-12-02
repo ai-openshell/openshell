@@ -119,10 +119,10 @@ replica, independent of which replica runs the compute driver's watch:
   under the assignment, owner, and Sandbox record versions. The member,
   process, and capacity slot remain unchanged. A material staging row also fences
   activation, so collection of a stalled attempt cannot race its publication.
-  The gateway allocates a credential slot with a non-secret marker and journals
-  its handle before storing the claim or activation credentials. A collector
-  keeps the handle while it sees the marker, since a delayed overwrite can
-  still complete. An interrupted allocation can leave a marker in the backend.
+  The gateway writes each claim or activation once to the credential backend,
+  encrypted with a fresh AES-GCM key. The versioned staging row holds its
+  handle, key and nonce. Collection fences publication and deletes the backend
+  object. A crash before journaling can leave undecryptable ciphertext.
   The old material becomes collectible in the same transaction. A losing claim
   leaves the reservation intact; an exact retry of the winner is idempotent.
   A lost or leaving prepared owner requires withdrawal and replacement by the

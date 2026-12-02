@@ -308,10 +308,12 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
     }
 
     /// Complete template inventory, including deleted pools that must drain.
-    /// A sandbox filter returns only its original template's active pool.
+    /// A sandbox filter selects its original template. A disabled reconciler
+    /// requests recorded pools only, so it can finish draining them.
     fn warm_pool_targets(
         &self,
         _sandbox_id: Option<String>,
+        _recorded_only: bool,
     ) -> PlacementFuture<Vec<crate::warm_pool::WarmPoolTarget>> {
         Box::pin(async { Err("template warm pools are not supported".into()) })
     }
@@ -436,11 +438,12 @@ impl SharedSupervision {
     pub async fn warm_pool_targets(
         &self,
         sandbox_id: Option<String>,
+        recorded_only: bool,
     ) -> Result<Vec<crate::warm_pool::WarmPoolTarget>, String> {
         self.controller
             .placement()
             .ok_or("supervisor pool is not ready")?
-            .warm_pool_targets(sandbox_id)
+            .warm_pool_targets(sandbox_id, recorded_only)
             .await
     }
 

@@ -805,6 +805,31 @@ fn decode_report(record: &ObjectRecord) -> Option<ReportPayload> {
 }
 
 /// The credential owner of one sandbox assignment's launch material.
+// Tags above the fields in CredentialHandle distinguish sealed warm material
+// from existing handles without changing the format of cold assignments.
+#[derive(prost::Message)]
+struct WarmMaterialHandle {
+    #[prost(message, optional, tag = "10")]
+    handle: Option<CredentialHandle>,
+    #[prost(bytes = "vec", tag = "11")]
+    key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    nonce: Vec<u8>,
+}
+
+fn material_reference(
+    bytes: &[u8],
+) -> Result<(CredentialHandle, Option<WarmMaterialHandle>), String> {
+    let mut warm =
+        WarmMaterialHandle::decode(bytes).map_err(|_| "invalid launch material handle")?;
+    if let Some(handle) = warm.handle.take() {
+        return Ok((handle, Some(warm)));
+    }
+    let handle =
+        CredentialHandle::decode(bytes).map_err(|_| "invalid launch material credential handle")?;
+    Ok((handle, None))
+}
+
 fn material_owner(payload: &AssignmentPayload) -> SecretOwner<'_> {
     SecretOwner::supervisor_instance(
         &payload.workspace,
@@ -1605,8 +1630,8 @@ impl SupervisorPool {
     }
 
     async fn load_material(&self, payload: &AssignmentPayload) -> Result<Vec<u8>, String> {
-        let handle = CredentialHandle::decode(payload.material_handle.as_slice())
-            .map_err(|_| "invalid launch material credential handle".to_string())?;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (handle, sealed) = material_reference(&payload.material_handle)?;
         let mut resolved = self
             .credentials
             .resolve_secrets(
@@ -1621,11 +1646,31 @@ impl SupervisorPool {
                     status.message()
                 )
             })?;
-        resolved
+        let value = resolved
             .values
             .remove(LAUNCH_MATERIAL_KEY)
-            .map(String::into_bytes)
-            .ok_or_else(|| "sandbox instance launch material is unavailable".to_string())
+            .ok_or("sandbox instance launch material is unavailable")?;
+        let Some(sealed) = sealed else {
+            return Ok(value.into_bytes());
+        };
+        let ciphertext = STANDARD
+            .decode(value)
+            .map_err(|_| "invalid sealed launch material")?;
+        openshell_crypto::aead::open(
+            sealed
+                .key
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid launch key")?,
+            payload.route.as_bytes(),
+            sealed
+                .nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid launch nonce")?,
+            &ciphertext,
+        )
+        .map_err(|_| "invalid sealed launch material".into())
     }
 
     async fn delete_material(
@@ -1942,8 +1987,8 @@ impl SupervisorPool {
     /// Delete a candidate's material, and then the candidate. A failure
     /// keeps the candidate, so a later pass retries.
     async fn discard_candidate(&self, candidate: &str, payload: &AssignmentPayload) {
-        let deleted = match CredentialHandle::decode(payload.material_handle.as_slice()) {
-            Ok(handle) => self.delete_material(payload, handle).await,
+        let deleted = match material_reference(&payload.material_handle) {
+            Ok((handle, _)) => self.delete_material(payload, handle).await,
             Err(_) => Err("invalid launch material credential handle".to_string()),
         };
         if let Err(error) = deleted {
@@ -3397,9 +3442,13 @@ impl InstancePlacement for PoolPlacement {
     fn warm_pool_targets(
         &self,
         sandbox_id: Option<String>,
+        recorded_only: bool,
     ) -> PlacementFuture<Vec<openshell_supervisor_control::warm_pool::WarmPoolTarget>> {
         let pool = self.0.clone();
-        Box::pin(async move { pool.warm_pool_targets(sandbox_id.as_deref()).await })
+        Box::pin(async move {
+            pool.warm_pool_targets(sandbox_id.as_deref(), recorded_only)
+                .await
+        })
     }
 
     fn warm_pool_state(

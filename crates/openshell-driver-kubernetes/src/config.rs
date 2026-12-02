@@ -634,6 +634,12 @@ impl Default for KubernetesComputeConfig {
 impl KubernetesComputeConfig {
     pub fn validate_warm_pools(&self) -> Result<(), String> {
         let pool = &self.warm_pool;
+        if pool.enabled
+            && self.shared_supervisor.is_none()
+            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+        {
+            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
+        }
         if pool.revision == 0
             || pool.revision == u64::MAX
             || pool.max_size == 0
@@ -1293,6 +1299,15 @@ mod tests {
         config.app_listener.common.port = 9443;
         config.app_listener.tls_secret_name.clear();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+        let mut config = KubernetesComputeConfig::default();
+        config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(config.validate_warm_pools().is_ok());
+        config.warm_pool.enabled = true;
+        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
     }
 
     #[test]

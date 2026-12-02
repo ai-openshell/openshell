@@ -261,7 +261,7 @@ supervisor renderers with fixed physical coordinates, bootstrap trust, and share
 supervisor routing where applicable. It excludes inventory policy, revision,
 request trace context, and unused configuration defaults. Higher revisions retain
 compatible entries; incompatible entries retire. Same-revision mismatches suspend
-preparation but still apply the recorded cleanup policy. Entries retain their
+preparation and claim selection. Cleanup follows the recorded policy. Entries retain their
 original credential epoch so retirement can finish after trust changes and
 physical deletion. Deleted templates leave journal
 tombstones that drain old inventory, even after restart. Recreating a name gets a
@@ -335,6 +335,9 @@ leaves a terminal launch decision; a delayed CR binding is collected using the
 retirement tombstone. Recovery never falls back to workspace Secret reads. Retirement
 fences delayed writers before collecting their credential material. Restart uses
 a new generation and updates the Pod's pair label; the original physical CR name remains unchanged.
+
+Gateways that predate sealed warm launch material cannot read new claims.
+Upgrade all gateway replicas before enabling new warm claims in development deployments.
 
 Development deployments using Secret-backed claims or the earlier
 `openshell.ai/warm-claim-intent` annotation must finish in-flight launches

@@ -175,11 +175,7 @@ impl KubernetesComputeDriver {
             else {
                 continue;
             };
-            if snapshot
-                .state
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.target_size == 0)
+            if snapshot.state.policy.as_ref() != Some(&reconciler::policy(pool))
                 || snapshot.state.revision != pool.revision
             {
                 continue;
@@ -563,7 +559,7 @@ impl KubernetesComputeDriver {
                 retired.route == format!("rt-{}", resource.session_id)
                     && retired.generation.as_str() == resource.session_id.to_string()
             }) {
-                self.retire_warm_runtime(resource).await?;
+                self.retire_recorded_warm_runtime(resource).await?;
                 recovering |= resource.pool_id == pool_id;
             }
         }
