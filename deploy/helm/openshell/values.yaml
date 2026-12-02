@@ -95,16 +95,11 @@ supervisor:
     # maxMembersPerGateway times maxInstancesPerMember sandboxes, never more
     # than 131072.
     maxMembersPerGateway: 32
-  # -- Resources of each shared supervisor container. The chart sets requests
-  # sized for 128 sandboxes, so the scheduler and HPA can account for them, and
-  # sets no limits. Increase requests with pool.maxInstancesPerMember and allow
-  # for failover. Refer to Size Sandbox Capacity in the High Availability guide.
-  # Set limits explicitly if your cluster requires them. Set resources to null
-  # to omit the requests.
-  resources:
-    requests:
-      cpu: 250m
-      memory: 768Mi
+  # -- Resources of each shared supervisor container, unset by default.
+  # Memory grows with the sandboxes a supervisor runs; for the default of 128
+  # sandboxes, request 250m CPU and 768Mi memory, and allow for failover.
+  # Refer to Size Sandbox Capacity in the High Availability guide.
+  resources: {}
   autoscaling:
     # -- Enable memory-based autoscaling of the shared supervisor Deployment.
     # Requires supervisor_topology = "gateway" and the Kubernetes resource
@@ -415,16 +410,11 @@ probes:
     # -- Readiness probe failure threshold before the pod is marked not ready.
     failureThreshold: 3
 
-# -- Gateway container resources. The chart sets requests for an initial
-# deployment, so the scheduler and HPA can account for them, and sets no
-# limits. Size requests for the number of sandboxes, retained logs, traffic,
-# and failover; the pool's logical capacity does not determine a safe budget.
-# Set limits explicitly if your cluster requires them. Set resources to null to
-# omit the requests.
-resources:
-  requests:
-    cpu: 500m
-    memory: 512Mi
+# -- Gateway container resources, unset by default. Size them for the number of
+# sandboxes, retained logs, traffic, and failover; 500m CPU and 512Mi memory
+# requests suit an initial deployment. autoscaling.targetCPUUtilizationPercentage
+# requires resources.requests.cpu.
+resources: {}
 
 # -- Node selector for the gateway pod.
 nodeSelector: {}

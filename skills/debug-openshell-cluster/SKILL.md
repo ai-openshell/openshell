@@ -1437,13 +1437,11 @@ member at its cap, or the pool at gateway replicas × members × instances
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or
 "supervisor pool is at its sandbox limit" to say which. Raise the cap or add
 members. Supervisor container
-resources come from `supervisor.resources` (requests 250m and 768Mi by default
-for 128 sandboxes per supervisor). The gateway defaults to requests 500m and
-512Mi. The chart sets no limits for either. Check for unschedulable requests,
-for `OOMKilled` or CPU throttling under operator-set limits, and for evictions
-under node memory pressure; increase requests for sandbox count, full gateway
-log tails, and failover. Empty maps retain chart defaults; set the corresponding
-`resources` to null to remove the requests.
+resources come from `supervisor.resources` and gateway resources from
+`resources`; the chart sets neither by default (suggested requests: 250m and
+768Mi per supervisor for 128 sandboxes, 500m and 512Mi per gateway). Check for
+unschedulable requests, for `OOMKilled` or CPU throttling under operator-set
+limits, and for evictions under node memory pressure.
 The chart rolls one member
 at a time, sets no affinity by default (set `supervisor.affinity` to control
 supervisor scheduling; top-level `affinity` applies only to the gateway), gives
