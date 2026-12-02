@@ -3493,8 +3493,7 @@ async fn handle_mediated_connection(
         }
     }
 
-    let mut pre_dial_protocol = None;
-    if let Some(transports) = allowed_transports {
+    let pre_dial_protocol = if let Some(transports) = allowed_transports {
         // Clients send the tunnel payload only after this acknowledgement.
         // Classify before dialing so a transport refusal cannot reach the origin.
         respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
@@ -3570,8 +3569,10 @@ async fn handle_mediated_connection(
             return Ok(());
         }
         client = replay_tunnel_prefix(client, prefix);
-        pre_dial_protocol = Some(protocol);
-    }
+        Some(protocol)
+    } else {
+        None
+    };
 
     let dial_span = egress::dial_span(&connect_span);
     let upstream_result = tokio::select! {

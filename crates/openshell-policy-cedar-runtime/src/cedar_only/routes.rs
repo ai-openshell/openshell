@@ -247,13 +247,14 @@ impl LoadedPolicy {
             if let Ok(Some(allowed)) = config.allowed_transports_for_port(port) {
                 match authority_transports {
                     None => authority_transports = Some(allowed),
-                    Some(previous) => match previous.intersect(allowed) {
-                        Some(narrowed) => authority_transports = Some(narrowed),
-                        None => {
+                    Some(previous) => {
+                        if let Some(narrowed) = previous.intersect(allowed) {
+                            authority_transports = Some(narrowed);
+                        } else {
                             disjoint = true;
                             break;
                         }
-                    },
+                    }
                 }
             }
         }

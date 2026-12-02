@@ -28,7 +28,7 @@ async fn proxy_connection(
     upstream_proxy: Option<UpstreamProxyConfig>,
 ) -> (TcpStream, JoinHandle<Result<()>>) {
     let policy = policy_with_native_executable_paths(&format!(
-        r#"
+        r"
 network_policies:
   api:
     name: api
@@ -41,7 +41,7 @@ network_policies:
           - allow: {{ method: GET, path: /status }}
     binaries:
       - path: /usr/bin/test-client
-"#,
+",
     ));
     let engine = Arc::new(
         OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
@@ -63,11 +63,10 @@ network_policies:
     let (server, peer) = listener.accept().await.unwrap();
     let addresses = Some((peer, server.local_addr().unwrap()));
     let (_, resolver) = SecretResolver::from_provider_env(
-        [(
+        std::iter::once((
             "TRANSPORT_TEST_TOKEN".to_string(),
             "test-origin-token".to_string(),
-        )]
-        .into_iter()
+        ))
         .collect(),
     );
     let task = tokio::spawn(Box::pin(handle_mediated_connection(
@@ -392,7 +391,7 @@ async fn mixed_transports_never_fall_back_to_an_opaque_tunnel() {
 async fn credentialed_sibling_intersects_to_tls_across_paths() {
     let port = 8443;
     let policy = policy_with_native_executable_paths(&format!(
-        r#"
+        r"
 network_policies:
   auth_api:
     name: auth_api
@@ -419,7 +418,7 @@ network_policies:
           - allow: {{ method: GET, path: /status }}
     binaries:
       - path: /usr/bin/test-client
-"#,
+",
     ));
     let engine = Arc::new(
         OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
@@ -492,7 +491,7 @@ fn raw_transparent_tcp_fails_closed_for_inspected_http_endpoints() {
         (8443, "        tls: skip\n", false),
     ] {
         let policy = policy_with_native_executable_paths(&format!(
-            r#"
+            r"
 network_policies:
   api:
     name: api
@@ -501,7 +500,7 @@ network_policies:
         port: {port}
 {endpoint_yaml}    binaries:
       - path: /usr/bin/test-client
-"#,
+",
         ));
         let engine: PolicyEngine = Arc::new(
             OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)

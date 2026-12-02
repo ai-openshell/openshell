@@ -327,7 +327,40 @@ fn deserialize_allowed_transports<'de, D: Deserializer<'de>>(
 fn deserialize_credential_binding<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<bool, D::Error> {
-    Ok(Option::<BTreeMap<String, serde::de::IgnoredAny>>::deserialize(deserializer)?.is_some())
+    struct OptionalMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptionalMapVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a credential_binding mapping or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<String, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(true)
+        }
+    }
+
+    deserializer.deserialize_option(OptionalMapVisitor)
 }
 
 /// One policy endpoint as policy DNS reads it: its host selector, ports,

@@ -2936,20 +2936,20 @@ const EFFECTIVE_POLICY_ANALYSIS_CACHE_CAPACITY: usize = 4_096;
 /// Memoized effective-policy ambiguity and transport-capability analysis,
 /// keyed by the canonical policy hash computed after credential stamping.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EffectivePolicyAnalysis {
-    pub(crate) ambiguity_error: Option<String>,
-    pub(crate) requires_endpoint_transport_support: bool,
+pub struct EffectivePolicyAnalysis {
+    pub ambiguity_error: Option<String>,
+    pub requires_endpoint_transport_support: bool,
 }
 
 /// Bounded in-memory cache of [`EffectivePolicyAnalysis`] keyed by
 /// `deterministic_policy_hash`.
 #[derive(Debug, Default)]
-pub(crate) struct EffectivePolicyAnalysisCache {
+pub struct EffectivePolicyAnalysisCache {
     entries: std::sync::Mutex<HashMap<String, EffectivePolicyAnalysis>>,
 }
 
 impl EffectivePolicyAnalysisCache {
-    pub(crate) fn get_or_compute(
+    pub fn get_or_compute(
         &self,
         policy_hash: &str,
         compute: impl FnOnce() -> Result<EffectivePolicyAnalysis, Status>,

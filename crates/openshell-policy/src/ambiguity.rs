@@ -822,10 +822,7 @@ mod tests {
         let mut sibling = endpoint("api.example.com", 8443);
         sibling.protocol = "rest".into();
         sibling.path = "/public/**".into();
-        assert!(
-            find_endpoint_ambiguities(&policy_with(credentialed.clone(), sibling.clone()))
-                .is_empty()
-        );
+        assert!(find_endpoint_ambiguities(&policy_with(credentialed.clone(), sibling)).is_empty());
 
         // Explicit [tls] with a broader default-Both rule also intersects to TLS.
         let mut wildcard = endpoint("*.example.com", 0);

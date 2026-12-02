@@ -1974,8 +1974,7 @@ fn credentialed_provider_plaintext_on_8443_does_not_stamp_tls_on_cedar_siblings(
     let effective = configs.iter().try_fold(None, |acc, config| {
         let next = config.allowed_transports_for_port(8443).unwrap();
         match (acc, next) {
-            (None, value) => Ok(value),
-            (value, None) => Ok(value),
+            (None, value) | (value, None) => Ok(value),
             (Some(a), Some(b)) => a.intersect(b).map(Some).ok_or(()),
         }
     });
