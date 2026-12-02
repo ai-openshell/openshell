@@ -101,12 +101,7 @@ pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguit
                     endpoint_allowed_transports(right.endpoint, port),
                 ) && a.intersect(b).is_none()
                 {
-                    push_conflict(
-                        &mut conflicts,
-                        &format!("allowed_transports on port {port}"),
-                        &a,
-                        &b,
-                    );
+                    push_conflict(&mut conflicts, &format!("transport on port {port}"), &a, &b);
                 }
             }
             if endpoint_contributes_request_pipeline_metadata(left.endpoint)
@@ -832,22 +827,22 @@ mod tests {
         let mut explicit_tls = endpoint("api.example.com", 8443);
         explicit_tls.protocol = "rest".into();
         explicit_tls.path = "/write/**".into();
-        explicit_tls.allowed_transports = vec![Tls as i32];
+        explicit_tls.transport = Tls as i32;
         assert!(find_endpoint_ambiguities(&policy_with(wildcard.clone(), explicit_tls)).is_empty());
 
         // Disjoint sets (TLS vs plaintext) still fail before path matching.
         let mut plaintext_only = endpoint("api.example.com", 443);
         plaintext_only.protocol = "rest".into();
         plaintext_only.path = "/write/**".into();
-        plaintext_only.allowed_transports = vec![Plaintext as i32];
+        plaintext_only.transport = Plaintext as i32;
         let conflicts = find_endpoint_ambiguities(&policy_with(wildcard, plaintext_only.clone()));
         assert_eq!(conflicts.len(), 1);
-        assert!(conflicts[0].conflicts[0].contains("allowed_transports on port 443"));
+        assert!(conflicts[0].conflicts[0].contains("transport on port 443"));
 
         plaintext_only.port = 8443;
         let cred_conflicts = find_endpoint_ambiguities(&policy_with(credentialed, plaintext_only));
         assert_eq!(cred_conflicts.len(), 1);
-        assert!(cred_conflicts[0].conflicts[0].contains("allowed_transports on port 8443"));
+        assert!(cred_conflicts[0].conflicts[0].contains("transport on port 8443"));
     }
 
     #[test]

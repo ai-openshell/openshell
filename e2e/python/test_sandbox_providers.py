@@ -188,7 +188,7 @@ def _native_inference_profile(
                 port=port,
                 protocol="rest",
                 tls=sandbox_pb2.NETWORK_TLS_MODE_UNSPECIFIED,
-                allowed_transports=[sandbox_pb2.NETWORK_TRANSPORT_PLAINTEXT],
+                transport=sandbox_pb2.NETWORK_TRANSPORT_PLAINTEXT,
                 enforcement=sandbox_pb2.NETWORK_ENFORCEMENT_MODE_ENFORCE,
                 rules=rules,
                 allowed_ips=[

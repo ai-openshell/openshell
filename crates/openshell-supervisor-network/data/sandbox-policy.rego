@@ -1127,5 +1127,5 @@ endpoint_has_extended_config(ep) if {
 }
 
 endpoint_has_extended_config(ep) if {
-	count(object.get(ep, "allowed_transports", [])) > 0
+	object.get(ep, "transport", "") != ""
 }

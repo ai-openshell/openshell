@@ -98,7 +98,7 @@ endpoints:
     port: {resource_port}
     path: /probe
     protocol: rest
-    allowed_transports: [{transport}]
+    transport: {transport}
     access: full
     enforcement: enforce
     allowed_ips:
@@ -159,7 +159,7 @@ network_policies:
         port: {resource_port}
         path: /probe
         protocol: rest
-        allowed_transports: [{transport}]
+        transport: {transport}
         access: full
         enforcement: enforce
         allowed_ips:

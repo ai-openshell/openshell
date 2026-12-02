@@ -238,9 +238,10 @@ pub struct EndpointConfig {
     pub path: String,
     pub protocol: EndpointProtocol,
     pub tls: TlsSetting,
-    /// Authored transport selectors. Empty means the endpoint uses the port and credential defaults.
-    #[serde(deserialize_with = "deserialize_allowed_transports")]
-    pub allowed_transports: Vec<i32>,
+    /// Authored wire transport (`NetworkTransport` proto enum value). Zero
+    /// means the endpoint uses the port and credential defaults.
+    #[serde(deserialize_with = "deserialize_transport")]
+    pub transport: i32,
     pub enforcement: EnforcementSetting,
     pub access: AccessSetting,
     pub rules: Vec<L7Rule>,
@@ -303,7 +304,7 @@ impl EndpointConfig {
             TlsSetting::Unknown => return Err("unknown endpoint TLS setting"),
         };
         effective_allowed_transports(
-            &self.allowed_transports,
+            self.transport,
             protocol,
             self.is_credentialed(),
             u32::from(port),
@@ -311,17 +312,13 @@ impl EndpointConfig {
     }
 }
 
-fn deserialize_allowed_transports<'de, D: Deserializer<'de>>(
+fn deserialize_transport<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Vec<i32>, D::Error> {
-    Vec::<String>::deserialize(deserializer)?
-        .iter()
-        .map(|value| {
-            network_transport_from_str(value)
-                .map(|transport| transport as i32)
-                .ok_or_else(|| serde::de::Error::custom("invalid endpoint transport"))
-        })
-        .collect()
+) -> std::result::Result<i32, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    network_transport_from_str(&value)
+        .map(|transport| transport as i32)
+        .ok_or_else(|| serde::de::Error::custom("invalid endpoint transport"))
 }
 
 fn deserialize_credential_binding<'de, D: Deserializer<'de>>(

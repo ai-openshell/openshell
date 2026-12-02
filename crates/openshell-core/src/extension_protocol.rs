@@ -15,7 +15,7 @@ pub const PROTOCOL_MINOR: u32 = 0;
 /// Policy format implemented by a peer's registered Cedar backend.
 pub const POLICY_CEDAR_V1: &str = "openshell.policy.cedar.v1";
 
-/// Peer enforces endpoint transport allowlists and transport defaults.
+/// Peer enforces explicit endpoint transport settings and transport defaults.
 pub const POLICY_ENDPOINT_TRANSPORTS_V1: &str = "openshell.policy.endpoint-transports.v1";
 
 /// Policy capabilities advertised by a supervisor build.

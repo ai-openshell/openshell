@@ -2705,7 +2705,7 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
         // The gateway derives credential provenance when it attaches the profile.
         let mut declared = endpoint.clone();
         declared.provider_credentialed = credentialed;
-        let source = if endpoint.allowed_transports.is_empty() {
+        let source = if endpoint.transport == 0 {
             " (default)"
         } else {
             ""
@@ -2719,10 +2719,7 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
                 AllowedTransports::Plaintext => "plaintext",
                 AllowedTransports::Both => "tls, plaintext",
             };
-            let _ = writeln!(
-                rendered,
-                "    Allowed transports on {port}: {label}{source}"
-            );
+            let _ = writeln!(rendered, "    Transport on {port}: {label}{source}");
         }
         let _ = writeln!(
             rendered,
@@ -3206,12 +3203,12 @@ mod tests {
             ..Default::default()
         };
         let text = format_provider_profile_details(&profile);
-        assert!(text.contains("Allowed transports on 443: tls (default)"));
-        assert!(text.contains("Allowed transports on 8443: tls, plaintext (default)"));
-        profile.endpoints[0].allowed_transports = vec![NetworkTransport::Plaintext as i32];
+        assert!(text.contains("Transport on 443: tls (default)"));
+        assert!(text.contains("Transport on 8443: tls, plaintext (default)"));
+        profile.endpoints[0].transport = NetworkTransport::Plaintext as i32;
         let text = format_provider_profile_details(&profile);
-        assert!(text.contains("Allowed transports on 443: plaintext\n"));
-        assert!(text.contains("Allowed transports on 8443: plaintext\n"));
+        assert!(text.contains("Transport on 443: plaintext\n"));
+        assert!(text.contains("Transport on 8443: plaintext\n"));
     }
 
     #[test]

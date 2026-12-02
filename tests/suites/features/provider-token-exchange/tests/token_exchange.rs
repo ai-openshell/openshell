@@ -550,10 +550,7 @@ fn grants_profile(
                 }),
         )
         .endpoint(TEST_HOST, target_port, |ep| {
-            ep.rest(Access::ReadWrite)
-                .enforce()
-                .path("/**")
-                .allowed_transports = vec![PLAINTEXT];
+            ep.rest(Access::ReadWrite).enforce().path("/**").transport = PLAINTEXT;
         })
         .binaries(["/**"])
 }
@@ -579,7 +576,7 @@ fn route_profile(profile_type: &str, token_port: u16, target_port: u16, route: &
             ep.rest(Access::ReadWrite)
                 .enforce()
                 .path(&format!("/{route}/**"))
-                .allowed_transports = vec![PLAINTEXT];
+                .transport = PLAINTEXT;
         })
         .binaries(["/**"])
 }

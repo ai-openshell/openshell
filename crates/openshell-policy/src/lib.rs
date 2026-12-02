@@ -41,7 +41,7 @@ use openshell_core::mcp::{
     DEFAULT_MCP_PROTOCOL_VERSION, McpProtocolVersion, canonicalize_mcp_versions,
 };
 use openshell_core::policy_l7::{
-    network_transport_from_str, network_transport_to_str, validate_allowed_transports,
+    network_transport_from_str, network_transport_to_str, validate_endpoint_transport,
 };
 use openshell_core::proto::{
     FilesystemPolicy, GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule,
@@ -69,7 +69,6 @@ pub use merge::{
 pub use middleware::middleware_host_matches;
 pub use middleware::validate_json as validate_network_middleware_json;
 pub use middleware::validate_json_with_config as validate_network_middleware_json_with_config;
-pub use openshell_policy_schema::deserialize_allowed_transports;
 
 // The authored serde tree lives in `openshell-policy-schema`. These local
 // aliases keep the protobuf adapter readable while exposing consumer-facing
@@ -513,14 +512,8 @@ fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
         ports: normalized_ports,
         protocol: protocol.clone(),
         tls: network_tls_mode_from_str(&e.tls).expect("endpoint modes validated above") as i32,
-        allowed_transports: e
-            .allowed_transports
-            .iter()
-            .map(|transport| {
-                network_transport_from_str(transport)
-                    .expect("authored transports validated by policy schema") as i32
-            })
-            .collect(),
+        transport: network_transport_from_str(&e.transport).expect("endpoint modes validated above")
+            as i32,
         enforcement: network_enforcement_mode_from_str(&e.enforcement)
             .expect("endpoint modes validated above") as i32,
         access: network_access_preset_from_str(&e.access).expect("endpoint modes validated above")
@@ -579,8 +572,14 @@ fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
 fn to_proto(raw: PolicyFile) -> Result<SandboxPolicy> {
     for (policy_name, rule) in &raw.network_policies {
         for (endpoint_index, endpoint) in rule.endpoints.iter().enumerate() {
-            let errors =
+            let mut errors =
                 validate_endpoint_modes(&endpoint.tls, &endpoint.enforcement, &endpoint.access);
+            if network_transport_from_str(&endpoint.transport).is_none() {
+                errors.push(format!(
+                    "unknown transport value '{}' (expected tls or plaintext)",
+                    endpoint.transport
+                ));
+            }
             if !errors.is_empty() {
                 return Err(miette::miette!(
                     "network policy '{policy_name}': endpoint {endpoint_index}: {}",
@@ -611,8 +610,8 @@ fn to_proto(raw: PolicyFile) -> Result<SandboxPolicy> {
                 .map(endpoint_def_to_proto)
                 .enumerate()
                 .map(|(index, endpoint)| {
-                    if let Some(reason) = validate_allowed_transports(
-                        &endpoint.allowed_transports,
+                    if let Some(reason) = validate_endpoint_transport(
+                        endpoint.transport,
                         &endpoint.protocol,
                         endpoint.tls,
                     ) {
@@ -677,8 +676,8 @@ fn endpoint_setting_def_to_proto(
     index: usize,
     setting: NetworkEndpointDef,
 ) -> Result<NetworkEndpoint> {
-    if !setting.allowed_transports.is_empty() {
-        let reason = RejectedSettingField::Access.reason("allowed_transports");
+    if !setting.transport.is_empty() {
+        let reason = RejectedSettingField::Access.reason("transport");
         miette::bail!("endpoint_settings[{index}]: {reason}");
     }
     let errors = validate_endpoint_modes(&setting.tls, &setting.enforcement, &setting.access);
@@ -806,15 +805,9 @@ fn endpoint_proto_to_def(e: &NetworkEndpoint) -> Result<NetworkEndpointDef> {
         tls: network_tls_mode_to_str(e.tls)
             .expect("policy enum values validated before serialization")
             .to_string(),
-        allowed_transports: e
-            .allowed_transports
-            .iter()
-            .map(|&transport| {
-                network_transport_to_str(transport)
-                    .map(str::to_owned)
-                    .ok_or_else(|| miette::miette!("invalid allowed_transports value {transport}"))
-            })
-            .collect::<Result<_>>()?,
+        transport: network_transport_to_str(e.transport)
+            .ok_or_else(|| miette::miette!("invalid transport value {}", e.transport))?
+            .to_string(),
         enforcement: network_enforcement_mode_to_str(e.enforcement)
             .expect("policy enum values validated before serialization")
             .to_string(),
@@ -1238,12 +1231,8 @@ fn validate_policy_enum_values(policy: &SandboxPolicy) -> Result<()> {
             let mut errors =
                 validate_endpoint_mode_values(endpoint.tls, endpoint.enforcement, endpoint.access);
             errors.extend(
-                validate_allowed_transports(
-                    &endpoint.allowed_transports,
-                    &endpoint.protocol,
-                    endpoint.tls,
-                )
-                .map(str::to_owned),
+                validate_endpoint_transport(endpoint.transport, &endpoint.protocol, endpoint.tls)
+                    .map(str::to_owned),
             );
             if !errors.is_empty() {
                 return Err(miette::miette!(
@@ -1256,8 +1245,8 @@ fn validate_policy_enum_values(policy: &SandboxPolicy) -> Result<()> {
     for (index, setting) in policy.endpoint_settings.iter().enumerate() {
         let mut errors =
             validate_endpoint_mode_values(setting.tls, setting.enforcement, setting.access);
-        if !setting.allowed_transports.is_empty() {
-            errors.push(RejectedSettingField::Access.reason("allowed_transports"));
+        if setting.transport != 0 {
+            errors.push(RejectedSettingField::Access.reason("transport"));
         }
         if !errors.is_empty() {
             return Err(miette::miette!(
@@ -2043,8 +2032,7 @@ fn validate_sandbox_policy_with_mcp_presence(
                 ep.access,
             ));
             l7_errors.extend(
-                validate_allowed_transports(&ep.allowed_transports, &ep.protocol, ep.tls)
-                    .map(str::to_owned),
+                validate_endpoint_transport(ep.transport, &ep.protocol, ep.tls).map(str::to_owned),
             );
             let mut explicit_tcp_fields = Vec::new();
             if ep.enforcement != 0 {
@@ -2208,7 +2196,7 @@ fn endpoint_setting_rejected_fields(
         mcp,
         // Access and inspection, which the Cedar policy decides.
         protocol,
-        allowed_transports,
+        transport,
         enforcement,
         access,
         rules,
@@ -2243,11 +2231,7 @@ fn endpoint_setting_rejected_fields(
             !protocol.is_empty(),
             RejectedSettingField::Access,
         ),
-        (
-            "allowed_transports",
-            !allowed_transports.is_empty(),
-            RejectedSettingField::Access,
-        ),
+        ("transport", *transport != 0, RejectedSettingField::Access),
         (
             "enforcement",
             *enforcement != 0,
@@ -3191,7 +3175,7 @@ when { context.binary_path == "/usr/bin/curl" };
     fn endpoint_settings_reject_access_and_credential_fields() {
         for (field, yaml) in [
             ("protocol", "protocol: rest"),
-            ("allowed_transports", "allowed_transports: [tls]"),
+            ("transport", "transport: tls"),
             ("enforcement", "enforcement: enforce"),
             ("access", "access: read-only"),
             ("rules", "rules: [{ allow: { method: GET } }]"),
@@ -3720,59 +3704,52 @@ network_policies:
     }
 
     #[test]
-    fn allowed_transports_round_trip_in_policy_yaml_and_json() {
+    fn transport_round_trip_in_policy_yaml_and_json() {
         use openshell_core::proto::NetworkTransport;
 
         for protocol in ["rest", "graphql", "websocket", "mcp", "json-rpc"] {
-            let policy = parse_sandbox_policy(&transport_endpoint_yaml(&format!(
-                "protocol: {protocol}, access: full, allowed_transports: [plaintext, tls]"
-            )))
-            .expect("inspected policy");
-            assert_eq!(
-                policy.network_policies["api"].endpoints[0].allowed_transports,
-                [
-                    NetworkTransport::Plaintext as i32,
-                    NetworkTransport::Tls as i32
-                ],
-            );
-            let yaml = serialize_sandbox_policy(&policy).expect("serialize");
-            assert_eq!(parse_sandbox_policy(&yaml).expect("reparse"), policy);
-            let json = sandbox_policy_to_json_value(&policy).expect("serialize");
-            assert_eq!(
-                json["network_policies"]["api"]["endpoints"][0]["allowed_transports"],
-                serde_json::json!(["plaintext", "tls"]),
-            );
+            for (label, expected) in [
+                ("tls", NetworkTransport::Tls as i32),
+                ("plaintext", NetworkTransport::Plaintext as i32),
+            ] {
+                let policy = parse_sandbox_policy(&transport_endpoint_yaml(&format!(
+                    "protocol: {protocol}, access: full, transport: {label}"
+                )))
+                .expect("inspected policy");
+                assert_eq!(
+                    policy.network_policies["api"].endpoints[0].transport,
+                    expected,
+                );
+                let yaml = serialize_sandbox_policy(&policy).expect("serialize");
+                assert_eq!(parse_sandbox_policy(&yaml).expect("reparse"), policy);
+                let json = sandbox_policy_to_json_value(&policy).expect("serialize");
+                assert_eq!(
+                    json["network_policies"]["api"]["endpoints"][0]["transport"],
+                    serde_json::json!(label),
+                );
+            }
         }
 
         let policy = parse_sandbox_policy(&transport_endpoint_yaml("protocol: rest, access: full"))
-            .expect("omitted allowlist");
-        assert!(
-            policy.network_policies["api"].endpoints[0]
-                .allowed_transports
-                .is_empty()
+            .expect("omitted transport");
+        assert_eq!(
+            policy.network_policies["api"].endpoints[0].transport,
+            NetworkTransport::Unspecified as i32
         );
-        let yaml = serialize_sandbox_policy(&policy).expect("serialize omitted allowlist");
-        assert!(!yaml.contains("allowed_transports"));
+        let yaml = serialize_sandbox_policy(&policy).expect("serialize omitted transport");
+        assert!(!yaml.contains("transport"));
     }
 
     #[test]
-    fn authored_transports_reject_invalid_lists_and_unsupported_endpoints() {
-        for transports in [
-            "[]",
-            "[tls, tls]",
-            "[https]",
-            "[null]",
-            "null",
-            "tls",
-            "[1]",
-        ] {
+    fn authored_transport_rejects_invalid_values_and_unsupported_endpoints() {
+        for transport in ["https", "http", "any", "null", "[tls]", "1"] {
             let source = transport_endpoint_yaml(&format!(
-                "protocol: rest, access: full, allowed_transports: {transports}"
+                "protocol: rest, access: full, transport: {transport}"
             ));
-            let error = parse_sandbox_policy(&source).expect_err(transports);
+            let error = parse_sandbox_policy(&source).expect_err(transport);
             assert!(
-                error_chain(&error).contains("allowed_transports"),
-                "{error:?}"
+                error_chain(&error).contains("transport"),
+                "{transport}: {error:?}"
             );
         }
         for fields in [
@@ -3781,41 +3758,39 @@ network_policies:
             "protocol: tcp",
             "protocol: ''",
         ] {
-            let source = transport_endpoint_yaml(&format!("{fields}, allowed_transports: [tls]"));
+            let source = transport_endpoint_yaml(&format!("{fields}, transport: tls"));
             let error = parse_sandbox_policy(&source).expect_err(fields);
             assert!(
-                error_chain(&error).contains("allowed_transports"),
-                "{error:?}"
+                error_chain(&error).contains("transport"),
+                "{fields}: {error:?}"
             );
         }
     }
 
     #[test]
-    fn wire_policy_rejects_invalid_allowed_transports() {
+    fn wire_policy_rejects_invalid_transport() {
         use openshell_core::proto::{NetworkTlsMode, NetworkTransport};
 
         let tls = NetworkTransport::Tls as i32;
-        for (transports, protocol, tls_mode) in [
-            (vec![NetworkTransport::Unspecified as i32], "rest", 0),
-            (vec![99], "rest", 0),
-            (vec![tls, tls], "rest", 0),
-            (vec![tls], "rest", NetworkTlsMode::Skip as i32),
-            (vec![tls], "sql", 0),
-            (vec![tls], "tcp", 0),
-            (vec![tls], "", 0),
+        for (transport, protocol, tls_mode) in [
+            (99, "rest", 0),
+            (tls, "rest", NetworkTlsMode::Skip as i32),
+            (tls, "sql", 0),
+            (tls, "tcp", 0),
+            (tls, "", 0),
         ] {
             let mut policy =
                 parse_sandbox_policy(&transport_endpoint_yaml("protocol: rest, access: full"))
                     .expect("base policy");
             let endpoint = &mut policy.network_policies.get_mut("api").unwrap().endpoints[0];
-            endpoint.allowed_transports = transports;
+            endpoint.transport = transport;
             endpoint.protocol = protocol.to_owned();
             endpoint.tls = tls_mode;
-            let errors = validate_sandbox_policy(&policy).expect_err("wire allowlist is invalid");
+            let errors = validate_sandbox_policy(&policy).expect_err("wire transport is invalid");
             assert!(
                 errors
                     .iter()
-                    .any(|error| error.to_string().contains("allowed_transports"))
+                    .any(|error| error.to_string().contains("transport"))
             );
             assert!(serialize_sandbox_policy(&policy).is_err());
         }

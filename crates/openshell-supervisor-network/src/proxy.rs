@@ -4512,9 +4512,11 @@ fn query_allowed_transports(decision: &EgressDecision) -> Result<Option<AllowedT
         };
         effective = match effective {
             None => Some(allowed),
-            Some(previous) => Some(previous.intersect(allowed).ok_or_else(|| {
-                miette::miette!("matched endpoints have disjoint allowed_transports")
-            })?),
+            Some(previous) => Some(
+                previous
+                    .intersect(allowed)
+                    .ok_or_else(|| miette::miette!("matched endpoints have disjoint transport"))?,
+            ),
         };
     }
     Ok(effective)

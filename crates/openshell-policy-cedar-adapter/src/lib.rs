@@ -116,13 +116,13 @@ pub fn analyze_engine_provider_transports<S: BuildHasher>(
                 continue;
             }
             match effective_allowed_transports(
-                &endpoint.allowed_transports,
+                endpoint.transport,
                 Some(L7Protocol::Rest),
                 endpoint_is_credentialed(endpoint),
                 u32::from(*port),
             ) {
                 Ok(Some(transports)) => {
-                    if !endpoint.allowed_transports.is_empty()
+                    if endpoint.transport != openshell_core::proto::NetworkTransport::Unspecified as i32
                         || transports == AllowedTransports::Tls
                     {
                         requires_transport_support = true;
@@ -146,7 +146,7 @@ pub fn analyze_engine_provider_transports<S: BuildHasher>(
                     && left.3.intersect(right.3).is_none()
                 {
                     conflicts.push(format!(
-                        "provider policies '{}' endpoint[{}] ({}:{port}) and '{}' endpoint[{}] ({}:{port}) have disjoint allowed_transports ({:?} vs {:?})",
+                        "provider policies '{}' endpoint[{}] ({}:{port}) and '{}' endpoint[{}] ({}:{port}) have disjoint transport ({:?} vs {:?})",
                         left.0, left.1, left.2.host, right.0, right.1, right.2.host, left.3, right.3
                     ));
                 }
@@ -286,7 +286,7 @@ when { context.method == "GET" };
             host: "api.example.com".to_string(),
             port: 443,
             path: "/v1/**".to_string(),
-            allowed_transports: vec![NetworkTransport::Plaintext as i32],
+            transport: NetworkTransport::Plaintext as i32,
             ..Default::default()
         };
         let conflict =
@@ -306,7 +306,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             port: 443,
             protocol: "rest".to_string(),
             provider_credentialed: true,
-            allowed_transports: vec![NetworkTransport::Tls as i32],
+            transport: NetworkTransport::Tls as i32,
             ..Default::default()
         };
         let uninspected =

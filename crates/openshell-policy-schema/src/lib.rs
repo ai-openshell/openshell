@@ -275,13 +275,9 @@ pub struct NetworkEndpoint {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tls: String,
-    /// Explicit transports for an inspected HTTP-family endpoint.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_allowed_transports",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub allowed_transports: Vec<String>,
+    /// Wire transport policy for an inspected HTTP-family endpoint (`tls` or `plaintext`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub enforcement: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -536,35 +532,6 @@ where
     Option::<T>::deserialize(deserializer)?
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom("null is not allowed for this field"))
-}
-
-/// Parse a present transport allowlist shared by sandbox policies and profiles.
-pub fn deserialize_allowed_transports<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let transports = Vec::<String>::deserialize(deserializer)?;
-    if transports.is_empty() {
-        return Err(serde::de::Error::custom(
-            "allowed_transports must contain at least one transport when present",
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for transport in &transports {
-        if !matches!(transport.as_str(), "tls" | "plaintext") {
-            return Err(serde::de::Error::custom(format!(
-                "unknown allowed_transports value '{transport}'. Expected tls or plaintext"
-            )));
-        }
-        if !seen.insert(transport) {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate allowed_transports value '{transport}'"
-            )));
-        }
-    }
-    Ok(transports)
 }
 
 const MAX_UNKNOWN_FIELD_PATH_BYTES: usize = 1_024;
@@ -871,7 +838,7 @@ fn inspect_endpoint(value: &serde_yml::Value, path: &str) -> InspectionResult {
             "ports",
             "protocol",
             "tls",
-            "allowed_transports",
+            "transport",
             "enforcement",
             "access",
             "rules",

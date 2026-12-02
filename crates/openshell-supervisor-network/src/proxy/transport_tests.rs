@@ -14,9 +14,8 @@ use tokio_rustls::TlsConnector;
 const HOST: &str = "host.openshell.internal";
 const LOOPBACK: &str = "127.0.0.1:0";
 const DEADLINE: Duration = Duration::from_secs(10);
-const TLS_ONLY: &str = "        allowed_transports: [tls]\n";
-const PLAINTEXT_ONLY: &str = "        allowed_transports: [plaintext]\n";
-const BOTH_TRANSPORTS: &str = "        allowed_transports: [tls, plaintext]\n";
+const TLS_ONLY: &str = "        transport: tls\n";
+const PLAINTEXT_ONLY: &str = "        transport: plaintext\n";
 const CREDENTIALED: &str = "        provider_credentialed: true\n";
 const ORIGIN_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-ok";
@@ -210,7 +209,7 @@ async fn connect_enforces_plaintext_transport_before_sending_application_bytes()
         (443, TLS_ONLY, false),
         (8443, CREDENTIALED, false),
         (443, PLAINTEXT_ONLY, true),
-        (443, BOTH_TRANSPORTS, true),
+        (8443, "", true),
     ] {
         tokio::time::timeout(DEADLINE, async {
             let (listener, upstream) = upstream_listener().await;
@@ -255,16 +254,15 @@ async fn connect_enforces_plaintext_transport_before_sending_application_bytes()
 
 #[tokio::test]
 async fn tls_connect_requires_an_allowed_transport_and_a_trusted_origin() {
-    for (endpoint_fields, origin_name, trusted) in [
-        ("", HOST, true),
-        (TLS_ONLY, HOST, true),
-        (BOTH_TRANSPORTS, HOST, true),
-        (TLS_ONLY, "wrong.example.test", true),
-        (TLS_ONLY, HOST, false),
-        (PLAINTEXT_ONLY, HOST, true),
+    for (port, endpoint_fields, origin_name, trusted) in [
+        (443, "", HOST, true),
+        (443, TLS_ONLY, HOST, true),
+        (8443, "", HOST, true),
+        (443, TLS_ONLY, "wrong.example.test", true),
+        (443, TLS_ONLY, HOST, false),
+        (443, PLAINTEXT_ONLY, HOST, true),
     ] {
         tokio::time::timeout(DEADLINE, async {
-            let port = 443;
             let plaintext_only = endpoint_fields == PLAINTEXT_ONLY;
             let origin_verified = trusted && origin_name == HOST;
             let (listener, upstream) = upstream_listener().await;
@@ -375,8 +373,8 @@ async fn absolute_form_http_enforces_the_same_transport_policy() {
 #[tokio::test]
 async fn mixed_transports_never_fall_back_to_an_opaque_tunnel() {
     let (listener, upstream) = upstream_listener().await;
-    let (mut client, proxy) = proxy_connection(443, BOTH_TRANSPORTS, None, Some(upstream)).await;
-    start_connect(&mut client, 443).await;
+    let (mut client, proxy) = proxy_connection(8443, "", None, Some(upstream)).await;
+    start_connect(&mut client, 8443).await;
     client.write_all(b"SSH-2.0-test\r\n").await.unwrap();
     client.shutdown().await.unwrap();
     tokio::time::timeout(DEADLINE, proxy)
@@ -483,7 +481,7 @@ fn raw_transparent_tcp_fails_closed_for_inspected_http_endpoints() {
         (8443, "        protocol: rest\n        access: full\n", true),
         (
             8443,
-            "        protocol: rest\n        access: full\n        allowed_transports: [plaintext]\n",
+            "        protocol: rest\n        access: full\n        transport: plaintext\n",
             true,
         ),
         (8443, "        protocol: tcp\n", false),

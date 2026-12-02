@@ -9,7 +9,7 @@
 
 use miette::Result;
 use openshell_core::policy_l7::{
-    network_tls_mode_from_str, network_transport_from_str, validate_allowed_transports,
+    network_tls_mode_from_str, network_transport_from_str, validate_endpoint_transport,
 };
 use openshell_policy_schema::{
     JsonRpcConfig, L7Allow, L7DenyRule, McpConfig, NetworkBinary, NetworkEndpoint,
@@ -58,14 +58,10 @@ fn validate_endpoint(endpoint: &Value) -> Result<()> {
     fields.remove("mcp");
     fields.remove("json_rpc");
     let config = deserialize_known::<NetworkEndpoint>(fields, diagnostic)?;
-    let transports: Option<Vec<_>> = config
-        .allowed_transports
-        .iter()
-        .map(|label| network_transport_from_str(label).map(|transport| transport as i32))
-        .collect();
-    let transports = transports.ok_or_else(|| miette::miette!(diagnostic))?;
+    let transport = network_transport_from_str(&config.transport)
+        .ok_or_else(|| miette::miette!(diagnostic))? as i32;
     let tls = network_tls_mode_from_str(&config.tls).map_or(-1, |mode| mode as i32);
-    if validate_allowed_transports(&transports, &config.protocol, tls).is_some() {
+    if validate_endpoint_transport(transport, &config.protocol, tls).is_some() {
         return Err(miette::miette!(diagnostic));
     }
 

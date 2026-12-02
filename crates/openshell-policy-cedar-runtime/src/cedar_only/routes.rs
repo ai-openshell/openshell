@@ -260,8 +260,10 @@ impl LoadedPolicy {
         }
         if !disjoint && authority_transports == Some(AllowedTransports::Tls) {
             for config in &mut configs {
-                if config.protocol.l7().is_some() && config.allowed_transports.is_empty() {
-                    config.allowed_transports.push(NetworkTransport::Tls as i32);
+                if config.protocol.l7().is_some()
+                    && config.transport == NetworkTransport::Unspecified as i32
+                {
+                    config.transport = NetworkTransport::Tls as i32;
                 }
             }
         }
@@ -471,9 +473,7 @@ impl RoutePlan<'_> {
         if let Some(inspection) = inspection {
             apply_inspection(&mut config, inspection);
             if let Some(provider) = route.provider {
-                config
-                    .allowed_transports
-                    .clone_from(&provider.allowed_transports);
+                config.transport = provider.transport;
             }
         }
         // Every inspected protocol binds grant reporting to the policy
@@ -803,8 +803,8 @@ struct ProviderEndpoint {
     ports: Vec<u16>,
     /// The endpoint's `allowed_ips`, empty for none, or why one is invalid.
     allowed_ips: ProviderRanges,
-    /// Authored `allowed_transports`, applied only when Cedar inspects the route.
-    allowed_transports: Vec<i32>,
+    /// Authored `transport`, applied only when Cedar inspects the route.
+    transport: i32,
     /// The endpoint's credential settings, as the L7 config parser reads
     /// them (see [`provider_config`]).
     config: EndpointConfig,
@@ -833,7 +833,7 @@ impl ProviderEndpoint {
             host: endpoint.host.to_ascii_lowercase(),
             ports: connection_ports(endpoint),
             allowed_ips: parse_provider_allowed_ips(&endpoint.allowed_ips),
-            allowed_transports: endpoint.allowed_transports.clone(),
+            transport: endpoint.transport,
             config: provider_config(endpoint),
         }
     }

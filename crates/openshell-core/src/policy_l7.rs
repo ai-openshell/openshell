@@ -62,6 +62,7 @@ impl AllowedTransports {
 
 pub fn network_transport_from_str(value: &str) -> Option<NetworkTransport> {
     match value {
+        "" => Some(NetworkTransport::Unspecified),
         "tls" => Some(NetworkTransport::Tls),
         "plaintext" => Some(NetworkTransport::Plaintext),
         _ => None,
@@ -70,9 +71,9 @@ pub fn network_transport_from_str(value: &str) -> Option<NetworkTransport> {
 
 pub fn network_transport_to_str(value: i32) -> Option<&'static str> {
     match NetworkTransport::try_from(value).ok()? {
+        NetworkTransport::Unspecified => Some(""),
         NetworkTransport::Tls => Some("tls"),
         NetworkTransport::Plaintext => Some("plaintext"),
-        NetworkTransport::Unspecified => None,
     }
 }
 
@@ -86,57 +87,42 @@ pub fn inspected_l7_protocol(protocol: &str, tls: i32) -> Option<L7Protocol> {
     }
 }
 
-/// Validate the authored set without assigning defaults to an omitted field.
-pub fn validate_allowed_transports(
-    explicit: &[i32],
+/// Validate the authored `transport` without assigning defaults to an omitted field.
+pub fn validate_endpoint_transport(
+    transport: i32,
     protocol: &str,
     tls: i32,
 ) -> Option<&'static str> {
-    parse_allowed_transports(explicit, inspected_l7_protocol(protocol, tls)).err()
+    parse_endpoint_transport(transport, inspected_l7_protocol(protocol, tls)).err()
 }
 
-fn parse_allowed_transports(
-    explicit: &[i32],
+fn parse_endpoint_transport(
+    explicit: i32,
     protocol: Option<L7Protocol>,
 ) -> Result<Option<AllowedTransports>, &'static str> {
-    if explicit.is_empty() {
-        return Ok(None);
-    }
+    let transport = match NetworkTransport::try_from(explicit) {
+        Ok(NetworkTransport::Unspecified) => return Ok(None),
+        Ok(NetworkTransport::Tls) => AllowedTransports::Tls,
+        Ok(NetworkTransport::Plaintext) => AllowedTransports::Plaintext,
+        Err(_) => return Err("transport accepts only tls or plaintext"),
+    };
     if !protocol.is_some_and(L7Protocol::is_http) {
         return Err(
-            "allowed_transports requires an inspected HTTP protocol and cannot be combined with tls: skip",
+            "transport requires an inspected HTTP protocol and cannot be combined with tls: skip",
         );
     }
-    let mut tls = false;
-    let mut plaintext = false;
-    for value in explicit {
-        let seen = match NetworkTransport::try_from(*value) {
-            Ok(NetworkTransport::Tls) => &mut tls,
-            Ok(NetworkTransport::Plaintext) => &mut plaintext,
-            _ => return Err("allowed_transports accepts only tls and plaintext"),
-        };
-        if *seen {
-            return Err("allowed_transports must not contain duplicates");
-        }
-        *seen = true;
-    }
-    Ok(Some(match (tls, plaintext) {
-        (true, true) => AllowedTransports::Both,
-        (true, false) => AllowedTransports::Tls,
-        (false, true) => AllowedTransports::Plaintext,
-        (false, false) => unreachable!("nonempty transport list"),
-    }))
+    Ok(Some(transport))
 }
 
 /// Resolve once for the destination port. An opaque connection has no HTTP
-/// transport policy. Invalid lists are errors, never permission to relay raw TCP.
+/// transport policy. Invalid values are errors, never permission to relay raw TCP.
 pub fn effective_allowed_transports(
-    explicit: &[i32],
+    explicit: i32,
     protocol: Option<L7Protocol>,
     credentialed: bool,
     port: u32,
 ) -> Result<Option<AllowedTransports>, &'static str> {
-    if let Some(transports) = parse_allowed_transports(explicit, protocol)? {
+    if let Some(transports) = parse_endpoint_transport(explicit, protocol)? {
         return Ok(Some(transports));
     }
     Ok(protocol.filter(|p| p.is_http()).map(|_| {
@@ -161,7 +147,7 @@ pub fn endpoint_allowed_transports(
     port: u32,
 ) -> Option<AllowedTransports> {
     effective_allowed_transports(
-        &endpoint.allowed_transports,
+        endpoint.transport,
         inspected_l7_protocol(&endpoint.protocol, endpoint.tls),
         endpoint_is_credentialed(endpoint),
         port,
@@ -171,11 +157,11 @@ pub fn endpoint_allowed_transports(
 }
 
 /// Whether `endpoint` requires a supervisor that enforces endpoint transport
-/// restrictions (either an explicit allowlist or a TLS-only default on any
+/// restrictions (either an explicit `transport` or a TLS-only default on any
 /// selected port).
 #[must_use]
 pub fn endpoint_requires_transport_enforcement(endpoint: &NetworkEndpoint) -> bool {
-    !endpoint.allowed_transports.is_empty()
+    endpoint.transport != NetworkTransport::Unspecified as i32
         || selector_ports(endpoint).iter().any(|&port| {
             endpoint_allowed_transports(endpoint, port) == Some(AllowedTransports::Tls)
         })
@@ -353,35 +339,31 @@ mod transport_tests {
             endpoint_allowed_transports(&endpoint, 8443),
             Some(AllowedTransports::Tls)
         );
-        endpoint.allowed_transports = vec![
-            NetworkTransport::Plaintext as i32,
-            NetworkTransport::Tls as i32,
-        ];
-        assert_eq!(
-            endpoint_allowed_transports(&endpoint, 443),
-            Some(AllowedTransports::Both)
-        );
-        endpoint.allowed_transports.pop();
+        endpoint.transport = NetworkTransport::Plaintext as i32;
         assert_eq!(
             endpoint_allowed_transports(&endpoint, 443),
             Some(AllowedTransports::Plaintext)
         );
+        endpoint.transport = NetworkTransport::Tls as i32;
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Tls)
+        );
     }
 
     #[test]
-    fn invalid_transport_sets_and_opaque_protocols_are_rejected() {
+    fn invalid_transport_values_and_opaque_protocols_are_rejected() {
         let tls = NetworkTransport::Tls as i32;
-        for invalid in [&[0][..], &[99], &[tls, tls]] {
-            assert!(validate_allowed_transports(invalid, "rest", 0).is_some());
-        }
+        assert_eq!(validate_endpoint_transport(0, "rest", 0), None);
+        assert!(validate_endpoint_transport(99, "rest", 0).is_some());
         for protocol in ["", "tcp", "sql", "ssh"] {
-            assert!(validate_allowed_transports(&[tls], protocol, 0).is_some());
+            assert!(validate_endpoint_transport(tls, protocol, 0).is_some());
             assert_eq!(
-                effective_allowed_transports(&[], inspected_l7_protocol(protocol, 0), false, 443),
+                effective_allowed_transports(0, inspected_l7_protocol(protocol, 0), false, 443),
                 Ok(None)
             );
         }
-        assert!(validate_allowed_transports(&[tls], "rest", NetworkTlsMode::Skip as i32).is_some());
+        assert!(validate_endpoint_transport(tls, "rest", NetworkTlsMode::Skip as i32).is_some());
     }
 
     #[test]
@@ -416,7 +398,7 @@ mod transport_tests {
         assert!(endpoint_requires_transport_enforcement(&endpoint));
 
         endpoint.provider_credentialed = false;
-        endpoint.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+        endpoint.transport = NetworkTransport::Plaintext as i32;
         assert!(endpoint_requires_transport_enforcement(&endpoint));
     }
 }

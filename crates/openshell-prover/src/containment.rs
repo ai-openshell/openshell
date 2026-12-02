@@ -1627,9 +1627,9 @@ fn validate_supported_endpoint_extensions(
     context: &str,
     endpoint: &Endpoint,
 ) -> Result<(), UnsupportedFeature> {
-    if !endpoint.allowed_transports.is_empty() {
+    if !endpoint.transport.is_empty() {
         return Err(UnsupportedFeature::policy_shape(format!(
-            "{context} uses allowed_transports outside the containment model"
+            "{context} uses transport outside the containment model"
         )));
     }
     if !endpoint.tls.is_empty()
@@ -2721,9 +2721,9 @@ mod tests {
     }
 
     #[test]
-    fn transport_allowlists_fail_closed_in_both_containment_inputs() {
+    fn explicit_transport_fails_closed_in_both_containment_inputs() {
         let restricted = parse(
-            "version: 1\nnetwork_policies:\n  n:\n    endpoints: [{ host: api.example.com, port: 8443, protocol: rest, enforcement: enforce, access: full, allowed_transports: [tls] }]\n    binaries: [{ path: /usr/bin/curl }]\n",
+            "version: 1\nnetwork_policies:\n  n:\n    endpoints: [{ host: api.example.com, port: 8443, protocol: rest, enforcement: enforce, access: full, transport: tls }]\n    binaries: [{ path: /usr/bin/curl }]\n",
         );
         let empty = parse("version: 1\n");
         for (boundary, candidate) in [(&restricted, &empty), (&empty, &restricted)] {
@@ -2733,7 +2733,7 @@ mod tests {
                     result,
                     CheckResult::Unsupported(ref evidence)
                         if evidence.reason_code() == ReasonCode::UnsupportedPolicyShape
-                            && evidence.reason().contains("allowed_transports")
+                            && evidence.reason().contains("transport")
                 ),
                 "{result:?}"
             );

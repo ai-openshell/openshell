@@ -42,7 +42,7 @@ pub fn canonicalize_advisor_add_rule(
     let incoming_ports = canonical_ports(incoming_endpoint);
     if incoming_endpoint.host.trim().is_empty()
         || incoming_ports.len() != 1
-        || !incoming_endpoint.allowed_transports.is_empty()
+        || incoming_endpoint.transport != NetworkTransport::Unspecified as i32
     {
         return Ok((requested_rule_name.to_string(), incoming_rule.clone()));
     }
@@ -68,7 +68,7 @@ pub fn canonicalize_advisor_add_rule(
             if transports == Some(AllowedTransports::Tls)
                 && endpoint_allowed_transports(&endpoint, port) != transports
             {
-                endpoint.allowed_transports = vec![NetworkTransport::Tls as i32];
+                endpoint.transport = NetworkTransport::Tls as i32;
             }
             endpoint
         })
@@ -148,7 +148,6 @@ fn normalize_advisor_contract(endpoint: &mut NetworkEndpoint) {
     endpoint.advisor_proposed = false;
     endpoint.token_grant_owner.clear();
     normalize_endpoint(endpoint);
-    endpoint.allowed_transports.sort_unstable();
 }
 
 /// Binary authorization affected by an incremental L7 rule append.
@@ -569,7 +568,7 @@ impl std::fmt::Display for PolicyMergeError {
                 port,
             } => write!(
                 f,
-                "merge operation {operation_index} cannot combine allowed_transports at {host}:{port} without changing an endpoint transport contract"
+                "merge operation {operation_index} cannot combine transport at {host}:{port} without changing an endpoint transport contract"
             ),
             Self::NewBinaryWouldInheritAuthorization {
                 operation_index,
@@ -860,8 +859,8 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
     if proposed.tls != NetworkTlsMode::Unspecified as i32 && loaded.tls != proposed.tls {
         return false;
     }
-    if !proposed.allowed_transports.is_empty()
-        && !transport_lists_match(&loaded.allowed_transports, &proposed.allowed_transports)
+    if proposed.transport != NetworkTransport::Unspecified as i32
+        && loaded.transport != proposed.transport
     {
         return false;
     }
@@ -1622,10 +1621,8 @@ fn merge_endpoint(
             port: conflict_port,
         });
     }
-    if existing.allowed_transports.is_empty() {
-        existing
-            .allowed_transports
-            .clone_from(&incoming.allowed_transports);
+    if existing.transport == NetworkTransport::Unspecified as i32 {
+        existing.transport = incoming.transport;
     }
 
     if existing.host.is_empty() {
@@ -1722,10 +1719,6 @@ fn merge_endpoint(
     Ok(())
 }
 
-fn transport_lists_match(left: &[i32], right: &[i32]) -> bool {
-    left.len() == right.len() && contains_all(left, right) && contains_all(right, left)
-}
-
 fn transport_conflict_port(
     existing: &NetworkEndpoint,
     incoming: &NetworkEndpoint,
@@ -1733,22 +1726,20 @@ fn transport_conflict_port(
     incoming_ports: &[u32],
     overlapping_port: u32,
 ) -> Option<u32> {
+    let unspecified = NetworkTransport::Unspecified as i32;
     match (
-        existing.allowed_transports.is_empty(),
-        incoming.allowed_transports.is_empty(),
+        existing.transport == unspecified,
+        incoming.transport == unspecified,
     ) {
         (true, true) => None,
-        (false, false) => {
-            (!transport_lists_match(&existing.allowed_transports, &incoming.allowed_transports))
-                .then_some(overlapping_port)
-        }
-        // Taking on an explicit allowlist cannot change the transport on any
-        // existing port, even a sibling port the incoming rule did not name.
+        (false, false) => (existing.transport != incoming.transport).then_some(overlapping_port),
+        // Taking on an explicit transport cannot change the effective transport
+        // on any existing port, even a sibling port the incoming rule did not name.
         (true, false) => existing_ports.iter().copied().find(|&port| {
             endpoint_allowed_transports(existing, port)
                 != endpoint_allowed_transports(incoming, port)
         }),
-        // The existing allowlist is retained. On newly added ports, it must
+        // The existing transport is retained. On newly added ports, it must
         // agree with any transport default selected by the incoming rule.
         (false, true) => {
             if incoming.tls == NetworkTlsMode::Skip as i32 {
@@ -1957,7 +1948,7 @@ fn operation_declares(
 /// judged against.
 ///
 /// A carry-over field is one the merge never widens: it either retains the
-/// existing value (`protocol`, `tls`, `allowed_transports`, `enforcement`,
+/// existing value (`protocol`, `tls`, `transport`, `enforcement`,
 /// `access`) or ignores the
 /// incoming value entirely (the signing and GraphQL fields). Either way the new
 /// binary receives whatever the endpoint already carried, and the operation
@@ -1987,10 +1978,8 @@ fn adopt_unset_retained_fields(
     if adopted.tls == NetworkTlsMode::Unspecified as i32 {
         adopted.tls = merged.tls;
     }
-    if adopted.allowed_transports.is_empty() {
-        adopted
-            .allowed_transports
-            .clone_from(&merged.allowed_transports);
+    if adopted.transport == NetworkTransport::Unspecified as i32 {
+        adopted.transport = merged.transport;
     }
     if adopted.enforcement == NetworkEnforcementMode::Unspecified as i32 {
         adopted.enforcement = merged.enforcement;
@@ -2773,8 +2762,8 @@ mod tests {
         );
         assert!(!canonical.endpoints[0].provider_credentialed);
         assert_eq!(
-            canonical.endpoints[0].allowed_transports,
-            [NetworkTransport::Tls as i32]
+            canonical.endpoints[0].transport,
+            NetworkTransport::Tls as i32
         );
         assert!(canonical.endpoints[0].advisor_proposed);
         assert!(canonical.endpoints[0].token_grant_owner.is_empty());
@@ -2974,17 +2963,14 @@ mod tests {
         policy
     }
 
-    fn transport_rule(ports: &[u32], transports: &[NetworkTransport]) -> NetworkPolicyRule {
+    fn transport_rule(ports: &[u32], transport: NetworkTransport) -> NetworkPolicyRule {
         rule_with_authorizations(
             "api",
             vec![NetworkEndpoint {
                 ports: ports.to_vec(),
                 protocol: "rest".to_owned(),
                 access: NetworkAccessPreset::Full as i32,
-                allowed_transports: transports
-                    .iter()
-                    .map(|transport| *transport as i32)
-                    .collect(),
+                transport: transport as i32,
                 ..endpoint("api.example.com", ports[0])
             }],
             &["/usr/bin/client"],
@@ -2992,11 +2978,11 @@ mod tests {
     }
 
     #[test]
-    fn merge_keeps_explicit_transport_sets_and_coverage() {
+    fn merge_keeps_explicit_transport_and_coverage() {
+        let unspecified = NetworkTransport::Unspecified;
         let tls = NetworkTransport::Tls;
-        let plaintext = NetworkTransport::Plaintext;
-        let default_tls = policy_with_rule("api", transport_rule(&[443], &[]));
-        let explicit_tls = transport_rule(&[443], &[tls]);
+        let default_tls = policy_with_rule("api", transport_rule(&[443], unspecified));
+        let explicit_tls = transport_rule(&[443], tls);
         assert!(!policy_covers_rule(&default_tls, &explicit_tls));
         let adopted = merge_policy(
             default_tls,
@@ -3005,41 +2991,42 @@ mod tests {
                 rule: explicit_tls.clone(),
             }],
         )
-        .expect("the explicit TLS list preserves the existing port's behavior");
+        .expect("explicit TLS preserves the existing port's behavior");
         assert!(policy_covers_rule(&adopted.policy, &explicit_tls));
 
-        let loaded = policy_with_rule("api", transport_rule(&[8443], &[tls, plaintext]));
-        let reversed = transport_rule(&[8443], &[plaintext, tls]);
-        assert!(policy_covers_rule(&loaded, &reversed));
+        let loaded = policy_with_rule("api", transport_rule(&[8443], tls));
+        let same = transport_rule(&[8443], tls);
+        assert!(policy_covers_rule(&loaded, &same));
         let merged = merge_policy(
             loaded,
             &[PolicyMergeOp::AddRule {
                 rule_name: "api".to_owned(),
-                rule: reversed,
+                rule: same,
             }],
         )
-        .expect("transport list order does not change authorization");
+        .expect("identical explicit transport does not change authorization");
         assert!(!merged.changed);
     }
 
     #[test]
     fn merge_rejects_transport_changes_across_overlapping_ports() {
+        let unspecified = NetworkTransport::Unspecified;
         let tls = NetworkTransport::Tls;
         let plaintext = NetworkTransport::Plaintext;
         for (loaded, incoming, conflict_port) in [
             (
-                transport_rule(&[443], &[tls]),
-                transport_rule(&[443], &[plaintext]),
+                transport_rule(&[443], tls),
+                transport_rule(&[443], plaintext),
                 443,
             ),
             (
-                transport_rule(&[443, 8443], &[]),
-                transport_rule(&[443], &[tls]),
+                transport_rule(&[443, 8443], unspecified),
+                transport_rule(&[443], tls),
                 8443,
             ),
             (
-                transport_rule(&[8443], &[tls, plaintext]),
-                transport_rule(&[443, 8443], &[]),
+                transport_rule(&[8443], plaintext),
+                transport_rule(&[443, 8443], unspecified),
                 443,
             ),
         ] {

@@ -251,14 +251,14 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
-    // NetworkEndpoint adds a repeated enum to both schemas. Legacy endpoint
-    // records decode with an empty list and select the endpoint default.
+    // NetworkEndpoint adds a scalar transport enum to both schemas. Legacy
+    // endpoint records decode as unspecified and select the endpoint default.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "ae9342a1400d16120c814654f55f5048e0eefac9fdfc28afbd58ac6fc77b4301";
+        "f7d47ed04a29f7ce099d8b89460e6a6c2006609b82201876996f5ec499980f9c";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "70b94ef48e2d388afcc609ebc70f934da6d5533bd37a37b436b0d46a3c65bf55";
+        "d28a01f623e82c759d0f8f72114ea6bb75b608a3cd0a7ff659d7a11ce93b6eec";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "97abfec3c823db17b2904317f7da01c6d68a5db35398f788f2d9460ccdd1673a";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -831,14 +831,17 @@ mod tests {
     }
 
     #[test]
-    fn network_endpoint_without_transport_allowlist_decodes_empty() {
-        // Encoded using the descriptor before allowed_transports was added.
+    fn network_endpoint_without_transport_decodes_unspecified() {
+        // Encoded using the descriptor before transport was added.
         let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
         let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice()).unwrap();
         assert_eq!(endpoint.host, "api.example.com");
         assert_eq!(endpoint.port, 443);
         assert_eq!(endpoint.protocol, "rest");
-        assert!(endpoint.allowed_transports.is_empty());
+        assert_eq!(
+            endpoint.transport,
+            openshell_core::proto::NetworkTransport::Unspecified as i32
+        );
         assert_eq!(endpoint.encode_to_vec(), bytes);
     }
 

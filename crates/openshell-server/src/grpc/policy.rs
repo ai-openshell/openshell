@@ -13694,16 +13694,16 @@ mod tests {
 
         let state = test_server_state().await;
         for (port, explicit, requires_support) in [
-            (443, Vec::new(), true),
-            (8443, vec![NetworkTransport::Plaintext as i32], true),
-            (8443, Vec::new(), false),
+            (443, NetworkTransport::Unspecified as i32, true),
+            (8443, NetworkTransport::Plaintext as i32, true),
+            (8443, NetworkTransport::Unspecified as i32, false),
         ] {
             let mut policy = test_policy_with_rule("base", "api.example.com");
             let endpoint = &mut policy.network_policies.get_mut("base").unwrap().endpoints[0];
             endpoint.protocol = "rest".to_string();
             endpoint.access = NetworkAccessPreset::Full as i32;
             endpoint.port = port;
-            endpoint.allowed_transports = explicit;
+            endpoint.transport = explicit;
             state
                 .store
                 .put_message(&test_sandbox("sb-transport", "transport", policy, vec![]))
@@ -13857,7 +13857,7 @@ when {{ context.method == "GET" }};"#
         endpoint.port = 443;
         endpoint.protocol = "rest".to_string();
         endpoint.provider_credentialed = true;
-        endpoint.allowed_transports = vec![NetworkTransport::Tls as i32];
+        endpoint.transport = NetworkTransport::Tls as i32;
 
         let policy = ProtoSandboxPolicy {
             cedar_policy: Some(openshell_core::proto::CedarPolicy {
@@ -13887,7 +13887,7 @@ when {{ context.method == "GET" }};"#
             .endpoints[0];
         endpoint.port = 443;
         endpoint.path = "/v1/**".to_string();
-        endpoint.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+        endpoint.transport = NetworkTransport::Plaintext as i32;
 
         let policy = ProtoSandboxPolicy {
             cedar_policy: Some(openshell_core::proto::CedarPolicy {
