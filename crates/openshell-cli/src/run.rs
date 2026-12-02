@@ -115,7 +115,10 @@ pub use openshell_core::forward::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SandboxUploadPlan {
-    GitFilteredFile(PathBuf),
+    GitFilteredFile {
+        local_path: PathBuf,
+        git_basename: String,
+    },
     GitAware {
         base_dir: PathBuf,
         files: Vec<String>,
@@ -5893,7 +5896,11 @@ fn git_filtered_upload_plan(local_path: &Path, is_file: bool) -> Result<SandboxU
     };
     let (base_dir, files) = git_sync_files_in_repo(&canonical_path, &repo_root, is_file)?;
     if is_file && let Some(name) = files.first() {
-        return Ok(SandboxUploadPlan::GitFilteredFile(base_dir.join(name)));
+        // Git may normalize the basename to a spelling that names a different local file.
+        return Ok(SandboxUploadPlan::GitFilteredFile {
+            local_path: canonical_path,
+            git_basename: name.clone(),
+        });
     }
     Ok(SandboxUploadPlan::GitAware { base_dir, files })
 }
@@ -9247,15 +9254,16 @@ mod tests {
         assert_eq!(files, vec!["config[1].txt"]);
         assert_eq!(
             sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
-            super::SandboxUploadPlan::GitFilteredFile(
-                fs::canonicalize(&source).expect("canonicalize upload path")
-            )
+            super::SandboxUploadPlan::GitFilteredFile {
+                local_path: fs::canonicalize(&source).expect("canonicalize upload path"),
+                git_basename: "config[1].txt".into(),
+            }
         );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn sandbox_upload_plan_preserves_git_precomposed_basename() {
+    fn sandbox_upload_plan_keeps_local_path_with_git_precomposed_basename() {
         let repo = tempfile::tempdir().expect("create repo");
         init_git_repo(repo.path());
         let mut config = Command::new("git");
@@ -9270,11 +9278,14 @@ mod tests {
         );
         let source = repo.path().join("cafe\u{301}.txt");
         fs::write(&source, "selected").expect("write decomposed filename");
-        let base_dir = fs::canonicalize(repo.path()).expect("canonicalize repo path");
+        let local_path = fs::canonicalize(&source).expect("canonicalize upload path");
 
         assert_eq!(
             sandbox_upload_plan(&source, true).expect("plan a Git-filtered file upload"),
-            super::SandboxUploadPlan::GitFilteredFile(base_dir.join("caf\u{e9}.txt"))
+            super::SandboxUploadPlan::GitFilteredFile {
+                local_path,
+                git_basename: "caf\u{e9}.txt".into(),
+            }
         );
     }
 
