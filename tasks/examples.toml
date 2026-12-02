@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+["example:envoy-proxy:image"]
+description = "Package the prebuilt Linux Envoy discovery module"
+run = "examples/envoy-sandbox-proxy/build-image.sh"
