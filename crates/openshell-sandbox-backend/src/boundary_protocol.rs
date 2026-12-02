@@ -162,6 +162,29 @@ impl NativeLinuxSandboxAuditEvidence {
     }
 }
 
+// ---------------------------------------------------------------------------
+// VM-guest claim markers
+// ---------------------------------------------------------------------------
+
+/// Resource-claim key marking a libkrun VM guest generation (emitted by
+/// `openshell-driver-vm`).
+pub const VM_GENERATION_CLAIM: &str = "vm.generation";
+
+/// Resource-claim key naming the `KubeVirt` guest generation (rendered by the
+/// Kubernetes driver's kubevirt runtime).
+pub const KUBEVIRT_GENERATION_CLAIM: &str = "kubevirt.generation";
+
+/// Whether the boundary's resource claims mark it as a VM guest (libkrun or
+/// `KubeVirt`).
+///
+/// VM guests get VM policy-identity semantics: the `run_as_user`/
+/// `run_as_group` policy selectors must be `sandbox` or the resolved guest
+/// uid/gid, not arbitrary account lookups.
+pub fn is_vm_guest(resource_claims: &std::collections::BTreeMap<String, String>) -> bool {
+    resource_claims.contains_key(VM_GENERATION_CLAIM)
+        || resource_claims.contains_key(KUBEVIRT_GENERATION_CLAIM)
+}
+
 /// Ephemeral identity of the supervisor process that owns one sandbox runtime.
 ///
 /// The supervisor generates this value in memory and presents it on every
@@ -2003,5 +2026,154 @@ mod tests {
             decoded.runtime_helper,
             Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp)
         );
+    }
+
+    fn claims(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn is_vm_guest_accepts_a_libkrun_vm_generation_claim() {
+        assert!(is_vm_guest(&claims(&[(VM_GENERATION_CLAIM, "g1")])));
+    }
+
+    #[test]
+    fn is_vm_guest_accepts_a_kubevirt_generation_claim() {
+        assert!(is_vm_guest(&claims(&[(KUBEVIRT_GENERATION_CLAIM, "g1")])));
+    }
+
+    #[test]
+    fn is_vm_guest_rejects_an_unmarked_boundary() {
+        assert!(!is_vm_guest(&claims(&[(
+            "kubernetes.workload_pod_uid",
+            "pod-uid"
+        )])));
+        assert!(!is_vm_guest(&std::collections::BTreeMap::new()));
+    }
+}
+
+/// Whether a runtime descriptor matches the provisioned boundary config.
+///
+/// Compares every identity field: `boundary_id`, `generation`, `session_id`,
+/// `workload_identity`, `resource_claims`, and `provisioning_evidence`. This
+/// is the consistency check the boundary runs at open (via
+/// `isolation_protocol::validate_open`); drivers and tests use the same
+/// function so the comparison cannot drift between implementations.
+pub fn descriptor_matches_config(
+    descriptor: &SandboxRuntimeDescriptor,
+    config: &BoundaryConfig,
+) -> bool {
+    descriptor.boundary_id == config.boundary_id
+        && descriptor.generation == config.generation
+        && descriptor.session_id == config.session_id
+        && descriptor.workload_identity == config.workload_identity
+        && descriptor.resource_claims == config.resource_claims
+        && descriptor.provisioning_evidence == config.provisioning_evidence
+}
+
+#[cfg(test)]
+mod descriptor_config_consistency_tests {
+    use super::*;
+    use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
+    use std::collections::BTreeMap;
+
+    fn descriptor(claims: &BTreeMap<String, String>) -> SandboxRuntimeDescriptor {
+        SandboxRuntimeDescriptor {
+            boundary_id: "sandbox-1".to_string(),
+            generation: "generation-1".to_string(),
+            session_id: SandboxSessionId::new(),
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1000,
+                Vec::new(),
+                "test".to_string(),
+                "test-resource".to_string(),
+            )
+            .unwrap(),
+            transport: SandboxTransport::Unix {
+                socket_path: "/unused".into(),
+            },
+            tls: SandboxTlsClientConfig {
+                server_name: "unused".to_string(),
+                trust_anchor_pem: String::new(),
+            },
+            host_gateway_ip: None,
+            resource_claims: claims.clone(),
+            provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                "generation-1",
+                b"test-evidence",
+            )
+            .unwrap(),
+        }
+    }
+
+    fn config(claims: &BTreeMap<String, String>) -> BoundaryConfig {
+        BoundaryConfig {
+            boundary_id: "sandbox-1".to_string(),
+            generation: "generation-1".to_string(),
+            session_id: SandboxSessionId::new(),
+            session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+            auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+            gateway_id: "gateway-1".to_string(),
+            verification_keys: vec![],
+            listener: BoundaryListener::Unix {
+                socket_path: "/unused".into(),
+                tls: SandboxTlsServerConfig {
+                    certificate_chain_path: "/unused".into(),
+                    private_key_path: "/unused".into(),
+                },
+            },
+            resource_claims: claims.clone(),
+            resource_claim_files: BTreeMap::new(),
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1000,
+                Vec::new(),
+                "test".to_string(),
+                "test-resource".to_string(),
+            )
+            .unwrap(),
+            provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                "generation-1",
+                b"test-evidence",
+            )
+            .unwrap(),
+            child_env: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn matching_descriptor_and_config_pass() {
+        let claims = BTreeMap::from([("test.claim".to_string(), "value".to_string())]);
+        // The session_id must match too; build both from the same descriptor's
+        // session_id.
+        let d = descriptor(&claims);
+        let mut c = config(&claims);
+        c.session_id = d.session_id;
+        assert!(descriptor_matches_config(&d, &c));
+    }
+
+    #[test]
+    fn different_generation_fails() {
+        let claims = BTreeMap::new();
+        let d = descriptor(&claims);
+        let mut c = config(&claims);
+        c.session_id = d.session_id;
+        c.generation = "generation-2".to_string();
+        assert!(!descriptor_matches_config(&d, &c));
+    }
+
+    #[test]
+    fn different_claims_fail() {
+        let d = descriptor(&BTreeMap::new());
+        let mut c = config(&BTreeMap::from([(
+            "extra".to_string(),
+            "claim".to_string(),
+        )]));
+        c.session_id = d.session_id;
+        assert!(!descriptor_matches_config(&d, &c));
     }
 }

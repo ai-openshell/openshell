@@ -1757,6 +1757,44 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # (hot-reloaded on change, e.g. via ConfigMap volume mount).
 # operator_namespace_file      = "/etc/openshell/workspace-namespaces.json"
 
+# Runtime substrate for sandboxes. "pod" (default) provisions
+# `agents.x-k8s.io` Sandbox CRs reconciled into pods by the upstream Agent
+# Sandbox controller. "kubevirt" provisions `kubevirt.io/v1` VirtualMachine
+# objects directly — the KubeVirt controller replaces the Agent Sandbox
+# controller, and each sandbox boots a purpose-built guest image whose init
+# stages the boundary and runs `openshell-sandbox` in capability-free mode.
+# The guest therefore keeps the same in-guest posture as a container
+# sandbox (capability drop, no_new_privs, Landlock, seccomp) behind the
+# per-sandbox egress fence.
+#
+# The kubevirt runtime supports the shared and managed workspace modes and
+# one supervisor topology: a dedicated supervisor Pod per sandbox, which is
+# what an unset supervisor_topology selects. The gateway-shared supervisor
+# is rejected for this runtime, and grpc_endpoint must be reachable from
+# the supervisor Pods. Guest egress is fenced by a per-sandbox
+# NetworkPolicy to that sandbox's supervisor only; no gateway token or
+# endpoint reaches the guest. See `e2e/kubevirt/README.md` in the source
+# tree for the manual acceptance lane, the guest-image build, and known
+# gaps.
+# runtime                      = "kubevirt"
+
+# guest_image is the containerDisk providing the bootable guest filesystem
+# (Alpine + boundary + kernel, built by `e2e/kubevirt/build-guest-image.sh`);
+# it is NOT an arbitrary sandbox OCI image. cpu_cores and memory are the
+# defaults when a sandbox requests no CPU/memory of its own: a sandbox's
+# requests and limits map onto the VM (the effective CPU rounded up to
+# whole vCPUs the guest sees, the effective memory as the guest's RAM,
+# and the requests/limits on the virt-launcher container). GPU requests
+# are rejected — use the pod runtime for GPU workloads.
+# workspace_pvc attaches a per-sandbox PVC at /sandbox (virtio-fs),
+# surviving stop/start.
+# [openshell.drivers.kubernetes.kubevirt]
+# guest_image              = "openshell/sandbox-vm:dev"
+# guest_image_pull_policy  = "IfNotPresent"
+# cpu_cores                = 1
+# memory                   = "1Gi"
+# workspace_pvc            = true
+
 [openshell.drivers.kubernetes.managed_ssh_ingress]
 enabled = true
 gateway_namespace = "openshell"
