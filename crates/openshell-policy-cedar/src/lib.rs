@@ -20,6 +20,7 @@ mod analysis;
 pub mod composition;
 mod error;
 mod limits;
+pub mod revocation;
 mod token_grants;
 
 pub use analysis::{AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, NetworkTransport};
