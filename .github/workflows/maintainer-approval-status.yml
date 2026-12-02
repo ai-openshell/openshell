@@ -1,0 +1,157 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Maintainer Approval Status
+
+on:
+  workflow_run:
+    workflows: [Maintainer Approval]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish maintainer approval status
+    if: github.event.repository.fork == false && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted approval logic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: |
+            MAINTAINERS.md
+            tasks/scripts/check_maintainer_approval.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Resolve trigger
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TRIGGER_EVENT: ${{ github.event.workflow_run.event }}
+          TRIGGER_TITLE: ${{ github.event.workflow_run.display_title }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$TRIGGER_EVENT" == merge_group ]]; then
+            gh api --method POST "repos/$GH_REPO/statuses/$EVENT_HEAD_SHA" \
+              -f state=success -f context='OpenShell / Maintainer Approval' \
+              -f description='Checked before entering the merge queue' -f target_url="$RUN_URL" >/dev/null
+            exit 0
+          fi
+          if [[ "$TRIGGER_EVENT" != pull_request && "$TRIGGER_EVENT" != pull_request_review ]]; then
+            exit 0
+          fi
+          if [[ ! "$TRIGGER_TITLE" =~ ^Maintainer\ Approval\ for\ PR\ \#([0-9]+)$ ]]; then
+            echo 'Unrecognized trigger run name'
+            exit 0
+          fi
+          pr_number="${BASH_REMATCH[1]}"
+          pr_json=$(gh api "repos/$GH_REPO/pulls/$pr_number")
+          if [[ $(jq -r '.state' <<< "$pr_json") != open || $(jq -r '.head.sha' <<< "$pr_json") != "$EVENT_HEAD_SHA" ]]; then
+            echo 'PR is closed or head has changed'
+            exit 0
+          fi
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+      - name: Verify maintainer or Gator approval
+        id: decision
+        continue-on-error: true
+        if: steps.resolve.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
+            | jq 'add // []' > reviews.json
+          pr_json=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER")
+          pr_author=$(jq -er '.user.login' <<< "$pr_json")
+          head_sha=$(jq -er '.head.sha' <<< "$pr_json")
+          if [[ "$head_sha" != "$EVENT_HEAD_SHA" ]]; then
+            echo "PR head changed while checking approval"
+            exit 1
+          fi
+
+          printf '[]\n' > commit-pages.json
+          if jq -e --arg head "$head_sha" \
+            'any(.[]; .state == "APPROVED" and .commit_id == $head and .user.type == "Bot")' \
+            reviews.json >/dev/null; then
+            # GraphQL exposes the signer and can page through the complete PR history.
+            # The GraphQL variables are expanded by gh, not the shell.
+            # shellcheck disable=SC2016
+            if ! gh api graphql --paginate --slurp \
+              -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" \
+              -F number="$PR_NUMBER" -f query='
+                query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      headRefOid
+                      baseRefOid
+                      commits(first: 100, after: $endCursor) {
+                        totalCount
+                        pageInfo { hasNextPage endCursor }
+                        nodes {
+                          commit {
+                            oid
+                            author { user { login } }
+                            committer { user { login databaseId } }
+                            committedViaWeb
+                            signature {
+                              isValid
+                              signer { databaseId }
+                              wasSignedByGitHub
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }' > commit-pages.json; then
+              echo "Could not verify PR commits for Gator approval"
+              printf '[]\n' > commit-pages.json
+            fi
+          fi
+
+          OPENSHELL_PR_AUTHOR="$pr_author" OPENSHELL_PR_HEAD_SHA="$head_sha" \
+            OPENSHELL_PR_COMMIT_PAGES=commit-pages.json \
+            python3 tasks/scripts/check_maintainer_approval.py \
+            --maintainers MAINTAINERS.md \
+            --reviews reviews.json
+      - name: Publish decision
+        if: always() && steps.resolve.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DECISION: ${{ steps.decision.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DECISION" == success ]]; then
+            state=success
+            description='Approved by a maintainer or Gator'
+          else
+            state=failure
+            description='Maintainer or Gator approval required'
+          fi
+          gh api --method POST "repos/$GH_REPO/statuses/$EVENT_HEAD_SHA" \
+            -f state="$state" -f context='OpenShell / Maintainer Approval' \
+            -f description="$description" -f target_url="$RUN_URL" >/dev/null
