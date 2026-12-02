@@ -18,9 +18,6 @@ tests:
             requests:
               cpu: 500m
               memory: 512Mi
-            limits:
-              cpu: "2"
-              memory: 2Gi
 
   - it: budgets the gateway Deployment
     template: templates/deployment.yaml
@@ -32,12 +29,11 @@ tests:
           path: spec.template.spec.containers[0].resources
           value: *gatewayBudget
 
-  - it: preserves gateway overrides and explicit limit removal
+  - it: preserves gateway request overrides without adding limits
     template: templates/statefulset.yaml
     set:
       resources.requests.cpu: 750m
       resources.requests.memory: 1Gi
-      resources.limits: null
     asserts:
       - equal:
           path: spec.template.spec.containers[0].resources.requests

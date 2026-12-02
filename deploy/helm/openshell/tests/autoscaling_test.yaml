@@ -256,7 +256,6 @@ tests:
     set:
       autoscaling.targetMemoryUtilizationPercentage: 70
       resources.requests.memory: null
-      resources.limits.memory: null
     asserts:
       - failedTemplate:
           errorPattern: "autoscaling.targetMemoryUtilizationPercentage requires a positive resources.requests.memory"

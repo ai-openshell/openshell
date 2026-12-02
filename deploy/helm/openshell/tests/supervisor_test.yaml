@@ -383,9 +383,6 @@ tests:
             requests:
               cpu: 250m
               memory: 768Mi
-            limits:
-              cpu: "1"
-              memory: 1.5Gi
         documentIndex: 0
       - contains:
           path: spec.template.spec.containers[0].env

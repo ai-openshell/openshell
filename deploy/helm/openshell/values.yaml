@@ -95,17 +95,16 @@ supervisor:
     # maxMembersPerGateway times maxInstancesPerMember sandboxes, never more
     # than 131072.
     maxMembersPerGateway: 32
-  # -- Resources of each shared supervisor container, initially sized for
-  # 128 sandboxes. Increase these with pool.maxInstancesPerMember and allow
+  # -- Resources of each shared supervisor container. The chart sets requests
+  # sized for 128 sandboxes, so the scheduler and HPA can account for them, and
+  # sets no limits. Increase requests with pool.maxInstancesPerMember and allow
   # for failover. Refer to Size Sandbox Capacity in the High Availability guide.
-  # Set resources to null to omit the budget, or limits to null to omit limits.
+  # Set limits explicitly if your cluster requires them. Set resources to null
+  # to omit the requests.
   resources:
     requests:
       cpu: 250m
       memory: 768Mi
-    limits:
-      cpu: "1"
-      memory: 1.5Gi
   autoscaling:
     # -- Enable memory-based autoscaling of the shared supervisor Deployment.
     # Requires supervisor_topology = "gateway" and the Kubernetes resource
@@ -416,17 +415,16 @@ probes:
     # -- Readiness probe failure threshold before the pod is marked not ready.
     failureThreshold: 3
 
-# -- Gateway container resource requests and limits for an initial deployment.
-# Size for the number of sandboxes, retained logs, traffic, and failover; the
-# pool's logical capacity does not determine a safe resource budget.
-# Set resources to null to omit the budget, or limits to null to omit limits.
+# -- Gateway container resources. The chart sets requests for an initial
+# deployment, so the scheduler and HPA can account for them, and sets no
+# limits. Size requests for the number of sandboxes, retained logs, traffic,
+# and failover; the pool's logical capacity does not determine a safe budget.
+# Set limits explicitly if your cluster requires them. Set resources to null to
+# omit the requests.
 resources:
   requests:
     cpu: 500m
     memory: 512Mi
-  limits:
-    cpu: "2"
-    memory: 2Gi
 
 # -- Node selector for the gateway pod.
 nodeSelector: {}
