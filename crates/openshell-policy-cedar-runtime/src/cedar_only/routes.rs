@@ -11,6 +11,7 @@ use std::sync::Arc;
 use miette::Result;
 use openshell_core::endpoint_path::path_specificity;
 use openshell_core::policy_identity::deterministic_policy_hash;
+use openshell_core::policy_l7::AllowedTransports;
 use openshell_core::proto::{
     NetworkPolicyRule, NetworkTransport, SandboxPolicy as ProtoSandboxPolicy,
 };
@@ -127,6 +128,16 @@ impl LoadedPolicy {
                     .build()
             );
         }
+        let transport_analysis = openshell_policy_cedar_adapter::analyze_engine_provider_transports(
+            &cedar,
+            &policy.provider_credential_rules,
+        );
+        if !transport_analysis.conflicts.is_empty() {
+            return Err(miette::miette!(
+                "provider credential rules have conflicting endpoint transports with Cedar policy: {}",
+                transport_analysis.conflicts.join("; ")
+            ));
+        }
         let mut providers = Vec::new();
         for rule in policy.provider_credential_rules.values() {
             for endpoint in &rule.endpoints {
@@ -227,12 +238,26 @@ impl LoadedPolicy {
         let plan = self.route_plan(host, port);
         let mut configs: Vec<_> = plan.routes.iter().map(|route| plan.build(route)).collect();
         // Cedar derives separate request configs for paths on one connection.
-        // An inspected credentialed path makes TLS the default at its
-        // authority, while explicit transport selections still have to agree.
-        if configs
-            .iter()
-            .any(|config| config.protocol.l7().is_some() && config.is_credentialed())
-        {
+        // Intersect effective transports across inspected routes so a
+        // credentialed or TLS-only path tightens default-Both siblings to TLS
+        // without overriding an explicit plaintext selection.
+        let mut authority_transports: Option<AllowedTransports> = None;
+        let mut disjoint = false;
+        for config in &configs {
+            if let Ok(Some(allowed)) = config.allowed_transports_for_port(port) {
+                match authority_transports {
+                    None => authority_transports = Some(allowed),
+                    Some(previous) => match previous.intersect(allowed) {
+                        Some(narrowed) => authority_transports = Some(narrowed),
+                        None => {
+                            disjoint = true;
+                            break;
+                        }
+                    },
+                }
+            }
+        }
+        if !disjoint && authority_transports == Some(AllowedTransports::Tls) {
             for config in &mut configs {
                 if config.protocol.l7().is_some() && config.allowed_transports.is_empty() {
                     config.allowed_transports.push(NetworkTransport::Tls as i32);
@@ -444,6 +469,11 @@ impl RoutePlan<'_> {
         );
         if let Some(inspection) = inspection {
             apply_inspection(&mut config, inspection);
+            if let Some(provider) = route.provider {
+                config
+                    .allowed_transports
+                    .clone_from(&provider.allowed_transports);
+            }
         }
         // Every inspected protocol binds grant reporting to the policy
         // selected before credential acquisition, as the YAML engine does.
@@ -772,6 +802,8 @@ struct ProviderEndpoint {
     ports: Vec<u16>,
     /// The endpoint's `allowed_ips`, empty for none, or why one is invalid.
     allowed_ips: ProviderRanges,
+    /// Authored `allowed_transports`, applied only when Cedar inspects the route.
+    allowed_transports: Vec<i32>,
     /// The endpoint's credential settings, as the L7 config parser reads
     /// them (see [`provider_config`]).
     config: EndpointConfig,
@@ -800,6 +832,7 @@ impl ProviderEndpoint {
             host: endpoint.host.to_ascii_lowercase(),
             ports: connection_ports(endpoint),
             allowed_ips: parse_provider_allowed_ips(&endpoint.allowed_ips),
+            allowed_transports: endpoint.allowed_transports.clone(),
             config: provider_config(endpoint),
         }
     }
@@ -995,7 +1028,6 @@ fn provider_config(endpoint: &openshell_core::proto::NetworkEndpoint) -> Endpoin
             .collect(),
         path: endpoint.path.clone(),
         tls: TlsSetting::from_proto(endpoint.tls),
-        allowed_transports: endpoint.allowed_transports.clone(),
         has_credential_binding: endpoint.credential_binding.is_some(),
         allow_encoded_slash: endpoint.allow_encoded_slash,
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,

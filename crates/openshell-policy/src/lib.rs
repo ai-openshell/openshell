@@ -13,7 +13,10 @@
 mod cedar;
 
 #[cfg(feature = "experimental")]
-pub use openshell_policy_cedar_adapter::http_endpoint_selectors as cedar_http_endpoint_selectors;
+pub use openshell_policy_cedar_adapter::{
+    CedarTransportAnalysis, analyze_provider_transports as cedar_analyze_provider_transports,
+    http_endpoint_selectors as cedar_http_endpoint_selectors,
+};
 
 mod compose;
 pub mod endpoint_status;

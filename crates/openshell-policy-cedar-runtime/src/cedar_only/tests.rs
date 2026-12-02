@@ -1871,6 +1871,118 @@ fn credentialed_cedar_path_sets_tls_default_for_its_authority() {
 }
 
 #[test]
+fn uninspected_cedar_provider_route_drops_explicit_allowed_transports() {
+    use openshell_core::proto::NetworkTransport;
+
+    let mut unrelated = credentialed_endpoint();
+    unrelated.path = "/elsewhere/**".to_string();
+    unrelated.allowed_transports = vec![NetworkTransport::Tls as i32];
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(PATHS_POLICY, vec![unrelated]))
+        .expect("policy loads");
+    let configs = engine
+        .credential_guards("api.example.com", 443)
+        .expect("configs build");
+
+    let uninspected = configs
+        .iter()
+        .find(|config| config.path == "/elsewhere/**")
+        .expect("uninspected provider config");
+    assert!(uninspected.allowed_transports.is_empty());
+    assert_eq!(uninspected.allowed_transports_for_port(443), Ok(None));
+
+    // Also verify a host:port permitted only at L4 (no HttpRequest policy).
+    let l4_cedar = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:8443");
+"#;
+    let mut l4_provider = credentialed_endpoint();
+    l4_provider.port = 8443;
+    l4_provider.allowed_transports = vec![NetworkTransport::Tls as i32];
+    let l4_engine = CedarOnlyEngine::from_proto(&provider_policy(l4_cedar, vec![l4_provider]))
+        .expect("L4 policy loads");
+    let l4_configs = l4_engine
+        .credential_guards("api.example.com", 8443)
+        .expect("L4 configs build");
+    assert_eq!(l4_configs.len(), 1);
+    assert!(l4_configs[0].allowed_transports.is_empty());
+    assert_eq!(l4_configs[0].allowed_transports_for_port(8443), Ok(None));
+}
+
+#[test]
+fn provider_plaintext_conflicting_with_cedar_443_default_fails_at_load_time() {
+    use openshell_core::proto::NetworkTransport;
+
+    // Provider only covers /ws on 443 with plaintext, while Cedar also inspects
+    // /graphql on 443 (default TLS) -> disjoint at load time.
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 443;
+    provider.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+    let error = CedarOnlyEngine::from_proto(&provider_policy(PATHS_POLICY, vec![provider]))
+        .expect_err("disjoint provider plaintext vs Cedar 443 default must fail at load time");
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting endpoint transports"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn provider_plaintext_covering_entire_cedar_443_route_loads_cleanly() {
+    use openshell_core::policy_l7::AllowedTransports;
+    use openshell_core::proto::NetworkTransport;
+
+    let cedar = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" };
+"#;
+    let mut provider = credentialed_endpoint();
+    provider.path.clear();
+    provider.port = 443;
+    provider.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(cedar, vec![provider]))
+        .expect("full-coverage plaintext provider loads cleanly");
+    let configs = engine
+        .credential_guards("api.example.com", 443)
+        .expect("configs build");
+    assert_eq!(configs.len(), 1);
+    assert_eq!(
+        configs[0].allowed_transports_for_port(443),
+        Ok(Some(AllowedTransports::Plaintext))
+    );
+}
+
+#[test]
+fn credentialed_provider_plaintext_on_8443_does_not_stamp_tls_on_cedar_siblings() {
+    use openshell_core::policy_l7::AllowedTransports;
+    use openshell_core::proto::NetworkTransport;
+
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 8443;
+    provider.allowed_transports = vec![NetworkTransport::Plaintext as i32];
+    let cedar = PATHS_POLICY.replace(":443", ":8443");
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(&cedar, vec![provider]))
+        .expect("plaintext credentialed provider on 8443 loads cleanly");
+    let configs = engine
+        .credential_guards("api.example.com", 8443)
+        .expect("configs build");
+    let effective = configs.iter().try_fold(None, |acc, config| {
+        let next = config.allowed_transports_for_port(8443).unwrap();
+        match (acc, next) {
+            (None, value) => Ok(value),
+            (value, None) => Ok(value),
+            (Some(a), Some(b)) => a.intersect(b).map(Some).ok_or(()),
+        }
+    });
+    assert_eq!(effective, Ok(Some(AllowedTransports::Plaintext)));
+}
+
+#[test]
 fn provider_endpoints_take_the_inspection_of_their_path() {
     let mut ws = credentialed_endpoint();
     ws.path = "/ws".to_string();
