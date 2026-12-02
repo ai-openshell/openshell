@@ -7,7 +7,8 @@
 # deletions and renames out of a path pass. Edit this file as moves are decided.
 
 # The desktop compute drivers move to ai-openshell/desktop with their history.
-# Keep this list equal to what that repository imports.
+# Keep this list equal to what that repository imports. These paths are
+# identical at v0.1.11 and on main, which is the import reference.
 # Add tests/suites/drivers/podman once it is imported (#6041).
 [[freeze]]
 name = "desktop-drivers"
