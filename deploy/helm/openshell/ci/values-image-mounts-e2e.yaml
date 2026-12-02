@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# E2E-only approvals for the pinned Alpine 3.22 fixture and an unavailable
+# digest used to exercise image-pull failure. The caller cannot supply driver
+# configuration in this lane.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    allow_driver_config: false
+  openshell.drivers.kubernetes.resource_admission:
+    enabled: true
+    image_mounts:
+      - workspace: default
+        registry: mirror.gcr.io
+        repository: library/alpine
+        digest: sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8
+      - workspace: default
+        registry: registry.k8s.io
+        repository: pause
+        digest: sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+  openshell.gateway:
+    enable_sandbox_updates: true

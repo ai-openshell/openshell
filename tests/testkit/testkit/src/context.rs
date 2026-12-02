@@ -615,6 +615,7 @@ fn grpc_create_request(
     let SandboxSpec {
         name,
         image,
+        image_mounts,
         labels,
         environment,
         providers,
@@ -630,13 +631,19 @@ fn grpc_create_request(
         workspace_scope,
         spec: Some(proto::SandboxSpec {
             environment,
-            template: (image.is_some() || driver_config.is_some()).then(|| {
-                proto::SandboxTemplate {
+            template: (image.is_some() || !image_mounts.is_empty() || driver_config.is_some())
+                .then(|| proto::SandboxTemplate {
                     image: image.unwrap_or_default(),
+                    image_mounts: image_mounts
+                        .into_iter()
+                        .map(|mount| proto::datamodel::v1::ImageMount {
+                            image: mount.image,
+                            target: mount.target,
+                        })
+                        .collect(),
                     driver_config,
                     ..proto::SandboxTemplate::default()
-                }
-            }),
+                }),
             providers,
             command,
             tty,

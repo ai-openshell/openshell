@@ -109,6 +109,11 @@ run_e2e() {
       -p openshell-test-feature-kubernetes-updates -- --nocapture
     return
   fi
+  if [ "${OPENSHELL_E2E_KUBE_TEST:-}" = "kubernetes_image_mounts" ]; then
+    cargo test --locked --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
+      -p openshell-test-feature-image-mounts -- --nocapture
+    return
+  fi
   run_conformance
   if [ "${E2E_FEATURES}" = "e2e-conformance-only" ]; then
     echo "::notice::Skipping Rust e2e tests (e2e-conformance-only)"

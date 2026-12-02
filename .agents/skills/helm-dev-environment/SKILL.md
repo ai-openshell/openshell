@@ -508,6 +508,18 @@ credential-publication repair and deletion. Follow
 an existing endpoint. On Docker Desktop without host networking, select the
 documented bridge override rather than changing engine settings.
 
+For Kubernetes OCI image mounts, run
+`mise run e2e:kubernetes:image-mounts`. The task applies
+`deploy/helm/openshell/ci/values-image-mounts-e2e.yaml`, disables caller driver
+configuration, and approves the pinned Alpine 3.22 fixture plus one isolated
+`registry.k8s.io/pause` digest used to verify missing-image pull failures. The
+suite reads the rendered gateway TOML from the deployed ConfigMap before it
+creates sandboxes, then checks the advertised capability, CLI, Rust SDK, saved
+templates, admission boundaries, stop/start and primary-image replacement, and
+the mounted filesystem's read-only behavior. It runs in both Agent Sandbox
+API-version lanes; the cluster's Kubernetes/runtime support for image volumes
+must be enabled.
+
 Image updates default to disabled outside test fixtures. The e2e wrapper opts
 in only for a fresh gateway fixture that it owns; set
 `OPENSHELL_E2E_KUBE_IMAGE_UPDATES=0` to prevent that opt-in. Do not propagate

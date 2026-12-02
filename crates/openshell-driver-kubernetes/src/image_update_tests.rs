@@ -342,6 +342,25 @@ async fn image_update_capability_is_optional() {
 }
 
 #[tokio::test]
+async fn image_mount_capability_is_supported_and_optional() {
+    let (driver, _) = fixture(SANDBOX_VERSION_V1BETA1, false);
+    let metadata = driver.capabilities().unwrap().extension.unwrap();
+    let capability = openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS;
+    assert!(
+        metadata
+            .supported_capabilities
+            .iter()
+            .any(|value| value == capability)
+    );
+    assert!(
+        !metadata
+            .required_capabilities
+            .iter()
+            .any(|value| value == capability)
+    );
+}
+
+#[tokio::test]
 async fn image_update_preserves_resource_storage_and_operator_bootstrap_annotations() {
     for version in [SANDBOX_VERSION_V1BETA1, SANDBOX_VERSION_V1ALPHA1] {
         for operator in [false, true] {
