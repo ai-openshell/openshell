@@ -56,6 +56,9 @@ struct Args {
     #[arg(long, hide = true)]
     vm_exec: Option<String>,
 
+    #[arg(long = "vm-arg", hide = true)]
+    vm_arg: Vec<String>,
+
     #[arg(long, hide = true, default_value = "/")]
     vm_workdir: String,
 
@@ -511,7 +514,7 @@ fn build_vm_launch_config(args: &Args) -> std::result::Result<VmLaunchConfig, St
         vcpus: args.vm_vcpus,
         mem_mib: args.vm_mem_mib,
         exec_path,
-        args: Vec::new(),
+        args: args.vm_arg.clone(),
         env: args.vm_env.clone(),
         workdir: args.vm_workdir.clone(),
         log_level: args.vm_krun_log_level,

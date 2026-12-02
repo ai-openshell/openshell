@@ -43,6 +43,7 @@ const CAPABILITY_PROBE_LAUNCH_SUBCOMMAND: &str = "capability-probe-launch";
 const CAPABILITY_SOCKET_CHILD_SUBCOMMAND: &str = "capability-socket-child";
 const CAPABILITY_LANDLOCK_CHILD_SUBCOMMAND: &str = "capability-landlock-child";
 const CAPABILITY_FREE_LAUNCH_SUBCOMMAND: &str = "launch-capability-free";
+const VM_INIT_SUBCOMMAND: &str = "vm-init";
 #[cfg(target_os = "linux")]
 const PROBE_DENIED_TCP_PEER: &str = "203.0.113.1:9";
 #[cfg(target_os = "linux")]
@@ -1847,6 +1848,16 @@ fn run_privileged_boundary(
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn run_vm_init() -> Result<()> {
+    openshell_sandbox::vm_init::run_vm_init()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_vm_init() -> Result<()> {
+    Err(miette::miette!("openshell-sandbox vm-init requires Linux"))
+}
+
 fn run_privileged_role(role: &str, args: &[String]) -> Option<Result<()>> {
     #[cfg(target_os = "linux")]
     {
@@ -1922,6 +1933,9 @@ fn main() -> Result<()> {
     }
     if raw_args.get(1).map(String::as_str) == Some(CAPABILITY_FREE_LAUNCH_SUBCOMMAND) {
         return launch_capability_free(&raw_args[2..]);
+    }
+    if raw_args.get(1).map(String::as_str) == Some(VM_INIT_SUBCOMMAND) {
+        return run_vm_init();
     }
     if let Some(role) = raw_args.get(1)
         && let Some(result) = run_privileged_role(role, &raw_args[2..])

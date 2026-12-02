@@ -22,9 +22,9 @@ use crate::rootfs::{
     clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
     ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
     prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
-    sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
-    validate_host_supervisor, write_rootfs_image_file,
+    sandbox_guest_init_arg, sandbox_guest_init_path, sandbox_guest_runtime_identity,
+    sandbox_guest_user_ids_from_image, sandbox_guest_user_ids_from_overlay_image,
+    set_rootfs_image_file_mode, validate_host_supervisor, write_rootfs_image_file,
 };
 use crate::runtime::VmBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -262,7 +262,7 @@ const IMAGE_REFERENCE_FILE: &str = "image-reference";
 const IMAGE_PREP_INIT_MODE: &str = "image-prep";
 const IMAGE_PREP_CONSOLE_LOG: &str = "image-prep-console.log";
 /// Directory the guest image-prep init writes at the root of the prepared disk
-/// once preparation succeeds (`image_root` in `openshell-vm-sandbox-init.sh`).
+/// once preparation succeeds (`image_root` in `openshell-sandbox vm-init`).
 pub(crate) const PREPARED_IMAGE_ROOTFS_DIR: &str = "/image-rootfs";
 static IMAGE_CACHE_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 static OWNER_STATE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2171,6 +2171,7 @@ impl VmDriver {
             command.arg("--vm-image-disk").arg(image_disk);
         }
         command.arg("--vm-exec").arg(sandbox_guest_init_path());
+        command.arg("--vm-arg").arg(sandbox_guest_init_arg());
         command.arg("--vm-workdir").arg("/");
         command.arg("--vm-console-output").arg(&console_output);
         command.arg("--vm-vcpus").arg(plan.vcpus.to_string());
@@ -4660,6 +4661,7 @@ impl VmDriver {
         command.arg("--vm-root-disk").arg(bootstrap_root_disk);
         command.arg("--vm-overlay-disk").arg(prep_disk);
         command.arg("--vm-exec").arg(sandbox_guest_init_path());
+        command.arg("--vm-arg").arg(sandbox_guest_init_arg());
         command.arg("--vm-workdir").arg("/");
         command.arg("--vm-console-output").arg(&console_output);
         command.arg("--vm-vcpus").arg(self.config.vcpus.to_string());
@@ -15025,65 +15027,6 @@ while :; do sleep 0.05; done"#,
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-    }
-
-    /// Runs `prepare_virtiofs_target` from the guest init script against a
-    /// host directory standing in for the guest root.
-    #[cfg(unix)]
-    fn run_prepare_virtiofs_target(root: &Path, target: &str) -> std::process::Output {
-        let script = include_str!("../scripts/openshell-vm-sandbox-init.sh");
-        let start = script
-            .find("prepare_virtiofs_target() {")
-            .expect("init script defines prepare_virtiofs_target");
-        let end = start + script[start..].find("\n}\n").expect("function end") + 3;
-        let program = format!(
-            "set -euo pipefail\nts() {{ echo \"$@\"; }}\n{}\nprepare_virtiofs_target \"$1\" \"$(id -u):$(id -g)\"\n",
-            &script[start..end]
-        );
-        std::process::Command::new("bash")
-            .args(["-c", &program, "test", target])
-            .env("ROOT_PREFIX", root)
-            .output()
-            .unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn vm_init_prepare_virtiofs_target_creates_missing_directories() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("sandbox")).unwrap();
-        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/a/b");
-        assert!(output.status.success(), "{output:?}");
-        let expected = root.path().join("sandbox/a/b");
-        assert!(expected.is_dir());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            expected.display().to_string()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn vm_init_prepare_virtiofs_target_refuses_symlinks() {
-        let root = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("sandbox")).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("sandbox/link")).unwrap();
-        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/link/x");
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("traverses symlink"));
-        assert!(!elsewhere.path().join("x").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn vm_init_prepare_virtiofs_target_refuses_non_directory() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("sandbox")).unwrap();
-        fs::write(root.path().join("sandbox/file"), b"").unwrap();
-        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/file/x");
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("is not a directory"));
     }
 
     fn mounts_driver_config(source: &str, target: &str) -> Struct {

@@ -23,8 +23,9 @@ const ROOTFS_VARIANT_MARKER: &str = ".openshell-rootfs-variant";
 /// Leading bytes of a gzip stream, used to recognize `.tar.gz`/`.tgz` input
 /// without trusting the file name.
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-const SANDBOX_GUEST_INIT_PATH: &str = "/srv/openshell-vm-sandbox-init.sh";
 const SANDBOX_SUPERVISOR_PATH: &str = openshell_core::driver_utils::SUPERVISOR_CONTAINER_BINARY;
+const SANDBOX_GUEST_INIT_PATH: &str = SANDBOX_SUPERVISOR_PATH;
+const SANDBOX_GUEST_INIT_ARG: &str = "vm-init";
 const SANDBOX_UMOCI_PATH: &str = openshell_core::container_paths::VM_UMOCI_PATH;
 const SANDBOX_VM_INIT_PATH: &str = "/opt/openshell/bin/openshell-vm-init";
 const ROOTFS_IMAGE_MIN_SIZE_BYTES: u64 = 512 * 1024 * 1024;
@@ -36,6 +37,10 @@ pub const fn sandbox_guest_init_path() -> &'static str {
     SANDBOX_GUEST_INIT_PATH
 }
 
+pub const fn sandbox_guest_init_arg() -> &'static str {
+    SANDBOX_GUEST_INIT_ARG
+}
+
 /// Identity of every embedded artifact materialized into a bootstrap rootfs.
 ///
 /// Including this in the image-cache key makes local, uncommitted guest-sandbox
@@ -45,7 +50,6 @@ pub fn sandbox_guest_runtime_identity() -> String {
     hasher.update(SANDBOX);
     hasher.update(VM_INIT);
     hasher.update(UMOCI);
-    hasher.update(include_bytes!("../scripts/openshell-vm-sandbox-init.sh"));
     format!("{:x}", hasher.finalize())
 }
 
@@ -550,23 +554,6 @@ fn prepare_sandbox_rootfs(
         remove_rootfs_path(rootfs, relative)?;
     }
 
-    let init_path = rootfs.join("srv/openshell-vm-sandbox-init.sh");
-    if let Some(parent) = init_path.parent() {
-        create_guest_dir_all(parent)?;
-    }
-    fs::write(
-        &init_path,
-        include_str!("../scripts/openshell-vm-sandbox-init.sh"),
-    )
-    .map_err(|e| format!("write {}: {e}", init_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod {}: {e}", init_path.display()))?;
-    }
-
     ensure_supervisor_binary(rootfs)?;
     ensure_vm_init_binary(rootfs)?;
     ensure_umoci_binary(rootfs)?;
@@ -586,22 +573,9 @@ fn prepare_sandbox_rootfs(
 }
 
 pub fn validate_sandbox_rootfs(rootfs: &Path) -> Result<(), String> {
-    require_rootfs_path(rootfs, SANDBOX_GUEST_INIT_PATH)?;
     require_rootfs_path(rootfs, SANDBOX_SUPERVISOR_PATH)?;
     require_rootfs_path(rootfs, SANDBOX_VM_INIT_PATH)?;
     require_rootfs_path(rootfs, SANDBOX_UMOCI_PATH)?;
-    require_any_rootfs_path(rootfs, &["/bin/bash"])?;
-    require_any_rootfs_path(rootfs, &["/bin/mount", "/usr/bin/mount"])?;
-    require_any_rootfs_path(
-        rootfs,
-        &[
-            "/usr/sbin/chroot",
-            "/usr/bin/chroot",
-            "/sbin/chroot",
-            "/bin/chroot",
-        ],
-    )?;
-    require_any_rootfs_path(rootfs, &["/bin/sed", "/usr/bin/sed"])?;
     Ok(())
 }
 
@@ -1213,20 +1187,6 @@ fn require_rootfs_path(rootfs: &Path, relative: &str) -> Result<(), String> {
     }
 }
 
-fn require_any_rootfs_path(rootfs: &Path, candidates: &[&str]) -> Result<(), String> {
-    if candidates
-        .iter()
-        .any(|candidate| rootfs.join(candidate.trim_start_matches('/')).exists())
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "prepared rootfs is missing one of: {}",
-            candidates.join(", ")
-        ))
-    }
-}
-
 fn remove_rootfs_path(rootfs: &Path, relative: &str) -> Result<(), String> {
     let path = rootfs.join(relative);
     if !path.exists() {
@@ -1303,33 +1263,9 @@ mod tests {
         prepare_sandbox_rootfs(&rootfs, Some(uid), Some(uid)).expect("prepare sandbox rootfs");
         validate_sandbox_rootfs(&rootfs).expect("validate sandbox rootfs");
 
-        assert!(rootfs.join("srv/openshell-vm-sandbox-init.sh").is_file());
+        assert!(rootfs.join("opt/openshell/bin/openshell-sandbox").is_file());
         assert!(rootfs.join("opt/openshell/bin/umoci").is_file());
         assert!(rootfs.join("opt/openshell/bin/openshell-vm-init").is_file());
-        let init_script = fs::read_to_string(rootfs.join("srv/openshell-vm-sandbox-init.sh"))
-            .expect("read guest init");
-        assert!(
-            init_script.contains(
-                "launch-capability-free \"$_sandbox_uid\" \"$_sandbox_gid\" \"$_sandbox_bootstrap_guest\""
-            )
-        );
-        assert!(init_script.contains("OPENSHELL_VM_SANDBOX_BOOTSTRAP"));
-        // The shell script is embedded verbatim in the guest rootfs, so these
-        // assertions pin its launch contract at the packaging boundary.
-        assert!(init_script.contains("exec \"$chroot_bin\" /newroot \"$supervisor\" \"$@\""));
-        assert!(!init_script.contains("--library-path"));
-        assert!(!init_script.contains("\"$loader\""));
-        assert!(!init_script.contains("ld-linux"));
-        assert!(init_script.contains("    reconcile_sandbox_account\n    setup_sandbox_workdir"));
-        assert!(
-            init_script
-                .contains("chown \"${_sandbox_uid}:${_sandbox_gid}\" \"$_sandbox_state_dir\"")
-        );
-        assert!(init_script.contains("chmod 0700 \"$_sandbox_state_dir\""));
-        assert!(!init_script.contains("--backend-name=in-pod"));
-        assert!(!init_script.contains("@ISOLATION_INTERFACE_VERSION@"));
-        assert!(!init_script.contains("8.8.8.8"));
-        assert!(!init_script.contains("VM_NET_"));
         assert!(rootfs.join("sandbox").is_dir());
         assert!(rootfs.join("image-cache").is_dir());
         assert!(rootfs.join("lower").is_dir());
@@ -1355,103 +1291,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Runs the shipped guest init's `configure_hosts` against `root`.
-    ///
-    /// The function is cut out of the real script so the test exercises the
-    /// shell that boots the guest rather than a Rust reimplementation of it.
-    fn run_guest_configure_hosts(root: &Path) -> std::process::Output {
-        let script = include_str!("../scripts/openshell-vm-sandbox-init.sh");
-        let start = script
-            .find("configure_hosts() {\n")
-            .expect("guest init defines configure_hosts");
-        let tail = &script[start..];
-        let end = tail
-            .find("\n}\n")
-            .expect("configure_hosts closes at column zero")
-            + "\n}\n".len();
-        let program = format!(
-            "set -euo pipefail\n\
-             ts() {{ :; }}\n\
-             root_path() {{ printf '%s%s\\n' \"${{ROOT_PREFIX:-}}\" \"$1\"; }}\n\
-             {}\n\
-             configure_hosts\n",
-            &tail[..end]
-        );
-        Command::new("bash")
-            .arg("-c")
-            .arg(program)
-            .env("ROOT_PREFIX", root)
-            .output()
-            .expect("run configure_hosts")
-    }
-
-    #[test]
-    fn guest_init_populates_missing_or_empty_hosts_and_keeps_image_hosts() {
-        let dir = unique_temp_dir();
-        let etc = dir.join("etc");
-        fs::create_dir_all(&etc).expect("create etc");
-        let hosts = etc.join("hosts");
-        let loopback = "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n";
-
-        // An image that ships no hosts file at all.
-        let output = run_guest_configure_hosts(&dir);
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&hosts).expect("read hosts"), loopback);
-
-        // The usual OCI placeholder: present but empty.
-        fs::write(&hosts, "").expect("write empty hosts");
-        let output = run_guest_configure_hosts(&dir);
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&hosts).expect("read hosts"), loopback);
-
-        // A hosts file authored by the image is not rewritten.
-        let authored = "10.1.2.3 build-host\n";
-        fs::write(&hosts, authored).expect("write authored hosts");
-        let output = run_guest_configure_hosts(&dir);
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&hosts).expect("read hosts"), authored);
-
-        // An image-authored symlink is left alone, and an absolute target
-        // outside the workload root is never written through.
-        let outside = dir.join("outside-hosts");
-        fs::write(&outside, "").expect("write outside hosts");
-        fs::remove_file(&hosts).expect("remove hosts");
-        std::os::unix::fs::symlink(&outside, &hosts).expect("link hosts");
-        let output = run_guest_configure_hosts(&dir);
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&outside).expect("read outside"), "");
-        assert!(
-            fs::symlink_metadata(&hosts)
-                .expect("stat hosts")
-                .file_type()
-                .is_symlink()
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn guest_init_boot_path_configures_hosts_after_the_account_and_before_networking() {
-        // The step only helps if the boot function itself calls it, so look at
-        // the lines of `run_post_overlay_setup` rather than anywhere in the file.
-        let script = include_str!("../scripts/openshell-vm-sandbox-init.sh");
-        let start = script
-            .find("run_post_overlay_setup() {\n")
-            .expect("guest init defines run_post_overlay_setup");
-        let boot = &script[start..];
-        let network = boot
-            .find("openshell-vm-init prepare-network")
-            .expect("boot function brings up the loopback interface");
-        let lines: Vec<&str> = boot[..network].lines().map(str::trim).collect();
-        let position = |call: &str| lines.iter().position(|line| *line == call);
-        let account = position("reconcile_sandbox_account").expect("account reconciled");
-        let hosts = position("configure_hosts").expect("boot function calls configure_hosts");
-        assert!(
-            account < hosts,
-            "hosts are written after the root is set up"
-        );
     }
 
     #[cfg(unix)]
@@ -1482,19 +1321,6 @@ mod tests {
             assert_eq!(mode.mode() & 0o777, 0o755, "{path}");
         }
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn guest_init_normalizes_the_overlay_root_before_mounting_it() {
-        // Overlayfs takes the root's owner and mode from upper, which the host
-        // creates under the gateway's umask. A private umask would make / 0700
-        // and unreadable to the sandbox user.
-        let script = include_str!("../scripts/openshell-vm-sandbox-init.sh");
-        let position = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        let chown = position("chown 0:0 /overlay/upper");
-        let chmod = position("chmod 0755 /overlay/upper");
-        let mount = position("mount -t overlay overlay");
-        assert!(chown < mount && chmod < mount);
     }
 
     #[test]

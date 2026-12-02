@@ -271,6 +271,10 @@ fn build_kernel_cmdline(config: &VmLaunchConfig) -> String {
     if config.gpu_bdf.is_some() {
         parts.push("firmware_class.path=/lib/firmware".to_string());
     }
+    if !config.args.is_empty() {
+        parts.push("--".to_string());
+        parts.extend(config.args.iter().cloned());
+    }
 
     parts.join(" ")
 }
@@ -811,8 +815,8 @@ mod tests {
             kernel_image: None,
             vcpus: 2,
             mem_mib: 2048,
-            exec_path: "/srv/openshell-vm-sandbox-init.sh".to_string(),
-            args: Vec::new(),
+            exec_path: "/opt/openshell/bin/openshell-sandbox".to_string(),
+            args: vec!["vm-init".to_string()],
             env: vec!["OPENSHELL_ENDPOINT=http://10.0.128.1:8080".to_string()],
             workdir: "/".to_string(),
             log_level: 0,
@@ -881,6 +885,8 @@ mod tests {
         assert!(cmdline.contains(" ro"));
         assert!(!cmdline.contains("ip="));
         assert!(cmdline.contains("firmware_class.path=/lib/firmware"));
+        assert!(cmdline.contains("init=/opt/openshell/bin/openshell-sandbox"));
+        assert!(cmdline.ends_with(" -- vm-init"));
         assert!(!cmdline.contains("VM_NET_IP="));
         assert!(!cmdline.contains("VM_NET_GW="));
         assert!(!cmdline.contains("VM_NET_DNS="));
