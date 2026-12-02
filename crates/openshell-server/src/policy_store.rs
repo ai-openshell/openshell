@@ -135,6 +135,20 @@ pub fn project_policy_revision_onto_sandbox(
     Ok((sandbox, changed))
 }
 
+/// Encode a sandbox produced by [`project_policy_revision_onto_sandbox`],
+/// keeping the stored `spec.policy` bytes when the projection left the policy
+/// this build understands unchanged (RFC 0027).
+pub fn encode_projected_sandbox(
+    stored_payload: &[u8],
+    sandbox: &Sandbox,
+) -> PersistenceResult<Vec<u8>> {
+    let stored = crate::persistence::migrate_legacy_time_fields("sandbox", stored_payload)?;
+    Ok(
+        crate::wire_validation::sandbox_policy::encode_preserving_spec_policy(&stored, sandbox)
+            .unwrap_or_else(|_| sandbox.encode_to_vec()),
+    )
+}
+
 pub trait PolicyStoreExt {
     /// Insert version-one policy history when the sandbox still has no policy
     /// revisions. Existing history and apply status are left untouched.
@@ -559,15 +573,15 @@ pub fn policy_record_from_parts(
     payload: &[u8],
     created_at_ms: i64,
 ) -> PersistenceResult<PolicyRecord> {
-    let raw_wrapper = RawPolicyRevisionPayload::decode(payload)
-        .map_err(|e| PersistenceError::Decode(format!("decode raw policy wrapper failed: {e}")))?;
     let wrapper = PolicyRevisionPayload::decode(payload)
         .map_err(|e| PersistenceError::Decode(format!("decode policy wrapper failed: {e}")))?;
     wrapper
         .policy
         .ok_or_else(|| PersistenceError::Decode("policy wrapper missing policy".to_string()))?;
-    let policy_payload = raw_wrapper
-        .policy
+    // Merge every `policy` occurrence in wire order, as protobuf does, so the
+    // scan before use sees restrictions in each one (RFC 0027).
+    let policy_payload = crate::wire_validation::merged_embedded(payload, 1)
+        .map_err(|e| PersistenceError::Decode(format!("decode policy wrapper failed: {e}")))?
         .ok_or_else(|| PersistenceError::Decode("policy wrapper missing policy".to_string()))?;
     Ok(PolicyRecord {
         id,
@@ -676,6 +690,15 @@ pub fn draft_chunk_record_from_parts(
     created_at_ms: i64,
     updated_at_ms: i64,
 ) -> PersistenceResult<DraftChunkRecord> {
+    // Scan policy fields before prost drops unknown restrictions and the
+    // proposed rule is re-encoded (RFC 0027).
+    // A partial scan never passes, even where prost would decode the bytes.
+    if let Err(rejection) = crate::wire_validation::stored::scan_draft_chunk_payload(payload) {
+        crate::wire_validation::stored::StoredPolicySource::Draft.count();
+        return Err(PersistenceError::UnknownFields(format!(
+            "draft chunk {id}: {rejection}"
+        )));
+    }
     let wrapper = DraftChunkPayload::decode(payload)
         .map_err(|e| PersistenceError::Decode(format!("decode draft chunk wrapper failed: {e}")))?;
     let proposed_rule = wrapper
@@ -718,6 +741,95 @@ mod tests {
         ConfigurationAdmissionState as Admission, SandboxConfigurationAdmission, SandboxSpec,
         SandboxStatus,
     };
+
+    #[test]
+    fn policy_revision_merges_every_policy_occurrence() {
+        use crate::storage_proto::PolicyRevisionPayload;
+
+        // An earlier occurrence carries a restriction this build does not
+        // know; the last occurrence is clean.
+        let mut newer = ProtoSandboxPolicy::default().encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        let mut payload = Vec::new();
+        prost::encoding::bytes::encode(1, &newer, &mut payload);
+        let mut tail = PolicyRevisionPayload {
+            policy: Some(ProtoSandboxPolicy {
+                version: 1,
+                ..Default::default()
+            }),
+            hash: "hash".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        payload.append(&mut tail);
+
+        let record = policy_record_from_parts(
+            "revision".into(),
+            "sandbox".into(),
+            1,
+            "loaded".into(),
+            &payload,
+            1,
+        )
+        .unwrap();
+        let status = crate::wire_validation::stored::require_known_stored_policy(
+            &record.policy_payload,
+            crate::wire_validation::stored::StoredPolicySource::History,
+        )
+        .unwrap_err();
+        assert!(crate::wire_validation::stored::is_incompatible(&status));
+    }
+
+    #[test]
+    fn draft_chunks_with_unknown_policy_fields_fail_to_decode() {
+        use crate::storage_proto::DraftChunkPayload;
+
+        let payload = DraftChunkPayload {
+            rule_name: "github".to_string(),
+            proposed_rule: Some(NetworkPolicyRule {
+                name: "github".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let parts = |payload: &[u8]| {
+            draft_chunk_record_from_parts(
+                "chunk".to_string(),
+                "sandbox".to_string(),
+                "pending".to_string(),
+                1,
+                payload,
+                1,
+                1,
+            )
+        };
+        assert!(parts(&payload).is_ok());
+
+        // A newer gateway's restriction on the proposed rule (tag 2).
+        let mut rule = NetworkPolicyRule {
+            name: "github".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut rule);
+        prost::encoding::encode_varint(1, &mut rule);
+        let mut restricted = payload;
+        prost::encoding::encode_key(
+            2,
+            prost::encoding::WireType::LengthDelimited,
+            &mut restricted,
+        );
+        prost::encoding::encode_varint(rule.len() as u64, &mut restricted);
+        restricted.extend_from_slice(&rule);
+
+        let error = parts(&restricted).unwrap_err();
+        assert!(
+            matches!(error, PersistenceError::UnknownFields(_)),
+            "{error}"
+        );
+    }
 
     #[test]
     fn static_projection_requires_durable_evidence_of_no_previous_activation() {

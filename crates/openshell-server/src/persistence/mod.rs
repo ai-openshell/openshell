@@ -59,6 +59,10 @@ pub enum PersistenceError {
     Migration(String),
     #[error("decode error: {0}")]
     Decode(String),
+    /// A stored policy-bearing payload uses protobuf fields or enum values
+    /// this build does not know (RFC 0027). Decoding it would drop them.
+    #[error("stored payload uses unknown fields: {0}")]
+    UnknownFields(String),
     #[error("encode error: {0}")]
     Encode(String),
     #[error("pagination error: {0}")]
@@ -337,14 +341,61 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
+pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
+    // Scan before legacy migration, which fails on bytes it cannot walk and
+    // would turn an unreadable profile into a generic decode error. Endpoints
+    // hold no legacy time fields, so the raw and migrated scans agree.
+    require_known_policy_fields(T::object_type(), &record.payload)?;
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
     let mut message = T::decode(payload.as_slice())
         .map_err(|e| PersistenceError::Decode(format!("protobuf decode error: {e}")))?;
     message.set_resource_version(record.resource_version);
     Ok(message)
+}
+
+/// Refuse a stored payload whose policy restrictions this build would drop.
+///
+/// Only object types whose generic decode reaches policy restrictions are
+/// scanned here; policy revisions, drafts, and sandbox spec policies are
+/// checked where policy is loaded.
+fn require_known_policy_fields(object_type: &str, payload: &[u8]) -> PersistenceResult<()> {
+    if object_type != <crate::storage_proto::StoredProviderProfile as ObjectType>::object_type() {
+        return Ok(());
+    }
+    // A partial scan never passes, even where prost would decode the bytes.
+    crate::wire_validation::stored::scan_stored_provider_profile(payload).map_err(|rejection| {
+        crate::wire_validation::stored::StoredPolicySource::ProviderProfile.count();
+        PersistenceError::UnknownFields(format!("provider profile endpoints: {rejection}"))
+    })
+}
+
+fn is_sandbox(object_type: &str) -> bool {
+    object_type == <openshell_core::proto::Sandbox as ObjectType>::object_type()
+}
+
+/// Outcome of one conditional write to an existing sandbox row.
+#[derive(Debug)]
+enum SandboxWriteAttempt {
+    Written(WriteResult),
+    /// The row changed after it was read; read it again and decide again.
+    RowChanged,
+}
+
+/// A sandbox payload with the stored `spec.policy` bytes spliced back in.
+struct PreservedSandboxWrite {
+    payload: Vec<u8>,
+}
+
+/// Splice the policy bytes of `stored` into `payload` when the update left
+/// the policy this build understands unchanged. Any doubt keeps `payload`.
+fn preserved_from_stored(stored: &ObjectRecord, payload: &[u8]) -> Option<PreservedSandboxWrite> {
+    let migrated = legacy_time_wire::migrate(&stored.object_type, &stored.payload).ok()?;
+    crate::wire_validation::sandbox_policy::preserve_spec_policy(&migrated, payload)
+        .ok()
+        .flatten()
+        .map(|payload| PreservedSandboxWrite { payload })
 }
 
 /// Dispatch a method call to the underlying store implementation.
@@ -645,6 +696,32 @@ impl Store {
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
+        let payload = match condition {
+            WriteCondition::MustCreate => std::borrow::Cow::Borrowed(payload),
+            // The backend checks this version, so a concurrent write between
+            // the read and this one fails instead of losing its policy.
+            WriteCondition::MatchResourceVersion(version) => {
+                match self
+                    .preserved_sandbox_payload(object_type, id, payload, Some(version))
+                    .await?
+                {
+                    Some(preserved) => std::borrow::Cow::Owned(preserved.payload),
+                    None => std::borrow::Cow::Borrowed(payload),
+                }
+            }
+            WriteCondition::Unconditional => {
+                if is_sandbox(object_type)
+                    && let Some(result) = Box::pin(
+                        self.put_sandbox_preserving_policy(id, name, workspace, payload, labels),
+                    )
+                    .await?
+                {
+                    return Ok(result);
+                }
+                std::borrow::Cow::Borrowed(payload)
+            }
+        };
+        let payload = payload.as_ref();
         store_dispatch_traced!(self.put_if(
             object_type,
             id,
@@ -654,6 +731,135 @@ impl Store {
             labels,
             condition
         ))
+    }
+
+    /// The payload to write in place of `payload` so a sandbox update keeps
+    /// the stored `Sandbox.spec.policy` bytes, or `None` when there is nothing
+    /// to keep (RFC 0027).
+    ///
+    /// A sandbox written by a newer gateway may carry policy restrictions this
+    /// build decodes away. Without this, an unrelated update such as a status
+    /// or label change would erase them from storage. The splice is computed
+    /// against the stored row's version, which the caller must make its write
+    /// conditional on; any doubt keeps `payload`.
+    async fn preserved_sandbox_payload(
+        &self,
+        object_type: &str,
+        id: &str,
+        payload: &[u8],
+        expected_version: Option<u64>,
+    ) -> PersistenceResult<Option<PreservedSandboxWrite>> {
+        if !is_sandbox(object_type) {
+            return Ok(None);
+        }
+        let Some(stored) = self.get(object_type, id).await? else {
+            return Ok(None);
+        };
+        if expected_version.is_some_and(|version| version != stored.resource_version) {
+            return Ok(None);
+        }
+        Ok(preserved_from_stored(&stored, payload))
+    }
+
+    /// An unconditional write to an existing sandbox row that keeps its stored
+    /// policy (RFC 0027), or `None` when the row does not exist yet and the
+    /// caller makes its own plain write.
+    ///
+    /// The preservation decision and the write are atomic: every write to an
+    /// existing row, spliced or not, commits only against the row version it
+    /// was decided on, so it also advances that version. A concurrent write
+    /// in between makes this one re-read and decide again. A writer whose
+    /// payload was read before the current row and would change its policy
+    /// gets a conflict instead of erasing the policy that won the race.
+    async fn put_sandbox_preserving_policy(
+        &self,
+        id: &str,
+        name: &str,
+        workspace: &str,
+        payload: &[u8],
+        labels: Option<&str>,
+    ) -> PersistenceResult<Option<WriteResult>> {
+        // An unconditional write must not fail because it lost a few races:
+        // every round, some writer commits, so retrying cannot livelock. The
+        // bound only stops a pathological loop.
+        const ATTEMPTS: u32 = 256;
+        let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::task::yield_now().await;
+            }
+            let Some(stored) = self.get(object_type, id).await? else {
+                return Ok(None);
+            };
+            match self
+                .put_existing_sandbox(&stored, id, name, workspace, payload, labels)
+                .await?
+            {
+                SandboxWriteAttempt::Written(result) => return Ok(Some(result)),
+                SandboxWriteAttempt::RowChanged => {}
+            }
+        }
+        Err(PersistenceError::Conflict {
+            current_resource_version: None,
+        })
+    }
+
+    /// One attempt of [`Self::put_sandbox_preserving_policy`] against the
+    /// `stored` row.
+    async fn put_existing_sandbox(
+        &self,
+        stored: &ObjectRecord,
+        id: &str,
+        name: &str,
+        workspace: &str,
+        payload: &[u8],
+        labels: Option<&str>,
+    ) -> PersistenceResult<SandboxWriteAttempt> {
+        use crate::wire_validation::sandbox_policy::known_spec_policy;
+
+        let object_type = <openshell_core::proto::Sandbox as ObjectType>::object_type();
+        let migrated = legacy_time_wire::migrate(object_type, &stored.payload).ok();
+        let preserved = migrated.as_deref().and_then(|stored| {
+            crate::wire_validation::sandbox_policy::preserve_spec_policy(stored, payload)
+                .ok()
+                .flatten()
+        });
+        let payload = preserved.as_deref().unwrap_or(payload);
+
+        // A payload read from an older row version that would change the
+        // stored policy lost a race to a policy change it never saw.
+        let read_version = openshell_core::proto::Sandbox::decode(payload)
+            .map_or(0, |sandbox| sandbox.get_resource_version());
+        if read_version != 0 && read_version != stored.resource_version {
+            let stored_policy = migrated
+                .as_deref()
+                .map(known_spec_policy)
+                .and_then(Result::ok);
+            let written_policy = known_spec_policy(payload).ok();
+            if stored_policy.is_none()
+                || written_policy.is_none()
+                || stored_policy != written_policy
+            {
+                return Err(PersistenceError::Conflict {
+                    current_resource_version: Some(stored.resource_version),
+                });
+            }
+        }
+
+        let condition = WriteCondition::MatchResourceVersion(stored.resource_version);
+        match store_dispatch_traced!(self.put_if(
+            object_type,
+            id,
+            name,
+            workspace,
+            payload,
+            labels,
+            condition
+        )) {
+            Ok(result) => Ok(SandboxWriteAttempt::Written(result)),
+            Err(PersistenceError::Conflict { .. }) => Ok(SandboxWriteAttempt::RowChanged),
+            Err(error) => Err(error),
+        }
     }
 
     /// Create an object that is safe to lose in a crash.
@@ -731,6 +937,31 @@ impl Store {
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
+        let mut preserved: Option<Vec<AtomicWrite>> = None;
+        for (index, write) in writes.iter().enumerate() {
+            let AtomicWrite::Update {
+                object_type,
+                id,
+                payload,
+                expected_version,
+                ..
+            } = write
+            else {
+                continue;
+            };
+            // The group checks `expected_version`, so the splice cannot land
+            // on a row that changed after it was read.
+            if let Some(spliced) = self
+                .preserved_sandbox_payload(object_type, id, payload, Some(*expected_version))
+                .await?
+            {
+                let owned = preserved.get_or_insert_with(|| writes.to_vec());
+                if let AtomicWrite::Update { payload, .. } = &mut owned[index] {
+                    *payload = spliced.payload;
+                }
+            }
+        }
+        let writes = preserved.as_deref().unwrap_or(writes);
         store_dispatch_traced!(self.write_atomically(writes))
     }
 
@@ -752,6 +983,13 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        // Sandbox writes must keep stored policy bytes (RFC 0027), which only
+        // the unscoped write paths do.
+        if is_sandbox(object_type) {
+            return Err(PersistenceError::Encode(
+                "sandbox objects are not scoped".to_string(),
+            ));
+        }
         store_dispatch_traced!(self.put_scoped(
             object_type,
             id,
@@ -1709,6 +1947,13 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        if is_sandbox(object_type)
+            && Box::pin(self.put_sandbox_preserving_policy(id, name, workspace, payload, labels))
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
         store_dispatch_traced!(self.put(object_type, id, name, workspace, payload, labels))
     }
 

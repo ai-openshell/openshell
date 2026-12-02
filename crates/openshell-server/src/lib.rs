@@ -65,6 +65,7 @@ pub(crate) mod tls_test_utils;
 pub mod tracing_bus;
 mod tracing_setup;
 mod watch_cursor;
+mod wire_validation;
 mod ws_tunnel;
 
 use axum::Router;

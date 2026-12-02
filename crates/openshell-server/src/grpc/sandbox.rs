@@ -3282,6 +3282,9 @@ async fn bridge_forward_tcp_stream<S>(
 
     let sandbox_id_in = sandbox_id.to_string();
     let channel_id_in = channel_id.to_string();
+    // A weak sender: the response stream must still end when the relay reader
+    // below finishes, even while the client keeps its request stream open.
+    let tx_in = tx.downgrade();
     tokio::spawn(async move {
         loop {
             match inbound.message().await {
@@ -3305,6 +3308,13 @@ async fn bridge_forward_tcp_stream<S>(
                 Ok(None) => break,
                 Err(err) => {
                     debug!(sandbox_id = %sandbox_id_in, channel_id = %channel_id_in, error = %err, "ForwardTcp: inbound stream ended");
+                    // Report request-frame rejections (RFC 0027 ingress
+                    // validation) to the client instead of a silent close.
+                    if is_request_frame_rejection(&err)
+                        && let Some(tx) = tx_in.upgrade()
+                    {
+                        let _ = tx.send(Err(err)).await;
+                    }
                     break;
                 }
             }
@@ -3337,6 +3347,15 @@ async fn bridge_forward_tcp_stream<S>(
             }
         }
     }
+}
+
+/// Whether a request-stream error is the gateway rejecting a client frame
+/// rather than transport loss.
+fn is_request_frame_rejection(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted | tonic::Code::Unimplemented
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3391,10 +3410,9 @@ pub(super) async fn handle_exec_sandbox_interactive(
 ) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
     let (metadata, extensions, mut input_stream) = request.into_parts();
 
-    let first_msg = input_stream
-        .message()
-        .await
-        .map_err(|e| Status::internal(format!("failed to read first message: {e}")))?;
+    // Keep the request stream's own status: ingress validation rejects an
+    // invalid start frame with INVALID_ARGUMENT and structured details.
+    let first_msg = input_stream.message().await?;
 
     let req = validate_interactive_exec_start(first_msg)?;
     super::mutation_audit::record_exec_targets(&req);
@@ -4471,6 +4489,107 @@ mod tests {
         assert_redacted, audited,
     };
     use crate::compute::NoopTestDriver;
+
+    #[tokio::test]
+    async fn forward_tcp_reports_rejected_request_frames_to_the_client() {
+        use openshell_core::proto::tcp_forward_frame::Payload;
+        use tokio::io::AsyncReadExt;
+
+        let data = |bytes: &[u8]| {
+            TcpForwardFrame {
+                payload: Some(Payload::Data(bytes.to_vec())),
+            }
+            .encode_to_vec()
+        };
+        let mut invalid = data(b"dropped");
+        prost::encoding::encode_varint(900 << 3, &mut invalid);
+        prost::encoding::encode_varint(1, &mut invalid);
+        let inbound = crate::wire_validation::ingress::validated_request_stream::<TcpForwardFrame>(
+            "/openshell.v1.OpenShell/ForwardTcp",
+            &[data(b"hello"), invalid],
+        );
+        let (mut relay, gateway_side) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let bridge = tokio::spawn(async move {
+            bridge_forward_tcp_stream(inbound, gateway_side, tx, "sb", "ch").await;
+        });
+
+        let mut forwarded = Vec::new();
+        relay.read_to_end(&mut forwarded).await.unwrap();
+        assert_eq!(
+            forwarded, b"hello",
+            "only frames before the rejection reach the relay"
+        );
+
+        let status = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let details = openshell_core::rpc_error::decode_details(&status).unwrap();
+        assert_eq!(
+            details.error_info().unwrap().reason,
+            openshell_core::rpc_error::UNKNOWN_PROTOBUF_FIELD
+        );
+        assert_eq!(
+            details.bad_request().unwrap().field_violations[0].field,
+            "#900"
+        );
+
+        drop(relay);
+        bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_tcp_response_ends_at_relay_eof_while_request_stream_stays_open() {
+        use http_body_util::StreamBody;
+        use openshell_core::proto::tcp_forward_frame::Payload;
+
+        struct Decode;
+        impl tonic::codec::Decoder for Decode {
+            type Item = TcpForwardFrame;
+            type Error = Status;
+            fn decode(
+                &mut self,
+                buf: &mut tonic::codec::DecodeBuf<'_>,
+            ) -> Result<Option<TcpForwardFrame>, Status> {
+                TcpForwardFrame::decode(buf)
+                    .map(Some)
+                    .map_err(|error| Status::internal(error.to_string()))
+            }
+        }
+
+        // The client keeps its request stream open for the whole test.
+        let (request_tx, request_rx) = mpsc::channel::<
+            Result<http_body::Frame<bytes::Bytes>, Box<dyn std::error::Error + Send + Sync>>,
+        >(1);
+        let inbound = tonic::Streaming::new_request(
+            Decode,
+            StreamBody::new(ReceiverStream::new(request_rx)),
+            None,
+            None,
+        );
+        let (mut relay, gateway_side) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let bridge = tokio::spawn(async move {
+            bridge_forward_tcp_stream(inbound, gateway_side, tx, "sb", "ch").await;
+        });
+
+        tokio::io::AsyncWriteExt::write_all(&mut relay, b"bye")
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut relay)
+            .await
+            .unwrap();
+        let first = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(first.payload, Some(Payload::Data(data)) if data == b"bye"));
+
+        // Relay EOF ends the response even though the request stream is open.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(rx.recv().await.is_none());
+        })
+        .await
+        .expect("response stream ends at relay EOF");
+        bridge.await.unwrap();
+        drop(request_tx);
+    }
 
     #[test]
     fn exec_requires_ssh_channel_close_after_exit_status() {

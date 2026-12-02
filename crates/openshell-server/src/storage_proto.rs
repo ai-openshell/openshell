@@ -624,6 +624,53 @@ mod tests {
         assert_eq!(unknown.outcome, 99);
     }
 
+    /// Every durable root that can carry policy restrictions must be scanned
+    /// or byte-preserved at the persistence boundary (RFC 0027). A new root
+    /// here needs that protection before it is added to the expected set.
+    #[test]
+    fn durable_roots_that_reach_policy_types_are_protected() {
+        const POLICY_TYPES: [&str; 3] = [
+            ".openshell.sandbox.v1.SandboxPolicy",
+            ".openshell.sandbox.v1.NetworkPolicyRule",
+            ".openshell.sandbox.v1.NetworkEndpoint",
+        ];
+        let public = FileDescriptorSet::decode(openshell_core::FILE_DESCRIPTOR_SET)
+            .expect("public descriptor set must decode");
+        let storage = FileDescriptorSet::decode(STORAGE_FILE_DESCRIPTOR_SET)
+            .expect("storage descriptor set must decode");
+        let mut index = SchemaIndex::default();
+        index_descriptor(&mut index, &storage);
+        index_descriptor(&mut index, &public);
+
+        let reaching = DURABLE_ROOTS
+            .iter()
+            .copied()
+            .filter(|root| {
+                let closure = schema_closure(&index, [(*root).to_string()]);
+                POLICY_TYPES
+                    .iter()
+                    .any(|policy_type| closure.messages.contains(*policy_type))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reaching,
+            [
+                // Global settings store hex-encoded SandboxPolicy bytes.
+                ".openshell.sandbox.v1.SandboxPolicy",
+                // draft_chunk_record_from_parts scans tags 2, 17, and 18.
+                ".openshell.storage.v1.DraftChunkPayload",
+                // canonical_policy_record_identity scans the raw policy.
+                ".openshell.storage.v1.PolicyRevisionPayload",
+                // decode_record scans profile endpoints.
+                ".openshell.storage.v1.StoredProviderProfile",
+                // Store writes preserve spec.policy bytes; policy readers
+                // read through with_known_spec_policy.
+                ".openshell.v1.Sandbox",
+            ],
+            "a durable root that reaches a policy type needs RFC 0027 persistence-boundary protection"
+        );
+    }
+
     #[test]
     fn public_and_durable_schema_inventories_are_complete() {
         let public = FileDescriptorSet::decode(openshell_core::FILE_DESCRIPTOR_SET)

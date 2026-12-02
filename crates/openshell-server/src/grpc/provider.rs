@@ -3179,6 +3179,9 @@ pub(super) async fn handle_get_provider_profile(
         .provider_profile_sources
         .snapshot_catalog(state.store.as_ref(), &workspace)
         .await?;
+    // An unreadable profile in this scope is reported with its version, so it
+    // can be exported for repair, never hidden behind another scope's profile.
+    catalog.require_compatible_profile(&id, &workspace)?;
     let profile = catalog
         .get_profile(&id)
         .ok_or_else(|| Status::not_found("provider profile not found"))?;
@@ -3222,6 +3225,7 @@ pub(super) async fn handle_import_provider_profiles(
         diagnostics.extend(
             profile_attached_sandbox_diagnostics(
                 state.store.as_ref(),
+                &state.provider_profile_sources,
                 &catalog,
                 &workspace,
                 &profiles,
@@ -3344,6 +3348,7 @@ pub(super) async fn handle_update_provider_profiles(
         diagnostics.extend(
             profile_attached_sandbox_diagnostics(
                 state.store.as_ref(),
+                &state.provider_profile_sources,
                 &catalog,
                 &workspace,
                 &profiles,
@@ -3366,16 +3371,15 @@ pub(super) async fn handle_update_provider_profiles(
         .into_iter()
         .next()
         .ok_or_else(|| Status::internal("validated provider profile update is missing"))?;
-    let mut stored = state
-        .store
-        .get_message_by_name::<StoredProviderProfile>(&workspace, &target_id)
-        .await
-        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    // The profile is replaced whole, so its stored body need not be readable.
+    let metadata = stored_profile_metadata(state.store.as_ref(), &workspace, &target_id)
+        .await?
         .ok_or_else(|| Status::not_found("provider profile not found"))?;
-    let current_version = stored
-        .metadata
-        .as_ref()
-        .map_or(0, |metadata| metadata.resource_version);
+    let current_version = metadata.resource_version;
+    let mut stored = StoredProviderProfile {
+        metadata: Some(metadata),
+        profile: None,
+    };
     if current_version != expected_resource_version {
         return Err(Status::aborted(format!(
             "provider profile was modified concurrently (current resource_version: {current_version})"
@@ -3483,9 +3487,11 @@ pub(super) async fn handle_delete_provider_profile(
         )));
     }
 
+    // Read the row without decoding it: a profile this build cannot read
+    // safely (RFC 0027) must still be removable.
     let existing = state
         .store
-        .get_message_by_name::<StoredProviderProfile>(&workspace, &id)
+        .get_by_name(StoredProviderProfile::object_type(), &workspace, &id)
         .await
         .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?;
     let Some(existing) = existing else {
@@ -3504,7 +3510,7 @@ pub(super) async fn handle_delete_provider_profile(
 
     state
         .store
-        .delete(StoredProviderProfile::object_type(), existing.object_id())
+        .delete(StoredProviderProfile::object_type(), &existing.id)
         .await
         .map_err(|e| Status::internal(format!("delete provider profile failed: {e}")))?;
     publish_provider_profile_change(state, &workspace);
@@ -3512,6 +3518,44 @@ pub(super) async fn handle_delete_provider_profile(
     Ok(Response::new(DeleteProviderProfileResponse {
         outcome: openshell_core::proto::DeletionOutcome::Completed.into(),
     }))
+}
+
+/// A stored custom profile's metadata, with the row's resource version.
+///
+/// Only `StoredProviderProfile.metadata` is decoded, so an update can replace
+/// a profile whose body this build cannot read safely (RFC 0027).
+async fn stored_profile_metadata(
+    store: &Store,
+    workspace: &str,
+    id: &str,
+) -> Result<Option<openshell_core::proto::datamodel::v1::ObjectMeta>, Status> {
+    const METADATA: u32 = 1;
+    let Some(record) = store
+        .get_by_name(StoredProviderProfile::object_type(), workspace, id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let corrupt = || Status::internal("stored provider profile metadata is unreadable");
+    let mut fields = crate::wire_validation::FieldIter::new(&record.payload);
+    let mut metadata_only = Vec::new();
+    while let Some(field) = fields.next_field().map_err(|_| corrupt())? {
+        if field.number == METADATA {
+            metadata_only.extend_from_slice(field.raw);
+        }
+    }
+    let migrated = crate::persistence::migrate_legacy_time_fields(
+        StoredProviderProfile::object_type(),
+        &metadata_only,
+    )
+    .map_err(|_| corrupt())?;
+    let mut metadata = StoredProviderProfile::decode(migrated.as_slice())
+        .map_err(|_| corrupt())?
+        .metadata
+        .unwrap_or_default();
+    metadata.resource_version = record.resource_version;
+    Ok(Some(metadata))
 }
 
 pub(super) fn get_provider_type_profile_for_scope(
@@ -4221,10 +4265,8 @@ async fn profile_conflict_diagnostics(
             });
             continue;
         }
-        if store
-            .get_message_by_name::<StoredProviderProfile>(workspace, &id)
-            .await
-            .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+        if stored_profile_metadata(store, workspace, &id)
+            .await?
             .is_some()
         {
             diagnostics.push(ProfileValidationDiagnostic {
@@ -4234,12 +4276,7 @@ async fn profile_conflict_diagnostics(
                 message: format!("custom provider profile '{id}' already exists"),
                 severity: "error".to_string(),
             });
-        } else if !workspace.is_empty()
-            && store
-                .get_message_by_name::<StoredProviderProfile>("", &id)
-                .await
-                .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
-                .is_some()
+        } else if !workspace.is_empty() && stored_profile_metadata(store, "", &id).await?.is_some()
         {
             diagnostics.push(ProfileValidationDiagnostic {
                 source: source.clone(),
@@ -4291,10 +4328,8 @@ async fn profile_update_target_diagnostics(
         });
         return Ok(diagnostics);
     }
-    if store
-        .get_message_by_name::<StoredProviderProfile>(workspace, target_id)
-        .await
-        .map_err(|e| Status::internal(format!("fetch provider profile failed: {e}")))?
+    if stored_profile_metadata(store, workspace, target_id)
+        .await?
         .is_none()
     {
         diagnostics.push(ProfileValidationDiagnostic {
@@ -4324,8 +4359,34 @@ async fn profile_update_target_diagnostics(
     Ok(diagnostics)
 }
 
+/// Whether a change to profile `profile_id` at platform scope
+/// (`is_platform_scope`) or in the provider's workspace reaches `provider`.
+///
+/// A workspace change reaches providers that resolve profiles in a workspace.
+/// A platform change reaches platform providers, and workspace providers whose
+/// workspace has no same-ID override, readable or not.
+async fn profile_change_applies_to(
+    store: &Store,
+    is_platform_scope: bool,
+    provider: &Provider,
+    profile_id: &str,
+) -> Result<bool, Status> {
+    if !is_platform_scope {
+        return Ok(!provider.profile_workspace.is_empty());
+    }
+    if provider.profile_workspace.is_empty() {
+        return Ok(true);
+    }
+    Ok(
+        stored_profile_metadata(store, &provider.profile_workspace, profile_id)
+            .await?
+            .is_none(),
+    )
+}
+
 async fn profile_attached_sandbox_diagnostics(
     store: &Store,
+    sources: &ProviderProfileSources,
     catalog: &EffectiveProviderProfileCatalog,
     workspace: &str,
     profiles: &[(String, ProviderTypeProfile)],
@@ -4364,6 +4425,7 @@ async fn profile_attached_sandbox_diagnostics(
         .await?
     };
     let mut diagnostics = Vec::new();
+    let mut workspace_catalogs = HashMap::<String, EffectiveProviderProfileCatalog>::new();
     let validate_policy_composition =
         super::policy::provider_policy_composition_enabled(store).await?;
     for sandbox in sandboxes {
@@ -4373,35 +4435,68 @@ async fn profile_attached_sandbox_diagnostics(
         let sandbox_name = sandbox.object_name().to_string();
         let sandbox_workspace = sandbox.object_workspace().to_string();
         let spec = sandbox.spec.as_ref().expect("filtered by scan_sandboxes");
+        let provider_ws = if is_platform_scope {
+            &sandbox_workspace
+        } else {
+            workspace
+        };
+        let mut providers = Vec::with_capacity(spec.providers.len());
+        for provider_name in &spec.providers {
+            if let Some(provider) = store
+                .get_message_by_name::<Provider>(provider_ws, provider_name)
+                .await
+                .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?
+            {
+                providers.push((provider_name, provider));
+            }
+        }
+        let profile_id_of = |provider: &Provider| {
+            normalize_profile_id(&provider.r#type)
+                .unwrap_or_else(|| provider.r#type.trim().to_string())
+        };
+        // Whether each provider resolves to a changed profile, by the scope it
+        // actually uses: a provider with a profile workspace uses the platform
+        // profile when that workspace has no same-ID override.
+        let mut uses_changed = Vec::with_capacity(providers.len());
+        for (_, provider) in &providers {
+            let profile_id = profile_id_of(provider);
+            let uses = candidate_profiles.contains_key(&profile_id)
+                && profile_change_applies_to(store, is_platform_scope, provider, &profile_id)
+                    .await?;
+            uses_changed.push(uses);
+        }
+        // Only sandboxes that use a changed profile are validated, so an
+        // unrelated sandbox's policy, readable or not, never blocks the change.
+        if !uses_changed.contains(&true) {
+            continue;
+        }
         let base_policy = super::policy::current_base_policy_for_sandbox(store, &sandbox).await?;
+        // Providers the change does not reach keep their current profiles,
+        // which a platform-scope catalog cannot resolve for workspace
+        // overrides: use the sandbox workspace's catalog for them.
+        let sandbox_catalog = if is_platform_scope {
+            if !workspace_catalogs.contains_key(&sandbox_workspace) {
+                let workspace_catalog = sources.snapshot_catalog(store, &sandbox_workspace).await?;
+                workspace_catalogs.insert(sandbox_workspace.clone(), workspace_catalog);
+            }
+            &workspace_catalogs[&sandbox_workspace]
+        } else {
+            catalog
+        };
         let mut bindings = Vec::new();
         let mut provider_layers = Vec::new();
         let mut imported_profiles_used = Vec::<(String, String)>::new();
 
-        for provider_name in &spec.providers {
-            let provider_ws = if is_platform_scope {
-                &sandbox_workspace
-            } else {
-                workspace
-            };
-            let Some(provider) = store
-                .get_message_by_name::<Provider>(provider_ws, provider_name)
-                .await
-                .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?
-            else {
-                continue;
-            };
-            let profile_id = normalize_profile_id(&provider.r#type)
-                .unwrap_or_else(|| provider.r#type.trim().to_string());
-            let scope_mismatch = (is_platform_scope && !provider.profile_workspace.is_empty())
-                || (!is_platform_scope && provider.profile_workspace.is_empty());
-            if scope_mismatch {
+        for ((provider_name, provider), uses) in providers.into_iter().zip(uses_changed) {
+            let profile_id = profile_id_of(&provider);
+            if !uses {
                 bindings.extend(dynamic_token_grant_bindings_for_provider_with_catalog(
-                    catalog, &provider,
+                    sandbox_catalog,
+                    &provider,
                 ));
                 if validate_policy_composition
                     && let Some(profile) = get_provider_type_profile_for_scope(
-                        catalog,
+                        sandbox_catalog,
                         &provider.r#type,
                         &provider.profile_workspace,
                     )
@@ -4466,11 +4561,12 @@ async fn profile_attached_sandbox_diagnostics(
                 }
             } else {
                 bindings.extend(dynamic_token_grant_bindings_for_provider_with_catalog(
-                    catalog, &provider,
+                    sandbox_catalog,
+                    &provider,
                 ));
                 if validate_policy_composition
                     && let Some(profile) = get_provider_type_profile_for_scope(
-                        catalog,
+                        sandbox_catalog,
                         &provider.r#type,
                         &provider.profile_workspace,
                     )
@@ -7501,6 +7597,227 @@ pub(super) mod tests {
         assert!(response.imported);
     }
 
+    /// A sandbox attached to a provider of `profile_type` whose stored policy
+    /// revision carries a restriction this build does not know.
+    async fn sandbox_with_unreadable_policy(
+        state: &Arc<ServerState>,
+        sandbox_name: &str,
+        profile_type: &str,
+        profile_workspace: &str,
+    ) {
+        use crate::policy_store::PolicyStoreExt as _;
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+        use openshell_core::proto::{Sandbox, SandboxPolicy, SandboxSpec};
+
+        let provider_name = format!("{sandbox_name}-provider");
+        state
+            .store
+            .put_message(&Provider {
+                metadata: Some(ObjectMeta {
+                    id: format!("{provider_name}-id"),
+                    name: provider_name.clone(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                r#type: profile_type.into(),
+                profile_workspace: profile_workspace.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: format!("{sandbox_name}-id"),
+                    name: sandbox_name.into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec![provider_name],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut newer = SandboxPolicy::default().encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut newer);
+        prost::encoding::encode_varint(1, &mut newer);
+        state
+            .store
+            .put_policy_revision(
+                &format!("{sandbox_name}-revision"),
+                &format!("{sandbox_name}-id"),
+                "default",
+                1,
+                &newer,
+                "hash",
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_policy_blocks_only_profile_changes_its_sandbox_depends_on() {
+        let state = test_server_state().await;
+        sandbox_with_unreadable_policy(&state, "unrelated", "other-profile", "").await;
+        let import = |id: &str| {
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(custom_profile(id)),
+                    source: format!("{id}.yaml"),
+                }],
+                workspace_scope: None,
+            })
+        };
+
+        // An unrelated sandbox's unreadable policy does not block the import.
+        let imported = handle_import_provider_profiles(&state, import("platform-new"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(imported.imported, "{:?}", imported.diagnostics);
+
+        // A sandbox that uses the changed profile is still validated.
+        sandbox_with_unreadable_policy(&state, "dependent", "platform-dependent", "").await;
+        let error = handle_import_provider_profiles(&state, import("platform-dependent"))
+            .await
+            .unwrap_err();
+        assert!(
+            crate::wire_validation::stored::is_incompatible(&error),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn platform_profile_change_validates_workspace_providers_without_an_override() {
+        let state = test_server_state().await;
+        // The dependent's unreadable policy refuses validation, which shows
+        // whether a platform change treats the sandbox as a dependent.
+        sandbox_with_unreadable_policy(&state, "workspace-scoped", "shared", "default").await;
+        let import_platform = || {
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(custom_profile("shared")),
+                    source: "shared.yaml".to_string(),
+                }],
+                workspace_scope: None,
+            })
+        };
+
+        // Without a same-ID workspace override, the provider resolves to the
+        // platform profile, so the platform import validates its sandbox.
+        let error = handle_import_provider_profiles(&state, import_platform())
+            .await
+            .unwrap_err();
+        assert!(
+            crate::wire_validation::stored::is_incompatible(&error),
+            "{error}"
+        );
+
+        // A workspace override shadows the platform profile for that provider.
+        state
+            .store
+            .put_message(&stored_provider_profile(custom_profile("shared")))
+            .await
+            .unwrap();
+        let imported = handle_import_provider_profiles(&state, import_platform())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(imported.imported, "{:?}", imported.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn platform_profile_change_composes_other_providers_from_their_workspace() {
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+        use openshell_core::proto::{NetworkTlsMode, Sandbox, SandboxSpec};
+
+        let state = test_server_state().await;
+        let endpoint = |tls: NetworkTlsMode| NetworkEndpoint {
+            host: "api.conflict.example".into(),
+            port: 443,
+            tls: tls as i32,
+            ..Default::default()
+        };
+        // The second provider resolves a workspace override; no platform
+        // profile with that ID exists.
+        let mut override_profile = custom_profile("other");
+        override_profile.endpoints = vec![endpoint(NetworkTlsMode::Skip)];
+        state
+            .store
+            .put_message(&stored_provider_profile(override_profile))
+            .await
+            .unwrap();
+        for (name, profile_type, profile_workspace) in
+            [("p-shared", "shared", ""), ("p-other", "other", "default")]
+        {
+            state
+                .store
+                .put_message(&Provider {
+                    metadata: Some(ObjectMeta {
+                        id: format!("{name}-id"),
+                        name: name.into(),
+                        workspace: "default".into(),
+                        ..Default::default()
+                    }),
+                    r#type: profile_type.into(),
+                    profile_workspace: profile_workspace.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "two-providers-id".into(),
+                    name: "two-providers".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec!["p-shared".into(), "p-other".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // The candidate conflicts only with the workspace override.
+        let mut candidate = custom_profile("shared");
+        candidate.endpoints = vec![endpoint(NetworkTlsMode::Unspecified)];
+        let response = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(candidate),
+                    source: "shared.yaml".to_string(),
+                }],
+                workspace_scope: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!response.imported);
+        assert!(
+            response
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("two-providers")),
+            "{:?}",
+            response.diagnostics
+        );
+    }
+
     #[tokio::test]
     async fn import_platform_provider_profile_waits_for_sandbox_mutation_in_any_workspace() {
         let state = test_server_state().await;
@@ -7614,6 +7931,122 @@ pub(super) mod tests {
             .unwrap()
             .into_inner();
         assert!(repaired.updated, "{:?}", repaired.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn unreadable_custom_profile_can_be_repaired_through_public_rpcs() {
+        let state = test_server_state().await;
+        let mut original = stored_provider_profile(custom_profile("custom-api"));
+        original.metadata.as_mut().unwrap().labels =
+            HashMap::from([("team".to_string(), "platform".to_string())]);
+        // A newer gateway added an endpoint restriction this build does not know.
+        let mut endpoint = NetworkEndpoint::default().encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut endpoint);
+        prost::encoding::encode_varint(1, &mut endpoint);
+        let mut body = Vec::new();
+        prost::encoding::bytes::encode(6, &endpoint, &mut body);
+        let mut payload = original.encode_to_vec();
+        prost::encoding::bytes::encode(2, &body, &mut payload);
+        state
+            .store
+            .put(
+                StoredProviderProfile::object_type(),
+                original.object_id(),
+                "custom-api",
+                "default",
+                &payload,
+                Some(r#"{"team":"platform"}"#),
+            )
+            .await
+            .unwrap();
+        // A same-ID platform profile must not hide the unreadable one.
+        let mut platform = stored_provider_profile(custom_profile("custom-api"));
+        platform.metadata.as_mut().unwrap().workspace = String::new();
+        state.store.put_message(&platform).await.unwrap();
+        let get = || {
+            handle_get_provider_profile(
+                &state,
+                authed_request(GetProviderProfileRequest {
+                    id: "custom-api".into(),
+                    workspace_scope: Some(default_workspace_selector()),
+                }),
+            )
+        };
+
+        // The public lookup reports the unreadable profile and its version.
+        let unreadable = get().await.unwrap_err();
+        assert!(
+            crate::wire_validation::stored::is_incompatible(&unreadable),
+            "{unreadable}"
+        );
+        let version: u64 = openshell_core::rpc_error::decode_details(&unreadable)
+            .unwrap()
+            .error_info()
+            .unwrap()
+            .metadata["resource_version"]
+            .parse()
+            .unwrap();
+        assert!(version > 0);
+        let update = |expected_resource_version| {
+            authed_request(UpdateProviderProfilesRequest {
+                id: "custom-api".into(),
+                workspace_scope: Some(default_workspace_selector()),
+                expected_resource_version,
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(custom_profile("custom-api")),
+                    source: "repair.yaml".into(),
+                }),
+                ..Default::default()
+            })
+        };
+
+        // The CLI lints a replacement before updating; the unreadable stored
+        // profile must not turn that into an internal error.
+        let lint = handle_lint_provider_profiles(
+            &state,
+            authed_request(LintProviderProfilesRequest {
+                workspace_scope: Some(default_workspace_selector()),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(custom_profile("custom-api")),
+                    source: "repair.yaml".into(),
+                }],
+            }),
+        )
+        .await
+        .expect("lint reads only the stored profile's metadata")
+        .into_inner();
+        assert!(
+            lint.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("already exists")),
+            "{:?}",
+            lint.diagnostics
+        );
+
+        // The version check still guards the replacement.
+        let concurrent = handle_update_provider_profiles(&state, update(version + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(concurrent.code(), Code::Aborted);
+
+        let repaired = handle_update_provider_profiles(&state, update(version))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(repaired.updated, "{:?}", repaired.diagnostics);
+        let after = get().await.unwrap().into_inner().profile.unwrap();
+        assert_eq!(after.scope, "workspace");
+        assert!(after.resource_version > version);
+        let metadata = state
+            .store
+            .get_message_by_name::<StoredProviderProfile>("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(metadata.id, original.object_id());
+        assert_eq!(metadata.labels["team"], "platform");
     }
 
     #[tokio::test]

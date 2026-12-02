@@ -31,17 +31,17 @@ def resolve_candidate(tag: str, expected_sha: str) -> dict:
     )
     if expected_sha and candidate != expected_sha:
         raise ValueError("Candidate tag does not match the qualification source SHA.")
-    baseline, train, allows_breaks = train_policy(candidate, tag)
+    policy = train_policy(candidate, tag)
     return {
         "candidate_tag": tag,
         "candidate_sha": candidate,
         "source_sha": candidate,
-        "baseline_tag": baseline,
+        "baseline_tag": policy.baseline,
         "baseline_sha": git(
-            "rev-parse", "--verify", f"refs/tags/{baseline}^{{commit}}"
+            "rev-parse", "--verify", f"refs/tags/{policy.baseline}^{{commit}}"
         ),
-        "train": train,
-        "allows_breaks": allows_breaks,
+        "train": policy.description,
+        "allows_breaks": policy.allows_breaks,
     }
 
 
@@ -52,7 +52,7 @@ def resolve_branch(base_ref: str, source_sha: str, pr_number: int) -> dict:
         "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"
     )
     candidate = git("rev-parse", "--verify", f"{source_sha}^{{commit}}")
-    _, train, allows_breaks = train_policy(baseline, None)
+    policy = train_policy(baseline, None)
     merged = git("merge-tree", "--write-tree", baseline, candidate).splitlines()[0]
     return {
         "candidate_tag": f"PR #{pr_number}" if pr_number else candidate[:12],
@@ -60,8 +60,8 @@ def resolve_branch(base_ref: str, source_sha: str, pr_number: int) -> dict:
         "source_sha": candidate,
         "baseline_tag": base_ref,
         "baseline_sha": baseline,
-        "train": train,
-        "allows_breaks": allows_breaks,
+        "train": policy.description,
+        "allows_breaks": policy.allows_breaks,
         "mode": "branch",
     }
 

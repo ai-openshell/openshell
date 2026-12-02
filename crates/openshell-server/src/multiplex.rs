@@ -53,7 +53,7 @@ use crate::{
     auth::oidc::{self, OidcAuthenticator},
     auth::principal::{OperatorPrincipal, Principal, UserPrincipal},
     auth::workspace_authz::{MinWorkspaceRole, authorize_workspace},
-    http_router, service_http_router,
+    http_router, service_http_router, wire_validation,
 };
 
 /// Request-ID generator that produces a UUID v4 for each inbound request.
@@ -292,10 +292,13 @@ impl MultiplexService {
         };
         let openshell = OpenShellServer::new(OpenShellService::new(self.state.clone()))
             .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
-        let openshell = GatewayInterceptorGrpcService::new(
-            openshell,
-            self.state.gateway_interceptors.clone(),
-            Some(self.state.clone()),
+        let openshell = IngressValidationService::new(
+            GatewayInterceptorGrpcService::new(
+                openshell,
+                self.state.gateway_interceptors.clone(),
+                Some(self.state.clone()),
+            ),
+            MAX_GRPC_DECODE_SIZE,
         );
         // The private host stream carries launch secrets, so it bypasses the
         // configurable interceptors.
@@ -316,17 +319,23 @@ impl MultiplexService {
         let reflection = self.state.reflection_service.clone();
         let sandbox_updates = SandboxUpdatesServer::new(OpenShellService::new(self.state.clone()))
             .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
-        let sandbox_updates = GatewayInterceptorGrpcService::new(
-            sandbox_updates,
-            self.state.gateway_interceptors.clone(),
-            Some(self.state.clone()),
+        let sandbox_updates = IngressValidationService::new(
+            GatewayInterceptorGrpcService::new(
+                sandbox_updates,
+                self.state.gateway_interceptors.clone(),
+                Some(self.state.clone()),
+            ),
+            MAX_GRPC_DECODE_SIZE,
         );
         let discovery = ServiceDiscoveryServer::new(OpenShellService::new(self.state.clone()))
             .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
-        let discovery = GatewayInterceptorGrpcService::new(
-            discovery,
-            self.state.gateway_interceptors.clone(),
-            Some(self.state.clone()),
+        let discovery = IngressValidationService::new(
+            GatewayInterceptorGrpcService::new(
+                discovery,
+                self.state.gateway_interceptors.clone(),
+                Some(self.state.clone()),
+            ),
+            MAX_GRPC_DECODE_SIZE,
         );
         let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
@@ -451,6 +460,93 @@ where
             let mut gateway = self.gateway.clone();
             Box::pin(async move { gateway.ready().await?.call(req).await })
         }
+    }
+}
+
+/// Scans request frames of strict RPCs for unknown protobuf fields and enum
+/// values (RFC 0027) before interceptors or tonic decode them.
+///
+/// Unary and server-streaming requests are validated in full before dispatch,
+/// so a rejected request never reaches durable request admission. Client
+/// streams are validated frame by frame; a rejected frame ends the request
+/// stream with the scanner's `tonic::Status`.
+#[derive(Clone)]
+struct IngressValidationService<S> {
+    inner: S,
+    /// The decoding limit of the `tonic` server this wrapper fronts.
+    max_message_bytes: usize,
+}
+
+impl<S> IngressValidationService<S> {
+    const fn new(inner: S, max_message_bytes: usize) -> Self {
+        Self {
+            inner,
+            max_message_bytes,
+        }
+    }
+}
+
+impl<S> tower::Service<Request<BoxBody>> for IngressValidationService<S>
+where
+    S: tower::Service<Request<BoxBody>, Response = Response<tonic::body::Body>>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<BoxBody>) -> Self::Future {
+        let mut inner = self.inner.clone();
+        let max_message_bytes = self.max_message_bytes;
+        let method = wire_validation::ingress::method(req.uri().path())
+            .filter(|method| method.disposition == wire_validation::ingress::Disposition::Strict);
+        let Some(method) = method else {
+            return Box::pin(async move { inner.ready().await?.call(req).await });
+        };
+
+        Box::pin(async move {
+            if req
+                .headers()
+                .get("grpc-encoding")
+                .is_some_and(|encoding| encoding != "identity")
+            {
+                return Ok(tonic::Status::unimplemented(
+                    "compressed gRPC requests are not supported",
+                )
+                .into_http());
+            }
+            let (parts, body) = req.into_parts();
+            let body = if method.client_streaming {
+                BoxBody(
+                    wire_validation::ingress::ValidatingBody::new(body, method, max_message_bytes)
+                        .boxed_unsync(),
+                )
+            } else {
+                match wire_validation::ingress::collect_single_frame(
+                    method,
+                    body,
+                    max_message_bytes,
+                )
+                .await
+                {
+                    Ok(frame) => boxed_body_from_bytes(frame),
+                    Err(status) => return Ok(status.into_http()),
+                }
+            };
+            inner
+                .ready()
+                .await?
+                .call(Request::from_parts(parts, body))
+                .await
+        })
     }
 }
 
@@ -697,6 +793,12 @@ async fn collect_intercepted_grpc_body(body: BoxBody) -> Result<Bytes, tonic::St
         .await
         .map(http_body_util::Collected::to_bytes)
         .map_err(|err| {
+            // Keep the exact status, including details, of an upstream
+            // body wrapper such as ingress validation.
+            let err = match err.downcast::<tonic::Status>() {
+                Ok(status) => return *status,
+                Err(err) => err,
+            };
             if err.downcast_ref::<LengthLimitError>().is_some() {
                 tonic::Status::resource_exhausted(format!(
                     "gRPC request body exceeds interceptor evaluation limit of {MAX_INTERCEPTED_GRPC_BODY_SIZE} bytes"
@@ -1712,6 +1814,7 @@ mod tests {
         ProviderProfileSnapshotRequest,
         gateway_interceptor_server::{GatewayInterceptor, GatewayInterceptorServer},
     };
+    use openshell_core::rpc_error::StatusExt as _;
     use std::convert::Infallible;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2093,6 +2196,274 @@ mod tests {
         let collected = response.into_body().collect().await.unwrap();
         assert_eq!(collected.to_bytes(), committed_body);
         interceptor_task.abort();
+    }
+
+    fn with_unknown_field(mut message: Vec<u8>, tag: u64) -> Vec<u8> {
+        prost::encoding::encode_varint(tag << 3, &mut message);
+        prost::encoding::encode_varint(1, &mut message);
+        message
+    }
+
+    fn status_from_response(response: &Response<tonic::body::Body>) -> tonic::Status {
+        tonic::Status::from_header_map(response.headers()).expect("trailers-only status response")
+    }
+
+    fn assert_unknown_field_status(status: &tonic::Status, field: &str) {
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let details = openshell_core::rpc_error::decode_details(status).expect("status details");
+        assert_eq!(
+            details.error_info().unwrap().reason,
+            openshell_core::rpc_error::UNKNOWN_PROTOBUF_FIELD
+        );
+        let violations = &details.bad_request().unwrap().field_violations;
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].field, field);
+    }
+
+    /// Inner service that counts calls and drains the request body, recording
+    /// the first body error as a `tonic::Status`.
+    fn draining_service(
+        calls: Arc<AtomicUsize>,
+        body_error: Arc<Mutex<Option<tonic::Status>>>,
+    ) -> impl Service<
+        Request<BoxBody>,
+        Response = Response<tonic::body::Body>,
+        Error = Infallible,
+        Future = impl Future<Output = Result<Response<tonic::body::Body>, Infallible>> + Send,
+    > + Clone
+    + Send
+    + 'static {
+        tower::service_fn(move |request: Request<BoxBody>| {
+            let calls = calls.clone();
+            let body_error = body_error.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Err(error) = request.into_body().collect().await {
+                    *body_error.lock().unwrap() = Some(tonic::Status::from_error(error));
+                }
+                Ok::<_, Infallible>(tonic::Status::ok("").into_http())
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_rejects_unknown_unary_field_before_dispatch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body_error = Arc::new(Mutex::new(None));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), body_error.clone()),
+            MAX_GRPC_DECODE_SIZE,
+        );
+
+        let invalid = with_unknown_field(CreateSandboxRequest::default().encode_to_vec(), 900);
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/CreateSandbox")
+            .body(boxed_body_from_bytes(grpc_frame(&invalid)))
+            .unwrap();
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert_unknown_field_status(&status_from_response(&response), "#900");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "rejected before dispatch");
+
+        let valid = CreateSandboxRequest::default().encode_to_vec();
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/CreateSandbox")
+            .body(boxed_body_from_bytes(grpc_frame(&valid)))
+            .unwrap();
+        service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(body_error.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_runs_before_gateway_interceptors() {
+        let (runtime, interceptor_task) = post_commit_test_runtime(CREATE_SANDBOX_RPC).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut service = IngressValidationService::new(
+            GatewayInterceptorGrpcService::new(
+                draining_service(calls.clone(), Arc::new(Mutex::new(None))),
+                Some(runtime),
+                None,
+            ),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let invalid = with_unknown_field(CreateSandboxRequest::default().encode_to_vec(), 900);
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/CreateSandbox")
+            .body(boxed_body_from_bytes(grpc_frame(&invalid)))
+            .unwrap();
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert_unknown_field_status(&status_from_response(&response), "#900");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        interceptor_task.abort();
+    }
+
+    /// A newer restriction nested inside a policy, as a newer CLI or supervisor
+    /// would send it to the policy-bearing RPCs.
+    fn policy_with_newer_restriction() -> Vec<u8> {
+        let rule = policy_with_newer_restriction_rule();
+        // SandboxPolicy.network_policies (tag 5) entry: key 1, value 2.
+        let mut entry = Vec::new();
+        prost::encoding::string::encode(1, &"github".to_string(), &mut entry);
+        prost::encoding::bytes::encode(2, &rule, &mut entry);
+        let mut policy = openshell_core::proto::SandboxPolicy::default().encode_to_vec();
+        prost::encoding::bytes::encode(5, &entry, &mut policy);
+        policy
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_rejects_newer_policy_restrictions() {
+        use openshell_core::proto::{
+            PolicyChunk, SubmitPolicyAnalysisRequest, UpdateConfigRequest,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), Arc::new(Mutex::new(None))),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let policy = policy_with_newer_restriction();
+
+        // UpdateConfig is dual-authenticated, so sandbox callers are checked too.
+        let mut update = UpdateConfigRequest::default().encode_to_vec();
+        prost::encoding::bytes::encode(2, &policy, &mut update);
+
+        // SubmitPolicyAnalysis is sandbox-authenticated, but its proposed rule
+        // reaches a policy type, so it is strict during 0.x.
+        let mut chunk = PolicyChunk {
+            rule_name: "github".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::bytes::encode(4, &policy_with_newer_restriction_rule(), &mut chunk);
+        let mut submit = SubmitPolicyAnalysisRequest::default().encode_to_vec();
+        prost::encoding::bytes::encode(2, &chunk, &mut submit);
+
+        for (path, body, field) in [
+            (
+                "/openshell.v1.OpenShell/UpdateConfig",
+                update,
+                "policy.network_policies[*]#900",
+            ),
+            (
+                "/openshell.v1.OpenShell/SubmitPolicyAnalysis",
+                submit,
+                "proposed_chunks[0].proposed_rule#900",
+            ),
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .body(boxed_body_from_bytes(grpc_frame(&body)))
+                .unwrap();
+            let response = service.ready().await.unwrap().call(request).await.unwrap();
+            assert_unknown_field_status(&status_from_response(&response), field);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A `NetworkPolicyRule` carrying a restriction this build does not know.
+    fn policy_with_newer_restriction_rule() -> Vec<u8> {
+        with_unknown_field(
+            openshell_core::proto::NetworkPolicyRule {
+                name: "github".to_string(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            900,
+        )
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_exempts_internal_runtime_rpcs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body_error = Arc::new(Mutex::new(None));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), body_error.clone()),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/PushSandboxLogs")
+            .body(boxed_body_from_bytes(grpc_frame(&with_unknown_field(
+                Vec::new(),
+                900,
+            ))))
+            .unwrap();
+        service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(body_error.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_ends_client_stream_with_status() {
+        use openshell_core::proto::{ExecSandboxInput, exec_sandbox_input};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body_error = Arc::new(Mutex::new(None));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), body_error.clone()),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let stdin = ExecSandboxInput {
+            payload: Some(exec_sandbox_input::Payload::Stdin(b"ls".to_vec())),
+        }
+        .encode_to_vec();
+        let mut body = grpc_frame(&stdin).to_vec();
+        body.extend_from_slice(&grpc_frame(&with_unknown_field(stdin, 900)));
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/ExecSandboxInteractive")
+            .body(boxed_body_from_bytes(Bytes::from(body)))
+            .unwrap();
+        service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "streams dispatch immediately"
+        );
+        let status = body_error.lock().unwrap().take().expect("stream error");
+        assert_unknown_field_status(&status, "#900");
+    }
+
+    #[tokio::test]
+    async fn ingress_validation_rejects_compressed_requests() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut service = IngressValidationService::new(
+            draining_service(calls.clone(), Arc::new(Mutex::new(None))),
+            MAX_GRPC_DECODE_SIZE,
+        );
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/CreateSandbox")
+            .header("grpc-encoding", "gzip")
+            .body(boxed_body_from_bytes(grpc_frame(&[])))
+            .unwrap();
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(
+            status_from_response(&response).code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn intercepted_grpc_body_collection_preserves_body_status() {
+        let status = tonic::Status::with_error_details(
+            tonic::Code::InvalidArgument,
+            "rejected",
+            openshell_core::rpc_error::ErrorDetails::with_error_info(
+                openshell_core::rpc_error::UNKNOWN_PROTOBUF_FIELD,
+                openshell_core::rpc_error::ERROR_DOMAIN,
+                std::collections::HashMap::new(),
+            ),
+        );
+        let body = BoxBody(
+            StreamBody::new(futures::stream::iter([Err::<
+                http_body::Frame<Bytes>,
+                Box<dyn std::error::Error + Send + Sync>,
+            >(Box::new(status))]))
+            .boxed_unsync(),
+        );
+        let collected = collect_intercepted_grpc_body(body).await.unwrap_err();
+        assert_eq!(collected.code(), tonic::Code::InvalidArgument);
+        assert_eq!(collected.message(), "rejected");
+        assert!(openshell_core::rpc_error::decode_details(&collected).is_some());
     }
 
     #[derive(Clone, Default)]

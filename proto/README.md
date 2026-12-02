@@ -85,6 +85,16 @@ identifies the service being exposed.
 - Review changes against both the public descriptor closure and durable stored
   protobuf closure. The `public_and_durable_schema_inventories_are_complete`
   test in `openshell-server` owns both inventories.
+- Add services, RPCs, messages, fields, enums, and enum values only in a
+  minor release train (`feat:`). The protobuf compatibility check freezes
+  `proto/` during patch trains and fails additive changes there.
+- The gateway rejects request fields and enum values it does not know with
+  `UNKNOWN_PROTOBUF_FIELD`, and refuses stored policies that use them. Leave an
+  unset field at its default so older gateways still accept requests from newer
+  clients.
+- Gate every new policy restriction on a supervisor capability checked by
+  `require_policy_capabilities` in `openshell-server`, so a gateway never
+  delivers a restriction to a supervisor that cannot enforce it.
 - Regenerate Rust, Python, Go, and TypeScript bindings after contract changes.
   Run `mise run pre-commit`, the affected SDK checks, and relevant server tests
   before submitting the change.

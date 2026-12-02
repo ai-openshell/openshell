@@ -31,7 +31,8 @@ publication when there are changes and every blocking qualification check
 passes. A security release may ship sooner.
 
 Stable APIs and other Stable interfaces remain backward-compatible across
-patch releases. Patch releases can contain fixes and additive functionality. A
+patch releases. Patch releases can contain fixes and additive functionality,
+but never new protobuf API definitions; those ship in a minor release. A
 breaking change to a Stable interface requires a minor release with notice and
 migration guidance. Interfaces marked Experimental may change or be removed in
 a patch release.
@@ -44,6 +45,42 @@ updates do not backport features.
 
 Refer to [RFC 0014](https://github.com/ai-openshell/openshell/blob/main/rfc/0014-release-stability/README.md)
 for the complete release and compatibility policy.
+
+### Upgrade order
+
+Upgrade gateways first:
+
+1. Upgrade every gateway replica. Do not use API fields, policy restrictions,
+   or features new in the release until every replica runs it.
+2. Upgrade sandbox supervisors and standalone compute drivers.
+3. Enable new policies or features once the supervisors that enforce them
+   support them.
+
+Collector settings are the exception. Upgrade supervisors and standalone
+compute drivers with or before the gateway before you enable new collector
+`headers`, `headers_file`, or TLS settings under
+[OTLP Export](/how-it-works/gateways/configuration#otlp-export).
+
+The gateway rejects a public API request that uses a protobuf field or enum
+value it does not know with `UNKNOWN_PROTOBUF_FIELD`, so a newer CLI or SDK
+fails fast against an older gateway instead of having restrictions silently
+dropped. Leave the newer fields unset or upgrade the gateway. Refer to
+[API errors](/sdk/api-errors). The gateway also refuses to deliver a stored
+policy, draft, or custom provider profile that uses restrictions it does not
+know, and marks the sandbox configuration as not admitted.
+
+### Roll back a gateway
+
+Before you downgrade gateways, replace or remove policies, drafts, and custom
+provider profiles that use restrictions from the newer release. The older
+gateway marks affected sandbox configurations as not admitted, and supervisors
+apply `policy_validation_failure_mode`: `fail_closed` blocks new egress, and
+`retain_last_valid` keeps the last admitted revision, which may be broader than
+the refused one.
+
+Gateway releases before this validation silently drop restrictions they do not
+know. Do not roll back to one of them while newer restrictions remain in
+storage.
 
 ## Supported Platforms
 

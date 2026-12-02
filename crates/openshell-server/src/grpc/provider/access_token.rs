@@ -672,6 +672,135 @@ mod tests {
         drop(guards);
         assert!(admission.active.lock().unwrap().is_empty());
     }
+    /// A provider profile with a brokered token grant credential.
+    fn grant_profile(id: &str) -> openshell_core::proto::ProviderProfile {
+        use openshell_core::proto::{
+            NetworkAccessPreset, NetworkEndpoint, NetworkEnforcementMode,
+            ProviderCredentialTokenGrant, ProviderProfile, ProviderProfileCredential,
+        };
+        ProviderProfile {
+            id: id.into(),
+            display_name: id.into(),
+            credentials: vec![ProviderProfileCredential {
+                name: "access_token".into(),
+                auth_style: "bearer".into(),
+                header_name: "Authorization".into(),
+                token_grant: Some(ProviderCredentialTokenGrant {
+                    token_endpoint: "https://identity.example.test/token".into(),
+                    audience: "resource".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            endpoints: vec![NetworkEndpoint {
+                host: "api.example.test".into(),
+                port: 443,
+                protocol: "rest".into(),
+                access: NetworkAccessPreset::ReadOnly.into(),
+                enforcement: NetworkEnforcementMode::Enforce.into(),
+                path: "/**".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_workspace_profile_never_falls_back_to_the_platform_grant() {
+        use crate::persistence::ObjectType as _;
+        use crate::storage_proto::StoredProviderProfile;
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+
+        let state = crate::grpc::test_support::test_server_state().await;
+        // A readable platform profile `graph` with a token grant.
+        state
+            .store
+            .put_message(&crate::provider_profile_sources::stored_provider_profile(
+                grant_profile("graph"),
+            ))
+            .await
+            .unwrap();
+        let provider = Provider {
+            metadata: Some(ObjectMeta {
+                id: "provider-graph-id".into(),
+                name: "graph-provider".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            r#type: "graph".into(),
+            // Workspace-scoped resolution: a workspace profile wins.
+            profile_workspace: "default".into(),
+            ..Default::default()
+        };
+        state.store.put_message(&provider).await.unwrap();
+        let sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "sb-graph".into(),
+                name: "graph".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            spec: Some(openshell_core::proto::SandboxSpec {
+                providers: vec!["graph-provider".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.store.put_message(&sandbox).await.unwrap();
+        let mut configured = HashMap::new();
+        insert_dynamic_credentials_for_profile(
+            &mut configured,
+            &openshell_providers::ProviderTypeProfile::from_proto(&grant_profile("graph")),
+            "graph-provider",
+            "provider-graph-id",
+        )
+        .unwrap();
+        let key = configured
+            .into_keys()
+            .next()
+            .expect("a configured grant key");
+
+        // With only the platform profile, the grant is authorized.
+        assert!(grant_configuration(&state, "sb-graph", &key).await.is_ok());
+
+        // A workspace profile `graph` that this build cannot read safely now
+        // shadows it, and resolution must not fall back to the platform one.
+        let mut endpoint = openshell_core::proto::NetworkEndpoint::default().encode_to_vec();
+        prost::encoding::encode_varint(900 << 3, &mut endpoint);
+        prost::encoding::encode_varint(1, &mut endpoint);
+        let mut body = grant_profile("graph").encode_to_vec();
+        prost::encoding::bytes::encode(6, &endpoint, &mut body);
+        let mut stored = StoredProviderProfile {
+            metadata: Some(ObjectMeta {
+                id: "workspace-graph".into(),
+                name: "graph".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            profile: None,
+        }
+        .encode_to_vec();
+        prost::encoding::bytes::encode(2, &body, &mut stored);
+        state
+            .store
+            .put(
+                StoredProviderProfile::object_type(),
+                "workspace-graph",
+                "graph",
+                "default",
+                &stored,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let error = grant_configuration(&state, "sb-graph", &key)
+            .await
+            .err()
+            .expect("an unreadable workspace profile refuses the grant");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    }
+
     #[tokio::test]
     async fn broker_requires_a_signed_session_even_with_a_sandbox_principal() {
         let state = crate::grpc::test_support::test_server_state().await;

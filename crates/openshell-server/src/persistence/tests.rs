@@ -3331,3 +3331,350 @@ async fn postgres_atomic_write_groups_run_on_a_one_connection_pool() {
     drop(store);
     schema.drop_schema().await;
 }
+
+/// Encode `sandbox` with `policy` as the raw bytes of its `spec.policy`.
+fn sandbox_with_raw_policy(sandbox: &Sandbox, policy: &[u8]) -> Vec<u8> {
+    crate::wire_validation::sandbox_policy::splice_spec_policy(
+        &sandbox.encode_to_vec(),
+        Some(policy),
+    )
+    .unwrap()
+}
+
+/// Append an unknown varint field, as a newer gateway's restriction would.
+fn with_unknown_field(mut payload: Vec<u8>, tag: u64) -> Vec<u8> {
+    prost::encoding::encode_varint(tag << 3, &mut payload);
+    prost::encoding::encode_varint(1, &mut payload);
+    payload
+}
+
+fn rfc0027_sandbox(id: &str) -> Sandbox {
+    Sandbox {
+        metadata: Some(ProtoObjectMeta {
+            id: id.to_string(),
+            name: id.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        spec: Some(SandboxSpec {
+            policy: Some(SandboxPolicy {
+                version: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+async fn stored_spec_policy(store: &Store, id: &str) -> Option<Vec<u8>> {
+    let record = store
+        .get(Sandbox::object_type(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::wire_validation::sandbox_policy::extract_spec_policy(&record.payload).unwrap()
+}
+
+#[tokio::test]
+async fn sandbox_updates_preserve_newer_spec_policy_bytes() {
+    let store = test_store().await;
+    let sandbox = rfc0027_sandbox("sandbox-newer-policy");
+    let known = sandbox.spec.as_ref().unwrap().policy.clone().unwrap();
+    let newer = with_unknown_field(known.encode_to_vec(), 900);
+    store
+        .put(
+            Sandbox::object_type(),
+            "sandbox-newer-policy",
+            "sandbox-newer-policy",
+            "default",
+            &sandbox_with_raw_policy(&sandbox, &newer),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // An unrelated read-modify-write keeps the newer restriction.
+    store
+        .update_message_cas::<Sandbox, _>("sandbox-newer-policy", 0, |sandbox| {
+            sandbox
+                .metadata
+                .as_mut()
+                .unwrap()
+                .labels
+                .insert("team".to_string(), "infra".to_string());
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_spec_policy(&store, "sandbox-newer-policy").await,
+        Some(newer.clone())
+    );
+    let mut current = store
+        .get_message::<Sandbox>("sandbox-newer-policy")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.metadata.as_ref().unwrap().labels["team"], "infra");
+
+    // So does an unconditional rewrite and an atomic group update.
+    store.put_message(&current).await.unwrap();
+    assert_eq!(
+        stored_spec_policy(&store, "sandbox-newer-policy").await,
+        Some(newer.clone())
+    );
+    let record = store
+        .get(Sandbox::object_type(), "sandbox-newer-policy")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .write_atomically(&[super::AtomicWrite::Update {
+            object_type: Sandbox::object_type().to_string(),
+            id: "sandbox-newer-policy".to_string(),
+            payload: current.encode_to_vec(),
+            expected_version: record.resource_version,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_spec_policy(&store, "sandbox-newer-policy").await,
+        Some(newer)
+    );
+
+    // A replacement made from a stale read is refused; one made from a fresh
+    // read wins.
+    let replacement = SandboxPolicy {
+        version: 2,
+        ..Default::default()
+    };
+    current.spec.as_mut().unwrap().policy = Some(replacement.clone());
+    assert!(matches!(
+        store.put_message(&current).await,
+        Err(PersistenceError::Conflict { .. })
+    ));
+    let mut current = store
+        .get_message::<Sandbox>("sandbox-newer-policy")
+        .await
+        .unwrap()
+        .unwrap();
+    current.spec.as_mut().unwrap().policy = Some(replacement.clone());
+    store.put_message(&current).await.unwrap();
+    assert_eq!(
+        stored_spec_policy(&store, "sandbox-newer-policy").await,
+        Some(replacement.encode_to_vec())
+    );
+}
+
+#[tokio::test]
+async fn policy_revision_projection_preserves_newer_spec_policy_bytes() {
+    let store = test_store().await;
+    let sandbox = rfc0027_sandbox("sandbox-projection");
+    let known = sandbox.spec.as_ref().unwrap().policy.clone().unwrap();
+    let newer = with_unknown_field(known.encode_to_vec(), 900);
+    store
+        .put(
+            Sandbox::object_type(),
+            "sandbox-projection",
+            "sandbox-projection",
+            "default",
+            &sandbox_with_raw_policy(&sandbox, &newer),
+            None,
+        )
+        .await
+        .unwrap();
+
+    store
+        .put_policy_revision_atomic(&AtomicPolicyRevisionWrite {
+            id: "projection-revision".to_string(),
+            sandbox_id: "sandbox-projection".to_string(),
+            workspace: "default".to_string(),
+            version: 1,
+            policy_payload: known.encode_to_vec(),
+            policy_hash: "hash".to_string(),
+            provenance: StdHashMap::new(),
+            expected_resource_version: 0,
+            annotations: StdHashMap::from([("note".to_string(), "projected".to_string())]),
+            backfill_policy: Some(known),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stored_spec_policy(&store, "sandbox-projection").await,
+        Some(newer)
+    );
+}
+
+#[tokio::test]
+async fn provider_profiles_with_unknown_endpoint_fields_fail_to_load() {
+    use crate::storage_proto::StoredProviderProfile;
+    use openshell_core::proto::{NetworkEndpoint, ProviderProfile};
+
+    let store = test_store().await;
+    let mut profile = ProviderProfile {
+        id: "custom".to_string(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    // ProviderProfile.endpoints (tag 6) with a newer endpoint restriction.
+    let endpoint = with_unknown_field(
+        NetworkEndpoint {
+            host: "api.example.com".to_string(),
+            port: 443,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        900,
+    );
+    prost::encoding::encode_key(6, prost::encoding::WireType::LengthDelimited, &mut profile);
+    prost::encoding::encode_varint(endpoint.len() as u64, &mut profile);
+    profile.extend_from_slice(&endpoint);
+    let mut stored = Vec::new();
+    prost::encoding::encode_key(2, prost::encoding::WireType::LengthDelimited, &mut stored);
+    prost::encoding::encode_varint(profile.len() as u64, &mut stored);
+    stored.extend_from_slice(&profile);
+    store
+        .put(
+            StoredProviderProfile::object_type(),
+            "custom-id",
+            "custom",
+            "default",
+            &stored,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let error = store
+        .get_message::<StoredProviderProfile>("custom-id")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PersistenceError::UnknownFields(_)),
+        "{error}"
+    );
+    let status = crate::grpc::persistence_error_to_status(error, "fetch provider profile");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+}
+
+/// Overlapping writes to a sandbox whose policy another writer changes: an
+/// update that loses the race keeps the winning policy or gets a conflict,
+/// and never restores or erases a restriction it did not see.
+async fn assert_overlapping_sandbox_writes_never_restore_stale_policy(store: &Store) {
+    let id = "sandbox-overlap";
+    let sandbox = rfc0027_sandbox(id);
+    let known = sandbox.spec.as_ref().unwrap().policy.clone().unwrap();
+    let newer = with_unknown_field(known.encode_to_vec(), 900);
+    let write_raw = |policy: Vec<u8>| {
+        let payload = sandbox_with_raw_policy(&sandbox, &policy);
+        async move {
+            store
+                .put(Sandbox::object_type(), id, id, "default", &payload, None)
+                .await
+                .unwrap();
+        }
+    };
+    let label_update = || async {
+        let mut decoded = store.get_message::<Sandbox>(id).await.unwrap().unwrap();
+        decoded
+            .metadata
+            .as_mut()
+            .unwrap()
+            .labels
+            .insert("team".to_string(), "infra".to_string());
+        decoded.encode_to_vec()
+    };
+    let version = || async {
+        store
+            .get(Sandbox::object_type(), id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resource_version
+    };
+
+    // 1. A label update read before a concurrent policy replacement gets a
+    //    conflict instead of overwriting the replacement.
+    write_raw(newer.clone()).await;
+    let payload_a = label_update().await;
+    let replacement = SandboxPolicy {
+        version: 2,
+        ..Default::default()
+    };
+    store
+        .update_message_cas::<Sandbox, _>(id, 0, |sandbox| {
+            sandbox.spec.as_mut().unwrap().policy = Some(replacement.clone());
+        })
+        .await
+        .unwrap();
+    let error = store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PersistenceError::Conflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        stored_spec_policy(store, id).await,
+        Some(replacement.encode_to_vec())
+    );
+
+    // 2. A restriction added after the writer's preservation read survives:
+    //    the attempt decided on the earlier row cannot commit, and the retry
+    //    keeps the restriction.
+    write_raw(known.encode_to_vec()).await;
+    let stale = store
+        .get(Sandbox::object_type(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload_a = label_update().await;
+    write_raw(newer.clone()).await;
+    let attempt = store
+        .put_existing_sandbox(&stale, id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(attempt, super::SandboxWriteAttempt::RowChanged),
+        "{attempt:?}"
+    );
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert_eq!(stored_spec_policy(store, id).await, Some(newer.clone()));
+
+    // 3. Two overlapping unrelated updates keep the newer restriction, and an
+    //    unconditional write to an existing row advances its version.
+    let payload_a = label_update().await;
+    let payload_b = label_update().await;
+    let before = version().await;
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_b, None)
+        .await
+        .unwrap();
+    assert!(version().await > before);
+    store
+        .put(Sandbox::object_type(), id, id, "default", &payload_a, None)
+        .await
+        .unwrap();
+    assert_eq!(stored_spec_policy(store, id).await, Some(newer));
+}
+
+#[tokio::test]
+async fn sqlite_overlapping_sandbox_writes_never_restore_stale_policy() {
+    let store = test_store().await;
+    assert_overlapping_sandbox_writes_never_restore_stale_policy(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run mise run test:rust:postgres"]
+async fn postgres_overlapping_sandbox_writes_never_restore_stale_policy() {
+    let schema = super::test_postgres::TestSchema::create("sandbox_policy_overlap").await;
+    let store = schema.connect_store().await;
+    assert_overlapping_sandbox_writes_never_restore_stale_policy(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
