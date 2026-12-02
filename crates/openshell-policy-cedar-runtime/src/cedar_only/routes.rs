@@ -128,10 +128,8 @@ impl LoadedPolicy {
                     .build()
             );
         }
-        let transport_analysis = openshell_policy_cedar_adapter::analyze_engine_provider_transports(
-            &cedar,
-            &policy.provider_credential_rules,
-        );
+        let transport_analysis =
+            openshell_policy_cedar_adapter::analyze_engine_provider_transports(&cedar, policy);
         if !transport_analysis.conflicts.is_empty() {
             return Err(miette::miette!(
                 "provider credential rules have conflicting endpoint transports with Cedar policy: {}",
@@ -866,11 +864,7 @@ fn selector_matches(host_pattern: &str, ports: &[u16], host: &str, port: u16) ->
     if !ports.contains(&port) || host_pattern.is_empty() {
         return false;
     }
-    if host_pattern.contains('*') {
-        openshell_core::host_pattern::host_matches(host_pattern, host).unwrap_or(false)
-    } else {
-        host_pattern == host
-    }
+    openshell_policy_cedar_adapter::endpoint_host_matches(host_pattern, host)
 }
 
 /// One `endpoint_settings` entry: an endpoint selector and its settings.

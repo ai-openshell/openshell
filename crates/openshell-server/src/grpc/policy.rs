@@ -2143,11 +2143,8 @@ fn validate_effective_policy_ambiguities(policy: &ProtoSandboxPolicy) -> Result<
     validate_endpoint_ambiguities(policy)?;
     #[cfg(feature = "experimental")]
     if policy.is_cedar() {
-        let cedar = openshell_policy::cedar_analyze_provider_transports(
-            policy.cedar_source(),
-            &policy.provider_credential_rules,
-        )
-        .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
+        let cedar = openshell_policy::cedar_analyze_provider_transports(policy)
+            .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
         if !cedar.conflicts.is_empty() {
             return Err(Status::failed_precondition(format!(
                 "network endpoint ambiguity validation failed:\n{}",
@@ -3002,11 +2999,8 @@ fn compute_effective_policy_analysis(
     if policy.is_cedar() {
         #[cfg(feature = "experimental")]
         {
-            let cedar = openshell_policy::cedar_analyze_provider_transports(
-                policy.cedar_source(),
-                &policy.provider_credential_rules,
-            )
-            .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
+            let cedar = openshell_policy::cedar_analyze_provider_transports(policy)
+                .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
             let ambiguity_error = (!cedar.conflicts.is_empty()).then(|| {
                 format!(
                     "network endpoint ambiguity validation failed:\n{}",
@@ -13851,6 +13845,58 @@ when {{ context.method == "GET" }};"#
                 requires_support
             );
         }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn cedar_settings_transport_conflict_is_rejected_at_both_admission_checks() {
+        use openshell_core::proto::NetworkTransport;
+        let mut policy = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                    resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+                permit (principal, action == Sandbox::Action::"HttpRequest",
+                    resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+                when { context.method == "GET" };"#
+                    .into(),
+            }),
+            ..Default::default()
+        };
+        let mut provider = test_policy_with_rule("provider", "api.example.com");
+        let ep = &mut provider
+            .network_policies
+            .get_mut("provider")
+            .unwrap()
+            .endpoints[0];
+        ep.transport = NetworkTransport::Plaintext as i32;
+        policy.provider_credential_rules = provider.network_policies;
+        validate_effective_policy_ambiguities(&policy).unwrap();
+        assert!(
+            compute_effective_policy_analysis(&policy)
+                .unwrap()
+                .ambiguity_error
+                .is_none()
+        );
+        policy.endpoint_settings.push(NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/v1/**".into(),
+            allow_encoded_slash: true,
+            ..Default::default()
+        });
+        assert!(
+            validate_effective_policy_ambiguities(&policy)
+                .unwrap_err()
+                .message()
+                .contains("/v1/**")
+        );
+        assert!(
+            compute_effective_policy_analysis(&policy)
+                .unwrap()
+                .ambiguity_error
+                .unwrap()
+                .contains("/v1/**")
+        );
     }
 
     #[cfg(feature = "experimental")]
