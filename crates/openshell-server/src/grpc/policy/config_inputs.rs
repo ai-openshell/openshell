@@ -10,8 +10,6 @@
 //! independent, not one database transaction, and credential values are
 //! resolved later by the provider builder alone.
 
-use std::sync::Arc;
-
 use openshell_core::proto::Sandbox;
 use tonic::Status;
 
@@ -51,7 +49,7 @@ impl SandboxConfigInputs {
 /// serves it only providers its parent still has, whether or not a sync has
 /// reached it.
 pub async fn load_sandbox_config_inputs(
-    state: &Arc<ServerState>,
+    state: &ServerState,
     mut sandbox: Sandbox,
 ) -> Result<SandboxConfigInputs, Status> {
     super::super::sandbox::keep_parent_providers(state, &mut sandbox).await?;

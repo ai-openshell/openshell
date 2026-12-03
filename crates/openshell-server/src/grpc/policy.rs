@@ -2948,7 +2948,7 @@ pub(super) async fn load_sandbox_config(
 ///
 /// This is a read-only projection shared by polling and stream delivery.
 pub async fn build_sandbox_config_snapshot(
-    state: &Arc<ServerState>,
+    state: &ServerState,
     sandbox: &Sandbox,
 ) -> Result<SandboxConfigSnapshot, Status> {
     let inputs = load_sandbox_config_inputs(state, sandbox.clone()).await?;
@@ -3231,7 +3231,6 @@ pub async fn initialize_policy_history(
     store: &Store,
     sandbox: &Sandbox,
     status: InitialPolicyHistoryStatus,
-    provenance: HashMap<String, String>,
 ) -> Result<bool, Status> {
     let Some(policy) = sandbox.spec.as_ref().and_then(|spec| spec.policy.as_ref()) else {
         return Ok(false);
@@ -3258,7 +3257,7 @@ pub async fn initialize_policy_history(
                 load_error: None,
                 created_at_ms: current_time_ms(),
                 loaded_at_ms: None,
-                provenance,
+                provenance: HashMap::new(),
             },
             sandbox.object_workspace(),
         )
@@ -3296,7 +3295,6 @@ pub async fn backfill_legacy_policy_history(state: &Arc<ServerState>) -> Result<
                 state.store.as_ref(),
                 &sandbox,
                 InitialPolicyHistoryStatus::Loaded,
-                HashMap::new(),
             )
             .await
             {
@@ -3941,7 +3939,7 @@ pub(super) async fn load_sandbox_provider_environment(
 
 /// Build the complete provider environment for one persisted sandbox.
 pub async fn build_provider_environment_snapshot(
-    state: &Arc<ServerState>,
+    state: &ServerState,
     sandbox: &Sandbox,
     supports_static_credential_bindings: bool,
     supports_stable_placeholder_environment_keys: bool,
