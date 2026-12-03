@@ -2476,6 +2476,15 @@ fn stale_ssh_config_warning(gateway: &str, workspace: &str, sandbox: &str) -> St
 }
 
 fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<String> {
+    render_ssh_config_for_alias(gateway, name, workspace, &host_alias(name, workspace))
+}
+
+fn render_ssh_config_for_alias(
+    gateway: &str,
+    name: &str,
+    workspace: &str,
+    host_alias: &str,
+) -> Result<String> {
     let exe = std::env::current_exe().into_diagnostic()?;
     let (selector, target) = match gateway.split_once("://") {
         Some((scheme, rest))
@@ -2513,7 +2522,6 @@ fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<Strin
         shell_escape(workspace).replace('%', "%%"),
         shell_escape(&pin.ssh_path()),
     );
-    let host_alias = host_alias(name, workspace);
     let options = pin
         .ssh_options()
         .into_iter()
@@ -2683,18 +2691,65 @@ fn upsert_host_block(contents: &str, alias: &str, block: &str) -> String {
 }
 
 pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<PathBuf> {
-    let block = render_ssh_config(gateway, name, workspace)?;
+    install_ssh_config_for_alias(gateway, name, workspace, &host_alias(name, workspace))
+}
+
+pub fn install_ssh_alias(
+    gateway: &str,
+    name: &str,
+    workspace: &str,
+    alias: Option<&str>,
+) -> Result<String> {
+    let alias = alias.map_or_else(|| host_alias(name, workspace), str::to_owned);
+    if alias.len() > 253
+        || !alias
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !alias
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return Err(miette::miette!(
+            "SSH alias must start with a letter or digit and contain only letters, digits, periods or hyphens"
+        ));
+    }
+    install_ssh_config_for_alias(gateway, name, workspace, &alias)?;
+    Ok(alias)
+}
+
+fn install_ssh_config_for_alias(
+    gateway: &str,
+    name: &str,
+    workspace: &str,
+    alias: &str,
+) -> Result<PathBuf> {
+    let block = render_ssh_config_for_alias(gateway, name, workspace, alias)?;
     let managed_config = openshell_ssh_config_path()?;
     let main_config = user_ssh_config_path()?;
-    ensure_openshell_include(&main_config, &managed_config)?;
 
     if let Some(parent) = managed_config.parent() {
         openshell_core::paths::create_dir_restricted(parent)?;
     }
+    if let Some(parent) = main_config.parent() {
+        fs::create_dir_all(parent)
+            .into_diagnostic()
+            .wrap_err("failed to create ~/.ssh directory")?;
+    }
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(main_config.with_file_name("config.openshell.lock"))
+        .into_diagnostic()
+        .wrap_err("failed to open the OpenShell SSH configuration lock")?;
+    lock.lock()
+        .into_diagnostic()
+        .wrap_err("failed to lock the OpenShell SSH configuration")?;
+    ensure_openshell_include(&main_config, &managed_config)?;
 
-    let alias = host_alias(name, workspace);
     let contents = fs::read_to_string(&managed_config).unwrap_or_default();
-    let updated = replace_earlier_release_entries(&upsert_host_block(&contents, &alias, &block));
+    let updated = replace_earlier_release_entries(&upsert_host_block(&contents, alias, &block));
     fs::write(&managed_config, updated)
         .into_diagnostic()
         .wrap_err("failed to write OpenShell SSH config")?;
@@ -3262,6 +3317,28 @@ mod tests {
                     1
                 );
                 assert!(managed_contents.contains("ProxyCommand"));
+            });
+    }
+
+    #[test]
+    fn install_ssh_alias_keeps_same_named_sandboxes_on_distinct_gateways() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", xdg.path())
+            .run(|| {
+                for (gateway, alias) in [("one", "rex-demo-one"), ("two", "rex-demo-two")] {
+                    assert_eq!(
+                        install_ssh_alias(gateway, "demo", "default", Some(alias)).unwrap(),
+                        alias,
+                    );
+                }
+                assert!(install_ssh_alias("one", "demo", "default", Some("*")).is_err());
+                let config = fs::read_to_string(openshell_ssh_config_path().unwrap()).unwrap();
+                assert!(config.contains("Host rex-demo-one"));
+                assert!(config.contains("Host rex-demo-two"));
+                assert_eq!(config.matches("StrictHostKeyChecking yes").count(), 2);
             });
     }
 

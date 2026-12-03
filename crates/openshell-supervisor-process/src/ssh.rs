@@ -4,6 +4,7 @@
 //! Embedded SSH server for sandbox access.
 
 mod input;
+mod streamlocal;
 mod upload;
 
 #[cfg(test)]
@@ -630,6 +631,28 @@ impl russh::server::Handler for SshHandler {
             let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut tcp_stream).await;
         });
 
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !streamlocal::is_workspace_socket(socket_path) {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        tokio::spawn(streamlocal::forward(
+            self.boundary_exec.clone(),
+            socket_path.to_owned(),
+            channel,
+            reply,
+        ));
         Ok(())
     }
 
@@ -1947,6 +1970,24 @@ mod tests {
                 error,
                 russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_streamlocal_rejects_outside_workspace_and_failed_exec() {
+        let client = authenticated_test_client().await;
+        for (path, failure) in [
+            (
+                "/run/openshell/control.sock",
+                ChannelOpenFailure::AdministrativelyProhibited,
+            ),
+            ("/sandbox/listener.sock", ChannelOpenFailure::ConnectFailed),
+        ] {
+            let error = client
+                .channel_open_direct_streamlocal(path)
+                .await
+                .expect_err("channel opening must fail");
+            assert!(matches!(error, russh::Error::ChannelOpenFailure(code) if code == failure));
         }
     }
 
