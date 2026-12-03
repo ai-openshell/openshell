@@ -203,10 +203,12 @@ fn call_was_not_processed(status: &Status) -> bool {
 /// Failures with an unknown outcome and every answer from the service are
 /// returned as they are.
 ///
-/// `call` builds and sends one attempt. No retry runs past `deadline`, or past
-/// a fixed window when there is none, and the failure of the last attempt is
-/// returned. The first attempt is the caller's to cut short; a retry still
-/// running at the deadline is abandoned and the failure before it is returned.
+/// `call` builds and sends one attempt. A retry starts only if it leaves at
+/// least the pause it waited to answer before `deadline` (or before a fixed
+/// window when there is none), so a service that keeps refusing the call is
+/// reported as such and not as one that timed out. The failure of the last
+/// attempt is returned. An attempt still running at `deadline` is the caller's
+/// to cut short.
 pub async fn call_with_retries<T, F, Fut>(
     deadline: Option<tokio::time::Instant>,
     mut call: F,
@@ -218,23 +220,18 @@ where
     let give_up =
         deadline.unwrap_or_else(|| tokio::time::Instant::now() + UNPROCESSED_RETRY_WINDOW);
     let mut pause = UNPROCESSED_RETRY_FIRST_PAUSE;
-    let mut status = match call().await {
-        Ok(response) => return Ok(response),
-        Err(status) => status,
-    };
-    while call_was_not_processed(&status) && tokio::time::Instant::now() + pause < give_up {
+    loop {
+        let status = match call().await {
+            Ok(response) => return Ok(response),
+            Err(status) => status,
+        };
+        // The retry starts one `pause` from now and keeps one more to answer.
+        if !call_was_not_processed(&status) || tokio::time::Instant::now() + 2 * pause > give_up {
+            return Err(status);
+        }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(UNPROCESSED_RETRY_MAX_PAUSE);
-        // The caller's timeout fires at the same instant as this one. A
-        // `Timeout` polls its future before its timer, so the caller's sees
-        // this settled failure instead of timing out.
-        status = match tokio::time::timeout_at(give_up, call()).await {
-            Ok(Ok(response)) => return Ok(response),
-            Ok(Err(status)) => status,
-            Err(_) => break,
-        };
     }
-    Err(status)
 }
 
 fn validate_config(config: &ExtensionChannelConfig) -> Result<(), TransportError> {
@@ -533,7 +530,7 @@ mod tests {
         assert!(call_was_not_processed(&result.unwrap_err()));
         let elapsed = started.elapsed();
         assert!(elapsed <= UNPROCESSED_RETRY_WINDOW);
-        assert!(elapsed + UNPROCESSED_RETRY_MAX_PAUSE > UNPROCESSED_RETRY_WINDOW);
+        assert!(elapsed + 2 * UNPROCESSED_RETRY_MAX_PAUSE > UNPROCESSED_RETRY_WINDOW);
     }
 
     #[tokio::test(start_paused = true)]
@@ -548,13 +545,14 @@ mod tests {
             assert!(status.to_string().contains("connect failure"), "{status}");
             let elapsed = started.elapsed();
             assert!(elapsed <= timeout);
-            assert!(elapsed + UNPROCESSED_RETRY_MAX_PAUSE > timeout);
+            assert!(elapsed + 2 * UNPROCESSED_RETRY_MAX_PAUSE > timeout);
         }
     }
 
-    /// With instant refusals the retries run at 0, 5, 15, 35, 75, 155, 255 and
-    /// 355 ms. The deadline leaves the last one 1 ms, which a refusal that
-    /// takes 5 ms to arrive overruns, even though the backoff woke in time.
+    /// With instant refusals the retries would run at 0, 5, 15, 35, 75, 155,
+    /// 255 and 355 ms. The 355 ms retry is not started, because it would have
+    /// 1 ms to answer before the 356 ms deadline: a refusal that takes 5 ms to
+    /// arrive would overrun it and read as a timeout.
     #[tokio::test(start_paused = true)]
     async fn a_retry_started_just_before_the_deadline_returns_the_transport_failure() {
         let start = tokio::time::Instant::now();
@@ -573,7 +571,52 @@ mod tests {
         assert!(call_was_not_processed(&result.unwrap_err()));
     }
 
-    /// A backoff that ends at the deadline leaves no time for another attempt.
+    /// A retry that connected and then hangs is a slow service, not a
+    /// refusal: the caller's timeout reports it, as it does for a first attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_hangs_is_left_to_the_caller() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut attempts = 0;
+        let result = tokio::time::timeout_at(
+            deadline,
+            call_with_retries(Some(deadline), || {
+                attempts += 1;
+                let hangs = attempts > 1;
+                async move {
+                    if hangs {
+                        std::future::pending().await
+                    }
+                    Err::<(), _>(connect_failure(io::ErrorKind::ConnectionRefused))
+                }
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
+    /// Without a deadline the window only limits when a retry starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_started_inside_the_window_may_answer_after_it() {
+        let mut attempts = 0;
+        let answer = call_with_retries(None, || {
+            attempts += 1;
+            let slow = attempts > 1;
+            async move {
+                if slow {
+                    tokio::time::sleep(UNPROCESSED_RETRY_WINDOW + Duration::from_secs(1)).await;
+                    Ok("answer")
+                } else {
+                    Err(connect_failure(io::ErrorKind::ConnectionRefused))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, "answer");
+    }
+
+    /// A backoff that leaves no room to answer starts no retry.
     #[tokio::test(start_paused = true)]
     async fn no_attempt_starts_once_the_backoff_reaches_the_deadline() {
         let deadline = tokio::time::Instant::now() + UNPROCESSED_RETRY_FIRST_PAUSE;
