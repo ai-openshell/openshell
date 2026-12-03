@@ -7,6 +7,7 @@ set -euo pipefail
 
 REAL_GH="${OPENSHELL_REAL_GH:-/usr/bin/gh}"
 GATOR_MARKER='> **gator-agent**'
+GATOR_APP_ID=363243726
 GATOR_PAYLOAD_VERSION="${OPENSHELL_AGENT_PAYLOAD_VERSION:-5}"
 
 if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == app && "${1:-}" == pr && "${2:-}" == review ]]; then
@@ -218,12 +219,21 @@ guard_duplicate_gator_disposition() {
         return 20
     fi
 
-    local existing_comments existing_reviews
-    if ! existing_comments="$($REAL_GH api "repos/$owner/$repo/issues/$number/comments" --paginate --jq '.[] | select(.body | contains("> **gator-agent**")) | .body | @json' 2>/dev/null)"; then
+    local reviewer_id="$GATOR_APP_ID"
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == user ]]; then
+        if ! reviewer_id="$("$REAL_GH" api user | jq -er '.id | numbers | select(. > 0)')"; then
+            echo "openshell-agent: blocked gator write because authenticated GitHub user lookup failed" >&2
+            return 21
+        fi
+    fi
+
+    local history_filter existing_comments existing_reviews
+    history_filter='.[] | select(.user.id == '"$reviewer_id"' and ((.body // "") | contains("> **gator-agent**"))) | .body | @json'
+    if ! existing_comments="$("$REAL_GH" api "repos/$owner/$repo/issues/$number/comments" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing comment lookup failed for $owner/$repo#$number" >&2
         return 21
     fi
-    if ! existing_reviews="$($REAL_GH api "repos/$owner/$repo/pulls/$number/reviews" --paginate --jq '.[] | select(.body | contains("> **gator-agent**")) | .body | @json' 2>/dev/null)"; then
+    if ! existing_reviews="$("$REAL_GH" api "repos/$owner/$repo/pulls/$number/reviews" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing review lookup failed for $owner/$repo#$number" >&2
         return 21
     fi
@@ -267,7 +277,7 @@ guard_gator_approval_review() {
     fi
     # The validated disposition advances to watch-pipeline only when the review
     # is complete and clear. A maintainer can also clear it without a push.
-    if ! jq -e --arg commit "$commit" --argjson maintainers "$maintainer_logins" '
+    if ! jq -e --arg commit "$commit" --argjson app_id "$GATOR_APP_ID" --argjson maintainers "$maintainer_logins" '
         def blocker_entries:
             gsub("\r\n"; "\n") | split("\n")
             | reduce .[] as $line ({in_blockers: false, entries: []};
@@ -285,7 +295,7 @@ guard_gator_approval_review() {
               ((.[0].resolved_by // "" | ascii_downcase) as $resolver |
                ($maintainers | index($resolver)) != null);
         .threads as $threads |
-        [.dispositions[] | select(.author_id == 363243726 and .head_sha == $commit and .is_code_review
+        [.dispositions[] | select(.author_id == $app_id and .head_sha == $commit and .is_code_review
             and (.kind == "issue_comment" or .state == "COMMENTED"))] | last
         | (.summary_body // "") as $body
         | [$body | scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")] as $next

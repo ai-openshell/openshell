@@ -272,6 +272,10 @@ whether every commit has verified maintainer provenance. When that check,
 required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
 in GitHub. The default `user` identity never approves PRs.
 
+Keep one GitHub identity for the life of a watcher. If you change identities,
+the replacement uses its own review history. It considers the previous
+identity's findings as ordinary PR feedback.
+
 GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
 for the App to resolve review threads. Approve the updated permissions on the
 installation before launching. Relaunch older watchers with the default
@@ -474,7 +478,7 @@ Gator may recover by using supported `gh pr view` fields plus REST calls. If it 
 
 ### Same-SHA Duplicate Guard Blocks A Needed Comment
 
-The wrapper intentionally blocks duplicate same-head-SHA gator dispositions. A relaunch should not post again for the same SHA unless one of these applies:
+The wrapper blocks duplicate same-head dispositions from the active GitHub identity. A relaunch with the same identity should not post again for the same SHA unless one of these applies:
 
 - Maintainer explicitly requests a same-SHA public response.
 - The PR is merged or closed and needs terminal cleanup.

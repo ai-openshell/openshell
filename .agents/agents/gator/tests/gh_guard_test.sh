@@ -35,6 +35,12 @@ set -euo pipefail
 
 printf '%s\n' "$*" >> "$MOCK_GH_LOG"
 
+if [[ "$1" == "api" && "$2" == "user" ]]; then
+    [[ "$MOCK_LOOKUP_FAILURE" != "user" ]] || exit 1
+    printf '{"id":42}\n'
+    exit 0
+fi
+
 if [[ "$1" == "api" && "$2" == "repos/ai-openshell/openshell/pulls/1865" ]]; then
     [[ "$MOCK_LOOKUP_FAILURE" != "pull" ]] || exit 1
     jq -n --arg sha '0e4d7af7722fbedce2307d571b0c937a1eb3250f' --argjson draft "$MOCK_CURRENT_IS_DRAFT" '{head:{sha:$sha},draft:$draft}'
@@ -43,17 +49,18 @@ fi
 
 if [[ "$1" == "api" && "$2" == "repos/ai-openshell/openshell/issues/1865/comments" ]]; then
     [[ "$MOCK_LOOKUP_FAILURE" != "comments" ]] || exit 1
-    if [[ -n "$MOCK_EXISTING_BODY" ]]; then
-        jq -Rn --arg body "$MOCK_EXISTING_BODY" '$body'
-    fi
-    if [[ -n "${MOCK_EXTRA_EXISTING_BODY:-}" ]]; then
-        jq -Rn --arg body "$MOCK_EXTRA_EXISTING_BODY" '$body'
-    fi
+    jq -n --argjson id "${MOCK_EXISTING_AUTHOR_ID:-42}" \
+        --arg body "$MOCK_EXISTING_BODY" --arg extra "${MOCK_EXTRA_EXISTING_BODY:-}" \
+        '[$body, $extra] | map(select(length > 0) | {user:{id:$id},body:.})' |
+        jq -r "${!#}"
     exit 0
 fi
 
 if [[ "$1" == "api" && "$2" == "repos/ai-openshell/openshell/pulls/1865/reviews" ]]; then
     [[ "$MOCK_LOOKUP_FAILURE" != "reviews" ]] || exit 1
+    jq -n --argjson id "${MOCK_EXISTING_AUTHOR_ID:-42}" --arg body "${MOCK_EXISTING_REVIEW_BODY:-}" \
+        '[$body | select(length > 0) | {user:{id:$id},body:.}]' |
+        jq -r "${!#}"
     exit 0
 fi
 
@@ -154,6 +161,14 @@ same_sha_body='> **gator-agent**
 
 Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`
 Gator payload: `5`'
+
+OPENSHELL_AGENT_OPTION_GITHUB=app MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_review_case "App can review a head already reviewed by the operator" "" 0
+OPENSHELL_AGENT_OPTION_GITHUB=app MOCK_EXISTING_AUTHOR_ID=363243726 MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_review_case "App cannot review the same head twice" "" 20
+MOCK_EXISTING_AUTHOR_ID=43 \
+    run_review_case "other operators do not reserve the current user's review slot" "$same_sha_body" 0
+run_case "fails closed without the authenticated user identity" "" "$same_sha_body" 21 false user
 
 run_case "blocks duplicate marked comment" \
     "$same_sha_body" \

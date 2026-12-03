@@ -241,7 +241,7 @@ read_input "$@" | jq '
             current_tree: null
         }
     end
-    | .operator_id as $operator_id
+    | (.operator_id // gator_app_id) as $reviewer_id
     | ([.thread_pages[] | thread_pull_request.headRefOid] | map(select(. != null)) | first // null) as $head
     | {
         schema_version: 5,
@@ -264,7 +264,7 @@ read_input "$@" | jq '
         reviews: (
             [
                 .review_pages[]?[]?
-                | select((.body // "") | is_gator_body)
+                | select(.user.id == $reviewer_id and ((.body // "") | is_gator_body))
                 | {
                     disposition_id: ("review:" + (.id | tostring)),
                     review_id: (.id | tostring),
@@ -291,7 +291,7 @@ read_input "$@" | jq '
         issue_comments: (
             [
                 .issue_comment_pages[]?[]?
-                | select((.body // "") | is_gator_body)
+                | select(.user.id == $reviewer_id and ((.body // "") | is_gator_body))
                 | {
                     disposition_id: ("issue-comment:" + (.id | tostring)),
                     comment_id: (.id | tostring),
@@ -323,10 +323,7 @@ read_input "$@" | jq '
                 | select((.comments.nodes | length) > 0)
                 | .comments.nodes[0] as $first
                 | select($first.replyTo == null and (($first.body // "") | is_gator_body))
-                # GitHub reports the App author as gator-review-bot in GraphQL.
-                # Match the stable numeric identity, or the authenticated user.
-                | select($first.author.databaseId |
-                    . != null and (. == gator_app_id or . == $operator_id))
+                | select($first.author.databaseId == $reviewer_id)
                 | {
                     thread_id: .id,
                     finding_id: (

@@ -157,6 +157,7 @@ cat > "$tmp/reviews.json" <<'JSON'
   {
     "id": 4801295794,
     "user": {
+      "id": 42,
       "login": "drew"
     },
     "author_association": "MEMBER",
@@ -184,6 +185,7 @@ cat > "$tmp/issue-comments.json" <<'JSON'
   {
     "id": 9001,
     "user": {
+      "id": 42,
       "login": "drew"
     },
     "author_association": "MEMBER",
@@ -227,7 +229,7 @@ jq -n \
 jq '
   .review_pages[0][0].body += "\n- Specialist consults: review-networking, review-security\n" |
   .issue_comment_pages[0][0].body += "\n- Specialist consults: none\n" |
-  .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes[0].viewerCanResolve = false
+  .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes[1].viewerCanResolve = false
 ' "$tmp/raw-ledger-input.json" > "$tmp/consult-input.json"
 "$LEDGER" --input "$tmp/consult-input.json" > "$tmp/consult-ledger.json"
 jq -e '
@@ -255,16 +257,7 @@ jq -e '
     .reviews[0].payload_version == 2 and
     .issue_comments[0].finding_ids == ["GATOR-11111111-02"] and
     (.reviews[0].summary_body | contains("Keep package verification")) and
-    (.threads | length) == 2 and
-    (
-        .threads[]
-        | select(.thread_id == "resolved-gator-thread")
-        | .is_resolved == true and
-          .resolved_by == "drew" and
-          .finding_id == "gator-inline-3668742319" and
-          .comments[1].body == "This is fine, already have release canaries." and
-          .comments[1].reply_to == 3668742319
-    ) and
+    (.threads | length) == 1 and
     (
         .threads[]
         | select(.thread_id == "open-gator-thread")
@@ -296,9 +289,31 @@ cat > "$tmp/follow-up.json" <<'JSON'
 JSON
 "$SCRIPT_DIR/validate-review-findings" "$tmp/follow-up.json" "$tmp/ledger.json" >/dev/null
 
-jq 'del(.operator_id)' "$tmp/raw-ledger-input.json" > "$tmp/app-input.json"
+jq '
+  .thread_pages[0].data.repository.pullRequest.headRefOid = .review_pages[0][0].commit_id |
+  del(.operator_id)
+' "$tmp/raw-ledger-input.json" > "$tmp/app-input.json"
 "$LEDGER" --input "$tmp/app-input.json" > "$tmp/app-ledger.json"
-jq -e '[.threads[].thread_id] == ["resolved-gator-thread"]' "$tmp/app-ledger.json" >/dev/null
+jq -e '
+  .review_scope.mode == "initial" and
+  .review_telemetry.finding_bearing_rounds == 0 and
+  (.dispositions | length) == 0 and
+  (.threads | length) == 1 and
+  (.threads[0] |
+    .thread_id == "resolved-gator-thread" and
+    .is_resolved == true and
+    .resolved_by == "drew" and
+    .finding_id == "gator-inline-3668742319" and
+    .comments[1].body == "This is fine, already have release canaries." and
+    .comments[1].reply_to == 3668742319)
+' "$tmp/app-ledger.json" >/dev/null
+jq '.operator_id = 44' "$tmp/app-input.json" > "$tmp/other-operator-input.json"
+"$LEDGER" --input "$tmp/other-operator-input.json" > "$tmp/other-operator-ledger.json"
+jq -e '
+  .review_scope.mode == "initial" and
+  (.dispositions | length) == 0 and
+  (.threads | length) == 0
+' "$tmp/other-operator-ledger.json" >/dev/null
 
 jq '
   .review_pages = [] |
@@ -329,7 +344,7 @@ jq '
   .review_pages[0] += [
     {
       "id": 4801295796,
-      "user": {"login": "drew"},
+       "user": {"id": 42, "login": "drew"},
       "author_association": "MEMBER",
       "body": "> **gator-agent**\n\n## PR Review Status\n\nHead SHA: `1211111111111111111111111111111111111111`\n\nGATOR-12111111-01",
       "state": "COMMENTED",
@@ -338,7 +353,7 @@ jq '
     },
     {
       "id": 4801295797,
-      "user": {"login": "drew"},
+       "user": {"id": 42, "login": "drew"},
       "author_association": "MEMBER",
       "body": "> **gator-agent**\n\n## PR Review Status\n\nHead SHA: `1311111111111111111111111111111111111111`\n\nGATOR-13111111-01",
       "state": "COMMENTED",
@@ -425,7 +440,7 @@ OPENSHELL_AGENT_OPTION_GITHUB=user PATH="$tmp/mock-bin:$PATH" \
     "$LEDGER" ai-openshell openshell 4288 > "$tmp/live-ledger.json"
 jq -e --arg patch "$expected_patch" --arg head "$head" '
   .current_patch_id == $patch and .review_scope.current_head_sha == $head and
-  [.threads[].thread_id] == ["open-gator-thread", "resolved-gator-thread"]
+   [.threads[].thread_id] == ["open-gator-thread"]
 ' "$tmp/live-ledger.json" >/dev/null
 if PATH="$tmp/mock-bin:$PATH" "$SCRIPT_DIR/resolve-gator-review-threads" \
     "$tmp/live-ledger.json" GATOR-11111111-04 >/dev/null 2>&1; then
@@ -446,7 +461,8 @@ jq '
   .review_pages = [] |
   .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes = [] |
   .issue_comment_pages = [[{
-    id: 9900,
+     id: 9900,
+     user: {id: 42},
     body: "> **gator-agent**\n\n## Blocked\n\nHead SHA: `2222222222222222222222222222222222222222`\nReview mode: `initial; reviewer deferred for process blockers`\nBlocked reason: `test_dispatch_required`",
     created_at: "2026-07-28T20:00:00Z"
   }]]
@@ -469,7 +485,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 23
+   abort unless manifest.fetch("payload_version") == 24
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -481,7 +497,7 @@ rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
 rg -q 'review-feedback-ledger ai-openshell openshell <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
-rg -q 'Every prior Gator finding is a durable review disposition' \
+rg -q 'Keep the same GitHub identity for the life of a watcher' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'review feedback ledger' "$GATOR_DIR/prompts/gator.md"
 rg -Fq 'gh pr checks <pr-number> --required' "$GATOR_DIR/skills/gator-gate/SKILL.md"

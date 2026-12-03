@@ -106,7 +106,7 @@ Incorporate third-party feedback only when the PR author or a maintainer explici
 
 When you incorporate trusted author or maintainer feedback, acknowledge the person plainly and specifically. Name the actor, briefly paraphrase their point, and explain what you checked or how it changed the disposition. Keep the tone direct, helpful, and conversational rather than bureaucratic. Good examples: "Thanks @alice, I checked the clippy concern you raised and adjusted the remaining request accordingly" or "@bob's note about the failing E2E run is now resolved by the latest run." Do not thank, mention, or summarize ignored third-party commentary unless a trusted actor explicitly acknowledged it.
 
-The one-comment-per-head-SHA rule is stronger than the human response disposition rule. If the current head SHA already has a marked gator comment or PR review, do not post a same-SHA human response disposition unless a maintainer explicitly asks for a same-SHA public response.
+The one-disposition-per-head rule applies to the active GitHub identity. If that identity already posted a marked disposition for the current head, post a same-head response only when a maintainer explicitly requests it.
 
 When a trusted human response claims that requested changes were made, re-check the latest head and publicly disposition the response in a new marked comment only when no marked gator comment/review exists for that head SHA:
 
@@ -114,15 +114,18 @@ When a trusted human response claims that requested changes were made, re-check 
 - If the response does not resolve the feedback, explicitly acknowledge the response and list what remains unresolved.
 - If the response is ambiguous, ask the minimal clarifying question and keep the appropriate waiting state.
 
-The disposition must mention the relevant trusted human response by author or timestamp when useful, include the current head SHA for PRs, and explain the next expected action. Do not edit the canonical gator comment for this disposition; continue the thread with a new comment only when the current head SHA does not already have a marked gator disposition.
+The disposition must mention the relevant trusted human response by author or timestamp when useful, include the current head SHA for PRs, and explain the next expected action. Do not edit the canonical gator comment to respond to new activity.
 
-If the current head SHA already has a marked gator disposition and the same-SHA rule prevents a public response, still inspect the trusted response internally. The cycle summary and `OPENSHELL_AGENT_RESULT` reason should say that a trusted author or maintainer response was seen and whether it appears to require a new commit, maintainer override, or no action. Do not describe the response as third-party when the actor is the PR author or a verified maintainer.
+If the same-head rule prevents a public response, still inspect the trusted response internally. The cycle summary and `OPENSHELL_AGENT_RESULT` reason should say that a trusted author or maintainer response was seen and whether it appears to require a new commit, maintainer override, or no action. Do not describe the response as third-party when the actor is the PR author or a verified maintainer.
 
 ### Durable review dispositions
 
-Every prior Gator finding is a durable review disposition across later head
-SHAs. A new commit permits a delta review; it does not erase trusted feedback
-history or reopen the unchanged PR.
+Keep the same GitHub identity for the life of a watcher. Review history,
+findings, and the review budget belong to that identity across pushes and
+restarts. A new commit permits a delta review. If the active identity has
+never reviewed the PR, start with a full review even if the PR already has a
+`gator:*` label. Consider feedback from other identities under the ordinary
+PR feedback rules.
 
 Before every fresh reviewer run, collect Gator review summaries, general
 findings, issue-comment dispositions, inline review threads, replies, resolution
@@ -168,8 +171,8 @@ Treat the ledger as required reviewer input, not optional background:
 - Carry every still-open finding forward as an existing obligation. Do not post
   a new thread or semantically equivalent general finding for it.
 - The ledger includes inline threads whose first comment has the Gator marker
-  and was authored by the Gator App or the authenticated Gator operator.
-  Leave other threads to their reviewers.
+  and was authored by the active GitHub identity. Leave other threads to their
+  reviewers.
 - A Gator thread resolved by a verified maintainer is addressed. If the resolver is only the PR author, inspect the trusted reply and latest diff to decide whether the finding was fixed; resolution alone does not grant a non-maintainer author waiver authority.
 - When a later commit demonstrably fixes an open inline Gator finding, resolve
   that Gator-owned GitHub review thread as part of the same reconciliation
@@ -775,12 +778,11 @@ Do not post them as author criticism.
 Before running the reviewer or posting any marked gator comment/review, build
 and validate the feedback ledger. If its review mode is `already_reviewed`, do
 not run the reviewer. If its mode is `critical_only`, follow the review-budget
-rules above. Also check whether gator has already posted for the
-current PR head SHA. Search existing issue comments and PR reviews for the gator
-marker and either `Head SHA: <sha>`, ``Head SHA: `<sha>` ``, or the current
-`headRefOid` anywhere in the body. Gator may post at most one marked public
-disposition for a given head SHA. A state-specific TTL nudge is separately
-rate-limited and is not a disposition. A process-only `## Blocked` report with
+rules above. Check the active identity's ledger for a marked issue comment or
+PR review with the current `headRefOid` before posting another disposition.
+Each identity may post at most one marked public disposition per head. A
+state-specific TTL nudge is separately rate-limited and is not a disposition.
+A process-only `## Blocked` report with
 `Review mode: initial; reviewer deferred for process blockers` and no findings
 does not consume the code-review slot. Preserve that report in the ledger, but
 once every process blocker clears, run the first code review on the same head
@@ -794,7 +796,7 @@ Gator payload version. Do not bypass guard exits 21 or 22. Return a transient
 `gator_write_guard_failed` result and investigate stale payload or GitHub
 transport state instead.
 
-If the current head SHA already has a marked gator code-review disposition:
+If the active identity already posted a marked code-review disposition for the current head:
 
 - Do not run the reviewer sub-agent again for that SHA.
 - Do not post another marked issue comment, `PR Review Status`, `Re-check After ... Update`, CI update, duplicate findings summary, or PR review for that SHA.
@@ -808,7 +810,7 @@ acceptance, and required workflow approval before proceeding. Mark process
 reports with the review-mode field only when no code review ran and no findings
 are being carried. Do not reinterpret an actual review as a process-only report.
 
-Apart from the deferred-process exception above, only run a fresh review or post another marked public disposition when the PR head SHA changes, a maintainer explicitly asks gator to re-review or publicly respond on the same SHA, the PR reaches terminal merged/closed cleanup, or the earlier gator attempt failed before posting any marked disposition. State-specific TTL nudges remain allowed on an unchanged SHA as described above. A prior marked comment that only says the reviewer sub-agent failed before producing review output is a legacy infrastructure-failure report, not a valid current-head review disposition; ignore it for same-SHA review suppression and run the reviewer again. A prior marked `## Blocked` comment whose only blocker was that the PR was draft is also not a valid code-review disposition after the PR becomes ready for review; ignore it for same-SHA review suppression and run the reviewer once.
+For the same identity, run a fresh review or post a new marked disposition when the PR head changes or a maintainer explicitly requests a re-review or public response. The deferred-process, terminal-cleanup, and TTL exceptions above still apply. Ignore legacy reports that only record a reviewer failure before usable output, or a draft blocker after the PR becomes ready for review.
 
 For PRs authored by `dependabot[bot]`, the primary gator responsibility is dependency-update validation, not normal feature review. Do a quick sanity check for suspicious changes outside expected dependency manifests or lockfiles, then ensure the full required test suite runs, including E2E, and watch for breakages caused by the update.
 
@@ -819,7 +821,7 @@ operator's budget, to answer concrete questions or cover broad or sensitive
 changed surfaces. The runner combines the findings into one envelope.
 In both cases, include in `task.md`:
 
-- PR title, body, linked issues, labels, and files
+- PR title, body, linked issues, labels, files, and relevant PR feedback
 - The complete JSON from `/tmp/gator-review-feedback-ledger.json`
 - For `initial` mode, the full PR diff or enough chunked context to review every change
 - For `follow_up` mode, unresolved feedback plus the diff and affected-file
