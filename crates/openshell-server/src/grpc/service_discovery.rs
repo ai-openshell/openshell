@@ -2516,7 +2516,17 @@ mod tests {
         .await
         .unwrap()
         .into_inner();
-        assert!(stream.next().await.unwrap().is_ok());
+        let mut expected = stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .routes;
+        for route in &mut expected {
+            route.expires_at = None;
+        }
         let blockers = (0..WATCHES_PER_WORKSPACE)
             .map(|n| {
                 state
@@ -2537,19 +2547,31 @@ mod tests {
             })
             .await
             .unwrap();
-        // An empty new workspace leaves the route revision unchanged. The
-        // platform watch must survive the refresh despite the tenant quota.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1500), stream.next())
-                .await
-                .is_err()
-        );
+        // Freshness deadlines can advance during this window. The platform
+        // watch must retain its routes without consuming the new tenant's quota.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while let Ok(next) = tokio::time::timeout_at(deadline, stream.next()).await {
+            let mut routes = next
+                .expect("platform watch remains open")
+                .expect("tenant saturation must not reject a platform watch")
+                .snapshot
+                .unwrap()
+                .routes;
+            for route in &mut routes {
+                route.expires_at = None;
+            }
+            assert_eq!(routes, expected);
+        }
         std::fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
+        let error = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Err(error) = stream.next().await.expect("watch must report revocation") {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(error.code(), tonic::Code::PermissionDenied);
         drop(stream);
         drop(blockers);
