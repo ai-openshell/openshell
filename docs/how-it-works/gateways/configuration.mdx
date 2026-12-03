@@ -2258,11 +2258,9 @@ overlay_disk_mib = 4096
 # see IPv6 Egress and NAT64.
 # policy_dns_ipv6_egress    = "auto"
 # nat64_prefixes            = ["2001:db8:64::/96"]
-# VM guests cannot mount a host Workload API Unix socket. Configure only a
-# separately operated guest-reachable TCP listener and explicitly acknowledge
-# the exposure; host-only sockets are never exposed automatically.
-# provider_spiffe_workload_api_tcp_endpoint = "tcp:192.0.2.10:8081"
-# provider_spiffe_allow_guest_tcp = true
+# Workload API Unix socket on the VM driver host for provider token grants.
+# The host supervisor uses it. The guest never receives it.
+# provider_spiffe_workload_api_socket = "/run/spire/agent.sock"
 # Unsafe operator override. Host bind mounts expose gateway-host paths inside
 # VM sandboxes and can negate OpenShell isolation and filesystem controls.
 # Requires allow_driver_config = true and
@@ -2293,6 +2291,14 @@ gateway starts as a subprocess. If you point `compute_driver_endpoints` at an
 externally managed `vm` socket owned by another user, the driver cannot read the
 gateway's staging directory and rootfs tar sources fail with a
 `FAILED_PRECONDITION` error; use a registry image reference instead.
+
+Set `provider_spiffe_workload_api_socket`, or
+`OPENSHELL_VM_PROVIDER_SPIFFE_WORKLOAD_API_SOCKET`, to the absolute path of a
+Workload API Unix socket on the VM driver host. The driver passes the path to
+each host supervisor for provider token grants. The legacy
+`provider_spiffe_workload_api_tcp_endpoint` and
+`provider_spiffe_allow_guest_tcp` settings have no effect. The driver logs a
+warning when an endpoint is set.
 
 ### Extension Driver
 
