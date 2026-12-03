@@ -8,6 +8,61 @@ use std::path::{Path, PathBuf};
 
 use crate::proto::compute::v1::DriverSandbox;
 
+/// Check that a launch bundle's provider identities belong to this sandbox launch.
+///
+/// The stable ID must end in this gateway and sandbox. The launch ID must be
+/// that stable ID followed by `/launch/<generation>`, so it changes exactly
+/// when the gateway issues a new runtime generation. A driver calls this
+/// before it marks a supervisor with the launch ID.
+#[cfg(feature = "jwt")]
+#[allow(clippy::result_large_err)]
+pub fn validate_provider_launch_identity(
+    sandbox_id: &str,
+    generation_id: &str,
+    authentication: &crate::jwt::SandboxLaunchAuthentication,
+) -> Result<(), tonic::Status> {
+    let invalid =
+        || tonic::Status::invalid_argument("provider identity does not match the sandbox launch");
+    let supervisor = &authentication.supervisor;
+    if supervisor.runtime_generation.as_str() != generation_id {
+        return Err(invalid());
+    }
+    let sandbox_path = format!(
+        "/gateway/{}/sandbox/{sandbox_id}",
+        authentication.gateway_id
+    );
+    let prefix = supervisor
+        .provider_spiffe_id
+        .as_deref()
+        .and_then(|id| id.strip_suffix(&sandbox_path))
+        .ok_or_else(invalid)?;
+    let prefix = openshell_spiffe::SandboxSpiffeIdPrefix::parse(prefix).map_err(|_| invalid())?;
+    let expected = prefix
+        .supervisor_launch_spiffe_id(&authentication.gateway_id, sandbox_id, generation_id)
+        .map_err(|_| invalid())?;
+    if supervisor.provider_launch_spiffe_id.as_deref() != Some(expected.as_str()) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Gateway alias available inside a sandbox VM.
+pub const VM_HOST_GATEWAY_ALIAS: &str = "host.openshell.internal";
+
+/// Gateway hostnames that VM host supervisors rewrite to numeric loopback.
+pub const VM_HOST_LOOPBACK_ALIASES: &[&str] = &[
+    VM_HOST_GATEWAY_ALIAS,
+    "host.containers.internal",
+    "host.docker.internal",
+];
+
+/// Supervisor command that reports whether it can see a Workload API socket.
+pub const PROVIDER_WORKLOAD_IDENTITY_PROBE: &str = "provider-workload-identity-probe";
+
+/// Exit statuses for the provider probe with a socket path argument.
+pub const PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT: i32 = 70;
+pub const PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE: i32 = 71;
+
 // ---------------------------------------------------------------------------
 // Sandbox container/pod label keys (openshell.ai/ namespace)
 // ---------------------------------------------------------------------------
@@ -33,6 +88,9 @@ pub const LABEL_SANDBOX_WORKSPACE: &str = "openshell.ai/sandbox-workspace";
 
 /// Label carrying the gateway identity on managed namespaces.
 pub const LABEL_GATEWAY_ID: &str = "openshell.ai/gateway-id";
+
+/// SPIFFE ID registered for one driver-owned supervisor launch.
+pub const LABEL_PROVIDER_LAUNCH_SPIFFE_ID: &str = "openshell.ai/provider-launch-spiffe-id";
 
 /// Label selector that matches all OpenShell-managed resources which carry a
 /// sandbox ID label.  Used by list and watch operations to exclude foreign
@@ -741,6 +799,24 @@ pub fn validate_provider_spiffe_unix_socket(path: &Path) -> Result<(), String> {
         return Err("provider_spiffe_workload_api_socket must be an absolute UNIX socket path below a dedicated parent directory".to_string());
     }
     Ok(())
+}
+
+/// Check that an absolute path resolves to a Unix socket in the current filesystem.
+pub fn provider_spiffe_socket_visible(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        path.is_absolute()
+            && path
+                .metadata()
+                .is_ok_and(|meta| meta.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Return the guest/container path for a projected provider SPIFFE socket.
@@ -1549,5 +1625,94 @@ mod tests {
             ..UpstreamProxySettings::default()
         })
         .expect("an intercepting proxy's CA is meaningful without an https:// proxy URL");
+    }
+
+    #[cfg(feature = "jwt")]
+    #[test]
+    fn provider_launch_identity_binds_generation_sandbox_and_launch() {
+        use crate::jwt::{
+            CredentialEpoch, SandboxLaunchAuthentication, SecretJwt, SessionRotation,
+            SupervisorAuthBundle,
+        };
+        use crate::sandbox_generation::SandboxGenerationId;
+        use crate::sandbox_session::SandboxSessionId;
+
+        let sandbox = "spiffe://example.test/gateway/gateway/sandbox/sandbox-a";
+        let authentication = SandboxLaunchAuthentication {
+            supervisor: SupervisorAuthBundle {
+                session_id: SandboxSessionId::new(),
+                runtime_generation: SandboxGenerationId::parse("generation").unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("gateway-token").unwrap(),
+                gateway_expires_at: 0,
+                sandbox_token: SecretJwt::parse("sandbox-token").unwrap(),
+                sandbox_expires_at: 0,
+                provider_spiffe_id: Some(sandbox.to_string()),
+                provider_launch_spiffe_id: Some(format!("{sandbox}/launch/generation")),
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            gateway_id: "gateway".to_string(),
+            verification_keys: Vec::new(),
+        };
+        validate_provider_launch_identity("sandbox-a", "generation", &authentication).unwrap();
+
+        let with_launch = |launch: Option<String>| {
+            let mut changed = authentication.clone();
+            changed.supervisor.provider_launch_spiffe_id = launch;
+            changed
+        };
+        for (case, sandbox_id, generation_id, bundle) in [
+            (
+                "another generation",
+                "sandbox-a",
+                "other-generation",
+                authentication.clone(),
+            ),
+            (
+                "another sandbox",
+                "sandbox-b",
+                "generation",
+                authentication.clone(),
+            ),
+            (
+                "no launch identity",
+                "sandbox-a",
+                "generation",
+                with_launch(None),
+            ),
+            (
+                "a launch identity of another sandbox",
+                "sandbox-a",
+                "generation",
+                with_launch(Some(
+                    "spiffe://example.test/gateway/gateway/sandbox/sandbox-b/launch/generation"
+                        .to_string(),
+                )),
+            ),
+            (
+                "a launch identity for another generation",
+                "sandbox-a",
+                "generation",
+                with_launch(Some(format!("{sandbox}/launch/earlier-generation"))),
+            ),
+            (
+                "a launch identity with extra segments",
+                "sandbox-a",
+                "generation",
+                with_launch(Some(format!("{sandbox}/launch/generation/extra"))),
+            ),
+        ] {
+            let error =
+                validate_provider_launch_identity(sandbox_id, generation_id, &bundle).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{case}");
+        }
     }
 }

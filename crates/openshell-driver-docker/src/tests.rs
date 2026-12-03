@@ -63,6 +63,8 @@ pub fn test_launch_authentication() -> Vec<u8> {
             gateway_expires_at: i64::MAX,
             sandbox_token: SecretJwt::parse("sandbox.token.value").unwrap(),
             sandbox_expires_at: i64::MAX,
+            provider_spiffe_id: None,
+            provider_launch_spiffe_id: None,
             ssh_host_private_key: None,
             traces_otlp_headers: None,
             ocsf_otlp_headers: None,

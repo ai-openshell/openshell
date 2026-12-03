@@ -47,6 +47,11 @@ pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
 
+/// Driver gives each dedicated supervisor a Workload API socket and marks it
+/// with the launch SPIFFE ID from its launch bundle. A start whose bundle
+/// names a different launch replaces the supervisor.
+pub const COMPUTE_PROVIDER_WORKLOAD_IDENTITY: &str = "openshell.compute.provider-workload-identity";
+
 /// Capability for supervisor middleware that implements HTTP hooks.
 ///
 /// A service selects HTTP hooks for all of its HTTP bindings by
@@ -160,6 +165,7 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
+            supported_capabilities.push(COMPUTE_PROVIDER_WORKLOAD_IDENTITY.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
             supported_capabilities.push(SUPERVISOR_MIDDLEWARE_HTTP_HOOKS.to_string());
@@ -458,20 +464,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_gateway_advertises_both_optional_extensions() {
+    fn compute_gateway_advertises_optional_extensions() {
         let gateway = gateway_metadata(ExtensionFamily::Compute);
-        assert!(
-            gateway
-                .supported_capabilities
-                .iter()
-                .any(|c| c == COMPUTE_ISOLATION_BACKEND)
-        );
-        assert!(
-            gateway
-                .supported_capabilities
-                .iter()
-                .any(|c| c == COMPUTE_UPDATE_SANDBOX_CONFIGURATION)
-        );
+        for capability in [
+            COMPUTE_ISOLATION_BACKEND,
+            COMPUTE_UPDATE_SANDBOX_CONFIGURATION,
+            COMPUTE_PROVIDER_WORKLOAD_IDENTITY,
+        ] {
+            assert!(has_capability(&gateway.supported_capabilities, capability));
+        }
     }
 
     fn compatible() -> (PeerMetadata, PeerMetadata) {

@@ -870,6 +870,7 @@ impl<'a> ConfigureInputs<'a> {
                 .admission
                 .and_then(|policy| serde_json::to_string(policy).ok())
                 .unwrap_or_default(),
+            verified_provider_workload_identity: None,
         }
     }
 }
