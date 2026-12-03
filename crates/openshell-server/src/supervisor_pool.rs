@@ -451,8 +451,8 @@ pub struct SupervisorPool {
     owner_gone_since: Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
     /// Takeover credentials minted for terms of members this replica serves.
     minted: Mutex<HashMap<(String, u64), (SandboxInstanceTakeover, tokio::time::Instant)>>,
-    /// Launch material loaded for instances owned by members this replica
-    /// serves, or launched here.
+    /// Launch material of desired generations loaded here. Retained across
+    /// host reconnects; assignments still require their current owner.
     materials: Mutex<HashMap<String, SandboxInstanceAssignment>>,
     /// The last report this replica recorded of each route.
     /// When each owner record of an instance that is no longer desired was
@@ -2832,9 +2832,8 @@ impl SupervisorPool {
         }
     }
 
-    /// Launch material of the desired instances owned, or about to be taken
-    /// over, by member processes this replica serves; at most
-    /// [`LOAD_PER_PASS`] new loads per pass.
+    /// Retain loaded material for desired generations across host reconnects.
+    /// Load at most [`LOAD_PER_PASS`] missing assignments for connected hosts.
     async fn load_materials(
         &self,
         owners: &BTreeMap<String, OwnerRecord>,
@@ -2860,7 +2859,7 @@ impl SupervisorPool {
         let missing = {
             let mut materials = lock(&self.materials);
             materials.retain(|route, assignment| {
-                wanted.get(route).is_some_and(|record| {
+                desired.get(route).is_some_and(|record| {
                     record.payload.generation == assignment.generation
                         && record.payload.sandbox_id == assignment.sandbox_id
                         && record.payload.prepared == assignment.prepared
@@ -2895,7 +2894,10 @@ impl SupervisorPool {
         }
         lock(&self.materials)
             .iter()
-            .filter(|(route, _)| wanted.contains_key(*route))
+            // A disconnected host may reconnect before the next pass. Keep
+            // its assignments available for that stream's acknowledgement;
+            // the controller checks the current owning process and term.
+            .filter(|(route, _)| desired.contains_key(*route))
             .map(|(route, assignment)| (route.clone(), assignment.clone()))
             .collect()
     }
@@ -3554,6 +3556,8 @@ impl InstancePlacement for PoolPlacement {
 
 #[cfg(test)]
 mod tests {
+    mod reconnect_tests;
+
     use super::*;
     use crate::auth::sandbox_session::PersistedSandboxIdentity;
     use crate::persistence::test_postgres::TestSchema;
