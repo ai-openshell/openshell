@@ -4576,7 +4576,7 @@ enum SandboxDeleteEntry {
 /// With `expected_sandbox_id`, the gateway deletes only that sandbox, and port
 /// forwards for the name are stopped only after it confirms the identity.
 async fn delete_sandbox_entry(
-    client: &mut crate::tls::GrpcClient,
+    client: &mut GrpcClient,
     workspace: &str,
     gateway: &str,
     name: &str,
@@ -4661,7 +4661,7 @@ fn is_sandbox_identity_mismatch(status: &Status) -> bool {
 
 /// List every sandbox in one workspace.
 async fn list_workspace_sandboxes(
-    client: &mut crate::tls::GrpcClient,
+    client: &mut GrpcClient,
     workspace: &str,
 ) -> Result<Vec<Sandbox>> {
     let mut page_token = String::new();
