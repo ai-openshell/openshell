@@ -99,6 +99,11 @@ on:
         required: false
         type: string
         default: "graceful"
+      kind-node-image:
+        description: Optional kindest/node image reference; empty uses the action default
+        required: false
+        type: string
+        default: ""
 
 permissions:
   actions: read
@@ -153,6 +158,7 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           mise-version: ${{ inputs.mise-version }}
           enforce-network-policy: ${{ inputs.enforce-network-policy }}
+          node-image: ${{ inputs.kind-node-image }}
 
       - name: Preload listener workload and client fixture
         if: inputs.e2e-task == 'e2e:kubernetes:app-listener'

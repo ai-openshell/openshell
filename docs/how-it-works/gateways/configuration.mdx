@@ -1545,12 +1545,17 @@ GPU validation still applies. Explicit GPU device settings inside driver JSON
 still require `allow_driver_config = true`; public GPU-count requests do not.
 The exception does not approve unrelated host mounts or non-GPU devices.
 
-Raw host bind mounts and supplemental image mounts have no trusted label
+Raw host bind mounts and legacy driver-config image mounts have no trusted label
 resolver and are rejected while admission is enabled. Publisher image labels
-cannot grant operator approval. Docker's existing unsupported image-mount
-restriction remains. MXC host filesystem grants likewise require disabling
-admission until a resolver exists. MXC's command config and VM upload workflows
-encoded in driver JSON require explicit driver-config opt-in.
+cannot grant operator approval. First-class Kubernetes image mounts use the
+separate positive rules above and require the sandbox policy to allow access to
+their target. Private image pulls use the operator-configured Kubernetes
+`image_pull_secrets`; callers cannot select credentials. See
+[First-Class Image Mounts](/how-it-works/sandboxes/runtimes#first-class-image-mounts).
+Docker's existing unsupported image-mount restriction remains. MXC host
+filesystem grants likewise require disabling admission until a resolver exists.
+MXC's command config and VM upload workflows encoded in driver JSON require
+explicit driver-config opt-in.
 
 `allow_driver_config` applies to nonempty caller config, including saved
 templates and non-storage overrides. An absent config or `{}` does not require

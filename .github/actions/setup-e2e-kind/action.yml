@@ -30,6 +30,10 @@ inputs:
     description: Replace kindnet with pinned Calico for NetworkPolicy assertions
     required: false
     default: "false"
+  node-image:
+    description: Optional kindest/node image reference for the cluster nodes
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -67,6 +71,7 @@ runs:
       shell: bash
       env:
         CLUSTER_NAME: ${{ inputs.cluster-name }}
+        NODE_IMAGE: ${{ inputs.node-image }}
         # Nodes cannot become Ready until the following CNI installation.
         WAIT: ${{ inputs.enforce-network-policy == 'true' && '0s' || '120s' }}
         CONFIG: ${{ steps.kind-config.outputs.path }}
@@ -75,6 +80,9 @@ runs:
         args=(create cluster --name "$CLUSTER_NAME" --wait "$WAIT")
         if [[ -n "$CONFIG" ]]; then
           args+=(--config "$CONFIG")
+        fi
+        if [[ -n "$NODE_IMAGE" ]]; then
+          args+=(--image "$NODE_IMAGE")
         fi
         kind "${args[@]}"
 

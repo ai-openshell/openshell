@@ -968,9 +968,21 @@ mise run e2e:kubernetes
 
 Available task variants:
 
+The image-mount lane runs once for each Agent Sandbox API version on a separate
+Kubernetes cluster. With no existing context configured, the combined local
+task creates a fresh ephemeral cluster for each invocation. Do not point that
+combined task at one external cluster; use the `:single` task for one API
+version on an existing cluster. CI pins both clusters to the qualified Kind
+node image
+`kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`.
+The default `e2e:kubernetes` lane remains enabled and covers workloads without
+image mounts.
+
 | Task | Purpose |
 |---|---|
 | `e2e:kubernetes` | Default Rust e2e against Helm-deployed gateway |
+| `e2e:kubernetes:image-mounts` | Focused image-mount feature suite against both Agent Sandbox APIs, using separate local cluster runs |
+| `e2e:kubernetes:image-mounts:single` | Focused image-mount suite against the version selected by `AGENT_SANDBOX_VERSION`; used by the isolated CI matrix |
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
 | `e2e:kubernetes:credential-drivers` | Kubernetes Secrets and Vault credential storage |

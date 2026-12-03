@@ -678,6 +678,34 @@ jobs:
       agent-sandbox-version: ${{ matrix.agent_sandbox_version }}
       test-name: ${{ matrix.test_name }}
 
+  # Keep the default Kubernetes lane above as regression coverage for workloads
+  # without first-class image mounts. Each image-mount API version gets a fresh
+  # cluster because Agent Sandbox CRD storage versions cannot be switched in place.
+  kubernetes-image-mounts-e2e:
+    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
+    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - agent_sandbox_api: v1beta1
+            agent_sandbox_version: v1.0.3
+          - agent_sandbox_api: v1alpha1
+            agent_sandbox_version: v0.4.6
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-kubernetes-test.yml
+    with:
+      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
+      prebuilt-conformance: true
+      image-tag: ${{ needs.pr_metadata.outputs.sha }}
+      job-name: Kubernetes E2E (image mounts, Agent Sandbox ${{ matrix.agent_sandbox_api }})
+      e2e-task: e2e:kubernetes:image-mounts:single
+      agent-sandbox-version: ${{ matrix.agent_sandbox_version }}
+      kind-node-image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+
   kubernetes-app-listener-e2e:
     needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
@@ -832,6 +860,7 @@ jobs:
       - podman-external-driver-e2e
       - vm-external-driver-e2e
       - kubernetes-e2e
+      - kubernetes-image-mounts-e2e
       - kubernetes-app-listener-e2e
       - kubernetes-external-driver-e2e
       - kubernetes-workspace-managed-e2e

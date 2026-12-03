@@ -229,7 +229,10 @@ To trust a private CA for direct, policy-inspected HTTPS egress without a corpor
 
 Podman supports the same `volume`, `tmpfs`, and `bind` mounts as [Docker](#docker-mounts), using the `podman` key in driver config, and the same bind-mount warning applies. Podman `volume` mounts do not support `subpath`.
 
-Podman also supports `image` mounts, which mount a container image read-only at `target`. Image mounts require disabling resource admission.
+Podman also supports legacy `image` mounts through driver config. They mount a
+container image read-only at `target` and require disabling resource admission.
+This legacy option is separate from first-class `--image-mount`, which the
+Podman driver does not advertise.
 
 ## MicroVM Driver
 
@@ -325,6 +328,63 @@ Only the OpenShell gateway and the Agent Sandbox controller should be able to ma
 | `no_proxy` | `upstreamProxy.noProxy` | Destinations that bypass the corporate proxy. |
 | `proxy_auth_secret_name` / `proxy_auth_secret_key` | `upstreamProxy.authSecret.name` / `.key` | Secret holding the proxy `user:pass` credential. |
 | `proxy_ca_bundle` | `upstreamProxy.caBundle.configMapName` / `.key` | ConfigMap with the proxy's CA certificate. |
+
+### First-Class Image Mounts
+
+The Kubernetes driver can attach OCI images to a sandbox as read-only
+directories. This feature uses Kubernetes image volumes, which are stable and
+enabled by default in Kubernetes 1.36 and later. The built-in Kubernetes
+driver is the only first-party driver that advertises image-mount support.
+Other built-in drivers reject the feature. An extension driver must explicitly
+advertise and implement it.
+
+Pass repeatable `--image-mount image=REF,target=PATH` flags when creating a
+sandbox or template:
+
+```shell
+openshell sandbox create \
+  --from registry.example.com/team/agent:1.0 \
+  --image-mount image=registry.example.com/team/tools@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,target=/opt/tools \
+  -- claude
+```
+
+The image reference needs an explicit registry and a SHA-256 digest. A tag may
+precede the digest, but the digest selects the content. Targets must be
+absolute and non-overlapping. They cannot replace or cover the workspace root,
+OpenShell-managed paths, or configured mounts; paths below the workspace root
+are allowed. Invalid references and targets are rejected before Kubernetes
+creates a sandbox Pod.
+
+An image mount adds files beside the main sandbox image; it does not replace
+that image. If you omit `--from` (or `--image` on a template), the gateway's
+default sandbox image runs the workload. Save mounts on a workload template
+with `--image-mount`; when creating from a template, put mounts on the template
+instead of combining `--template` with inline workload flags. See
+[Sandbox Templates](/how-it-works/sandboxes/templates).
+
+Operator approval and sandbox file access are separate. Add a positive
+`resource_admission.image_mounts` rule for the workspace, registry, and
+repository. Add a `digest` to approve one exact image, or omit it to allow any
+SHA-256 digest from that repository. The sandbox policy must also allow access
+to the mount target. A request without a matching operator rule is denied. See
+[image-mount admission rules in Gateway Configuration](/how-it-works/gateways/configuration#external-resource-admission).
+
+The Kubernetes image volume is read-only. OpenShell retains the mount in the
+sandbox workload across stop/start and primary-image updates, and Kubernetes
+resolves its source when it creates a Pod. Writes to the mount fail. A
+source-image pull failure prevents the Pod from starting; inspect its
+Kubernetes events for the pull error.
+Private registries use the operator-configured `image_pull_secrets` for the
+sandbox Pod. Callers cannot select registry credentials. See
+[Kubernetes image volumes](https://kubernetes.io/docs/concepts/storage/volumes/#image)
+for Kubernetes pull and resolution behavior.
+
+An unsupported gateway or driver rejects image-mount requests. Upgrade every
+gateway instance before using the feature because capability checks and create
+requests can reach different instances. Other first-party drivers need their
+own support implementation. Podman's separate legacy `driver_config` image
+mount is documented under
+[Podman Mounts](#podman-mounts).
 
 For the full list, see the [Gateway Configuration File](/how-it-works/gateways/configuration) reference.
 

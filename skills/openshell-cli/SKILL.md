@@ -351,8 +351,9 @@ Key flags:
 - `--policy`: Custom policy YAML (otherwise uses built-in default or `OPENSHELL_SANDBOX_POLICY` env var)
 - `--gpu [COUNT]`: Request the driver's default GPU selection or a specific GPU count
 - `--cpu`, `--memory`: Set per-sandbox compute sizing. Docker/Podman apply limits; Kubernetes applies matching requests and limits.
+- `--image-mount image=REF,target=PATH`: Attach a read-only, digest-pinned OCI image at a path. The built-in Kubernetes driver is the only first-party implementation today; extension drivers need explicit support. Image mounts also require an operator admission rule and sandbox filesystem policy access. They can be saved on a template but cannot be combined with `--template` during sandbox creation; see the published [runtime reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes#first-class-image-mounts).
 - `--driver-config-json`: Pass experimental driver-specific sandbox configuration
-- `--template NAME`: Create from a named sandbox workload template. Conflicts with inline workload flags such as `--from`, `--gpu`, `--cpu`, `--memory`, `--env`, `--env-from`, and `--driver-config-json`.
+- `--template NAME`: Create from a named sandbox workload template. Conflicts with inline workload flags such as `--from`, `--gpu`, `--cpu`, `--memory`, `--env`, `--env-from`, `--image-mount`, and `--driver-config-json`.
 - `--label KEY=VALUE`: Add labels for later selection (repeatable)
 - `--annotation KEY=VALUE`: Add non-secret metadata such as file paths (repeatable)
 - `--env KEY=VALUE`: Set non-secret sandbox environment variables (repeatable); use `--provider` for credentials
@@ -410,6 +411,12 @@ are temporarily exempt from labels; the public `--gpu` flag needs no driver
 config opt-in. Consult the published gateway configuration reference before
 changing admission settings; do not recommend disabling admission to bypass a
 denial. Put driver config on a template only when it should be reused.
+
+For first-class OCI image mounts, put repeatable `--image-mount` flags on
+`sandbox template create` when the mount belongs to a reusable workload. The
+mount image must use an explicit registry and SHA-256 digest; operator image
+approval does not grant filesystem access to its target. See the published
+[sandbox template reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/templates).
 
 ### Manage sandbox workload templates
 

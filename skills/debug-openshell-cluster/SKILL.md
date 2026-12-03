@@ -116,6 +116,19 @@ namespace. Legacy workloads without
 admission provenance need recreation. Do not
 automatically label control-plane resources or disable enforcement as a repair.
 
+For first-class Kubernetes image mounts, check the separate
+`resource_admission.image_mounts` rules for the exact workspace, registry, and
+repository, plus any optional digest restriction. A caller label or image
+publisher label cannot approve a mount, and approval does not grant sandbox
+filesystem access to the target. If OpenShell denies creation, correct the
+operator rule. If the sandbox cannot access mounted files, check its
+filesystem policy. If the Pod cannot pull an approved source, inspect its
+events and the configured `image_pull_secrets`; callers cannot select registry
+credentials. Confirm the cluster runs Kubernetes 1.36 or later, when image
+volumes are stable and enabled by default. See the published [image-mount runtime
+reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes#first-class-image-mounts)
+and [gateway admission configuration](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#external-resource-admission).
+
 For Kubernetes mount-path conflicts, move caller PVC mounts away from
 `/.openshell` and `/run` to a data path such as `/data` or below `/sandbox`.
 These driver-managed paths remain reserved even for approved resources and

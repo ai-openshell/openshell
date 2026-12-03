@@ -516,9 +516,13 @@ configuration, and approves the pinned Alpine 3.22 fixture plus one isolated
 suite reads the rendered gateway TOML from the deployed ConfigMap before it
 creates sandboxes, then checks the advertised capability, CLI, Rust SDK, saved
 templates, admission boundaries, stop/start and primary-image replacement, and
-the mounted filesystem's read-only behavior. It runs in both Agent Sandbox
-API-version lanes; the cluster's Kubernetes/runtime support for image volumes
-must be enabled.
+the mounted filesystem's read-only behavior. Without an existing kube context,
+the task creates a fresh ephemeral cluster for each Agent Sandbox API version.
+For an existing cluster, run
+`AGENT_SANDBOX_VERSION=v1.0.3 mise run e2e:kubernetes:image-mounts:single` or
+`AGENT_SANDBOX_VERSION=v0.4.6 mise run e2e:kubernetes:image-mounts:single` in
+separate clusters. Kubernetes 1.36 or later is required for stable, enabled-by-
+default image volumes; CI pins the tested Kind node image to Kubernetes 1.37.0.
 
 Image updates default to disabled outside test fixtures. The e2e wrapper opts
 in only for a fresh gateway fixture that it owns; set
