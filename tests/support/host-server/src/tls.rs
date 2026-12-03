@@ -13,6 +13,11 @@
 //!   (`openshell.supervisor.network.additional_ca_bundle`). The environment
 //!   publishes the paths of its PEM certificate and key in
 //!   `OPENSHELL_TEST_ADDITIONAL_CA_CERT` and `OPENSHELL_TEST_ADDITIONAL_CA_KEY`.
+//!   Under `openshell-test-runner`, the tmachine `<base>-additional-ca`
+//!   environments do that
+//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`). The key is
+//!   readable by the test user. A missing variable fails the test; it never
+//!   skips it.
 
 use std::path::Path;
 use std::sync::Arc;
