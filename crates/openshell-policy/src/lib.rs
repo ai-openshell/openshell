@@ -12,6 +12,11 @@
 #[cfg(feature = "experimental")]
 mod cedar;
 
+#[cfg(feature = "experimental")]
+pub use openshell_policy_cedar_adapter::{
+    CedarTransportAnalysis, analyze_provider_transports as cedar_analyze_provider_transports,
+};
+
 mod compose;
 pub mod endpoint_status;
 mod l7_validate;
@@ -1229,11 +1234,6 @@ fn validate_policy_enum_values(policy: &SandboxPolicy) -> Result<()> {
                 validate_endpoint_transport(endpoint.transport, &endpoint.protocol, endpoint.tls)
                     .map(str::to_owned),
             );
-            if policy.is_cedar() && endpoint.transport != 0 {
-                errors.push(
-                    "explicit transport on Cedar provider rules is not yet supported".to_string(),
-                );
-            }
             if !errors.is_empty() {
                 return Err(miette::miette!(
                     "network policy '{policy_name}': endpoint {endpoint_index}: {}",

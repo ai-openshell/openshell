@@ -2139,6 +2139,22 @@ fn validate_endpoint_ambiguities(policy: &ProtoSandboxPolicy) -> Result<(), Stat
     )))
 }
 
+fn validate_effective_policy_ambiguities(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
+    validate_endpoint_ambiguities(policy)?;
+    #[cfg(feature = "experimental")]
+    if policy.is_cedar() {
+        let cedar = openshell_policy::cedar_analyze_provider_transports(policy)
+            .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
+        if !cedar.conflicts.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "network endpoint ambiguity validation failed:\n{}",
+                cedar.conflicts.join("\n")
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_candidate_effective_policy(
     base_policy: &ProtoSandboxPolicy,
     provider_layers: &[ProviderPolicyLayer],
@@ -2148,7 +2164,7 @@ pub(super) fn validate_candidate_effective_policy(
     } else {
         compose_effective_policy(base_policy, provider_layers)
     };
-    validate_endpoint_ambiguities(&effective_policy)
+    validate_effective_policy_ambiguities(&effective_policy)
 }
 
 fn policy_static_credential_endpoint_bindings(
@@ -2613,7 +2629,7 @@ pub(super) async fn validate_candidate_sandbox_credential_policy(
     )
     .await?;
     validate_uninspected_credentialed_endpoints(&effective)?;
-    validate_endpoint_ambiguities(&effective)
+    validate_effective_policy_ambiguities(&effective)
 }
 
 fn truncate_for_log(input: &str, max_chars: usize) -> String {
@@ -2900,7 +2916,8 @@ async fn handle_get_sandbox_config_inner(
     .await?;
     let mut snapshot = build_sandbox_config_snapshot(state, &sandbox).await?;
     if matches!(principal, Principal::Sandbox(_))
-        && let Err(error) = require_policy_capabilities(&req.supported_capabilities, &snapshot)
+        && let Err(error) =
+            require_policy_capabilities(state, &req.supported_capabilities, &snapshot)
         && !reject_unsupported_endpoint_transport(&mut snapshot, &error)
     {
         return Err(error);
@@ -2911,19 +2928,116 @@ async fn handle_get_sandbox_config_inner(
 const CEDAR_SUPPORT_REQUIRED: &str = "Cedar policy requires a supervisor with Cedar support";
 const ENDPOINT_TRANSPORT_SUPPORT_REQUIRED: &str =
     "Effective policy requires a supervisor with endpoint transport support";
+const EFFECTIVE_POLICY_ANALYSIS_CACHE_CAPACITY: usize = 4_096;
 
-fn policy_requires_endpoint_transport_support(policy: &ProtoSandboxPolicy) -> bool {
-    policy
+/// Memoized effective-policy ambiguity and transport-capability analysis,
+/// keyed by the canonical policy hash computed after credential stamping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePolicyAnalysis {
+    pub ambiguity_error: Option<String>,
+    pub requires_endpoint_transport_support: bool,
+}
+
+/// Bounded in-memory cache of [`EffectivePolicyAnalysis`] keyed by
+/// `deterministic_policy_hash`.
+#[derive(Debug, Default)]
+pub struct EffectivePolicyAnalysisCache {
+    entries: std::sync::Mutex<HashMap<String, EffectivePolicyAnalysis>>,
+}
+
+impl EffectivePolicyAnalysisCache {
+    pub fn get_or_compute(
+        &self,
+        policy_hash: &str,
+        compute: impl FnOnce() -> Result<EffectivePolicyAnalysis, Status>,
+    ) -> Result<EffectivePolicyAnalysis, Status> {
+        if !policy_hash.is_empty()
+            && let Some(cached) = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(policy_hash)
+                .cloned()
+        {
+            return Ok(cached);
+        }
+        let computed = compute()?;
+        if !policy_hash.is_empty() {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= EFFECTIVE_POLICY_ANALYSIS_CACHE_CAPACITY {
+                guard.clear();
+            }
+            guard.insert(policy_hash.to_string(), computed.clone());
+        }
+        Ok(computed)
+    }
+}
+
+fn analyze_effective_policy(
+    state: &ServerState,
+    policy_hash: &str,
+    policy: &ProtoSandboxPolicy,
+) -> Result<EffectivePolicyAnalysis, Status> {
+    let owned_hash;
+    let key = if policy_hash.is_empty() {
+        owned_hash = deterministic_policy_hash(policy);
+        owned_hash.as_str()
+    } else {
+        policy_hash
+    };
+    state
+        .effective_policy_analysis
+        .get_or_compute(key, || compute_effective_policy_analysis(policy))
+}
+
+fn compute_effective_policy_analysis(
+    policy: &ProtoSandboxPolicy,
+) -> Result<EffectivePolicyAnalysis, Status> {
+    if policy.is_cedar() {
+        #[cfg(feature = "experimental")]
+        {
+            let cedar = openshell_policy::cedar_analyze_provider_transports(policy)
+                .map_err(|_| Status::failed_precondition("stored Cedar policy is invalid"))?;
+            let ambiguity_error = (!cedar.conflicts.is_empty()).then(|| {
+                format!(
+                    "network endpoint ambiguity validation failed:\n{}",
+                    cedar.conflicts.join("\n")
+                )
+            });
+            return Ok(EffectivePolicyAnalysis {
+                ambiguity_error,
+                requires_endpoint_transport_support: cedar.requires_transport_support,
+            });
+        }
+        #[cfg(not(feature = "experimental"))]
+        return Ok(EffectivePolicyAnalysis {
+            ambiguity_error: None,
+            requires_endpoint_transport_support: false,
+        });
+    }
+
+    let ambiguity_error = validate_endpoint_ambiguities(policy)
+        .err()
+        .map(|error| error.message().to_string());
+    let requires_endpoint_transport_support = policy
         .network_policies
         .values()
         .chain(policy.provider_credential_rules.values())
         .flat_map(|rule| &rule.endpoints)
         .chain(&policy.endpoint_settings)
-        .any(endpoint_requires_transport_enforcement)
+        .any(endpoint_requires_transport_enforcement);
+    Ok(EffectivePolicyAnalysis {
+        ambiguity_error,
+        requires_endpoint_transport_support,
+    })
 }
 
 /// Refuse policies the supervisor cannot enforce.
 pub fn require_policy_capabilities(
+    state: &ServerState,
     supported_capabilities: &[String],
     snapshot: &SandboxConfigSnapshot,
 ) -> Result<(), Status> {
@@ -2937,7 +3051,8 @@ pub fn require_policy_capabilities(
     // overwriting it with a transport-capability refusal.
     if snapshot.configuration_admitted
         && !has_capability(supported_capabilities, POLICY_ENDPOINT_TRANSPORTS_V1)
-        && policy_requires_endpoint_transport_support(policy)
+        && analyze_effective_policy(state, &snapshot.policy_hash, policy)?
+            .requires_endpoint_transport_support
     {
         return Err(Status::unimplemented(ENDPOINT_TRANSPORT_SUPPORT_REQUIRED));
     }
@@ -3130,13 +3245,15 @@ async fn build_sandbox_config_snapshot_with_sources(
         if matches!(policy_source, PolicySource::Global) {
             openshell_core::policy_identity::stamp_global_token_grant_owners(effective_policy);
         }
+        policy_hash = deterministic_policy_hash(effective_policy);
         if let Err(error) = validate_uninspected_credentialed_endpoints(effective_policy) {
             configuration_error = bounded_configuration_diagnostic(error.message());
-        } else if let Err(error) = validate_endpoint_ambiguities(effective_policy) {
-            // Credential provenance can tighten an endpoint's default transport.
-            configuration_error = bounded_configuration_diagnostic(error.message());
+        } else if let Some(error) =
+            analyze_effective_policy(state, &policy_hash, effective_policy)?.ambiguity_error
+        {
+            // Credential provenance can change a route's transport default.
+            configuration_error = bounded_configuration_diagnostic(&error);
         }
-        policy_hash = deterministic_policy_hash(effective_policy);
     }
 
     if let Some(policy) = policy.as_ref() {
@@ -7882,7 +7999,7 @@ fn validate_operator_merged_credential_policy(
     // composition already derived for this effective policy.
     stamp_provider_credentialed_endpoints(effective_policy, &credentialed_scopes);
     validate_uninspected_credentialed_endpoints(effective_policy)?;
-    validate_endpoint_ambiguities(effective_policy)
+    validate_effective_policy_ambiguities(effective_policy)
 }
 
 fn stage_validated_merge_operation(
@@ -13626,8 +13743,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unadmitted_snapshot_preserves_existing_error_for_legacy_supervisor() {
+    #[tokio::test]
+    async fn unadmitted_snapshot_preserves_existing_error_for_legacy_supervisor() {
+        let state = test_server_state().await;
         let mut policy = test_policy_with_rule("base", "api.example.com");
         let endpoint = &mut policy.network_policies.get_mut("base").unwrap().endpoints[0];
         endpoint.protocol = "rest".to_string();
@@ -13640,8 +13758,217 @@ mod tests {
             configuration_error: "existing admission failure".to_string(),
             ..Default::default()
         };
-        require_policy_capabilities(&[], &snapshot)
+        require_policy_capabilities(&state, &[], &snapshot)
             .expect("unadmitted snapshot must preserve its existing diagnostic");
+    }
+
+    #[test]
+    fn effective_policy_analysis_cache_memoizes_by_policy_hash() {
+        let cache = EffectivePolicyAnalysisCache::default();
+        let mut calls = 0usize;
+        let expected = EffectivePolicyAnalysis {
+            ambiguity_error: None,
+            requires_endpoint_transport_support: true,
+        };
+        let first = cache
+            .get_or_compute("hash-a", || {
+                calls += 1;
+                Ok(expected.clone())
+            })
+            .unwrap();
+        let second = cache
+            .get_or_compute("hash-a", || {
+                calls += 1;
+                Ok(EffectivePolicyAnalysis {
+                    ambiguity_error: Some("should not recompute".to_string()),
+                    requires_endpoint_transport_support: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+
+        let third = cache
+            .get_or_compute("hash-b", || {
+                calls += 1;
+                Ok(EffectivePolicyAnalysis {
+                    ambiguity_error: None,
+                    requires_endpoint_transport_support: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert!(!third.requires_endpoint_transport_support);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn cedar_endpoint_transport_detection_uses_derived_inspection() {
+        use openshell_core::proto::NetworkTransport;
+
+        for (port, credentialed, explicit_transport, requires_support) in [
+            (443, false, NetworkTransport::Unspecified as i32, false),
+            (8443, true, NetworkTransport::Unspecified as i32, false),
+            (8443, true, NetworkTransport::Tls as i32, true),
+            (443, true, NetworkTransport::Plaintext as i32, true),
+            (8443, false, NetworkTransport::Unspecified as i32, false),
+        ] {
+            let mut policy = ProtoSandboxPolicy {
+                cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                    source: format!(
+                        r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:{port}");
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:{port}")
+when {{ context.method == "GET" }};"#
+                    ),
+                }),
+                ..Default::default()
+            };
+            if credentialed {
+                let mut provider = test_policy_with_rule("provider", "**.example.com");
+                let endpoint = &mut provider
+                    .network_policies
+                    .get_mut("provider")
+                    .unwrap()
+                    .endpoints[0];
+                endpoint.port = port;
+                endpoint.provider_credentialed = true;
+                endpoint.transport = explicit_transport;
+                policy.provider_credential_rules = provider.network_policies;
+            }
+            assert_eq!(
+                compute_effective_policy_analysis(&policy)
+                    .unwrap()
+                    .requires_endpoint_transport_support,
+                requires_support
+            );
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn cedar_settings_transport_conflict_is_rejected_at_both_admission_checks() {
+        use openshell_core::proto::NetworkTransport;
+        let mut policy = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                    resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+                permit (principal, action == Sandbox::Action::"HttpRequest",
+                    resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+                when { context.method == "GET" };"#
+                    .into(),
+            }),
+            ..Default::default()
+        };
+        let mut provider = test_policy_with_rule("provider", "api.example.com");
+        let ep = &mut provider
+            .network_policies
+            .get_mut("provider")
+            .unwrap()
+            .endpoints[0];
+        ep.transport = NetworkTransport::Plaintext as i32;
+        policy.provider_credential_rules = provider.network_policies;
+        validate_effective_policy_ambiguities(&policy).unwrap();
+        assert!(
+            compute_effective_policy_analysis(&policy)
+                .unwrap()
+                .ambiguity_error
+                .is_none()
+        );
+        policy.endpoint_settings.push(NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/v1/**".into(),
+            allow_encoded_slash: true,
+            ..Default::default()
+        });
+        assert!(
+            validate_effective_policy_ambiguities(&policy)
+                .unwrap_err()
+                .message()
+                .contains("/v1/**")
+        );
+        assert!(
+            compute_effective_policy_analysis(&policy)
+                .unwrap()
+                .ambiguity_error
+                .unwrap()
+                .contains("/v1/**")
+        );
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn cedar_uninspected_l4_endpoint_with_provider_does_not_require_transport_support() {
+        use openshell_core::proto::NetworkTransport;
+
+        let mut provider = test_policy_with_rule("provider", "api.example.com");
+        let endpoint = &mut provider
+            .network_policies
+            .get_mut("provider")
+            .unwrap()
+            .endpoints[0];
+        endpoint.port = 443;
+        endpoint.protocol = "rest".to_string();
+        endpoint.provider_credentialed = true;
+        endpoint.transport = NetworkTransport::Tls as i32;
+
+        let policy = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");"#
+                    .to_string(),
+            }),
+            provider_credential_rules: provider.network_policies,
+            ..Default::default()
+        };
+
+        let analysis = compute_effective_policy_analysis(&policy).unwrap();
+        assert!(analysis.ambiguity_error.is_none(), "{analysis:?}");
+        assert!(!analysis.requires_endpoint_transport_support);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn cedar_provider_plaintext_conflict_on_443_is_rejected() {
+        use openshell_core::proto::NetworkTransport;
+
+        let mut provider = test_policy_with_rule("provider", "api.example.com");
+        let endpoint = &mut provider
+            .network_policies
+            .get_mut("provider")
+            .unwrap()
+            .endpoints[0];
+        endpoint.port = 443;
+        endpoint.path = "/v1/**".to_string();
+        endpoint.transport = NetworkTransport::Plaintext as i32;
+
+        let policy = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" };"#
+                    .to_string(),
+            }),
+            provider_credential_rules: provider.network_policies,
+            ..Default::default()
+        };
+
+        let analysis = compute_effective_policy_analysis(&policy).unwrap();
+        assert!(
+            analysis
+                .ambiguity_error
+                .as_deref()
+                .is_some_and(|message| message.contains("plaintext")),
+            "{analysis:?}"
+        );
+        let err = validate_effective_policy_ambiguities(&policy)
+            .expect_err("Cedar + partial plaintext provider on 443 must fail validation");
+        assert_eq!(err.code(), Code::FailedPrecondition);
     }
 
     #[cfg(feature = "experimental")]

@@ -455,7 +455,7 @@ async fn build_sandbox_config(
     };
     match built {
         Ok((inputs, mut snapshot)) => Ok(Some(
-            match require_policy_capabilities(&supported_capabilities, &snapshot) {
+            match require_policy_capabilities(state, &supported_capabilities, &snapshot) {
                 Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
                 Err(error) => {
                     if !reject_unsupported_endpoint_transport(&mut snapshot, &error) {

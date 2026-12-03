@@ -926,7 +926,9 @@ async fn build_config_bootstrap(
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) = require_policy_capabilities(&supported_capabilities, &sandbox_config) {
+        if let Err(error) =
+            require_policy_capabilities(state, &supported_capabilities, &sandbox_config)
+        {
             if !reject_unsupported_endpoint_transport(&mut sandbox_config, &error) {
                 sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
             }
