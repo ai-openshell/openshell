@@ -131,7 +131,7 @@ pandoc -s -t man deploy/man/openshell-gateway.8.md -o openshell-gateway.8
 %install
 # --- CLI binary ---
 install -Dpm 0755 "${OPENSHELL_PREBUILT_BINARIES_DIR}/os" %{buildroot}%{_bindir}/os
-# Deprecated command name; the CLI prints a rename notice when run through it.
+# Deprecated command name for the renamed CLI.
 ln -s os %{buildroot}%{_bindir}/%{name}
 
 # --- Standalone policy prover ---

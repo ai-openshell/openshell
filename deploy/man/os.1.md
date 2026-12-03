@@ -26,8 +26,7 @@ run as a package-managed systemd user service, a Helm deployment, a
 development task, or behind a cloud reverse proxy.
 
 The CLI was previously named **openshell**. That name still runs the same
-command and prints a rename notice to standard error; it will be removed in a
-future release.
+command; it will be removed in a future release.
 
 # COMMANDS
 
@@ -171,9 +170,6 @@ future release.
 
 **OPENSHELL_GATEWAY_ENDPOINT**
 :   Direct gateway URL (bypasses metadata lookup).
-
-**OPENSHELL_SUPPRESS_RENAME_WARNING**
-:   Set to any non-empty value to hide the notice printed when the CLI runs as **openshell**.
 
 **ANTHROPIC_API_KEY**, **OPENAI_API_KEY**, **OPENROUTER_API_KEY**
 :   API keys discovered by auto-provider creation.

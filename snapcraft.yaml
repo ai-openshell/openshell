@@ -107,8 +107,7 @@ platforms:
     build-for: [arm64]
 
 apps:
-  # Runs the CLI directly, without the rename notice, until every Store
-  # installation has the `os` alias.
+  # Runs the CLI directly until every Store installation has the `os` alias.
   openshell:
     command: bin/os
     environment:

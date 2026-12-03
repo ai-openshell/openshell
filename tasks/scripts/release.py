@@ -366,7 +366,7 @@ class Openshell < Formula
     odie "OpenShell Homebrew formula currently supports macOS only" unless OS.mac?
 
     bin.install "os"
-    # Deprecated command name; the CLI prints a rename notice when run through it.
+    # Deprecated command name for the renamed CLI.
     bin.install_symlink "os" => "openshell"
 
     resource("openshell-gateway").stage do
@@ -510,7 +510,7 @@ class Openshell < Formula
 
   test do
     assert_match "os ", shell_output("#{{bin}}/os --version")
-    assert_match "os ", shell_output("OPENSHELL_SUPPRESS_RENAME_WARNING=1 #{{bin}}/openshell --version")
+    assert_match "os ", shell_output("#{{bin}}/openshell --version")
     assert_match "openshell-prover ", shell_output("#{{bin}}/openshell-prover --version")
   end
 end

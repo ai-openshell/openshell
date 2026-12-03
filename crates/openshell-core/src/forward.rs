@@ -954,8 +954,7 @@ pub fn build_proxy_command(exe: &str, handle: &str, sandbox: &str, workspace: &s
 /// Path of the running CLI, for commands that it records or runs again.
 ///
 /// A CLI started through the deprecated `openshell` link prefers the `os`
-/// binary beside it, so recorded commands survive the link's removal and do
-/// not repeat the rename notice.
+/// binary beside it, so recorded commands survive the link's removal.
 pub fn cli_executable() -> Result<PathBuf> {
     std::env::current_exe()
         .into_diagnostic()

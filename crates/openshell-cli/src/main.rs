@@ -803,6 +803,10 @@ const SUPPRESS_RENAME_WARNING_ENV: &str = "OPENSHELL_SUPPRESS_RENAME_WARNING";
 
 const RENAME_WARNING: &str = "warning: `openshell` has been renamed to `os`; `openshell` will be removed in a future release.";
 
+/// Whether running as `openshell` prints the rename notice. Off until users
+/// have had time to move to `os`.
+const RENAME_WARNING_ON_BY_DEFAULT: bool = false;
+
 /// Whether the process was started through the deprecated `openshell` name.
 fn invoked_as_deprecated_name(argv0: Option<&std::ffi::OsStr>) -> bool {
     argv0
@@ -819,10 +823,17 @@ fn rename_warning_suppressed(value: Option<std::ffi::OsString>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
+fn rename_warning_enabled(on_by_default: bool, suppress: Option<std::ffi::OsString>) -> bool {
+    on_by_default && !rename_warning_suppressed(suppress)
+}
+
 fn warn_if_invoked_as_deprecated_name() {
     let argv0 = std::env::args_os().next();
     if invoked_as_deprecated_name(argv0.as_deref())
-        && !rename_warning_suppressed(std::env::var_os(SUPPRESS_RENAME_WARNING_ENV))
+        && rename_warning_enabled(
+            RENAME_WARNING_ON_BY_DEFAULT,
+            std::env::var_os(SUPPRESS_RENAME_WARNING_ENV),
+        )
     {
         eprintln!("{RENAME_WARNING}");
     }
@@ -5258,6 +5269,15 @@ mod tests {
         assert!(!rename_warning_suppressed(None));
         assert!(!rename_warning_suppressed(Some("".into())));
         assert!(rename_warning_suppressed(Some("1".into())));
+    }
+
+    #[test]
+    fn rename_warning_follows_default_unless_suppressed() {
+        assert!(!rename_warning_enabled(false, None));
+        assert!(!rename_warning_enabled(false, Some("".into())));
+        assert!(rename_warning_enabled(true, None));
+        assert!(rename_warning_enabled(true, Some("".into())));
+        assert!(!rename_warning_enabled(true, Some("1".into())));
     }
 
     #[test]
