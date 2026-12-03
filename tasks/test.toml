@@ -84,6 +84,12 @@ run = "tasks/scripts/test-e2e-image-overrides.sh"
 run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
 hide = true
 
+["test:openshift-auth-probe"]
+description = "Test the OpenShift E2E authentication probe"
+run = "bash tasks/scripts/test-openshift-auth-probe.sh"
+run_windows = "echo Skipping test:openshift-auth-probe: Unix E2E wrappers do not apply on Windows."
+hide = true
+
 ["test:packaging-assets"]
 description = "Run static packaging asset tests"
 run = "tasks/scripts/test-packaging-assets.sh"
