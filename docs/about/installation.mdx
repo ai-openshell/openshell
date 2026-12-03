@@ -24,7 +24,7 @@ The script picks a package for your platform and starts the gateway. Confirm the
 os status
 ```
 
-The CLI command is `os`. Earlier releases named it `openshell`. That name still runs the same command, and it will be removed in a future release.
+The CLI command is `os`. Earlier releases named it `openshell`. That name still runs the same command and prints a rename notice to standard error, and it will be removed in a future release. Set `OPENSHELL_SUPPRESS_RENAME_WARNING=1` to hide the notice in scripts you have not updated yet.
 
 To install a specific release, set `OPENSHELL_VERSION` to a release tag. Release artifacts are also on the [GitHub Releases](https://github.com/ai-openshell/openshell/releases) page.
 
@@ -170,7 +170,7 @@ The global command prevents automatic activation for other users but does not st
 systemctl --user disable --now snap.openshell.user-gateway.service
 ```
 
-The snap installs the CLI as `openshell` and as `openshell.os` with an alias to `os`, and the standalone policy prover as `openshell.prover` with an alias to `openshell-prover`. Installs of locally-built snaps will not have the aliases. The prover reads local policy files through the `home` interface and does not connect to the gateway.
+The snap installs the CLI as `openshell` and as `openshell.os` with an alias to `os`, and the standalone policy prover as `openshell.prover` with an alias to `openshell-prover`. Installs of locally-built snaps will not have the aliases. The snap's `openshell` command does not print the rename notice. The prover reads local policy files through the `home` interface and does not connect to the gateway.
 
 The gateway runs at `https://127.0.0.1:17670`. It reads `~/snap/openshell/common/.config/openshell/gateway.toml` when that file exists. Its database defaults to `~/snap/openshell/common/.local/state/openshell/gateway/openshell.db`, and its TLS material lives under `~/snap/openshell/common/.local/state/openshell/tls`. Register it from the same user account:
 

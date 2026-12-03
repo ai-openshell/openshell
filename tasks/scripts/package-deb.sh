@@ -115,7 +115,7 @@ mkdir -p "$pkgroot/DEBIAN"
 
 # Binaries.
 stage_binary "$OPENSHELL_CLI_BINARY"       "$pkgroot/usr/bin/os"
-# Deprecated command name for the renamed CLI.
+# Deprecated command name; the CLI prints a rename notice when run through it.
 ln -s os "$pkgroot/usr/bin/openshell"
 stage_binary "$OPENSHELL_GATEWAY_BINARY"   "$pkgroot/usr/bin/openshell-gateway"
 stage_binary "$OPENSHELL_PROVER_BINARY"    "$pkgroot/usr/bin/openshell-prover"

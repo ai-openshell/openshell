@@ -237,7 +237,7 @@ assert_contains "$snap_publish_workflow" 'cancel-in-progress: false'
 assert_contains "$snap_publish_workflow" 'queue: max'
 assert_contains "$snapcraft" 'for bin in os openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do'
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/os"'
-# The CLI is `os`; the snap's `openshell` app runs it directly.
+# The CLI is `os`; the snap's `openshell` app runs it without the rename notice.
 if ! awk '
   /^  openshell:$/ { app = "openshell"; next }
   /^  os:$/ { app = "os"; next }

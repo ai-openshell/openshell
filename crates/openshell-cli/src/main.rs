@@ -803,9 +803,8 @@ const SUPPRESS_RENAME_WARNING_ENV: &str = "OPENSHELL_SUPPRESS_RENAME_WARNING";
 
 const RENAME_WARNING: &str = "warning: `openshell` has been renamed to `os`; `openshell` will be removed in a future release.";
 
-/// Whether running as `openshell` prints the rename notice. Off until users
-/// have had time to move to `os`.
-const RENAME_WARNING_ON_BY_DEFAULT: bool = false;
+/// Whether running as `openshell` prints the rename notice.
+const RENAME_WARNING_ON_BY_DEFAULT: bool = true;
 
 /// Whether the process was started through the deprecated `openshell` name.
 fn invoked_as_deprecated_name(argv0: Option<&std::ffi::OsStr>) -> bool {
