@@ -296,6 +296,9 @@ configuration changes. Rejection or a lease lapse cannot revive an old stream.
 With the listener enabled, both polling and push maintenance cap their sleep at
 five seconds, even if the configured polling interval is longer. Failed polls
 do not renew routes. Ending the configuration loop suspends routes.
+Initial gateway connection failures retry with backoff capped at four seconds,
+retaining the configuration-update receiver while the gateway recovers. Each
+connection attempt is bounded to ten seconds; terminal gRPC errors are returned.
 
 Rejected route installations emit an OCSF configuration-change failure with
 the reason, configuration revision, and sandbox/workspace identity when available.
