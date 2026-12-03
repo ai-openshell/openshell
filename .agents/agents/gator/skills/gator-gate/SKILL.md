@@ -1106,7 +1106,11 @@ confirm the PR is open and ready, has a current-head code-review disposition,
 has no unresolved feedback or requested changes, and has passed the checks
 in Step 10. The `gh` wrapper reads the base branch rules, verifies a clean
 App-authored disposition for the exact head and resolved feedback, and checks
-required CI. If the required `OpenShell / Maintainer Approval` rule is missing,
+required CI. On an unchanged head, Gator can reuse the original review if
+every listed blocker and carried finding has a matching thread resolved by a
+maintainer listed in `MAINTAINERS.md`. If any clearance is unverifiable, App
+approval remains blocked.
+If the required `OpenShell / Maintainer Approval` rule is missing,
 report it in the result sentinel and wait for human approval. A missing check
 run is expected before a review triggers it.
 

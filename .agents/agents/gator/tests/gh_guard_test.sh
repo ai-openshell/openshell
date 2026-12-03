@@ -347,10 +347,12 @@ review_fixture() {
     jq -n --arg head "${APPROVAL_REVIEW_HEAD:-$head}" \
         --arg state "${APPROVAL_PRIOR_STATE:-COMMENTED}" \
         --arg next "${APPROVAL_NEXT_STATE:-gator:watch-pipeline}" \
+        --arg findings "${APPROVAL_FINDINGS:-}" \
+        --arg decision "${APPROVAL_MAINTAINER_DECISION:-no}" \
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
             id: 1, user:{id:$author}, state:$state, commit_id:$head,
-            body:"> **gator-agent**\n\n## PR Review Status\n\n- Head SHA: `\($head)`\n- Next state: `\($next)`"
+            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`"
         }]'
 }
 case "$*" in
@@ -372,14 +374,19 @@ case "$*" in
             if $bucket == "missing" then [] else [{name:"CI",bucket:$bucket}] end' ;;
     'api graphql --paginate '*)
         jq -n --arg head "$head" --arg decision "${APPROVAL_REVIEW_DECISION:-REVIEW_REQUIRED}" \
-            --argjson open "${APPROVAL_OPEN_THREAD:-false}" '
+            --argjson open "${APPROVAL_OPEN_THREAD:-false}" \
+            --arg resolver "${APPROVAL_RESOLVER:-}" \
+            --arg carried_resolver "${APPROVAL_CARRIED_RESOLVER:-}" \
+            --argjson thread_author "${APPROVAL_THREAD_AUTHOR:-363243726}" '
+            def thread($id; $resolved; $login):
+                {id:$id,isResolved:$resolved,resolvedBy:(if $login == "" then null else {login:$login} end),
+                 comments:{nodes:[{databaseId:2,author:{databaseId:$thread_author},body:"> **gator-agent**\n\n\($id)"}]}};
             {data:{repository:{pullRequest:{
                 author:{login:"maintainer"},headRefOid:$head,baseRefOid:("b"*40),reviewDecision:$decision,
-                reviewThreads:{nodes:(if $open then [{
-                    id:"thread",isResolved:false,comments:{nodes:[{
-                        databaseId:2,author:{databaseId:363243726},body:"> **gator-agent**"
-                    }]}
-                }] else [] end)}
+                reviewThreads:{nodes:[
+                    (if $open or $resolver != "" then thread("GATOR-aaaaaaaa-01"; ($open | not); $resolver) else empty end),
+                    (if $carried_resolver != "" then thread("GATOR-bbbbbbbb-01"; true; $carried_resolver) else empty end)
+                ]}
             }}}}' ;;
     'api repos/ai-openshell/openshell/pulls/77/reviews?per_page=100 --paginate')
         if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == review ]]; then review_fixture; else printf '[]\n'; fi ;;
@@ -434,6 +441,34 @@ for condition in \
     if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
     unset "${condition%%=*}"
 done
+
+# All same-head cases reuse the original App disposition, including its state.
+export APPROVAL_NEXT_STATE=gator:in-review
+export APPROVAL_FINDINGS=$'Blocking findings:\n- `GATOR-aaaaaaaa-01` · Fix the new finding\n\nCarried findings:\n- `GATOR-bbbbbbbb-01`: Address the earlier finding\n\nNon-blocking suggestions:\n- Follow up separately in GATOR-aaaaaaaa-02'
+export APPROVAL_RESOLVER=Maint-One APPROVAL_CARRIED_RESOLVER=maint-one
+for condition in \
+    APPROVAL_OPEN_THREAD=true \
+    APPROVAL_RESOLVER=contributor \
+    APPROVAL_RESOLVER=gator-review-bot[bot] \
+    APPROVAL_CARRIED_RESOLVER= \
+    APPROVAL_THREAD_AUTHOR=43 \
+    APPROVAL_MAINTAINER_DECISION='yes — scope decision' \
+    APPROVAL_CI_BUCKET=pending; do
+    if (export "$condition"; approve app maint-one "$head77"); then
+        echo "FAIL: same-head approval allowed for $condition" >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+done
+if APPROVAL_FINDINGS="${APPROVAL_FINDINGS/Non-blocking suggestions:/Blocking findings:}" approve app maint-one "$head77"; then
+    echo 'FAIL: same-head approval allowed for an untracked blocker' >&2
+    exit 1
+fi
+if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
+[[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+unset APPROVAL_NEXT_STATE APPROVAL_FINDINGS APPROVAL_RESOLVER APPROVAL_CARRIED_RESOLVER
+
 for state in APPROVED DISMISSED; do
     if APPROVAL_PRIOR_STATE="$state" approve app maint-one "$head77"; then
         echo "FAIL: duplicate approval posted after $state" >&2

@@ -247,7 +247,7 @@ guard_duplicate_gator_disposition() {
 }
 
 guard_gator_approval_review() {
-    local repo="$1" number="$2" commit="$3"
+    local repo="$1" number="$2" commit="$3" maintainer_logins="$4"
     local ledger
     ledger="$(review-feedback-ledger --skip-patch-identity "${repo%/*}" "${repo#*/}" "$number")" || return 21
     if ! jq -e --arg commit "$commit" '.current_head_sha == $commit' <<< "$ledger" >/dev/null; then
@@ -266,15 +266,31 @@ guard_gator_approval_review() {
         return 23
     fi
     # The validated disposition advances to watch-pipeline only when the review
-    # is complete and clear. Older dispositions already use this metadata.
-    if ! jq -e --arg commit "$commit" '
+    # is complete and clear. A maintainer can also clear it without a push.
+    if ! jq -e --arg commit "$commit" --argjson maintainers "$maintainer_logins" '
+        def blocker_entries:
+            gsub("\r\n"; "\n")
+            | [scan("(?:^|\\n)(?:Blocking findings|Carried findings|Remaining items):[ \\t]*\\n([^\\n]+(?:\\n[^\\n]+)*)")[0]
+               | split("\n")[]
+               | select(test("^- (?:None|No blocking (?:findings|items) remain)\\.?$"; "i") | not)];
+        def maintainer_cleared($threads; $id):
+            [$threads[] | select(.finding_id == $id)]
+            | length == 1 and .[0].is_resolved == true and
+              ((.[0].resolved_by // "" | ascii_downcase) as $resolver |
+               ($maintainers | index($resolver)) != null);
+        .threads as $threads |
         [.dispositions[] | select(.author_id == 363243726 and .head_sha == $commit and .is_code_review
             and (.kind == "issue_comment" or .state == "COMMENTED"))] | last
-        | .summary_body // ""
-        | [scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")]
-        | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])
+        | (.summary_body // "") as $body
+        | [$body | scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")] as $next
+        | ($next | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])) or
+          ($next == ["gator:in-review"] and
+           ($body | test("(?m)^- Maintainer decision required: `?yes\\b"; "i") | not) and
+           ($body | blocker_entries | length > 0 and all(.[];
+               ([capture("^- `?(?<id>GATOR-[0-9A-Fa-f]{8}-[0-9]{2})\\b").id] | first // null) as $id |
+               $id != null and maintainer_cleared($threads; $id))))
     ' <<< "$ledger" >/dev/null; then
-        echo "openshell-agent: Gator approval requires a completed, clean App review for this head" >&2
+        echo "openshell-agent: Gator approval requires a clean App review or verified maintainer clearance on this head" >&2
         return 23
     fi
 }
@@ -312,7 +328,7 @@ guard_gator_approval_checks() {
 
 guard_gator_approval() {
     local repo="$1" number="$2" body="$3" commit="$4"
-    local pull default_branch base_ref author maintainers
+    local pull default_branch base_ref author maintainers maintainer_logins
     if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
         "${repo,,}" != ai-openshell/openshell ||
         "$body" != "$GATOR_MARKER"* ]]; then
@@ -332,15 +348,16 @@ guard_gator_approval() {
     base_ref="$(jq -er '.base.ref | strings | select(length > 0)' <<< "$pull")" || return 21
     maintainers="$("$REAL_GH" api -X GET -H 'Accept: application/vnd.github.raw' \
         "repos/$repo/contents/MAINTAINERS.md" --raw-field "ref=$default_branch")" || return 21
-    if ! jq -ne --arg roster "$maintainers" --arg author "${author,,}" '
-        any($roster | scan("\\[@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\\]\\(https://github\\.com/")[];
-            ascii_downcase == $author)
-    ' >/dev/null; then
+    maintainer_logins="$(jq -nc --arg roster "$maintainers" '
+        [$roster | scan("\\[@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\\]\\(https://github\\.com/")[] |
+         ascii_downcase] | unique
+    ')" || return 21
+    if ! jq -e --arg author "${author,,}" 'index($author) != null' <<< "$maintainer_logins" >/dev/null; then
         echo "openshell-agent: Gator approval requires a maintainer-authored PR" >&2
         return 23
     fi
     guard_gator_approval_checks "$repo" "$number" "$base_ref" || return $?
-    guard_gator_approval_review "$repo" "$number" "$commit" || return $?
+    guard_gator_approval_review "$repo" "$number" "$commit" "$maintainer_logins" || return $?
 
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
     if ! jq -e --arg commit "$commit" --arg base "$base_ref" '
