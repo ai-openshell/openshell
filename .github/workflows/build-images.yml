@@ -29,8 +29,9 @@ jobs:
     env:
       COMPONENT: gateway
       BINARY: openshell-gateway
-      # The gateway image carries the Docker and Podman drivers it launches.
-      EXTRA_PATTERN: openshell-driver-{docker,podman}
+      # The gateway image carries the Docker and Podman drivers it launches,
+      # and the cvc5 solver when the gateway was built experimental.
+      EXTRA_PATTERN: "{openshell-driver-docker,openshell-driver-podman,cvc5}"
       TARGET_SUFFIX: unknown-linux-gnu
     runs-on: ubuntu-24.04
     timeout-minutes: 20
