@@ -53,6 +53,9 @@ Override with env vars before running `helm:k3s:create`:
 - `HELM_K3S_LB_HOST_PORT` (default: `8080`)
 - `HELM_K3S_PRELOAD_SANDBOX_IMAGE` (default:
   `nvcr.io/nvidia/base/ubuntu:24.04`; set to an empty value to skip)
+- `HELM_K3S_NODE_IMAGE` selects the k3s image for a newly created cluster. It does
+  not replace an existing cluster. For Kubernetes image volumes, use a k3s image
+  based on Kubernetes 1.36 or later, for example `rancher/k3s:v1.36.6-k3s1`.
 - `HELM_K3S_COLLECTOR_IMAGE` (default:
   `mcr.microsoft.com/dotnet/aspire-dashboard:latest`)
 - `HELM_K3S_COLLECTOR_HEALTH_TIMEOUT` (default: `120` seconds)

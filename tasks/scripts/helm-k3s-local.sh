@@ -27,6 +27,7 @@ K3D_CLUSTER_NAME_MAX=32
 # Host port forwarded to port 80 via the k3d load balancer.
 # Used by Envoy Gateway's LoadBalancer service (values-gateway.yaml).
 HOST_LB_PORT="${HELM_K3S_LB_HOST_PORT:-8080}"
+K3D_NODE_IMAGE="${HELM_K3S_NODE_IMAGE:-}"
 # Preload the default sandbox image so the first sandbox create does
 # not pay the full registry pull cost inside the cluster.
 DEFAULT_SANDBOX_PRELOAD_IMAGE="nvcr.io/nvidia/base/ubuntu:24.04"
@@ -75,6 +76,7 @@ Environment:
                                Override to share a single cluster across worktrees.
   HELM_K3S_KUBECONFIG          kubeconfig file to write/merge (default: repo kubeconfig or \$KUBECONFIG)
   HELM_K3S_LB_HOST_PORT        Host port mapped to load balancer port 80 (default: 8080)
+  HELM_K3S_NODE_IMAGE          k3s image for new clusters (default: k3d's default image)
   HELM_K3S_PRELOAD_SANDBOX_IMAGE
                                Sandbox image to docker pull and import into k3d
                                (default: ${DEFAULT_SANDBOX_PRELOAD_IMAGE}; set empty to skip)
@@ -395,6 +397,10 @@ EOF
   fi
 
   local lb_port_map="${HOST_LB_PORT}:80@loadbalancer"
+  local node_image_args=()
+  if [[ -n "$K3D_NODE_IMAGE" ]]; then
+    node_image_args=(--image "$K3D_NODE_IMAGE")
+  fi
 
   if k3d_cluster_exists; then
     echo "k3d cluster '${CLUSTER_NAME}' already exists; ensuring it is running."
@@ -406,6 +412,7 @@ EOF
       --wait \
       --kubeconfig-update-default=false \
       --kubeconfig-switch-context=false \
+      "${node_image_args[@]}" \
       --port "${lb_port_map}" \
       --k3s-arg "--disable=traefik@server:0"
   fi

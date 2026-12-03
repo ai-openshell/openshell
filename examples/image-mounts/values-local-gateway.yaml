@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local demo approval for the exact public Alpine fixture used by demo.sh.
+gatewayConfig:
+  openshell.drivers.kubernetes.resource_admission:
+    enabled: true
+    image_mounts:
+      - workspace: default
+        registry: mirror.gcr.io
+        repository: library/alpine
+        digest: sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8
