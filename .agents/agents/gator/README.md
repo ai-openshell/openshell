@@ -158,9 +158,12 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
-approval. PR approval, merging, reruns, and dispatch require separate authorization.
+approval. Merging, reruns, and dispatch require separate authorization.
 
-With `--option github=app`, Gator directly approves the reviewed head of a
+## GitHub PR approval
+
+Selecting `--option github=app` enables guarded PR approval without extra
+instructions in the launch prompt. Gator approves the reviewed head of a
 maintainer-authored PR. Its `gh` wrapper checks for a clean exact-head App
 review, resolved feedback, and passing required CI before submitting. The
 `OpenShell / Maintainer Approval` check independently verifies the App review,
