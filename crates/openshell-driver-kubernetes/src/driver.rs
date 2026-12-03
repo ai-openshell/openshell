@@ -15189,7 +15189,6 @@ mod tests {
                     digest: format!("sha256:{}", "c".repeat(64)),
                 },
                 target: "/opt/tools".into(),
-                approval: openshell_core::resource_admission::ImageMountApproval::AdmissionDisabled,
             }],
         };
         let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
@@ -15713,10 +15712,6 @@ mod tests {
         assert!(identities.is_empty());
         assert_eq!(record.mounts.len(), 1);
         assert_eq!(record.mounts[0].target, "/opt/tools");
-        assert_eq!(
-            record.mounts[0].approval,
-            openshell_core::resource_admission::ImageMountApproval::ExactDigest
-        );
 
         let pull_secret = "openshell-regcred".to_string();
         let params = SandboxPodParams {
@@ -15826,8 +15821,6 @@ mod tests {
                             digest: digest.clone(),
                         },
                         target: target.into(),
-                        approval:
-                            openshell_core::resource_admission::ImageMountApproval::Repository,
                     }
                 })
                 .collect(),

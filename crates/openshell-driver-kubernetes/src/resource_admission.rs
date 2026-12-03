@@ -844,7 +844,6 @@ mod tests {
                     digest,
                 },
                 target: "/opt/tools".into(),
-                approval: openshell_core::resource_admission::ImageMountApproval::ExactDigest,
             }],
         };
         let pod = serde_json::json!({
