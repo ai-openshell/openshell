@@ -1129,6 +1129,15 @@ impl Store {
         store_dispatch_traced!(self.list_by_type_after(object_type, after, limit))
     }
 
+    pub(crate) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit))
+    }
+
     /// Return one keyset page for an explicit query shape.
     ///
     /// The page is ordered by the immutable total key

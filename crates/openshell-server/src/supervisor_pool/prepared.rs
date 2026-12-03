@@ -246,7 +246,9 @@ impl SupervisorPool {
         }
         let mut inventories = BTreeMap::new();
         for (scope, records) in grouped {
-            let result = self.resolve_pending_warm_claims(&scope.0, records).await;
+            let result = self
+                .resolve_pending_warm_claims(&scope.0, &scope.1, records)
+                .await;
             inventories.insert(scope, result);
         }
         Ok(inventories)
@@ -255,12 +257,14 @@ impl SupervisorPool {
     async fn resolve_pending_warm_claims(
         &self,
         workspace: &str,
+        pool_id: &str,
         records: Vec<&AssignmentRecord>,
     ) -> Result<WarmClaimInventory, String> {
         let mut inventory = WarmClaimInventory::default();
         for record in records {
             let retirement = PreparationRetirement {
                 workspace: workspace.into(),
+                pool_id: pool_id.into(),
                 route: record.payload.route.clone(),
                 generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     record.payload.generation.clone(),
@@ -275,9 +279,7 @@ impl SupervisorPool {
                 inventory.retired.push(retirement);
                 continue;
             }
-            let bytes = self.load_material(&claim_material(&record.payload)).await?;
-            let intent: WarmClaimIntent =
-                serde_json::from_slice(&bytes).map_err(|_| "invalid persisted warm claim")?;
+            let intent = self.load_warm_claim(&record.payload).await?;
             let sandbox = self
                 .store
                 .get_message::<Sandbox>(&intent.registration.sandbox_id)
@@ -458,8 +460,27 @@ impl SupervisorPool {
         {
             return Err("warm claim is unavailable".into());
         }
-        let bytes = self.load_material(&claim_material(&record.payload)).await?;
-        serde_json::from_slice(&bytes).map_err(|_| "invalid persisted warm claim".into())
+        self.load_warm_claim(&record.payload).await
+    }
+
+    async fn load_warm_claim(
+        &self,
+        payload: &AssignmentPayload,
+    ) -> Result<WarmClaimIntent, String> {
+        let bytes = self.load_material(&claim_material(payload)).await?;
+        let mut intent: WarmClaimIntent =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid persisted warm claim")?;
+        if intent.namespace.is_none()
+            && let Some(pool) = &payload.pool_id
+            && let Some(snapshot) = self.warm_pool_state(&payload.workspace, pool).await?
+            && let Some(entry) =
+                snapshot.state.entries.into_iter().find(|entry| {
+                    entry.session_id == intent.registration.runtime_descriptor.session_id
+                })
+        {
+            intent.namespace = entry.namespace;
+        }
+        Ok(intent)
     }
 
     pub(super) async fn record_warm_claim(
@@ -926,16 +947,13 @@ impl SupervisorPool {
         {
             return Err("release requires an exact prepared runtime revision".into());
         }
-        let Some(row) = self
-            .store
-            .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", &revision.route)
+        let Some(record) = self
+            .assignment(&revision.route)
             .await
             .map_err(|e| e.to_string())?
         else {
             return Ok(PreparationRelease::Absent);
         };
-        let record = decode_assignment(&row)
-            .ok_or("invalid supervisor pool assignment during preparation release")?;
         if record.payload.prepared
             && record.payload.phase == RecordPhase::Retired
             && record.payload.workspace == revision.workspace
@@ -1009,23 +1027,27 @@ impl SupervisorPool {
         &self,
         retirement: PreparationRetirement,
     ) -> Result<PreparationRelease, String> {
-        if retirement.workspace.is_empty() || retirement.route.is_empty() {
+        if retirement.workspace.is_empty()
+            || retirement.pool_id.is_empty()
+            || retirement.route.is_empty()
+        {
             return Err("retirement requires scoped physical runtime coordinates".into());
         }
         for _ in 0..TRANSITION_ATTEMPTS {
-            let row = self
-                .store
-                .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", &retirement.route)
+            if let Some(record) = self
+                .assignment(&retirement.route)
                 .await
-                .map_err(|e| e.to_string())?;
-            if let Some(row) = row {
-                let record = decode_assignment(&row)
-                    .ok_or("invalid supervisor pool assignment during retirement")?;
+                .map_err(|e| e.to_string())?
+            {
                 let payload = &record.payload;
                 if !payload.prepared
                     || !payload.claim_handle.is_empty()
                     || !payload.sandbox_id.is_empty()
                     || payload.workspace != retirement.workspace
+                    || payload
+                        .pool_id
+                        .as_ref()
+                        .is_some_and(|id| *id != retirement.pool_id)
                     || payload.generation != retirement.generation.as_str()
                     || payload.prepared_epoch != retirement.auth_epoch.get()
                 {
@@ -1054,13 +1076,13 @@ impl SupervisorPool {
                         .and_then(|session| session.parse().ok()),
                     activation_candidate: false,
                     claim_handle: Vec::new(),
-                    pool_id: None,
+                    pool_id: Some(retirement.pool_id.clone()),
                     claim_operation_id: None,
                 };
                 match self
                     .store
                     .put_if(
-                        ASSIGNMENT_OBJECT_TYPE,
+                        RETIREMENT_OBJECT_TYPE,
                         &assignment_object_id(&payload.route, &payload.writer),
                         &payload.route,
                         "",
@@ -1485,27 +1507,29 @@ impl SupervisorPool {
         mut writes: Vec<AtomicWrite>,
     ) -> Result<bool, String> {
         let candidate = Uuid::new_v4().to_string();
-        let retire = if record.payload.prepared || record.payload.prepared_epoch != 0 {
+        let id = assignment_object_id(&record.payload.route, &record.payload.writer);
+        writes.push(AtomicWrite::Delete {
+            object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+            id: id.clone(),
+            expected_version: record.resource_version,
+        });
+        if record.payload.prepared || record.payload.prepared_epoch != 0 {
             let payload = AssignmentPayload {
                 phase: RecordPhase::Retired,
                 material_handle: Vec::new(),
                 claim_handle: Vec::new(),
                 ..record.payload.clone()
             };
-            AtomicWrite::Update {
-                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
-                id: assignment_object_id(&payload.route, &payload.writer),
+            // Atomic writes lock assignment rows before retirement rows. The
+            // shared unique index fences admissions throughout the transfer.
+            writes.push(AtomicWrite::Create {
+                object_type: RETIREMENT_OBJECT_TYPE.into(),
+                id,
+                name: payload.route.clone(),
+                workspace: String::new(),
                 payload: encode(&payload)?,
-                expected_version: record.resource_version,
-            }
-        } else {
-            AtomicWrite::Delete {
-                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
-                id: assignment_object_id(&record.payload.route, &record.payload.writer),
-                expected_version: record.resource_version,
-            }
-        };
-        writes.push(retire);
+            });
+        }
         if !record.payload.claim_handle.is_empty() {
             writes.push(material_candidate(
                 &Uuid::new_v4().to_string(),

@@ -4,11 +4,12 @@
 use super::{
     ASSIGNMENT_OBJECT_TYPE, AssignmentPayload, AssignmentRecord, AtomicWrite, BTreeMap, BTreeSet,
     CLEANUP_PER_PASS, PersistenceError, RecordPhase, SandboxInstanceAssignment, SupervisorPool,
-    TRANSITION_ATTEMPTS, WriteCondition, assignment_object_id, now_ms,
+    TRANSITION_ATTEMPTS, WriteCondition, assignment_object_id,
 };
 use openshell_supervisor_control::warm_pool::{WarmPoolSnapshot, WarmPoolState, WarmPoolUpdate};
 
 use crate::persistence::ObjectListQuery;
+use openshell_core::ObjectWorkspace;
 use openshell_core::proto::{Sandbox, SandboxWorkloadTemplate};
 use openshell_supervisor_control::warm_pool::WarmPoolTarget;
 
@@ -140,43 +141,99 @@ impl SupervisorPool {
         ))
     }
 
-    pub(super) async fn remove_retired_assignments(
-        &self,
-        records: &BTreeMap<String, AssignmentRecord>,
-    ) {
-        if !records.values().any(expired_retirement) {
-            return;
-        }
-        let journals = async {
-            let mut referenced = BTreeSet::new();
-            for journal in self.list_all(OBJECT_TYPE).await? {
-                for entry in decode_journal(&journal)?.entries {
-                    referenced.insert(entry.session_id);
-                }
-            }
-            Ok::<_, PersistenceError>(referenced)
-        }
-        .await;
-        let referenced = match journals {
-            Ok(referenced) => referenced,
+    pub(super) async fn collect_expired_retirements(&self, now: i64) {
+        let cursor = super::lock(&self.retirement_cursor).clone();
+        let rows = match self
+            .store
+            .expired_supervisor_retirements(
+                now.saturating_sub(RETIREMENT_RETENTION_MS),
+                cursor.as_ref(),
+                u32::try_from(CLEANUP_PER_PASS).unwrap_or(u32::MAX),
+            )
+            .await
+        {
+            Ok(rows) => rows,
             Err(error) => {
-                tracing::warn!(%error, "could not check warm-pool journals for retirement cleanup");
+                tracing::warn!(%error, "could not read expired warm runtime retirements");
                 return;
             }
         };
-        for record in records
-            .values()
-            .filter(|record| {
-                expired_retirement(record)
-                    && retirement_session(record)
-                        .is_some_and(|session| !referenced.contains(&session))
-            })
-            .take(CLEANUP_PER_PASS)
+        *super::lock(&self.retirement_cursor) = if rows.len() == CLEANUP_PER_PASS {
+            rows.last().map(|row| (row.updated_at_ms, row.id.clone()))
+        } else {
+            None
+        };
+        let records = rows
+            .iter()
+            .filter_map(super::decode_assignment)
+            .collect::<Vec<_>>();
+        self.remove_retired_assignments(&records).await;
+    }
+
+    async fn journal_sessions(
+        &self,
+        scope: Option<(&str, &str)>,
+    ) -> Result<BTreeSet<openshell_core::SandboxSessionId>, String> {
+        if let Some((workspace, pool_id)) = scope {
+            return Ok(self
+                .warm_pool_state(workspace, pool_id)
+                .await?
+                .into_iter()
+                .flat_map(|snapshot| snapshot.state.entries)
+                .map(|entry| entry.session_id)
+                .collect());
+        }
+        // An older fence that predated admission has no journal ID.
+        let mut sessions = BTreeSet::new();
+        for journal in self
+            .list_all(OBJECT_TYPE)
+            .await
+            .map_err(|e| e.to_string())?
         {
+            sessions.extend(
+                decode_journal(&journal)
+                    .map_err(|e| e.to_string())?
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.session_id),
+            );
+        }
+        Ok(sessions)
+    }
+
+    pub(super) async fn remove_retired_assignments(&self, records: &[AssignmentRecord]) {
+        let mut journals = BTreeMap::new();
+        for record in records
+            .iter()
+            .filter(|record| record.payload.phase == RecordPhase::Retired)
+        {
+            let Some(session) = retirement_session(record) else {
+                continue;
+            };
+            let scope = record
+                .payload
+                .pool_id
+                .as_deref()
+                .map(|id| (record.payload.workspace.as_str(), id));
+            let references = match journals.entry(scope) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let sessions = self.journal_sessions(scope).await.inspect_err(|error| {
+                        tracing::warn!(%error, "could not check warm-pool journals for retirement cleanup");
+                    }).ok();
+                    entry.insert(sessions)
+                }
+            };
+            if references
+                .as_ref()
+                .is_none_or(|sessions| sessions.contains(&session))
+            {
+                continue;
+            }
             match self
                 .store
                 .delete_if(
-                    ASSIGNMENT_OBJECT_TYPE,
+                    super::RETIREMENT_OBJECT_TYPE,
                     &assignment_object_id(&record.payload.route, &record.payload.writer),
                     record.resource_version,
                 )
@@ -213,6 +270,12 @@ impl SupervisorPool {
                 .get_message::<SandboxWorkloadTemplate>(id)
                 .await
                 .map_err(|e| e.to_string())?;
+            if self
+                .workspace_terminating(sandbox.object_workspace())
+                .await?
+            {
+                return Ok(Vec::new());
+            }
             return template
                 .as_ref()
                 .filter(|template| {
@@ -285,14 +348,7 @@ impl SupervisorPool {
             let stopped = if let Some(value) = terminating.get(&target.workspace) {
                 *value
             } else {
-                let workspace = self
-                    .store
-                    .get_message_by_name::<openshell_core::proto::Workspace>("", &target.workspace)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let stopped = workspace
-                    .and_then(|w| w.metadata)
-                    .is_some_and(|m| m.deletion_time.is_some());
+                let stopped = self.workspace_terminating(&target.workspace).await?;
                 terminating.insert(target.workspace.clone(), stopped);
                 stopped
             };
@@ -302,6 +358,16 @@ impl SupervisorPool {
             }
         }
         Ok(targets)
+    }
+
+    async fn workspace_terminating(&self, name: &str) -> Result<bool, String> {
+        Ok(self
+            .store
+            .get_message_by_name::<openshell_core::proto::Workspace>("", name)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|workspace| workspace.metadata)
+            .is_some_and(|metadata| metadata.deletion_time.is_some()))
     }
 
     pub(super) async fn warm_pool_state(
@@ -352,7 +418,8 @@ impl SupervisorPool {
                 .flatten();
             let active = target
                 .as_ref()
-                .is_some_and(|t| t.workspace == update.workspace);
+                .is_some_and(|t| t.workspace == update.workspace)
+                && !self.workspace_terminating(&update.workspace).await?;
             if active == (update.state.revision == u64::MAX) {
                 return Err("template changed during pool reconciliation".into());
             }
@@ -460,11 +527,6 @@ impl SupervisorPool {
             Err(error) => Err(error.to_string()),
         }
     }
-}
-
-fn expired_retirement(record: &AssignmentRecord) -> bool {
-    record.payload.phase == RecordPhase::Retired
-        && now_ms().saturating_sub(record.updated_at_ms) >= RETIREMENT_RETENTION_MS
 }
 
 fn retirement_session(record: &AssignmentRecord) -> Option<openshell_core::SandboxSessionId> {
@@ -634,6 +696,16 @@ mod tests {
         let pool = fixture.replica("a");
         pool.store.put_message(&template()).await.unwrap();
         assert!(pool.warm_pool_targets(None, true).await.unwrap().is_empty());
+        let mut journal = update();
+        journal.pool_id = "tpl-original-template".into();
+        assert!(pool.update_warm_pool(journal.clone()).await.unwrap());
+        journal.expected_version = Some(
+            pool.warm_pool_state("team", &journal.pool_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .resource_version,
+        );
         let workspace = Workspace {
             metadata: Some(ObjectMeta {
                 id: "workspace-id".into(),
@@ -648,6 +720,10 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].target, 0);
         assert!(targets[0].spec.is_none());
+        assert!(pool.update_warm_pool(journal.clone()).await.is_err());
+        journal.state.revision = u64::MAX;
+        journal.state.entries[0].retiring = true;
+        assert!(pool.update_warm_pool(journal).await.unwrap());
     }
 
     #[tokio::test]

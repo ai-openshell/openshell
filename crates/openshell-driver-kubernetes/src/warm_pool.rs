@@ -88,6 +88,7 @@ pub struct WarmRuntimeResource {
     pub deleting: bool,
     pub retiring: bool,
     pub claimed: bool,
+    pub claim_pending: bool,
 }
 
 /// Retirement is resumable until Kubernetes garbage collection has completed.
@@ -457,6 +458,7 @@ impl KubernetesComputeDriver {
             .warm_supervision()?
             .retire_preparation(PreparationRetirement {
                 workspace: record.workspace.clone(),
+                pool_id: record.pool_id.clone(),
                 route: record.route(),
                 generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     record.physical_id(),
@@ -554,6 +556,14 @@ impl KubernetesComputeDriver {
         let annotations = ns.metadata.annotations.as_ref();
         let uid = self.config.resolve_sandbox_uid(annotations);
         (uid, self.config.resolve_sandbox_gid(uid, annotations))
+    }
+
+    fn operator_workspace_revoked(&self, workspace: &str) -> bool {
+        self.config.workspace_mode == WorkspaceMode::Operator
+            && self
+                .operator_allowlist
+                .as_ref()
+                .is_some_and(|list| list.is_synced() && !list.contains(workspace))
     }
 
     async fn warm_runtime_namespace(
@@ -862,6 +872,7 @@ fn resource_from_object(
         deleting: object.metadata.deletion_timestamp.is_some(),
         retiring: annotation(object, RETIRING) == Some("true"),
         claimed: annotation_or_label(object, LABEL_SANDBOX_ID).is_some(),
+        claim_pending: claim_pending(object),
     })
 }
 

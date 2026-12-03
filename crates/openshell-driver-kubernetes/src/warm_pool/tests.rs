@@ -9,6 +9,7 @@ use openshell_supervisor_control::{
     proto::SandboxInstanceAssignment,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 const SANDBOXES: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes";
@@ -92,6 +93,15 @@ impl InstancePlacement for Placement {
         Box::pin(async move { result })
     }
 
+    fn retired_warm_routes(&self, routes: Vec<String>) -> PlacementFuture<BTreeSet<String>> {
+        let state = self.0.lock().unwrap();
+        let retired = routes
+            .into_iter()
+            .filter(|route| state.retired.contains_key(route))
+            .collect();
+        Box::pin(async move { Ok(retired) })
+    }
+
     fn pending_warm_claims(
         &self,
         pools: Vec<(String, String)>,
@@ -132,6 +142,7 @@ impl InstancePlacement for Placement {
             let intent = state.claims.get(&route).unwrap();
             let retirement = PreparationRetirement {
                 workspace,
+                pool_id: "pool-a".into(),
                 route: route.clone(),
                 generation: intent.registration.auth.runtime_generation.clone(),
                 auth_epoch: intent.registration.auth.auth_epoch,
@@ -236,6 +247,7 @@ impl InstancePlacement for Placement {
                     intent.registration.route.clone(),
                     PreparationRetirement {
                         workspace: "team-a".into(),
+                        pool_id: "pool-a".into(),
                         route: intent.registration.route.clone(),
                         generation: intent.registration.auth.runtime_generation.clone(),
                         auth_epoch: intent.registration.auth.auth_epoch,
@@ -808,6 +820,10 @@ struct ApiTestPlacement {
 }
 
 impl InstancePlacement for ApiTestPlacement {
+    fn retired_warm_routes(&self, _: Vec<String>) -> PlacementFuture<BTreeSet<String>> {
+        Box::pin(async { Ok(BTreeSet::new()) })
+    }
+
     fn pending_warm_claims(
         &self,
         pools: Vec<(String, String)>,
@@ -1881,9 +1897,10 @@ async fn warm_claim_recovers_lost_intent_binding_and_activation_responses() {
             // before the create path considers cold fallback.
             let mut restarted = fixture(state.clone());
             restarted.config.warm_pool.enabled = false;
+            restarted.config.namespace = "replacement".into();
             assert!(
                 restarted
-                    .try_claim_warm_runtime(&sandbox, "openshell")
+                    .try_claim_warm_runtime(&sandbox, "replacement")
                     .await
                     .unwrap()
                     .is_some()
@@ -1976,11 +1993,20 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
             .unwrap()
             .claim_sandboxes
             .insert(sandbox.id.clone(), stored);
-        let restarted = if dedicated {
+        let mut restarted = if dedicated {
             dedicated_fixture(state.clone())
         } else {
             fixture(state.clone())
         };
+        restarted.config.namespace = "replacement".into();
+        // A claim written before namespace was part of the intent relies on the journal.
+        state
+            .lock()
+            .unwrap()
+            .claims
+            .get_mut(&record.route())
+            .unwrap()
+            .namespace = None;
         let mut drain = pool_config();
         drain.name.clone_from(&request.pool_id);
         drain.revision = u64::MAX;
@@ -1992,7 +2018,16 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
                     revision: 1,
                     fingerprint: "a".repeat(64),
                     policy: None,
-                    entries: Vec::new(),
+                    entries: vec![openshell_supervisor_control::warm_pool::WarmPoolEntry {
+                        namespace: Some(prepared.resource.namespace.clone()),
+                        session_id: prepared.resource.session_id,
+                        auth_epoch: Some(prepared.resource.auth_epoch),
+                        resource_uid: Some(prepared.resource.uid.clone()),
+                        created_at_ms: openshell_core::time::now_ms(),
+                        last_ready_at_ms: None,
+                        last_attempt_at_ms: None,
+                        retiring: false,
+                    }],
                 },
             });
         let guard = restarted
@@ -2001,7 +2036,13 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
             .lock_owned()
             .await;
         restarted.reconcile_warm_pool(&drain).await.unwrap();
-        assert!(state.lock().unwrap().journal.is_some());
+        {
+            let state = state.lock().unwrap();
+            let entries = &state.journal.as_ref().unwrap().state.entries;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].namespace.as_deref(), Some("openshell"));
+            assert!(!entries[0].retiring);
+        }
         assert!(state.lock().unwrap().activated.is_empty());
         drop(guard);
         restarted.reconcile_warm_pool(&drain).await.unwrap();
@@ -2053,8 +2094,9 @@ async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_
             driver
                 .recover_pending_warm_claims(
                     &request.workspace,
-                    &request.pool_id,
-                    &mut [prepared.resource.clone()],
+                    &prepared.resource.namespace,
+                    std::slice::from_ref(&prepared.resource),
+                    false,
                     driver
                         .warm_supervision()
                         .unwrap()
@@ -2109,6 +2151,7 @@ async fn namespace_migration_drains_original_resources() {
     let spare = &prepared[0];
     let retirement = PreparationRetirement {
         workspace: spare.resource.workspace.clone(),
+        pool_id: spare.resource.pool_id.clone(),
         route: spare.registration.route.clone(),
         generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
             spare.resource.session_id.to_string(),
@@ -2135,6 +2178,50 @@ async fn namespace_migration_drains_original_resources() {
                 .contains_key(&format!("{SANDBOXES}/{}", spare.resource.name))
         );
     }
+}
+
+#[tokio::test]
+async fn revoked_operator_workspace_drains_recorded_spares() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    let mut pool = pool_config();
+    pool.workspace = "openshell".into();
+    driver.config.workspace_mode = WorkspaceMode::Operator;
+    let allowlist = OperatorNamespaceAllowlist::from_set([pool.workspace.clone()].into());
+    driver.operator_allowlist = Some(allowlist.clone());
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    let spares = driver
+        .warm_runtime_inventory(&pool.workspace)
+        .await
+        .unwrap();
+    assert_eq!(spares.len(), pool.target_size as usize);
+    allowlist.replace(BTreeSet::new());
+
+    let clear_backoff = || {
+        let mut state = state.lock().unwrap();
+        for entry in &mut state.journal.as_mut().unwrap().state.entries {
+            entry.last_attempt_at_ms = None;
+        }
+    };
+    clear_backoff();
+    let report = driver.reconcile_warm_pool(&pool).await.unwrap();
+    assert!(report.suspended);
+    assert_eq!(state.lock().unwrap().preparations.len(), spares.len());
+    for spare in spares {
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key(&format!("{SANDBOXES}/{}", spare.name))
+        );
+    }
+    pool.target_size = 0;
+    pool.revision = u64::MAX;
+    clear_backoff();
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    assert!(state.lock().unwrap().journal.is_none());
 }
 
 #[tokio::test]
@@ -2403,8 +2490,8 @@ async fn creates_a_unique_gated_runtime_and_reserves_before_releasing() {
             .unwrap()
             .keys()
             .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from([
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
             crate::sandbox_runtime::BOUNDARY_CONFIG_KEY,
             crate::sandbox_runtime::BOUNDARY_CERTIFICATE_KEY,
             crate::sandbox_runtime::BOUNDARY_PRIVATE_KEY,

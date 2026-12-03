@@ -280,7 +280,7 @@ impl KubernetesComputeDriver {
             .pool_claim_inventory(&pool.workspace, &pool.name, None)
             .await
             .map_err(KubernetesDriverError::Message)?;
-        self.reconcile_warm_pool_with_claims(pool, claims).await
+        Box::pin(self.reconcile_warm_pool_with_claims(pool, claims)).await
     }
 
     async fn reconcile_warm_pool_with_claims(
@@ -323,28 +323,74 @@ impl KubernetesComputeDriver {
             Ok(trust) => self.warm_pool_fingerprint(pool, trust).await,
             Err(error) => Err(invalid(&error.to_string())),
         };
-        let namespace = self.warm_runtime_namespace(&pool.workspace).await?;
-        let mut inventory = self
-            .list_pool_in_namespace(&pool.workspace, &namespace, Some(&pool.name), false)
-            .await?;
-        let previous_namespaces: BTreeSet<_> = snapshot
+        let namespace = match self.warm_runtime_namespace(&pool.workspace).await {
+            Ok(namespace) => Some(namespace),
+            Err(KubernetesDriverError::Precondition(_))
+                if self.operator_workspace_revoked(&pool.workspace) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let operator_revoked = namespace.is_none();
+        if operator_revoked && snapshot.is_none() {
+            return Ok(WarmPoolReport {
+                suspended: true,
+                ..Default::default()
+            });
+        }
+        let fallback_namespace = namespace.as_deref().unwrap_or(&pool.workspace);
+        let namespaces: BTreeSet<_> = snapshot
             .iter()
             .flat_map(|s| &s.state.entries)
-            .filter_map(|e| e.namespace.as_deref())
-            .filter(|ns| *ns != namespace)
+            .map(|entry| entry.namespace.as_deref().unwrap_or(fallback_namespace))
+            .chain(
+                claims
+                    .pending
+                    .iter()
+                    .filter_map(|claim| claim.intent.namespace.as_deref()),
+            )
+            .chain(namespace.as_deref())
             .collect();
-        for previous in previous_namespaces {
+        let mut inventory = Vec::new();
+        for physical_namespace in namespaces {
             inventory.extend(
-                self.list_pool_in_namespace(&pool.workspace, previous, Some(&pool.name), false)
-                    .await?,
+                self.list_pool_in_namespace(
+                    &pool.workspace,
+                    physical_namespace,
+                    Some(&pool.name),
+                    false,
+                )
+                .await?,
             );
         }
+        // A reservation can precede the CR binding, and the claim inventory can
+        // precede a concurrent binding. Preserve both until activation or cancellation.
+        let reserved: BTreeSet<_> = claims
+            .pending
+            .iter()
+            .map(|claim| claim.intent.registration.runtime_descriptor.session_id)
+            .chain(
+                inventory
+                    .iter()
+                    .filter(|r| r.claim_pending)
+                    .map(|r| r.session_id),
+            )
+            .collect();
         let recovering = self
-            .recover_pending_warm_claims(&pool.workspace, &pool.name, &mut inventory, claims)
+            .recover_pending_warm_claims(
+                &pool.workspace,
+                fallback_namespace,
+                &inventory,
+                operator_revoked,
+                claims,
+            )
             .await?;
         let inventory: Vec<_> = inventory
             .into_iter()
-            .filter(|resource| resource.pool_id == pool.name)
+            .filter(|resource| {
+                resource.pool_id == pool.name && !reserved.contains(&resource.session_id)
+            })
             .collect();
         let sessions: BTreeSet<_> =
             inventory
@@ -398,6 +444,10 @@ impl KubernetesComputeDriver {
                 entries: Vec::new(),
             },
         };
+        let reserved_entries: Vec<_> = state
+            .entries
+            .extract_if(.., |entry| reserved.contains(&entry.session_id))
+            .collect();
         let compatible = fingerprint
             .as_ref()
             .is_ok_and(|value| *value == state.fingerprint);
@@ -414,9 +464,10 @@ impl KubernetesComputeDriver {
             }
             state.policy = Some(desired_policy.clone());
         }
-        let suspended = !fingerprint
-            .as_ref()
-            .is_ok_and(|value| *value == state.fingerprint)
+        let suspended = operator_revoked
+            || !fingerprint
+                .as_ref()
+                .is_ok_and(|value| *value == state.fingerprint)
             || state.revision != pool.revision
             || state.policy.as_ref() != Some(&desired_policy);
         if suspended {
@@ -458,6 +509,12 @@ impl KubernetesComputeDriver {
             })
             .map(|entry| entry.session_id)
             .collect();
+        if operator_revoked {
+            effective.target_size = 0;
+        }
+        effective.max_size = effective
+            .max_size
+            .saturating_sub(u32::try_from(reserved_entries.len()).unwrap_or(u32::MAX));
         let prepare = if suspended {
             None
         } else {
@@ -473,8 +530,11 @@ impl KubernetesComputeDriver {
             prepare,
         );
         for entry in &mut state.entries {
-            entry.namespace.get_or_insert_with(|| namespace.clone());
+            entry
+                .namespace
+                .get_or_insert_with(|| fallback_namespace.to_owned());
         }
+        state.entries.extend(reserved_entries);
         report.suspended = suspended;
         let finish_drain = pool.revision == u64::MAX
             && state.entries.is_empty()
@@ -539,6 +599,9 @@ impl KubernetesComputeDriver {
         report.retiring = 0;
         if let Some(committed) = committed {
             for entry in committed.state.entries {
+                if reserved.contains(&entry.session_id) {
+                    continue;
+                }
                 if entry.retiring {
                     report.retiring += 1;
                 } else if ready.contains(&entry.session_id) {
@@ -628,6 +691,7 @@ impl KubernetesComputeDriver {
         if supervision
             .retire_preparation(PreparationRetirement {
                 workspace: pool.workspace.clone(),
+                pool_id: pool.name.clone(),
                 route: format!("rt-{}", action.entry.session_id),
                 generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     action.entry.session_id.to_string(),
@@ -686,7 +750,7 @@ impl KubernetesComputeDriver {
                 continue;
             }
             if let Err(error) = self
-                .retire_warm_runtime(&resource_from_object(&object, &record)?)
+                .retire_recorded_warm_runtime(&resource_from_object(&object, &record)?)
                 .await
             {
                 warn!(%error, pool = %record.pool_id, "could not collect unjournaled spare");
@@ -735,7 +799,7 @@ impl KubernetesComputeDriver {
                             let claims = inventories.remove(&(pool.workspace.clone(), pool.name.clone()));
                             async move {
                                 let result = match claims {
-                                    Some(Ok(claims)) => driver.reconcile_warm_pool_with_claims(&pool, claims).await,
+                                    Some(Ok(claims)) => Box::pin(driver.reconcile_warm_pool_with_claims(&pool, claims)).await,
                                     Some(Err(error)) => Err(KubernetesDriverError::Message(error)),
                                     None => Err(invalid("missing warm claim inventory")),
                                 };

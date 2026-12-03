@@ -439,6 +439,7 @@ impl KubernetesComputeDriver {
         namespace: &str,
         intent: WarmClaimIntent,
     ) -> Result<String, KubernetesDriverError> {
+        let namespace = intent.namespace.as_deref().unwrap_or(namespace);
         let api = self
             .supported_agent_sandbox_api(self.client.clone(), namespace)
             .await
@@ -450,6 +451,21 @@ impl KubernetesComputeDriver {
             .await
             .map_err(KubernetesDriverError::from_kube)?
         else {
+            if intent.namespace.is_none() {
+                let current = Api::<Namespace>::all(self.client.clone())
+                    .get_opt(namespace)
+                    .await
+                    .map_err(KubernetesDriverError::from_kube)?;
+                if current.as_ref().and_then(|ns| ns.metadata.uid.as_ref())
+                    != intent
+                        .registration
+                        .runtime_descriptor
+                        .resource_claims
+                        .get("kubernetes.namespace_uid")
+                {
+                    return Err(invalid("reserved warm runtime namespace is unresolved"));
+                }
+            }
             self.warm_supervision()?
                 .cancel_warm_claim(&sandbox.workspace, &intent.registration.route)
                 .await
@@ -514,28 +530,25 @@ impl KubernetesComputeDriver {
     }
 
     /// Recover gateway reservations even when no CR carries the logical ID yet.
-    /// Mark reserved resources as claimed. Keep the drain scheduled while recovery
-    /// could still need this pool's inventory, including after an ambiguous delete.
+    /// Keep the drain scheduled while recovery still needs this pool's inventory.
     pub(super) async fn recover_pending_warm_claims(
         &self,
         workspace: &str,
-        pool_id: &str,
-        resources: &mut [WarmRuntimeResource],
+        fallback_namespace: &str,
+        resources: &[WarmRuntimeResource],
+        operator_revoked: bool,
         claims: openshell_supervisor_control::WarmClaimInventory,
     ) -> Result<bool, KubernetesDriverError> {
-        let mut recovering = false;
+        let mut recovering = !claims.pending.is_empty();
         for pending in claims.pending {
             let session = pending.intent.registration.runtime_descriptor.session_id;
-            let physical_namespace =
-                if let Some(resource) = resources.iter_mut().find(|r| r.session_id == session) {
-                    resource.claimed = true;
-                    recovering |= resource.pool_id == pool_id;
-                    Some(resource.namespace.clone())
-                } else {
-                    // Missing inventory cannot identify the pool of an unresolved reservation.
-                    recovering = true;
-                    None
-                };
+            if operator_revoked {
+                self.warm_supervision()?
+                    .cancel_warm_claim(workspace, &pending.intent.registration.route)
+                    .await
+                    .map_err(KubernetesDriverError::Message)?;
+                continue;
+            }
             let Ok(_guard) = self
                 .lifecycle_gates
                 .gate_for(&pending.sandbox.id)
@@ -543,24 +556,33 @@ impl KubernetesComputeDriver {
             else {
                 continue;
             };
-            let namespace = match physical_namespace {
-                Some(ns) => ns,
-                None => self.warm_runtime_namespace(workspace).await?,
-            };
+            let namespace = resources
+                .iter()
+                .find(|resource| resource.session_id == session)
+                .map_or(fallback_namespace, |resource| resource.namespace.as_str());
             if let Err(error) = self
-                .resume_warm_claim(&pending.sandbox, &namespace, pending.intent)
+                .resume_warm_claim(&pending.sandbox, namespace, pending.intent)
                 .await
             {
                 warn!(sandbox_id = %pending.sandbox.id, %error, "warm claim completion remains pending");
             }
         }
-        for retired in claims.retired {
-            if let Some(resource) = resources.iter().find(|resource| {
-                retired.route == format!("rt-{}", resource.session_id)
-                    && retired.generation.as_str() == resource.session_id.to_string()
-            }) {
+        // Late CR binding and cancellation may occur in either order. Look
+        // up only the fences for physical CRs that still need reconciliation.
+        let observed: BTreeMap<_, _> = resources
+            .iter()
+            .filter(|r| !r.claimed || r.claim_pending)
+            .map(|r| (format!("rt-{}", r.session_id), r))
+            .collect();
+        let retired = self
+            .warm_supervision()?
+            .retired_warm_routes(observed.keys().cloned().collect())
+            .await
+            .map_err(KubernetesDriverError::Message)?;
+        for route in retired {
+            if let Some(resource) = observed.get(&route) {
                 self.retire_recorded_warm_runtime(resource).await?;
-                recovering |= resource.pool_id == pool_id;
+                recovering = true;
             }
         }
         Ok(recovering)
@@ -713,6 +735,7 @@ impl KubernetesComputeDriver {
             .validate_activation(&registration)
             .map_err(|_| invalid("claim does not match preparation"))?;
         let intent = WarmClaimIntent {
+            namespace: Some(resource.namespace),
             registration,
             expected_generation,
             expected_auth_epoch,
@@ -882,6 +905,20 @@ impl KubernetesComputeDriver {
         let record = read_record(object, &self.config.gateway_id)?;
         if sandbox_runtime_generation(object) != Some(record.physical_id().as_str()) {
             return Err(invalid("warm claim generation changed"));
+        }
+        if self.config.workspace_mode == WorkspaceMode::Operator {
+            self.wait_for_operator_allowlist()
+                .await
+                .map_err(admission_error)?;
+            if self.operator_workspace_revoked(&record.workspace)
+                && self
+                    .warm_supervision()?
+                    .cancel_warm_claim(&record.workspace, &record.route())
+                    .await
+                    .map_err(KubernetesDriverError::Message)?
+            {
+                return Err(invalid("warm claim workspace is no longer admitted"));
+            }
         }
         let resource = resource_from_object(object, &record)?;
         let logical_id = sandbox_id_from_object(object).map_err(KubernetesDriverError::Message)?;

@@ -1258,6 +1258,29 @@ LIMIT ?2
         Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 
+    pub(super) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let (updated_at_ms, id) = after.map_or((i64::MIN, ""), |(at, id)| (*at, id.as_str()));
+        let rows = sqlx::query(
+            "SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+             FROM objects WHERE object_type = 'supervisor_instance_retired'
+               AND updated_at_ms <= $1 AND (updated_at_ms, id) > ($2, $3)
+             ORDER BY updated_at_ms, id LIMIT $4",
+        )
+        .bind(cutoff)
+        .bind(updated_at_ms)
+        .bind(id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
     pub async fn list_object_page(
         &self,
         object_type: &str,

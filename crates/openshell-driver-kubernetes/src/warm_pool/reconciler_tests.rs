@@ -46,6 +46,7 @@ fn resource(entry: &WarmPoolEntry) -> WarmRuntimeResource {
         retiring: false,
         deleting: false,
         claimed: false,
+        claim_pending: false,
     }
 }
 

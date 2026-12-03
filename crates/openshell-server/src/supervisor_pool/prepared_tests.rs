@@ -873,6 +873,7 @@ async fn withdrawal_fences_a_claim_and_collects_both_materials() {
 fn retirement(prepared: &PreparationRequest) -> PreparationRetirement {
     PreparationRetirement {
         workspace: prepared.workspace.clone(),
+        pool_id: prepared.pool_id.clone(),
         route: prepared.registration.route.clone(),
         generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
             prepared.registration.runtime_descriptor.generation.clone(),
@@ -1507,6 +1508,7 @@ fn claim_intent(
 ) -> openshell_supervisor_control::WarmClaimIntent {
     let request = activation(prepared, sandbox);
     openshell_supervisor_control::WarmClaimIntent {
+        namespace: None,
         registration: SandboxInstanceRegistration::from_assignment(&request.assignment).unwrap(),
         expected_generation: request.expected_generation,
         expected_auth_epoch: request.expected_auth_epoch,
@@ -1750,7 +1752,10 @@ async fn cancellation_fences_staged_activation_and_preserves_a_terminal_launch_d
             .is_err()
     );
     let inventory = other
-        .pending_warm_claims(vec![("default".into(), "test-pool".into())], None)
+        .pending_warm_claims(
+            vec![("default".into(), "test-pool".into())],
+            Some(prepared.registration.route.clone()),
+        )
         .await
         .unwrap()
         .remove(&("default".into(), "test-pool".into()))
@@ -1850,7 +1855,10 @@ async fn abandoned_claim_cleanup_preserves_a_newer_launch() {
             .cancel_abandoned_warm_claims(&restarted.all_assignments().await.unwrap())
             .await;
         let inventory = restarted
-            .pending_warm_claims(vec![("default".into(), "test-pool".into())], None)
+            .pending_warm_claims(
+                vec![("default".into(), "test-pool".into())],
+                Some(prepared.registration.route.clone()),
+            )
             .await
             .unwrap()
             .remove(&("default".into(), "test-pool".into()))
@@ -2231,12 +2239,8 @@ async fn remove_preparation_intent(pool: &SupervisorPool, prepared: &Preparation
     );
 }
 
-async fn aged_assignments(pool: &SupervisorPool) -> BTreeMap<String, AssignmentRecord> {
-    let mut records = pool.all_assignments().await.unwrap();
-    for record in records.values_mut() {
-        record.updated_at_ms = now_ms() - 25 * 60 * 60 * 1000;
-    }
-    records
+fn after_retention() -> i64 {
+    now_ms() + 25 * 60 * 60 * 1000
 }
 
 #[tokio::test]
@@ -2245,8 +2249,7 @@ async fn retirement_cleanup_waits_for_retention_and_journal_removal() {
     pool.retire_preparation(retirement(&prepared))
         .await
         .unwrap();
-    let aged = aged_assignments(&pool).await;
-    pool.remove_retired_assignments(&aged).await;
+    pool.collect_expired_retirements(after_retention()).await;
     assert!(
         pool.assignment(&prepared.registration.route)
             .await
@@ -2261,7 +2264,7 @@ async fn retirement_cleanup_waits_for_retention_and_journal_removal() {
             .unwrap()
             .is_some()
     );
-    pool.remove_retired_assignments(&aged).await;
+    pool.collect_expired_retirements(after_retention()).await;
     assert!(
         pool.assignment(&prepared.registration.route)
             .await
@@ -2333,9 +2336,25 @@ async fn retirement_cleanup_race(fixture: &Fixture, dedicated: bool) {
     pool.retire_preparation(retirement(&prepared))
         .await
         .unwrap();
+    // Even an admission that read the live row before retirement must lose
+    // its INSERT while the separate fence still reserves that route.
+    let route = &prepared.registration.route;
+    assert!(matches!(
+        pool.store
+            .put_if(
+                ASSIGNMENT_OBJECT_TYPE,
+                &assignment_object_id(route, "late-writer"),
+                route,
+                "",
+                b"{}",
+                None,
+                WriteCondition::MustCreate,
+            )
+            .await,
+        Err(PersistenceError::UniqueViolation { .. })
+    ));
     remove_preparation_intent(&pool, &prepared).await;
-    pool.remove_retired_assignments(&aged_assignments(&pool).await)
-        .await;
+    pool.collect_expired_retirements(after_retention()).await;
     assert!(
         pool.assignment(&prepared.registration.route)
             .await
@@ -2366,8 +2385,12 @@ async fn retirement_cleanup_preserves_changed_rows_and_fails_closed_on_invalid_j
         .await
         .unwrap();
     remove_preparation_intent(&pool, &prepared).await;
-    let aged = aged_assignments(&pool).await;
-    let record = &aged[&prepared.registration.route];
+    let record = pool
+        .assignment(&prepared.registration.route)
+        .await
+        .unwrap()
+        .unwrap();
+    let aged = [record.clone()];
     let journal_id = serde_json::to_string(&(&prepared.workspace, &prepared.pool_id)).unwrap();
     let journal = pool
         .store
@@ -2409,7 +2432,7 @@ async fn retirement_cleanup_preserves_changed_rows_and_fails_closed_on_invalid_j
     // An old collector must not delete a row changed by another replica.
     pool.store
         .put_if(
-            ASSIGNMENT_OBJECT_TYPE,
+            RETIREMENT_OBJECT_TYPE,
             &assignment_object_id(&record.payload.route, &record.payload.writer),
             &record.payload.route,
             "",
@@ -2426,8 +2449,7 @@ async fn retirement_cleanup_preserves_changed_rows_and_fails_closed_on_invalid_j
             .unwrap()
             .is_some()
     );
-    pool.remove_retired_assignments(&aged_assignments(&pool).await)
-        .await;
+    pool.collect_expired_retirements(after_retention()).await;
     assert!(
         pool.assignment(&prepared.registration.route)
             .await
@@ -2444,17 +2466,24 @@ async fn retirement_cleanup_is_bounded_and_preserves_active_assignments() {
         request.route = format!("rt-{}", openshell_core::SandboxSessionId::new());
         pool.retire_preparation(request.clone()).await.unwrap();
     }
-    pool.remove_retired_assignments(&aged_assignments(&pool).await)
-        .await;
+    pool.collect_expired_retirements(after_retention()).await;
     let records = pool.all_assignments().await.unwrap();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        pool.list_all(RETIREMENT_OBJECT_TYPE).await.unwrap().len(),
+        1
+    );
     assert_eq!(
         records[&prepared.registration.route].payload.phase,
         RecordPhase::Published
     );
-    pool.remove_retired_assignments(&aged_assignments(&pool).await)
-        .await;
-    assert_eq!(pool.all_assignments().await.unwrap().len(), 1);
+    pool.collect_expired_retirements(after_retention()).await;
+    assert!(
+        pool.list_all(RETIREMENT_OBJECT_TYPE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(fixture.candidates().await, 0);
 }
 

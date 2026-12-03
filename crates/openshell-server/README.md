@@ -133,7 +133,10 @@ replica, independent of which replica runs the compute driver's watch:
   fence; it never enqueues an unconditional route withdrawal. Retirement can
   also fence an absent or not-yet-admitted preparation, preventing delayed
   retries from recreating it. The fence has no credentials or capacity charge.
-  Reconciliation collects up to 64 retirement tombstones per pass after 24 hours,
+  Retirement moves the row out of live assignment inventory in the same transaction.
+  A shared unique index reserves the route across both object types. Claim recovery
+  checks fences for observed physical resources. Reconciliation reads up to 64
+  expired retirement rows per pass by timestamp and ID after 24 hours,
   once no warm-pool journal references their physical session. Missing session
   identity or unreadable journals defer collection. Preparation reserves its route
   atomically with a version check of its live journal entry and bootstrap epoch,

@@ -116,6 +116,7 @@ pub struct PreparationRevision {
 #[derive(Clone, Debug)]
 pub struct PreparationRetirement {
     pub workspace: String,
+    pub pool_id: String,
     pub route: String,
     pub generation: openshell_core::sandbox_generation::SandboxGenerationId,
     pub auth_epoch: openshell_core::jwt::CredentialEpoch,
@@ -186,6 +187,9 @@ impl std::fmt::Debug for ActivationRequest {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarmClaimIntent {
+    /// Namespace of the reserved Kubernetes CR, including after workspace migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub registration: SandboxInstanceRegistration,
     pub expected_generation: openshell_core::sandbox_generation::SandboxGenerationId,
     pub expected_auth_epoch: openshell_core::jwt::CredentialEpoch,
@@ -250,6 +254,11 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
         _lookup: WarmClaimLookup,
     ) -> PlacementFuture<Option<WarmClaimIntent>> {
         Box::pin(async { Err("cold launch arbitration is not supported".into()) })
+    }
+
+    /// Which observed physical routes have a durable retirement fence.
+    fn retired_warm_routes(&self, _routes: Vec<String>) -> PlacementFuture<BTreeSet<String>> {
+        Box::pin(async { Err("retirement lookup is not supported".into()) })
     }
 
     fn pending_warm_claims(
@@ -522,6 +531,20 @@ impl SharedSupervision {
             .placement()
             .ok_or("supervisor pool is not ready")?
             .choose_cold_launch(lookup)
+            .await
+    }
+
+    pub async fn retired_warm_routes(
+        &self,
+        routes: Vec<String>,
+    ) -> Result<BTreeSet<String>, String> {
+        if routes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        self.controller
+            .placement()
+            .ok_or("supervisor pool is not ready")?
+            .retired_warm_routes(routes)
             .await
     }
 

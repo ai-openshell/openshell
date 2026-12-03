@@ -1846,6 +1846,9 @@ a gateway restart. Recreating the same template name creates a distinct pool.
 When moving a shared workspace to another Kubernetes namespace, retain gateway
 access to the previous namespace until its spares drain. For journals created
 before the gateway recorded physical namespaces, drain before moving.
+In operator mode, removing a workspace from the namespace allowlist cancels
+pending warm claims and drains its spares. Keep the gateway's access to the
+namespace until cleanup finishes.
 Set `warm_pool.enabled = false` with a higher `revision` on all gateway replicas to stop claims and drain
 all pools, even if runtime configuration no longer matches. Disabling is recorded
 in the pool journal so another replica cannot refill it. Set `enabled = true` with

@@ -89,6 +89,7 @@ use crate::supervisor_spread::SupervisorSpread;
 
 const MEMBER_OBJECT_TYPE: &str = "supervisor_pool_member";
 const OWNER_OBJECT_TYPE: &str = "supervisor_instance_owner";
+const RETIREMENT_OBJECT_TYPE: &str = "supervisor_instance_retired";
 const ASSIGNMENT_OBJECT_TYPE: &str = "supervisor_instance_assignment";
 /// Launch material stored for an instance record not yet written; the row
 /// owns the material's handle until the record does, so a cancelled or
@@ -462,6 +463,7 @@ pub struct SupervisorPool {
     /// See [`MATERIAL_CANDIDATE_GRACE`].
     candidate_grace: Duration,
     candidate_cursor: Mutex<Option<ObjectCursor>>,
+    retirement_cursor: Mutex<Option<(i64, String)>>,
     /// See [`RESERVATION_GRACE`].
     reservation_grace: Duration,
     /// Pauses the next recording once its material is staged.
@@ -909,6 +911,7 @@ impl SupervisorPool {
             sweep_from: Mutex::new(0),
             candidate_grace: MATERIAL_CANDIDATE_GRACE,
             candidate_cursor: Mutex::new(None),
+            retirement_cursor: Mutex::new(None),
             reservation_grace: RESERVATION_GRACE,
             #[cfg(test)]
             staged_gate: Mutex::new(None),
@@ -1071,7 +1074,7 @@ impl SupervisorPool {
                         pool.cancel_abandoned_warm_claims(&records).await;
                         pool.fence_stale_reservations(&records).await;
                         pool.sweep_ended_instances(&records).await;
-                        pool.remove_retired_assignments(&records).await;
+                        pool.collect_expired_retirements(now_ms()).await;
                         pool.remove_withdrawn().await;
                     }
                     continue;
@@ -1572,10 +1575,19 @@ impl SupervisorPool {
 
     /// The record or reservation of `route`.
     async fn assignment(&self, route: &str) -> Result<Option<AssignmentRecord>, PersistenceError> {
-        self.store
+        let live = self
+            .store
             .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", route)
-            .await?
-            .as_ref()
+            .await?;
+        let row = match live {
+            Some(row) => Some(row),
+            None => {
+                self.store
+                    .get_by_name(RETIREMENT_OBJECT_TYPE, "", route)
+                    .await?
+            }
+        };
+        row.as_ref()
             .map(|row| {
                 decode_assignment(row).ok_or_else(|| {
                     PersistenceError::Decode("invalid supervisor runtime assignment".into())
@@ -2464,7 +2476,7 @@ impl SupervisorPool {
         }
         self.fence_stale_reservations(&records).await;
         self.remove_stale_candidates().await;
-        self.remove_retired_assignments(&records).await;
+        self.collect_expired_retirements(now_ms()).await;
         let mut desired = records
             .into_iter()
             .filter(|(route, record)| {
@@ -3340,6 +3352,19 @@ impl InstancePlacement for PoolPlacement {
         Box::pin(detached(
             async move { pool.choose_cold_launch(lookup).await },
         ))
+    }
+
+    fn retired_warm_routes(&self, routes: Vec<String>) -> PlacementFuture<BTreeSet<String>> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            Ok(pool
+                .store
+                .object_stamps(RETIREMENT_OBJECT_TYPE, "", &routes)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_keys()
+                .collect())
+        })
     }
 
     fn pending_warm_claims(
