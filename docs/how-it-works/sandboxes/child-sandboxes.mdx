@@ -96,7 +96,7 @@ The gateway serves MCP tools at `/mcp` that create and manage sandboxes. Each to
 
 ### From Inside a Root Sandbox
 
-An agent in a root sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. A sandbox acts only on its own children:
+An agent in a root sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. The supervisor serves this address only while the gateway has child sandboxes on. Otherwise `openshell.local` is a host like any other, and network policy applies to it. A sandbox acts only on its own children:
 
 - `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the root's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The root's MCP tool list names the templates it may use, with their images, so the agent does not need to be told them. Either way, the child gets the root's runtime class and user namespace setting. Without `providers`, the child gets all of the root's.
 - A root created with driver configuration cannot create children through MCP.

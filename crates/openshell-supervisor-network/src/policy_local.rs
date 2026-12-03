@@ -162,6 +162,7 @@ pub struct PolicyLocalContext {
     token_grants: Option<Arc<dyn TokenGrantResolver>>,
     workspace_rx: tokio::sync::watch::Receiver<String>,
     mcp_door: crate::gateway_mcp_door::DoorConnection,
+    mcp_door_switch: crate::gateway_mcp_door::DoorSwitch,
 }
 
 impl std::fmt::Debug for PolicyLocalContext {
@@ -193,6 +194,7 @@ impl PolicyLocalContext {
             token_grants: None,
             workspace_rx,
             mcp_door: crate::gateway_mcp_door::DoorConnection::default(),
+            mcp_door_switch: crate::gateway_mcp_door::DoorSwitch::default(),
         }
     }
 
@@ -223,6 +225,24 @@ impl PolicyLocalContext {
     /// The gateway connection and request slots `openshell.local/mcp` shares.
     pub(crate) fn mcp_door(&self) -> &crate::gateway_mcp_door::DoorConnection {
         &self.mcp_door
+    }
+
+    /// Whether `openshell.local/mcp` is served, shared with policy DNS.
+    pub(crate) fn mcp_door_switch(&self) -> &crate::gateway_mcp_door::DoorSwitch {
+        &self.mcp_door_switch
+    }
+
+    /// Record whether the gateway has child sandboxes on, from its latest
+    /// configuration, and return the previous value. `openshell.local/mcp` is
+    /// served only while this is true.
+    pub fn set_child_sandboxes_enabled(&self, enabled: bool) -> bool {
+        self.mcp_door_switch.set(enabled)
+    }
+
+    /// Whether the gateway's latest configuration has child sandboxes on.
+    #[must_use]
+    pub fn child_sandboxes_enabled(&self) -> bool {
+        self.mcp_door_switch.is_on()
     }
 
     /// Serve `/v1/denials` from `denials` instead of the process log files.

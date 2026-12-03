@@ -168,6 +168,33 @@ enum Forward {
     Refused(String),
 }
 
+/// Whether the door is served.
+///
+/// On while the gateway's last configuration said child sandboxes are on.
+/// Off until the gateway says so, and for a gateway that does not say. Off,
+/// `openshell.local` is a host like any other. Clones share one value.
+#[derive(Clone, Debug, Default)]
+pub struct DoorSwitch(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl DoorSwitch {
+    pub(crate) fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the switch and return what it was.
+    pub(crate) fn set(&self, on: bool) -> bool {
+        self.0.swap(on, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The sandbox's gateway context while its door is served, and `None` while
+/// the door is off or the sandbox has no gateway context.
+pub(crate) fn open(
+    ctx: Option<&std::sync::Arc<PolicyLocalContext>>,
+) -> Option<&std::sync::Arc<PolicyLocalContext>> {
+    ctx.filter(|ctx| ctx.mcp_door_switch().is_on())
+}
+
 /// The door's gateway connection and request slots, shared by every door
 /// request of one sandbox.
 pub struct DoorConnection {

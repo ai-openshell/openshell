@@ -3141,6 +3141,17 @@ async fn build_sandbox_config_snapshot_with_sources(
         Some(routes) => routes,
         None => super::service::configured_app_routes(state, sandbox).await?,
     };
+    // A gateway restart can turn child sandboxes on or off under a running
+    // sandbox. Mark the on state in the delivery identity so the change
+    // reaches its supervisor; with the feature off the revision is unchanged.
+    let child_sandboxes_enabled = state.config.enable_child_sandboxes;
+    if child_sandboxes_enabled {
+        let mut bytes = config_revision.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"child_sandboxes_enabled");
+        let hash = openshell_crypto::sha256(&bytes)
+            .map_err(|_| Status::internal("child sandbox configuration fingerprint failed"))?;
+        config_revision = u64::from_le_bytes(hash[..8].try_into().expect("hash prefix"));
+    }
     // Include the allowlist in delivery identity so a service edit is not
     // coalesced away as a duplicate policy/settings snapshot.
     if !service_routes.is_empty() {
@@ -3176,6 +3187,7 @@ async fn build_sandbox_config_snapshot_with_sources(
         workspace,
         policy_validation_failure_mode: policy_failure_mode(state, sandbox).as_str().to_string(),
         extension_authentication_enabled: state.extension_jwt_issuer.is_some(),
+        child_sandboxes_enabled,
         provider_attachment_epoch: sandbox
             .spec
             .as_ref()
@@ -3200,6 +3212,7 @@ fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigR
         workspace: snapshot.workspace,
         policy_validation_failure_mode: snapshot.policy_validation_failure_mode,
         extension_authentication_enabled: snapshot.extension_authentication_enabled,
+        child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
         provider_attachment_epoch: snapshot.provider_attachment_epoch,
         configuration_admitted: snapshot.configuration_admitted,
         configuration_error: snapshot.configuration_error,
@@ -14720,6 +14733,46 @@ mod tests {
         assert_eq!(error.code(), Code::FailedPrecondition);
         assert!(error.message().contains("provider composition"));
         assert!(error.message().contains("tls: skip"));
+    }
+
+    /// A sandbox's supervisor learns from its configuration whether the
+    /// gateway has child sandboxes on, and a change gives a new revision so
+    /// it reaches a sandbox that is already running.
+    #[tokio::test]
+    async fn sandbox_config_tells_the_supervisor_whether_child_sandboxes_are_on() {
+        let mut state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-door",
+                "door",
+                test_policy_with_rule("sandbox_only", "sandbox.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sb-door")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let off = build_sandbox_config_snapshot(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(!off.child_sandboxes_enabled);
+
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .enable_child_sandboxes = true;
+        let on = build_sandbox_config_snapshot(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(on.child_sandboxes_enabled);
+        assert_ne!(on.config_revision, off.config_revision);
+        assert!(sandbox_config_response(on).child_sandboxes_enabled);
     }
 
     #[tokio::test]

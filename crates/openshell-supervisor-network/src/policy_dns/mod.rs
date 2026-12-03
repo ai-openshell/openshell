@@ -97,6 +97,7 @@ pub(crate) struct PolicyDnsService<R = SocketTrustedResolver> {
     store: Arc<ResolvedEndpointStore>,
     trusted_host_gateway: Option<IpAddr>,
     refreshes: Mutex<BTreeMap<IpAddr, RefreshLock>>,
+    mcp_door: crate::gateway_mcp_door::DoorSwitch,
 }
 
 type RefreshLock = Arc<tokio::sync::Mutex<Option<Instant>>>;
@@ -135,7 +136,16 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
             store,
             trusted_host_gateway,
             refreshes: Mutex::new(BTreeMap::new()),
+            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
         }
+    }
+
+    /// Answer `openshell.local` while `switch` is on. Without this the name
+    /// is never answered.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
+        self
     }
 
     /// Return connection intent, refreshing only expired policy-backed mappings.
@@ -214,7 +224,8 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let normalized_name =
             NormalizedName::parse(raw_name).map_err(|_| PolicyDnsError::InvalidName)?;
         if normalized_name.as_str() == crate::policy_local::POLICY_LOCAL_HOST
-            || normalized_name.as_str() == crate::gateway_mcp_door::DOOR_HOST
+            || (normalized_name.as_str() == crate::gateway_mcp_door::DOOR_HOST
+                && self.mcp_door.is_on())
         {
             return if family == AddressFamily::Ipv4 {
                 Ok(SyntheticAnswer {
@@ -866,14 +877,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_gateway_door_resolves_to_the_sandbox_local_address() {
-        let service = service("network_policies: {}\n", vec![]);
-        let answer = service
-            .answer_query("openshell.local", AddressFamily::Ipv4, Instant::now())
-            .await
-            .expect("sandbox-local address");
-        assert_eq!(answer.address, IpAddr::V4(POLICY_LOCAL_ADDRESS));
-        assert_eq!(service.resolver.calls.load(Ordering::SeqCst), 0);
+    async fn the_gateway_door_resolves_only_while_child_sandboxes_are_on() {
+        let door = crate::gateway_mcp_door::DoorSwitch::default();
+        let service = service("network_policies: {}\n", vec![]).with_mcp_door(door.clone());
+        let query = || service.answer_query("openshell.local", AddressFamily::Ipv4, Instant::now());
+
+        // Off, the name is a host like any other: its answer is an ordinary
+        // mapping, not the unmapped sandbox-local address.
+        let off = query().await.expect("an ordinary mapping");
+        assert!(!off.mapping_id.is_nil(), "{off:?}");
+
+        door.set(true);
+        let on = query().await.expect("sandbox-local address");
+        assert_eq!(on.address, IpAddr::V4(POLICY_LOCAL_ADDRESS));
+        assert!(on.mapping_id.is_nil(), "{on:?}");
     }
 
     const BASE_POLICY: &str = r"

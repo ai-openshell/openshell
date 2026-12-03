@@ -2989,10 +2989,8 @@ async fn handle_mediated_connection(
             && target.starts_with('/')
             && crate::gateway_mcp_door::request_host(&buf[..used])
                 .is_some_and(|host| crate::gateway_mcp_door::is_door_host(&host))
+            && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
         {
-            let ctx = policy_local_ctx
-                .as_ref()
-                .ok_or_else(|| miette::miette!("sandbox-local gateway context is unavailable"))?;
             return crate::gateway_mcp_door::handle(ctx, method, target, &buf[..used], &mut client)
                 .await;
         }
@@ -3041,7 +3039,9 @@ async fn handle_mediated_connection(
     let (raw_host, port) = parse_target(target)?;
     let host = normalize_host(&raw_host);
     let (host_lc, raw_host_lc) = (host.to_ascii_lowercase(), raw_host.to_ascii_lowercase());
-    if crate::gateway_mcp_door::is_door_host(&host_lc) {
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && crate::gateway_mcp_door::open(policy_local_ctx.as_ref()).is_some()
+    {
         return crate::gateway_mcp_door::refuse_connect(&mut client).await;
     }
     let workload_addr = socket_addrs.map_or_else(
@@ -5872,21 +5872,13 @@ async fn handle_forward_proxy_inner(
         .await;
     }
 
-    if crate::gateway_mcp_door::is_door_host(&host_lc) {
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+    {
         if scheme != "http" || port != 80 {
             return crate::gateway_mcp_door::refuse_connect(client).await;
         }
-        if let Some(ctx) = policy_local_ctx {
-            return crate::gateway_mcp_door::handle(&ctx, method, &path, &buf[..used], client)
-                .await;
-        }
-        return crate::gateway_mcp_door::refuse(
-            client,
-            method,
-            503,
-            "openshell.local is not configured",
-        )
-        .await;
+        return crate::gateway_mcp_door::handle(ctx, method, &path, &buf[..used], client).await;
     }
 
     if host_lc == POLICY_LOCAL_HOST {
@@ -10172,6 +10164,16 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     /// Send one request over a transparent open to the sandbox-local address.
     async fn staged_sandbox_local_request(destination: SocketAddr, request: &[u8]) -> String {
+        staged_sandbox_local_request_with_door(destination, request, false).await
+    }
+
+    /// [`staged_sandbox_local_request`] in a sandbox whose gateway has child
+    /// sandboxes on (`door_on`) or off.
+    async fn staged_sandbox_local_request_with_door(
+        destination: SocketAddr,
+        request: &[u8],
+        door_on: bool,
+    ) -> String {
         let engine = Arc::new(
             native_identity_engine(
                 include_str!("../data/sandbox-policy.rego"),
@@ -10234,6 +10236,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             proposals.clone(),
             workspace_rx,
         ));
+        context.set_child_sandboxes_enabled(door_on);
         let handler = tokio::spawn(handle_mediated_connection(
             tokio::io::BufReader::new(stream),
             supplied_identity,
@@ -10287,53 +10290,28 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         SocketAddr::new(IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS), 80)
     }
 
-    #[tokio::test]
-    async fn connect_to_the_gateway_door_is_refused_as_plain_http_only() {
-        let engine = Arc::new(
-            native_identity_engine(
-                include_str!("../data/sandbox-policy.rego"),
-                "network_policies: {}\n",
-            )
-            .unwrap(),
-        );
-        let (stream, mut workload) = tokio::io::duplex(4096);
-        let stream: BoundaryDuplexStream = Box::new(stream);
-        let handler = tokio::spawn(handle_mediated_connection(
-            tokio::io::BufReader::new(stream),
+    /// A sandbox-local context with no gateway, whose gateway has child
+    /// sandboxes on (`door_on`) or off.
+    fn door_context(door_on: bool) -> Arc<PolicyLocalContext> {
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
+        let context = Arc::new(PolicyLocalContext::new(
             None,
-            None,
-            None,
-            None,
-            PolicyEngine::from(engine),
-            Arc::new(BinaryIdentityCache::new()),
-            Arc::new(AtomicU32::new(0)),
             None,
             None,
             AgentProposals::new(false),
-            Arc::new(None),
-            Arc::new(None),
-            Arc::new(None),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            workspace_rx,
         ));
-        workload
-            .write_all(b"CONNECT openshell.local:443 HTTP/1.1\r\nHost: openshell.local:443\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            workload.read_to_end(&mut response),
-        )
-        .await
-        .expect("door CONNECT response timed out")
-        .unwrap();
-        handler.await.unwrap().unwrap();
-        let response = String::from_utf8(response).unwrap();
+        context.set_child_sandboxes_enabled(door_on);
+        context
+    }
+
+    const DOOR_CONNECT: &[u8] =
+        b"CONNECT openshell.local:443 HTTP/1.1\r\nHost: openshell.local:443\r\n\r\n";
+    const DOOR_POST: &[u8] = b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn connect_to_the_gateway_door_is_refused_as_plain_http_only() {
+        let response = proxied_request(Some(door_context(true)), DOOR_CONNECT).await;
         assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
         assert!(
             response.contains("openshell.local is plain HTTP on port 80"),
@@ -10352,9 +10330,20 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         );
         let (stream, mut workload) = tokio::io::duplex(4096);
         let stream: BoundaryDuplexStream = Box::new(stream);
+        // A request that is not for a sandbox-local name reaches policy, which
+        // needs to know which binary sent it.
+        let identity = ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/bash"),
+                digest: Some("44".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
         let handler = tokio::spawn(handle_mediated_connection(
             tokio::io::BufReader::new(stream),
-            None,
+            Some(Ok(identity)),
             None,
             None,
             None,
@@ -10400,48 +10389,51 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn a_proxied_post_reaches_the_gateway_door() {
-        const REQUEST: &[u8] = b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\n\r\n{}";
-        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
-        let context = Arc::new(PolicyLocalContext::new(
-            None,
-            None,
-            None,
-            AgentProposals::new(false),
-            workspace_rx,
-        ));
         // The door answers 503 because the test context has no gateway.
-        let door = proxied_request(Some(context), REQUEST).await;
+        let door = proxied_request(Some(door_context(true)), DOOR_POST).await;
         assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
         assert!(door.contains("no gateway connection"), "{door}");
         assert_complete_body(&door);
+    }
 
-        let unconfigured = proxied_request(None, REQUEST).await;
-        assert!(unconfigured.starts_with("HTTP/1.1 503 "), "{unconfigured}");
-        assert!(
-            unconfigured.ends_with("openshell.local is not configured"),
-            "{unconfigured}"
-        );
-        assert_complete_body(&unconfigured);
+    /// While the gateway has child sandboxes off, or the sandbox has no
+    /// gateway context, `openshell.local` gets no special handling: network
+    /// policy decides, and this policy allows nothing.
+    #[tokio::test]
+    async fn the_gateway_door_is_an_ordinary_host_while_child_sandboxes_are_off() {
+        for context in [Some(door_context(false)), None] {
+            for request in [DOOR_POST, DOOR_CONNECT] {
+                let response = proxied_request(context.clone(), request).await;
+                assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+                assert!(!response.contains("openshell.local is"), "{response}");
+                assert!(!response.contains("no gateway connection"), "{response}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn staged_open_reaches_the_gateway_door_only_by_its_host() {
+        const DOOR: &[u8] = b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         // The test context has no gateway, so reaching the door answers 503.
-        let door = staged_sandbox_local_request(
-            sandbox_local_destination(),
-            b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-        )
-        .await;
+        let door =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, true).await;
         assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
         assert!(door.contains("no gateway connection"), "{door}");
 
         // A rebound name on the same address is neither door.
-        let rebound = staged_sandbox_local_request(
+        let rebound = staged_sandbox_local_request_with_door(
             sandbox_local_destination(),
             b"POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            true,
         )
         .await;
         assert!(rebound.starts_with("HTTP/1.1 400 "), "{rebound}");
+
+        // With child sandboxes off the name is not the door's either.
+        let off =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
+        assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
+        assert!(!off.contains("no gateway connection"), "{off}");
     }
 
     #[tokio::test]
