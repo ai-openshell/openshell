@@ -820,7 +820,6 @@ mod image_mount_api_round_trip {
                         digest: format!("sha256:{}", "e".repeat(64)),
                     },
                     target: "/opt/tools".into(),
-                    approval: openshell_core::resource_admission::ImageMountApproval::ExactDigest,
                 }],
             };
             object.metadata.annotations = Some(BTreeMap::from([
