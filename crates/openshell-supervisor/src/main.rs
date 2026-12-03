@@ -950,6 +950,85 @@ fn supervisor_exit(result: Result<i32>) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// Arguments of a shared supervisor dialling `endpoint`, with its
+    /// instance files under `session_root`.
+    #[cfg(unix)]
+    fn shared_args(endpoint: &str, session_root: &Path) -> Args {
+        Args::try_parse_from([
+            "openshell-supervisor",
+            "--mode",
+            "shared",
+            "--gateway-endpoint",
+            endpoint,
+            "--address",
+            "127.0.0.1:0",
+            "--token-file",
+            "/nonexistent/token",
+            "--runtime-listen",
+            "127.0.0.1:0",
+            "--session-root",
+            &session_root.to_string_lossy(),
+            "--pool-member-id",
+            "member-1",
+            "--pool-advertise-ip",
+            "127.0.0.1",
+        ])
+        .unwrap()
+    }
+
+    /// The supervisor token is a bearer: a shared supervisor dials only an
+    /// https gateway, which it verifies with `OPENSHELL_TLS_CA`.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_supervisor_needs_an_https_gateway_and_its_ca() {
+        let tls_ca = openshell_core::sandbox_env::TLS_CA;
+        test_environment::Environment::new().remove(tls_ca).run(|| {
+            let root = tempfile::tempdir().unwrap();
+            let error = |endpoint: &str| {
+                shared::run(shared_args(endpoint, root.path()))
+                    .unwrap_err()
+                    .to_string()
+            };
+            let plaintext = error("http://gateway.example:8080");
+            assert!(
+                plaintext.contains("--gateway-endpoint must be https"),
+                "{plaintext}"
+            );
+            assert_eq!(
+                error("https://gateway.example:8443"),
+                format!("{tls_ca} is required for --mode=shared")
+            );
+        });
+    }
+
+    /// A compute driver can host the assignment stream itself on a Unix
+    /// socket at an absolute path; the supervisor then needs no TLS CA.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_supervisor_may_dial_a_driver_hosted_unix_socket() {
+        let tls_ca = openshell_core::sandbox_env::TLS_CA;
+        test_environment::Environment::new().remove(tls_ca).run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            // Instance files cannot be created under a regular file, so the
+            // supervisor stops right after its endpoint checks.
+            let blocked = dir.path().join("file");
+            std::fs::write(&blocked, b"").unwrap();
+            let error = |endpoint: &str| {
+                shared::run(shared_args(endpoint, &blocked.join("instances")))
+                    .unwrap_err()
+                    .to_string()
+            };
+            let relative = error("unix:host.sock");
+            assert!(
+                relative.contains("--gateway-endpoint must be"),
+                "{relative}"
+            );
+            let local = error(&format!("unix:{}", dir.path().join("host.sock").display()));
+            assert!(!local.contains("--gateway-endpoint"), "{local}");
+            assert!(!local.contains(tls_ca), "{local}");
+        });
+    }
+
     #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
         assert_eq!(

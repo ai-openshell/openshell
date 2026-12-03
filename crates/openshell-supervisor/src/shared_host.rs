@@ -852,6 +852,21 @@ impl SharedHost {
             .runtime_descriptor
             .backend_descriptor()
             .map_err(|error| ControlError::Invalid(error.to_string()))?;
+        // A sandbox on its own driver-provisioned socket is served as a
+        // dedicated supervisor serves it; otherwise its runtime connects
+        // through the shared routed listener.
+        let backend_setup: Box<dyn crate::backend_setup::BackendSetup + Send> = match &registration
+            .runtime_descriptor
+            .transport
+        {
+            openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedUnix {
+                ..
+            } => Box::new(crate::backend_setup::OpenShellBackendSetup),
+            _ => Box::new(crate::backend_setup::RoutedBackendSetup::new(
+                self.router.clone(),
+                registration.route.clone(),
+            )),
+        };
         let ca_certificate = dir.join("proxy-ca.crt");
         let ca_private_key = dir.join("proxy-ca.key");
         write_private_file(
@@ -923,15 +938,8 @@ impl SharedHost {
             otlp_agent_endpoint: None,
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };
-        crate::sandbox_instance_host::sandbox_instance_launch(
-            Box::new(crate::backend_setup::RoutedBackendSetup::new(
-                self.router.clone(),
-                registration.route,
-            )),
-            config,
-            dir,
-        )
-        .map_err(failure)
+        crate::sandbox_instance_host::sandbox_instance_launch(backend_setup, config, dir)
+            .map_err(failure)
     }
 }
 
@@ -1032,9 +1040,12 @@ fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
 
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
-    /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
-    /// a bearer. Server-authenticated TLS follows the sandbox instance
-    /// conventions (`OPENSHELL_TLS_CA`, `OPENSHELL_GATEWAY_TLS_SERVER_NAME`).
+    /// Endpoint of the supervisor host service. `https`, since the supervisor
+    /// token is a bearer; server-authenticated TLS follows the sandbox
+    /// instance conventions (`OPENSHELL_TLS_CA`,
+    /// `OPENSHELL_GATEWAY_TLS_SERVER_NAME`). Or `unix:<absolute path>`: a
+    /// local socket served by a compute driver that hosts the assignment
+    /// stream itself, whose file permissions keep the token on the host.
     pub endpoint: String,
     /// File holding the gateway-minted supervisor token. It is read on every
     /// connection attempt, so the gateway's renewals take effect at the next
@@ -1044,7 +1055,66 @@ pub struct GatewayLink {
     pub limits: PoolLimits,
 }
 
+/// The socket path of a `unix:` endpoint: absolute, as a driver configures it.
+#[must_use]
+pub fn local_socket_path(endpoint: &str) -> Option<&Path> {
+    endpoint
+        .strip_prefix("unix:")
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+}
+
+/// Whether a local socket served by `server_uid` may receive this host's
+/// token and send it assignments: only this process's user or root, never
+/// another local user who bound the path first.
+#[must_use]
+pub fn local_socket_server_allowed(server_uid: u32, own_uid: u32) -> bool {
+    server_uid == own_uid || server_uid == 0
+}
+
+/// Open a gRPC channel over a local socket. TLS does not authenticate the
+/// server here, so the connector checks the serving process's user before any
+/// request, and the supervisor token, is sent. The URI is a placeholder: the
+/// connector ignores it.
+#[cfg(unix)]
+async fn connect_local_socket(path: &Path) -> Result<tonic::transport::Channel, String> {
+    let path = path.to_path_buf();
+    tonic::transport::Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let path = path.clone();
+            async move {
+                let stream = tokio::net::UnixStream::connect(&path).await?;
+                let server_uid = stream.peer_cred()?.uid();
+                let own_uid = rustix::process::geteuid().as_raw();
+                if !local_socket_server_allowed(server_uid, own_uid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} is served by uid {server_uid}, not by this supervisor's \
+                             uid {own_uid} or root",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+async fn connect_local_socket(_path: &Path) -> Result<tonic::transport::Channel, String> {
+    Err("unix: supervisor host endpoints require a Unix host".to_string())
+}
+
 impl GatewayLink {
+    /// The local socket the assignment stream uses, if its endpoint is one.
+    #[must_use]
+    pub fn local_socket(&self) -> Option<&Path> {
+        local_socket_path(&self.endpoint)
+    }
+
     /// Read the current supervisor token. A missing, empty, malformed, or
     /// already expired token is an error; the gateway keeps the file fresh,
     /// so the caller retries later.
@@ -1137,14 +1207,30 @@ impl GatewayConnector for GatewayLink {
         endpoint: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<GatewayInbound, String>> + Send + 'a>> {
         Box::pin(async move {
-            let endpoint = endpoint.unwrap_or(&self.endpoint);
-            if !endpoint.starts_with("https://") {
-                return Err("the supervisor token requires an https gateway endpoint".to_string());
+            // A host whose assignment stream is a local socket always dials
+            // it: redirects and accepting replicas name network endpoints,
+            // which serve the sandbox sessions, not this stream.
+            let endpoint = match self.local_socket() {
+                Some(_) => self.endpoint.as_str(),
+                None => endpoint.unwrap_or(&self.endpoint),
+            };
+            let local_socket = local_socket_path(endpoint);
+            if local_socket.is_none() && !endpoint.starts_with("https://") {
+                return Err(
+                    "the supervisor token requires an https or unix: gateway endpoint".to_string(),
+                );
             }
             let token = self
                 .read_token()
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
-            let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
+            let connect = async {
+                match local_socket {
+                    Some(path) => connect_local_socket(path).await,
+                    None => openshell_core::grpc_client::connect_gateway_channel(endpoint)
+                        .await
+                        .map_err(|error| error.to_string()),
+                }
+            };
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
                 .map_err(|_| "connecting to the gateway timed out".to_string())?
@@ -1712,6 +1798,359 @@ mod tests {
 
     fn test_limits() -> PoolLimits {
         PoolLimits::new(TEST_MAX_INSTANCES, 1).unwrap()
+    }
+
+    /// A pool member keeping its instance files under `root`.
+    fn start_test_host(root: &Path) -> Arc<SharedHost> {
+        SharedHost::start(SharedHostConfig {
+            gateway_endpoint: "https://gateway.invalid".to_string(),
+            instance_root: root.join("instances"),
+            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            removal_grace: Duration::from_secs(1),
+            attach_request_timeout: Duration::from_mins(5),
+            pool: PoolIdentity {
+                member_id: "member-1".to_string(),
+                runtime_address: "127.0.0.1:5500".parse().unwrap(),
+            },
+            limits: test_limits(),
+            policy_dns_ipv6_egress: openshell_supervisor_network::run::PolicyDnsIpv6Egress::Auto,
+            nat64_prefixes: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// Valid launch material for `route` on `transport`. It carries the SSH
+    /// host key a hosted instance needs to start, so the instance runs until
+    /// it waits for its runtime.
+    fn test_registration(
+        route: &str,
+        transport: openshell_sandbox_backend::boundary_protocol::SandboxTransport,
+    ) -> SandboxInstanceRegistration {
+        use openshell_core::jwt::{
+            CredentialEpoch, SecretJwt, SecretSshHostKey, SessionRotation, SupervisorAuthBundle,
+        };
+        use openshell_core::sandbox_generation::SandboxGenerationId;
+        use openshell_isolation_interface::contract::{
+            ProvisioningEvidence, ResolvedWorkloadIdentity,
+        };
+        use openshell_sandbox_backend::boundary_protocol::{
+            SandboxRuntimeDescriptor, SandboxTlsClientConfig, generate_sandbox_tls_material,
+        };
+        use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+
+        let sandbox_id = format!("sandbox-{route}");
+        let session_id = openshell_core::SandboxSessionId::new();
+        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        let ssh_host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .to_openssh(LineEnding::default())
+            .unwrap()
+            .to_string();
+        SandboxInstanceRegistration {
+            route: route.to_string(),
+            sandbox_id: sandbox_id.clone(),
+            sandbox_name: "sandbox".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: sandbox_id,
+                generation: "generation-1".to_string(),
+                session_id,
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    vec![],
+                    "test".into(),
+                    "test-resource".into(),
+                )
+                .unwrap(),
+                transport,
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: BTreeMap::new(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "generation-1",
+                    b"test-evidence",
+                )
+                .unwrap(),
+            },
+            auth: SupervisorAuthBundle {
+                session_id,
+                runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("test-gateway-token").unwrap(),
+                gateway_expires_at: 0,
+                sandbox_token: SecretJwt::parse("test-sandbox-token").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: Some(SecretSshHostKey::new(ssh_host_key)),
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            main_process_spec: openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+                None,
+            )
+            .unwrap(),
+            workdir: None,
+            container_image: String::new(),
+            proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
+                certificate_pem: "test-certificate".to_string(),
+                private_key_pem: openshell_supervisor_control::SecretPem::new(
+                    "test-private-key".to_string(),
+                ),
+            },
+            trace_context: None,
+        }
+    }
+
+    /// A pool snapshot assigning `registration` alone.
+    fn assigning(registration: &SandboxInstanceRegistration) -> AssignmentSnapshot {
+        AssignmentSnapshot {
+            revision: 1,
+            pool: true,
+            instances: vec![registration.to_assignment().unwrap()],
+            ..AssignmentSnapshot::default()
+        }
+    }
+
+    /// An instance on the routed transport holds its route on the shared
+    /// runtime listener while it waits for its runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_routed_assignment_holds_its_route_on_the_shared_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let host = start_test_host(root.path());
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let registration = test_registration(
+            &route,
+            openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedRouted {
+                authority: "sandbox.openshell.internal".to_string(),
+                route: route.clone(),
+            },
+        );
+        host.reconcile(&assigning(&registration)).await.unwrap();
+        // Selecting the backend is the instance's first step.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let status = host.status(&route).expect("the assignment is hosted");
+        assert!(!status.phase.is_terminal(), "{status:?}");
+        let Err(error) = host
+            .router
+            .register(&route, &registration.runtime_descriptor.tls)
+        else {
+            panic!("the instance does not hold its route");
+        };
+        assert!(error.to_string().contains("already registered"), "{error}");
+    }
+
+    /// The supervisor token is a bearer: the host refuses to send it to a
+    /// plaintext endpoint, its own or one it is told to redial, before it
+    /// reads the token.
+    #[tokio::test]
+    async fn the_token_is_only_sent_to_an_https_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = |endpoint: &str| GatewayLink {
+            endpoint: endpoint.to_string(),
+            token_file: dir.path().join("missing-token"),
+            limits: test_limits(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for (endpoint, redial) in [
+            ("http://gateway.example:8080", None),
+            (
+                "https://gateway.example:8443",
+                Some("http://gateway.example:8080"),
+            ),
+        ] {
+            let (_outbound, outbound_rx) = tokio::sync::mpsc::channel(1);
+            let Err(error) = link(endpoint).open(outbound_rx, deadline, redial).await else {
+                panic!("{endpoint} {redial:?} was dialled");
+            };
+            assert!(error.contains("requires an https"), "{error}");
+        }
+    }
+
+    /// An instance on its own runtime-initiated Unix socket is served there,
+    /// as a dedicated supervisor serves it, not through the shared runtime
+    /// listener; stopping the instance removes the socket.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_unix_assignment_is_served_on_its_own_socket() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let host = start_test_host(root.path());
+        let route = openshell_sandbox_backend::runtime_routed::new_route_handle();
+        let socket = root.path().join("control.sock");
+        let registration = test_registration(
+            &route,
+            openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedUnix {
+                socket_path: socket.clone(),
+            },
+        );
+        host.reconcile(&assigning(&registration)).await.unwrap();
+        let is_socket = || {
+            std::fs::symlink_metadata(&socket)
+                .is_ok_and(|metadata| metadata.file_type().is_socket())
+        };
+        let mut served = false;
+        for _ in 0..100 {
+            if is_socket() {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            served,
+            "the instance never served its socket: {:?}",
+            host.list()
+        );
+        assert!(
+            host.router
+                .register(&route, &registration.runtime_descriptor.tls)
+                .is_ok(),
+            "the instance holds a route on the shared runtime listener"
+        );
+
+        host.reconcile(&AssignmentSnapshot {
+            revision: 2,
+            pool: true,
+            stop_routes: vec![route.clone()],
+            ..AssignmentSnapshot::default()
+        })
+        .await
+        .unwrap();
+        let mut removed = false;
+        for _ in 0..200 {
+            if !socket.exists() {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(removed, "the stopped instance left its socket");
+    }
+
+    #[test]
+    fn only_absolute_unix_endpoints_are_local_sockets() {
+        assert_eq!(
+            local_socket_path("unix:/run/openshell/host.sock"),
+            Some(Path::new("/run/openshell/host.sock"))
+        );
+        assert_eq!(local_socket_path("unix:host.sock"), None);
+        assert_eq!(local_socket_path("https://gateway.example:8443"), None);
+    }
+
+    /// The local socket is authenticated by the user serving it, since no TLS
+    /// does: only this process's user or root may receive the token.
+    #[test]
+    fn only_this_user_or_root_may_serve_the_local_socket() {
+        assert!(local_socket_server_allowed(1000, 1000));
+        assert!(local_socket_server_allowed(0, 1000));
+        assert!(local_socket_server_allowed(0, 0));
+        assert!(!local_socket_server_allowed(1001, 1000));
+        assert!(!local_socket_server_allowed(1000, 0));
+    }
+
+    /// A driver that hosts the assignment stream itself serves it on a local
+    /// socket. The host dials that socket with its token, even when told to
+    /// redial a network endpoint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unix_endpoint_attaches_over_its_socket_with_the_token() {
+        use openshell_core::proto::supervisor_host::v1::HostAccepted;
+        use openshell_core::proto::supervisor_host::v1::supervisor_host_server::{
+            SupervisorHost, SupervisorHostServer,
+        };
+
+        struct Host {
+            authorization: Arc<Mutex<Option<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl SupervisorHost for Host {
+            type AttachStream = std::pin::Pin<
+                Box<
+                    dyn tokio_stream::Stream<Item = Result<HostGatewayMessage, tonic::Status>>
+                        + Send,
+                >,
+            >;
+
+            async fn attach(
+                &self,
+                request: tonic::Request<tonic::Streaming<HostMessage>>,
+            ) -> Result<tonic::Response<Self::AttachStream>, tonic::Status> {
+                *self.authorization.lock().unwrap() = request
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let accepted = HostGatewayMessage {
+                    payload: Some(host_gateway_message::Payload::Accepted(HostAccepted {
+                        session_id: "session-1".to_string(),
+                        ..HostAccepted::default()
+                    })),
+                };
+                Ok(tonic::Response::new(Box::pin(tokio_stream::iter([Ok(
+                    accepted,
+                )]))))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (connections, incoming) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if connections
+                    .send(Ok::<_, std::io::Error>(stream))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let authorization = Arc::new(Mutex::new(None));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SupervisorHostServer::new(Host {
+                    authorization: authorization.clone(),
+                }))
+                .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming)),
+        );
+
+        // `{"alg":"none"}` . `{"exp":4102444800}` . signature
+        let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnbmF0dXJl";
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, token).unwrap();
+        let link = GatewayLink {
+            endpoint: format!("unix:{}", socket.display()),
+            token_file,
+            limits: test_limits(),
+        };
+
+        let (_outbound, outbound_rx) = tokio::sync::mpsc::channel(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut inbound = link
+            .open(outbound_rx, deadline, Some("https://gateway.invalid"))
+            .await
+            .unwrap();
+        let first = inbound.next().await.unwrap().unwrap();
+        assert!(matches!(
+            first.payload,
+            Some(host_gateway_message::Payload::Accepted(_))
+        ));
+        assert_eq!(
+            authorization.lock().unwrap().as_deref(),
+            Some(format!("Bearer {token}").as_str())
+        );
     }
 
     #[test]

@@ -177,7 +177,7 @@ Kubernetes gateway supervisor topology. It is Unix-only. The host opens no
 control listener: it dials the gateway and receives its assignments from it.
 
 - **Gateway attachment.** The host dials `--gateway-endpoint` (which must be
-  `https`), verifying the gateway with `OPENSHELL_TLS_CA` and
+  `https`, or `unix:<absolute path>` as below), verifying the gateway with `OPENSHELL_TLS_CA` and
   `OPENSHELL_GATEWAY_TLS_SERVER_NAME` like every sandbox instance does, and
   opens the private `openshell.supervisor.host.v1/SupervisorHost.Attach`
   stream (`proto/supervisor_host.proto`) with the **supervisor token** in
@@ -228,9 +228,29 @@ control listener: it dials the gateway and receives its assignments from it.
   each early reconnect attempt one 1 s deadline across connecting, attaching,
   and being accepted, and backs off 100 to 400 ms with jitter, so it reaches a
   responsive gateway replica well before its membership record expires.
+- **Driver-hosted stream.** A compute driver that hosts the assignment
+  stream itself, rather than the gateway, serves it on a local socket and
+  passes `--gateway-endpoint unix:<absolute path>`. The host then dials that
+  socket without TLS and, before sending anything, requires the serving
+  process to run as its own user or root (`SO_PEERCRED`), so another local
+  user who binds the path first never receives the token or sends
+  assignments. It presents the supervisor token as its bearer and
+  always redials the socket: redirects and the accepting peer endpoint name network
+  endpoints, which serve the sandbox sessions. Its sandbox sessions dial the
+  peer endpoint the driver's `HostAccepted` names, verified with
+  `OPENSHELL_TLS_CA` when it is `https`; `OPENSHELL_TLS_CA` is then optional.
+  The stream stays version-locked: a driver serving it must be built from the
+  same revision as the supervisor, as the gateway is.
 - **Runtime connections.** One routed listener (`--runtime-listen`) accepts every
   instance's runtime-initiated Sandbox Protocol connections; see
-  `openshell-sandbox-backend` for the routing preface.
+  `openshell-sandbox-backend` for the routing preface. An instance whose
+  runtime descriptor uses `RuntimeInitiatedUnix` instead is served as a
+  dedicated supervisor serves it: the host listens on that driver-provisioned
+  socket for as long as it hosts the instance (replacing only a stale socket
+  of its own user at that path, never a live one, another user's, or a
+  non-socket), removes it when it ends, and
+  applies the VM workload identity check when the descriptor carries VM
+  claims. Its route still keys the instance on the host but is never sent.
 - **Health.** `--address` is a plain TCP listener that accepts and closes
   kubelet `tcpSocket` probe connections; it carries no control traffic and
   reports only that the process runs. On SIGTERM or SIGINT the member

@@ -20,6 +20,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::SandboxInstanceAssignment;
 
+/// Whether a shared supervisor can serve the instance keyed by `route` over
+/// `transport`. The route keys the instance on the host either way: a runtime
+/// that reaches the shared listener names it on the wire, and one on its own
+/// driver-provisioned Unix socket does not need to.
+fn serves_instance(transport: &SandboxTransport, route: &str) -> bool {
+    match transport {
+        SandboxTransport::RuntimeInitiatedRouted { route: named, .. } => named == route,
+        SandboxTransport::RuntimeInitiatedUnix { socket_path } => {
+            openshell_core::paths::is_posix_absolute(socket_path)
+        }
+        _ => false,
+    }
+}
+
 /// Largest launch material one assignment may carry.
 pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
@@ -143,13 +157,11 @@ impl SandboxInstanceRegistration {
         openshell_sandbox_backend::runtime_routed::validate_route_handle(&self.route)
             .map_err(|error| RegistrationError::new(error.to_string()))?;
         let descriptor = &self.runtime_descriptor;
-        match &descriptor.transport {
-            SandboxTransport::RuntimeInitiatedRouted { route, .. } if *route == self.route => {}
-            _ => {
-                return Err(RegistrationError::new(
-                    "shared supervisor sandbox instances require this route's routed transport",
-                ));
-            }
+        if !serves_instance(&descriptor.transport, &self.route) {
+            return Err(RegistrationError::new(
+                "shared supervisor sandbox instances require this route's routed transport \
+                 or their own runtime-initiated Unix socket",
+            ));
         }
         openshell_sandbox_backend::validate_runtime_coordinates(descriptor)
             .map_err(|error| RegistrationError::new(error.to_string()))?;
@@ -233,6 +245,131 @@ impl SandboxInstanceRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openshell_core::SandboxSessionId;
+    use openshell_core::jwt::{CredentialEpoch, SecretJwt, SessionRotation, SupervisorAuthBundle};
+    use openshell_core::sandbox_generation::SandboxGenerationId;
+    use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+    use openshell_sandbox_backend::boundary_protocol::{
+        SandboxTlsClientConfig, generate_sandbox_tls_material,
+    };
+
+    const ROUTE: &str = "rt-0123456789abcdef";
+
+    /// Launch material for `ROUTE` that is valid apart from its transport.
+    fn registration(transport: SandboxTransport) -> SandboxInstanceRegistration {
+        let session_id = SandboxSessionId::new();
+        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        SandboxInstanceRegistration {
+            route: ROUTE.to_string(),
+            sandbox_id: "sandbox-1".to_string(),
+            sandbox_name: "sandbox".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: "sandbox-1".to_string(),
+                generation: "generation-1".to_string(),
+                session_id,
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    vec![],
+                    "test".into(),
+                    "test-resource".into(),
+                )
+                .unwrap(),
+                transport,
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: std::collections::BTreeMap::new(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "generation-1",
+                    b"test-evidence",
+                )
+                .unwrap(),
+            },
+            auth: SupervisorAuthBundle {
+                session_id,
+                runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("test-gateway-token").unwrap(),
+                gateway_expires_at: 0,
+                sandbox_token: SecretJwt::parse("test-sandbox-token").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            main_process_spec: openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+                None,
+            )
+            .unwrap(),
+            workdir: None,
+            container_image: String::new(),
+            proxy_ca: ProxyCaMaterial {
+                certificate_pem: "test-certificate".to_string(),
+                private_key_pem: SecretPem::new("test-private-key".to_string()),
+            },
+            trace_context: None,
+        }
+    }
+
+    /// A shared supervisor serves an instance whose runtime reaches its
+    /// routed listener naming the instance's own route, and no instance on
+    /// another route or another kind of transport.
+    #[test]
+    fn shared_instances_keep_to_their_own_route() {
+        let routed = |route: &str| SandboxTransport::RuntimeInitiatedRouted {
+            authority: "sandbox.openshell.internal".to_string(),
+            route: route.to_string(),
+        };
+        let served = registration(routed(ROUTE));
+        served.validate().unwrap();
+        let assignment = served.to_assignment().unwrap();
+        SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        for transport in [
+            routed("rt-fedcba9876543210"),
+            SandboxTransport::Unix {
+                socket_path: "/run/openshell/sandbox/control.sock".into(),
+            },
+            SandboxTransport::RuntimeInitiatedVsock {
+                guest_cid: 3,
+                port: 5500,
+            },
+        ] {
+            let error = registration(transport.clone()).validate().unwrap_err();
+            assert!(
+                error.to_string().contains("routed transport"),
+                "{transport:?}: {error}"
+            );
+        }
+    }
+
+    /// A compute driver that hosts a shared supervisor itself can give an
+    /// instance its own runtime-initiated Unix socket, as a dedicated
+    /// supervisor has, at an absolute path.
+    #[test]
+    fn shared_instances_may_use_their_own_runtime_initiated_unix_socket() {
+        let own_socket = registration(SandboxTransport::RuntimeInitiatedUnix {
+            socket_path: "/run/openshell/sandbox/control.sock".into(),
+        });
+        own_socket.validate().unwrap();
+        let assignment = own_socket.to_assignment().unwrap();
+        SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        assert!(
+            registration(SandboxTransport::RuntimeInitiatedUnix {
+                socket_path: "control.sock".into(),
+            })
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn assignments_must_agree_with_their_launch_material() {

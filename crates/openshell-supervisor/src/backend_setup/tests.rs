@@ -765,6 +765,96 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
     }
 }
 
+/// A shared supervisor serves each `RuntimeInitiatedUnix` sandbox with the
+/// standard setup, several in one process: each listens on its own socket,
+/// none can take over another's live socket, and removing one sandbox
+/// removes only its socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_process_serves_runtime_initiated_unix_sandboxes_on_their_own_sockets() {
+    use openshell_sandbox_backend::boundary_protocol::{
+        SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
+        generate_sandbox_tls_material,
+    };
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::path::{Path, PathBuf};
+
+    let dir = tempfile::tempdir().unwrap();
+    let select = |setup: &TestSetup, socket: &Path| {
+        let material = generate_sandbox_tls_material(setup.auth.session_id).unwrap();
+        let descriptor = SandboxRuntimeDescriptor {
+            boundary_id: setup.sandbox_id.clone(),
+            generation: setup.auth.runtime_generation.to_string(),
+            session_id: setup.auth.session_id,
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1000,
+                vec![],
+                "test".into(),
+                "test-resource".into(),
+            )
+            .unwrap(),
+            transport: SandboxTransport::RuntimeInitiatedUnix {
+                socket_path: socket.to_path_buf(),
+            },
+            tls: SandboxTlsClientConfig {
+                server_name: material.server_name,
+                trust_anchor_pem: material.trust_anchor_pem,
+            },
+            host_gateway_ip: None,
+            resource_claims: BTreeMap::new(),
+            provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                "generation-1",
+                b"test-evidence",
+            )
+            .unwrap(),
+        };
+        SelectedBackend::select(
+            &OpenShellBackendSetup,
+            descriptor.backend_descriptor().unwrap(),
+            Some(openshell_sandbox_backend::BACKEND_NAME),
+            Some(&setup.sandbox_id),
+            &setup.auth,
+        )
+    };
+    let is_live_socket = |path: &PathBuf| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+            && std::os::unix::net::UnixStream::connect(path).is_ok()
+    };
+    let gone = |path: PathBuf| async move {
+        for _ in 0..100 {
+            if !path.exists() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+
+    let first_setup = TestSetup::new();
+    let mut second_setup = TestSetup::new();
+    second_setup.sandbox_id = "sandbox-2".to_string();
+    let first_socket = dir.path().join("first.sock");
+    let second_socket = dir.path().join("second.sock");
+    let first = select(&first_setup, &first_socket).unwrap();
+    let second = select(&second_setup, &second_socket).unwrap();
+    assert!(is_live_socket(&first_socket));
+    assert!(is_live_socket(&second_socket));
+
+    // Another sandbox naming a live sandbox's socket is refused.
+    let mut third_setup = TestSetup::new();
+    third_setup.sandbox_id = "sandbox-3".to_string();
+    assert!(select(&third_setup, &first_socket).is_err());
+    assert!(is_live_socket(&first_socket));
+
+    drop(first);
+    assert!(gone(first_socket.clone()).await, "first socket removed");
+    assert!(is_live_socket(&second_socket));
+
+    drop(second);
+    assert!(gone(second_socket).await, "second socket removed");
+}
+
 /// Auth slots and shutdown signals are process-wide. Run the real startup in a
 /// child so parallel tests cannot replace credentials or consume its SIGTERM.
 #[cfg(unix)]
