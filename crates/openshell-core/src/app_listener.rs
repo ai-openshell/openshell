@@ -215,11 +215,32 @@ fn base32_lower_no_padding(bytes: &[u8]) -> String {
     output
 }
 
-/// A synchronous view of installed ingress, evaluated on the sandbox instance
-/// runtime. The requested lease must fit entirely within serving freshness.
-pub type InstallationSource = std::sync::Arc<
-    dyn Fn(std::time::Duration) -> crate::proto::SupervisorServiceAdvertisement + Send + Sync,
->;
+/// Installed ingress on one sandbox attachment, with change notifications.
+#[derive(Clone)]
+pub struct InstallationSource {
+    snapshot:
+        std::sync::Arc<dyn Fn() -> crate::proto::SupervisorServiceAdvertisement + Send + Sync>,
+    updates: tokio::sync::watch::Receiver<()>,
+}
+
+impl InstallationSource {
+    pub fn new(
+        snapshot: std::sync::Arc<
+            dyn Fn() -> crate::proto::SupervisorServiceAdvertisement + Send + Sync,
+        >,
+        updates: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self { snapshot, updates }
+    }
+
+    pub fn snapshot(&self) -> crate::proto::SupervisorServiceAdvertisement {
+        (self.snapshot)()
+    }
+
+    pub async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
+        self.updates.changed().await
+    }
+}
 
 #[cfg(test)]
 mod tests {

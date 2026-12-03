@@ -410,32 +410,30 @@ acquisition, allowing rotation without restarting the gateway.
 
 ## Application route installation records
 
-Supervisor installation reports arrive only through the authenticated sandbox
-session. The gateway issues bounded, single-use lease challenges and validates
-reports under the sandbox mutation guard. Accepted records contain current
-service declarations, configuration/runtime identity, session fencing, a
-trusted driver-resolved app endpoint, and gateway lease expiry. The private
-`ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension RPC resolves this endpoint separately
-from `GetSandbox`: endpoint lookup failures do not affect ordinary sandbox
-observation. Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint
-withholds application publication. The gateway resolves the endpoint once before
-issuing each challenge and binds that result to the session and lease sequence.
-Acceptance rechecks durable ownership, shared member/readiness authority, runtime,
-and configuration without another driver lookup. The next challenge resolves
-afresh; the saved result never extends the original lease expiry.
-In-process factories opt in with
-`ComputeDriverBuildContext::register_app_endpoints`; baseline factories need no
-changes. Standalone drivers register the extension on their existing endpoint.
-The generic
-store key is prefixed `service-installation:`; records are ephemeral and do not
-change durable sandbox protobufs. Admission validates the configuration and
-trusted endpoint; the discovery index tracks later configuration, ownership,
-generation, and freshness changes. Cleanup scans bounded pages and uses conditional deletes
-so concurrent renewals are preserved. Cursor progress survives partial sweep
-timeouts; bounded record attempts prevent a malformed or stalled record from
-starving later cleanup. Failed attempts are revisited on the next scan.
-Discovery consumers must not treat these
-records as application health or external ingress readiness.
+Supervisors send complete installed-route snapshots on their authenticated sandbox
+session when the attachment/configuration changes and after reconnecting. They
+retry an unacknowledged report; acknowledged installations need no periodic
+renewal. The gateway checks declarations, configuration-instance and runtime
+identity, current session ownership, and the trusted driver-resolved app endpoint
+under the sandbox mutation guard before acknowledging durable acceptance.
+
+The private `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension
+resolves application endpoints separately from ordinary `GetSandbox` observation.
+Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint prevents a new
+installation. In-process factories register the extension with
+`ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
+it on their existing endpoint. Supervisors cannot supply backend addresses.
+
+Records use the generic `service-installation:` key without changing sandbox
+protobufs. Their lifetime follows the sandbox attachment and ownership generation,
+not a serving deadline. A lost control session or stale heartbeat does not revoke
+an acknowledged attachment. Explicit stop/deletion, an ownership transition or a
+replacement runtime does. Shared publication requires a matching desired
+assignment, ownership epoch, and acknowledged ready report. New admission still
+requires live member authority. Conditional, bounded cleanup removes obsolete
+records without deleting a newer installation.
+
+These records establish neither application health nor external ingress readiness.
 
 ## Workspace service discovery
 
@@ -449,30 +447,20 @@ user access. Omitted selectors and sandbox principals are rejected. Dedicated
 reader grants and cross-workspace scopes are described below.
 
 Each successful response replaces the complete view. Consumers preserve the
-returned hostname as TLS SNI and HTTP authority when dialing the supervisor
-endpoint, remove absent routes, and expire cached entries at `expires_at` even
-when discovery is unavailable. An error is not an empty replacement. The opaque
-snapshot revision includes lease renewals; `installation_version` remains stable
-across those renewals and changes when installation identity changes. These
-records establish neither application health nor ingress readiness.
+returned hostname as TLS SNI and HTTP authority, and remove absent routes.
+`expires_at` is a consumer refresh hint, not serving permission. Consumers choose
+how long to retain a cached view during discovery errors; an error is not an
+empty replacement. Snapshot revisions include freshness hints. Installation
+versions change on attachment/backend/declaration replacement and remain stable
+across control-session reconnects and unrelated configuration edits.
 
-Discovery reads a materialized index per workspace. A background worker compares
-batched durable version headers once per refresh interval, fetches changed
-installation/authority records, and detects deletions across gateway replicas.
-It validates configuration for new or changed installations and invalidates
-entries affected by service, sandbox, policy, settings, or provider changes.
-Shared provider catalogs and credential-expiration clocks remain current even
-without a configuration write. Sandbox operational-status updates and receipt
-renewals reuse validated configuration. Configuration bodies are not fetched
-by the version scan; cached authority records omit sandbox policy bodies and
-provider credentials.
-
-Publication applies the same ownership/generation predicates as admission to
-the synchronized authority view, including live shared members and acknowledged
-ready reports. Renewals preserve installation identity and use only the accepted
-receipt's deadline. Withdrawals and expired authority remove the affected routes;
-storage/synchronization errors are errors, not empty replacements. Public snapshot
-and watch messages remain full replacements, including expiry-only updates.
+A per-workspace materialized index compares batched durable version headers and
+fetches changed declaration/attachment records across replicas. Publication joins
+the installed allowlist with current declarations and authoritative attachment
+identity. Editing or deleting one service does not withdraw unrelated services.
+This path does not rebuild policy, provider or settings configuration. Authority
+records omit duplicate workload configuration. Storage/synchronization errors
+remain errors rather than empty replacements.
 
 The index retains at most 16 workspaces and allows four concurrent refreshes.
 Unused workers stop polling after five seconds and restart on demand. Initial
@@ -489,8 +477,8 @@ use a one-message buffer, and end after one minute or a five-second blocked send
 Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
 16-watch per-workspace limits apply only to explicit single-workspace requests;
 finite and all-workspace consumers use caller/global limits independently.
-Cache reuse adds at most one refresh interval to collection freshness; consumers
-must independently honor the advertised lease expiry.
+Cache reuse adds one refresh interval to synchronization latency. Consumer refresh
+hints do not expire supervisor routes.
 Reconnect and relist on stream termination; revisions are opaque
 equality tokens, not resumable cursors or an ordering across gateway replicas.
 

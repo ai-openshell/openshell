@@ -558,6 +558,25 @@ pub async fn app_endpoint_current_from(
     sandbox: &Sandbox,
     endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
 ) -> Result<bool, PersistenceError> {
+    app_endpoint_authority_from(store, sandbox, endpoint, true).await
+}
+
+/// An acknowledged attachment survives control-stream and member-heartbeat
+/// interruption. Assignment withdrawal or replacement still fences it.
+pub async fn app_endpoint_attached_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+) -> Result<bool, PersistenceError> {
+    app_endpoint_authority_from(store, sandbox, endpoint, false).await
+}
+
+async fn app_endpoint_authority_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    require_live_member: bool,
+) -> Result<bool, PersistenceError> {
     let Some(metadata) = &sandbox.metadata else {
         return Ok(false);
     };
@@ -595,30 +614,32 @@ pub async fn app_endpoint_current_from(
     {
         return Ok(false);
     }
-    let Some(member_row) = store
-        .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
-        .await?
-    else {
-        return Ok(false);
-    };
-    if now_ms().saturating_sub(member_row.updated_at_ms)
-        >= i64::try_from(MEMBER_TTL.as_millis()).expect("bounded member TTL")
-    {
-        return Ok(false);
-    }
-    let member: MemberPayload = serde_json::from_slice(&member_row.payload)
-        .map_err(|error| PersistenceError::Decode(error.to_string()))?;
-    if member.member_id != owner.member_id
-        || member.process_id != owner.process_id
-        || member.leaving
-        || member
-            .runtime_address
-            .parse::<std::net::SocketAddr>()
-            .ok()
-            .map(|a| a.ip())
-            != endpoint.host.parse::<std::net::IpAddr>().ok()
-    {
-        return Ok(false);
+    if require_live_member {
+        let Some(member_row) = store
+            .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
+            .await?
+        else {
+            return Ok(false);
+        };
+        if now_ms().saturating_sub(member_row.updated_at_ms)
+            >= i64::try_from(MEMBER_TTL.as_millis()).expect("bounded member TTL")
+        {
+            return Ok(false);
+        }
+        let member: MemberPayload = serde_json::from_slice(&member_row.payload)
+            .map_err(|error| PersistenceError::Decode(error.to_string()))?;
+        if member.member_id != owner.member_id
+            || member.process_id != owner.process_id
+            || member.leaving
+            || member
+                .runtime_address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|a| a.ip())
+                != endpoint.host.parse::<std::net::IpAddr>().ok()
+        {
+            return Ok(false);
+        }
     }
     let Some(report_row) = store
         .record(
@@ -5902,7 +5923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn application_endpoints_require_current_acknowledged_owner_and_live_member() {
+    async fn application_endpoints_distinguish_admission_liveness_from_attachment_ownership() {
         let fixture = Fixture::new().await;
         fixture.member("m1", "p1", false).await;
         let route = fixture.fill("m1", "p1", 1).await.remove(0);
@@ -5955,6 +5976,29 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a leaving member retains its attachment until ownership actually changes"
+        );
+        fixture
+            .store
+            .delete(MEMBER_OBJECT_TYPE, &member_object_id("m1"))
+            .await
+            .unwrap();
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a missing control heartbeat does not revoke installed routes"
+        );
+        assert!(
+            !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "new admission still requires a live member"
+        );
         fixture.member("m1", "p1", false).await;
         // Returning to the same host process is still a new ownership term.
         grant_next_term(&fixture, &route, "m1", "p1").await;
@@ -5966,6 +6010,12 @@ mod tests {
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
                 .unwrap()
+        );
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an actual ownership epoch change fences the old installation"
         );
         endpoint.ownership_epoch = 2;
         assert!(
@@ -5992,6 +6042,11 @@ mod tests {
                 .unwrap()
         );
         fixture.remove_owner_record(&route).await;
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await

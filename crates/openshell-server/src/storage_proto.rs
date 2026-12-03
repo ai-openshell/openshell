@@ -251,6 +251,8 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // Supervisor installation acknowledgement adds one session-protocol
+    // message without changing durable schemas or discovery response fields.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
         "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
     // The storage.v2 refresh root adds retired handles and the first mint's
@@ -820,7 +822,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
+                (370, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
