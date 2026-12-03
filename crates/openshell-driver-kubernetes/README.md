@@ -22,6 +22,14 @@ Secrets and stages an immutable copy of the gateway-wide Secrets for each sandbo
 runtime generation.
 See [resource admission configuration](../../docs/how-it-works/gateways/configuration.mdx#external-resource-admission).
 
+First-class `image_mounts` on a workload template use Kubernetes image volumes.
+Each source must use an explicit registry and SHA-256 digest, pass the separate
+operator `resource_admission.image_mounts` rule, and target a path allowed by
+the sandbox filesystem policy. The driver mounts sources read-only and uses the
+configured image-pull Secrets for private registries. No other first-party
+compute driver currently advertises this capability. An extension driver must
+advertise and implement it explicitly.
+
 Caller PVC mounts cannot overlap the driver-managed `/.openshell` control tree
 or `/run`, including nested `subPath` mounts. Resource approval labels do not
 permit mounting over these paths. Use data paths such as `/data` or a directory
