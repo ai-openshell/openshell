@@ -4539,6 +4539,75 @@ mod tests {
         assert_eq!(user, Some(libc::EPERM));
     }
 
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_WHO_PGRP: libc::c_long = 2;
+    const IOPRIO_WHO_USER: libc::c_long = 3;
+
+    /// Read one task's I/O priority and re-apply it through `ioprio_set`.
+    ///
+    /// Re-applying the current value needs no capability, so the result
+    /// reports only whether mediation let the call through.
+    fn reapply_ioprio(who: libc::c_long) -> Option<i32> {
+        // SAFETY: both calls take scalar arguments only.
+        unsafe {
+            let ioprio = libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, who);
+            assert!(ioprio >= 0, "ioprio_get: {}", io::Error::last_os_error());
+            errno(libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                who,
+                ioprio,
+            ))
+        }
+    }
+
+    #[test]
+    fn ioprio_set_allows_the_callers_group() {
+        let results = mediated(|| {
+            // SAFETY: gettid and getpid take no arguments.
+            let (tid, pid) = unsafe {
+                (
+                    libc::syscall(libc::SYS_gettid),
+                    libc::c_long::from(libc::getpid()),
+                )
+            };
+            (reapply_ioprio(0), reapply_ioprio(pid), reapply_ioprio(tid))
+        });
+        assert_eq!(results, (None, None, None));
+    }
+
+    #[test]
+    fn ioprio_set_denies_other_groups_and_group_selectors() {
+        let mut target = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn target");
+        let target_tgid = libc::c_long::from(target.id());
+        let (process, group, user, unknown) = mediated(move || {
+            // SAFETY: scalar arguments only; the broker decides before the
+            // kernel resolves any of the targets.
+            unsafe {
+                (
+                    errno(libc::syscall(
+                        libc::SYS_ioprio_set,
+                        IOPRIO_WHO_PROCESS,
+                        target_tgid,
+                        0,
+                    )),
+                    errno(libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PGRP, 0, 0)),
+                    errno(libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_USER, 0, 0)),
+                    errno(libc::syscall(libc::SYS_ioprio_set, 42, 0, 0)),
+                )
+            }
+        });
+        let _ = target.kill();
+        let _ = target.wait();
+        assert_eq!(process, Some(libc::EPERM));
+        assert_eq!(group, Some(libc::EPERM));
+        assert_eq!(user, Some(libc::EPERM));
+        assert_eq!(unknown, Some(libc::EINVAL));
+    }
+
     /// Invalid `setpriority` arguments keep the errno the kernel returns.
     ///
     /// An unknown selector is a usage error the kernel rejects with EINVAL, and

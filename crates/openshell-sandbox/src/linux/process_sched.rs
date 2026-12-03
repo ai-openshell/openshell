@@ -28,11 +28,11 @@
 //! `SA_RESTART` that fires during a named-target call.
 //!
 //! This mediation continues an inspected numeric target. Linux offers no
-//! pidfd-equivalent for `sched_*`, `prlimit64`, or `setpriority`, so the broker
-//! resolves the target through procfs and continues the syscall with that
-//! numeric TID. A PID reused between the resolution and kernel execution could
-//! therefore redirect the call onto a foreign task of the same UID. The
-//! deviation is accepted: it is the same risk class as the `tkill`
+//! pidfd-equivalent for `sched_*`, `prlimit64`, `setpriority`, or `ioprio_set`,
+//! so the broker resolves the target through procfs and continues the syscall
+//! with that numeric TID. A PID reused between the resolution and kernel
+//! execution could therefore redirect the call onto a foreign task of the same
+//! UID. The deviation is accepted: it is the same risk class as the `tkill`
 //! resolve-then-continue precedent in `process_signal`, the trusted sandbox
 //! leader is a live PID the static `sandbox_tgid` equal-deny refuses, and the
 //! window is a single broker round trip.
@@ -42,13 +42,27 @@ use std::io;
 use crate::linux::proc_status::thread_group_id;
 use crate::linux::seccomp_notify::{Notification, NotificationListener, scalar_int};
 
-/// `setpriority` selectors from the Linux UAPI.
+/// `setpriority` and `ioprio_set` selectors from the Linux UAPI.
 ///
-/// libc types these constants differently per C library (`c_uint` on glibc,
-/// `c_int` on musl), so the decoded selector is compared against local values.
+/// libc types the `PRIO_*` constants differently per C library (`c_uint` on
+/// glibc, `c_int` on musl), and exports no `IOPRIO_WHO_*`, so the decoded
+/// selector is compared against local values.
 const PRIO_PROCESS: u32 = 0;
 const PRIO_PGRP: u32 = 1;
 const PRIO_USER: u32 = 2;
+const IOPRIO_WHO_PROCESS: u32 = 1;
+const IOPRIO_WHO_PGRP: u32 = 2;
+const IOPRIO_WHO_USER: u32 = 3;
+
+/// The `which` argument that decides what a PID argument of zero names.
+#[derive(Clone, Copy)]
+struct Selector {
+    argument: u8,
+    /// Value that selects a single process, the only target the broker allows.
+    process: u32,
+    /// Values that select a group or a user, which stay denied.
+    group_or_user: [u32; 2],
+}
 
 /// One scheduling, priority, or resource-limit syscall mediated by the broker.
 pub(crate) struct MediatedSyscall {
@@ -56,9 +70,8 @@ pub(crate) struct MediatedSyscall {
     pub(crate) number: i64,
     /// Argument that carries the target PID.
     pub(crate) pid_argument: u8,
-    /// `(argument, value)` that must also hold before a zero PID names only
-    /// the caller.
-    selector: Option<(u8, u32)>,
+    /// Selector that must also hold before a zero PID names only the caller.
+    selector: Option<Selector>,
 }
 
 impl MediatedSyscall {
@@ -70,6 +83,14 @@ impl MediatedSyscall {
         }
     }
 
+    const fn with_selector(number: i64, selector: Selector) -> Self {
+        Self {
+            number,
+            pid_argument: 1,
+            selector: Some(selector),
+        }
+    }
+
     /// `(argument, value)` pairs that all hold exactly when the call can reach
     /// only the calling thread or process.
     ///
@@ -77,6 +98,7 @@ impl MediatedSyscall {
     /// the kernel truncates, so only the low 32 bits of each argument count.
     pub(crate) fn caller_only_arguments(&self) -> impl Iterator<Item = (u8, u32)> {
         self.selector
+            .map(|selector| (selector.argument, selector.process))
             .into_iter()
             .chain(std::iter::once((self.pid_argument, 0)))
     }
@@ -89,12 +111,12 @@ impl MediatedSyscall {
 
 /// Scheduling, priority, and resource-limit syscalls mediated by the broker.
 ///
-/// `setpriority(which, who, nice)` is the exception to the PID position: its
-/// target is argument 1, and `who == 0` names the caller only under
-/// `PRIO_PROCESS`. The notified set, its native `pid == 0` path, the broker
-/// dispatch, the static child filter, and the decode below all derive from
-/// this table, so adding a syscall is a one-place edit and the target position
-/// cannot diverge between them.
+/// `setpriority(which, who, nice)` and `ioprio_set(which, who, ioprio)` are the
+/// exception to the PID position: their target is argument 1, and `who == 0`
+/// names the caller only under the single-process selector. The notified set,
+/// its native `pid == 0` path, the broker dispatch, the static child filter,
+/// and the decode below all derive from this table, so adding a syscall is a
+/// one-place edit and the target position cannot diverge between them.
 ///
 /// The native `pid == 0` path is policy, not only decode: the listener filter
 /// allows a caller-only call before the broker sees it. A future broker-side
@@ -105,11 +127,22 @@ pub(crate) const MEDIATED_PROCESS_SCHED_SYSCALLS: &[MediatedSyscall] = &[
     MediatedSyscall::new(libc::SYS_sched_setattr, 0),
     MediatedSyscall::new(libc::SYS_sched_setparam, 0),
     MediatedSyscall::new(libc::SYS_sched_setscheduler, 0),
-    MediatedSyscall {
-        number: libc::SYS_setpriority,
-        pid_argument: 1,
-        selector: Some((0, PRIO_PROCESS)),
-    },
+    MediatedSyscall::with_selector(
+        libc::SYS_setpriority,
+        Selector {
+            argument: 0,
+            process: PRIO_PROCESS,
+            group_or_user: [PRIO_PGRP, PRIO_USER],
+        },
+    ),
+    MediatedSyscall::with_selector(
+        libc::SYS_ioprio_set,
+        Selector {
+            argument: 0,
+            process: IOPRIO_WHO_PROCESS,
+            group_or_user: [IOPRIO_WHO_PGRP, IOPRIO_WHO_USER],
+        },
+    ),
 ];
 
 /// Return the table entry for one mediated syscall number.
@@ -126,18 +159,19 @@ pub(crate) fn is_mediated(syscall: i64) -> bool {
 
 /// Continue one scheduling, priority, or resource-limit notification.
 ///
-/// `pid == 0`, and `setpriority(PRIO_PROCESS, 0, ...)`, names the caller. The
+/// `pid == 0`, and `setpriority(PRIO_PROCESS, 0, ...)` or
+/// `ioprio_set(IOPRIO_WHO_PROCESS, 0, ...)`, names the caller. The
 /// listener filter runs those calls natively, so they are not expected here;
 /// one that arrives anyway is allowed without reading a thread group, since
 /// the comparison is vacuous. A named target is resolved through procfs and
 /// must share the caller's thread group.
 ///
-/// `setpriority` accepts only `PRIO_PROCESS`. `PRIO_USER` with `who = 0` would
-/// touch every process of the shared workload UID, and `PRIO_PGRP` with
-/// `who = 0` names a process group an untrusted child could rejoin before
-/// calling, exactly as the static kill pid-zero deny reasons. Both stay denied
-/// with EPERM, while a selector the kernel does not define keeps the native
-/// EINVAL.
+/// `setpriority` and `ioprio_set` accept only the single-process selector. A
+/// user selector with `who = 0` would touch every process of the shared
+/// workload UID, and a group selector with `who = 0` names a process group an
+/// untrusted child could rejoin before calling, exactly as the static kill
+/// pid-zero deny reasons. Both stay denied with EPERM, while a selector the
+/// kernel does not define keeps the native EINVAL.
 ///
 /// A negative target keeps the errno its syscall returns natively: the
 /// `sched_setparam`/`sched_setscheduler`/`sched_setattr` trio rejects it with
@@ -156,13 +190,13 @@ pub fn mediate_process_sched(
     let syscall = i64::from(notification.syscall);
     let mediated =
         mediated_syscall(syscall).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSYS))?;
-    if syscall == libc::SYS_setpriority {
-        match scalar_int(notification.args[0]).cast_unsigned() {
-            PRIO_PROCESS => {}
-            PRIO_PGRP | PRIO_USER => {
-                return Err(io::Error::from_raw_os_error(libc::EPERM));
-            }
-            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+    if let Some(selector) = mediated.selector {
+        let which = scalar_int(notification.args[usize::from(selector.argument)]).cast_unsigned();
+        if selector.group_or_user.contains(&which) {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        if which != selector.process {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
     }
     let target = scalar_int(notification.args[usize::from(mediated.pid_argument)]);
@@ -237,11 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn only_setpriority_needs_a_selector_to_name_the_caller() {
+    fn only_the_priority_calls_need_a_selector_to_name_the_caller() {
         for mediated in MEDIATED_PROCESS_SCHED_SYSCALLS {
             let arguments: Vec<_> = mediated.caller_only_arguments().collect();
             if mediated.number == libc::SYS_setpriority {
                 assert_eq!(arguments, [(0, PRIO_PROCESS), (1, 0)]);
+            } else if mediated.number == libc::SYS_ioprio_set {
+                assert_eq!(arguments, [(0, IOPRIO_WHO_PROCESS), (1, 0)]);
             } else {
                 assert_eq!(arguments, [(0, 0)]);
             }
