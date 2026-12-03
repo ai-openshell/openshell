@@ -688,6 +688,8 @@ mod tests {
         ] {
             let mut request = Request::new(GetSandboxProviderAccessTokenRequest {
                 credential_key: "untrusted".into(),
+                jwt_svid: None,
+                launch_jwt_svid: None,
             });
             request.extensions_mut().insert(principal);
             let error = handle(&state, request).await.unwrap_err();
