@@ -1,12 +1,16 @@
 # Registered middleware HTTP hooks
 
-Run `mise run e2e:middleware-http-hooks` to start a Docker gateway and the
-content-guard example and run the suite. The tmachine row
-`ubuntu-docker-rootful-middleware-http-hooks/deb` starts and registers the same
-example during environment setup. Build its binary with
-`nix run .#build-artifacts-test-archives` when preparing inputs locally.
+The suite runs in `ubuntu-docker-rootful-middleware-http-hooks`, whose setup
+starts the content-guard example and registers it with the gateway. Build the
+inputs, including the guard binary, with `nix run .#build-artifacts`, then run:
 
-Both environments set `OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` to the name
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful-middleware-http-hooks --installer deb \
+  --family features --package middleware-http-hooks
+```
+
+The environment sets `OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` to the name
 registered in the gateway (typically `content-guard-example`). The suite fails
 if it is missing. The gateway and supervisor must be able to reach the guard,
 and the sandbox must be able to reach an upstream hosted by the test process
