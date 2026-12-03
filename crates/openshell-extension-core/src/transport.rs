@@ -584,7 +584,7 @@ mod tests {
                 let hangs = attempts > 1;
                 async move {
                     if hangs {
-                        std::future::pending().await
+                        std::future::pending::<()>().await;
                     }
                     Err::<(), _>(connect_failure(io::ErrorKind::ConnectionRefused))
                 }
