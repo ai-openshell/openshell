@@ -78,7 +78,7 @@ use openshell_core::settings;
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -4701,6 +4701,9 @@ pub async fn sandbox_delete(
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
+    // Roots that had a child in the `--all` listing. Their children are
+    // deleted first, and the gateway refuses a root until those deletes finish.
+    let mut roots_with_children = HashSet::new();
     let names_to_delete: Vec<String> = if all {
         let mut page_token = String::new();
         let mut sandboxes = Vec::new();
@@ -4728,6 +4731,12 @@ pub async fn sandbox_delete(
         }
         // A root cannot be deleted while it has children.
         sandboxes.sort_by_key(|sandbox| sandbox.parent.is_none());
+        roots_with_children.extend(
+            sandboxes
+                .iter()
+                .filter_map(|sandbox| sandbox.parent.as_ref())
+                .map(|parent| parent.name.clone()),
+        );
         sandboxes
             .into_iter()
             .map(|s| s.object_name().to_string())
@@ -4748,7 +4757,9 @@ pub async fn sandbox_delete(
             }
         }
 
-        wait_for_child_deletes(&mut client, workspace, name).await;
+        if roots_with_children.contains(name) {
+            wait_for_child_deletes(&mut client, workspace, name).await;
+        }
         let response = match client
             .delete_sandbox(DeleteSandboxRequest {
                 request_id: String::new(),
@@ -4795,11 +4806,13 @@ pub async fn sandbox_delete(
     aggregate_delete_failures("sandbox", &failures)
 }
 
-/// How long `sandbox delete` waits for a root's children to finish deleting.
+/// How long `sandbox delete --all` waits for a root's children to finish
+/// deleting.
 const CHILD_DELETE_WAIT: Duration = Duration::from_mins(2);
 
 /// Wait until a root has no children left whose delete has started, since the
-/// gateway refuses to delete a root while any child remains. Returns at once
+/// gateway refuses to delete a root while any child remains. Only `--all`
+/// waits, and only on a root whose children it just deleted. Returns at once
 /// when a child is not being deleted or the children cannot be listed, and
 /// after [`CHILD_DELETE_WAIT`]; the delete then reports why it is refused.
 async fn wait_for_child_deletes(client: &mut GrpcClient, workspace: &str, name: &str) {

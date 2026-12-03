@@ -360,13 +360,25 @@ impl OpenShell for TestOpenShell {
         &self,
         request: tonic::Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        self.state
-            .list_requests
+        let request = request.into_inner();
+        let sandboxes = self
+            .state
+            .list_response
             .lock()
             .await
-            .push(request.into_inner());
+            .iter()
+            .filter(|sandbox| {
+                request.parent.is_empty()
+                    || sandbox
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| parent.name == request.parent)
+            })
+            .cloned()
+            .collect();
+        self.state.list_requests.lock().await.push(request);
         Ok(Response::new(ListSandboxesResponse {
-            sandboxes: self.state.list_response.lock().await.clone(),
+            sandboxes,
             next_page_token: String::new(),
         }))
     }
@@ -1645,71 +1657,97 @@ fn child_of_lead(name: &str, deleting: bool) -> Sandbox {
     child
 }
 
-#[tokio::test]
-async fn sandbox_delete_waits_for_children_still_being_deleted() {
-    let server = run_server().await;
-    let tls = test_tls(&server);
-    let state = server.openshell.state.clone();
-    *state.list_response.lock().await = vec![child_of_lead("worker1", true)];
-    // The child's delete finishes once the CLI has seen it.
-    let finisher = {
-        let state = state.clone();
-        tokio::spawn(async move {
-            while state.list_requests.lock().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            state.list_response.lock().await.clear();
-        })
-    };
+fn root(name: &str) -> Sandbox {
+    Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        ..Sandbox::default()
+    }
+}
 
+async fn delete_all(server: &TestServer) -> miette::Result<()> {
+    let tls = test_tls(server);
     tokio::time::timeout(
         Duration::from_secs(10),
-        run::sandbox_delete(
-            &server.endpoint,
-            &["lead".to_string()],
-            false,
-            "default",
-            &tls,
-            "openshell",
-        ),
+        run::sandbox_delete(&server.endpoint, &[], true, "default", &tls, "openshell"),
     )
     .await
-    .expect("the wait ends once the child is gone")
-    .expect("the root is deleted");
-    finisher.await.unwrap();
-
-    let lists = state.list_requests.lock().await;
-    assert!(lists.len() >= 2, "listed again after the child was seen");
-    assert!(lists.iter().all(|request| request.parent == "lead"));
-    assert_eq!(deleted_names(&server).await, vec![vec!["lead".to_string()]]);
+    .expect("sandbox delete --all finishes")
 }
 
 #[tokio::test]
-async fn sandbox_delete_does_not_wait_for_live_children() {
+async fn sandbox_delete_all_waits_for_the_children_it_deleted() {
+    let server = run_server().await;
+    let state = server.openshell.state.clone();
+    *state.list_response.lock().await = vec![root("lead"), child_of_lead("worker1", true)];
+    // The child's delete finishes once the CLI has asked for the root's children.
+    let finisher = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            while !state
+                .list_requests
+                .lock()
+                .await
+                .iter()
+                .any(|request| request.parent == "lead")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            *state.list_response.lock().await = vec![root("lead")];
+        })
+    };
+
+    delete_all(&server).await.expect("everything is deleted");
+    finisher.await.unwrap();
+
+    let lists = state.list_requests.lock().await;
+    assert!(lists[0].parent.is_empty(), "the listing of every sandbox");
+    assert!(lists.len() >= 3, "listed again after the child was seen");
+    assert!(lists[1..].iter().all(|request| request.parent == "lead"));
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["worker1".to_string()], vec!["lead".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_all_lists_once_when_no_root_has_children() {
+    let server = run_server().await;
+    let state = server.openshell.state.clone();
+    *state.list_response.lock().await = vec![root("one"), root("two")];
+
+    delete_all(&server).await.expect("everything is deleted");
+
+    assert_eq!(state.list_requests.lock().await.len(), 1);
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["one".to_string()], vec!["two".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_by_name_lists_nothing() {
     let server = run_server().await;
     let tls = test_tls(&server);
     let state = server.openshell.state.clone();
-    *state.list_response.lock().await = vec![
-        child_of_lead("worker1", true),
-        child_of_lead("worker2", false),
-    ];
+    *state.list_response.lock().await = vec![root("lead"), child_of_lead("worker1", true)];
 
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        run::sandbox_delete(
-            &server.endpoint,
-            &["lead".to_string()],
-            false,
-            "default",
-            &tls,
-            "openshell",
-        ),
+    run::sandbox_delete(
+        &server.endpoint,
+        &["lead".to_string()],
+        false,
+        "default",
+        &tls,
+        "openshell",
     )
     .await
-    .expect("a live child is reported by the gateway, not waited for")
-    .unwrap();
+    .expect("the gateway, not the CLI, decides whether the root can go");
 
-    assert_eq!(state.list_requests.lock().await.len(), 1);
+    assert!(state.list_requests.lock().await.is_empty());
     assert_eq!(deleted_names(&server).await, vec![vec!["lead".to_string()]]);
 }
 

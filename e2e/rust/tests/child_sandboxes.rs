@@ -286,7 +286,18 @@ async fn children_are_created_listed_and_deleted_from_the_cli() {
     );
 
     child.delete().await.expect("delete child");
-    root.delete().await.expect("delete parent");
+    // The root is refused until the child's delete finishes.
+    let mut deleted = root.delete().await;
+    for _ in 0..60 {
+        match &deleted {
+            Err(refused) if refused.contains("still being deleted") => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                deleted = root.delete().await;
+            }
+            _ => break,
+        }
+    }
+    deleted.expect("delete parent");
 }
 
 #[tokio::test]
