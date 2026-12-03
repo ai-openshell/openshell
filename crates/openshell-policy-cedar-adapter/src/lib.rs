@@ -12,6 +12,7 @@ pub mod endpoint_status;
 
 /// Composition of gateway-wide and sandbox Cedar policies, and edits by id.
 pub use openshell_policy_cedar::composition;
+pub use openshell_policy_cedar::revocation;
 
 /// Derived values consumed by common policy validation without exposing an engine.
 pub struct PolicyAnalysis {

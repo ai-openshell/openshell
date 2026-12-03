@@ -64,6 +64,14 @@ The gateway holds one gateway-wide policy, YAML or Cedar, and setting one replac
 
 The gateway rejects a gateway-wide change that would make any Cedar sandbox's combined policy invalid, or that would remove a filesystem grant from a sandbox, and names the sandboxes affected.
 
+## Deny an Endpoint
+
+Deny a Cedar sandbox's connections to an endpoint without editing its policy by sending a `deny_requests` merge operation through the `UpdateConfig` RPC, with the endpoint's `host` and `port`. The CLI does not send denials while Cedar is development-only.
+
+Set `binary_path` to deny only that binary and the processes it launches. A denial overrides every grant that would allow the request: the sandbox's own, a host glob, a provider's, and the gateway-wide policy's. YAML's `remove_endpoint` operation only removes the grant it names, so other grants of the same endpoint keep working.
+
+The gateway keeps denials apart from the sandbox's policy revisions, so they do not change its policy version. `openshell policy set` keeps them, and deleting the sandbox deletes them. The host must be a literal name or address, and a sandbox holds at most 256 denials.
+
 ## Policy Model
 
 Every policy is evaluated against a fixed schema in the `Sandbox` namespace. The principal is always a `Sandbox::Process`. Sandbox identity attributes are not yet available to policies: every request carries the same placeholder `user` and `group`, so OpenShell rejects a policy that reads `principal.user` or `principal.group`. Every request is also evaluated as the same placeholder process, so OpenShell rejects a policy that tests which process the principal is, such as `principal == Sandbox::Process::"..."` or `principal in ...` in its scope or conditions. Write `principal` or `principal is Sandbox::Process`.
@@ -464,7 +472,7 @@ when { context.method == "GET" };
 ## Limitations
 
 - A sandbox cannot switch between YAML and Cedar after creation. Recreate the sandbox to change formats.
-- Incremental `openshell policy update` merges are not available for Cedar policies. Use `openshell policy set` with the full policy.
+- `openshell policy update` does not work with Cedar policies. Deny endpoints through the API as described in [Deny an Endpoint](#deny-an-endpoint), and use `openshell policy set` with the full policy for every other change.
 - Policy templates are not supported.
 - A policy cannot nest brackets more than 64 deep or chain more than 1,024 operators in one policy. Replace a long `||` chain with a set literal such as `["a", "b"].contains(context.path)`, or split the policy.
 - A request whose path, query key or value, method, or other inspected field is longer than 16 KiB is denied.
