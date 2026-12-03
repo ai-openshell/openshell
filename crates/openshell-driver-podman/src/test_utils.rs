@@ -23,6 +23,7 @@ pub struct StubResponse {
     pub body: Bytes,
     pub delay: Duration,
     pub archive_members: Option<Vec<PathBuf>>,
+    pub json_fields: Vec<(&'static str, serde_json::Value)>,
 }
 
 impl StubResponse {
@@ -32,7 +33,18 @@ impl StubResponse {
             body: body.into(),
             delay: Duration::ZERO,
             archive_members: None,
+            json_fields: Vec::new(),
         }
+    }
+
+    /// Expect the JSON request body to hold `value` at a JSON pointer.
+    pub fn with_json_field(
+        mut self,
+        pointer: &'static str,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.json_fields.push((pointer, value.into()));
+        self
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
@@ -121,6 +133,13 @@ pub fn spawn_podman_stub(
                                     .map(|entry| entry.unwrap().path().unwrap().into_owned())
                                     .collect();
                                 assert_eq!(&members, expected_members);
+                            } else if !response.json_fields.is_empty() {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let json: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap();
+                                for (pointer, value) in &response.json_fields {
+                                    assert_eq!(json.pointer(pointer), Some(value), "{pointer}");
+                                }
                             }
                             tokio::time::sleep(response.delay).await;
                             Ok::<_, Infallible>(

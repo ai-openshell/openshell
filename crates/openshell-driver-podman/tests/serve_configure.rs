@@ -10,9 +10,13 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
+use openshell_core::extension_protocol::{
+    COMPUTE_PROVIDER_WORKLOAD_IDENTITY, ExtensionFamily, gateway_metadata, has_capability,
+};
 use openshell_core::proto::compute::v1::GetCapabilitiesRequest;
 use openshell_core::proto::compute::v1::compute_driver_client::ComputeDriverClient;
 use openshell_driver_sdk::launch::proto::driver_launch_client::DriverLaunchClient;
@@ -88,8 +92,12 @@ async fn serve() -> Serving {
     let dir = tempfile::tempdir().unwrap();
     let podman = dir.path().join("podman.sock");
     fake_podman(&podman);
-    let socket = dir.path().join("driver.sock");
     let table = format!("socket_path = \"{}\"\n", podman.display());
+    serve_with_table(dir, &table).await
+}
+
+async fn serve_with_table(dir: tempfile::TempDir, table: &str) -> Serving {
+    let socket = dir.path().join("driver.sock");
     let mut child = command(
         &[
             "serve",
@@ -98,7 +106,7 @@ async fn serve() -> Serving {
             "--expected-peer-pid",
             &std::process::id().to_string(),
         ],
-        &table,
+        table,
         dir.path(),
     )
     .spawn()
@@ -127,6 +135,107 @@ fn configure(version: u32) -> ConfigureRequest {
     ConfigureRequest {
         protocol_version: version,
         ..Default::default()
+    }
+}
+
+/// A Podman API that lets `Configure` build the driver and answers the
+/// provider identity probe with `probe_exit`. Returns its request lines.
+fn configurable_podman(path: &Path, probe_exit: &'static str) -> Arc<Mutex<Vec<String>>> {
+    let listener = UnixListener::bind(path).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0_u8; 4096];
+            let read = stream.read(&mut buffer).unwrap_or_default();
+            let request = String::from_utf8_lossy(&buffer[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let (status, body) = if request.contains("/_ping") {
+                ("200 OK", "OK")
+            } else if request.contains("/libpod/info") {
+                ("200 OK", r#"{"host":{"cgroupVersion":"v2"}}"#)
+            } else if request.contains("/libpod/networks/create") {
+                ("201 Created", "{}")
+            } else if request.contains("/libpod/containers/json") {
+                ("200 OK", "[]")
+            } else if request.contains("/libpod/images/pull") {
+                ("200 OK", "{}")
+            } else if request.contains("/libpod/containers/create") {
+                ("201 Created", r#"{"Id":"probe"}"#)
+            } else if request.contains("/wait") {
+                ("200 OK", probe_exit)
+            } else {
+                // The probe container's start and removal.
+                ("204 No Content", "")
+            };
+            log.lock().unwrap().push(request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+        }
+    });
+    requests
+}
+
+#[tokio::test]
+async fn provider_workload_identity_is_advertised_only_when_selected_and_qualified() {
+    const LOOPBACK: &str = "http://127.0.0.1:8080";
+    for (selected, grpc_endpoint, probe_exit, probed, advertised) in [
+        // A managed driver needs the gateway's explicit selection.
+        (None, LOOPBACK, "70", false, false),
+        (Some(false), LOOPBACK, "70", false, false),
+        (Some(true), LOOPBACK, "70", true, true),
+        // The supervisor image does not know the probe.
+        (Some(true), LOOPBACK, "2", true, false),
+        // Workload assertions must not cross plaintext to another host.
+        (Some(true), "http://gateway.test:8080", "70", false, false),
+    ] {
+        let case = format!("{selected:?} {grpc_endpoint} exit {probe_exit}");
+        let dir = tempfile::tempdir().unwrap();
+        let podman = dir.path().join("podman.sock");
+        let requests = configurable_podman(&podman, probe_exit);
+        let table = format!(
+            "socket_path = \"{}\"\n\
+             grpc_endpoint = \"{grpc_endpoint}\"\n\
+             provider_spiffe_workload_api_socket = \"/run/spire/agent.sock\"\n",
+            podman.display(),
+        );
+        let serving = serve_with_table(dir, &table).await;
+        let mut request = configure(PROTOCOL_VERSION);
+        request.verified_provider_workload_identity = selected;
+        DriverLaunchClient::new(serving.channel.clone())
+            .configure(request)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: Configure failed: {error}"));
+        let capabilities = ComputeDriverClient::new(serving.channel.clone())
+            .get_capabilities(GetCapabilitiesRequest {
+                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .extension
+            .unwrap()
+            .supported_capabilities;
+        assert_eq!(
+            has_capability(&capabilities, COMPUTE_PROVIDER_WORKLOAD_IDENTITY),
+            advertised,
+            "{case}"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .any(|request| request.contains("/libpod/containers/create")),
+            probed,
+            "{case}: {requests:?}"
+        );
     }
 }
 

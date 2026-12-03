@@ -283,6 +283,9 @@ async fn main() -> Result<()> {
             enable_bind_mounts: args.enable_bind_mounts,
         },
         None,
+        // No gateway configures a standalone driver, so its Workload API
+        // socket setting selects verified provider workload identity.
+        true,
     )
     .await
     .into_diagnostic()?;
