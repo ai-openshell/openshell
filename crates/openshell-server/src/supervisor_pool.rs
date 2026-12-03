@@ -657,7 +657,10 @@ async fn app_endpoint_authority_from(
         && report.member_id == owner.member_id
         && report.process_id == owner.process_id
         && report.auth_epoch == owner.auth_epoch
-        && report.ready
+        // Readiness tracks the gateway control session. A previously accepted
+        // attachment still serves while that session reconnects; only new
+        // admission needs a currently accepted control session.
+        && (!require_live_member || report.ready)
         && report.phase == SandboxInstancePhase::Supervising as i32)
 }
 
@@ -5963,6 +5966,38 @@ mod tests {
                 .await
                 .unwrap()
         );
+        fixture
+            .write_report(ReportPayload {
+                ready: false,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an existing attachment survives control-session reconnection"
+        );
+        assert!(
+            !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "new admission still needs an accepted control session"
+        );
+        fixture
+            .write_report(ReportPayload {
+                phase: SandboxInstancePhase::Stopping as i32,
+                ready: false,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an explicit stop still withdraws the attachment"
+        );
+        fixture.write_report(report.clone()).await;
         endpoint.host = "10.0.0.2".into();
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
