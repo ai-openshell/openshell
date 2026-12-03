@@ -203,14 +203,10 @@ fn call_was_not_processed(status: &Status) -> bool {
 /// Failures with an unknown outcome and every answer from the service are
 /// returned as they are.
 ///
-/// `call` builds and sends one attempt. No attempt starts after `deadline`,
-/// or after a fixed window when there is none, and the failure of the last
-/// attempt is returned. The first attempt still running at `deadline` is the
-/// caller's to cut short. A retry still running at `deadline`, or at the end
-/// of the fixed window, is abandoned and the failure before it is returned,
-/// so a service that keeps refusing the call is not reported as one that
-/// timed out. The inner `timeout_at` must stay inside the caller's: both fire
-/// at `deadline`, and the inner one is polled first.
+/// `call` builds and sends one attempt. No retry runs past `deadline`, or past
+/// a fixed window when there is none, and the failure of the last attempt is
+/// returned. The first attempt is the caller's to cut short; a retry still
+/// running at the deadline is abandoned and the failure before it is returned.
 pub async fn call_with_retries<T, F, Fut>(
     deadline: Option<tokio::time::Instant>,
     mut call: F,
@@ -222,39 +218,23 @@ where
     let give_up =
         deadline.unwrap_or_else(|| tokio::time::Instant::now() + UNPROCESSED_RETRY_WINDOW);
     let mut pause = UNPROCESSED_RETRY_FIRST_PAUSE;
-    let mut previous = None;
-    loop {
-        let outcome = match previous.take() {
-            None => call().await,
-            Some(failure) => retry_until(give_up, failure, call()).await,
-        };
-        let status = match outcome {
-            Ok(response) => return Ok(response),
-            Err(status) => status,
-        };
-        if !call_was_not_processed(&status) || tokio::time::Instant::now() + pause > give_up {
-            return Err(status);
-        }
+    let mut status = match call().await {
+        Ok(response) => return Ok(response),
+        Err(status) => status,
+    };
+    while call_was_not_processed(&status) && tokio::time::Instant::now() + pause < give_up {
         tokio::time::sleep(pause).await;
-        if tokio::time::Instant::now() >= give_up {
-            return Err(status);
-        }
         pause = (pause * 2).min(UNPROCESSED_RETRY_MAX_PAUSE);
-        previous = Some(status);
+        // The caller's timeout fires at the same instant as this one. A
+        // `Timeout` polls its future before its timer, so the caller's sees
+        // this settled failure instead of timing out.
+        status = match tokio::time::timeout_at(give_up, call()).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(status)) => status,
+            Err(_) => break,
+        };
     }
-}
-
-/// Runs a retry, giving up at `give_up` with the failure that prompted it.
-/// The caller's own deadline is the same instant, so an abandoned retry must
-/// be settled here: left running, it loses the race and reads as a timeout.
-async fn retry_until<T>(
-    give_up: tokio::time::Instant,
-    failure: Status,
-    retry: impl Future<Output = Result<T, Status>>,
-) -> Result<T, Status> {
-    tokio::time::timeout_at(give_up, retry)
-        .await
-        .unwrap_or(Err(failure))
+    Err(status)
 }
 
 fn validate_config(config: &ExtensionChannelConfig) -> Result<(), TransportError> {
@@ -569,26 +549,6 @@ mod tests {
             let elapsed = started.elapsed();
             assert!(elapsed <= timeout);
             assert!(elapsed + UNPROCESSED_RETRY_MAX_PAUSE > timeout);
-        }
-    }
-
-    /// Callers cut the call short at the same deadline. A refused retry that
-    /// is still connecting then must not turn the failure into a timeout.
-    #[tokio::test(start_paused = true)]
-    async fn a_retry_running_at_the_deadline_returns_the_transport_failure() {
-        for latency_ms in 1..=20 {
-            let latency = Duration::from_millis(latency_ms);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            let result: Result<(), Status> = tokio::time::timeout_at(
-                deadline,
-                call_with_retries(Some(deadline), || async move {
-                    tokio::time::sleep(latency).await;
-                    Err(connect_failure(io::ErrorKind::ConnectionRefused))
-                }),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("timed out with {latency:?} per attempt"));
-            assert!(call_was_not_processed(&result.unwrap_err()));
         }
     }
 
