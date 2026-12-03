@@ -188,6 +188,18 @@ let
       bases = dockerBases ++ podmanBases;
       setup.playbooks = [ "ansible/playbooks/cdi.yaml" ];
     };
+    # A gateway that pushes configuration to supervisors
+    # (`config_delivery_mode = "push"`), for the conformance family.
+    config-push = {
+      bases = dockerBases;
+      setup.playbooks = [ "ansible/playbooks/config-push.yaml" ];
+    };
+    # Caller driver config with volume and bind mounts, for the driver-config
+    # suite.
+    driver-config = {
+      bases = dockerBases ++ podmanBases;
+      setup.playbooks = [ "ansible/playbooks/driver-config.yaml" ];
+    };
     # An OTLP collector for the gateway and the agent trace relay, for the
     # otlp-relay suite. Its endpoint names Podman's host alias.
     otlp = {
