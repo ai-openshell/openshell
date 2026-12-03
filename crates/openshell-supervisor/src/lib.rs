@@ -1249,6 +1249,7 @@ pub async fn run_sandbox_instance(
         origin: loaded_policy_origin,
         agent_proposals_enabled: initial_agent_proposals_enabled,
         extension_authentication_enabled: initial_extension_authentication_enabled,
+        child_sandboxes_enabled: initial_child_sandboxes_enabled,
         captured_provider_environment,
     } = load_policy_with_gateway(
         sandbox_id.clone(),
@@ -1531,6 +1532,11 @@ pub async fn run_sandbox_instance(
         let ready = confirm.await?;
         (ready, start_networking.await?)
     };
+    // The startup configuration already says whether the gateway has child
+    // sandboxes on, so the door follows it before the workload's first request.
+    networking
+        .policy_local_ctx
+        .set_child_sandboxes_enabled(initial_child_sandboxes_enabled);
     let mut networking = Some(networking);
     if takeover_attach {
         info!(
@@ -2928,6 +2934,8 @@ struct LoadedPolicy {
     origin: LoadedPolicyOrigin,
     agent_proposals_enabled: bool,
     extension_authentication_enabled: bool,
+    /// Whether the gateway has child sandboxes on. False without a gateway.
+    child_sandboxes_enabled: bool,
     captured_provider_environment: Option<CapturedProviderEnvironment>,
 }
 
@@ -3037,6 +3045,7 @@ async fn load_policy_with_gateway(
             origin: LoadedPolicyOrigin::LocalOverride,
             agent_proposals_enabled: false,
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             captured_provider_environment: None,
         });
     }
@@ -3411,6 +3420,7 @@ async fn load_policy_with_gateway(
                 },
                 agent_proposals_enabled: agent_proposals_enabled_from_settings(&snapshot.settings),
                 extension_authentication_enabled: snapshot.extension_authentication_enabled,
+                child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
                 captured_provider_environment: Some(CapturedProviderEnvironment::new(
                     captured_provider_credentials,
                     &provider,
@@ -5407,6 +5417,7 @@ network_policies:
             workspace: String::new(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             configuration_admitted: true,
             configuration_error: String::new(),
             configuration_instance_id: String::new(),

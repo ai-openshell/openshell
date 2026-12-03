@@ -2083,6 +2083,8 @@ pub struct SettingsPollResult {
     pub policy_validation_failure_mode: crate::PolicyValidationFailureMode,
     /// Whether the gateway can mint authenticated extension credentials.
     pub extension_authentication_enabled: bool,
+    /// Whether the gateway has child sandboxes on.
+    pub child_sandboxes_enabled: bool,
 }
 
 fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> SettingsPollResult {
@@ -2109,6 +2111,7 @@ fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> Settin
             .parse()
             .unwrap_or_default(),
         extension_authentication_enabled: inner.extension_authentication_enabled,
+        child_sandboxes_enabled: inner.child_sandboxes_enabled,
     }
 }
 
@@ -2130,6 +2133,7 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
             workspace: snapshot.workspace,
             policy_validation_failure_mode: snapshot.policy_validation_failure_mode,
             extension_authentication_enabled: snapshot.extension_authentication_enabled,
+            child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
             configuration_admitted: snapshot.configuration_admitted,
             provider_attachment_epoch: snapshot.provider_attachment_epoch,
             configuration_instance_id: snapshot.configuration_instance_id,
