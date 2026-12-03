@@ -122,6 +122,55 @@ fn draw_sandbox_screen(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             &app.theme,
         );
     }
+    if let Some(request) = &app.sandbox_delete_confirmation {
+        draw_sandbox_delete_confirmation(frame, request, frame.area(), &app.theme);
+    }
+}
+
+fn draw_sandbox_delete_confirmation(
+    frame: &mut Frame<'_>,
+    request: &openshell_core::proto::DeleteSandboxRequest,
+    area: Rect,
+    theme: &Theme,
+) {
+    let width = area.width.min(76);
+    let content_width = usize::from(width.saturating_sub(4).max(1));
+    let workspace = crate::sandbox_delete_workspace(request);
+    let sandbox_id = request
+        .expected_sandbox_id
+        .as_deref()
+        .expect("sandbox delete confirmation always has an ID");
+    let mut lines: Vec<Line<'_>> = [
+        (
+            format!("Delete sandbox '{}'?", request.name),
+            theme.status_err,
+        ),
+        (format!("Workspace: {workspace}"), theme.text),
+        (format!("Sandbox ID: {sandbox_id}"), theme.text),
+    ]
+    .into_iter()
+    .flat_map(|(text, style)| {
+        sandbox_draft::wrap_value(&text, content_width)
+            .into_iter()
+            .map(move |row| Line::from(Span::styled(row, style)))
+    })
+    .collect();
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled("[y]", theme.key_hint),
+        Span::styled(" Confirm  ", theme.text),
+        Span::styled("[Esc]", theme.key_hint),
+        Span::styled(" Cancel", theme.text),
+    ]));
+
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let popup = centered_rect(width, height.min(area.height), area);
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(" Confirm sandbox deletion ")
+        .border_style(theme.border_focused)
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +724,7 @@ pub fn centered_popup(percent_x: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use openshell_core::auth::EdgeAuthInterceptor;
     use openshell_core::proto::open_shell_client::OpenShellClient;
     use ratatui::Terminal;
@@ -788,15 +838,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_delete_confirmation_is_visible_in_standard_terminal() {
+    async fn sandbox_delete_confirmation_retains_identity_across_refresh() {
         let mut app = test_app();
         app.screen = Screen::Sandbox;
         app.focus = Focus::SandboxPolicy;
-        app.sandbox_names = vec!["test-sandbox".to_string()];
-        app.sandbox_count = 1;
-        app.confirm_delete = true;
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        app.all_workspaces = true;
+        app.sandbox_names = vec!["neighbor".into(), "test-sandbox".into()];
+        app.sandbox_workspaces = vec!["default".into(), "staging".into()];
+        app.sandbox_ids = vec!["neighbor-id".into(), "original-id".into()];
+        app.sandbox_count = 2;
+        app.sandbox_selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
 
+        // A background refresh drops the original row and clamps the cursor.
+        app.sandbox_names.truncate(1);
+        app.sandbox_workspaces.truncate(1);
+        app.sandbox_ids.truncate(1);
+        app.sandbox_count = 1;
+        app.sandbox_selected = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
 
         let text: String = terminal
@@ -810,5 +870,19 @@ mod tests {
             text.contains("Delete sandbox 'test-sandbox'?"),
             "sandbox screen was: {text:?}"
         );
+        assert!(text.contains("Workspace: staging"));
+        assert!(text.contains("Sandbox ID: original-id"));
+
+        // A later refresh shows a different sandbox with the original name.
+        app.sandbox_names[0] = "test-sandbox".into();
+        app.sandbox_workspaces[0] = "staging".into();
+        app.sandbox_ids[0] = "replacement-id".into();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let request = app.pending_sandbox_delete.take().unwrap();
+        assert_eq!(request.name, "test-sandbox");
+        assert_eq!(crate::sandbox_delete_workspace(&request), "staging");
+        assert_eq!(request.expected_sandbox_id.as_deref(), Some("original-id"));
+        assert!(request.allow_missing);
     }
 }

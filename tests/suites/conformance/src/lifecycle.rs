@@ -9,7 +9,8 @@
 
 use std::time::Duration;
 
-use testkit::sdk::{SandboxDeleteOptions, SandboxPhase, SandboxRestartPolicy};
+use testkit::sdk::raw::proto::{DeleteSandboxRequest, workspace_selector};
+use testkit::sdk::{SandboxPhase, SandboxRestartPolicy, SdkError};
 use testkit::{Context, GrpcCode, Poll, ResultExt as _, Sandbox, poll_until, with_deadline};
 
 /// A long-running sandbox becomes ready, runs a command with exec, and is gone
@@ -48,22 +49,30 @@ async fn conditional_delete_preserves_same_name_replacement(cx: &mut Context) ->
         .await?;
     testkit::ensure!(replacement.id() != original.id(), "sandbox IDs were reused");
 
+    let mut grpc = cx
+        .cli_handle()
+        .gateway()
+        .connect()
+        .await?
+        .raw_grpc_fresh()
+        .await?;
+    let workspace = cx.client().workspace_name();
+
     for allow_missing in [false, true] {
-        let error = cx
-            .client()
-            .delete_sandbox(
-                original.name(),
-                SandboxDeleteOptions {
-                    allow_missing,
-                    expected_sandbox_id: Some(original.id().to_owned()),
-                },
-            )
+        let status = grpc
+            .delete_sandbox(DeleteSandboxRequest {
+                name: original.name().to_owned(),
+                request_id: String::new(),
+                workspace_scope: Some(workspace_selector(workspace)),
+                allow_missing,
+                expected_sandbox_id: Some(original.id().to_owned()),
+            })
             .await
             .expect_err("conditional delete of the original ID must fail");
+        let code = status.code();
+        let error = SdkError::from_status(status);
         testkit::ensure!(
-            error
-                .grpc_status()
-                .is_some_and(|status| status.code() == GrpcCode::Aborted)
+            code == GrpcCode::Aborted
                 && error.error_details().is_some_and(|details| details
                     .error_info()
                     .is_some_and(|info| info.reason == "SANDBOX_IDENTITY_MISMATCH")),
@@ -75,18 +84,18 @@ async fn conditional_delete_preserves_same_name_replacement(cx: &mut Context) ->
         "conditional deletion removed the replacement"
     );
 
-    let result = cx
-        .client()
-        .delete_sandbox(
-            replacement.name(),
-            SandboxDeleteOptions {
-                allow_missing: false,
-                expected_sandbox_id: Some(replacement.id().to_owned()),
-            },
-        )
-        .await?;
+    let result = grpc
+        .delete_sandbox(DeleteSandboxRequest {
+            name: replacement.name().to_owned(),
+            request_id: String::new(),
+            workspace_scope: Some(workspace_selector(workspace)),
+            allow_missing: false,
+            expected_sandbox_id: Some(replacement.id().to_owned()),
+        })
+        .await?
+        .into_inner();
     testkit::ensure!(
-        result.sandbox_id.as_deref() == Some(replacement.id()),
+        result.sandbox_id == replacement.id(),
         "conditional deletion did not return the replacement ID"
     );
     replacement.wait_absent(Duration::from_mins(2)).await

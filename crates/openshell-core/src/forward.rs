@@ -494,14 +494,23 @@ pub fn find_forward_by_port(port: u16) -> Result<Option<(String, String)>> {
         .map(|forward| (forward.workspace, forward.sandbox_name)))
 }
 
-/// Stop a background port forward.
-pub fn stop_forward(workspace: &str, name: &str, port: u16) -> Result<bool> {
+/// Stop a background port forward, optionally requiring a specific sandbox ID.
+pub fn stop_forward(
+    workspace: &str,
+    name: &str,
+    port: u16,
+    expected_sandbox_id: Option<&str>,
+) -> Result<bool> {
     let pid_path = forward_pid_path(workspace, name, port)?;
     let Some(record) = read_forward_pid(workspace, name, port) else {
         return Ok(false);
     };
     let pid = record.pid;
-    let Some(_) = expected_sandbox_id_from_record(&record) else {
+    let owner_sandbox_id = expected_sandbox_id_from_record(&record);
+    if expected_sandbox_id.is_some_and(|expected| owner_sandbox_id != Some(expected)) {
+        return Ok(false);
+    }
+    let Some(owner_sandbox_id) = owner_sandbox_id else {
         // Legacy PID records do not prove process ownership.
         let _ = std::fs::remove_file(&pid_path);
         return Ok(false);
@@ -513,7 +522,7 @@ pub fn stop_forward(workspace: &str, name: &str, port: u16) -> Result<bool> {
             port,
             Some(workspace),
             Some(name),
-            expected_sandbox_id_from_record(&record),
+            Some(owner_sandbox_id),
         ) {
             let _ = std::fs::remove_file(&pid_path);
             return Ok(false);
@@ -531,8 +540,12 @@ pub fn stop_forward(workspace: &str, name: &str, port: u16) -> Result<bool> {
     Ok(true)
 }
 
-/// Stop all forwards for a workspace-scoped sandbox name.
-pub fn stop_forwards_for_sandbox(workspace: &str, name: &str) -> Result<Vec<u16>> {
+/// Stop forwards for a workspace-scoped sandbox name, optionally only for a specific ID.
+pub fn stop_forwards_for_sandbox(
+    workspace: &str,
+    name: &str,
+    expected_sandbox_id: Option<&str>,
+) -> Result<Vec<u16>> {
     safe_path_component(workspace, "workspace")?;
     safe_path_component(name, "sandbox")?;
     let Ok(dir) = forward_pid_dir().map(|path| path.join(workspace)) else {
@@ -551,7 +564,7 @@ pub fn stop_forwards_for_sandbox(workspace: &str, name: &str) -> Result<Vec<u16>
         if let Some(rest) = file_name.strip_prefix(&prefix)
             && let Some(port_str) = rest.strip_suffix(".pid")
             && let Ok(port) = port_str.parse::<u16>()
-            && stop_forward(workspace, name, port)?
+            && stop_forward(workspace, name, port, expected_sandbox_id)?
         {
             stopped.push(port);
         }
@@ -2031,7 +2044,7 @@ mod tests {
                 std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
                 std::fs::write(&pid_path, "12345").unwrap();
 
-                assert!(!stop_forward("default", "sbx-1", 80).unwrap());
+                assert!(!stop_forward("default", "sbx-1", 80, None).unwrap());
                 assert!(!pid_path.exists());
             });
     }

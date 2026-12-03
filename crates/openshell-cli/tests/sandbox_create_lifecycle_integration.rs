@@ -1712,6 +1712,54 @@ async fn sandbox_delete_by_id_deletes_the_named_sandbox_with_that_id() {
 }
 
 #[tokio::test]
+async fn sandbox_delete_preserves_replacement_forward_after_success() {
+    use openshell_core::forward::{read_forward_pid, write_forward_pid};
+
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let config_dir = helpers::tempdir().unwrap();
+    Environment::new()
+        .set("XDG_CONFIG_HOME", config_dir.path())
+        .run_async(async {
+            // A completed receipt can refer to the original sandbox even
+            // after a replacement has opened a forward under the same name.
+            for (port, id) in [(31001, "original"), (31002, "replacement"), (31003, "")] {
+                write_forward_pid(
+                    "default",
+                    "reused",
+                    port,
+                    std::process::id(),
+                    id,
+                    "127.0.0.1",
+                )
+                .unwrap();
+            }
+
+            run::sandbox_delete(
+                &server.endpoint,
+                &["reused".to_string()],
+                false,
+                Some("original"),
+                "default",
+                &tls,
+                "openshell",
+            )
+            .await
+            .expect("the original sandbox deletion completed");
+
+            assert!(read_forward_pid("default", "reused", 31001).is_none());
+            assert_eq!(
+                read_forward_pid("default", "reused", 31002)
+                    .and_then(|record| record.sandbox_id)
+                    .as_deref(),
+                Some("replacement")
+            );
+            assert!(read_forward_pid("default", "reused", 31003).is_some());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sandbox_delete_by_id_treats_missing_or_replaced_as_deleted() {
     let server = run_server().await;
     let tls = test_tls(&server);
@@ -3612,8 +3660,13 @@ async fn sandbox_forward_background_tracks_owned_child_when_pid_discovery_fails(
                     .expect("owned background forward should write a PID file");
 
             assert!(
-                openshell_core::forward::stop_forward("default", "owned-forward", forward_port)
-                    .expect("tracked fake forward should stop"),
+                openshell_core::forward::stop_forward(
+                    "default",
+                    "owned-forward",
+                    forward_port,
+                    None
+                )
+                .expect("tracked fake forward should stop"),
                 "tracked fake forward should be recognized as alive and stopped",
             );
             assert!(

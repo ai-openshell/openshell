@@ -350,7 +350,8 @@ async fn profile_scope(
 }
 
 macro_rules! mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr
+        $(, replay_method = $replay_method:literal)? $(, validate_intercepted = $validate:expr)?) => {
         impl Mutation for $req {
             type Output = $resp;
             const METHOD: &'static str = $method;
@@ -359,6 +360,11 @@ macro_rules! mutation {
             fn request_id(&self) -> &str {
                 &self.request_id
             }
+            $(
+                fn validate_intercepted(&self, effective: &Self) -> Result<(), Status> {
+                    ($validate)(self, effective)
+                }
+            )?
             async fn authorize(
                 &self,
                 state: &ServerState,
@@ -405,7 +411,8 @@ macro_rules! scoped_mutation {
 }
 
 macro_rules! sandbox_scoped_mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr
+        $(, replay_method = $replay_method:literal)? $(, validate_intercepted = $validate:expr)?) => {
         mutation!(
             $req,
             $resp,
@@ -423,6 +430,7 @@ macro_rules! sandbox_scoped_mutation {
             $capture,
             $restore
             $(, replay_method = $replay_method)?
+            $(, validate_intercepted = $validate)?
         );
     };
 }
@@ -587,6 +595,17 @@ sandbox_scoped_mutation!(
             sandbox_id: id,
             outcome,
         })
+    },
+    validate_intercepted = |original: &DeleteSandboxRequest, effective: &DeleteSandboxRequest| {
+        if original.expected_sandbox_id.is_some()
+            && original.expected_sandbox_id != effective.expected_sandbox_id
+        {
+            return Err(openshell_core::rpc_error::invalid_argument(
+                "expected_sandbox_id",
+                "interceptors must preserve the caller-supplied expected_sandbox_id",
+            ));
+        }
+        Ok(())
     }
 );
 

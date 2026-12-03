@@ -390,7 +390,7 @@ delete by name.
 |---|---|
 | CLI | `openshell sandbox delete --id ID`, or `openshell sandbox delete NAME --expected-id ID`. Cleanup after `sandbox create --no-keep` supplies the created sandbox's ID automatically. |
 | TUI | Deleting a sandbox supplies the selected row's ID automatically. |
-| Rust | `client.delete_sandbox(name, SandboxDeleteOptions { expected_sandbox_id: Some(id), ..SandboxDeleteOptions::default() }).await?` |
+| Rust | Use the [raw gRPC client](/sdk/rust) from `client.raw_grpc_fresh().await?`. Call `grpc.delete_sandbox(request).await?` with an `openshell_sdk::raw::proto::DeleteSandboxRequest` that sets `name`, `workspace_scope`, and `expected_sandbox_id: Some(id)`. The curated `delete_sandbox` method remains name-only. |
 
 ### SDK migration for deletion
 

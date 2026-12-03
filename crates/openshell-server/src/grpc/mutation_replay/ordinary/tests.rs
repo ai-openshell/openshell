@@ -441,6 +441,93 @@ async fn conditional_sandbox_delete_replays_original_receipt_without_touching_re
 }
 
 #[tokio::test]
+async fn intercepted_sandbox_delete_preserves_caller_condition() {
+    use bytes::{BufMut, BytesMut};
+    use http_body_util::{BodyExt, Full};
+    use openshell_core::proto::open_shell_server::OpenShellServer;
+    use tower::ServiceExt;
+
+    let (_directory, state) = protected_state().await;
+    let service = OpenShellServer::new(crate::grpc::OpenShellService::new(state.clone()));
+
+    for (name, request_id) in [
+        ("conditional-unkeyed", String::new()),
+        ("conditional-keyed", id()),
+    ] {
+        let sandbox = Sandbox {
+            metadata: Some(meta(name)),
+            status: Some(SandboxStatus {
+                phase: SandboxPhase::Ready.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.store.put_message(&sandbox).await.unwrap();
+        let original = DeleteSandboxRequest {
+            name: name.into(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            expected_sandbox_id: Some(sandbox.object_id().into()),
+            request_id,
+            allow_missing: false,
+        };
+        let dispatch = |expected_sandbox_id| {
+            let effective = DeleteSandboxRequest {
+                expected_sandbox_id,
+                allow_missing: true,
+                ..original.clone()
+            };
+            let mut frame = BytesMut::with_capacity(5 + effective.encoded_len());
+            frame.put_u8(0);
+            frame.put_u32(u32::try_from(effective.encoded_len()).unwrap());
+            effective.encode(&mut frame).unwrap();
+            let principal = authed_request(())
+                .extensions()
+                .get::<Principal>()
+                .unwrap()
+                .clone();
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/openshell.v1.OpenShell/DeleteSandbox")
+                .header("content-type", "application/grpc")
+                .extension(principal)
+                .extension(OriginalMutation(original.encode_to_vec()))
+                .body(tonic::body::Body::new(Full::new(frame.freeze())))
+                .unwrap();
+            service.clone().oneshot(request)
+        };
+
+        for condition in [None, Some("different-sandbox".into())] {
+            let response = dispatch(condition).await.unwrap();
+            let status = Status::from_header_map(response.headers()).unwrap();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(status.message().contains("expected_sandbox_id"));
+            let current = state
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.status.unwrap().phase(), SandboxPhase::Ready);
+        }
+
+        let response = dispatch(original.expected_sandbox_id.clone())
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap();
+        assert_eq!(body.trailers().unwrap().get("grpc-status").unwrap(), "0");
+        let deleted = DeleteSandboxResponse::decode(&body.to_bytes()[5..]).unwrap();
+        assert_eq!(deleted.sandbox_id, sandbox.object_id());
+
+        if !original.request_id.is_empty() {
+            let response = dispatch(None).await.unwrap();
+            let status = Status::from_header_map(response.headers()).unwrap();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(status.message().contains("expected_sandbox_id"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn keyed_fingerprints_fail_closed_on_missing_or_rotated_keys() {
     let missing = test_server_state().await;
     let req = DeleteSandboxRequest {

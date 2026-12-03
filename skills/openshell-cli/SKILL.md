@@ -565,9 +565,10 @@ openshell sandbox delete --id <sandbox-id>               # Requires conditional-
 `deletion accepted` means cleanup is still pending. Inspect the sandbox until
 it disappears before assuming completion. An already-absent sandbox succeeds;
 missing workspaces and authorization failures remain errors. Do not blindly
-retry by name if another process might have recreated that name; use
-`openshell sandbox delete --id <id>` (the `Id` from `openshell sandbox get`) so
-a same-name replacement is never removed.
+retry by name if another process might have recreated that name. On a gateway
+that supports conditional deletion, use `openshell sandbox delete --id <id>`
+with the `Id` from `openshell sandbox get` to leave a same-name replacement
+untouched. Older gateways ignore the condition and delete by name.
 
 ### Stop and start sandboxes
 

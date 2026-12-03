@@ -4573,8 +4573,8 @@ enum SandboxDeleteEntry {
 
 /// Delete one named sandbox and report the outcome on the terminal.
 ///
-/// With `expected_sandbox_id`, the gateway deletes only that sandbox, and port
-/// forwards for the name are stopped only after it confirms the identity.
+/// Conditional deletion stops only forwards owned by the expected sandbox ID,
+/// after the gateway accepts the deletion or reports the sandbox already gone.
 async fn delete_sandbox_entry(
     client: &mut GrpcClient,
     workspace: &str,
@@ -4583,7 +4583,7 @@ async fn delete_sandbox_entry(
     expected_sandbox_id: Option<&str>,
 ) -> SandboxDeleteEntry {
     let stop_forwards = || {
-        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, expected_sandbox_id) {
             for port in stopped {
                 eprintln!(
                     "{} Stopped forward of port {port} for sandbox {name}",
@@ -4780,7 +4780,7 @@ pub async fn sandbox_stop(
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
-    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, None) {
         for port in stopped {
             eprintln!(
                 "{} Stopped forward of port {port} for sandbox {name}",
@@ -4863,7 +4863,7 @@ pub async fn sandbox_suspend(
         .sandbox
         .ok_or_else(|| miette!("gateway returned no sandbox after suspend"))?;
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Suspended).await?;
-    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, None) {
         for port in stopped {
             eprintln!(
                 "{} Stopped forward of port {port} for sandbox {name}",

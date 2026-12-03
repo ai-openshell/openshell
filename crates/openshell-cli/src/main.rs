@@ -3080,7 +3080,7 @@ async fn run_async() -> Result<()> {
                         }
                     }
                 };
-                if run::stop_forward(&workspace, &name, port)? {
+                if run::stop_forward(&workspace, &name, port, None)? {
                     eprintln!(
                         "{} Stopped forward of port {port} for sandbox {name}",
                         "✓".green().bold(),

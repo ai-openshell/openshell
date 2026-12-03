@@ -42,11 +42,7 @@ fn note_lines(app: &App, width: u16) -> Vec<String> {
 /// Return the rows needed to render every metadata line without clipping.
 pub(super) fn required_height(app: &App, width: u16) -> u16 {
     let policy_rows = u16::from(app.sandbox_policy_is_global);
-    let action_rows = if app.confirm_delete {
-        2 // spacer plus confirmation
-    } else {
-        u16::from(pending_draft_count(app) > 0)
-    };
+    let action_rows = u16::from(pending_draft_count(app) > 0);
 
     BASE_CONTENT_ROWS
         + policy_rows
@@ -193,9 +189,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ]));
     }
 
-    // Show pending network rules prompt — but not when delete confirmation is
-    // active, since it would push the confirmation off the bottom of the pane.
-    if pending_count > 0 && !app.confirm_delete {
+    if pending_count > 0 {
         lines.push(Line::from(vec![
             Span::styled("  ", t.text),
             Span::styled(
@@ -208,22 +202,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(" — press ", t.muted),
             Span::styled("[r]", t.key_hint),
             Span::styled(" to review", t.muted),
-        ]));
-    }
-
-    // Delete confirmation in title area (same pattern as provider delete).
-    // Takes priority over the pending-policy prompt so it isn't pushed off-screen.
-    if app.confirm_delete {
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("  ", t.text),
-            Span::styled("Delete sandbox '", t.status_err),
-            Span::styled(name, t.status_err),
-            Span::styled("'? ", t.status_err),
-            Span::styled("[y]", t.key_hint),
-            Span::styled(" Confirm  ", t.text),
-            Span::styled("[Esc]", t.key_hint),
-            Span::styled(" Cancel", t.text),
         ]));
     }
 

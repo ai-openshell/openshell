@@ -308,10 +308,16 @@ fn draw_detail_popup(frame: &mut Frame<'_>, data: &MyData, area: Rect, theme: &T
 Always show a y/n confirm dialog before delete, stop, or other irreversible operations.
 
 ```
-Delete sandbox 'my-sandbox'? [y] Confirm  [Esc] Cancel
+Delete sandbox 'my-sandbox'?
+Workspace: team-a
+Sandbox ID: my-sandbox-id
+
+[y] Confirm  [Esc] Cancel
 ```
 
-The `confirm_delete` flag in `App` gates destructive key handling — while true, only `y`, `n`, and `Esc` are processed.
+Pressing `d` captures the sandbox name, workspace, and ID shown in the dialog.
+Background refreshes do not change what `y` confirms. Press `n` or `Esc` to
+cancel. The TUI refuses to open confirmation when the sandbox ID is missing.
 
 ### CLI parity
 
@@ -320,7 +326,7 @@ TUI actions should parallel `openshell` CLI commands so users have familiar ment
 | CLI Command | TUI Equivalent |
 | --- | --- |
 | `openshell sandbox list` | Sandbox table on Dashboard |
-| `openshell sandbox delete --id <id>` | `[d]` on sandbox detail, then `[y]` to confirm. With a gateway that supports conditional deletion, the request carries the selected row's sandbox ID so a stale list cannot delete a same-name replacement; older gateways ignore this condition. |
+| `openshell sandbox delete --id <id>` | `[d]` on sandbox detail, then `[y]` to confirm. A gateway that supports conditional deletion refuses to delete a same-name replacement; older gateways ignore the ID condition. |
 | `openshell sandbox create` | `[c]` on sandbox panel to open create form |
 | `openshell sandbox connect` | `[s]` on sandbox policy view to launch SSH shell |
 | `openshell logs <name>` | `[l]` on sandbox detail to open log viewer |
@@ -488,6 +494,7 @@ use openshell_core::proto::{
       name: sandbox_name,
       workspace_scope: Some(workspace_selector(workspace)),
       allow_missing: true,
+      expected_sandbox_id: Some(sandbox_id),
       ..Default::default()
   };
   ```
