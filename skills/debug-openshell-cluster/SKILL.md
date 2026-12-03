@@ -1944,6 +1944,11 @@ compute driver once per challenge/report exchange, with fresh resolution for the
 next challenge. Acceptance still checks durable ownership and shared member
 readiness; ambiguous shared ownership must not publish an address.
 
+`Configuration gateway connection failed; retrying` means the supervisor retains
+its configuration receiver while reconnecting, with each attempt bounded to ten
+seconds and backoff capped at four seconds. `Configuration task stopped` includes
+the terminal error; inspect it when a running workload stops applying updates.
+
 For discovery troubleshooting, request `GetServiceRouteSnapshot` for an explicit
 active workspace using an identity with `sandbox:read` and workspace user access.
 Both discovery RPCs return `FAILED_PRECONDITION` when
