@@ -193,6 +193,12 @@ replica, independent of which replica runs the compute driver's watch:
   owners, and only records of terms older than the listed owner, or of
   instances without one, are removed.
 
+  Cached launch material remains available across host-stream reconnects while
+  its generation is desired. A reconnect can acknowledge all cached assignments
+  immediately, without waiting for material-loading batches. Retaining material
+  grants no authority: snapshots and observations still require the current
+  owning process and term. Withdrawals and generation changes remove it.
+
 Owner records of withdrawn instances are removed once their generation ended,
 or two minutes after the withdrawal, after their owner was told to stop them.
 Pool members still authenticate with the one shared supervisor token, so a
