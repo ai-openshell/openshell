@@ -678,3 +678,95 @@ async fn bootstrap_extraction_limit_spans_layers_and_cleans_failed_build() {
     );
     fs::set_permissions(rootfs.join("readonly"), fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[tokio::test]
+async fn prepared_restart_keeps_the_pinned_image_after_its_tag_moves() {
+    let original = manifest("original");
+    let original_digest = sha256(&original);
+    let moved = manifest("moved");
+    let moved_digest = sha256(&moved);
+    let registry = Registry::start(
+        moved_digest.clone(),
+        HashMap::from([
+            ("latest".to_string(), moved.clone()),
+            (moved_digest.clone(), moved),
+            (original_digest.clone(), original),
+        ]),
+        None,
+        false,
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let driver = driver(root.path());
+    let client = client();
+
+    let identity = prepared_image_cache_identity(&original_digest, &driver.config);
+    let path = image_cache_rootfs_image(root.path(), &identity);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"prepared disk").unwrap();
+
+    let state_dir = root.path().join("sandbox");
+    fs::create_dir_all(&state_dir).unwrap();
+    let tag = registry.reference(None);
+    let pinned = format!("{tag}@{original_digest}");
+    write_sandbox_image_metadata(&state_dir, &tag, &identity, Some(&pinned))
+        .await
+        .unwrap();
+
+    let resolve_ref = restart_image_ref(&state_dir, &tag).await.unwrap();
+    assert_eq!(resolve_ref, pinned);
+    let prepared = driver
+        .ensure_prepared_registry_image_disk(
+            "test",
+            &resolve_ref,
+            Path::new("unused"),
+            &client,
+            &RegistryAuth::Anonymous,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.image_identity, identity);
+    assert_eq!(prepared.disk_path, path);
+    assert_eq!(prepared.pinned_image_ref.as_deref(), Some(pinned.as_str()));
+    assert!(
+        registry.requests().is_empty(),
+        "a restart from a cached pin reached the registry: {:?}",
+        registry.requests()
+    );
+}
+
+#[tokio::test]
+async fn prepared_registry_disk_records_the_digest_its_tag_resolved_to() {
+    let body = manifest("resolved");
+    let digest = sha256(&body);
+    let registry = Registry::start(
+        digest.clone(),
+        HashMap::from([("latest".to_string(), body.clone()), (digest.clone(), body)]),
+        None,
+        false,
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let driver = driver(root.path());
+    let identity = prepared_image_cache_identity(&digest, &driver.config);
+    let path = image_cache_rootfs_image(root.path(), &identity);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"prepared disk").unwrap();
+
+    let tag = registry.reference(None);
+    let prepared = driver
+        .ensure_prepared_registry_image_disk(
+            "test",
+            &tag,
+            Path::new("unused"),
+            &client(),
+            &RegistryAuth::Anonymous,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.image_identity, identity);
+    assert_eq!(
+        prepared.pinned_image_ref,
+        Some(registry.reference(Some(&digest)))
+    );
+}
