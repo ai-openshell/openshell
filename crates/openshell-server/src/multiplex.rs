@@ -349,23 +349,31 @@ impl MultiplexService {
         .with_operator(operator)
         .with_connection_source(source)
         .with_logons(self.state.logons.clone());
-        let caller_authenticator = grpc_service.caller_authenticator();
+        let caller_authenticator = self
+            .state
+            .config
+            .enable_child_sandboxes
+            .then(|| grpc_service.caller_authenticator());
         let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
         grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
-        // `/mcp` re-enters this connection's gRPC stack, so its tool calls are
-        // authenticated, rate limited and intercepted like any other request.
-        let mcp_connection = crate::mcp::McpConnection::new(
-            caller_authenticator,
-            grpc_service
-                .clone()
-                .map_request(|req: Request<tonic::body::Body>| {
-                    let (parts, body) = req.into_parts();
-                    Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
-                }),
-        )
-        .with_store(self.state.store.clone());
-        let http_service = http_router(self.state.clone()).layer(axum::Extension(mcp_connection));
+        let mut http_service = http_router(self.state.clone());
+        // `/mcp` is routed only with child sandboxes on. It re-enters this
+        // connection's gRPC stack, so its tool calls are authenticated, rate
+        // limited and intercepted like any other request.
+        if let Some(caller_authenticator) = caller_authenticator {
+            let mcp_connection = crate::mcp::McpConnection::new(
+                caller_authenticator,
+                grpc_service
+                    .clone()
+                    .map_request(|req: Request<tonic::body::Body>| {
+                        let (parts, body) = req.into_parts();
+                        Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
+                    }),
+            )
+            .with_store(self.state.store.clone());
+            http_service = http_service.layer(axum::Extension(mcp_connection));
+        }
 
         let grpc_service = request_id_middleware!(grpc_service);
         let http_service = request_id_middleware!(http_service);

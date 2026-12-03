@@ -1958,6 +1958,11 @@ pub(super) async fn handle_list_sandboxes(
     if !request.label_selector.is_empty() {
         crate::grpc::validation::validate_label_selector(&request.label_selector)?;
     }
+    let lists_children = !request.parent.is_empty()
+        || matches!(principal, crate::auth::principal::Principal::Sandbox(_));
+    if lists_children {
+        ensure_child_sandboxes_enabled(state)?;
+    }
     let (workspace, parent_id) =
         if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
             // A sandbox caller (only through `/mcp`) lists its own children, in
@@ -11900,6 +11905,22 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(child_request("worker1", "lead", SandboxSpec::default())),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("child sandboxes are disabled"));
+    }
+
+    #[tokio::test]
+    async fn listing_children_is_refused_when_disabled() {
+        let state = test_server_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let err = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("lead", 100, String::new())),
         )
         .await
         .unwrap_err();

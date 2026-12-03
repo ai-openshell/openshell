@@ -499,10 +499,18 @@ impl ComputeRuntime {
     /// its parent. Other sandboxes take the local lock of
     /// [`Self::lock_sandbox_local`]. One read before locking picks the lock;
     /// a sandbox's parent and workspace never change.
+    ///
+    /// With child sandboxes off no sandbox has children, so every delete
+    /// takes the local lock and nothing is read.
     pub(super) async fn lock_sandbox_for_delete(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
     ) -> PersistenceResult<SandboxDeleteGuard> {
+        if !self.child_sandboxes_enabled {
+            return Ok(SandboxDeleteGuard::Local {
+                _guard: self.lock_sandbox_for_lifecycle(lifecycle_guard).await,
+            });
+        }
         let sandbox_id = &lifecycle_guard.sandbox_id;
         let sandbox = self.store.get_message::<Sandbox>(sandbox_id).await?;
         match sandbox {
@@ -1626,6 +1634,39 @@ mod tests {
         replica_a.store.close().await;
         replica_b.store.close().await;
         schema.drop_schema().await;
+    }
+
+    /// With child sandboxes off a delete takes only the sandbox's local lock,
+    /// as it did before the feature, so a workspace writer does not delay it.
+    #[tokio::test]
+    async fn a_root_delete_waits_for_a_workspace_writer_only_with_child_sandboxes_on() {
+        for (enabled, workspace, lead) in [
+            (false, "team-off", "lead-off"),
+            (true, "team-on", "lead-on"),
+        ] {
+            let runtime = test_runtime().await.with_child_sandboxes(enabled);
+            runtime
+                .store
+                .put_message(&stored_sandbox(lead, workspace))
+                .await
+                .expect("seed the root");
+            let writer = runtime
+                .mutation_guard(MutationScope::Workspace(workspace))
+                .await
+                .expect("workspace writer");
+            let mut delete = {
+                let runtime = runtime.clone();
+                tokio::spawn(async move { runtime.delete_sandbox(workspace, lead).await })
+            };
+            if enabled {
+                assert_blocked(&mut delete, "a root delete with child sandboxes on").await;
+            }
+            let writer = (!enabled).then_some(writer);
+            assert_proceeds(delete, "the root delete")
+                .await
+                .expect("the root is deleted");
+            drop(writer);
+        }
     }
 
     #[tokio::test]
