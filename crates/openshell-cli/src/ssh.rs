@@ -3,6 +3,8 @@
 
 //! SSH connection and proxy utilities.
 
+#[cfg(any(windows, test))]
+mod russh_attach;
 mod upload;
 
 use crate::color::Colorize;
@@ -294,7 +296,20 @@ fn main_attach_command(session: &SshSessionConfig) -> Command {
     command
 }
 
-async fn run_main_attach(session: &SshSessionConfig, replace_process: bool) -> Result<i32> {
+async fn run_main_attach(
+    session: &SshSessionConfig,
+    replace_process: bool,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<i32> {
+    // Foreground create attaches here. Windows `ssh.exe` hangs on piped output in a
+    // non-interactive session, so a non-terminal attach does not use it.
+    #[cfg(windows)]
+    if russh_attach::use_in_process_attach(session.main_terminal) {
+        return russh_attach::run(session, workspace, tls).await;
+    }
+    #[cfg(not(windows))]
+    let _ = (tls, workspace);
     let command = main_attach_command(session);
     exec_or_wait(command, replace_process).await
 }
@@ -398,9 +413,19 @@ async fn terminate_and_reap_child(child: &mut Child, signal: Signal) -> Result<i
 async fn run_main_attach_supervised(
     session: &SshSessionConfig,
     cancellation: &mut ConnectCancellation,
+    tls: &TlsOptions,
+    workspace: &str,
 ) -> Result<i32> {
     #[cfg(not(unix))]
     let _ = cancellation;
+
+    // Same in-process attach as `run_main_attach` (see russh_attach.rs).
+    #[cfg(windows)]
+    if russh_attach::use_in_process_attach(session.main_terminal) {
+        return russh_attach::run(session, workspace, tls).await;
+    }
+    #[cfg(not(windows))]
+    let _ = (tls, workspace);
 
     let mut command = TokioCommand::from(main_attach_command(session));
     command.kill_on_drop(true);
@@ -590,7 +615,8 @@ async fn sandbox_connect_supervised(
         };
 
         let attach_started = Instant::now();
-        let exit_code = run_main_attach_supervised(&session, &mut cancellation).await?;
+        let exit_code =
+            run_main_attach_supervised(&session, &mut cancellation, tls, workspace).await?;
         let attached_for = attach_started.elapsed();
         let recovery_active = recovery_deadline.is_some();
         let main_has_terminal_result = if exit_code == SSH_TRANSPORT_FAILURE_EXIT_CODE {
@@ -667,7 +693,7 @@ async fn sandbox_connect_with_mode(
     )
     .await?;
 
-    run_main_attach(&session, replace_process).await
+    run_main_attach(&session, replace_process, tls, workspace).await
 }
 
 /// Connect to a sandbox via SSH.
@@ -2330,6 +2356,14 @@ pub fn print_ssh_config(gateway: &str, name: &str, workspace: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ssh_commands_run_the_ssh_found_on_path_on_every_platform() {
+        // The Windows inbox client is not substituted for the user's `ssh`: it hangs when a
+        // script captures its output through pipes from a service or SSH login session.
+        let command = ssh_base_command("openshell ssh-proxy");
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("ssh"));
+    }
 
     #[test]
     fn ssh_verbosity_reaches_nested_proxy_commands_and_respects_override() {

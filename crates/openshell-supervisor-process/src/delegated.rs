@@ -88,6 +88,7 @@ pub async fn start_boundary_access(
     agent: Arc<dyn BoundaryProcess>,
     supervisor_session_updates: Option<tokio::sync::watch::Sender<Option<String>>>,
     host_key: Option<russh::keys::PrivateKey>,
+    foreground_create: bool,
 ) -> Result<BoundaryAccess> {
     let instance_id = uuid::Uuid::new_v4().to_string();
     let terminating = Arc::new(AtomicBool::new(false));
@@ -96,6 +97,10 @@ pub async fn start_boundary_access(
         .await
         .map_err(|error| miette::miette!(error.to_string()))?;
     let main_session = crate::main_session::MainSession::from_boundary(attachment, agent);
+    if foreground_create {
+        // Before the first output is read, so nothing is evicted under the smaller default cap.
+        main_session.mark_foreground_create();
+    }
     let ssh_socket_path = ssh_socket_path.map(std::path::PathBuf::from);
     let ssh_task = start_optional_ssh(
         ssh_socket_path.clone(),
@@ -337,6 +342,7 @@ mod tests {
             boundary,
             None,
             None,
+            false,
         )
         .await
         .expect("access without SSH is portable");
@@ -361,6 +367,30 @@ mod tests {
         assert!(terminating.load(Ordering::Acquire));
     }
 
+    #[tokio::test]
+    async fn foreground_create_is_marked_only_when_the_backend_asks_for_it() {
+        for (requested, expected) in [(true, true), (false, false)] {
+            let boundary = Arc::new(AccessBoundary);
+            let access = start_boundary_access(
+                Some("sandbox"),
+                Some("http://127.0.0.1:1"),
+                None,
+                false,
+                None,
+                boundary.clone(),
+                boundary.clone(),
+                boundary,
+                None,
+                None,
+                requested,
+            )
+            .await
+            .expect("access without SSH is portable");
+            let main = access.main_session.as_ref().expect("main session");
+            assert_eq!(main.foreground_create(), expected);
+        }
+    }
+
     #[cfg(not(unix))]
     #[tokio::test]
     async fn in_process_ssh_requires_a_host_key() {
@@ -376,6 +406,7 @@ mod tests {
             boundary,
             None,
             None,
+            false,
         )
         .await;
         assert!(

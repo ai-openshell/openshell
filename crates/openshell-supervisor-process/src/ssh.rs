@@ -12,6 +12,9 @@ mod exec_input_tests;
 #[cfg(all(test, unix))]
 mod upload_tests;
 
+#[cfg(test)]
+mod main_eof_tests;
+
 use crate::main_session::{MainOutput, MainSession};
 #[cfg(unix)]
 use libc;
@@ -40,6 +43,8 @@ const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAIN_DETACH_PREFIX: u8 = 0x10;
 const MAIN_DETACH_KEY: u8 = 0x11;
 const MAIN_DETACH_EOF: u8 = 0x04;
+/// Exit status for output that could not be delivered, the same one `sandbox exec` reports.
+const OUTPUT_DELIVERY_ERROR_STATUS: u32 = 74;
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSH_PEER_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -598,6 +603,9 @@ struct ChannelState {
     /// viewers and channels that sent EOF must never acquire a new lease.
     main_input_pending: bool,
     main_detach_prefix_pending: bool,
+    /// This attachment is the first client of a foreground create (see
+    /// `MainSession::claim_foreground_client`).
+    foreground_client: bool,
     main_output_task: Option<tokio::task::AbortHandle>,
 }
 
@@ -619,6 +627,24 @@ impl InputSender {
                     "canonical process stdin closed"
                 }
             }),
+        }
+    }
+
+    /// Like [`Self::send`], but waits for room in the canonical stdin queue instead of
+    /// failing when it is full. Used for a foreground create, whose finite stdin
+    /// (`sort < input.txt`) is larger than the queue and must arrive in full.
+    ///
+    /// While this waits, the handler does not read the next SSH message, so the
+    /// client is slowed through the transport's own flow control. Only the
+    /// canonical channel is affected, and a process that exits or closes its stdin
+    /// ends the wait with an error.
+    async fn send_waiting(&self, data: Vec<u8>) -> Result<(), &'static str> {
+        match self {
+            Self::Main(sender) => sender
+                .send(data)
+                .await
+                .map_err(|_| "canonical process stdin closed"),
+            Self::Process(_) => self.send(data),
         }
     }
 }
@@ -1063,6 +1089,7 @@ impl russh::server::Handler for SshHandler {
             state.main_input_pending = warning.is_some();
             state.input_sender = input;
             state.main_detach_prefix_pending = false;
+            state.foreground_client = main_session.claim_foreground_client();
             let mut output = main_session.subscribe();
             let terminal_delivery = main_session.clone();
             let handle = session.handle();
@@ -1087,6 +1114,29 @@ impl russh::server::Handler for SshHandler {
                         }
                         Ok(event) => {
                             let _ = send_main_output(&handle, channel, event).await;
+                        }
+                        Err(error) if terminal_delivery.foreground_create() => {
+                            // A foreground create has one client and promised it the whole
+                            // output. Say what was lost and end with the output-delivery
+                            // status that `sandbox exec` uses, never a clean exit.
+                            let _ = handle
+                                .extended_data(
+                                    channel,
+                                    1,
+                                    format!(
+                                        "openshell: output was lost before it reached the client: {} output chunks were dropped; a foreground create buffers {} MiB\n",
+                                        error.skipped,
+                                        crate::main_session::FOREGROUND_OUTPUT_BUFFER_BYTES / (1024 * 1024),
+                                    )
+                                    .into_bytes(),
+                                )
+                                .await;
+                            let _ = handle
+                                .exit_status_request(channel, OUTPUT_DELIVERY_ERROR_STATUS)
+                                .await;
+                            let _ = handle.eof(channel).await;
+                            let _ = handle.close(channel).await;
+                            break;
                         }
                         Err(error) => {
                             let _ = handle
@@ -1207,7 +1257,10 @@ impl russh::server::Handler for SshHandler {
             return Ok(());
         }
         let denied_prefix = state.main_input_pending && state.main_detach_prefix_pending;
-        let (mut forward, detach) = if state.main_attached {
+        // The first client of a foreground create is not a terminal: its stdin is the CLI's
+        // stdin, which may be binary, so no byte pair in it is a detach key.
+        let foreground = state.main_attached && state.foreground_client;
+        let (mut forward, detach) = if state.main_attached && !foreground {
             filter_main_detach_sequence(&mut state.main_detach_prefix_pending, data)
         } else {
             (data.to_vec(), false)
@@ -1235,9 +1288,25 @@ impl russh::server::Handler for SshHandler {
             state.main_input_pending = false;
             session.extended_data(channel, 1, b"openshell: input enabled\r\n".to_vec())?;
         }
-        let error = (!forward.is_empty())
-            .then(|| state.input_sender.as_ref()?.send(forward).err())
-            .flatten();
+        let error = if forward.is_empty() {
+            None
+        } else if foreground {
+            // A foreground create has one client that is waiting for the workload's output
+            // and exit status. Never end its attachment because of stdin: a full queue
+            // waits for the workload to read, and a workload that stopped reading (or
+            // exited) simply discards the rest of the input, like a closed pipe.
+            if let Some(sender) = state.input_sender.as_ref()
+                && sender.send_waiting(forward).await.is_err()
+            {
+                state.input_sender.take();
+            }
+            None
+        } else {
+            state
+                .input_sender
+                .as_ref()
+                .and_then(|sender| sender.send(forward).err())
+        };
         if state.main_attached && (detach || error.is_some()) {
             self.close_main_attachment(channel, session.handle(), error)
                 .await;
@@ -1266,10 +1335,17 @@ impl russh::server::Handler for SshHandler {
                 && let Some(owner) = state.main_input_owner.take()
                 && let Some(main_session) = self.main_session.as_ref()
             {
-                // A canonical process outlives one SSH attachment. Release
-                // this channel's lease without closing process stdin so a
-                // replacement attachment can become the input owner.
-                main_session.release_input(owner);
+                if state.foreground_client {
+                    // The first client of a foreground create, so its
+                    // end of input is the end of the process's stdin (`cmd < file`).
+                    // Accepted bytes are still written first.
+                    main_session.close_input(owner);
+                } else {
+                    // A canonical process outlives one SSH attachment. Release
+                    // this channel's lease without closing process stdin so a
+                    // replacement attachment can become the input owner.
+                    main_session.release_input(owner);
+                }
             }
             state.input_sender.take();
             state.main_input_pending = false;

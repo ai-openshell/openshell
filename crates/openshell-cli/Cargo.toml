@@ -89,7 +89,14 @@ workspace = true
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll"] }
 
+# In-process SSH client for the Windows non-terminal attach (ssh.exe hangs on piped output).
+[target.'cfg(windows)'.dependencies]
+russh = "0.65.1"
+
 [dev-dependencies]
+# The in-process attach unit tests run a fake sandbox SSH server on every platform.
+rand = "0.10"
+russh = "0.65.1"
 # Tests import the example profiles from providers/ the way an operator
 # would; the feature is test-only and never reaches a release binary.
 openshell-providers = { path = "../openshell-providers", features = ["example-profiles"] }

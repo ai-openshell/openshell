@@ -926,3 +926,29 @@ async fn shared_startup_uses_selected_backend_through_readiness_and_shutdown() {
             .is_err()
     );
 }
+
+#[test]
+fn only_the_mxc_backend_keeps_foreground_create_output() {
+    assert!(!OpenShellBackendSetup.foreground_create_attachment());
+    assert!(!TestSetup::new().foreground_create_attachment());
+    #[cfg(target_os = "windows")]
+    assert!(mxc::MxcBackendSetup.foreground_create_attachment());
+}
+
+#[test]
+fn foreground_create_needs_both_the_client_request_and_the_backend() {
+    let other = TestSetup::new();
+    assert!(
+        !marks_foreground_create(&other, true),
+        "backend did not opt in"
+    );
+    assert!(!marks_foreground_create(&other, false));
+    #[cfg(target_os = "windows")]
+    {
+        assert!(marks_foreground_create(&mxc::MxcBackendSetup, true));
+        assert!(
+            !marks_foreground_create(&mxc::MxcBackendSetup, false),
+            "a detached create is never a foreground create"
+        );
+    }
+}

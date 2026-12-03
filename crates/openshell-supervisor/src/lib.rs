@@ -1317,6 +1317,9 @@ async fn run_sandbox_with_backend(
             agent.clone(),
             Some(supervisor_session_updates),
             ssh_host_key,
+            // Only a backend that opts in changes how its foreground create keeps output
+            // and ends stdin; every other backend keeps its retained-session behaviour.
+            backend_setup::marks_foreground_create(backend_setup, await_main_process_attachment),
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.access.start"))
         .await?;

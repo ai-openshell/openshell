@@ -17,6 +17,14 @@ use openshell_isolation_interface::contract::{
 };
 
 const OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
+/// Output retained for a foreground create. One client reads the whole run, and it attaches
+/// (and drains) after the workload has started, so the retention must cover a fast writer
+/// rather than only a reconnect window. Output beyond it is reported, never silently dropped.
+pub(crate) const FOREGROUND_OUTPUT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// What each retained chunk of a foreground create costs beyond its bytes: its log entry and
+/// the allocation behind it. Counting it keeps the cap a memory budget, so a workload that
+/// writes one byte at a time cannot hold about a hundred times the cap.
+const FOREGROUND_EVENT_OVERHEAD_BYTES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum MainOutput {
@@ -45,6 +53,15 @@ struct OutputLogState {
     events: VecDeque<SequencedOutput>,
     retained_bytes: usize,
     next_sequence: u64,
+    /// Bytes kept before the oldest chunk is evicted.
+    capacity: usize,
+    /// Charged for every chunk on top of its bytes. Zero for a retained session.
+    event_overhead: usize,
+    /// The first subscriber of a foreground create starts at the first chunk ever published, so
+    /// chunks evicted before it attached surface as a gap instead of looking like a complete
+    /// stream. Cleared by that first subscribe: a later attach (for example a reconnect) gets
+    /// the same replay window a retained session always had.
+    replay_from_start: bool,
 }
 
 #[derive(Debug)]
@@ -63,6 +80,9 @@ impl OutputLog {
                 events: VecDeque::new(),
                 retained_bytes: 0,
                 next_sequence: 0,
+                capacity: OUTPUT_BUFFER_BYTES,
+                event_overhead: 0,
+                replay_from_start: false,
             }),
             version,
             terminal_reported: std::sync::atomic::AtomicBool::new(false),
@@ -78,26 +98,45 @@ impl OutputLog {
                 .next_sequence
                 .checked_add(1)
                 .expect("main output sequence exhausted");
-            state.retained_bytes += event.len();
+            state.retained_bytes += state.cost(&event);
             state.events.push_back(SequencedOutput { sequence, event });
-            while state.retained_bytes > OUTPUT_BUFFER_BYTES {
+            while state.retained_bytes > state.capacity {
                 let Some(removed) = state.events.pop_front() else {
                     break;
                 };
-                state.retained_bytes = state.retained_bytes.saturating_sub(removed.event.len());
+                state.retained_bytes = state
+                    .retained_bytes
+                    .saturating_sub(state.cost(&removed.event));
             }
             state.next_sequence
         };
         self.version.send_replace(version);
     }
 
+    /// Retain `capacity` bytes and report, rather than hide, anything evicted before the first
+    /// client attaches. Used for a foreground create, whose creating client attaches first.
+    fn hold_for_foreground_client(&self, capacity: usize) {
+        let mut state = self.state.lock().expect("main output log lock poisoned");
+        state.capacity = capacity;
+        state.event_overhead = FOREGROUND_EVENT_OVERHEAD_BYTES;
+        // Chunks published before the mark are charged the same way, so eviction subtracts
+        // exactly what was added.
+        state.retained_bytes = state
+            .events
+            .iter()
+            .map(|kept| state.cost(&kept.event))
+            .sum();
+        state.replay_from_start = true;
+    }
+
     fn subscribe(self: &Arc<Self>) -> MainOutputCursor {
         let version = self.version.subscribe();
-        let state = self.state.lock().expect("main output log lock poisoned");
-        let next_sequence = state
-            .events
-            .front()
-            .map_or(state.next_sequence, |retained| retained.sequence);
+        let mut state = self.state.lock().expect("main output log lock poisoned");
+        let next_sequence = if std::mem::take(&mut state.replay_from_start) {
+            0
+        } else {
+            state.replay_window_start()
+        };
         drop(state);
         MainOutputCursor {
             output: Arc::clone(self),
@@ -107,18 +146,46 @@ impl OutputLog {
     }
 }
 
+impl OutputLogState {
+    /// What retaining `event` counts against `capacity`.
+    fn cost(&self, event: &MainOutput) -> usize {
+        event.len() + self.event_overhead
+    }
+
+    /// Sequence of the oldest chunk a late subscriber is replayed: the newest
+    /// `OUTPUT_BUFFER_BYTES` of what is retained, which is everything retained under the
+    /// default capacity.
+    fn replay_window_start(&self) -> u64 {
+        let mut bytes = 0usize;
+        let mut start = self.next_sequence;
+        for retained in self.events.iter().rev() {
+            if bytes >= OUTPUT_BUFFER_BYTES {
+                break;
+            }
+            bytes += retained.event.len();
+            start = retained.sequence;
+        }
+        start
+    }
+}
+
 #[derive(Debug)]
 struct TerminalAttachmentState {
     active: usize,
     process_finished: bool,
     expectation: AttachmentExpectation,
+    /// When the process finished with a declared attachment that had not opened.
+    pending_since: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AttachmentExpectation {
     None,
+    /// A foreground client was declared but has not attached since the process finished.
     Pending,
     Satisfied,
+    /// The declared client never attached within `UNOPENED_ATTACHMENT_TIMEOUT`.
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,7 +244,13 @@ impl MainOutputCursor {
 
 pub struct MainSession {
     terminal: bool,
-    input: tokio::sync::mpsc::Sender<Vec<u8>>,
+    /// The session's own sender into the process's stdin writer. Dropping it (with every
+    /// attachment's clone) ends stdin once the bytes already accepted have been written.
+    input: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    /// A client's end of input ends the process's stdin (one-shot foreground create).
+    foreground_create: std::sync::atomic::AtomicBool,
+    /// Set once the first attachment of a foreground create has claimed the client role.
+    foreground_client_claimed: std::sync::atomic::AtomicBool,
     output: Arc<OutputLog>,
     input_owner: Mutex<Option<u64>>,
     next_owner: AtomicU64,
@@ -192,6 +265,12 @@ pub struct MainSession {
 
 impl MainSession {
     const REMOTE_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// How long a declared foreground client may stay unattached after the process has finished.
+    /// The CLI attaches within seconds of the sandbox being ready (its own relay-registration
+    /// budget is 5 s), so a client still missing after this has gone (killed, connection lost).
+    /// Without a bound its sandbox would wait for it forever and an ephemeral create would never
+    /// be cleaned up.
+    const UNOPENED_ATTACHMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     #[cfg(test)]
     pub fn inert() -> Arc<Self> {
         Self::inert_with_input().0
@@ -202,7 +281,9 @@ impl MainSession {
         let (input, input_rx) = tokio::sync::mpsc::channel(64);
         let session = Arc::new(Self {
             terminal: false,
-            input,
+            input: Mutex::new(Some(input)),
+            foreground_create: std::sync::atomic::AtomicBool::new(false),
+            foreground_client_claimed: std::sync::atomic::AtomicBool::new(false),
             output: OutputLog::new(),
             input_owner: Mutex::new(None),
             next_owner: AtomicU64::new(1),
@@ -215,6 +296,7 @@ impl MainSession {
                 active: 0,
                 process_finished: false,
                 expectation: AttachmentExpectation::None,
+                pending_since: None,
             }),
             terminal_attachments_done: Notify::new(),
         });
@@ -239,7 +321,9 @@ impl MainSession {
         let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let session = Arc::new(Self {
             terminal: terminal_mode,
-            input,
+            input: Mutex::new(Some(input)),
+            foreground_create: std::sync::atomic::AtomicBool::new(false),
+            foreground_client_claimed: std::sync::atomic::AtomicBool::new(false),
             output: OutputLog::new(),
             input_owner: Mutex::new(None),
             next_owner: AtomicU64::new(1),
@@ -252,6 +336,7 @@ impl MainSession {
                 active: 0,
                 process_finished: false,
                 expectation: AttachmentExpectation::None,
+                pending_since: None,
             }),
             terminal_attachments_done: Notify::new(),
         });
@@ -284,12 +369,15 @@ impl MainSession {
         }
         tokio::spawn(async move {
             let mut stdin = stdin;
+            // `recv` returns every byte accepted before the last sender was dropped, so a
+            // closed input still drains first; then stdin is closed so the process sees EOF.
             while let Some(data) = input_rx.recv().await {
                 if stdin.write_all(&data).await.is_err() {
                     break;
                 }
                 let _ = stdin.flush().await;
             }
+            let _ = stdin.shutdown().await;
         });
         session
     }
@@ -355,6 +443,7 @@ impl MainSession {
             state.process_finished = true;
             state.expectation = if attachment_expected {
                 if state.active == 0 && state.expectation != AttachmentExpectation::Satisfied {
+                    state.pending_since = Some(tokio::time::Instant::now());
                     AttachmentExpectation::Pending
                 } else {
                     AttachmentExpectation::Satisfied
@@ -444,21 +533,65 @@ impl MainSession {
     }
 
     /// Wait for the declared foreground attachment to start, then for every
-    /// accepted attachment to close naturally.
+    /// accepted attachment to close naturally. A declared attachment that never
+    /// opens is given up on after `UNOPENED_ATTACHMENT_TIMEOUT`; once a client has
+    /// attached the wait is natural and has no deadline.
     pub async fn wait_for_terminal_attachments(&self) {
         loop {
             let notified = self.terminal_attachments_done.notified();
-            let complete = {
+            let (complete, give_up_at) = {
                 let state = self
                     .terminal_attachments
                     .lock()
                     .expect("terminal attachment lock poisoned");
-                state.active == 0 && state.expectation != AttachmentExpectation::Pending
+                let pending = state.expectation == AttachmentExpectation::Pending;
+                (
+                    state.active == 0 && !pending,
+                    // Only a foreground create gives up on its client; every other session
+                    // keeps waiting for it, as it always did.
+                    (pending && self.foreground_create()).then(|| {
+                        state
+                            .pending_since
+                            .unwrap_or_else(tokio::time::Instant::now)
+                            + Self::UNOPENED_ATTACHMENT_TIMEOUT
+                    }),
+                )
             };
             if complete {
                 return;
             }
-            notified.await;
+            match give_up_at {
+                Some(deadline) => {
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        self.expire_unopened_attachment();
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// Stop waiting for a declared attachment that never opened. A client that attaches
+    /// after this is refused as for any finished process and reads the recorded result.
+    fn expire_unopened_attachment(&self) {
+        let expired = {
+            let mut state = self
+                .terminal_attachments
+                .lock()
+                .expect("terminal attachment lock poisoned");
+            if state.expectation == AttachmentExpectation::Pending && state.active == 0 {
+                state.expectation = AttachmentExpectation::Expired;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            tracing::warn!(
+                timeout_secs = Self::UNOPENED_ATTACHMENT_TIMEOUT.as_secs(),
+                "foreground client never attached to the finished main process; releasing it"
+            );
+            self.terminal_attachments_done.notify_waiters();
         }
     }
 
@@ -467,15 +600,66 @@ impl MainSession {
         if owner.is_some() {
             return Err("canonical main process already has an input owner");
         }
+        let sender = self
+            .input
+            .lock()
+            .expect("main input sender lock poisoned")
+            .clone()
+            .ok_or("canonical process stdin is closed")?;
         let id = self.next_owner.fetch_add(1, Ordering::Relaxed);
         *owner = Some(id);
-        Ok((id, self.input.clone()))
+        Ok((id, sender))
     }
 
     pub fn release_input(&self, id: u64) {
         let mut owner = self.input_owner.lock().expect("main input lock poisoned");
         if *owner == Some(id) {
             *owner = None;
+        }
+    }
+
+    /// Mark this session as the main process of a foreground create on a backend that opts in.
+    /// The client that creates it attaches for the run, so its end of input is the end of the
+    /// process's stdin (`cmd < file`), and output is retained generously with anything evicted
+    /// before that client attaches reported to it as lost. A later attach (a reconnect) is
+    /// replayed the window a retained session always had. Terminal sessions are retained
+    /// across attachments and are never marked.
+    pub fn mark_foreground_create(&self) {
+        self.mark_foreground_create_with_output(FOREGROUND_OUTPUT_BUFFER_BYTES);
+    }
+
+    pub(crate) fn mark_foreground_create_with_output(&self, output_bytes: usize) {
+        if !self.terminal {
+            self.foreground_create.store(true, Ordering::Release);
+            self.output.hold_for_foreground_client(output_bytes);
+        }
+    }
+
+    #[must_use]
+    pub fn foreground_create(&self) -> bool {
+        self.foreground_create.load(Ordering::Acquire)
+    }
+
+    /// Claim the role of the client that created a foreground create: true once, for the first
+    /// attachment only. Only that client's end of input is the end of the process's stdin, and
+    /// only its input is passed through untouched. A later attachment (a reconnect, or an
+    /// unrelated `sandbox connect`) behaves as it does for any retained session.
+    #[must_use]
+    pub fn claim_foreground_client(&self) -> bool {
+        self.foreground_create() && !self.foreground_client_claimed.swap(true, Ordering::AcqRel)
+    }
+
+    /// End the process's stdin on behalf of the input owner `id`: release its lease and drop the
+    /// session's sender. Bytes already accepted are still written before stdin is closed, and no
+    /// later attachment can take the input. A caller that is not the owner changes nothing.
+    pub fn close_input(&self, id: u64) {
+        let mut owner = self.input_owner.lock().expect("main input lock poisoned");
+        if *owner == Some(id) {
+            *owner = None;
+            self.input
+                .lock()
+                .expect("main input sender lock poisoned")
+                .take();
         }
     }
 
@@ -592,6 +776,140 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*process.signals.lock().unwrap(), vec![BoundarySignal::Int]);
+    }
+
+    fn plain_session() -> (
+        Arc<MainSession>,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let (stdin, stdin_peer) = tokio::io::duplex(64 * 1024);
+        let (stdout, stdout_peer) = tokio::io::duplex(1024);
+        let stdin: BoundaryInput = Box::new(stdin);
+        let stdout: BoundaryOutput = Box::new(stdout);
+        let session = MainSession::from_boundary(
+            ProcessAttachment {
+                stdin,
+                stdout,
+                stderr: None,
+                terminal: None,
+            },
+            Arc::new(TestBoundaryProcess {
+                signals: Mutex::new(Vec::new()),
+            }),
+        );
+        (session, stdin_peer, stdout_peer)
+    }
+
+    const STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn close_input_ends_stdin_after_the_accepted_bytes_are_written() {
+        let (session, mut peer, _stdout) = plain_session();
+        let (owner, input) = session.acquire_input().unwrap();
+        input.send(b"b\n".to_vec()).await.unwrap();
+        input.send(b"a\n".to_vec()).await.unwrap();
+        session.close_input(owner);
+        drop(input);
+        let mut received = Vec::new();
+        tokio::time::timeout(STDIN_WAIT, peer.read_to_end(&mut received))
+            .await
+            .expect("the process must see EOF on stdin")
+            .unwrap();
+        assert_eq!(
+            received, b"b\na\n",
+            "every accepted byte arrives before EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_input_keeps_stdin_open_for_a_replacement_attachment() {
+        let (session, mut peer, _stdout) = plain_session();
+        let (owner, input) = session.acquire_input().unwrap();
+        input.send(b"x".to_vec()).await.unwrap();
+        session.release_input(owner);
+        drop(input);
+        let mut byte = [0_u8; 1];
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"x");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), peer.read(&mut byte))
+                .await
+                .is_err(),
+            "a released lease must not close the process's stdin"
+        );
+        let (_next, input) = session
+            .acquire_input()
+            .expect("a replacement can take over");
+        input.send(b"y".to_vec()).await.unwrap();
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"y");
+    }
+
+    #[tokio::test]
+    async fn close_input_refuses_a_later_attachment() {
+        let (session, _peer, _stdout) = plain_session();
+        let (owner, _input) = session.acquire_input().unwrap();
+        session.close_input(owner);
+        assert_eq!(
+            session.acquire_input().err(),
+            Some("canonical process stdin is closed")
+        );
+    }
+
+    #[tokio::test]
+    async fn close_input_by_a_caller_that_is_not_the_owner_changes_nothing() {
+        let (session, mut peer, _stdout) = plain_session();
+        let (owner, input) = session.acquire_input().unwrap();
+        session.close_input(owner + 1);
+        assert_eq!(
+            session.acquire_input().err(),
+            Some("canonical main process already has an input owner"),
+            "the owner still holds the lease"
+        );
+        input.send(b"z".to_vec()).await.unwrap();
+        let mut byte = [0_u8; 1];
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"z");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), peer.read(&mut byte))
+                .await
+                .is_err(),
+            "stdin stays open"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_sessions_never_mark_foreground_create() {
+        let (stdin, _stdin_peer) = tokio::io::duplex(1024);
+        let (stdout, _stdout_peer) = tokio::io::duplex(1024);
+        let stdin: BoundaryInput = Box::new(stdin);
+        let stdout: BoundaryOutput = Box::new(stdout);
+        let terminal = MainSession::from_boundary(
+            ProcessAttachment {
+                stdin,
+                stdout,
+                stderr: None,
+                terminal: Some(Arc::new(TestBoundaryTerminal {
+                    size: Mutex::new(None),
+                })),
+            },
+            Arc::new(TestBoundaryProcess {
+                signals: Mutex::new(Vec::new()),
+            }),
+        );
+        terminal.mark_foreground_create();
+        assert!(
+            !terminal.foreground_create(),
+            "a terminal session is retained"
+        );
+        let (plain, _peer, _stdout) = plain_session();
+        assert!(
+            !plain.foreground_create(),
+            "off until a one-shot create enables it"
+        );
+        plain.mark_foreground_create();
+        assert!(plain.foreground_create());
     }
 
     #[test]
@@ -727,6 +1045,232 @@ mod tests {
         )
         .await
         .expect("natural attachment close should complete delivery");
+    }
+
+    const UNOPENED: std::time::Duration = MainSession::UNOPENED_ATTACHMENT_TIMEOUT;
+
+    fn numbered_chunk(index: u32) -> MainOutput {
+        let mut chunk = vec![b'x'; 1024];
+        chunk[..4].copy_from_slice(&index.to_be_bytes());
+        MainOutput::Stdout(Bytes::from(chunk))
+    }
+
+    fn chunk_index(event: &MainOutput) -> u32 {
+        match event {
+            MainOutput::Stdout(data) => u32::from_be_bytes(data[..4].try_into().unwrap()),
+            other => panic!("expected stdout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_create_keeps_output_written_before_the_client_attaches() {
+        let session = MainSession::inert();
+        session.mark_foreground_create();
+        // 4 MiB with nobody attached: four times the retention of a retained session.
+        for index in 0..4096 {
+            session.publish(numbered_chunk(index));
+        }
+        let mut cursor = session.subscribe();
+        for expected in 0..4096 {
+            let event = cursor.recv().await.expect("no chunk may be lost");
+            assert_eq!(chunk_index(&event), expected, "first to last, in order");
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_create_reports_output_evicted_before_the_client_attached() {
+        let session = MainSession::inert();
+        session.mark_foreground_create_with_output(64 * 1024);
+        for index in 0..200 {
+            session.publish(numbered_chunk(index));
+        }
+        let mut cursor = session.subscribe();
+        let lagged = cursor
+            .recv()
+            .await
+            .expect_err("a gap at the start must be reported, not hidden");
+        // Each 1 KiB chunk costs 1024 + 64 bytes, so 60 of them fit in 64 KiB.
+        assert_eq!(lagged.skipped, 200 - 60, "the chunks that no longer fit");
+        // After the report the retained tail is still delivered in order.
+        assert_eq!(chunk_index(&cursor.recv().await.unwrap()), 200 - 60);
+    }
+
+    fn retained_events(session: &MainSession) -> usize {
+        session
+            .output
+            .state
+            .lock()
+            .expect("output log lock")
+            .events
+            .len()
+    }
+
+    #[tokio::test]
+    async fn foreground_output_cap_counts_the_memory_each_chunk_costs_not_only_its_bytes() {
+        let session = MainSession::inert();
+        session.mark_foreground_create_with_output(64 * 1024);
+        // A workload writing one byte at a time: 100,000 chunks, 100,000 payload bytes. Each chunk
+        // is a separate allocation plus a log entry, so counting only the payload would keep
+        // all 64 Ki of the newest chunks (and about 100x the cap in memory).
+        for _ in 0..100_000 {
+            session.publish(MainOutput::Stdout(Bytes::from_static(b"x")));
+        }
+        assert!(
+            retained_events(&session) <= 64 * 1024 / 64,
+            "retained {} chunks for a 64 KiB cap",
+            retained_events(&session)
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_output_cap_still_holds_chunks_that_fit_with_their_overhead() {
+        let session = MainSession::inert();
+        session.mark_foreground_create_with_output(64 * 1024);
+        // Large chunks are dominated by their payload: two 30 KiB chunks fit in 64 KiB.
+        session.publish(MainOutput::Stdout(Bytes::from(vec![b'a'; 30 * 1024])));
+        session.publish(MainOutput::Stderr(Bytes::from(vec![b'b'; 30 * 1024])));
+        assert_eq!(retained_events(&session), 2);
+        let mut cursor = session.subscribe();
+        assert!(cursor.recv().await.is_ok(), "nothing was evicted");
+    }
+
+    #[tokio::test]
+    async fn retained_session_keeps_counting_only_payload_bytes() {
+        let session = MainSession::inert();
+        // Not a foreground create: the existing 1 MiB payload accounting is unchanged.
+        for _ in 0..100_000 {
+            session.publish(MainOutput::Stdout(Bytes::from_static(b"x")));
+        }
+        assert_eq!(retained_events(&session), 100_000);
+    }
+
+    #[tokio::test]
+    async fn a_later_attach_to_a_foreground_create_gets_the_normal_replay_window() {
+        let session = MainSession::inert();
+        session.mark_foreground_create();
+        for index in 0..4096 {
+            session.publish(numbered_chunk(index));
+        }
+        // The creating client reads from the very first chunk.
+        let mut first = session.subscribe();
+        assert_eq!(chunk_index(&first.recv().await.unwrap()), 0);
+        // A reconnect after that is not replayed 4 MiB again, only the usual 1 MiB window.
+        let mut later = session.subscribe();
+        assert_eq!(
+            chunk_index(&later.recv().await.unwrap()),
+            4096 - 1024,
+            "newest 1 MiB, as a retained session replays"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_session_still_replays_from_the_oldest_retained_chunk() {
+        let session = MainSession::inert();
+        for index in 0..2048 {
+            session.publish(numbered_chunk(index));
+        }
+        let mut cursor = session.subscribe();
+        let first = cursor
+            .recv()
+            .await
+            .expect("a retained session replays what it has");
+        assert_eq!(
+            chunk_index(&first),
+            2048 - 1024,
+            "1 MiB window, oldest first, no error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn declared_attachment_that_never_opens_expires_so_delivery_can_finish() {
+        let session = MainSession::inert();
+        session.mark_foreground_create();
+        assert!(session.finish(0, true).await);
+
+        assert!(
+            tokio::time::timeout(
+                UNOPENED.saturating_sub(std::time::Duration::from_secs(1)),
+                session.wait_for_terminal_attachments()
+            )
+            .await
+            .is_err(),
+            "a client still has its whole window to attach"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.wait_for_terminal_attachments(),
+        )
+        .await
+        .expect("a client that never attaches must not hold delivery forever");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attachment_after_the_window_is_refused_as_finished() {
+        let session = MainSession::inert();
+        session.mark_foreground_create();
+        assert!(session.finish(0, true).await);
+        tokio::time::timeout(
+            UNOPENED + std::time::Duration::from_secs(5),
+            session.wait_for_terminal_attachments(),
+        )
+        .await
+        .expect("the wait for a missing client must end");
+        assert_eq!(
+            session.begin_terminal_attachment(),
+            Err("canonical main process already finished"),
+            "a late client reads the recorded result instead"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn declared_attachment_of_a_session_that_is_not_a_foreground_create_never_expires() {
+        // Backends that did not opt in keep waiting for their client as long as they always did.
+        let session = MainSession::inert();
+        assert!(session.finish(0, true).await);
+        assert!(
+            tokio::time::timeout(UNOPENED * 4, session.wait_for_terminal_attachments())
+                .await
+                .is_err(),
+            "an unmarked session has no deadline for its declared client"
+        );
+        session
+            .begin_terminal_attachment()
+            .expect("a client attaching long after the workload finished still gets its result");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attachment_within_the_window_is_waited_for_without_a_deadline() {
+        let session = MainSession::inert();
+        assert!(session.finish(0, true).await);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        session
+            .begin_terminal_attachment()
+            .expect("attaching inside the window works");
+        assert!(
+            tokio::time::timeout(UNOPENED * 4, session.wait_for_terminal_attachments())
+                .await
+                .is_err(),
+            "an attached client is never given up on"
+        );
+        session.end_terminal_attachment();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.wait_for_terminal_attachments(),
+        )
+        .await
+        .expect("closing the attachment completes delivery");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_declared_attachment_means_no_wait_and_no_deadline() {
+        let session = MainSession::inert();
+        assert!(!session.finish(0, false).await);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            session.wait_for_terminal_attachments(),
+        )
+        .await
+        .expect("nothing was declared, so nothing is waited for");
     }
 
     #[tokio::test]
