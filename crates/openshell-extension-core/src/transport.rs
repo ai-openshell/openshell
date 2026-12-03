@@ -236,6 +236,9 @@ where
             return Err(status);
         }
         tokio::time::sleep(pause).await;
+        if tokio::time::Instant::now() >= give_up {
+            return Err(status);
+        }
         pause = (pause * 2).min(UNPROCESSED_RETRY_MAX_PAUSE);
         previous = Some(status);
     }
@@ -608,6 +611,20 @@ mod tests {
         .await
         .expect("timed out instead of reporting the transport failure");
         assert!(call_was_not_processed(&result.unwrap_err()));
+    }
+
+    /// A backoff that ends at the deadline leaves no time for another attempt.
+    #[tokio::test(start_paused = true)]
+    async fn no_attempt_starts_once_the_backoff_reaches_the_deadline() {
+        let deadline = tokio::time::Instant::now() + UNPROCESSED_RETRY_FIRST_PAUSE;
+        let mut attempts = 0;
+        let result: Result<(), Status> = call_with_retries(Some(deadline), || {
+            attempts += 1;
+            async { Err(connect_failure(io::ErrorKind::ConnectionRefused)) }
+        })
+        .await;
+        assert!(call_was_not_processed(&result.unwrap_err()));
+        assert_eq!(attempts, 1);
     }
 
     /// The first attempt is not bounded here: a slow service is a timeout.
