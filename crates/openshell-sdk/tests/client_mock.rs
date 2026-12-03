@@ -147,7 +147,7 @@ fn sandbox_with_phase_ws(
             resource_version: "7".to_string(),
         });
     proto::Sandbox {
-        created_by: String::new(),
+        created_on_behalf_of: None,
         parent: None,
         metadata: Some(proto::datamodel::v1::ObjectMeta {
             id: format!("id-{name}"),

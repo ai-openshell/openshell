@@ -866,7 +866,7 @@ fn unknown_gateway_principal() -> BTreeMap<String, String> {
     BTreeMap::from([("kind".to_string(), "unknown".to_string())])
 }
 
-fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> &'static str {
+pub fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> &'static str {
     match provider {
         crate::auth::identity::IdentityProvider::Oidc => "oidc",
         crate::auth::identity::IdentityProvider::Mtls => "mtls",

@@ -839,16 +839,19 @@ fn audit_outcome(code: &str) -> audit::McpOutcome<'_> {
     }
 }
 
-/// The user a sandbox caller acts for: its own record's creator. A failed
-/// read is recorded as `unknown` and never fails the call.
+/// The user a sandbox caller acts for: the user its record was created on
+/// behalf of. A failed read is recorded as `unknown` and never fails the call.
 pub async fn acting_for(connection: &McpConnection, sandbox_id: &str) -> String {
     let Some(store) = connection.store.as_ref() else {
         return "unknown".to_string();
     };
-    match store.get_message::<Sandbox>(sandbox_id).await {
-        Ok(Some(sandbox)) if !sandbox.created_by.is_empty() => sandbox.created_by,
-        _ => "unknown".to_string(),
-    }
+    let user = match store.get_message::<Sandbox>(sandbox_id).await {
+        Ok(Some(sandbox)) => sandbox.created_on_behalf_of,
+        _ => None,
+    };
+    user.map(|user| user.subject)
+        .filter(|subject| !subject.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Every field the audit event records about a tool call beyond its caller

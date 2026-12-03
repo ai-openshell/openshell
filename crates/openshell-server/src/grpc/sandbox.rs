@@ -539,12 +539,19 @@ fn principal_subject(principal: &crate::auth::principal::Principal) -> Result<St
     }
 }
 
-/// The user recorded as a new sandbox's creator. Only users are recorded;
-/// operators are not workspace members, so they leave the field empty.
-fn creator_subject(principal: &crate::auth::principal::Principal) -> String {
+/// The user a new sandbox is created on behalf of when a user creates it.
+/// Only users are recorded; operators are not workspace members, so they
+/// leave the field unset.
+fn user_ref(
+    principal: &crate::auth::principal::Principal,
+) -> Option<openshell_core::proto::UserRef> {
     match principal {
-        crate::auth::principal::Principal::User(user) => user.identity.subject.clone(),
-        _ => String::new(),
+        crate::auth::principal::Principal::User(user) => Some(openshell_core::proto::UserRef {
+            subject: user.identity.subject.clone(),
+            identity_provider: crate::multiplex::identity_provider_name(user.identity.provider)
+                .to_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -804,12 +811,15 @@ fn refuse_unlisted_fields_for_sandbox_caller(request: &CreateSandboxRequest) -> 
 /// the user role for the root to create children. A root with no recorded
 /// creator fails closed. Checked on every create.
 async fn check_creator_has_access(state: &ServerState, caller: &Sandbox) -> Result<(), Status> {
-    let creator = caller.created_by.as_str();
-    if creator.is_empty() {
+    let Some(creator) = caller
+        .created_on_behalf_of
+        .as_ref()
+        .filter(|creator| !creator.subject.is_empty())
+    else {
         return Err(Status::failed_precondition(
             "this sandbox was not started by a workspace user, so it cannot create children",
         ));
-    }
+    };
     // With no admin role configured every authenticated user is a platform
     // admin and needs no membership, as in `authorize_workspace`. Only the
     // creator's subject is recorded, so an admin by role is not recognized
@@ -820,14 +830,15 @@ async fn check_creator_has_access(state: &ServerState, caller: &Sandbox) -> Resu
     // Development gateways create roots as the built-in local user, which has
     // no membership; it counts only while such users are still allowed.
     if state.config.auth.allow_unauthenticated_users
-        && creator == crate::multiplex::UNAUTHENTICATED_DEV_SUBJECT
+        && creator.identity_provider
+            == crate::multiplex::identity_provider_name(IdentityProvider::LocalDev)
     {
         return Ok(());
     }
     if !crate::auth::workspace_authz::subject_has_workspace_role(
         &state.store,
         caller.object_workspace(),
-        creator,
+        &creator.subject,
         MinWorkspaceRole::User,
     )
     .await?
@@ -1540,11 +1551,11 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
         parent,
-        // Records who decided: the user, or for a child created over MCP,
-        // the root sandbox. The user a root acts for is the root's creator.
-        created_by: caller.as_ref().map_or_else(
-            || creator_subject(&principal),
-            |root| format!("sandbox:{}", root.object_id()),
+        // Always the user: the one who made the request, or for a child
+        // created over MCP, the user its root was created on behalf of.
+        created_on_behalf_of: caller.as_ref().map_or_else(
+            || user_ref(&principal),
+            |root| root.created_on_behalf_of.clone(),
         ),
     };
     sandbox.set_phase(SandboxPhase::Provisioning as i32);
@@ -8961,8 +8972,9 @@ mod tests {
         .sandbox
         .expect("created sandbox");
 
-        assert_eq!(root.created_by, "dev-user");
-        assert_eq!(child.created_by, "dev-user");
+        let user = |sandbox: &Sandbox| sandbox.created_on_behalf_of.clone().unwrap().subject;
+        assert_eq!(user(&root), "dev-user");
+        assert_eq!(user(&child), "dev-user");
     }
 
     #[tokio::test]
@@ -9629,15 +9641,22 @@ mod tests {
         assert_eq!(names, ["w1"]);
     }
 
-    /// Record `subject` as the creator of sandbox `id`.
+    /// Record the OIDC user `subject` as the creator of sandbox `id`.
     async fn set_creator(state: &ServerState, id: &str, subject: &str) {
+        set_creator_from(state, id, subject, "oidc").await;
+    }
+
+    async fn set_creator_from(state: &ServerState, id: &str, subject: &str, provider: &str) {
         let mut sandbox = state
             .store
             .get_message::<Sandbox>(id)
             .await
             .unwrap()
             .unwrap();
-        sandbox.created_by = subject.to_string();
+        sandbox.created_on_behalf_of = Some(openshell_core::proto::UserRef {
+            subject: subject.to_string(),
+            identity_provider: provider.to_string(),
+        });
         state.store.put_message(&sandbox).await.unwrap();
     }
 
@@ -10168,16 +10187,22 @@ mod tests {
 
         // The built-in development user counts only while such users are
         // allowed, checked at each create.
+        let dev_subject = crate::multiplex::UNAUTHENTICATED_DEV_SUBJECT;
         let dev = put_parent_record(&state, "dev", &[], None, false).await;
-        set_creator(&state, &dev, crate::multiplex::UNAUTHENTICATED_DEV_SUBJECT).await;
+        set_creator_from(&state, &dev, dev_subject, "local_dev").await;
         let err = create(state.clone(), dev.clone(), "w4").await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        // An OIDC user who carries the development user's subject is not it.
+        let lookalike = put_parent_record(&state, "lookalike", &[], None, false).await;
+        set_creator(&state, &lookalike, dev_subject).await;
         Arc::get_mut(&mut state)
             .unwrap()
             .config
             .auth
             .allow_unauthenticated_users = true;
         create(state.clone(), dev, "w5").await.unwrap();
+        let err = create(state.clone(), lookalike, "w6").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     /// With no admin role configured every authenticated user is a platform
@@ -10205,7 +10230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_mcp_child_records_the_root_that_created_it() {
+    async fn an_mcp_child_records_the_user_its_root_was_created_for() {
         let state = child_sandboxes_state().await;
         let lead_id = member_root(&state, "lead", &[]).await;
 
@@ -10219,16 +10244,18 @@ mod tests {
         .sandbox
         .unwrap();
 
-        // The lead decided, so the child names the lead; the lead names the
-        // user it acts for.
-        let by_lead = format!("sandbox:{lead_id}");
-        assert_eq!(child.created_by, by_lead);
+        let alice = Some(openshell_core::proto::UserRef {
+            subject: "alice".to_string(),
+            identity_provider: "oidc".to_string(),
+        });
+        assert_eq!(child.created_on_behalf_of, alice);
         assert_eq!(
-            sandbox_record(&state, child.object_id()).await.created_by,
-            by_lead,
+            sandbox_record(&state, child.object_id())
+                .await
+                .created_on_behalf_of,
+            alice,
             "stored, not only returned"
         );
-        assert_eq!(sandbox_record(&state, &lead_id).await.created_by, "alice");
     }
 
     #[tokio::test]
@@ -10827,7 +10854,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(r1.parent.is_none());
-        assert_eq!(r1.created_by, "alice");
+        assert_eq!(r1.created_on_behalf_of.unwrap().subject, "alice");
         assert_eq!(
             r1.spec.as_ref().unwrap().template.as_ref().unwrap().image,
             "alpine:3"
