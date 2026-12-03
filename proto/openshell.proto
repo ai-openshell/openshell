@@ -3269,6 +3269,7 @@ message PolicyMergeOperation {
     AddDenyRules add_deny_rules = 4;
     AddAllowRules add_allow_rules = 5;
     RemoveNetworkBinary remove_binary = 6;
+    DenyNetworkRequests deny_requests = 7;
   }
 }
 
@@ -3318,6 +3319,23 @@ message AddAllowRules {
 message RemoveNetworkBinary {
   string rule_name = 1;
   string binary_path = 2;
+}
+
+// Denies connections to an endpoint, and the requests inside them, for a
+// Cedar sandbox. Unlike the remove operations, which take grants out of a YAML
+// policy, a denial overrides every grant that would allow the request: the
+// sandbox's own, a host glob, a provider's, and the gateway-wide policy's. It
+// only narrows access. The gateway keeps denials apart from the sandbox's
+// policy revisions and composes them into the policy it delivers. A YAML
+// sandbox rejects this operation.
+message DenyNetworkRequests {
+  // Destination host, a literal name or address without wildcards.
+  string host = 1;
+  // Destination port, nonzero.
+  uint32 port = 2;
+  // Deny only requests from this binary, an absolute path or binary glob, and
+  // from processes it launched. Omitted, every binary is denied.
+  optional string binary_path = 3;
 }
 
 // Update sandbox policy response.

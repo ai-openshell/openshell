@@ -350,6 +350,9 @@ async fn endpoint_context_for_loaded_policy_with_inputs(
         if let super::GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
             policy = super::compose_global_cedar(policy, global_policy)?;
         }
+        let policy =
+            super::denials::apply_stored_denials(state.store.as_ref(), sandbox.object_id(), policy)
+                .await?;
         apply_effective_policy_context(
             state,
             catalog,

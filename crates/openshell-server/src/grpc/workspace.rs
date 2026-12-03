@@ -395,6 +395,7 @@ pub(super) async fn handle_delete_workspace(
             "sandbox settings",
         ),
         (POLICY_OBJECT_TYPE, "sandbox policy"),
+        (super::policy::NETWORK_DENIAL_OBJECT_TYPE, "network denial"),
         (DRAFT_CHUNK_OBJECT_TYPE, "draft policy chunk"),
         (
             StoredProviderCredentialRefreshState::object_type(),

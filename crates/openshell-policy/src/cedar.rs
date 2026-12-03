@@ -5,7 +5,7 @@
 
 use crate::{CedarPolicyEntry, EffectiveFilesystem, PolicyViolation};
 use openshell_core::proto::NetworkEndpoint;
-use openshell_policy_cedar_adapter::composition;
+use openshell_policy_cedar_adapter::{composition, revocation};
 
 pub fn validate(
     source: &str,
@@ -63,6 +63,30 @@ pub fn policy_entries(source: &str) -> Result<Vec<CedarPolicyEntry>, PolicyViola
 
 pub fn compose(global: &str, local: &str) -> Result<String, PolicyViolation> {
     composition::compose(&[global, local]).map_err(invalid)
+}
+
+pub fn compose_layers(layers: &[&str]) -> Result<String, PolicyViolation> {
+    composition::compose(layers).map_err(invalid)
+}
+
+pub fn denial_layer(denials: &[crate::NetworkDenial]) -> Result<String, PolicyViolation> {
+    let revocations: Vec<_> = denials
+        .iter()
+        .map(|denial| {
+            denial.binary_path.as_ref().map_or_else(
+                || revocation::Revocation::Endpoint {
+                    host: denial.host.clone(),
+                    port: denial.port,
+                },
+                |binary_path| revocation::Revocation::EndpointBinary {
+                    host: denial.host.clone(),
+                    port: denial.port,
+                    binary_path: binary_path.clone(),
+                },
+            )
+        })
+        .collect();
+    revocation::compile(&revocations).map_err(invalid)
 }
 
 pub fn effective_filesystem(source: &str) -> Result<EffectiveFilesystem, PolicyViolation> {

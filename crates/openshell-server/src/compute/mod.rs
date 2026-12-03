@@ -6990,6 +6990,10 @@ impl ComputeRuntime {
         for (object_type, label) in [
             (POLICY_OBJECT_TYPE, "policy revisions"),
             (DRAFT_CHUNK_OBJECT_TYPE, "draft policy chunks"),
+            (
+                crate::grpc::policy::NETWORK_DENIAL_OBJECT_TYPE,
+                "network denials",
+            ),
         ] {
             self.store
                 .delete_by_scope(object_type, sandbox.object_id())

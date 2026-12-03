@@ -54,7 +54,7 @@ pub use l7_validate::{
     validate_explicit_tcp_additional_fields, validate_l7_endpoint_semantics,
 };
 pub use merge::{
-    L7BinaryScope, L7RuleTarget, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
+    L7BinaryScope, L7RuleTarget, NetworkDenial, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
     PolicyMergeWarning, canonicalize_advisor_add_rule, generated_rule_name, merge_policy,
     policy_covers_rule,
 };
@@ -1872,6 +1872,50 @@ pub fn compose_cedar_sources(
     #[cfg(not(feature = "experimental"))]
     {
         let _ = (global, local);
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Compiles `denials` into the Cedar layer the gateway composes after a
+/// sandbox's own and gateway-wide layers: one `forbid` per action for each
+/// denial. No denials compile to an empty layer.
+///
+/// # Errors
+///
+/// Returns a violation if a denial names a host that is not a literal, a zero
+/// port, or a binary that is not an absolute path or glob, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn cedar_denial_layer(
+    denials: &[NetworkDenial],
+) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::denial_layer(denials)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = denials;
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Composes Cedar policy-set layers in the order given; see
+/// [`compose_cedar_sources`].
+///
+/// # Errors
+///
+/// Returns a violation if a layer does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn compose_cedar_layers(layers: &[&str]) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::compose_layers(layers)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = layers;
         Err(PolicyViolation::CedarUnsupported)
     }
 }

@@ -11,6 +11,9 @@
 #![allow(clippy::items_after_statements)] // DB_PORTS const inside function
 
 mod config_inputs;
+#[cfg(all(test, feature = "experimental"))]
+mod denial_tests;
+mod denials;
 mod discovery_inputs;
 mod endpoint_status;
 #[cfg(all(test, feature = "experimental"))]
@@ -19,6 +22,7 @@ mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
 pub use config_inputs::{SandboxConfigInputs, load_sandbox_config_inputs};
+pub use denials::NETWORK_DENIAL_OBJECT_TYPE;
 pub(super) use discovery_inputs::DiscoveryConfigInputs;
 pub use provisioning_clock::configuration_change;
 
@@ -428,7 +432,20 @@ fn summarize_cli_policy_merge_op(operation: &PolicyMergeOp) -> String {
             rule_name,
             binary_path,
         } => format!("remove-binary {rule_name} {binary_path}"),
+        PolicyMergeOp::DenyRequests(denial) => summarize_network_denial(denial),
     }
+}
+
+fn summarize_network_denial(denial: &openshell_policy::NetworkDenial) -> String {
+    let openshell_policy::NetworkDenial {
+        host,
+        port,
+        binary_path,
+    } = denial;
+    binary_path.as_ref().map_or_else(
+        || format!("deny {host}:{port}"),
+        |binary| format!("deny {host}:{port} for {binary}"),
+    )
 }
 
 fn summarize_l7_target(target: &L7RuleTarget) -> String {
@@ -2007,13 +2024,15 @@ async fn current_effective_policy_from_records(
             .await
             .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?
     };
-    effective_policy_from_captured_inputs(
+    let (policy, source) = effective_policy_from_captured_inputs(
         catalog,
         records,
         global_policy,
         latest_policy.as_ref(),
         sandbox,
-    )
+    )?;
+    let policy = denials::apply_stored_denials(state.store.as_ref(), sandbox_id, policy).await?;
+    Ok((policy, source))
 }
 
 /// Derive the effective policy from already loaded sources without further
@@ -3182,6 +3201,17 @@ async fn build_sandbox_config_snapshot_with_sources(
         let composed = compose_global_cedar(own, global_policy)?;
         policy_hash = deterministic_policy_hash(&composed);
         policy = Some(composed);
+    }
+    // The sandbox's denials come last; they override every grant above.
+    if policy.as_ref().is_some_and(ProtoSandboxPolicy::is_cedar) {
+        let network_denials = denials::load_denials(state.store.as_ref(), &sandbox_id).await?;
+        if !network_denials.is_empty()
+            && let Some(composed) = policy.take()
+        {
+            let composed = denials::apply_denials(composed, &network_denials)?;
+            policy_hash = deterministic_policy_hash(&composed);
+            policy = Some(composed);
+        }
     }
 
     let sandbox_settings =
@@ -4860,17 +4890,96 @@ async fn handle_update_config_inner(
             ));
         }
 
+        let merge_ops = parse_merge_operations(&req.merge_operations)?;
+        // A sandbox cannot switch policy formats, so its baseline tells a
+        // Cedar sandbox apart. A Cedar sandbox takes only denials, which are
+        // kept apart from its policy revisions.
+        if sandbox_is_cedar(&sandbox) {
+            let denials = cedar_denials_from_operations(&merge_ops)?;
+            if req.expected_resource_version != 0
+                && sandbox.metadata.as_ref().map(|m| m.resource_version)
+                    != Some(req.expected_resource_version)
+            {
+                return Err(Status::aborted(
+                    "sandbox was modified concurrently; reload it and retry",
+                ));
+            }
+            let added = denials::add_denials(
+                state.store.as_ref(),
+                &workspace,
+                &sandbox_id,
+                &denials,
+                &req.annotations,
+            )
+            .await?;
+            response_annotations = persist_update_config_annotations(
+                state,
+                &sandbox_id,
+                req.expected_resource_version,
+                &req.annotations,
+                &response_annotations,
+            )
+            .await?;
+            let latest = state
+                .store
+                .get_latest_policy(&sandbox_id)
+                .await
+                .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
+            // The sandbox's own revision is unchanged. Without history, its
+            // spec policy is projected as version 1, as delivery does.
+            let (version, hash) = match latest.as_ref() {
+                Some(record) => (
+                    u32::try_from(record.version).unwrap_or(0),
+                    record.policy_hash.clone(),
+                ),
+                None => match sandbox.spec.as_ref().and_then(|spec| spec.policy.clone()) {
+                    Some(policy) => (
+                        1,
+                        deterministic_policy_hash(&validate_and_canonicalize_stored_policy(
+                            policy,
+                            STORED_POLICY_SOURCE_SPEC,
+                        )?),
+                    ),
+                    None => (0, String::new()),
+                },
+            };
+            for denial in &denials {
+                emit_gateway_policy_audit_log(
+                    &sandbox_id,
+                    sandbox.object_name(),
+                    "denied",
+                    format!(
+                        "gateway added network denial: {}",
+                        summarize_network_denial(denial)
+                    ),
+                    i64::from(version),
+                    &hash,
+                );
+            }
+            info!(
+                sandbox_id = %sandbox_id,
+                requested = denials.len(),
+                added,
+                "UpdateConfig: stored network denials"
+            );
+            if added > 0 {
+                state.sandbox_watch_bus.notify(&sandbox_id);
+                publish_sandbox_config_update(state, &sandbox_id);
+            }
+            emit_config_update_policy_success(sandbox_caller);
+            return Ok(update_config_response(
+                version,
+                hash,
+                0,
+                false,
+                response_annotations,
+            ));
+        }
+
         let spec = sandbox
             .spec
             .as_ref()
             .ok_or_else(|| Status::internal("sandbox has no spec"))?;
-        // A sandbox cannot switch policy formats, so its baseline tells a
-        // Cedar sandbox apart before the operations are read. The merge
-        // checks the current revision again.
-        if let Some(baseline_policy) = &spec.policy {
-            require_mergeable_policy(baseline_policy)?;
-        }
-        let merge_ops = parse_merge_operations(&req.merge_operations)?;
         validate_merge_operations_for_server(&merge_ops)?;
         let merge_validation =
             sandbox_policy_merge_validation_data(state, &workspace, &sandbox, &spec.providers)
@@ -7770,6 +7879,26 @@ fn parse_merge_operations(
                         binary_path: binary_path.to_string(),
                     })
                 }
+                policy_merge_operation::Operation::DenyRequests(deny) => {
+                    let host = deny.host.trim();
+                    let port = u16::try_from(deny.port).ok().filter(|port| *port != 0);
+                    let (false, Some(port)) = (host.is_empty(), port) else {
+                        return Err(Status::invalid_argument(format!(
+                            "merge_operations[{index}].deny_requests requires a host and a port from 1 to 65535"
+                        )));
+                    };
+                    let binary_path = deny.binary_path.as_deref().map(str::trim);
+                    if binary_path.is_some_and(str::is_empty) {
+                        return Err(Status::invalid_argument(format!(
+                            "merge_operations[{index}].deny_requests.binary_path must not be empty when set"
+                        )));
+                    }
+                    Ok(PolicyMergeOp::DenyRequests(openshell_policy::NetworkDenial {
+                        host: host.to_ascii_lowercase(),
+                        port,
+                        binary_path: binary_path.map(str::to_string),
+                    }))
+                }
             }
         })
         .collect()
@@ -7851,10 +7980,27 @@ fn require_mergeable_policy(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
     if !policy.is_cedar() {
         return Ok(());
     }
-    Err(Status::failed_precondition(
-        "incremental policy updates are not available for Cedar policies; edit the Cedar \
-         policy and replace it with `openshell policy set`",
-    ))
+    Err(cedar_takes_only_denials())
+}
+
+fn cedar_takes_only_denials() -> Status {
+    Status::failed_precondition(
+        "a Cedar policy takes only deny operations incrementally; to grant access or change \
+         rules, edit the Cedar policy and replace it with `openshell policy set`",
+    )
+}
+
+/// The denials of a Cedar sandbox's update, which may hold nothing else.
+fn cedar_denials_from_operations(
+    operations: &[PolicyMergeOp],
+) -> Result<Vec<openshell_policy::NetworkDenial>, Status> {
+    operations
+        .iter()
+        .map(|operation| match operation {
+            PolicyMergeOp::DenyRequests(denial) => Ok(denial.clone()),
+            _ => Err(cedar_takes_only_denials()),
+        })
+        .collect()
 }
 
 fn validate_merge_operations_for_server(operations: &[PolicyMergeOp]) -> Result<(), Status> {
@@ -7902,7 +8048,8 @@ fn map_policy_merge_error(error: openshell_policy::PolicyMergeError) -> Status {
         | openshell_policy::PolicyMergeError::EndpointNotFound { .. }
         | openshell_policy::PolicyMergeError::EndpointHasNoL7Inspection { .. }
         | openshell_policy::PolicyMergeError::UnsupportedEndpointProtocol { .. }
-        | openshell_policy::PolicyMergeError::EndpointHasNoAllowBase { .. } => {
+        | openshell_policy::PolicyMergeError::EndpointHasNoAllowBase { .. }
+        | openshell_policy::PolicyMergeError::DenyRequiresCedar { .. } => {
             Status::failed_precondition(error.to_string())
         }
         openshell_policy::PolicyMergeError::InvalidMergedPolicy { .. } => {
