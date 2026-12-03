@@ -7,6 +7,7 @@
 //! [`SandboxIdentityProvider`]; this module chooses the SPIRE adapter when
 //! `[openshell.gateway.spiffe_broker]` is configured.
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use openshell_core::config::{
     Config, GatewayJwtConfig, SpiffeBrokerConfig, SpiffeWorkloadIdentityConfig,
@@ -14,6 +15,8 @@ use openshell_core::config::{
 use openshell_core::sandbox_generation::SandboxGenerationId;
 use openshell_core::token_grant_failure::TokenGrantFailure;
 use openshell_spiffe::{SandboxIdentityProvider, SandboxSpiffeIdPrefix};
+use spiffe::{JwtBundleSet, WorkloadApiClient, WorkloadApiError};
+use tokio::sync::Mutex;
 
 /// Check the broker settings `config` enables without building them.
 ///
@@ -31,6 +34,13 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 pub struct SupervisorWorkloadIdentity {
     prefix: SandboxSpiffeIdPrefix,
     gateway_id: String,
+    workload_api_socket_path: std::path::PathBuf,
+    jwt_bundles: Arc<Mutex<Option<JwtBundleSnapshot>>>,
+}
+
+struct JwtBundleSnapshot {
+    fetched_at: Instant,
+    bundles: Arc<JwtBundleSet>,
 }
 
 impl SupervisorWorkloadIdentity {
@@ -73,6 +83,8 @@ impl SupervisorWorkloadIdentity {
         Ok(Some(Self {
             prefix,
             gateway_id: jwt.gateway_id.clone(),
+            workload_api_socket_path: workload.workload_api_socket_path.clone(),
+            jwt_bundles: Arc::default(),
         }))
     }
 
@@ -89,6 +101,34 @@ impl SupervisorWorkloadIdentity {
     ) -> Result<String, String> {
         self.prefix
             .supervisor_launch_spiffe_id(&self.gateway_id, sandbox_id, generation.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_test_jwt_bundles(&self, bundles: JwtBundleSet) {
+        *self.jwt_bundles.lock().await = Some(JwtBundleSnapshot {
+            fetched_at: Instant::now(),
+            bundles: Arc::new(bundles),
+        });
+    }
+
+    pub(crate) async fn jwt_bundles(&self) -> Result<Arc<JwtBundleSet>, WorkloadApiError> {
+        // Share a very recent bundle across grants. An expired snapshot never
+        // authorizes a request if the Workload API fails during refresh.
+        let mut snapshot = self.jwt_bundles.lock().await;
+        if let Some(snapshot) = snapshot.as_ref()
+            && snapshot.fetched_at.elapsed() < Duration::from_secs(5)
+        {
+            return Ok(snapshot.bundles.clone());
+        }
+
+        let endpoint = openshell_spiffe::workload_api_endpoint(&self.workload_api_socket_path);
+        let client = WorkloadApiClient::connect_to(&endpoint).await?;
+        let bundles = Arc::new(client.fetch_jwt_bundles().await?);
+        *snapshot = Some(JwtBundleSnapshot {
+            fetched_at: Instant::now(),
+            bundles: bundles.clone(),
+        });
+        Ok(bundles)
     }
 }
 
@@ -121,4 +161,44 @@ fn enabled(config: &Config) -> Result<Option<&SpiffeBrokerConfig>, String> {
         return Err("spiffe_broker requires a positive gateway_jwt.ttl_secs".into());
     }
     Ok(Some(broker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn jwt_bundles_serves_a_fresh_snapshot_and_never_a_stale_one() {
+        let identity = SupervisorWorkloadIdentity::from_settings(
+            Some(&SpiffeWorkloadIdentityConfig {
+                spiffe_id_prefix: "spiffe://test.example".into(),
+                workload_api_socket_path: "/nonexistent/workload.sock".into(),
+            }),
+            Some(&GatewayJwtConfig {
+                gateway_id: "bundle-test".into(),
+                ttl_secs: std::num::NonZeroU64::new(300),
+                signing_key_path: std::path::PathBuf::default(),
+                public_key_path: std::path::PathBuf::default(),
+                kid_path: std::path::PathBuf::default(),
+            }),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let bundles = Arc::new(JwtBundleSet::new());
+        let aged = |age| {
+            Some(JwtBundleSnapshot {
+                fetched_at: Instant::now().checked_sub(age).unwrap(),
+                bundles: bundles.clone(),
+            })
+        };
+        // The Workload API socket does not exist, so every refresh fails.
+        *identity.jwt_bundles.lock().await = aged(Duration::from_secs(6));
+        assert!(identity.jwt_bundles().await.is_err());
+        *identity.jwt_bundles.lock().await = aged(Duration::ZERO);
+        assert!(Arc::ptr_eq(
+            &identity.jwt_bundles().await.unwrap(),
+            &bundles
+        ));
+    }
 }

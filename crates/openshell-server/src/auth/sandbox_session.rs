@@ -321,11 +321,23 @@ pub async fn authorize_persisted(
     store: &Store,
     principal: &AuthenticatedSandboxSession,
 ) -> Result<PersistedSandboxIdentity, AuthRejection> {
-    let (_, identity) = load_identity(store, principal).await?;
+    authorize_persisted_sandbox(store, principal)
+        .await
+        .map(|(_, identity)| identity)
+}
+
+/// [`authorize_persisted`], also returning the sandbox record the identity
+/// was read from.
+#[allow(clippy::result_large_err)]
+pub async fn authorize_persisted_sandbox(
+    store: &Store,
+    principal: &AuthenticatedSandboxSession,
+) -> Result<(Sandbox, PersistedSandboxIdentity), AuthRejection> {
+    let (sandbox, identity) = load_identity(store, principal).await?;
     if principal.token_id != identity.gateway_token_id {
         return Err(stale_identity());
     }
-    Ok(identity)
+    Ok((sandbox, identity))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
