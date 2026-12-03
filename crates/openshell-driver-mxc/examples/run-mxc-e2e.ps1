@@ -46,6 +46,17 @@
 #   https-ca         - opt-in outbound HTTPS using the injected proxy CA.
 #   socket-owner-normalized         - opt in to equivalent Windows policy paths.
 #   socket-owner-normalized-default - equivalent spelling is denied by default.
+#   foreground-capture - foreground `sandbox create --no-tty` with stdout and stderr captured through
+#                      PIPES and no ssh.exe on PATH: complete, ordered, separate streams and the
+#                      workload's exit status (the way CI and scripts call it). processcontainer only.
+#   foreground-output-before-attach - a foreground create whose workload writes 4 MiB (2048 lines on
+#                      each of stdout and stderr) before the CLI attaches (the CLI is suspended): the first and
+#                      last line of both streams must arrive, or the loss must be reported. processcontainer only.
+#   foreground-client-gone - an ephemeral (`--no-keep`) foreground create whose CLI is killed before it
+#                      attaches: the finished sandbox must still be cleaned up. processcontainer only.
+#   foreground-stdin - foreground `sandbox create --no-tty` with a finite stdin (the CLI's stdin is a
+#                      redirected file): the workload reads all of it and sees EOF (`sort`), and the
+#                      CLI returns its output. processcontainer only.
 #   exec-restart     - sandbox exec (argv, env, cwd, exit status, output) and restart from
 #                      Completed and Stopped. processcontainer only.
 
@@ -243,13 +254,14 @@ function Quote-NativeArgument([string]$value) {
 # An optional stdinHandshake sends BeforeReady and keeps stdin open. After
 # reading the exact Ready prefix on stdout, it sends AfterReady and closes
 # stdin. The returned Stdout includes the Ready prefix.
-function Invoke-NativeCaptured([string]$filePath, [string[]]$argumentList, [int]$timeoutSeconds = 0, [hashtable]$stdinHandshake) {
+function Invoke-NativeCaptured([string]$filePath, [string[]]$argumentList, [int]$timeoutSeconds = 0, [hashtable]$stdinHandshake, $stdinText = $null) {
+    # $stdinText is deliberately untyped: a [string] parameter turns $null into '' and would close stdin.
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $filePath
     $startInfo.Arguments = (($argumentList | ForEach-Object { Quote-NativeArgument $_ }) -join ' ')
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardInput = $null -ne $stdinHandshake
+    $startInfo.RedirectStandardInput = ($null -ne $stdinHandshake) -or ($null -ne $stdinText)
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
 
@@ -268,6 +280,11 @@ function Invoke-NativeCaptured([string]$filePath, [string[]]$argumentList, [int]
     }
     $stderr = $process.StandardError.ReadToEndAsync()
     $stdoutPrefix = ''
+    if ($null -ne $stdinText) {
+        # A finite stdin: write it all, then close, so the CLI sees end of input.
+        $process.StandardInput.Write($stdinText)
+        $process.StandardInput.Close()
+    }
     if ($stdinHandshake) {
         try {
             $process.StandardInput.Write([string]$stdinHandshake.BeforeReady)
@@ -482,6 +499,74 @@ function Assert-ExecPrintsMarker([string]$sandboxName, [string]$workload, [strin
     if ($result.ExitCode -ne 0 -or ($result.Output -join '').Trim() -cne $marker) {
         throw "Exec did not print '$marker' with exit 0 (exit $($result.ExitCode)): $($result.Output)"
     }
+}
+
+# Foreground create captured through pipes: all 400 lines on each stream, in order, on the right
+# stream, and the workload's exit status (7). A client that hangs on a pipe never gets here: the
+# caller kills it on the timeout and the exit status check fails.
+function Test-ForegroundCapture($result) {
+    if ($null -eq $result) { throw 'sandbox create did not run' }
+    if ($result.ExitCode -ne 7) { throw "foreground create returned exit $($result.ExitCode), want the workload's 7 (stderr: $($result.Stderr))" }
+    foreach ($stream in @(
+        @{ Name = 'stdout'; Text = $result.Stdout; Prefix = 'o'; Other = 'e' },
+        @{ Name = 'stderr'; Text = $result.Stderr; Prefix = 'e'; Other = 'o' })) {
+        $all = @($stream.Text -split "`r?`n")
+        $own = @($all | Where-Object { $_ -match ('^' + $stream.Prefix + '\d+\s*$') })
+        if ($own.Count -ne 400) { throw "$($stream.Name): $($own.Count) of 400 workload lines arrived" }
+        for ($i = 0; $i -lt 400; $i++) {
+            if ($own[$i].Trim() -cne ($stream.Prefix + ($i + 1))) { throw "$($stream.Name): line $($i + 1) is '$($own[$i])', out of order or damaged" }
+        }
+        $foreign = @($all | Where-Object { $_ -match ('^' + $stream.Other + '\d+\s*$') })
+        if ($foreign.Count) { throw "$($stream.Name) carries $($foreign.Count) lines that belong to the other stream" }
+    }
+}
+
+# Foreground create with a finite stdin: `sort` reads it all, needs EOF to print, and exits 0.
+function Test-ForegroundStdin($result) {
+    if ($null -eq $result) { throw 'sandbox create did not run' }
+    if ($result.ExitCode -ne 0) { throw "foreground create returned exit $($result.ExitCode), want 0; the workload never saw EOF on stdin (stderr: $($result.Stderr))" }
+    $sorted = @(($result.Stdout -split "`r?`n") | Where-Object { $_ -match '^(apple|banana|cherry)\s*$' } | ForEach-Object { $_.Trim() })
+    if (($sorted -join ',') -cne 'apple,banana,cherry') { throw "sorted output was '$($sorted -join ',')', want apple,banana,cherry" }
+}
+
+# An ephemeral foreground create whose client disappeared before attaching: the workload has exited
+# (Completed), nobody will ever attach, and the sandbox must still be removed. Without a bound on
+# the wait for the declared client the supervisor never finalizes and the record stays Completed.
+function Test-ClientGoneCleanup([string]$sandboxName) {
+    $sawCompleted = $false; $last = ''
+    $deadline = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $deadline) {
+        $r = Invoke-NativeCaptured $cli @('sandbox', 'get', $sandboxName) 20
+        $last = ($r.Output -join ' ').Trim()
+        if ($last -match '(?i)not found|NotFound') {
+            if (-not $sawCompleted) { throw 'the sandbox vanished without ever reaching Completed, so this run did not exercise the case' }
+            return
+        }
+        if ($last -match '(?i)\bCompleted\b') { $sawCompleted = $true }
+        Start-Sleep -Seconds 3
+    }
+    throw "the ephemeral sandbox was still present 120 s after its client disappeared (completed seen: $sawCompleted; last: $last)"
+}
+
+# 4 MiB (2048 x 1 KB lines on each stream) written before the CLI attached. The reviewer's
+# case: eviction before attach used to look like a complete delivery (exit 0, first lines gone).
+function Test-OutputBeforeAttach([string]$outFile, [string]$errFile, [int]$exitCode) {
+    $present = @{}
+    foreach ($stream in @(@{ Name = 'stdout'; File = $outFile; Prefix = 'o' }, @{ Name = 'stderr'; File = $errFile; Prefix = 'e' })) {
+        $text = Get-Content -LiteralPath $stream.File -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        $own = @(($text -split "`r?`n") | Where-Object { $_ -match ('^' + $stream.Prefix + '\d+ ') } | ForEach-Object { ($_ -split ' ')[0] })
+        $present[$stream.Name] = $own
+    }
+    $complete = $true
+    foreach ($stream in @(@{ Name = 'stdout'; Prefix = 'o' }, @{ Name = 'stderr'; Prefix = 'e' })) {
+        $own = $present[$stream.Name]
+        if ($own.Count -ne 2048) { $complete = $false; continue }
+        for ($i = 0; $i -lt 2048; $i++) { if ($own[$i] -cne ($stream.Prefix + ($i + 1))) { $complete = $false; break } }
+    }
+    if ($complete -and $exitCode -eq 0) { return }
+    $detail = "stdout lines $($present['stdout'].Count)/2048 (first $($present['stdout'] | Select-Object -First 1)), stderr lines $($present['stderr'].Count)/2048 (first $($present['stderr'] | Select-Object -First 1)), exit $exitCode"
+    if ($exitCode -eq 0) { throw "output was lost but the CLI reported success: $detail" }
+    throw "output arrived incomplete: $detail"
 }
 
 function Test-ExecRestart([string]$sandboxName, [string]$workload, [string]$launchLog, [string]$exitFile) {
@@ -767,6 +852,22 @@ function Test-ServiceForwarding([string]$sandboxName, [string]$readyFile, [strin
 # Detect an agent *launch* failure (binary not found / not implemented) vs a
 # legitimate policy denial. Used to avoid false-passing a deny scenario when the
 # agent never actually ran.
+# Freeze and thaw another process (used to hold the CLI back so the workload runs ahead of it).
+if (-not ("OpenShellMxcFreeze" -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class OpenShellMxcFreeze
+{
+    [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr handle);
+    [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr handle);
+    public static int Suspend(IntPtr handle) { return NtSuspendProcess(handle); }
+    public static int Resume(IntPtr handle) { return NtResumeProcess(handle); }
+}
+'@
+}
+
 if (-not ("OpenShellMxcCtrlC" -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -1137,6 +1238,26 @@ try {
             Name = 'exec-restart'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
             SandboxId = 'exec'; Backends = 'process_container'; Kind = 'exec-restart'
             Description = 'structured argv, exit status, and fresh runtime with a retained workspace'
+        },
+        @{
+            Name = 'foreground-capture'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
+            SandboxId = 'fgc'; Backends = 'process_container'; Kind = 'foreground-capture'
+            Description = 'foreground create with output captured through pipes and no ssh.exe on PATH returns complete streams and the exit status'
+        },
+        @{
+            Name = 'foreground-output-before-attach'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
+            SandboxId = 'fgo'; Backends = 'process_container'; Kind = 'output-before-attach'
+            Description = 'a foreground create whose workload writes 4 MiB before the CLI attaches delivers every line or reports the loss'
+        },
+        @{
+            Name = 'foreground-client-gone'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
+            SandboxId = 'fgg'; Backends = 'process_container'; Kind = 'client-gone'
+            Description = 'an ephemeral foreground create whose CLI dies before attaching: the sandbox is still cleaned up'
+        },
+        @{
+            Name = 'foreground-stdin'; PolicyFile = Join-Path $policyDir 'fs-rw.yaml'
+            SandboxId = 'fgs'; Backends = 'process_container'; Kind = 'foreground-stdin'
+            Description = 'foreground create with a finite stdin: the workload reads all of it, sees EOF, and the CLI returns its output'
         }
     )
 
@@ -1324,6 +1445,18 @@ try {
                     $exitFile = Join-Path $DemoDir "exit-$runId.txt"
                     $command = @($workload, '--exit-on-file', $launchLog, $exitFile)
                 }
+            } elseif ($sc.Kind -in @('foreground-capture', 'foreground-stdin', 'client-gone', 'output-before-attach')) {
+                # The workload comes after `--` so the CLI attaches to it (a create without a command does not
+                # stream); driver config supplies the executable, as in the other command-based creates.
+                $command = @($cmdExe)
+                if ($sc.Kind -eq 'output-before-attach') {
+                    $pad = 'x' * 1000
+                    $big = @{ o = New-Object Text.StringBuilder; e = New-Object Text.StringBuilder }
+                    1..2048 | ForEach-Object { [void]$big.o.AppendLine("o$_ $pad"); [void]$big.e.AppendLine("e$_ $pad") }
+                    [IO.File]::WriteAllText((Join-Path $DemoDir 'big_o.txt'), $big.o.ToString())
+                    [IO.File]::WriteAllText((Join-Path $DemoDir 'big_e.txt'), $big.e.ToString())
+                }
+                $foregroundWorkload = if ($sc.Kind -eq 'output-before-attach') { 'type ' + (Join-Path $DemoDir 'big_o.txt') + '& type ' + (Join-Path $DemoDir 'big_e.txt') + ' 1>&2& exit /b 0' } elseif ($sc.Kind -eq 'foreground-stdin') { 'sort' } else { '(for /L %i in (1,1,400) do @(echo o%i& echo e%i 1>&2))& exit /b 7' }
             } else {
                 $command = @($cmdExe, "/c", "exit 0")
             }
@@ -1354,7 +1487,7 @@ try {
             try { Invoke-NativeCaptured $cli @("sandbox", "delete", $sandboxName) | Out-Null } catch {}
 
             # Run sandbox create; require artifact evidence for live workload tests.
-            $createOut = $null; $createExitCode = 0
+            $createOut = $null; $createExitCode = 0; $createResult = $null
             try {
                 $createArguments = @(
                     "sandbox", "create", "--name", $sandboxName,
@@ -1362,7 +1495,56 @@ try {
                     "--driver-config-json", $driverConfig
                 )
                 $createArguments += if ($sc.Kind -in @('host-service', 'gateway-kill', 'gateway-restart', 'exec-restart')) { '--detach' } else { '--no-tty' }
-                $createResult = Invoke-NativeCaptured $cli $createArguments
+                if ($sc.Kind -eq 'output-before-attach') {
+                    # Freeze the CLI as soon as the sandbox exists, let the workload write 4 MiB with nobody
+                    # attached, then thaw it: the output has to survive the wait for the client.
+                    $createArguments += @('--', $cmdExe, '/d', '/c', $foregroundWorkload)
+                    $ofile = Join-Path $resultDir 'before-attach.out.txt'; $efile = Join-Path $resultDir 'before-attach.err.txt'
+                    $p = Start-Process -FilePath $cli -ArgumentList (($createArguments | ForEach-Object { Quote-NativeArgument ([string]$_) }) -join ' ') `
+                        -PassThru -WindowStyle Hidden -RedirectStandardOutput $ofile -RedirectStandardError $efile
+                    $null = $p.Handle
+                    $created = $false
+                    for ($i = 0; $i -lt 1200 -and -not $p.HasExited; $i++) {
+                        if ((Get-Content -LiteralPath $ofile -Raw -ErrorAction SilentlyContinue) -match 'Created sandbox') { $created = $true; break }
+                        Start-Sleep -Milliseconds 10
+                    }
+                    if (-not $created) { if (-not $p.HasExited) { $p.Kill() }; throw "the CLI never reported the sandbox as created" }
+                    [void][OpenShellMxcFreeze]::Suspend($p.Handle)
+                    Start-Sleep -Seconds 10
+                    [void][OpenShellMxcFreeze]::Resume($p.Handle)
+                    if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'the CLI did not finish within 120 s after being thawed' }
+                    $p.WaitForExit()
+                    $createResult = @{ ExitCode = $p.ExitCode; Stdout = (Get-Content -LiteralPath $ofile -Raw -ErrorAction SilentlyContinue); Stderr = (Get-Content -LiteralPath $efile -Raw -ErrorAction SilentlyContinue); Output = @('thawed CLI finished') }
+                } elseif ($sc.Kind -eq 'client-gone') {
+                    # Start the CLI, then kill it as soon as the sandbox exists, before it can attach.
+                    $createArguments += @('--no-keep', '--', $cmdExe, '/d', '/c', 'exit /b 0')
+                    $goneOut = Join-Path $resultDir 'client-gone-create.out.txt'
+                    $goneErr = Join-Path $resultDir 'client-gone-create.err.txt'
+                    $gone = Start-Process -FilePath $cli -ArgumentList (($createArguments | ForEach-Object { Quote-NativeArgument ([string]$_) }) -join ' ') `
+                        -PassThru -WindowStyle Hidden -RedirectStandardOutput $goneOut -RedirectStandardError $goneErr
+                    $null = $gone.Handle
+                    $created = $false
+                    for ($i = 0; $i -lt 600 -and -not $gone.HasExited; $i++) {
+                        if ((Get-Content -LiteralPath $goneOut -Raw -ErrorAction SilentlyContinue) -match 'Created sandbox') { $created = $true; break }
+                        Start-Sleep -Milliseconds 25
+                    }
+                    if (-not $gone.HasExited) { $gone.Kill() }
+                    $gone.WaitForExit()
+                    if (-not $created) { throw "the CLI never reported the sandbox as created: $(Get-Content -LiteralPath $goneErr -Raw -ErrorAction SilentlyContinue)" }
+                    $createResult = @{ ExitCode = 0; Stdout = ''; Stderr = ''; Output = @('client killed after create') }
+                } elseif ($sc.Kind -in @('foreground-capture', 'foreground-stdin')) {
+                    $createArguments += @('--', $cmdExe, '/d', '/c', $foregroundWorkload)
+                    # Prove the attach needs no ssh.exe: drop every PATH entry that has one (a Win32-OpenSSH
+                    # ssh.exe never exits when its output is a pipe in a non-interactive session).
+                    $savedPath = $env:Path
+                    try {
+                        $env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'ssh.exe')) }) -join ';'
+                        $stdinText = if ($sc.Kind -eq 'foreground-stdin') { "banana`r`napple`r`ncherry`r`n" } else { $null }
+                        $createResult = Invoke-NativeCaptured $cli $createArguments 90 $null $stdinText
+                    } finally { $env:Path = $savedPath }
+                } else {
+                    $createResult = Invoke-NativeCaptured $cli $createArguments
+                }
                 $createOut = $createResult.Output
                 $createExitCode = $createResult.ExitCode
             } catch {
@@ -1487,6 +1669,46 @@ try {
                 } catch {
                     Bad "gateway-restart: $($_.Exception.Message)"
                     $results += [pscustomobject]@{ Scenario = $sc.Name; Result = 'FAIL'; Reason = $_.Exception.Message }
+                }
+            } elseif ($sc.Kind -eq 'output-before-attach') {
+                try {
+                    Test-OutputBeforeAttach $ofile $efile $createResult.ExitCode
+                    $reason = 'all 2048 lines on stdout and stderr, first to last, delivered after the workload ran 4 MiB ahead of the CLI'
+                    Ok "foreground-output-before-attach: $reason"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason=$reason }
+                } catch {
+                    Bad "foreground-output-before-attach: $($_.Exception.Message)"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='FAIL'; Reason=$_.Exception.Message }
+                }
+            } elseif ($sc.Kind -eq 'client-gone') {
+                try {
+                    Test-ClientGoneCleanup $sandboxName
+                    $reason = 'the CLI was killed before attaching, the workload completed, and the ephemeral sandbox was still removed'
+                    Ok "foreground-client-gone: $reason"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason=$reason }
+                } catch {
+                    Bad "foreground-client-gone: $($_.Exception.Message)"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='FAIL'; Reason=$_.Exception.Message }
+                }
+            } elseif ($sc.Kind -eq 'foreground-stdin') {
+                try {
+                    Test-ForegroundStdin $createResult
+                    $reason = 'a finite stdin reached the workload with EOF; sort printed apple, banana, cherry and exited 0'
+                    Ok "foreground-stdin: $reason"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason=$reason }
+                } catch {
+                    Bad "foreground-stdin: $($_.Exception.Message)"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='FAIL'; Reason=$_.Exception.Message }
+                }
+            } elseif ($sc.Kind -eq 'foreground-capture') {
+                try {
+                    Test-ForegroundCapture $createResult
+                    $reason = 'exit 7, 400 ordered lines on each of stdout and stderr, captured through pipes with no ssh.exe on PATH'
+                    Ok "foreground-capture: $reason"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='PASS'; Reason=$reason }
+                } catch {
+                    Bad "foreground-capture: $($_.Exception.Message)"
+                    $results += [pscustomobject]@{ Scenario=$sc.Name; Result='FAIL'; Reason=$_.Exception.Message }
                 }
             } elseif ($sc.Kind -eq 'exec-restart') {
                 try {
