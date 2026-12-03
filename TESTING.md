@@ -340,6 +340,27 @@ need different `TMACHINE_SSH_PORT` values (default 2222). The installer
 inputs, such as the Debian package and the images, come from `artifacts/`,
 built by `nix run .#build-artifacts` or downloaded by CI.
 
+#### Running on the host (`host` environment)
+
+A machine with `kind = "host"` is the machine the runner is on, not a VM. The
+runner runs the tests and collects the results locally, and tears nothing down.
+The `host` environment runs no playbooks, so it changes nothing: pair it with
+the `none` installer to run a family against an OpenShell that is already
+installed and configured. The machine must provide `openshell` on `PATH`, the
+gateway registered under `--gateway`, `cargo-nextest` and Git. The gateway must
+be healthy before the run starts. It needs no Ansible, and `--keep` and
+`TMACHINE_SSH_PORT` don't apply.
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment host --installer none --family conformance
+```
+
+A host environment that does run playbooks changes the machine for good, so the
+runner refuses to run it unless `TMACHINE_ALLOW_HOST=1` is set. Set it only on a
+disposable machine, as a non-root user with passwordless `sudo`. No such
+environment is defined.
+
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 

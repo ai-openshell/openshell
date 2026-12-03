@@ -230,6 +230,22 @@ let
     "keep-id"
     "private"
   ];
+  # Environments on the machine tmachine runs on. `host` has no playbooks, so it
+  # changes nothing: it attaches to an OpenShell that is already installed and
+  # configured, for a lane that can't run in a QEMU guest (such as the VM
+  # driver, which needs KVM). Use it with the `none` installer. The machine
+  # provides `openshell` on PATH, the registered gateway, cargo-nextest and Git.
+  hostEnvironments = [
+    {
+      name = "host";
+      machine = "host";
+      setup = {
+        use_galaxy = false;
+        playbooks = [ ];
+        inputs = { };
+      };
+    }
+  ];
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
     machines = [
       {
@@ -240,6 +256,12 @@ let
         name = "fedora";
         base_image = "${images.fedora}";
       }
+      {
+        # The machine tmachine runs on, not a VM. Only the host-* environments
+        # use it; see `hostEnvironments`.
+        name = "host";
+        kind = "host";
+      }
     ];
 
     environments =
@@ -249,7 +271,8 @@ let
         setup = setupOf base { };
       }) bases
       ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+      ++ podmanUsernsEnvironments
+      ++ hostEnvironments;
 
     installers = [
       {

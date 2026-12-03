@@ -3,7 +3,9 @@
 
 //! Running a bundle in one tmachine environment: provision it, copy the
 //! bundle in, wait for the gateway, run the tests, bring the results back,
-//! and always tear it down.
+//! and always tear it down. An environment on a `host` machine is this
+//! machine: the runner provisions it in place, runs the tests locally, and
+//! has nothing to tear down.
 //!
 //! Tests find the gateway the way the CLI does, so the runner points them at
 //! the one the installer registered with `OPENSHELL_GATEWAY` and at the
@@ -128,7 +130,8 @@ pub struct Run<'a> {
     /// Where `junit.xml`, `nextest.log` and, after a failure, the guest's
     /// `diagnostics/` go.
     pub results: &'a Path,
-    /// Keep the VM running after the tests until Enter is pressed.
+    /// Keep the VM running after the tests until Enter is pressed. A host
+    /// environment has no VM to keep.
     pub keep: bool,
     /// Run the bundle's `seed` tests, apply this disruption, and then run its
     /// `verify` tests, instead of running every test once.
@@ -163,21 +166,30 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
     }
 
     if run.keep {
-        eprintln!(
-            "==> {label}: {status}\n==> {label}: keeping the VM. Connect with `ssh -p {} tmachine@127.0.0.1` (password `tmachine`). Press Enter to tear it down.",
-            tmachine::ssh_port()
-        );
+        if session.is_host() {
+            eprintln!("==> {label}: {status}\n==> {label}: Press Enter to finish.");
+        } else {
+            eprintln!(
+                "==> {label}: {status}\n==> {label}: keeping the VM. Connect with `ssh -p {} tmachine@127.0.0.1` (password `tmachine`). Press Enter to tear it down.",
+                tmachine::ssh_port()
+            );
+        }
         // Off the runtime thread, so Ctrl-C still reaches the signal handlers.
         let _ =
             tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await;
     }
-    eprintln!("==> {label}: tearing down");
+    if session.is_host() {
+        eprintln!("==> {label}: done; the host keeps what the installer set up");
+    } else {
+        eprintln!("==> {label}: tearing down");
+    }
     session.down().await;
     status
 }
 
 /// Boot a tmachine environment by name, with OpenShell installed by the named
-/// installer.
+/// installer. For a host environment, set up this machine instead, which
+/// needs `TMACHINE_ALLOW_HOST=1`.
 async fn provision(config: &Config, environment: &str, installer: &str) -> Result<Session> {
     let names = |names: &mut dyn Iterator<Item = &String>| {
         names.map(String::as_str).collect::<Vec<_>>().join(", ")

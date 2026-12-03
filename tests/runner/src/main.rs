@@ -62,7 +62,9 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment to boot, e.g. `ubuntu-docker-rootful`. A
+    /// `host` or `host-*` environment uses this machine instead of booting a VM.
+    /// Running playbooks on it needs `TMACHINE_ALLOW_HOST=1`.
     #[arg(long)]
     environment: String,
     /// The tmachine installer that installs OpenShell, e.g. `deb`.
