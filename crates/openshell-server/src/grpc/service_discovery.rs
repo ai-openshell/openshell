@@ -5,28 +5,31 @@
 
 #[cfg(test)]
 mod freshness_tests;
+mod index;
+#[cfg(test)]
+mod index_tests;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use openshell_core::ObjectName;
 use openshell_core::proto::{
     DiscoveredServiceRoute, GetServiceRouteSnapshotRequest, GetServiceRouteSnapshotResponse,
     Sandbox, ServiceRouteEndpoint, ServiceRouteSnapshot, WatchServiceRoutesRequest,
     WatchServiceRoutesResponse,
 };
-use openshell_core::{ObjectName, ObjectWorkspace};
 use prost::Message as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use super::policy::DiscoveryConfigInputs;
-use super::service_advertisement::{Installation, OBJECT_TYPE, current_sandbox, validated_routes};
+use super::service_advertisement::{Installation, OBJECT_TYPE};
 use crate::ServerState;
 use crate::auth::principal::Principal;
 use crate::auth::workspace_authz::{
     MinWorkspaceRole, authorize_workspace, require_platform_admin, selected_workspace_name,
 };
-use crate::persistence::{ObjectCursor, ObjectRecord, current_time_ms};
+use crate::persistence::{ObjectCursor, current_time_ms};
 
 const MAX_RECORDS: usize = 1000;
 const MAX_ROUTES: usize = 4096;
@@ -45,8 +48,7 @@ const RECORD_CONCURRENCY: usize = 4;
 const MAX_CACHED_WORKSPACES: usize = 16;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
-type CachedView = Option<(tokio::time::Instant, Result<ServiceRouteSnapshot, Status>)>;
-type CacheSlot = Arc<tokio::sync::Mutex<CachedView>>;
+type CacheSlot = Arc<index::Slot>;
 
 #[derive(Debug)]
 pub struct DiscoveryState {
@@ -199,46 +201,24 @@ impl DiscoveryState {
                 return Err(Status::resource_exhausted("discovery cache busy"));
             }
         }
-        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        let slot = Arc::new(index::Slot::new());
         cache.insert(workspace.to_string(), (now, slot.clone()));
         Ok(slot)
     }
 }
 
 async fn cached_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     workspace: &str,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
-        let slot = state.discovery.slot(workspace).await?;
-        let mut cached = slot.lock().await;
-        if let Some((collected, result)) = cached.as_ref()
-            && collected.elapsed() < REFRESH_INTERVAL
-        {
-            // A cached route must never outlive the independently enforced lease.
-            let snapshot = result.clone()?;
-            return if snapshot.routes.iter().all(route_is_live) {
-                Ok(snapshot)
-            } else {
-                finish_snapshot(snapshot.routes)
-            };
-        }
-        let _permit = state
-            .discovery
-            .collections
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("discovery collections closed"))?;
-        let result = snapshot(state, workspace).await;
-        *cached = Some((tokio::time::Instant::now(), result.clone()));
-        result
-    })
-    .await
-    .map_err(|_| Status::unavailable("service discovery collection timed out"))?
+    state
+        .discovery
+        .slot(workspace)
+        .await?
+        .read(state, workspace)
+        .await
 }
 
-/// Captured only by discovery streams; credentials are never logged or persisted.
 #[derive(Clone)]
 pub struct BearerRecheck {
     pub(crate) chain: crate::auth::authenticator::AuthenticatorChain,
@@ -439,7 +419,7 @@ async fn selection_workspaces(
 }
 
 async fn selected_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     principal: &Principal,
     selection: &Selection,
     admitted_workspaces: &[String],
@@ -500,7 +480,7 @@ struct PreparedSnapshot {
 /// Caller/global capacity must be held before doing any authorization or
 /// workspace I/O. One deadline covers preparation through final reauthorization.
 async fn prepare_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     principal: &mut Principal,
     selection: &Selection,
     recheck: Option<&BearerRecheck>,
@@ -637,163 +617,29 @@ pub async fn watch(
     Ok(Response::new(ReceiverStream::new(rx)))
 }
 
-async fn records(state: &ServerState, workspace: &str) -> Result<Vec<ObjectRecord>, Status> {
-    let mut records = Vec::new();
-    let mut cursor: Option<ObjectCursor> = None;
-    let mut bytes = 0usize;
-    loop {
-        let page = state
-            .store
-            .list_after(OBJECT_TYPE, workspace, cursor.as_ref(), 128)
-            .await
-            .map_err(|_| Status::unavailable("service installation storage unavailable"))?;
-        for record in &page {
-            bytes = bytes.saturating_add(record.payload.len());
-            if bytes > MAX_BYTES || records.len() + page.len() > MAX_RECORDS {
-                return Err(Status::resource_exhausted(
-                    "service discovery collection limit exceeded",
-                ));
-            }
-        }
-        let full = page.len() == 128;
-        cursor = page.last().map(ObjectCursor::from);
-        records.extend(page);
-        if !full {
-            break;
-        }
-    }
-    Ok(records)
+/// Test-only synchronization; public RPCs read the maintained frame.
+#[cfg(test)]
+async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
+    let slot = state.discovery.slot(workspace).await?;
+    let result = slot.index.lock().await.refresh(state, workspace).await;
+    slot.publish(result.clone());
+    result
 }
 
-pub async fn snapshot(
-    state: &ServerState,
-    workspace: &str,
-) -> Result<ServiceRouteSnapshot, Status> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, collect(state, workspace))
-        .await
-        .map_err(|_| Status::unavailable("service discovery collection timed out"))?
-}
-
-async fn collect(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
-    let before = records(state, workspace).await?;
-    if before.is_empty() {
-        return finish_snapshot(Vec::new());
-    }
-    let inputs = DiscoveryConfigInputs::load(state, workspace).await?;
-    let validated = validate_installations(state, workspace, &inputs, before).await?;
-    publish_installations(state, workspace, &inputs, validated).await
-}
-
+#[derive(Clone)]
 struct ValidatedInstallation {
-    id: String,
     installation: Installation,
     sandbox: Sandbox,
     routes: Vec<openshell_core::proto::SandboxServiceRoute>,
 }
 
-async fn validate_installations(
+fn materialize_routes(
     state: &ServerState,
     workspace: &str,
-    inputs: &DiscoveryConfigInputs,
-    before: Vec<ObjectRecord>,
-) -> Result<Vec<ValidatedInstallation>, Status> {
-    use futures::{StreamExt as _, TryStreamExt as _};
-
-    futures::stream::iter(before)
-        .map(|object| async move {
-            let installation: Installation = serde_json::from_slice(&object.payload)
-                .map_err(|_| Status::internal("invalid service installation record"))?;
-            let Some((sandbox, routes)) =
-                validated_routes(state, &installation, Some(inputs)).await?
-            else {
-                return Ok(None);
-            };
-            if sandbox.object_workspace() != workspace {
-                return Err(Status::internal("installation workspace mismatch"));
-            }
-            Ok(Some(ValidatedInstallation {
-                id: object.id,
-                installation,
-                sandbox,
-                routes,
-            }))
-        })
-        .buffer_unordered(RECORD_CONCURRENCY)
-        .try_filter_map(|item| async move { Ok(item) })
-        .try_collect()
-        .await
-}
-
-async fn publish_installations(
-    state: &ServerState,
-    workspace: &str,
-    inputs: &DiscoveryConfigInputs,
-    validated: Vec<ValidatedInstallation>,
-) -> Result<ServiceRouteSnapshot, Status> {
-    use futures::{StreamExt as _, TryStreamExt as _};
-
-    // Refresh receipts after expensive validation. Lease resource-version churn
-    // is expected: compare serving identity, not a transaction-wide row version.
-    let mut latest: std::collections::HashMap<_, _> = records(state, workspace)
-        .await?
-        .into_iter()
-        .map(|r| (r.id.clone(), r))
-        .collect();
-    let mut parts = futures::stream::iter(validated)
-        .map(|previous| {
-            let record = latest.remove(&previous.id);
-            publish_installation(state, workspace, inputs, previous, record)
-        })
-        .buffer_unordered(RECORD_CONCURRENCY);
-    let mut routes = Vec::new();
-    while let Some(part) = parts.try_next().await? {
-        if routes.len() + part.len() > MAX_ROUTES {
-            return Err(Status::resource_exhausted(
-                "too many discovered service routes",
-            ));
-        }
-        routes.extend(part);
-    }
-    // Shared catalog, global settings and bulk declarations are collection-local.
-    // Changes invalidate the view; normal serving-lease renewal does not.
-    inputs.ensure_current(state).await?;
-    finish_snapshot(routes)
-}
-
-async fn publish_installation(
-    state: &ServerState,
-    workspace: &str,
-    inputs: &DiscoveryConfigInputs,
-    previous: ValidatedInstallation,
-    record: Option<ObjectRecord>,
+    installation: &Installation,
+    sandbox: &Sandbox,
+    installed_routes: Vec<openshell_core::proto::SandboxServiceRoute>,
 ) -> Result<Vec<DiscoveredServiceRoute>, Status> {
-    let Some(record) = record else {
-        return Ok(Vec::new());
-    };
-    let installation: Installation = serde_json::from_slice(&record.payload)
-        .map_err(|_| Status::internal("invalid service installation record"))?;
-    if !previous.installation.same_identity(&installation)
-        || installation.sequence < previous.installation.sequence
-        || (installation.sequence == previous.installation.sequence
-            && installation.expires_at_ms != previous.installation.expires_at_ms)
-    {
-        return Ok(Vec::new());
-    }
-    let Some(sandbox) = current_sandbox(state, &installation).await? else {
-        return Ok(Vec::new());
-    };
-    let installed_routes = if installation.sequence != previous.installation.sequence
-        || sandbox.metadata != previous.sandbox.metadata
-    {
-        // A renewed lease is reused only after checking its configuration
-        // and live authority too. Never manufacture a new expiry at read time.
-        let Some((_, routes)) = validated_routes(state, &installation, Some(inputs)).await? else {
-            return Ok(Vec::new());
-        };
-        routes
-    } else {
-        previous.routes
-    };
     let mut routes = Vec::new();
     for (bytes, route) in installation.routes.iter().zip(installed_routes) {
         let hostname = if route.application_hostname.is_empty() {
@@ -821,7 +667,7 @@ async fn publish_installation(
                 "service hostname exceeds DNS label limit",
             ));
         }
-        let version = installation_version(&installation, bytes)?;
+        let version = installation_version(installation, bytes)?;
         routes.push(DiscoveredServiceRoute {
             workspace: workspace.to_string(),
             sandbox: sandbox.object_name().to_string(),
@@ -1663,14 +1509,20 @@ mod tests {
         let start = tokio::time::Instant::now();
         let error = cached_snapshot(&state, "default").await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
-        assert_eq!(error.message(), "service discovery collection timed out");
+        assert_eq!(error.message(), "service discovery index not ready");
         assert!(start.elapsed() >= SNAPSHOT_TIMEOUT);
         assert!(start.elapsed() < SNAPSHOT_TIMEOUT + Duration::from_secs(1));
         drop(busy);
-        assert_eq!(
-            state.discovery.collections.available_permits(),
-            MAX_COLLECTIONS
-        );
+        tokio::time::resume();
+        // The background index survives a reader's deadline and releases its
+        // collection permit when hydration finishes.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.discovery.collections.available_permits() != MAX_COLLECTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1680,13 +1532,10 @@ mod tests {
         let mut route = discovered();
         route.expires_at =
             Some(openshell_core::time::timestamp_from_millis(current_time_ms() - 1).unwrap());
-        *slot.lock().await = Some((
-            tokio::time::Instant::now(),
-            Ok(ServiceRouteSnapshot {
-                routes: vec![route],
-                revision: "old".into(),
-            }),
-        ));
+        slot.publish(Ok(ServiceRouteSnapshot {
+            routes: vec![route],
+            revision: "old".into(),
+        }));
         assert!(
             cached_snapshot(&state, "default")
                 .await
@@ -1801,9 +1650,22 @@ mod tests {
                 tokio::select! { _=stopped.changed()=>break, ()=tokio::time::sleep(Duration::from_millis(1))=>{} }
             }
         });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while writes.load(std::sync::atomic::Ordering::Relaxed) <= 50 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         for _ in 0..3 {
             assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 51);
         }
+        let slot = state.discovery.slot("default").await.unwrap();
+        assert_eq!(
+            slot.index.lock().await.configuration_validations,
+            51,
+            "receipt churn must not rebuild validated configuration"
+        );
         stop.send(true).unwrap();
         renew.await.unwrap();
         assert!(writes.load(std::sync::atomic::Ordering::Relaxed) > 50);

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Collection-local inputs. No validated configuration survives a collection.
+//! Shared inputs for a configuration-validation pass of the discovery index.
 
 use std::collections::HashMap;
 

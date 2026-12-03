@@ -550,13 +550,21 @@ pub async fn app_endpoint_current(
     sandbox: &Sandbox,
     endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
 ) -> Result<bool, PersistenceError> {
+    app_endpoint_current_from(store, sandbox, endpoint).await
+}
+
+pub async fn app_endpoint_current_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+) -> Result<bool, PersistenceError> {
     let Some(metadata) = &sandbox.metadata else {
         return Ok(false);
     };
     let identity = PersistedSandboxIdentity::read(&metadata.annotations)
         .map_err(|error| PersistenceError::Decode(error.to_string()))?;
     let Some(assignment_row) = store
-        .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", &endpoint.pool_route)
+        .named_record(ASSIGNMENT_OBJECT_TYPE, "", &endpoint.pool_route)
         .await?
     else {
         return Ok(false);
@@ -571,7 +579,7 @@ pub async fn app_endpoint_current(
         return Ok(false);
     }
     let Some(row) = store
-        .get(OWNER_OBJECT_TYPE, &owner_object_id(&endpoint.pool_route))
+        .record(OWNER_OBJECT_TYPE, &owner_object_id(&endpoint.pool_route))
         .await?
     else {
         return Ok(false);
@@ -588,7 +596,7 @@ pub async fn app_endpoint_current(
         return Ok(false);
     }
     let Some(member_row) = store
-        .get(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
+        .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
         .await?
     else {
         return Ok(false);
@@ -613,7 +621,7 @@ pub async fn app_endpoint_current(
         return Ok(false);
     }
     let Some(report_row) = store
-        .get(
+        .record(
             REPORT_OBJECT_TYPE,
             &report_object_id(&owner.route, owner.auth_epoch),
         )
