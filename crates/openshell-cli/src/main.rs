@@ -1950,14 +1950,6 @@ enum SandboxCommands {
     /// enabling tools like `VSCode` Remote-SSH to connect to the sandbox.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     SshConfig {
-        /// Install the host entry in the OpenShell-managed SSH configuration and print its alias.
-        #[arg(long)]
-        install: bool,
-
-        /// Host alias to install. The default alias includes the sandbox and workspace.
-        #[arg(long, requires = "install")]
-        alias: Option<String>,
-
         /// Sandbox name (defaults to last-used sandbox).
         #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         name: Option<String>,
@@ -3951,23 +3943,9 @@ async fn run_async() -> Result<()> {
                                 std::process::exit(exit_code);
                             }
                         }
-                        SandboxCommands::SshConfig {
-                            install,
-                            alias,
-                            name,
-                        } => {
+                        SandboxCommands::SshConfig { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
-                            if install {
-                                let alias = openshell_cli::ssh::install_ssh_alias(
-                                    &ctx.name,
-                                    &name,
-                                    &cli.workspace,
-                                    alias.as_deref(),
-                                )?;
-                                println!("{alias}");
-                            } else {
-                                run::print_ssh_config(&ctx.name, &name, &cli.workspace)?;
-                            }
+                            run::print_ssh_config(&ctx.name, &name, &cli.workspace)?;
                         }
                         SandboxCommands::Provider(command) => match command {
                             SandboxProviderCommands::List {

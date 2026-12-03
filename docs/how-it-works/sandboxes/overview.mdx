@@ -928,8 +928,6 @@ openshell sandbox ssh-config my-sandbox
 Append the output to `~/.ssh/config` or use `--editor` on `sandbox create`/`sandbox connect` for automatic setup.
 If the gateway URL contains credentials, a path, a query, or a fragment, register it under a gateway name and use that name when generating the SSH config.
 
-Use `openshell sandbox ssh-config --install my-sandbox` to install an entry and print its host alias. Add `--alias <alias>` to choose a distinct alias for the same sandbox name on another gateway.
-
 On Linux images with Python 3, OpenSSH clients can forward Unix stream sockets owned by the workload user below `/sandbox`. The connection runs with the sandbox's workload permissions. The destination path must name the socket directly without symlinks.
 
 SSH config entries that an earlier release generated accept any host key, so
