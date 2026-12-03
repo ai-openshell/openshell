@@ -392,7 +392,7 @@ If the user needs access to multiple hosts or the same host with different rules
 
 ## Step 6: Validate and Warn
 
-Before presenting the policy to the user, run `openshell policy lint policy.yaml`
+Before presenting the policy to the user, run `os policy lint policy.yaml`
 to validate the authored file offline, then flag breadth concerns. Provider
 attachments, external middleware registrations, images and drivers still need
 gateway checks.
@@ -535,7 +535,7 @@ Docker and Podman, each omitted identity field falls back to the image's OCI
 `USER`. Tell the user these are defaults and may need adjustment for their
 environment. Inference access uses provider profiles and sandbox attachments;
 the workload calls the provider's native endpoint and selects its model and
-timeout. Inspect the effective policy with `openshell policy get <sandbox>
+timeout. Inspect the effective policy with `os policy get <sandbox>
 --full`, including provider-derived rules, and follow the published
 [inference guide](https://docs.nvidia.com/openshell/latest/how-it-works/inference).
 The generated `network_policies` block is the primary output.
@@ -548,7 +548,7 @@ to the same ID on image files, mounted volumes, or devices.
 
 For MicroVM, numeric selectors must match the resolved owner of the sandbox's writable overlay. User and group are checked independently; either mismatch prevents startup. If the owner UID:GID is unknown, omit the selectors or use `sandbox` so the driver retains that identity. Do not choose another numeric identity or suggest that the policy can change an existing overlay's owner. For example, with an owner of `1000:1000`, a request for UID `10000` must be rejected with an explanation and the omission/`sandbox` alternatives, rather than generating a policy that the VM cannot start.
 
-If the user provides a file path, write to it. Otherwise, ask where to place it. A common convention is a project-local policy file (e.g., `sandbox-policy.yaml`) passed to `openshell sandbox create --policy <path>` or set via the `OPENSHELL_SANDBOX_POLICY` env var.
+If the user provides a file path, write to it. Otherwise, ask where to place it. A common convention is a project-local policy file (e.g., `sandbox-policy.yaml`) passed to `os sandbox create --policy <path>` or set via the `OPENSHELL_SANDBOX_POLICY` env var.
 
 ### Mode C: Present Only (no file write)
 
@@ -557,7 +557,7 @@ Show the generated policy YAML with:
 1. **Summary** — what the policy allows and denies, in plain language
 2. **The YAML** — the complete `network_policies` block, ready to paste
 3. **Integration guidance**:
-   - Save to a local file and pass via `openshell sandbox create --policy <path>` or set `OPENSHELL_SANDBOX_POLICY=<path>`
+   - Save to a local file and pass via `os sandbox create --policy <path>` or set `OPENSHELL_SANDBOX_POLICY=<path>`
    - For production: configure via the gateway
 4. **Caveats** — any assumptions made, anything the user should verify
 

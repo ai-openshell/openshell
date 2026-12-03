@@ -21,13 +21,13 @@ Import the `aws` profile first; a gateway serves only the profiles you
 imported:
 
 ```shell
-openshell profile import --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/aws.yaml --global
+os profile import --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/aws.yaml --global
 ```
 
 Create a provider with AWS credentials:
 
 ```shell
-openshell provider create \
+os provider create \
   --name aws-prod \
   --type aws \
   --credential AWS_ACCESS_KEY_ID=AKIA... \
@@ -37,7 +37,7 @@ openshell provider create \
 For STS temporary credentials, include the session token:
 
 ```shell
-openshell provider create \
+os provider create \
   --name aws-sts \
   --type aws \
   --credential AWS_ACCESS_KEY_ID=ASIA... \
@@ -57,15 +57,15 @@ so create the provider with `--runtime-credentials` and no placeholder
 credential:
 
 ```shell
-openshell provider create --name my-aws --type aws-s3 --runtime-credentials
+os provider create --name my-aws --type aws-s3 --runtime-credentials
 
-openshell provider refresh configure my-aws \
+os provider refresh configure my-aws \
   --credential-key AWS_ACCESS_KEY_ID \
   --strategy aws-sts-assume-role \
   --material role_arn="arn:aws:iam::123456789012:role/SandboxS3Writer" \
   --material session_name="openshell-sandbox"
 
-openshell provider refresh rotate my-aws --credential-key AWS_ACCESS_KEY_ID
+os provider refresh rotate my-aws --credential-key AWS_ACCESS_KEY_ID
 ```
 
 The gateway resolves its own AWS credentials using the default credential chain
@@ -73,7 +73,7 @@ The gateway resolves its own AWS credentials using the default credential chain
 running on AWS, provide explicit IAM keys as refresh material:
 
 ```shell
-openshell provider refresh configure my-aws \
+os provider refresh configure my-aws \
   --credential-key AWS_ACCESS_KEY_ID \
   --strategy aws-sts-assume-role \
   --material role_arn="arn:aws:iam::123456789012:role/SandboxS3Writer" \

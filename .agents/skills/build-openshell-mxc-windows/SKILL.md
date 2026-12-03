@@ -117,7 +117,7 @@ In scope:
 - Refreshing a Windows checkout to the latest upstream GitHub `windows`.
 - Maintaining `tasks/windows.toml` and `tasks/scripts/windows-msvc.ps1`.
 - Running x64 and ARM64 MSVC checks.
-- Building x64 and ARM64 release binaries for `openshell-gateway`, `openshell`,
+- Building x64 and ARM64 release binaries for `openshell-gateway`, `os`,
   `openshell-supervisor`, and `openshell-windows-sandbox`.
 - Running workspace tests on a native x64 or ARM64 host.
 - Running focused unsupported-driver contract tests.
@@ -451,7 +451,7 @@ suite, and report a verified unsupported-host rejection independently from
 positive admission coverage.
 
 The real `forwarding` E2E scenario uses a native test-only echo agent inside MXC and
-`openshell forward service` to verify two exact request/reply exchanges through
+`os forward service` to verify two exact request/reply exchanges through
 the gateway, supervisor, and boundary. Dynamic ports and a per-workload nonce
 avoid mistaking unrelated listeners for success. This is managed-ingress
 coverage, not evidence that direct host ingress is fenced. Use
@@ -461,7 +461,7 @@ using `windows:build:mxc-fixtures` (or its `:x64` / `:arm64` variant). This fixt
 is not one of the four production deliverables; do not package it in releases.
 The `service-forwarding` scenario uses its HTTP mode to test named endpoint
 exposure, two exact GET responses through gateway routing, and HTTP 404 after
-endpoint deletion. This is distinct from `openshell forward service`; neither
+endpoint deletion. This is distinct from `os forward service`; neither
 scenario tests file upload or exclusive ingress enforcement.
 
 The real integration HTTPS test runs the same authenticated gateway harness with

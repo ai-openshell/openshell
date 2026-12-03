@@ -112,8 +112,8 @@ For another Gateway API implementation or an existing Gateway, follow that imple
 After the `EXTERNAL-IP` is assigned, register the gateway with the CLI:
 
 ```shell
-openshell gateway add http://<external-ip> --name production
-openshell status
+os gateway add http://<external-ip> --name production
+os status
 ```
 
 This setup is plaintext end-to-end and is intended for development. For external access, terminate TLS at the gateway as shown below.
@@ -130,7 +130,7 @@ Envoy Gateway only terminates TLS here — it does not perform OIDC. Do not enab
 
 Because Envoy terminates TLS, the OpenShell gateway never sees a client certificate, so client mTLS cannot provide identity on this path. Use OIDC bearer tokens for client identity instead.
 
-For an interactive login on a headless machine, set `OPENSHELL_NO_BROWSER=1` before running `openshell gateway add`. The CLI uses the Device Authorization Grant with S256 PKCE and prompts the user to approve the login from another browser. For unattended agents and CI, set `OPENSHELL_OIDC_CLIENT_SECRET` to use the OAuth2 client-credentials grant instead. The client id comes from `--oidc-client-id` (default `openshell-cli`); pass it explicitly if your identity provider uses a different id. Interactive users with a local browser get the Authorization Code flow with PKCE by default.
+For an interactive login on a headless machine, set `OPENSHELL_NO_BROWSER=1` before running `os gateway add`. The CLI uses the Device Authorization Grant with S256 PKCE and prompts the user to approve the login from another browser. For unattended agents and CI, set `OPENSHELL_OIDC_CLIENT_SECRET` to use the OAuth2 client-credentials grant instead. The client id comes from `--oidc-client-id` (default `openshell-cli`); pass it explicitly if your identity provider uses a different id. Interactive users with a local browser get the Authorization Code flow with PKCE by default.
 
 ### Provide a TLS certificate
 
@@ -169,11 +169,11 @@ Keep the certificate Secret in the release namespace. Referencing a Secret in an
 ### Register over HTTPS
 
 ```shell
-openshell gateway add https://gateway.example.com \
+os gateway add https://gateway.example.com \
   --name production \
   --oidc-issuer https://keycloak.example.com/realms/openshell \
   --oidc-client-id openshell-cli
-openshell status
+os status
 ```
 
 See [Authentication](/kubernetes/setup) for OIDC issuer, audience, and roles configuration.
@@ -271,7 +271,7 @@ When a Gateway terminates TLS, register its externally reachable `https://` endp
 
 The chart creates only a `Gateway` and a `GRPCRoute`. Browser and WebSocket
 traffic to exposed sandbox services — the URLs printed by
-`openshell service expose` — has no chart-managed route. Operators configure
+`os service expose` — has no chart-managed route. Operators configure
 it themselves.
 
 Service URLs use a hostname under the gateway's service base domain, which
@@ -304,7 +304,7 @@ hostnames are deterministic and unique per gateway, so exact-host
 `HTTPRoute`/`Ingress` rules route them unambiguously with the single shared
 wildcard certificate. The hostnames exist only once services are exposed, so
 the rules must be created as services are exposed — for example by automation
-that reads `openshell service list` or the gateway API and reconciles
+that reads `os service list` or the gateway API and reconciles
 exact-host routes per gateway. The chart does not create or manage these
 routes.
 

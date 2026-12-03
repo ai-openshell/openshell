@@ -759,22 +759,22 @@ shell before testing whether completions are working.
 First, ensure that you install `bash-completion` using your package manager.
 
   mkdir -p ~/.local/share/bash-completion/completions
-  os completions bash > ~/.local/share/bash-completion/completions/openshell
+  os completions bash > ~/.local/share/bash-completion/completions/os
 
 On macOS with Homebrew (install bash-completion first):
 
   mkdir -p $(brew --prefix)/etc/bash_completion.d
-  os completions bash > $(brew --prefix)/etc/bash_completion.d/openshell.bash-completion
+  os completions bash > $(brew --prefix)/etc/bash_completion.d/os.bash-completion
 
 \x1b[1mFISH\x1b[0m
 
   mkdir -p ~/.config/fish/completions
-  os completions fish > ~/.config/fish/completions/openshell.fish
+  os completions fish > ~/.config/fish/completions/os.fish
 
 \x1b[1mZSH\x1b[0m
 
   mkdir -p ~/.zfunc
-  os completions zsh > ~/.zfunc/_openshell
+  os completions zsh > ~/.zfunc/_os
 
 Then add the following to your .zshrc before compinit:
 

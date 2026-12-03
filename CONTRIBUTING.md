@@ -86,7 +86,7 @@ Public skills live in `skills/` and work without an OpenShell source checkout. I
 | `debug-inference` | Diagnose attached-provider inference, native endpoints, and migration from the retired managed endpoint |
 | `generate-sandbox-policy` | Generate YAML sandbox policies from requirements or API documentation |
 
-Public skills use `openshell --help` for installed command syntax and published OpenShell documentation for product concepts and configuration. They must not depend on repository-relative source or documentation files.
+Public skills use `os --help` for installed command syntax and published OpenShell documentation for product concepts and configuration. They must not depend on repository-relative source or documentation files.
 
 ### Agent Skills for Contributors
 
@@ -360,18 +360,18 @@ features, so use per-package checks to verify that Cedar is excluded.
 The `experimental` build flag includes Cedar. Build the gateway and supervisor
 with `--features experimental`, or use published Release Dev artifacts.
 
-## Building the `openshell` CLI
+## Building the `os` CLI
 
-Inside this repository, `openshell` is a local shortcut script at `scripts/bin/openshell`. The script will
+Inside this repository, `os` is a local shortcut script at `scripts/bin/os`. The script will
 
 1. Build `openshell-cli` if needed.
 2. Run the local debug CLI binary under `target/debug/os`.
 
-Because `mise` adds `scripts/bin` to `PATH` for this project, you can run `openshell` directly from the repo.
+Because `mise` adds `scripts/bin` to `PATH` for this project, you can run `os` directly from the repo. The deprecated `openshell` name links to the same script.
 
 ```bash
-openshell --help
-openshell sandbox create -- codex
+os --help
+os sandbox create -- codex
 ```
 
 ### Rust build cache

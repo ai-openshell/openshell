@@ -512,7 +512,7 @@ maintainer where to add it.
 Do not add new tests to `e2e/rust/`. You can edit or remove existing tests.
 See [Where a new test goes](#where-a-new-test-goes) for alternatives.
 
-Rust-based e2e tests that exercise the `openshell` CLI binary as a subprocess.
+Rust-based e2e tests that exercise the `os` CLI binary as a subprocess.
 They live in the `openshell-e2e` crate and use a shared harness for sandbox
 lifecycle management, output parsing, and cleanup.
 
@@ -1017,7 +1017,7 @@ The harness (`e2e/rust/src/harness/`) provides:
 
 | Module | Purpose |
 |---|---|
-| `binary` | Builds and resolves the `openshell` binary from the workspace |
+| `binary` | Builds and resolves the `os` binary from the workspace |
 | `container` | Container-engine selection and support containers for proxy tests |
 | `gateway` | Managed gateway restart controls for gateway-owned e2e runs |
 | `sandbox` | `SandboxGuard` RAII type — creates sandboxes and deletes them on drop |

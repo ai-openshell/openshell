@@ -13,7 +13,7 @@ Sandbox workload templates let workspace admins define reusable runtime shapes f
 ## Create a Template
 
 ```shell
-openshell sandbox template create gpu-kata \
+os sandbox template create gpu-kata \
   --image registry.example.com/agent:latest \
   --cpu 2 \
   --memory 4Gi \
@@ -30,7 +30,7 @@ For a separate template with driver-specific settings, create it with
 `--driver-config-json`:
 
 ```shell
-openshell sandbox template create gpu-kata-custom \
+os sandbox template create gpu-kata-custom \
   --image registry.example.com/agent:latest \
   --driver-config-json '{"kubernetes":{"pod":{"runtime_class_name":"kata-containers","node_selector":{"pool":"gpu"}}}}'
 ```
@@ -40,7 +40,7 @@ If you omit `--image`, the gateway applies its default sandbox image when a sand
 ## Create a Sandbox from a Template
 
 ```shell
-openshell sandbox create --template gpu-kata --provider github -- claude
+os sandbox create --template gpu-kata --provider github -- claude
 ```
 
 The `--template` flag cannot be combined with inline workload flags such as `--from`, `--cpu`, `--memory`, `--gpu`, `--env`, or `--driver-config-json`. Put those values on the template instead. Create-time policy and provider attachments remain part of the sandbox request, so each sandbox can keep its own access boundary.
@@ -48,16 +48,16 @@ The `--template` flag cannot be combined with inline workload flags such as `--f
 ## Manage Templates
 
 ```shell
-openshell sandbox template list
-openshell sandbox template list --label-selector team=runtime
-openshell sandbox template get gpu-kata
-openshell sandbox template delete gpu-kata
+os sandbox template list
+os sandbox template list --label-selector team=runtime
+os sandbox template get gpu-kata
+os sandbox template delete gpu-kata
 ```
 
 Use `--all-workspaces` with `sandbox template list` when you need an admin view across workspaces:
 
 ```shell
-openshell sandbox template list --all-workspaces
+os sandbox template list --all-workspaces
 ```
 
 For JSON or YAML, template list output contains `templates` and

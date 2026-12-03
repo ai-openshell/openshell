@@ -57,7 +57,7 @@ command -v jq
 command -v ruby
 ```
 
-The local `openshell` wrapper may recompile the CLI. If that fails, fix the local build or ask the operator before changing unrelated source.
+The local `os` wrapper may recompile the CLI. If that fails, fix the local build or ask the operator before changing unrelated source.
 
 ### Step 3: Verify GitHub Auth
 
@@ -103,13 +103,13 @@ the runtime task contract; legacy baked-task images fail startup. See
 Use the target gateway from the operator request or current session context. Do not assume a gateway name. If the operator did not specify one, list registered gateways and ask before launching when the correct target is ambiguous.
 
 ```bash
-openshell gateway list
+os gateway list
 
 gateway_name="<selected-gateway-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 
-openshell --gateway "$gateway_name" status
-openshell --gateway "$gateway_name" sandbox list
+os --gateway "$gateway_name" status
+os --gateway "$gateway_name" sandbox list
 ```
 
 Expected result: status returns successfully and sandbox listing completes. If the gateway is unreachable, the runtime cannot create sandboxes, or sandbox listing hangs, switch to `debug-openshell-cluster` and fix the gateway before launching gator.
@@ -122,7 +122,7 @@ Avoid duplicate gators for the same PR unless intentionally replacing a stuck or
 gateway_name="<selected-gateway-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 
-openshell --gateway "$gateway_name" sandbox list
+os --gateway "$gateway_name" sandbox list
 ```
 
 Look for names like `gtr-pr-<number>-watch`. If one exists, inspect its log before deleting or relaunching.
@@ -131,7 +131,7 @@ Look for names like `gtr-pr-<number>-watch`. If one exists, inspect its log befo
 
 Never paste raw operator text into shell arguments such as `--gateway`, `--name`, `--from`, issue numbers, or PR numbers. Normalize values before constructing launch commands.
 
-Use the operator-specified gateway or a gateway selected from `openshell gateway list`:
+Use the operator-specified gateway or a gateway selected from `os gateway list`:
 
 ```bash
 gateway_name="<selected-gateway-name>"
@@ -180,7 +180,7 @@ sandbox_name="gtr-pr-${pr_number}-watch"
 
 The launcher queries the gateway's selected compute driver and prepares the image through the selected build/import/publish or prebuilt path before importing provider profiles, configuring provider credentials and refresh, and starting the agent supervisor as the sandbox's canonical main process. The detached main process survives loss of the host CLI connection and reconnects to a restarted gateway. Unless `--keep` is set, the sandbox is marked ephemeral so the gateway deletes it after the canonical main process exits and its terminal result is finalized. `CONTAINER_ENGINE`, when set, must match Docker/Podman gateways or Docker for k3d imports; registry builds for Kubernetes may use either local engine.
 
-The launcher streams image-build and provisioning output until the detached workload is ready, then exits. Use `openshell logs <sandbox-name>` or the TUI for runtime output.
+The launcher streams image-build and provisioning output until the detached workload is ready, then exits. Use `os logs <sandbox-name>` or the TUI for runtime output.
 
 ### Launch An Issue Or Issue/PR Pair
 
@@ -325,11 +325,11 @@ sandbox_name="<safe-sandbox-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-openshell --gateway "$gateway_name" sandbox list
-openshell --gateway "$gateway_name" sandbox get "$sandbox_name"
+os --gateway "$gateway_name" sandbox list
+os --gateway "$gateway_name" sandbox get "$sandbox_name"
 ```
 
-If `sandbox get` is not supported by the local CLI shape, use `openshell sandbox --help` and follow the current command help.
+If `sandbox get` is not supported by the local CLI shape, use `os sandbox --help` and follow the current command help.
 
 ### Interpret Common Sentinels
 
@@ -365,7 +365,7 @@ sandbox_name="<safe-sandbox-name>"
 [[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
 [[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 
-openshell --gateway "$gateway_name" sandbox delete "$sandbox_name"
+os --gateway "$gateway_name" sandbox delete "$sandbox_name"
 ./.agents/agents/gator/run.sh \
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
@@ -379,7 +379,7 @@ When relaunching after a same-SHA infrastructure failure, say that the prior att
 
 ### Gateway Unreachable
 
-Symptoms: `openshell status` fails, `sandbox list` fails, sandbox remains pending, image build never starts.
+Symptoms: `os status` fails, `sandbox list` fails, sandbox remains pending, image build never starts.
 
 Action: load `debug-openshell-cluster` and diagnose the gateway/driver. Do not keep retrying gator launches against a dead gateway.
 

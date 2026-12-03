@@ -331,7 +331,7 @@ The RPM gateway package is configured for the Podman driver.
 
 On Apple Silicon macOS, `install.sh` stages the generated `openshell.rb`
 formula from the selected release in the `nvidia/openshell` Homebrew tap.
-Homebrew installs `openshell`, `openshell-gateway`, and the self-contained
+Homebrew installs `os` (with an `openshell` link), `openshell-gateway`, and the self-contained
 `openshell-driver-vm` with its embedded native supervisor. It ad-hoc signs the
 driver with the Hypervisor entitlement in `post_install` and owns the `brew
 services` gateway lifecycle. The service also leaves `OPENSHELL_DRIVERS` unset

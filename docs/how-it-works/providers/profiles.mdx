@@ -34,15 +34,15 @@ Provider profiles include these user-facing features:
 - An import-only catalog: the gateway serves the profiles you imported and nothing else. A gateway with none imported serves an empty catalog.
 - Gateway configuration can compose user-managed and interceptor-vended profile sources. Selecting only an interceptor makes its catalog authoritative by omission.
 - Platform-scoped and workspace-scoped profiles. A workspace profile takes precedence over a platform profile with the same ID inside that workspace, and the platform profile applies outside it. An interceptor-vended profile cannot share an ID with an imported one; that collision fails closed.
-- `openshell profile list` and `openshell profile describe` with table, YAML, and JSON output.
-- `openshell profile export`, `import`, `update`, `lint`, and `delete` for custom profiles.
-- Provider instances created from imported profile IDs with `openshell provider create --type <id>`.
+- `os profile list` and `os profile describe` with table, YAML, and JSON output.
+- `os profile export`, `import`, `update`, `lint`, and `delete` for custom profiles.
+- Provider instances created from imported profile IDs with `os provider create --type <id>`.
 - Provider instances whose submitted credentials can be stored by a configured gateway credential driver.
-- Profile-backed credential discovery for explicit `openshell provider create --from-existing` and `openshell provider update --from-existing` flows. The `google-vertex-ai` profile also supplements discovery with Vertex config env vars such as `VERTEX_AI_PROJECT_ID` and `VERTEX_AI_REGION`.
+- Profile-backed credential discovery for explicit `os provider create --from-existing` and `os provider update --from-existing` flows. The `google-vertex-ai` profile also supplements discovery with Vertex config env vars such as `VERTEX_AI_PROJECT_ID` and `VERTEX_AI_REGION`.
 - Just-in-time effective policy composition from sandbox policy plus attached provider profiles.
-- Runtime sandbox provider commands under `openshell sandbox provider list|attach|detach|status`, with an option to wait until the sandbox applies a change.
-- Credential refresh configuration with `openshell provider refresh status|configure|rotate|delete`.
-- Credential expiry metadata with `openshell provider update --credential-expires-at`; values accept Unix epoch milliseconds or ISO/RFC3339 timestamps.
+- Runtime sandbox provider commands under `os sandbox provider list|attach|detach|status`, with an option to wait until the sandbox applies a change.
+- Credential refresh configuration with `os provider refresh status|configure|rotate|delete`.
+- Credential expiry metadata with `os provider update --credential-expires-at`; values accept Unix epoch milliseconds or ISO/RFC3339 timestamps.
 - Dynamic token grants that use the sandbox's SPIFFE JWT-SVID as an OAuth2 client assertion and inject short-lived tokens into supported headers for matching profile endpoints.
 - Endpoint-bound static credential placeholders. The sandbox proxy resolves a static credential only for request hosts, ports, and paths declared by its provider profile or explicitly bound in sandbox policy for an endpointless profile.
 
@@ -255,7 +255,7 @@ The following provider profile design items are not part of the current behavior
 | Roadmap item | Current behavior |
 |---|---|
 | Binary-scoped credential injection | Static placeholder resolution is endpoint-scoped. Dynamic grants in single-route REST and multi-route inspection also require admission by their owning endpoint's policy, including its binary restrictions. L4-only credential forwarding retains endpoint-selector matching. |
-| Credential verification on create | `openshell provider create` does not yet probe provider verification endpoints or expose `--no-verify`. |
+| Credential verification on create | `os provider create` does not yet probe provider verification endpoints or expose `--no-verify`. |
 | Automatic credential scope extraction | OpenShell does not yet inspect upstream provider responses to discover credential scopes. |
 | Policy prover integration | OpenShell does not yet run the policy prover automatically on sandbox startup or block startup based on prover findings. |
 | Refresh telemetry as OCSF events | Credential refresh logs are secret-safe gateway logs. OCSF refresh events and metrics are future work. |
@@ -267,15 +267,15 @@ inference provider and call its native endpoint.
 
 A provider profile defines a provider type. It contains metadata, credential declarations, endpoint policy, binary policy, an informational provider category, and optional credential refresh metadata.
 
-Use `openshell profile` to discover, inspect, and manage reusable profile definitions. Use `openshell provider` to manage provider instances and their credential values. Provider profiles are the supported profile type.
+Use `os profile` to discover, inspect, and manage reusable profile definitions. Use `os provider` to manage provider instances and their credential values. Provider profiles are the supported profile type.
 
-Existing command names remain supported. `openshell provider list-profiles` is equivalent to `openshell profile list --type provider`, and `openshell provider profile export/import/update/lint/delete` invokes the same handlers as the corresponding `openshell profile` commands. The nested commands retain their existing arguments, output options, and workspace/global flags. New examples use the top-level form.
+Existing command names remain supported. `os provider list-profiles` is equivalent to `os profile list --type provider`, and `os provider profile export/import/update/lint/delete` invokes the same handlers as the corresponding `os profile` commands. The nested commands retain their existing arguments, output options, and workspace/global flags. New examples use the top-level form.
 
 List available profiles:
 
 ```shell
-openshell profile list
-openshell profile list --type provider -o json
+os profile list
+os profile list --type provider -o json
 ```
 
 The default table shows `NAME`, `TYPE`, `CATEGORY`, `SOURCE`, and `SCOPE`. `NAME` is the profile ID used by the other profile commands and by `provider create --type`. The optional `--type provider` filter selects provider profiles. Use `-o json` or `-o yaml` for structured output.
@@ -283,8 +283,8 @@ The default table shows `NAME`, `TYPE`, `CATEGORY`, `SOURCE`, and `SCOPE`. `NAME
 Inspect one profile before creating a provider:
 
 ```shell
-openshell profile describe github
-openshell profile describe github -o yaml
+os profile describe github
+os profile describe github -o yaml
 ```
 
 The description shows metadata, credential names and authentication settings, endpoints with their protocols and policy rule counts, allowed binaries, source, and scope. Endpoint details include TLS handling, permission for uninspected credential traffic, and MCP method and tool-name settings. A `tls: skip` endpoint is shown as a raw tunnel without L7 inspection or credential rewrite, even when it declares an L7 protocol and rules. Use JSON or YAML output to inspect the complete rule definitions. The description reads the reusable definition without reading credential values from provider instances. A missing profile ID returns an error.
@@ -294,10 +294,10 @@ For MCP endpoints, the text output labels `allow_all_known_mcp_methods` as `Allo
 List and describe use the selected workspace's effective catalog. Pass the inherited `--workspace` flag to select another workspace, or `--global` to target platform scope. Platform operations require Platform Admin access.
 
 ```shell
-openshell profile list --workspace team-ml
-openshell profile describe github --workspace team-ml
-openshell profile list --global
-openshell profile describe github --global
+os profile list --workspace team-ml
+os profile describe github --workspace team-ml
+os profile list --global
+os profile describe github --global
 ```
 
 A gateway serves exactly the profiles you imported. OpenShell ships no profiles inside the gateway binary, so a new gateway lists an empty catalog until you import one. When a configured gateway interceptor vends an authoritative provider profile catalog, that catalog becomes the visible source of truth: list, describe, export, provider creation, policy composition, and sandbox provider environment resolution use the interceptor-vended profiles.
@@ -317,8 +317,8 @@ profile's `binaries` and `endpoints` match your image and workload, import it
 directly from the repository:
 
 ```shell
-openshell profile lint --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/github.yaml
-openshell profile import --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/github.yaml --global
+os profile lint --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/github.yaml
+os profile import --url https://raw.githubusercontent.com/ai-openshell/openshell/main/providers/github.yaml --global
 ```
 
 `--url` accepts one HTTP or HTTPS `.yaml`, `.yml`, or `.json` profile. It cannot
@@ -335,19 +335,19 @@ but its credential is not injected and its traffic is denied.
 Lint a local profile before importing it:
 
 ```shell
-openshell profile lint -f providers/github.yaml
+os profile lint -f providers/github.yaml
 ```
 
 Import one profile file at platform scope:
 
 ```shell
-openshell profile import -f providers/github.yaml --global
+os profile import -f providers/github.yaml --global
 ```
 
 Import all non-recursive `*.yaml`, `*.yml`, and `*.json` files from a directory:
 
 ```shell
-openshell profile import --from ./providers --global
+os profile import --from ./providers --global
 ```
 
 Omit `--global` to import into the current workspace instead.
@@ -355,7 +355,7 @@ Omit `--global` to import into the current workspace instead.
 Export a profile as YAML, to edit or to keep before an upgrade:
 
 ```shell
-openshell profile export github -o yaml --global > github-profile.yaml
+os profile export github -o yaml --global > github-profile.yaml
 ```
 
 Import is create-only. It fails if a custom profile with the same ID already exists.
@@ -363,8 +363,8 @@ Import is create-only. It fails if a custom profile with the same ID already exi
 Update an existing custom profile by exporting the current custom profile, editing the file, and submitting the edited file back:
 
 ```shell
-openshell profile export github-profile -o yaml > github-profile.yaml
-openshell profile update github-profile -f github-profile.yaml
+os profile export github-profile -o yaml > github-profile.yaml
+os profile update github-profile -f github-profile.yaml
 ```
 
 Exported custom profiles include `resource_version`. OpenShell requires that version during update so stale files cannot silently overwrite newer profile definitions. The target ID in the command must match the profile ID in the file. Update accepts one file at a time. If an update would make dynamic token grants ambiguous for an attached sandbox, OpenShell rejects it before changing the profile.
@@ -372,7 +372,7 @@ Exported custom profiles include `resource_version`. OpenShell requires that ver
 Delete custom profiles by ID:
 
 ```shell
-openshell profile delete custom-api custom-alt
+os profile delete custom-api custom-alt
 ```
 
 Export accepts `-o yaml` or `-o json` and defaults to YAML. Lint also accepts `--from <directory>` and asks the gateway to validate the supplied definitions without storing them. Export, import, update, lint, and delete use the selected workspace unless you pass `--global`.
@@ -381,7 +381,7 @@ Profile IDs must use lowercase kebab-case with `a-z`, `0-9`, and `-`. No IDs are
 
 ### Category Enum
 
-The `category` field supplies the `CATEGORY` column in `openshell profile list`. Use one of these canonical YAML values:
+The `category` field supplies the `CATEGORY` column in `os profile list`. Use one of these canonical YAML values:
 
 | Value | Use for |
 |---|---|
@@ -530,9 +530,9 @@ import for compatibility.
 
 ### Profile Sections
 
-`id`, `display_name`, and `description` identify the profile. `id` is the value passed to `openshell provider create --type`.
+`id`, `display_name`, and `description` identify the profile. `id` is the value passed to `os provider create --type`.
 
-`category` supplies the `CATEGORY` column in `openshell profile list`. Use one of the values in the category enum.
+`category` supplies the `CATEGORY` column in `os profile list`. Use one of the values in the category enum.
 
 `credentials` declares the credential names, environment variables, auth metadata, optional refresh metadata, and optional dynamic token grant metadata for the provider type. The `auth_style` field accepts `basic`, `bearer`, `header`, `query`, `path`, or `path_subtree`.
 
@@ -574,15 +574,15 @@ Profile YAML can declare these refresh strategies:
 
 | Strategy | Behavior |
 |---|---|
-| `static` | Current credentials are updated through `openshell provider update`. The gateway does not mint a token. |
-| `external` | An external process updates current credentials through `openshell provider update`. The gateway does not mint a token. |
+| `static` | Current credentials are updated through `os provider update`. The gateway does not mint a token. |
+| `external` | An external process updates current credentials through `os provider update`. The gateway does not mint a token. |
 | `oauth2_refresh_token` | The gateway exchanges a refresh token for a short-lived access token. |
 | `oauth2_client_credentials` | The gateway mints a short-lived access token with OAuth2 client credentials. |
 | `google_service_account_jwt` | The gateway signs a Google service account JWT and exchanges it for an access token. |
 | `aws_sts_assume_role` | The gateway calls `sts:AssumeRole` and mints `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` in one operation. |
 | `github_app_installation` | The gateway signs a GitHub App JWT and mints an installation token restricted to explicit repositories and permissions. |
 
-`openshell provider refresh configure` accepts only gateway-mintable strategies: `oauth2-refresh-token`, `oauth2-client-credentials`, `google-service-account-jwt`, `aws-sts-assume-role`, and `github-app-installation`. Use `openshell provider update` for `static` and `external` refresh patterns.
+`os provider refresh configure` accepts only gateway-mintable strategies: `oauth2-refresh-token`, `oauth2-client-credentials`, `google-service-account-jwt`, `aws-sts-assume-role`, and `github-app-installation`. Use `os provider update` for `static` and `external` refresh patterns.
 
 Gateway-managed refresh strategies use these material keys:
 
@@ -631,9 +631,9 @@ Replace the example IDs with your app client ID, installation ID, and repository
 
 ```shell
 export GITHUB_APP_PRIVATE_KEY="$(cat /secure/path/github-app.pem)"
-openshell provider profile import -f github-app.yaml
-openshell provider create --name repo-reader --type github-app --runtime-credentials
-openshell provider refresh configure repo-reader \
+os provider profile import -f github-app.yaml
+os provider create --name repo-reader --type github-app --runtime-credentials
+os provider refresh configure repo-reader \
   --credential-key GITHUB_TOKEN \
   --strategy github-app-installation \
   --material client_id=Iv1.example \
@@ -642,25 +642,25 @@ openshell provider refresh configure repo-reader \
   --material 'permissions={"contents":"read"}' \
   --secret-material-env private_key=GITHUB_APP_PRIVATE_KEY
 unset GITHUB_APP_PRIVATE_KEY
-openshell provider refresh rotate repo-reader --credential-key GITHUB_TOKEN
-openshell provider refresh status repo-reader
-openshell sandbox create --provider repo-reader
+os provider refresh rotate repo-reader --credential-key GITHUB_TOKEN
+os provider refresh status repo-reader
+os sandbox create --provider repo-reader
 ```
 
 To share the private key through a workspace secret, enable workspace secrets
 on the gateway, then create the secret with the concrete installation endpoint:
 
 ```shell
-openshell secret create github-app-key \
+os secret create github-app-key \
   --value-file /secure/path/github-app.pem \
   --allowed-endpoint https://api.github.com/app/installations/12345/access_tokens
 ```
 
 In the refresh configuration above, replace `--secret-material-env
 private_key=GITHUB_APP_PRIVATE_KEY` with `--material-secret private_key=github-app-key`.
-The gateway reads the current key at each mint. Use `openshell secret update
+The gateway reads the current key at each mint. Use `os secret update
 github-app-key --value-file /secure/path/replacement.pem` followed by
-`openshell provider refresh rotate repo-reader --credential-key GITHUB_TOKEN`
+`os provider refresh rotate repo-reader --credential-key GITHUB_TOKEN`
 to test key rotation without reconfiguring the provider. The allowed endpoint
 must contain the installation ID, not `{installation_id}`.
 
@@ -683,11 +683,11 @@ the gateway withholds the other alias while refresh is active. To switch aliases
 delete the selected alias's refresh configuration first. Deletion retires the minted
 token from that provider alias. If you already switched aliases on an older gateway
 and the retired alias is still present, clear it explicitly. For example, after
-switching to `GITHUB_TOKEN`, run `openshell provider update repo-reader --credential GH_TOKEN=`.
+switching to `GITHUB_TOKEN`, run `os provider update repo-reader --credential GH_TOKEN=`.
 
 Older gateways allowed refresh states under `api_token` or both environment
 aliases. If these states cause a conflict, run
-`openshell provider refresh status repo-reader` without a credential filter,
+`os provider refresh status repo-reader` without a credential filter,
 delete the conflicting refresh configurations using their exact reported keys,
 and configure refresh again.
 
@@ -824,7 +824,7 @@ OpenShell supports two dynamic grant types:
 Create provider instances for token-grant-only profiles with `--runtime-credentials`. This records an empty provider instance and makes the runtime-resolved credential source explicit:
 
 ```shell
-openshell provider create \
+os provider create \
   --name spiffe-token-demo \
   --type spiffe-token-demo \
   --runtime-credentials
@@ -833,12 +833,12 @@ openshell provider create \
 For `token_exchange` profiles, the provider also stores the user subject token referenced by `token_grant.subject_token.credential`. That credential is gateway-only: the sandbox does not receive it as environment material, static credential binding metadata, or workload placeholder ownership. Create or update that provider credential from the current gateway OIDC login with `--from-oidc-token`. This requires an active named gateway that was registered for OIDC. The CLI copies the current OIDC access token and its expiry into the provider. If the stored gateway access token is expired and a refresh token is available, the CLI refreshes it first. OpenShell does not store the OIDC refresh token in the provider. When the stored subject-token credential expires, the gateway rejects intermediate token exchange until the provider is updated with a fresh token.
 
 ```shell
-openshell provider create \
+os provider create \
   --name custom-api \
   --type custom-api \
   --from-oidc-token
 
-openshell provider update custom-api \
+os provider update custom-api \
   --from-oidc-token
 ```
 
@@ -909,7 +909,7 @@ A provider instance stores concrete credentials and config for a profile type. `
 Create a GitHub provider from an imported `github` profile:
 
 ```shell
-openshell provider create \
+os provider create \
   --name work-github \
   --type github \
   --credential GITHUB_TOKEN
@@ -918,7 +918,7 @@ openshell provider create \
 Create a provider from local credentials discovered through the provider profile:
 
 ```shell
-openshell provider create \
+os provider create \
   --name work-claude \
   --type claude-code \
   --from-existing
@@ -933,7 +933,7 @@ back to the retired provider registry. The example `openai` profile discovers
 Create a provider from another imported profile:
 
 ```shell
-openshell provider create \
+os provider create \
   --name custom-api \
   --type custom-api \
   --credential CUSTOM_API_TOKEN
@@ -943,7 +943,7 @@ Create a provider whose credential is stored by a configured gateway credential
 driver:
 
 ```shell
-openshell provider create \
+os provider create \
   --name openai-stored \
   --type openai \
   --credential OPENAI_API_KEY
@@ -974,19 +974,19 @@ Provider profiles whose required credentials are fully runtime-resolvable throug
 Inspect the provider:
 
 ```shell
-openshell provider get custom-api
+os provider get custom-api
 ```
 
 Update provider credentials:
 
 ```shell
-openshell provider update custom-api --credential CUSTOM_API_TOKEN
+os provider update custom-api --credential CUSTOM_API_TOKEN
 ```
 
 Set or clear credential expiry metadata:
 
 ```shell
-openshell provider update custom-api \
+os provider update custom-api \
   --credential CUSTOM_API_TOKEN="$CUSTOM_API_TOKEN" \
   --credential-expires-at CUSTOM_API_TOKEN=2026-01-01T00:00:00Z
 ```
@@ -1075,7 +1075,7 @@ The profile YAML strategy values use underscores, while the CLI `--strategy` val
 Create the provider instance first:
 
 ```shell
-openshell provider create \
+os provider create \
   --name my-graph \
   --type microsoft-graph-mail \
   --credential MS_GRAPH_ACCESS_TOKEN
@@ -1088,7 +1088,7 @@ types whose profile declares compatible credential refresh metadata.
 Configure OAuth2 client credentials refresh:
 
 ```shell
-openshell provider refresh configure my-graph \
+os provider refresh configure my-graph \
   --credential-key MS_GRAPH_ACCESS_TOKEN \
   --strategy oauth2-client-credentials \
   --material tenant_id="$MS_TENANT_ID" \
@@ -1101,7 +1101,7 @@ openshell provider refresh configure my-graph \
 Configure OAuth2 refresh-token refresh:
 
 ```shell
-openshell provider refresh configure my-graph \
+os provider refresh configure my-graph \
   --credential-key MS_GRAPH_ACCESS_TOKEN \
   --strategy oauth2-refresh-token \
   --material client_id="$MS_CLIENT_ID" \
@@ -1114,12 +1114,12 @@ openshell provider refresh configure my-graph \
 Configure Google service account JWT refresh:
 
 ```shell
-openshell provider create \
+os provider create \
   --name drive-work \
   --type google-drive \
   --credential GOOGLE_DRIVE_ACCESS_TOKEN
 
-openshell provider refresh configure drive-work \
+os provider refresh configure drive-work \
   --credential-key GOOGLE_DRIVE_ACCESS_TOKEN \
   --strategy google-service-account-jwt \
   --material client_email="$GOOGLE_CLIENT_EMAIL" \
@@ -1138,14 +1138,14 @@ Use `--credential-expires-at` when the current provider credential already has a
 Force a refresh immediately:
 
 ```shell
-openshell provider refresh rotate my-graph \
+os provider refresh rotate my-graph \
   --credential-key MS_GRAPH_ACCESS_TOKEN
 ```
 
 Check refresh status:
 
 ```shell
-openshell provider refresh status my-graph
+os provider refresh status my-graph
 ```
 
 The status table includes `RECOVERY` and `FAILURE_CODE`. Clients should use the
@@ -1176,11 +1176,11 @@ No refresh configuration found for provider 'my-graph' credential 'MS_GRAPH_ACCE
 Delete refresh state for one credential:
 
 ```shell
-openshell provider refresh delete my-graph \
+os provider refresh delete my-graph \
   --credential-key MS_GRAPH_ACCESS_TOKEN
 ```
 
-Deleting refresh state clears the provider credential expiry only when that expiry came from the deleted refresh state, including an explicit Unix epoch expiry. If you later set a different expiry manually with `openshell provider update --credential-expires-at`, OpenShell preserves the manual value.
+Deleting refresh state clears the provider credential expiry only when that expiry came from the deleted refresh state, including an explicit Unix epoch expiry. If you later set a different expiry manually with `os provider update --credential-expires-at`, OpenShell preserves the manual value.
 
 ### Refresh Logs
 
@@ -1202,7 +1202,7 @@ Refresh updates the provider record. Sandboxes receive the updated credential th
 Attach providers when creating a sandbox with repeated `--provider` flags:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --name provider-demo \
   --provider work-claude \
   --provider work-github \
@@ -1216,13 +1216,13 @@ Updating a custom provider profile affects every provider instance whose `type` 
 Name a provider with `--provider` when creating a sandbox. If no provider has
 that name and it matches an imported profile ID, the CLI can create the
 provider from local profile discovery. The trailing sandbox command does not
-select a provider. Use `openshell sandbox provider attach` to add an existing
+select a provider. Use `os sandbox provider attach` to add an existing
 provider after creation.
 
 List providers attached to a sandbox:
 
 ```shell
-openshell sandbox provider list provider-demo
+os sandbox provider list provider-demo
 ```
 
 The list output includes provider name, provider type, credential key count, and config key count.
@@ -1320,13 +1320,13 @@ network_policies:
 Inspect the effective policy:
 
 ```shell
-openshell policy get provider-demo --full
+os policy get provider-demo --full
 ```
 
 Pull the round-trippable base policy without provider entries:
 
 ```shell
-openshell policy get provider-demo --base
+os policy get provider-demo --base
 ```
 
 Composition follows these rules:
@@ -1342,13 +1342,13 @@ Composition follows these rules:
 Attach an existing provider and wait until the sandbox can use it:
 
 ```shell
-openshell sandbox provider attach provider-demo work-github --wait --timeout 30
+os sandbox provider attach provider-demo work-github --wait --timeout 30
 ```
 
 Detach a provider and wait until the sandbox stops resolving its credentials:
 
 ```shell
-openshell sandbox provider detach provider-demo work-github --wait --timeout 30
+os sandbox provider detach provider-demo work-github --wait --timeout 30
 ```
 
 Attach and detach are idempotent. Attach validates that the provider exists before mutating the sandbox, and provider deletion fails while the provider is attached to any sandbox.
@@ -1360,8 +1360,8 @@ Without `--wait`, attach, detach, and update confirm that the gateway saved the 
 Each result includes a change record called a `receipt` in the API. Its ID lets you check the same change later, including after a timeout:
 
 ```shell
-openshell sandbox provider status provider-demo work-github --output json
-openshell sandbox provider status provider-demo work-github --receipt RECEIPT_ID --wait --timeout 30
+os sandbox provider status provider-demo work-github --output json
+os sandbox provider status provider-demo work-github --receipt RECEIPT_ID --wait --timeout 30
 ```
 
 Replace `RECEIPT_ID` with the `receipt_id` returned by attach, detach, or update. The ID always refers to the original change. If a later change replaces it, the status is `superseded` and the wait ends without reporting success.

@@ -33,7 +33,7 @@ pub fn openshell_bin() -> PathBuf {
         .map_or_else(|| workspace_root().join("target/debug/os"), PathBuf::from);
     assert!(
         bin.is_file(),
-        "openshell binary not found at {} — set OPENSHELL_BIN or run `cargo build -p openshell-cli` first",
+        "os binary not found at {} — set OPENSHELL_BIN or run `cargo build -p openshell-cli` first",
         bin.display()
     );
     bin
