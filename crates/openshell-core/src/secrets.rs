@@ -193,10 +193,27 @@ pub struct RewriteTargetResult {
 /// Credential-specific destinations authorized by the provider profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPlacement {
+    /// Header name only. Accepts a raw value or any `<scheme> <value>` form,
+    /// preserving the documented provider profile behavior.
     Header(String),
+    /// Header name and the exact value form an endpoint binding authorizes.
+    ExplicitHeader(String, HeaderValueForm),
     QueryParam(String),
     PathTemplate(String),
     PathSubtree(String),
+}
+
+/// How a credential placeholder is presented inside a header value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderValueForm {
+    /// The whole header value is the placeholder.
+    Raw,
+    /// `Bearer <placeholder>`.
+    Bearer,
+    /// `Basic <base64(user:placeholder)>`.
+    Basic,
+    /// Any other `<scheme> <placeholder>`. Observed only; never authorized.
+    OtherScheme,
 }
 
 pub(crate) const CREDENTIAL_PATH_SLOT: &str = "{credential}";
@@ -239,6 +256,12 @@ pub struct SecretResolver {
     policy_redaction_only: bool,
     placements: HashMap<String, CredentialPlacement>,
     request_location: Option<RequestCredentialLocation>,
+    /// Value form of the header currently being rewritten, if any.
+    header_form: Option<HeaderValueForm>,
+    /// Keys whose placement an endpoint binding set explicitly. They resolve
+    /// only at that placement: never in rewritten bodies, WebSocket messages,
+    /// or trusted signing.
+    explicit_placement_keys: HashSet<String>,
     denied_env_keys: HashSet<String>,
     identity_bound_env_keys: HashSet<String>,
     revision_fallback_allowed_revisions: HashMap<String, Arc<HashSet<u64>>>,
@@ -517,6 +540,8 @@ impl SecretResolver {
                 policy_redaction_only: false,
                 placements: HashMap::new(),
                 request_location: None,
+                header_form: None,
+                explicit_placement_keys: HashSet::new(),
                 denied_env_keys: HashSet::new(),
                 identity_bound_env_keys: HashSet::new(),
                 revision_fallback_allowed_revisions: HashMap::new(),
@@ -576,6 +601,8 @@ impl SecretResolver {
                     policy_redaction_only: false,
                     placements: HashMap::new(),
                     request_location: None,
+                    header_form: None,
+                    explicit_placement_keys: HashSet::new(),
                     denied_env_keys: HashSet::new(),
                     identity_bound_env_keys: HashSet::new(),
                     revision_fallback_allowed_revisions: HashMap::new(),
@@ -588,12 +615,14 @@ impl SecretResolver {
     pub fn merge<'a>(resolvers: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
         let mut by_placeholder = HashMap::new();
         let mut placements = HashMap::new();
+        let mut explicit_placement_keys = HashSet::new();
         let mut denied_env_keys = HashSet::new();
         let mut identity_bound_env_keys = HashSet::new();
         let mut revision_fallback_allowed_revisions = HashMap::new();
         for resolver in resolvers {
             by_placeholder.extend(resolver.by_placeholder.clone());
             placements.extend(resolver.placements.clone());
+            explicit_placement_keys.extend(resolver.explicit_placement_keys.iter().cloned());
             denied_env_keys.extend(resolver.denied_env_keys.iter().cloned());
             identity_bound_env_keys.extend(resolver.identity_bound_env_keys.iter().cloned());
             revision_fallback_allowed_revisions
@@ -607,6 +636,8 @@ impl SecretResolver {
                 policy_redaction_only: false,
                 placements,
                 request_location: None,
+                header_form: None,
+                explicit_placement_keys,
                 denied_env_keys,
                 identity_bound_env_keys,
                 revision_fallback_allowed_revisions,
@@ -644,6 +675,8 @@ impl SecretResolver {
             policy_redaction_only: self.policy_redaction_only,
             placements: self.placements.clone(),
             request_location: None,
+            header_form: None,
+            explicit_placement_keys: self.explicit_placement_keys.clone(),
             denied_env_keys,
             identity_bound_env_keys: bound_keys.clone(),
             revision_fallback_allowed_revisions,
@@ -660,11 +693,24 @@ impl SecretResolver {
         self
     }
 
+    /// Mark keys whose placement an endpoint binding set explicitly.
+    pub(crate) fn with_explicit_placement_keys(mut self, keys: HashSet<String>) -> Self {
+        self.explicit_placement_keys = keys;
+        self
+    }
+
     /// Select the actual structured request destination before resolving input.
     #[must_use]
     pub fn with_request_location(&self, location: RequestCredentialLocation) -> Self {
         let mut scoped = self.clone();
         scoped.request_location = Some(location);
+        scoped.header_form = None;
+        scoped
+    }
+
+    fn with_header_form(&self, form: HeaderValueForm) -> Self {
+        let mut scoped = self.clone();
+        scoped.header_form = Some(form);
         scoped
     }
 
@@ -687,8 +733,10 @@ impl SecretResolver {
             self.request_location,
             Some(RequestCredentialLocation::Body | RequestCredentialLocation::WebSocket)
         ) {
-            // Only explicit endpoint-policy rewrite wrappers choose these contexts.
-            return true;
+            // Only explicit endpoint-policy rewrite wrappers choose these
+            // contexts. A binding placement names the one location its
+            // credential may appear, which excludes payload rewriting.
+            return !self.explicit_placement_keys.contains(key);
         }
         let Some(placement) = self.placements.get(key) else {
             return matches!(self.request_location.as_ref(), Some(RequestCredentialLocation::Header(name)) if name.eq_ignore_ascii_case("authorization"));
@@ -698,6 +746,10 @@ impl SecretResolver {
                 CredentialPlacement::Header(expected),
                 Some(RequestCredentialLocation::Header(actual)),
             ) => expected.eq_ignore_ascii_case(actual),
+            (
+                CredentialPlacement::ExplicitHeader(expected, form),
+                Some(RequestCredentialLocation::Header(actual)),
+            ) => expected.eq_ignore_ascii_case(actual) && self.header_form == Some(*form),
             (
                 CredentialPlacement::QueryParam(expected),
                 Some(RequestCredentialLocation::QueryParam(actual)),
@@ -847,6 +899,13 @@ impl SecretResolver {
                 reason: UnresolvedPlaceholderReason::EndpointMismatch,
             });
         }
+        // Trusted transforms such as signing place the value themselves, which
+        // an explicit binding placement does not authorize. Such a key is not
+        // a signing input: an optional one is ignored, and a missing required
+        // one fails as unavailable at the caller.
+        if self.explicit_placement_keys.contains(key) {
+            return Ok(None);
+        }
         let placeholder = placeholder_for_env_key(key);
         let resolved = self
             .by_placeholder
@@ -899,8 +958,11 @@ impl SecretResolver {
         &self,
         value: &str,
     ) -> Result<Option<String>, UnresolvedPlaceholderError> {
+        // Each form classifies its own failures, so an unavailable credential
+        // in a correctly formed header is not reported as a placement mismatch.
+        let raw = self.with_header_form(HeaderValueForm::Raw);
         // Direct placeholder match: `x-api-key: openshell:resolve:env:KEY`
-        if let Some(secret) = self.resolve_placeholder(value.trim()) {
+        if let Some(secret) = raw.resolve_placeholder(value.trim()) {
             return Ok(Some(secret.to_string()));
         }
 
@@ -909,7 +971,9 @@ impl SecretResolver {
         // Basic auth decoding: `Basic <base64>` where the decoded content
         // contains a placeholder (e.g. `user:openshell:resolve:env:PASS`).
         if let Some(encoded) = basic_auth_token(trimmed)
-            && let Some(rewritten) = self.rewrite_basic_auth_token(encoded)?
+            && let Some(rewritten) = self
+                .with_header_form(HeaderValueForm::Basic)
+                .rewrite_basic_auth_token(encoded)?
         {
             return Ok(Some(format!("Basic {rewritten}")));
         }
@@ -917,18 +981,24 @@ impl SecretResolver {
         // Prefixed placeholder: `Bearer openshell:resolve:env:KEY`
         let Some(split_at) = trimmed.find(char::is_whitespace) else {
             if contains_reserved_credential_marker(trimmed) {
-                return Err(self.unresolved_for("header", trimmed));
+                return Err(raw.unresolved_for("header", trimmed));
             }
             return Ok(None);
         };
         let prefix = &trimmed[..split_at];
         let candidate = trimmed[split_at..].trim();
-        if let Some(secret) = self.resolve_placeholder(candidate) {
+        let form = if prefix.eq_ignore_ascii_case("bearer") {
+            HeaderValueForm::Bearer
+        } else {
+            HeaderValueForm::OtherScheme
+        };
+        let prefixed = self.with_header_form(form);
+        if let Some(secret) = prefixed.resolve_placeholder(candidate) {
             return Ok(Some(format!("{prefix} {secret}")));
         }
 
         if contains_reserved_credential_marker(candidate) {
-            return Err(self.unresolved_for("header", candidate));
+            return Err(prefixed.unresolved_for("header", candidate));
         }
 
         Ok(None)

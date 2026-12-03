@@ -5,7 +5,7 @@
 
 use crate::secrets::{
     CREDENTIAL_PATH_SLOT, CredentialPlacement, CredentialUseMarker, CredentialUses,
-    STALE_CREDENTIAL_VERSION, SecretResolver,
+    HeaderValueForm, STALE_CREDENTIAL_VERSION, SecretResolver,
 };
 use crate::{
     endpoint_path::EndpointPathPattern,
@@ -232,6 +232,8 @@ struct CompiledStaticCredentialEndpointBinding {
     host: HostPattern,
     port: u16,
     path: EndpointPathPattern,
+    /// Replaces the credential's profile placement at this endpoint.
+    placement: Option<CredentialPlacement>,
 }
 
 #[derive(Debug, Clone)]
@@ -706,16 +708,28 @@ impl ProviderCredentialState {
             // safely, so expose no endpoint-scoped resolver.
             return (None, None, revision);
         };
-        let allowed: HashSet<String> = inner
-            .static_credential_bindings
-            .iter()
-            .filter(|(_, binding)| {
-                binding.endpoints.iter().any(|endpoint| {
-                    static_credential_endpoint_matches(endpoint, &host_labels, port, &request_path)
-                })
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
+        let mut allowed = HashSet::new();
+        let mut placements = HashMap::new();
+        let mut explicit_placement_keys = HashSet::new();
+        for (key, binding) in &inner.static_credential_bindings {
+            match endpoint_placement(binding, &host_labels, port, &request_path) {
+                EndpointPlacement::Authorized {
+                    placement,
+                    explicit,
+                } => {
+                    allowed.insert(key.clone());
+                    placements.insert(key.clone(), placement.clone());
+                    if explicit {
+                        explicit_placement_keys.insert(key.clone());
+                    }
+                }
+                // Bindings that disagree on placement for one request select
+                // no location, so the credential is not resolved.
+                EndpointPlacement::Conflicting | EndpointPlacement::Unbound => {
+                    placements.insert(key.clone(), binding.placement.clone());
+                }
+            }
+        }
         let classifier = inner.body_inventory_available.then(|| {
             Arc::new(crate::secrets::body::BodyCredentialClassifier::new(
                 inner.combined_resolver.as_deref(),
@@ -754,18 +768,13 @@ impl ProviderCredentialState {
             let scoped = resolver
                 .as_ref()
                 .clone()
-                .with_placements(
-                    inner
-                        .static_credential_bindings
-                        .iter()
-                        .map(|(key, binding)| (key.clone(), binding.placement.clone()))
-                        .collect(),
-                )
+                .with_placements(placements)
                 .scoped_to_env_keys(
                     &inner.known_static_credential_keys,
                     &allowed,
                     revision_fallback_allowed_revisions,
-                );
+                )
+                .with_explicit_placement_keys(explicit_placement_keys);
             // Attributed to the same snapshot as `revision` above.
             Arc::new(self.track_resolver(scoped, &inner))
         });
@@ -1456,51 +1465,128 @@ fn compile_static_credential_bindings(
 fn compile_credential_placement(
     metadata: &crate::proto::ProviderProfileCredential,
 ) -> Result<CredentialPlacement, StaticCredentialBindingError> {
-    let style = metadata.auth_style.trim().to_ascii_lowercase();
     // Authored profiles may retain fields for other auth styles. Only the
     // selected style grants a location; unused fields grant no authority.
+    placement_from_fields(
+        &metadata.auth_style,
+        &metadata.header_name,
+        &metadata.query_param,
+        &metadata.path_template,
+    )
+    .ok_or_else(|| {
+        binding_error("static credential placement metadata has an invalid request location")
+    })
+}
+
+/// Compile the request location an endpoint credential binding authorizes.
+///
+/// Unlike provider profile metadata, a binding placement must not carry
+/// fields that its `auth_style` does not use, so an authored binding cannot
+/// appear to authorize a location that it does not.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the invalid field.
+pub fn endpoint_credential_placement(
+    placement: &crate::proto::NetworkCredentialPlacement,
+) -> Result<CredentialPlacement, String> {
+    let style = placement.auth_style.trim().to_ascii_lowercase();
+    let (required, diagnostic) = match style.as_str() {
+        "basic" => (None, ""),
+        "bearer" | "header" => (
+            Some("header_name"),
+            "header_name must be a non-empty HTTP header name",
+        ),
+        "query" => (
+            Some("query_param"),
+            "query_param must be non-empty and must not contain control characters or &=#?",
+        ),
+        "path" | "path_subtree" => (
+            Some("path_template"),
+            "path_template must start with '/', contain {credential} exactly once, and must not contain control characters, '?' or '#'",
+        ),
+        "" => return Err("auth_style is required".to_string()),
+        _ => {
+            return Err(format!(
+                "unsupported auth_style '{}'; use basic, bearer, header, query, path, or path_subtree",
+                placement.auth_style
+            ));
+        }
+    };
+    for (field, value) in [
+        ("header_name", &placement.header_name),
+        ("query_param", &placement.query_param),
+        ("path_template", &placement.path_template),
+    ] {
+        if required != Some(field) && !value.is_empty() {
+            return Err(format!("{field} is not used by auth_style {style}"));
+        }
+    }
+    let compiled = placement_from_fields(
+        &placement.auth_style,
+        &placement.header_name,
+        &placement.query_param,
+        &placement.path_template,
+    )
+    .ok_or_else(|| diagnostic.to_string())?;
+    // An explicit binding authorizes one exact header value form, unlike a
+    // profile placement, which accepts any form in its header.
+    Ok(match (style.as_str(), compiled) {
+        ("bearer", CredentialPlacement::Header(name)) => {
+            CredentialPlacement::ExplicitHeader(name, HeaderValueForm::Bearer)
+        }
+        ("header", CredentialPlacement::Header(name)) => {
+            CredentialPlacement::ExplicitHeader(name, HeaderValueForm::Raw)
+        }
+        ("basic", CredentialPlacement::Header(name)) => {
+            CredentialPlacement::ExplicitHeader(name, HeaderValueForm::Basic)
+        }
+        (_, compiled) => compiled,
+    })
+}
+
+fn placement_from_fields(
+    auth_style: &str,
+    header_name: &str,
+    query_param: &str,
+    path_template: &str,
+) -> Option<CredentialPlacement> {
+    let style = auth_style.trim().to_ascii_lowercase();
     let placement = match style.as_str() {
         "basic" => CredentialPlacement::Header("authorization".into()),
         "header" | "bearer"
-            if !metadata.header_name.trim().is_empty()
-                && metadata
-                    .header_name
+            if !header_name.trim().is_empty()
+                && header_name
                     .trim()
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) =>
         {
-            CredentialPlacement::Header(metadata.header_name.trim().to_ascii_lowercase())
+            CredentialPlacement::Header(header_name.trim().to_ascii_lowercase())
         }
         "query"
-            if !metadata.query_param.trim().is_empty()
-                && !metadata
-                    .query_param
+            if !query_param.trim().is_empty()
+                && !query_param
                     .chars()
                     .any(|c| c.is_control() || "&=#?".contains(c)) =>
         {
-            CredentialPlacement::QueryParam(metadata.query_param.trim().to_string())
+            CredentialPlacement::QueryParam(query_param.trim().to_string())
         }
         "path" | "path_subtree"
-            if metadata.path_template.starts_with('/')
-                && metadata.path_template.matches(CREDENTIAL_PATH_SLOT).count() == 1
-                && !metadata
-                    .path_template
+            if path_template.starts_with('/')
+                && path_template.matches(CREDENTIAL_PATH_SLOT).count() == 1
+                && !path_template
                     .chars()
                     .any(|c| c.is_control() || "?#".contains(c)) =>
         {
             if style == "path_subtree" {
-                CredentialPlacement::PathSubtree(metadata.path_template.clone())
+                CredentialPlacement::PathSubtree(path_template.to_string())
             } else {
-                CredentialPlacement::PathTemplate(metadata.path_template.clone())
+                CredentialPlacement::PathTemplate(path_template.to_string())
             }
         }
-        _ => {
-            return Err(binding_error(
-                "static credential placement metadata has an invalid request location",
-            ));
-        }
+        _ => return None,
     };
-    Ok(placement)
+    Some(placement)
 }
 
 fn compile_static_credential_endpoint(
@@ -1508,11 +1594,21 @@ fn compile_static_credential_endpoint(
 ) -> Result<CompiledStaticCredentialEndpointBinding, StaticCredentialBindingError> {
     let host = HostPattern::new(&endpoint.host)
         .map_err(|_| binding_error("static credential binding contains an invalid endpoint"))?;
+    let placement = endpoint
+        .placement
+        .as_ref()
+        .map(|placement| {
+            endpoint_credential_placement(placement).map_err(|_| {
+                binding_error("static credential binding contains an invalid endpoint placement")
+            })
+        })
+        .transpose()?;
     Ok(CompiledStaticCredentialEndpointBinding {
         host,
         port: u16::try_from(endpoint.port)
             .map_err(|_| binding_error("static credential binding contains an invalid endpoint"))?,
         path: EndpointPathPattern::new(&endpoint.path),
+        placement,
     })
 }
 
@@ -1581,6 +1677,46 @@ fn binding_error(message: &str) -> StaticCredentialBindingError {
     StaticCredentialBindingError {
         message: message.to_string(),
     }
+}
+
+enum EndpointPlacement<'a> {
+    Authorized {
+        placement: &'a CredentialPlacement,
+        /// Some matching endpoint binding set this placement itself.
+        explicit: bool,
+    },
+    Conflicting,
+    Unbound,
+}
+
+/// Select the placement every endpoint of `binding` matching this request
+/// authorizes. An endpoint without its own placement uses the profile one.
+fn endpoint_placement<'a>(
+    binding: &'a CompiledStaticCredentialBinding,
+    host_labels: &[&str],
+    port: u16,
+    path: &str,
+) -> EndpointPlacement<'a> {
+    let mut selected = None;
+    let mut explicit = false;
+    for endpoint in &binding.endpoints {
+        if !static_credential_endpoint_matches(endpoint, host_labels, port, path) {
+            continue;
+        }
+        explicit |= endpoint.placement.is_some();
+        let placement = endpoint.placement.as_ref().unwrap_or(&binding.placement);
+        match selected {
+            None => selected = Some(placement),
+            Some(previous) if previous == placement => {}
+            Some(_) => return EndpointPlacement::Conflicting,
+        }
+    }
+    selected.map_or(EndpointPlacement::Unbound, |placement| {
+        EndpointPlacement::Authorized {
+            placement,
+            explicit,
+        }
+    })
 }
 
 fn static_credential_endpoint_matches(
@@ -1786,6 +1922,7 @@ mod tests {
                 host: host.to_string(),
                 port,
                 path: path.to_string(),
+                placement: None,
             }],
             credential_identity: "provider-a:API_KEY".to_string(),
             workload_credential_handle: String::new(),
@@ -1882,6 +2019,406 @@ mod tests {
                     .rewrite_header_value_for_name("Authorization", current)
                     .unwrap(),
                 Some(if revision == 7 { "initial" } else { "rotated" }.into())
+            );
+        }
+    }
+
+    fn endpoint(
+        host: &str,
+        path: &str,
+        placement: Option<(&str, &str)>,
+    ) -> StaticCredentialEndpointBinding {
+        StaticCredentialEndpointBinding {
+            host: host.to_string(),
+            port: 443,
+            path: path.to_string(),
+            placement: placement.map(|(auth_style, header_name)| {
+                crate::proto::NetworkCredentialPlacement {
+                    auth_style: auth_style.to_string(),
+                    header_name: header_name.to_string(),
+                    ..Default::default()
+                }
+            }),
+        }
+    }
+
+    fn multi_endpoint_state(
+        endpoints: Vec<StaticCredentialEndpointBinding>,
+        metadata: HashMap<String, crate::proto::ProviderProfileCredential>,
+    ) -> ProviderCredentialState {
+        let mut bound = binding("unused.example.com", 443, "/**");
+        bound.endpoints = endpoints;
+        ProviderCredentialState::from_bound_environment(
+            7,
+            HashMap::from([("API_KEY".into(), "synthetic".into())]),
+            HashMap::new(),
+            metadata,
+            HashMap::from([("API_KEY".into(), bound)]),
+            vec![],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn endpoint_placements_bind_one_credential_to_independent_locations() {
+        let state = multi_endpoint_state(
+            vec![
+                endpoint(
+                    "bearer.example.com",
+                    "/**",
+                    Some(("bearer", "Authorization")),
+                ),
+                endpoint("raw.example.com", "/**", Some(("header", "x-api-key"))),
+                endpoint("profile.example.com", "/**", None),
+            ],
+            placement_metadata("query"),
+        );
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        let bearer = format!("Bearer {reference}");
+        let at = |host: &str| state.resolver_for_endpoint(host, 443, "/v1").unwrap();
+
+        assert_eq!(
+            at("bearer.example.com")
+                .rewrite_header_value_for_name("Authorization", &bearer)
+                .unwrap(),
+            Some("Bearer synthetic".into())
+        );
+        assert!(
+            at("bearer.example.com")
+                .rewrite_header_value_for_name("x-api-key", &reference)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert_eq!(
+            at("raw.example.com")
+                .rewrite_header_value_for_name("X-Api-Key", &reference)
+                .unwrap(),
+            Some("synthetic".into())
+        );
+        assert!(
+            at("raw.example.com")
+                .rewrite_header_value_for_name("Authorization", &bearer)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        // An endpoint without its own placement keeps the profile placement.
+        assert!(
+            at("profile.example.com")
+                .rewrite_header_value_for_name("Authorization", &bearer)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert_eq!(
+            at("profile.example.com")
+                .with_request_location(crate::secrets::RequestCredentialLocation::QueryParam(
+                    "api_key".into()
+                ))
+                .resolve_placeholder(&reference),
+            Some("synthetic")
+        );
+        // A binding's placement cannot follow the credential to a destination
+        // that no binding authorizes.
+        assert!(
+            at("other.example.com")
+                .rewrite_header_value_for_name("X-Api-Key", &reference)
+                .unwrap_err()
+                .is_endpoint_mismatch()
+        );
+    }
+
+    #[test]
+    fn endpoint_placement_enforces_the_header_value_form() {
+        use base64::Engine as _;
+        let state = multi_endpoint_state(
+            vec![
+                endpoint(
+                    "bearer.example.com",
+                    "/**",
+                    Some(("bearer", "Authorization")),
+                ),
+                endpoint("raw.example.com", "/**", Some(("header", "Authorization"))),
+                endpoint("basic.example.com", "/**", Some(("basic", ""))),
+                endpoint("profile.example.com", "/**", None),
+            ],
+            HashMap::new(),
+        );
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{reference}"))
+        );
+        let forms = [
+            ("raw", reference.clone()),
+            ("bearer", format!("Bearer {reference}")),
+            ("token", format!("token {reference}")),
+            ("basic", basic),
+        ];
+        for (host, allowed) in [
+            ("bearer.example.com", &["bearer"][..]),
+            ("raw.example.com", &["raw"][..]),
+            ("basic.example.com", &["basic"][..]),
+            // Profile placement keeps accepting every form in its header.
+            (
+                "profile.example.com",
+                &["raw", "bearer", "token", "basic"][..],
+            ),
+        ] {
+            let resolver = state.resolver_for_endpoint(host, 443, "/").unwrap();
+            for (form, value) in &forms {
+                let result = resolver.rewrite_header_value_for_name("Authorization", value);
+                if allowed.contains(form) {
+                    assert!(
+                        result.as_ref().is_ok_and(Option::is_some),
+                        "{host} must accept {form}: {result:?}"
+                    );
+                } else {
+                    assert!(
+                        result.as_ref().is_err_and(
+                            crate::secrets::UnresolvedPlaceholderError::is_placement_mismatch
+                        ),
+                        "{host} must reject {form}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_credential_in_a_correct_header_form_is_not_a_placement_mismatch() {
+        use base64::Engine as _;
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let mut bound = binding("unused.example.com", 443, "/**");
+        bound.endpoints = vec![
+            endpoint(
+                "bearer.example.com",
+                "/**",
+                Some(("bearer", "Authorization")),
+            ),
+            endpoint("raw.example.com", "/**", Some(("header", "x-api-key"))),
+            endpoint("basic.example.com", "/**", Some(("basic", ""))),
+        ];
+        let state = ProviderCredentialState::from_bound_environment(
+            7,
+            HashMap::from([("API_KEY".into(), "synthetic".into())]),
+            HashMap::from([("API_KEY".into(), now_ms - 1)]),
+            HashMap::new(),
+            HashMap::from([("API_KEY".into(), bound)]),
+            vec![],
+        )
+        .unwrap();
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{reference}"))
+        );
+        for (host, header, value) in [
+            (
+                "bearer.example.com",
+                "Authorization",
+                format!("Bearer {reference}"),
+            ),
+            ("raw.example.com", "x-api-key", reference),
+            ("basic.example.com", "Authorization", basic),
+        ] {
+            let error = state
+                .resolver_for_endpoint(host, 443, "/")
+                .unwrap()
+                .rewrite_header_value_for_name(header, &value)
+                .expect_err("expired credential must not resolve");
+            assert!(
+                !error.is_placement_mismatch() && !error.is_endpoint_mismatch(),
+                "{host}: expired credential must be reported as unavailable: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_placement_excludes_payload_rewriting_and_signing() {
+        let state = multi_endpoint_state(
+            vec![
+                endpoint("explicit.example.com", "/**", Some(("header", "x-api-key"))),
+                endpoint("profile.example.com", "/**", None),
+            ],
+            HashMap::new(),
+        );
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        let explicit = state
+            .resolver_for_endpoint("explicit.example.com", 443, "/")
+            .unwrap();
+        assert_eq!(
+            explicit
+                .rewrite_header_value_for_name("x-api-key", &reference)
+                .unwrap(),
+            Some("synthetic".into())
+        );
+        let mut body = format!("{{\"key\":\"{reference}\"}}");
+        assert!(
+            explicit
+                .rewrite_text_placeholders(&mut body, "body")
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        let mut message = reference.clone();
+        assert!(
+            explicit
+                .rewrite_websocket_text_placeholders(&mut message)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert_eq!(
+            explicit
+                .resolve_current_env_key_checked("API_KEY", "sigv4")
+                .unwrap(),
+            None,
+            "an explicitly placed key is not a signing input"
+        );
+
+        // Profile placement keeps honoring explicit endpoint rewrite policy.
+        let profile = state
+            .resolver_for_endpoint("profile.example.com", 443, "/")
+            .unwrap();
+        let mut body = format!("{{\"key\":\"{reference}\"}}");
+        assert_eq!(
+            profile
+                .rewrite_text_placeholders(&mut body, "body")
+                .unwrap(),
+            1
+        );
+        assert!(body.contains("synthetic"));
+        assert_eq!(
+            profile
+                .resolve_current_env_key_checked("API_KEY", "sigv4")
+                .unwrap(),
+            Some("synthetic")
+        );
+    }
+
+    #[test]
+    fn endpoint_placement_replacement_rebinds_without_a_second_value() {
+        let state = multi_endpoint_state(
+            vec![
+                endpoint(
+                    "bearer.example.com",
+                    "/**",
+                    Some(("bearer", "Authorization")),
+                ),
+                endpoint("raw.example.com", "/**", Some(("header", "x-api-key"))),
+            ],
+            HashMap::new(),
+        );
+        let mut bound = binding("unused.example.com", 443, "/**");
+        bound.endpoints = vec![
+            endpoint(
+                "bearer.example.com",
+                "/**",
+                Some(("bearer", "Authorization")),
+            ),
+            endpoint("raw.example.com", "/**", Some(("header", "x-api-key"))),
+        ];
+        state
+            .install_bound_environment(
+                8,
+                HashMap::from([("API_KEY".into(), "rotated".into())]),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::from([("API_KEY".into(), bound)]),
+                vec![],
+            )
+            .unwrap();
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        for (host, header, value) in [
+            (
+                "bearer.example.com",
+                "Authorization",
+                format!("Bearer {reference}"),
+            ),
+            ("raw.example.com", "x-api-key", reference.clone()),
+        ] {
+            let resolved = state
+                .resolver_for_endpoint(host, 443, "/")
+                .unwrap()
+                .rewrite_header_value_for_name(header, &value)
+                .unwrap()
+                .unwrap();
+            assert!(resolved.ends_with("rotated"), "{host}");
+        }
+        state
+            .install_bound_environment(
+                9,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                vec![],
+            )
+            .unwrap();
+        for host in ["bearer.example.com", "raw.example.com"] {
+            assert!(
+                state
+                    .resolver_for_endpoint(host, 443, "/")
+                    .is_none_or(|resolver| resolver
+                        .rewrite_header_value_for_name("x-api-key", &reference)
+                        .is_err())
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_endpoints_with_different_placements_resolve_nothing() {
+        let state = multi_endpoint_state(
+            vec![
+                endpoint("api.example.com", "/**", Some(("bearer", "Authorization"))),
+                endpoint(
+                    "api.example.com",
+                    "/admin/**",
+                    Some(("header", "x-api-key")),
+                ),
+            ],
+            HashMap::new(),
+        );
+        let reference = state.snapshot().child_env["API_KEY"].clone();
+        let admin = state
+            .resolver_for_endpoint("api.example.com", 443, "/admin/users")
+            .unwrap();
+        for (header, value) in [
+            ("Authorization", format!("Bearer {reference}")),
+            ("x-api-key", reference.clone()),
+        ] {
+            assert!(admin.rewrite_header_value_for_name(header, &value).is_err());
+        }
+        assert_eq!(
+            state
+                .resolver_for_endpoint("api.example.com", 443, "/public")
+                .unwrap()
+                .rewrite_header_value_for_name("Authorization", &format!("Bearer {reference}"))
+                .unwrap(),
+            Some("Bearer synthetic".into())
+        );
+    }
+
+    #[test]
+    fn invalid_endpoint_placement_rejects_the_binding() {
+        for (auth_style, header_name) in [("bearer", ""), ("query", "x-api-key"), ("cookie", "")] {
+            let mut bound = binding("api.example.com", 443, "/**");
+            bound.endpoints[0] =
+                endpoint("api.example.com", "/**", Some((auth_style, header_name)));
+            assert!(
+                ProviderCredentialState::from_bound_environment(
+                    7,
+                    HashMap::from([("API_KEY".into(), "synthetic".into())]),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::from([("API_KEY".into(), bound)]),
+                    vec![],
+                )
+                .is_err(),
+                "{auth_style}/{header_name}"
             );
         }
     }

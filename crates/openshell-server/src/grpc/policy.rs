@@ -2174,6 +2174,7 @@ fn policy_static_credential_endpoint_bindings(
                     host: endpoint.host.clone(),
                     port,
                     path: endpoint.path.clone(),
+                    placement: binding.placement.clone(),
                 };
                 if !provider_bindings.contains(&candidate) {
                     provider_bindings.push(candidate);
@@ -2183,11 +2184,31 @@ fn policy_static_credential_endpoint_bindings(
     }
 
     for endpoints in bindings.values_mut() {
-        endpoints.sort_by(|left, right| {
-            (&left.host, left.port, &left.path).cmp(&(&right.host, right.port, &right.path))
-        });
+        endpoints.sort_by(compare_static_credential_endpoints);
     }
     Ok(bindings)
+}
+
+fn compare_static_credential_endpoints(
+    left: &StaticCredentialEndpointBinding,
+    right: &StaticCredentialEndpointBinding,
+) -> std::cmp::Ordering {
+    let placement = |endpoint: &StaticCredentialEndpointBinding| {
+        endpoint.placement.as_ref().map(|placement| {
+            (
+                placement.auth_style.clone(),
+                placement.header_name.clone(),
+                placement.query_param.clone(),
+                placement.path_template.clone(),
+            )
+        })
+    };
+    (&left.host, left.port, &left.path, placement(left)).cmp(&(
+        &right.host,
+        right.port,
+        &right.path,
+        placement(right),
+    ))
 }
 
 pub(super) fn policy_has_credential_binding_for_provider(
@@ -2895,19 +2916,48 @@ async fn handle_get_sandbox_config_inner(
     .await?;
     let config = load_sandbox_config(state, &sandbox).await?;
     if matches!(principal, Principal::Sandbox(_)) {
+        if placement_capability_missing(&req.supported_capabilities, config.policy.as_ref()) {
+            return Ok(Response::new(unsupported_placement_config(config)));
+        }
         require_policy_capabilities(req.supported_capabilities, config.policy.as_ref())?;
     }
     Ok(Response::new(config))
 }
 
+/// Deliver a placement-bearing policy to a polling supervisor that cannot
+/// enforce it as a configuration that is not admitted, as push delivery does.
+/// Supervisors treat an RPC error as transient and would keep their previous
+/// policy and credentials, including the old placement; an unadmitted
+/// configuration applies their configured validation failure mode instead.
+fn unsupported_placement_config(config: GetSandboxConfigResponse) -> GetSandboxConfigResponse {
+    GetSandboxConfigResponse {
+        policy: None,
+        supervisor_middleware_services: Vec::new(),
+        configuration_admitted: false,
+        configuration_error: CREDENTIAL_BINDING_PLACEMENT_SUPPORT_REQUIRED.to_string(),
+        ..config
+    }
+}
+
+fn placement_capability_missing(
+    supported_capabilities: &[String],
+    policy: Option<&ProtoSandboxPolicy>,
+) -> bool {
+    !openshell_core::extension_protocol::has_capability(
+        supported_capabilities,
+        openshell_core::extension_protocol::POLICY_CREDENTIAL_BINDING_PLACEMENT_V1,
+    ) && policy.is_some_and(openshell_policy::uses_credential_binding_placement)
+}
+
 const CEDAR_SUPPORT_REQUIRED: &str = "Cedar policy requires a supervisor with Cedar support";
 
-/// Refuses a Cedar policy to a supervisor that did not report Cedar support.
+/// Refuses a policy that needs a capability the supervisor did not report.
 ///
-/// Callers must not answer with an empty compatibility configuration
-/// instead: an older supervisor might treat it as a usable YAML
+/// Callers must not answer a Cedar policy with an empty compatibility
+/// configuration instead: an older supervisor might treat it as a usable YAML
 /// configuration. Pushed configuration delivers the refusal as a
-/// configuration that is not admitted.
+/// configuration that is not admitted, and polling delivers a missing
+/// placement capability the same way.
 pub fn require_policy_capabilities(
     supported_capabilities: Vec<String>,
     policy: Option<&ProtoSandboxPolicy>,
@@ -2919,8 +2969,15 @@ pub fn require_policy_capabilities(
     {
         return Err(Status::unimplemented(CEDAR_SUPPORT_REQUIRED));
     }
+    if placement_capability_missing(&supported_capabilities, policy) {
+        return Err(Status::unimplemented(
+            CREDENTIAL_BINDING_PLACEMENT_SUPPORT_REQUIRED,
+        ));
+    }
     Ok(())
 }
+
+const CREDENTIAL_BINDING_PLACEMENT_SUPPORT_REQUIRED: &str = "credential_binding.placement requires a supervisor that enforces endpoint credential placement";
 
 /// Resolve the same effective configuration for authenticated RPCs and trusted
 /// readiness snapshots. Callers must authorize external access before entering.
@@ -3526,13 +3583,24 @@ fn hash_policy_credential_bindings(
     for provider_name in provider_names {
         hasher.update(provider_name.as_bytes());
         let mut endpoints = bindings[provider_name].clone();
-        endpoints.sort_by(|left, right| {
-            (&left.host, left.port, &left.path).cmp(&(&right.host, right.port, &right.path))
-        });
+        endpoints.sort_by(compare_static_credential_endpoints);
         for endpoint in endpoints {
             hasher.update(endpoint.host.as_bytes());
             hasher.update(endpoint.port.to_le_bytes());
             hasher.update(endpoint.path.as_bytes());
+            // Absent placement keeps the established revision input.
+            if let Some(placement) = &endpoint.placement {
+                hasher.update(b"placement");
+                for field in [
+                    &placement.auth_style,
+                    &placement.header_name,
+                    &placement.query_param,
+                    &placement.path_template,
+                ] {
+                    hasher.update(field.len().to_le_bytes());
+                    hasher.update(field.as_bytes());
+                }
+            }
         }
     }
 }
@@ -3896,6 +3964,9 @@ pub(super) async fn handle_get_sandbox_provider_environment(
     let supports_stable_placeholder_environment_keys = request
         .get_ref()
         .supports_stable_placeholder_environment_keys;
+    let supports_static_credential_endpoint_placements = request
+        .get_ref()
+        .supports_static_credential_endpoint_placements;
     let principal = crate::auth::guard::enforce_sandbox_scope(&request, &sandbox_id)?;
     drop(request);
 
@@ -3906,9 +3977,55 @@ pub(super) async fn handle_get_sandbox_provider_environment(
         &sandbox,
         supports_static_credential_bindings,
         supports_stable_placeholder_environment_keys,
+        supports_static_credential_endpoint_placements,
     )
     .await?;
     Ok(Response::new(environment))
+}
+
+/// Remove static credentials whose binding sets an endpoint placement. A
+/// supervisor that ignores the placement would apply the profile placement
+/// at that endpoint instead, so these credentials are withheld rather than
+/// delivered with a weaker binding.
+fn withhold_static_credential_endpoint_placements(
+    sandbox_id: &str,
+    snapshot: &mut ProviderEnvironmentSnapshot,
+) {
+    use openshell_core::provider_credentials::STATIC_CREDENTIAL_METADATA_PREFIX;
+    let withheld = snapshot
+        .values
+        .iter()
+        .filter(|value| {
+            value
+                .static_credential_binding
+                .as_ref()
+                .is_some_and(|binding| {
+                    binding
+                        .endpoints
+                        .iter()
+                        .any(|endpoint| endpoint.placement.is_some())
+                })
+        })
+        .map(|value| value.name.clone())
+        .collect::<HashSet<_>>();
+    if withheld.is_empty() {
+        return;
+    }
+    for key in &withheld {
+        warn!(
+            sandbox_id = %sandbox_id,
+            key = %key,
+            "withholding endpoint-placement credential from incompatible supervisor"
+        );
+    }
+    snapshot
+        .values
+        .retain(|value| !withheld.contains(&value.name));
+    snapshot.dynamic_credentials.retain(|key, _| {
+        key.strip_prefix(STATIC_CREDENTIAL_METADATA_PREFIX)
+            .is_none_or(|key| !withheld.contains(key))
+    });
+    snapshot.readiness_reason = ProviderReadinessReason::UnsupportedSupervisor.into();
 }
 
 /// Materialize a privileged provider snapshot after the caller has authorized
@@ -3918,16 +4035,19 @@ pub(super) async fn load_sandbox_provider_environment(
     sandbox: &Sandbox,
     supports_static_credential_bindings: bool,
     supports_stable_placeholder_environment_keys: bool,
+    supports_static_credential_endpoint_placements: bool,
 ) -> Result<GetSandboxProviderEnvironmentResponse, Status> {
-    Ok(provider_environment_response(
-        build_provider_environment_snapshot(
-            state,
-            sandbox,
-            supports_static_credential_bindings,
-            supports_stable_placeholder_environment_keys,
-        )
-        .await?,
-    ))
+    let mut snapshot = build_provider_environment_snapshot(
+        state,
+        sandbox,
+        supports_static_credential_bindings,
+        supports_stable_placeholder_environment_keys,
+    )
+    .await?;
+    if !supports_static_credential_endpoint_placements {
+        withhold_static_credential_endpoint_placements(sandbox.object_id(), &mut snapshot);
+    }
+    Ok(provider_environment_response(snapshot))
 }
 
 /// Build the complete provider environment for one persisted sandbox.
@@ -5179,8 +5299,6 @@ pub(super) async fn handle_report_sandbox_configuration(
         .await
         .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
         .ok_or_else(|| Status::not_found("sandbox not found"))?;
-    let sandbox_name = sandbox.object_name().to_string();
-    let workspace = sandbox.object_workspace().to_string();
     crate::compute::provisioning_deadline::refresh_configuration(
         &state.store,
         &mut sandbox,
@@ -5214,18 +5332,11 @@ pub(super) async fn handle_report_sandbox_configuration(
             "supervisor configuration instance has changed",
         ));
     }
+    // The report is already authorized for this sandbox. Read the effective
+    // configuration directly: the supervisor-facing capability gate decides
+    // what a supervisor may receive, not what the gateway may compare.
     if reported == ConfigurationAdmissionState::Accepted {
-        let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
-            name: sandbox_name.clone(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-        });
-        *config_request.extensions_mut() = request.extensions().clone();
-        let config = handle_get_sandbox_config(state, config_request)
-            .await?
-            .into_inner();
+        let config = load_sandbox_config(state, &sandbox).await?;
         if !config.configuration_admitted || !configuration_generation_matches(&admission, &config)
         {
             return Err(Status::aborted(
@@ -5236,19 +5347,11 @@ pub(super) async fn handle_report_sandbox_configuration(
     } else if reported == ConfigurationAdmissionState::Rejected {
         // Runtime error strings may contain parser payloads. Only gateway-authored
         // diagnostics may be exposed verbatim through public sandbox status.
-        let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
-            name: sandbox_name,
-        });
-        *config_request.extensions_mut() = request.extensions().clone();
-        admission.error = match handle_get_sandbox_config(state, config_request).await {
-            Ok(config) if !configuration_generation_matches(&admission, config.get_ref()) => {
+        admission.error = match load_sandbox_config(state, &sandbox).await {
+            Ok(config) if !configuration_generation_matches(&admission, &config) => {
                 return Err(Status::aborted("rejected configuration generation has changed"));
             }
-            Ok(config) if !config.get_ref().configuration_error.is_empty() => config.into_inner().configuration_error,
+            Ok(config) if !config.configuration_error.is_empty() => config.configuration_error,
             _ => "Effective configuration could not be activated; replace the policy or repair attached providers".to_string(),
         };
         if let Some(current) = current
@@ -5299,6 +5402,18 @@ pub(super) async fn handle_report_sandbox_configuration(
             )
             .map_err(Status::internal)?;
         }
+    }
+    // A supervisor reports the same rejection on every poll while the
+    // desired generation stays unadmitted. Skip the write and the watcher
+    // notification when the report changes nothing.
+    let status = sandbox.status.as_ref();
+    if reported == ConfigurationAdmissionState::Rejected
+        && status.and_then(|status| status.configuration_admission.as_ref()) == Some(&admission)
+        && status.and_then(|status| status.provisioning.as_ref()) == provisioning.as_ref()
+    {
+        return Ok(Response::new(
+            openshell_core::proto::ReportSandboxConfigurationResponse {},
+        ));
     }
     let updated = state
         .store
@@ -10880,11 +10995,13 @@ mod tests {
                         host: "API.Bound.Example".to_string(),
                         port: 8443,
                         path: "/v1".to_string(),
+                        placement: None,
                     },
                     StaticCredentialEndpointBinding {
                         host: "api.bound.example".to_string(),
                         port: 8443,
                         path: "/v2".to_string(),
+                        placement: None,
                     },
                 ],
             ),
@@ -10894,6 +11011,7 @@ mod tests {
                     host: "profile-bound.example".to_string(),
                     port: 443,
                     path: String::new(),
+                    placement: None,
                 }],
             ),
             (
@@ -10902,6 +11020,7 @@ mod tests {
                     host: "unattached.example".to_string(),
                     port: 443,
                     path: String::new(),
+                    placement: None,
                 }],
             ),
         ]);
@@ -12666,6 +12785,7 @@ mod tests {
             .endpoints[0]
             .credential_binding = Some(openshell_core::proto::NetworkCredentialBinding {
             provider: provider.to_string(),
+            placement: None,
         });
         policy
     }
@@ -12680,6 +12800,7 @@ mod tests {
         endpoint.credential_binding =
             provider.map(|provider| openshell_core::proto::NetworkCredentialBinding {
                 provider: provider.to_string(),
+                placement: None,
             });
         policy
     }
@@ -12907,6 +13028,7 @@ mod tests {
                 sandbox_id: "sb-snapshot-consistency".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -14988,6 +15110,7 @@ mod tests {
                 sandbox_id: "sb-provider-env".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15001,6 +15124,7 @@ mod tests {
                 sandbox_id: "sb-provider-env".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15074,6 +15198,7 @@ mod tests {
                 sandbox_id: "sb-files-and-credentials".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: false,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15134,6 +15259,7 @@ mod tests {
                 sandbox_id: "sb-cedar-env".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15182,6 +15308,7 @@ mod tests {
                 sandbox_id: "sb-static-ready".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: false,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15241,6 +15368,7 @@ mod tests {
                 sandbox_id: "sb-legacy-provider-env".to_string(),
                 supports_static_credential_bindings: false,
                 supports_stable_placeholder_environment_keys: false,
+                supports_static_credential_endpoint_placements: false,
             })),
         )
         .await
@@ -15286,6 +15414,7 @@ mod tests {
                 sandbox_id: "sb-unbound-provider-env".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15312,6 +15441,196 @@ mod tests {
                 .get("GITHUB_TOKEN")
                 .is_some_and(|binding| !binding.endpoints.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn provider_environment_delivers_endpoint_placements_to_capable_supervisors() {
+        use crate::grpc::test_support::{PLACEMENT_PROVIDER, store_credential_placement_fixture};
+        use openshell_core::proto::{
+            ConfigurationAdmissionState as Admission, GetSandboxConfigRequest,
+            GetSandboxProviderEnvironmentRequest, NetworkCredentialPlacement,
+            ReportSandboxConfigurationRequest, SandboxConfigurationAdmission,
+        };
+
+        let state = test_server_state().await;
+        let policy = store_credential_placement_fixture(&state).await;
+        let placement = |auth_style: &str, header_name: &str| NetworkCredentialPlacement {
+            auth_style: auth_style.to_string(),
+            header_name: header_name.to_string(),
+            ..Default::default()
+        };
+
+        assert!(require_policy_capabilities(Vec::new(), Some(&policy)).is_err());
+        assert!(
+            require_policy_capabilities(
+                openshell_core::extension_protocol::supervisor_policy_capabilities(false),
+                Some(&policy),
+            )
+            .is_ok()
+        );
+
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-endpoint-placement",
+                "endpoint-placement",
+                policy,
+                vec![PLACEMENT_PROVIDER.to_string()],
+            ))
+            .await
+            .unwrap();
+        let fetch = |supports_placements| {
+            handle_get_sandbox_provider_environment(
+                &state,
+                with_user(Request::new(GetSandboxProviderEnvironmentRequest {
+                    sandbox_id: "sb-endpoint-placement".to_string(),
+                    supports_static_credential_bindings: true,
+                    supports_stable_placeholder_environment_keys: true,
+                    supports_static_credential_endpoint_placements: supports_placements,
+                })),
+            )
+        };
+
+        let environment = fetch(true).await.unwrap().into_inner();
+        assert_eq!(
+            environment.environment.get("API_KEY"),
+            Some(&"api-secret".to_string())
+        );
+        let endpoints = &environment.static_credential_bindings["API_KEY"].endpoints;
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(|endpoint| (endpoint.host.as_str(), endpoint.placement.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "bearer.example.com",
+                    Some(placement("bearer", "Authorization"))
+                ),
+                ("raw.example.com", Some(placement("header", "x-api-key"))),
+            ]
+        );
+
+        let legacy = fetch(false).await.unwrap().into_inner();
+        assert!(!legacy.environment.contains_key("API_KEY"));
+        assert!(!legacy.static_credential_bindings.contains_key("API_KEY"));
+        assert_eq!(
+            legacy.readiness_reason,
+            ProviderReadinessReason::UnsupportedSupervisor as i32
+        );
+
+        // A capable supervisor's admission report is recorded. The gateway
+        // compares the generation with its own read, not a supervisor's view.
+        let sandbox_id = "sb-endpoint-placement";
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let report = |admission| {
+            with_sandbox(
+                Request::new(ReportSandboxConfigurationRequest {
+                    sandbox_id: sandbox_id.to_string(),
+                    admission: Some(admission),
+                    expected_instance_id: String::new(),
+                }),
+                sandbox_id,
+            )
+        };
+        handle_report_sandbox_configuration(
+            &state,
+            report(SandboxConfigurationAdmission {
+                instance_id: instance_id.clone(),
+                state: Admission::Pending.into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let config = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "endpoint-placement".to_string(),
+                    supported_capabilities:
+                        openshell_core::extension_protocol::supervisor_policy_capabilities(false),
+                    ..Default::default()
+                }),
+                sandbox_id,
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(config.configuration_admitted);
+        let accepted_instance_id = instance_id.clone();
+        let accepted = SandboxConfigurationAdmission {
+            instance_id,
+            state: Admission::Accepted.into(),
+            policy_version: config.version,
+            policy_hash: config.policy_hash,
+            config_revision: config.config_revision,
+            provider_env_revision: config.provider_env_revision,
+            error: String::new(),
+        };
+        handle_report_sandbox_configuration(&state, report(accepted))
+            .await
+            .expect("capable supervisor acceptance must be recorded");
+
+        // A polling supervisor without the capability receives a
+        // configuration that is not admitted, so it applies its validation
+        // failure mode instead of retrying with its previous placement.
+        let legacy_config = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "endpoint-placement".to_string(),
+                    supported_capabilities: vec![
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+                    ],
+                    ..Default::default()
+                }),
+                sandbox_id,
+            ),
+        )
+        .await
+        .expect("legacy supervisor receives an unadmitted configuration")
+        .into_inner();
+        assert!(!legacy_config.configuration_admitted);
+        assert!(legacy_config.policy.is_none());
+        assert!(!legacy_config.configuration_error.is_empty());
+        assert_eq!(legacy_config.version, config.version);
+        assert_eq!(
+            legacy_config.provider_env_revision,
+            config.provider_env_revision
+        );
+
+        // The legacy supervisor reports the same rejection on each poll. Only
+        // the first report changes the sandbox record.
+        let rejection = SandboxConfigurationAdmission {
+            instance_id: accepted_instance_id,
+            state: Admission::Rejected.into(),
+            policy_version: legacy_config.version,
+            policy_hash: legacy_config.policy_hash.clone(),
+            config_revision: legacy_config.config_revision,
+            provider_env_revision: legacy_config.provider_env_revision,
+            error: "runtime detail".to_string(),
+        };
+        let resource_version = || async {
+            state
+                .store
+                .get_message::<Sandbox>(sandbox_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .metadata
+                .unwrap()
+                .resource_version
+        };
+        handle_report_sandbox_configuration(&state, report(rejection.clone()))
+            .await
+            .unwrap();
+        let after_first = resource_version().await;
+        handle_report_sandbox_configuration(&state, report(rejection))
+            .await
+            .unwrap();
+        assert_eq!(resource_version().await, after_first);
     }
 
     #[tokio::test]
@@ -15360,6 +15679,7 @@ mod tests {
             .endpoints[0]
             .credential_binding = Some(NetworkCredentialBinding {
             provider: "work-cloud".to_string(),
+            placement: None,
         });
         let bound_endpoint = &mut policy
             .network_policies
@@ -15402,6 +15722,7 @@ mod tests {
                     sandbox_id: "sb-policy-binding".to_string(),
                     supports_static_credential_bindings: supports_bindings,
                     supports_stable_placeholder_environment_keys: supports_stable,
+                    supports_static_credential_endpoint_placements: false,
                 })),
             )
             .await
@@ -15446,6 +15767,7 @@ mod tests {
                 sandbox_id: "sb-policy-binding".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15472,6 +15794,7 @@ mod tests {
                 host: "api.cloud.example".to_string(),
                 port: 443,
                 path: String::new(),
+                placement: None,
             }]
         );
         assert_eq!(
@@ -15525,6 +15848,7 @@ mod tests {
                 sandbox_id: "sb-policy-binding".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15592,6 +15916,7 @@ mod tests {
                 sandbox_id: "sb-policy-binding".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15689,6 +16014,7 @@ mod tests {
                 sandbox_id: "sb-mixed-provider-env".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15798,6 +16124,7 @@ mod tests {
                 sandbox_id: "sb-token-exchange-subject".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15866,6 +16193,7 @@ mod tests {
                 sandbox_id: "sb-provider-revision".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15906,6 +16234,7 @@ mod tests {
                 sandbox_id: "sb-provider-revision".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -15952,7 +16281,7 @@ mod tests {
         let mut revisions = HashSet::new();
         for _ in 0..16 {
             let config = load_sandbox_config(&state, &sandbox).await.unwrap();
-            let environment = load_sandbox_provider_environment(&state, &sandbox, true, true)
+            let environment = load_sandbox_provider_environment(&state, &sandbox, true, true, true)
                 .await
                 .unwrap();
             assert_eq!(
@@ -16570,6 +16899,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -16604,6 +16934,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -16646,6 +16977,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -16751,6 +17083,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -16788,6 +17121,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -16829,6 +17163,7 @@ mod tests {
                 sandbox_id: "sb-attach-lifecycle".to_string(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             })),
         )
         .await
@@ -26850,6 +27185,7 @@ mod tests {
                 sandbox_id: "sandbox-other".into(),
                 supports_static_credential_bindings: true,
                 supports_stable_placeholder_environment_keys: true,
+                supports_static_credential_endpoint_placements: true,
             }),
         )
         .await

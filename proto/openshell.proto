@@ -1076,6 +1076,12 @@ message HealthResponse {
 
   // Service version.
   string version = 2;
+
+  // Versioned policy features this gateway accepts and preserves, such as
+  // "openshell.policy.credential-binding-placement.v1". Clients check it
+  // before submitting a policy that uses one, because an older gateway
+  // silently drops fields it does not know.
+  repeated string supported_policy_capabilities = 3;
 }
 
 // Current-user request. The identity comes from the authenticated request.
@@ -3067,6 +3073,10 @@ message GetSandboxProviderEnvironmentRequest {
   // metadata. Gateways withhold credentials that require this behavior when
   // the capability is absent.
   bool supports_stable_placeholder_environment_keys = 3;
+  // Whether the requesting supervisor enforces per-endpoint placement in
+  // static credential bindings. Gateways withhold credentials whose binding
+  // carries an endpoint placement when this capability is absent.
+  bool supports_static_credential_endpoint_placements = 4;
 }
 
 // One network endpoint at which a static provider credential may be resolved.
@@ -3074,6 +3084,10 @@ message StaticCredentialEndpointBinding {
   string host = 1;
   uint32 port = 2;
   string path = 3;
+  // Request location authorized at this endpoint. Absent keeps the
+  // credential's provider profile placement. Gateways send it only to
+  // supervisors that set supports_static_credential_endpoint_placements.
+  openshell.sandbox.v1.NetworkCredentialPlacement placement = 4;
 }
 
 // Endpoint allowlist for one static provider credential environment variable.
