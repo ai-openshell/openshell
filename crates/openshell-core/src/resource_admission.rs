@@ -38,15 +38,6 @@ pub struct ImageMountAdmissionRule {
     pub digest: Option<String>,
 }
 
-/// Basis on which an image mount passed operator approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageMountApproval {
-    ExactDigest,
-    Repository,
-    AdmissionDisabled,
-}
-
 /// Expected image-mount identities for later comparison with rendered state.
 /// Keep this record separate from a driver's observed resource inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +51,6 @@ pub struct ImageMountAdmissionRecord {
 pub struct AdmittedImageMount {
     pub identity: ImageIdentity,
     pub target: String,
-    pub approval: ImageMountApproval,
 }
 
 impl Default for ResourceAdmissionConfig {
@@ -250,7 +240,7 @@ impl ResourceAdmissionConfig {
     }
 
     /// Admit already-validated image attachments and return their expected
-    /// identities, targets, and approval provenance for later drift checks.
+    /// identities and targets for later drift checks.
     pub fn admit_image_mounts(
         &self,
         workspace: &str,
@@ -273,11 +263,8 @@ impl ResourceAdmissionConfig {
 
         let mut admitted = Vec::with_capacity(mounts.len());
         for mount in mounts {
-            let approval = if !self.enabled {
-                ImageMountApproval::AdmissionDisabled
-            } else {
-                let mut repository_approval = false;
-                let mut exact_digest_approval = false;
+            if self.enabled {
+                let mut approved = false;
                 for rule in &self.image_mounts {
                     if rule.workspace != workspace {
                         continue;
@@ -294,27 +281,22 @@ impl ResourceAdmissionConfig {
                             if digest.to_ascii_lowercase()
                                 == mount.image.identity.digest.to_ascii_lowercase() =>
                         {
-                            exact_digest_approval = true;
+                            approved = true;
                         }
                         Some(_) => {}
-                        None => repository_approval = true,
+                        None => approved = true,
                     }
                 }
-                if exact_digest_approval {
-                    ImageMountApproval::ExactDigest
-                } else if repository_approval {
-                    ImageMountApproval::Repository
-                } else {
+                if !approved {
                     return Err(tonic::Status::permission_denied(format!(
                         "image mount {}@{} is not approved for workspace '{workspace}'",
                         mount.image.identity.registry, mount.image.identity.repository
                     )));
                 }
-            };
+            }
             admitted.push(AdmittedImageMount {
                 identity: mount.image.identity.clone(),
                 target: mount.target.clone(),
-                approval,
             });
         }
         Ok(ImageMountAdmissionRecord {
@@ -604,7 +586,6 @@ mod tests {
         assert_eq!(admitted.workspace, "team-a");
         assert_eq!(admitted.mounts[0].target, "/opt/tools");
         assert_eq!(admitted.mounts[0].identity.repository, "team/harness");
-        assert_eq!(admitted.mounts[0].approval, ImageMountApproval::ExactDigest);
         assert!(check_driver_config(false, None).is_ok());
         for (workspace, registry, repository, digest) in [
             ("team-a", "registry.example.com:5000", "team/harness", 'b'),
@@ -641,7 +622,7 @@ mod tests {
             None,
         )]);
         for digest in ['a', 'b'] {
-            assert_eq!(
+            assert!(
                 repository_policy
                     .admit_image_mounts(
                         "team-a",
@@ -652,16 +633,13 @@ mod tests {
                             "/opt/tools",
                         )],
                     )
-                    .unwrap()
-                    .mounts[0]
-                    .approval,
-                ImageMountApproval::Repository
+                    .is_ok()
             );
         }
     }
 
     #[test]
-    fn overlapping_rules_choose_specific_provenance_but_repository_rule_remains_authoritative() {
+    fn overlapping_rules_and_repository_rule_both_allow_matching_digest() {
         let mounts = [mount(
             "team/harness",
             "registry.example.com",
@@ -672,27 +650,17 @@ mod tests {
             rule("team-a", "registry.example.com", "team/harness", None),
             rule("team-a", "registry.example.com", "team/harness", Some('a')),
         ]);
-        assert_eq!(
-            combined
-                .admit_image_mounts("team-a", &mounts)
-                .unwrap()
-                .mounts[0]
-                .approval,
-            ImageMountApproval::ExactDigest
-        );
+        assert!(combined.admit_image_mounts("team-a", &mounts).is_ok());
         let repository_only = policy_with_rules(vec![rule(
             "team-a",
             "registry.example.com",
             "team/harness",
             None,
         )]);
-        assert_eq!(
+        assert!(
             repository_only
                 .admit_image_mounts("team-a", &mounts)
-                .unwrap()
-                .mounts[0]
-                .approval,
-            ImageMountApproval::Repository
+                .is_ok()
         );
     }
 
@@ -727,14 +695,7 @@ mod tests {
             enabled: false,
             ..ResourceAdmissionConfig::default()
         };
-        assert_eq!(
-            disabled
-                .admit_image_mounts("team-a", &[unmatched])
-                .unwrap()
-                .mounts[0]
-                .approval,
-            ImageMountApproval::AdmissionDisabled
-        );
+        assert!(disabled.admit_image_mounts("team-a", &[unmatched]).is_ok());
         assert!(
             crate::image_mounts::validate_image_mounts(&[
                 crate::proto::datamodel::v1::ImageMount {
