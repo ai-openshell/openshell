@@ -48,9 +48,13 @@ use crate::storage_proto::StoredProviderCredentialRefreshState;
 #[cfg(test)]
 use crate::storage_proto::StoredProviderProfile;
 use metrics::counter;
+use openshell_core::extension_protocol::{
+    POLICY_CEDAR_V1, POLICY_ENDPOINT_TRANSPORTS_V1, has_capability, policy_capabilities,
+};
 use openshell_core::net::{is_always_blocked_ip, is_internal_ip};
 use openshell_core::policy_identity::canonical_rule_bytes;
 pub use openshell_core::policy_identity::deterministic_policy_hash;
+use openshell_core::policy_l7::endpoint_requires_transport_enforcement;
 #[cfg(test)]
 use openshell_core::proto::StaticCredentialBinding;
 use openshell_core::proto::policy_merge_operation;
@@ -2894,33 +2898,77 @@ async fn handle_get_sandbox_config_inner(
         MinWorkspaceRole::User,
     )
     .await?;
-    let config = load_sandbox_config(state, &sandbox).await?;
-    if matches!(principal, Principal::Sandbox(_)) {
-        require_policy_capabilities(req.supported_capabilities, config.policy.as_ref())?;
+    let mut snapshot = build_sandbox_config_snapshot(state, &sandbox).await?;
+    if matches!(principal, Principal::Sandbox(_))
+        && let Err(error) = require_policy_capabilities(&req.supported_capabilities, &snapshot)
+        && !reject_unsupported_endpoint_transport(&mut snapshot, &error)
+    {
+        return Err(error);
     }
-    Ok(Response::new(config))
+    Ok(Response::new(sandbox_config_response(snapshot)))
 }
 
 const CEDAR_SUPPORT_REQUIRED: &str = "Cedar policy requires a supervisor with Cedar support";
+const ENDPOINT_TRANSPORT_SUPPORT_REQUIRED: &str =
+    "Effective policy requires a supervisor with endpoint transport support";
 
-/// Refuses a Cedar policy to a supervisor that did not report Cedar support.
-///
-/// Callers must not answer with an empty compatibility configuration
-/// instead: an older supervisor might treat it as a usable YAML
-/// configuration. Pushed configuration delivers the refusal as a
-/// configuration that is not admitted.
+fn policy_requires_endpoint_transport_support(policy: &ProtoSandboxPolicy) -> bool {
+    policy
+        .network_policies
+        .values()
+        .chain(policy.provider_credential_rules.values())
+        .flat_map(|rule| &rule.endpoints)
+        .chain(&policy.endpoint_settings)
+        .any(endpoint_requires_transport_enforcement)
+}
+
+/// Refuse policies the supervisor cannot enforce.
 pub fn require_policy_capabilities(
-    supported_capabilities: Vec<String>,
-    policy: Option<&ProtoSandboxPolicy>,
+    supported_capabilities: &[String],
+    snapshot: &SandboxConfigSnapshot,
 ) -> Result<(), Status> {
-    if !openshell_core::extension_protocol::has_capability(
-        &supported_capabilities,
-        openshell_core::extension_protocol::POLICY_CEDAR_V1,
-    ) && policy.is_some_and(ProtoSandboxPolicy::is_cedar)
-    {
+    let Some(policy) = snapshot.policy.as_ref() else {
+        return Ok(());
+    };
+    if policy.is_cedar() && !has_capability(supported_capabilities, POLICY_CEDAR_V1) {
         return Err(Status::unimplemented(CEDAR_SUPPORT_REQUIRED));
     }
+    // Preserve any existing admission failure diagnostic rather than
+    // overwriting it with a transport-capability refusal.
+    if snapshot.configuration_admitted
+        && !has_capability(supported_capabilities, POLICY_ENDPOINT_TRANSPORTS_V1)
+        && policy_requires_endpoint_transport_support(policy)
+    {
+        return Err(Status::unimplemented(ENDPOINT_TRANSPORT_SUPPORT_REQUIRED));
+    }
     Ok(())
+}
+
+/// A transport refusal is a fail-closed snapshot so polling supervisors apply
+/// it to the running proxy. An RPC error leaves their old policy active.
+/// Keep the desired generation's identity for configuration admission reports.
+pub fn reject_unsupported_endpoint_transport(
+    snapshot: &mut SandboxConfigSnapshot,
+    error: &Status,
+) -> bool {
+    if error.code() != Code::Unimplemented || error.message() != ENDPOINT_TRANSPORT_SUPPORT_REQUIRED
+    {
+        return false;
+    }
+    *snapshot = SandboxConfigSnapshot {
+        configuration_instance_id: std::mem::take(&mut snapshot.configuration_instance_id),
+        configuration_error: ENDPOINT_TRANSPORT_SUPPORT_REQUIRED.to_string(),
+        policy_validation_failure_mode: openshell_core::PolicyValidationFailureMode::FailClosed
+            .as_str()
+            .to_string(),
+        policy_hash: std::mem::take(&mut snapshot.policy_hash),
+        workspace: std::mem::take(&mut snapshot.workspace),
+        version: snapshot.version,
+        config_revision: snapshot.config_revision,
+        provider_env_revision: snapshot.provider_env_revision,
+        ..Default::default()
+    };
+    true
 }
 
 /// Resolve the same effective configuration for authenticated RPCs and trusted
@@ -5220,9 +5268,7 @@ pub(super) async fn handle_report_sandbox_configuration(
     }
     if reported == ConfigurationAdmissionState::Accepted {
         let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: policy_capabilities(true),
             name: sandbox_name.clone(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
         });
@@ -5241,9 +5287,7 @@ pub(super) async fn handle_report_sandbox_configuration(
         // Runtime error strings may contain parser payloads. Only gateway-authored
         // diagnostics may be exposed verbatim through public sandbox status.
         let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: policy_capabilities(true),
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             name: sandbox_name,
         });
@@ -13471,7 +13515,7 @@ mod tests {
                     Request::new(GetSandboxConfigRequest {
                         name: "cedar-compat".to_string(),
                         supported_capabilities: openshell_core::extension_protocol::capabilities_if(
-                            openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                            POLICY_CEDAR_V1,
                             supported,
                         ),
                         ..Default::default()
@@ -13519,6 +13563,85 @@ mod tests {
         .unwrap()
         .into_inner();
         assert!(legacy_yaml.policy.unwrap().cedar_source().is_empty());
+    }
+
+    #[tokio::test]
+    async fn endpoint_transport_poll_requires_a_capable_supervisor() {
+        use openshell_core::proto::{NetworkAccessPreset, NetworkTransport};
+
+        let state = test_server_state().await;
+        for (port, explicit, requires_support) in [
+            (443, NetworkTransport::Unspecified as i32, false),
+            (443, NetworkTransport::Tls as i32, true),
+            (8443, NetworkTransport::Tls as i32, true),
+            (8443, NetworkTransport::Plaintext as i32, true),
+            (8443, NetworkTransport::Unspecified as i32, false),
+        ] {
+            let mut policy = test_policy_with_rule("base", "api.example.com");
+            let endpoint = &mut policy.network_policies.get_mut("base").unwrap().endpoints[0];
+            endpoint.protocol = "rest".to_string();
+            endpoint.access = NetworkAccessPreset::Full as i32;
+            endpoint.port = port;
+            endpoint.transport = explicit;
+            state
+                .store
+                .put_message(&test_sandbox("sb-transport", "transport", policy, vec![]))
+                .await
+                .unwrap();
+
+            let fetch = |supported_capabilities| {
+                handle_get_sandbox_config(
+                    &state,
+                    with_sandbox(
+                        Request::new(GetSandboxConfigRequest {
+                            name: "transport".to_string(),
+                            supported_capabilities,
+                            ..Default::default()
+                        }),
+                        "sb-transport",
+                    ),
+                )
+            };
+            let current = fetch(policy_capabilities(false))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(current.configuration_admitted, "{current:?}");
+            let legacy = fetch(Vec::new()).await.unwrap().into_inner();
+            if requires_support {
+                assert!(!legacy.configuration_admitted, "{legacy:?}");
+                assert!(legacy.policy.is_none(), "{legacy:?}");
+                assert_eq!(
+                    legacy.configuration_error,
+                    ENDPOINT_TRANSPORT_SUPPORT_REQUIRED
+                );
+                assert_eq!(
+                    legacy.policy_validation_failure_mode,
+                    openshell_core::PolicyValidationFailureMode::FailClosed.as_str()
+                );
+                assert_eq!(legacy.config_revision, current.config_revision);
+            } else {
+                assert_eq!(legacy, current);
+            }
+        }
+    }
+
+    #[test]
+    fn unadmitted_snapshot_preserves_existing_error_for_legacy_supervisor() {
+        let mut policy = test_policy_with_rule("base", "api.example.com");
+        let endpoint = &mut policy.network_policies.get_mut("base").unwrap().endpoints[0];
+        endpoint.protocol = "rest".to_string();
+        endpoint.access = openshell_core::proto::NetworkAccessPreset::Full as i32;
+        endpoint.port = 443;
+        endpoint.transport = openshell_core::proto::NetworkTransport::Tls as i32;
+        let snapshot = SandboxConfigSnapshot {
+            policy: Some(policy),
+            configuration_admitted: false,
+            configuration_error: "existing admission failure".to_string(),
+            ..Default::default()
+        };
+        require_policy_capabilities(&[], &snapshot)
+            .expect("unadmitted snapshot must preserve its existing diagnostic");
     }
 
     #[cfg(feature = "experimental")]
@@ -14707,9 +14830,7 @@ mod tests {
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
                     name: "invalid-legacy".to_string(),
-                    supported_capabilities: vec![
-                        openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-                    ],
+                    supported_capabilities: vec![POLICY_CEDAR_V1.to_string()],
                     workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
                 }),
                 "sb-invalid-legacy",
@@ -24060,9 +24181,7 @@ mod tests {
         let request = || {
             Request::new(GetSandboxConfigRequest {
                 name: "cedar".to_string(),
-                supported_capabilities: vec![
-                    openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-                ],
+                supported_capabilities: vec![POLICY_CEDAR_V1.to_string()],
                 workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
             })
         };

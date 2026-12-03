@@ -29,7 +29,8 @@ use crate::gateway_members::{GatewayMember, GatewayMemberIndex, MEMBER_TTL};
 use crate::grpc::policy::{
     SandboxConfigInputs, build_provider_environment_snapshot_from_inputs,
     build_sandbox_config_snapshot_from_inputs, is_configuration_rejection,
-    load_sandbox_config_inputs, require_policy_capabilities, unadmitted_sandbox_config,
+    load_sandbox_config_inputs, reject_unsupported_endpoint_transport, require_policy_capabilities,
+    unadmitted_sandbox_config,
 };
 use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex, dialable_peer_endpoint};
 
@@ -443,23 +444,31 @@ async fn build_sandbox_config(
         Ok::<_, Status>((inputs, snapshot))
     }
     .await;
-    let rejected = |error: Status| BuiltSandboxConfig::Rejected {
-        sandbox_config: unadmitted_sandbox_config(state, &sandbox, &error),
+    let rejected = |sandbox_config, error_code| BuiltSandboxConfig::Rejected {
+        sandbox_config,
         providers: sandbox
             .spec
             .as_ref()
             .map(|spec| spec.providers.iter().cloned().collect())
             .unwrap_or_default(),
-        error_code: error.code(),
+        error_code,
     };
     match built {
-        Ok((inputs, snapshot)) => Ok(Some(
-            match require_policy_capabilities(supported_capabilities, snapshot.policy.as_ref()) {
+        Ok((inputs, mut snapshot)) => Ok(Some(
+            match require_policy_capabilities(&supported_capabilities, &snapshot) {
                 Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
-                Err(error) => rejected(error),
+                Err(error) => {
+                    if !reject_unsupported_endpoint_transport(&mut snapshot, &error) {
+                        snapshot = unadmitted_sandbox_config(state, &sandbox, &error);
+                    }
+                    rejected(snapshot, error.code())
+                }
             },
         )),
-        Err(error) if is_configuration_rejection(&error) => Ok(Some(rejected(error))),
+        Err(error) if is_configuration_rejection(&error) => Ok(Some(rejected(
+            unadmitted_sandbox_config(state, &sandbox, &error),
+            error.code(),
+        ))),
         Err(error) => Err(error),
     }
 }
@@ -846,7 +855,7 @@ pub fn register_test_apply_session(
         sandbox,
         session_id,
         captured_seq,
-        vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+        openshell_core::extension_protocol::policy_capabilities(true),
     )
 }
 
@@ -2018,9 +2027,7 @@ mod tests {
             provider_environment: bootstrap.and_then(|bootstrap| bootstrap.provider_environment),
             captured_seq: 0,
             rebuild: false,
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: openshell_core::extension_protocol::policy_capabilities(true),
         });
         (harness, record)
     }

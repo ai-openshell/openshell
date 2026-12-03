@@ -152,6 +152,13 @@ on any port where the endpoint uses provider credentials, a credential binding,
 or request signing. Other inspected HTTP endpoints continue to accept either
 TLS or plaintext. The default applies separately to each port in `ports`.
 
+An older gateway cannot preserve an explicit `transport` field, and an upgraded
+gateway refuses to deliver a policy with an explicit `transport` value to an
+older supervisor (returning a fail-closed unadmitted configuration). Policies
+that omit `transport` remain compatible with older supervisors during a
+gateway-first rolling upgrade; newly created or upgraded supervisors enforce
+the TLS-by-default rule on port 443 and credentialed endpoints automatically.
+
 When upgrading supervisors, check clients that send plaintext to port 443 or
 credentialed endpoints. Set `transport: plaintext` only when the route is
 trusted to carry the request and any credentials it uses without encryption. A

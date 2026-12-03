@@ -27,8 +27,8 @@ use super::{DeliveryDisposition, MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES, Supervisor
 use crate::ServerState;
 use crate::grpc::policy::{
     build_provider_environment_snapshot_from_inputs, build_sandbox_config_snapshot_from_inputs,
-    is_configuration_rejection, load_sandbox_config_inputs, require_policy_capabilities,
-    unadmitted_sandbox_config,
+    is_configuration_rejection, load_sandbox_config_inputs, reject_unsupported_endpoint_transport,
+    require_policy_capabilities, unadmitted_sandbox_config,
 };
 use crate::persistence::ObjectId;
 use crate::supervisor_session::{AcceptedSession, SupervisorSessionRegistry};
@@ -899,9 +899,7 @@ pub async fn build_session_bootstrap(
 
 /// Build both parts of a session's configuration from one load of their
 /// inputs. Only a failure to read the stored configuration refuses the
-/// session; anything the supervisor can act on is delivered. A Cedar policy
-/// a supervisor without Cedar support cannot enforce is delivered not
-/// admitted, as an invalid stored configuration is.
+/// session. Unsupported and invalid policies are delivered as unadmitted.
 async fn build_config_bootstrap(
     state: &Arc<ServerState>,
     sandbox: &Sandbox,
@@ -914,25 +912,25 @@ async fn build_config_bootstrap(
             Ok::<_, Status>((inputs, sandbox_config))
         }
         .await;
-        let rejected = |error: Status| {
-            let sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
-            SessionBootstrap {
-                config: SupervisorConfig {
-                    provider_environment: super::unresolved_provider_environment(&sandbox_config),
-                    sandbox_config,
-                },
-                outcome: BootstrapOutcome::Rejected,
-            }
+        let rejected = |sandbox_config| SessionBootstrap {
+            config: SupervisorConfig {
+                provider_environment: super::unresolved_provider_environment(&sandbox_config),
+                sandbox_config,
+            },
+            outcome: BootstrapOutcome::Rejected,
         };
-        let (inputs, sandbox_config) = match built {
+        let (inputs, mut sandbox_config) = match built {
             Ok(built) => built,
-            Err(error) if is_configuration_rejection(&error) => return Ok(rejected(error)),
+            Err(error) if is_configuration_rejection(&error) => {
+                return Ok(rejected(unadmitted_sandbox_config(state, sandbox, &error)));
+            }
             Err(error) => return Err(error),
         };
-        if let Err(error) =
-            require_policy_capabilities(supported_capabilities, sandbox_config.policy.as_ref())
-        {
-            return Ok(rejected(error));
+        if let Err(error) = require_policy_capabilities(&supported_capabilities, &sandbox_config) {
+            if !reject_unsupported_endpoint_transport(&mut sandbox_config, &error) {
+                sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
+            }
+            return Ok(rejected(sandbox_config));
         }
         let provider_environment = tokio::time::timeout(
             super::PROVIDER_ENVIRONMENT_BUILD_TIMEOUT,
@@ -2309,7 +2307,7 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
         let bootstrap = build_config_bootstrap(
             state,
             &sandbox,
-            vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+            openshell_core::extension_protocol::policy_capabilities(true),
         )
         .await
         .unwrap();
@@ -2635,6 +2633,57 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
             accepted_bootstrap(&state, sandbox_id, StreamFeatures::ApplyWithoutCedar).await;
         assert!(bootstrap.configuration_admitted);
         assert!(bootstrap.policy.is_some());
+    }
+
+    #[tokio::test]
+    async fn endpoint_transport_push_bootstrap_requires_a_capable_supervisor() {
+        let sandbox_id = "sb-push-transports";
+
+        // Omitted transport on port 443 remains deliverable to older supervisors
+        // during gateway-first rolling upgrades.
+        let default_443 = openshell_policy::parse_sandbox_policy(
+            "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: rest\n        access: full\n    binaries:\n      - path: /usr/bin/curl\n",
+        )
+        .unwrap();
+        let state = push_state_with_policy(sandbox_id, default_443).await;
+        let legacy_default = accepted_bootstrap(
+            &state,
+            sandbox_id,
+            StreamFeatures::ApplyWithoutEndpointTransports,
+        )
+        .await;
+        assert!(legacy_default.configuration_admitted, "{legacy_default:?}");
+        assert!(legacy_default.policy.is_some());
+
+        // Explicit transport requires POLICY_ENDPOINT_TRANSPORTS_V1.
+        let explicit_tls = openshell_policy::parse_sandbox_policy(
+            "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        transport: tls\n        protocol: rest\n        access: full\n    binaries:\n      - path: /usr/bin/curl\n",
+        )
+        .unwrap();
+        let state = push_state_with_policy(sandbox_id, explicit_tls.clone()).await;
+        let capable = accepted_bootstrap(&state, sandbox_id, StreamFeatures::Apply).await;
+        assert!(capable.configuration_admitted, "{capable:?}");
+        assert!(capable.policy.is_some());
+
+        let state = push_state_with_policy(sandbox_id, explicit_tls).await;
+        let incapable = accepted_bootstrap(
+            &state,
+            sandbox_id,
+            StreamFeatures::ApplyWithoutEndpointTransports,
+        )
+        .await;
+        assert!(!incapable.configuration_admitted, "{incapable:?}");
+        assert!(incapable.policy.is_none());
+        assert!(
+            incapable
+                .configuration_error
+                .contains("endpoint transport support")
+        );
+        assert_eq!(
+            incapable.policy_validation_failure_mode,
+            openshell_core::PolicyValidationFailureMode::FailClosed.as_str()
+        );
+        assert_eq!(incapable.config_revision, capable.config_revision);
     }
 
     #[test]
