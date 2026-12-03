@@ -269,10 +269,16 @@ guard_gator_approval_review() {
     # is complete and clear. A maintainer can also clear it without a push.
     if ! jq -e --arg commit "$commit" --argjson maintainers "$maintainer_logins" '
         def blocker_entries:
-            gsub("\r\n"; "\n")
-            | [scan("(?:^|\\n)(?:Blocking findings|Carried findings|Remaining items):[ \\t]*\\n([^\\n]+(?:\\n[^\\n]+)*)")[0]
-               | split("\n")[]
-               | select(test("^- (?:None|No blocking (?:findings|items) remain)\\.?$"; "i") | not)];
+            gsub("\r\n"; "\n") | split("\n")
+            | reduce .[] as $line ({in_blockers: false, entries: []};
+                if ($line | test("^(Blocking findings|Carried findings|Remaining items):[ \\t]*$")) then
+                    .in_blockers = true
+                elif ($line | test("^(Non-blocking suggestions:|Action required:|<details>[ \\t]*$)")) then
+                    .in_blockers = false
+                elif .in_blockers and ($line | test("^[ \\t]*$") | not) then
+                    .entries += [$line]
+                else . end)
+            | [.entries[] | select(test("^- (?:None|No blocking (?:findings|items) remain)\\.?$"; "i") | not)];
         def maintainer_cleared($threads; $id):
             [$threads[] | select(.finding_id == $id)]
             | length == 1 and .[0].is_resolved == true and

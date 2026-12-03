@@ -352,7 +352,7 @@ review_fixture() {
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
             id: 1, user:{id:$author}, state:$state, commit_id:$head,
-            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`"
+            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n\n</details>"
         }]'
 }
 case "$*" in
@@ -462,6 +462,16 @@ for condition in \
 done
 if APPROVAL_FINDINGS="${APPROVAL_FINDINGS/Non-blocking suggestions:/Blocking findings:}" approve app maint-one "$head77"; then
     echo 'FAIL: same-head approval allowed for an untracked blocker' >&2
+    exit 1
+fi
+if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
+[[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+
+# A blank line within one findings list must not hide the second blocker.
+export APPROVAL_FINDINGS="${APPROVAL_FINDINGS//$'Carried findings:\n'/}"
+if APPROVAL_CARRIED_RESOLVER= approve app maint-one "$head77"; then
+    echo 'FAIL: same-head approval skipped a blocker after a blank line' >&2
     exit 1
 fi
 if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
