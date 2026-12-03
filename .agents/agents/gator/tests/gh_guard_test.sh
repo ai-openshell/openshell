@@ -342,19 +342,49 @@ cat > "$approval_dir/mock-gh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$APPROVAL_LOG"
+head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+review_fixture() {
+    jq -n --arg head "${APPROVAL_REVIEW_HEAD:-$head}" \
+        --arg state "${APPROVAL_PRIOR_STATE:-COMMENTED}" \
+        --arg next "${APPROVAL_NEXT_STATE:-gator:watch-pipeline}" \
+        --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
+        [{
+            id: 1, user:{id:$author}, state:$state, commit_id:$head,
+            body:"> **gator-agent**\n\n## PR Review Status\n\n- Head SHA: `\($head)`\n- Next state: `\($next)`"
+        }]'
+}
 case "$*" in
     'api repos/ai-openshell/openshell/pulls/77')
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
-            '{state:"open",draft:$draft,user:{login:$author},head:{sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},base:{repo:{default_branch:"main"}}}' ;;
+            --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" \
+            '{state:"open",draft:$draft,user:{login:$author},head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
     *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
-    'pr checks 77 --repo ai-openshell/openshell --required --json name')
-        jq -n --arg name "${APPROVAL_CHECK_NAME:-OpenShell / Maintainer Approval}" '[{name:$name}]' ;;
-    'api --paginate --slurp repos/ai-openshell/openshell/pulls/77/reviews')
-        jq -n --arg state "${APPROVAL_PRIOR_STATE:-COMMENTED}" '[[{
-            user:{id:363243726}, state:$state, commit_id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            body:"> **gator-agent**\n\n## PR Review Status\n\n- Head SHA: `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`"
-        }]]' ;;
+    'api repos/ai-openshell/openshell/rules/branches/main')
+        jq -n --arg name "${APPROVAL_CHECK_NAME:-OpenShell / Maintainer Approval}" \
+            --argjson integration "${APPROVAL_CHECK_INTEGRATION:-15368}" '
+            [{type:"required_status_checks",parameters:{required_status_checks:[
+                {context:$name,integration_id:$integration}, {context:"CI",integration_id:15368}
+            ]}}]' ;;
+    'api repos/ai-openshell/openshell/rules/branches/release%2Fnext') printf '[]\n' ;;
+    'pr checks 77 --repo ai-openshell/openshell --required --json name,bucket')
+        jq -n --arg bucket "${APPROVAL_CI_BUCKET:-pass}" '
+            if $bucket == "missing" then [] else [{name:"CI",bucket:$bucket}] end' ;;
+    'api graphql --paginate '*)
+        jq -n --arg head "$head" --arg decision "${APPROVAL_REVIEW_DECISION:-REVIEW_REQUIRED}" \
+            --argjson open "${APPROVAL_OPEN_THREAD:-false}" '
+            {data:{repository:{pullRequest:{
+                author:{login:"maintainer"},headRefOid:$head,baseRefOid:("b"*40),reviewDecision:$decision,
+                reviewThreads:{nodes:(if $open then [{
+                    id:"thread",isResolved:false,comments:{nodes:[{
+                        databaseId:2,author:{databaseId:363243726},body:"> **gator-agent**"
+                    }]}
+                }] else [] end)}
+            }}}}' ;;
+    'api repos/ai-openshell/openshell/pulls/77/reviews?per_page=100 --paginate')
+        if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == review ]]; then review_fixture; else printf '[]\n'; fi ;;
+    'api repos/ai-openshell/openshell/issues/77/comments?per_page=100 --paginate')
+        if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture; else printf '[]\n'; fi ;;
     *) ;;
 esac
 MOCK
@@ -363,14 +393,17 @@ approve() {
     local identity="$1" author="$2" commit="$3"
     : > "$approval_dir/log"
     jq -n --arg commit "$commit" '{event:"APPROVE",commit_id:$commit,body:"> **gator-agent**\n\n## Gator Approval"}' > "$approval_dir/review.json"
-    APPROVAL_LOG="$approval_dir/log" APPROVAL_AUTHOR="$author" OPENSHELL_AGENT_OPTION_GITHUB="$identity" \
+    PATH="$(dirname "$WRAPPER"):$PATH" \
+        APPROVAL_LOG="$approval_dir/log" APPROVAL_AUTHOR="$author" OPENSHELL_AGENT_OPTION_GITHUB="$identity" \
         OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
         repos/ai-openshell/openshell/pulls/77/reviews --input "$approval_dir/review.json" \
         >/dev/null 2>"$approval_dir/err"
 }
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
-grep -q -- '--method POST' "$approval_dir/log"
+[[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
+[[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 for case in "user maint-one $head77" "app contributor $head77" "app helper $head77" "app maint-one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; do
     # shellcheck disable=SC2086
     if approve $case; then echo "FAIL: approval allowed for: $case" >&2; exit 1; fi
@@ -381,12 +414,39 @@ if APPROVAL_CHECK_NAME='Only CI' approve app maint-one "$head77"; then
     exit 1
 fi
 if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+for condition in \
+    APPROVAL_CHECK_INTEGRATION=null \
+    APPROVAL_BASE_REF=release/next \
+    APPROVAL_REVIEW_SOURCE=none \
+    APPROVAL_REVIEW_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    APPROVAL_REVIEW_AUTHOR=43 \
+    APPROVAL_NEXT_STATE=gator:in-review \
+    APPROVAL_OPEN_THREAD=true \
+    APPROVAL_REVIEW_DECISION=CHANGES_REQUESTED \
+    APPROVAL_CI_BUCKET=pending \
+    APPROVAL_CI_BUCKET=fail \
+    APPROVAL_CI_BUCKET=missing; do
+    export "$condition"
+    if approve app maint-one "$head77"; then
+        echo "FAIL: approval allowed for $condition" >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    unset "${condition%%=*}"
+done
 for state in APPROVED DISMISSED; do
     if APPROVAL_PRIOR_STATE="$state" approve app maint-one "$head77"; then
         echo "FAIL: duplicate approval posted after $state" >&2
         exit 1
     fi
     if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+done
+for arg in --approve -a; do
+    if OPENSHELL_AGENT_OPTION_GITHUB=app OPENSHELL_REAL_GH="$approval_dir/mock-gh" \
+        APPROVAL_LOG="$approval_dir/log" "$WRAPPER" pr review 77 "$arg" >/dev/null 2>&1; then
+        echo "FAIL: gh pr review accepted an App approval without an explicit reviewed commit" >&2
+        exit 1
+    fi
 done
 # The App and user identities can both submit a COMMENT review.
 jq -n '{event:"COMMENT",body:"note"}' > "$approval_dir/review.json"

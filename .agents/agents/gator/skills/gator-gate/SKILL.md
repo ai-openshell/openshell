@@ -1070,7 +1070,7 @@ requiredness cannot be determined, report the lookup failure rather than treatin
 every check as required.
 
 Evaluate `OpenShell / Maintainer Approval` separately at the approval handoff.
-It needs a review to pass, so its pending or failing result does not block
+It needs a review to pass, so a missing, pending, or failing result does not block
 test dispatch, CI monitoring, or submitting an App approval. All other
 required checks and selected suites must pass before moving to the handoff.
 
@@ -1104,9 +1104,15 @@ As the App, replace the handoff comment with an approving review if the PR
 author is linked in `MAINTAINERS.md` on the repository's default branch. First
 confirm the PR is open and ready, has a current-head code-review disposition,
 has no unresolved feedback or requested changes, and has passed the checks
-in Step 10. Confirm `OpenShell / Maintainer Approval` appears in the required
-check list. If it is absent, report the missing rule in the result sentinel
-and wait for human approval. Use the exact reviewed head SHA:
+in Step 10. The `gh` wrapper reads the base branch rules, verifies a clean
+App-authored disposition for the exact head and resolved feedback, and checks
+required CI. If the required `OpenShell / Maintainer Approval` rule is missing,
+report it in the result sentinel and wait for human approval. A missing check
+run is expected before a review triggers it.
+
+For a patch-equivalent rebase, keep the prior review and post a marked
+`Re-check After` disposition for the new head after reconciling feedback.
+Use the exact reviewed head SHA for the approval:
 
 ```bash
 jq -n --arg head "<reviewed-head-sha>" \

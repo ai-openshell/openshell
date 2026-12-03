@@ -161,7 +161,8 @@ with explicit launch authorization. PRs changing `.github/` require manual
 approval. PR approval, merging, reruns, and dispatch require separate authorization.
 
 With `--option github=app`, Gator directly approves the reviewed head of a
-maintainer-authored PR once it has cleared review and CI. The
+maintainer-authored PR. Its `gh` wrapper checks for a clean exact-head App
+review, resolved feedback, and passing required CI before submitting. The
 `OpenShell / Maintainer Approval` check independently verifies the App review,
 author, head, and provenance of every PR commit. Required CI and CODEOWNER
 reviews still apply. The PR author merges in GitHub.
