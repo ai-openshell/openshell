@@ -296,3 +296,16 @@ for arch in "${arches[@]}"; do
     build_component_for_arch "$component" "$arch"
   done
 done
+
+# The gateway image's cvc5 solver takes 20 minutes or more to build, so it is
+# opt-in. It is rebuilt when build-cvc5.sh changes; without it the gateway
+# reports Cedar policy analysis unavailable.
+if [[ "${OPENSHELL_BUILD_CVC5:-0}" == "1" && " ${components[*]} " == *" gateway "* ]]; then
+  for arch in "${arches[@]}"; do
+    cvc5_tar="${ROOT}/deploy/docker/.build/prebuilt-binaries/${arch}/cvc5.tar"
+    if [[ ! -f "$cvc5_tar" || "$SCRIPT_DIR/build-cvc5.sh" -nt "$cvc5_tar" ]]; then
+      mkdir -p "$(dirname "$cvc5_tar")"
+      "$SCRIPT_DIR/build-cvc5.sh" "$arch" "$cvc5_tar"
+    fi
+  done
+fi
