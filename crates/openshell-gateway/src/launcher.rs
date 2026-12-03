@@ -837,6 +837,7 @@ impl<'a> ConfigureInputs<'a> {
             traces: export(supervisor.traces.as_ref()),
             ocsf: export(supervisor.ocsf.as_ref()),
             agent: export(supervisor.agent.as_ref()),
+            metrics: export(supervisor.metrics.as_ref()),
             collector: collector.map(|collector| proto::CollectorTls {
                 ca_file: path(collector.ca_file()),
                 cert_file: path(collector.cert_file()),

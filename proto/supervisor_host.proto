@@ -99,6 +99,10 @@ message HostAccepted {
   // The replica answers RouteLookup. A host sends no lookup on a stream
   // without it, since a replica that predates lookups ends the stream on one.
   bool route_lookups = 4;
+  // Optional JSON-encoded OTLP configuration for the host's own metrics.
+  // Includes collector credentials and is sent only over this authenticated
+  // supervisor stream.
+  bytes supervisor_metrics = 5 [(openshell.options.v1.secret) = true];
 }
 
 // Another gateway replica should serve the host, which dials it at once. The
