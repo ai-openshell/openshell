@@ -26,7 +26,7 @@ async fn sandbox_setting_round_trip(cx: &mut Context) -> testkit::Result {
     let global = read_global_setting(cx, KEY).await?;
     testkit::ensure!(
         global == UNSET,
-        "the gateway sets {KEY} globally ({global}), which hides sandbox values; delete it with `openshell settings delete --global --key {KEY}`"
+        "the gateway sets {KEY} globally ({global}), which hides sandbox values; delete it with `os settings delete --global --key {KEY}`"
     );
     let sandbox = cx
         .sandbox("sr")

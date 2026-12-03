@@ -180,7 +180,7 @@ rec {
 
       # Fail as the release does if a musl binary is not fully static.
       tasks/scripts/verify-static-binary.sh \
-        target/${muslToolchain.target}/debug/openshell \
+        target/${muslToolchain.target}/debug/os \
         target/${muslToolchain.target}/debug/openshell-sandbox \
         target/${muslToolchain.target}/debug/openshell-prover
 
@@ -191,8 +191,8 @@ rec {
         -p openshell-supervisor
 
       install -D -m 0755 \
-        target/${muslToolchain.target}/debug/openshell \
-        artifacts/binaries/${muslToolchain.target}/openshell
+        target/${muslToolchain.target}/debug/os \
+        artifacts/binaries/${muslToolchain.target}/os
 
       install -D -m 0755 \
         target/${muslToolchain.target}/debug/openshell-sandbox \
@@ -382,7 +382,7 @@ rec {
       cd "$root"
 
       package_version="''${OPENSHELL_DEB_VERSION:-0.0.0-local}"
-      OPENSHELL_CLI_BINARY="$root/artifacts/binaries/${muslToolchain.target}/openshell" \
+      OPENSHELL_CLI_BINARY="$root/artifacts/binaries/${muslToolchain.target}/os" \
         OPENSHELL_GATEWAY_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-gateway" \
         OPENSHELL_PROVER_BINARY="$root/artifacts/binaries/${muslToolchain.target}/openshell-prover" \
         OPENSHELL_DRIVER_VM_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-vm" \
@@ -421,7 +421,7 @@ rec {
       rpm_release="''${OPENSHELL_RPM_RELEASE:-$(python3 tasks/scripts/release.py get-version --dev --rpm-release)}"
 
       for binary in \
-        artifacts/binaries/${muslToolchain.target}/openshell \
+        artifacts/binaries/${muslToolchain.target}/os \
         artifacts/binaries/${gnuToolchain.target}/openshell-gateway \
         artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman \
         artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker \
@@ -441,7 +441,7 @@ rec {
         | docker run --rm -i \
           --platform linux/${dockerArch} \
           --volume "$root:/repo:ro" \
-          --volume "$root/artifacts/binaries/${muslToolchain.target}/openshell:/binaries/openshell:ro" \
+          --volume "$root/artifacts/binaries/${muslToolchain.target}/os:/binaries/os:ro" \
           --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-gateway:/binaries/openshell-gateway:ro" \
           --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman:/binaries/openshell-driver-podman:ro" \
           --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker:/binaries/openshell-driver-docker:ro" \

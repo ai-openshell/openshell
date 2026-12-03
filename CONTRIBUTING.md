@@ -365,7 +365,7 @@ with `--features experimental`, or use published Release Dev artifacts.
 Inside this repository, `openshell` is a local shortcut script at `scripts/bin/openshell`. The script will
 
 1. Build `openshell-cli` if needed.
-2. Run the local debug CLI binary under `target/debug/openshell`.
+2. Run the local debug CLI binary under `target/debug/os`.
 
 Because `mise` adds `scripts/bin` to `PATH` for this project, you can run `openshell` directly from the repo.
 

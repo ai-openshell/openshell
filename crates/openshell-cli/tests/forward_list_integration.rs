@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 const DEAD_PID: u32 = u32::MAX;
 
 fn run_forward_list(config_dir: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os"));
     for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("OPENSHELL_")) {
         command.env_remove(key);
     }
@@ -18,7 +18,7 @@ fn run_forward_list(config_dir: &Path, args: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", config_dir)
         .env("HOME", config_dir)
         .output()
-        .expect("run openshell forward list")
+        .expect("run os forward list")
 }
 
 fn write_dead_forward(config_dir: &Path) {

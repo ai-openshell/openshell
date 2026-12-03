@@ -629,7 +629,7 @@ pub fn parse_cli_setting_value(key: &str, raw_value: &str) -> Result<SettingValu
 
     let value = match setting.kind {
         SettingValueKind::String => {
-            // Reject typos client-side so `openshell settings set ...
+            // Reject typos client-side so `os settings set ...
             // proposal_approval_mode autom` errors immediately instead of
             // round-tripping through the server. The server enforces the
             // same check independently for non-CLI callers.
@@ -883,11 +883,11 @@ fn credential_env_warnings(
                         s.display_name
                     ));
                     lines.push(format!(
-                        "    openshell provider create --name my-{ty} --type {ty} --runtime-credentials",
+                        "    os provider create --name my-{ty} --type {ty} --runtime-credentials",
                         ty = s.provider_type
                     ));
                     lines.push(format!(
-                        "    Then run openshell provider refresh configure my-{} --credential-key {} --strategy {strategy}",
+                        "    Then run os provider refresh configure my-{} --credential-key {} --strategy {strategy}",
                         s.provider_type, s.credential_key
                     ));
                     let material = refresh
@@ -909,12 +909,12 @@ fn credential_env_warnings(
                         s.display_name
                     ));
                     lines.push(format!(
-                        "    openshell provider create --name my-{ty} --type {ty} --credential {key}",
+                        "    os provider create --name my-{ty} --type {ty} --credential {key}",
                         ty = s.provider_type
                     ));
                 }
             }
-            lines.push("    openshell sandbox create --provider my-<name> ...".to_owned());
+            lines.push("    os sandbox create --provider my-<name> ...".to_owned());
         }
         lines.push(format!("  See: {DOCS_PROVIDERS_URL}"));
         lines.push(String::new());
@@ -1360,17 +1360,17 @@ mod tests {
             let warnings = credential_env_warnings(&env(&[(key, "secretVALUE42")]), catalog());
             let warning = &warnings[0];
             assert!(warning.contains(&format!(
-                "openshell provider create --name my-github --type github --credential {key}"
+                "os provider create --name my-github --type github --credential {key}"
             )));
             assert!(warning.contains("GitHub (existing token or credential)"));
             assert!(
                 warning.contains("GitHub App (github-app-installation, gateway-managed refresh)")
             );
             assert!(warning.contains(
-                "openshell provider create --name my-github-app --type github-app --runtime-credentials"
+                "os provider create --name my-github-app --type github-app --runtime-credentials"
             ));
             assert!(warning.contains(&format!(
-                "openshell provider refresh configure my-github-app --credential-key {} --strategy github-app-installation",
+                "os provider refresh configure my-github-app --credential-key {} --strategy github-app-installation",
                 key.to_ascii_uppercase()
             )));
             assert!(

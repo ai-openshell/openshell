@@ -95,7 +95,7 @@
     - name: Remove baseline guest gateway registration
       become: false
       ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, remove, tmachine]
+        argv: [/usr/local/bin/os, gateway, remove, tmachine]
 
     - name: Register guest gateway
       ansible.builtin.include_role:

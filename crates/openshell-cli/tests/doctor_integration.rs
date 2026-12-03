@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `openshell doctor check` against a fake `docker` on `PATH`, so the result
+//! `os doctor check` against a fake `docker` on `PATH`, so the result
 //! doesn't depend on the host's Docker.
 
 #![cfg(unix)]
@@ -18,11 +18,11 @@ struct Doctor {
     elapsed: Duration,
 }
 
-/// Run `openshell doctor check` with only `bin` on `PATH`.
+/// Run `os doctor check` with only `bin` on `PATH`.
 fn doctor_check(bin: &Path) -> Doctor {
     let home = tempfile::tempdir().expect("create isolated config dir");
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_openshell"))
+    let output = Command::new(env!("CARGO_BIN_EXE_os"))
         .args(["doctor", "check"])
         .env("XDG_CONFIG_HOME", home.path())
         .env("HOME", home.path())
@@ -33,7 +33,7 @@ fn doctor_check(bin: &Path) -> Doctor {
         .env_remove("OPENSHELL_GATEWAY_ENDPOINT")
         .stdin(Stdio::null())
         .output()
-        .expect("run openshell doctor check");
+        .expect("run os doctor check");
     Doctor {
         combined: format!(
             "{}{}",

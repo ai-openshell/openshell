@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sandboxes created through `openshell sandbox create`, for tests of what
+//! Sandboxes created through `os sandbox create`, for tests of what
 //! only the CLI offers, such as `--policy` files, `--no-keep`, or an attached
 //! main command.
 
@@ -10,7 +10,7 @@ use crate::context::{Handles, Sandbox};
 use crate::error::{Result, ResultExt};
 use crate::yaml_file::YamlFile;
 
-/// A sandbox to create with `openshell sandbox create`. Start one with
+/// A sandbox to create with `os sandbox create`. Start one with
 /// [`Context::cli_sandbox`](crate::Context::cli_sandbox).
 ///
 /// The sandbox is tracked for cleanup before the CLI runs, so a create the

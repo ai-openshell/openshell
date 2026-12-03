@@ -82,7 +82,7 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   script with `python3 -c` and fails unless it exits 0. Exec output has
   `success()`, `failure()`, `expect_stdout()`, and `last_json()` for the last
   JSON object or array line of stdout, such as a client script's result.
-- `cx.cli_sandbox(suffix)` for a sandbox only `openshell sandbox create`
+- `cx.cli_sandbox(suffix)` for a sandbox only `os sandbox create`
   can make, such as one with `policy_yaml(...)` or `--no-keep`. `create()`
   detaches and returns the `Sandbox`, `create_ready()` also waits for Ready,
   and `run()` returns the attached CLI output.
@@ -204,7 +204,7 @@ Tests find the gateway the same way the `openshell` CLI does:
    that endpoint. A URL no gateway is registered for is used as is:
    plaintext, or TLS without a client certificate.
 2. `OPENSHELL_GATEWAY`: the name of a gateway registered with the CLI.
-3. The CLI's active gateway, set by `openshell gateway select`.
+3. The CLI's active gateway, set by `os gateway select`.
 
 A registered gateway's endpoint and auth mode come from
 `$XDG_CONFIG_HOME/openshell/gateways/<name>/metadata.json`. For mTLS, the CA

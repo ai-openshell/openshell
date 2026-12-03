@@ -21,7 +21,7 @@ pub fn run_with_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> CliOutput {
-    let output = Command::new(env!("CARGO_BIN_EXE_openshell"))
+    let output = Command::new(env!("CARGO_BIN_EXE_os"))
         .args(args)
         .env("XDG_CONFIG_HOME", config_dir)
         .env("HOME", config_dir)

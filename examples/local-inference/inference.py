@@ -8,7 +8,7 @@ OpenShell attaches a profile-backed provider to supply endpoint-bound
 the native endpoint, model, request shape, and timeout.
 
 Usage:
-  openshell sandbox create --provider nvidia-demo --policy sandbox-policy.yaml \
+  os sandbox create --provider nvidia-demo --policy sandbox-policy.yaml \
     --upload inference.py -- python3 /sandbox/inference.py
 """
 

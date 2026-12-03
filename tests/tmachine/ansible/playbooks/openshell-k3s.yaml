@@ -13,7 +13,7 @@
     - name: Install OpenShell CLI
       ansible.builtin.copy:
         src: "{{ openshell_cli_binary }}"
-        dest: /usr/local/bin/openshell
+        dest: /usr/local/bin/os
         mode: "0755"
 
     - name: Create OpenShell artifact directory

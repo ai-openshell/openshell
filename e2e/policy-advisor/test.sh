@@ -11,8 +11,8 @@ POLICY_TEMPLATE="${SCRIPT_DIR}/policy.template.yaml"
 RUNNER_SOURCE="${SCRIPT_DIR}/sandbox-runner.sh"
 
 if [[ -z "${OPENSHELL_BIN:-}" ]]; then
-    if [[ -x "${REPO_ROOT}/target/debug/openshell" ]]; then
-        OPENSHELL_BIN="${REPO_ROOT}/target/debug/openshell"
+    if [[ -x "${REPO_ROOT}/target/debug/os" ]]; then
+        OPENSHELL_BIN="${REPO_ROOT}/target/debug/os"
     else
         OPENSHELL_BIN="openshell"
     fi

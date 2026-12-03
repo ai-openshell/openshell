@@ -85,8 +85,8 @@ overview lives in the repository `README.md`.
 Point the CLI at the gateway with one of:
 
 ```shell
-openshell --gateway vm-dev status
-openshell gateway select vm-dev    # then plain `openshell <command>`
+os --gateway vm-dev status
+os gateway select vm-dev    # then plain `openshell <command>`
 ```
 
 Override defaults via environment:
@@ -303,7 +303,7 @@ create TAP devices or install nftables/iptables rules.
   - `cargo install --locked cargo-zigbuild` and `brew install zig` (or distro equivalent). `vm:supervisor` cross-compiles the Linux guest `openshell-sandbox` and its matching `openshell-supervisor`.
 - [mise](https://mise.jdx.dev/) task runner
 - Docker or Podman socket on the local CLI/gateway host when building an image
-  before `openshell sandbox create --from <image>`; the VM driver exports the
+  before `os sandbox create --from <image>`; the VM driver exports the
   image via the local container engine.
   Docker is tried first; if unavailable, the driver falls back to the Podman
   socket. On Linux, enable the Podman API socket with

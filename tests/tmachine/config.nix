@@ -92,7 +92,7 @@ let
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
     agent_sandbox_version = "0.5.0";
-    openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
+    openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/os";
     openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "../../artifacts/images/openshell-gateway-tmachine.tar";
     openshell_helm_chart = "../../artifacts/helm/openshell-0.0.0.tgz";
@@ -241,7 +241,7 @@ let
           "ansible/playbooks/gateway.yaml"
         ];
         inputs = {
-          openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
+          openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/os";
           openshell_gateway_binary = "../../artifacts/binaries/${gnuTarget}/openshell-gateway";
           openshell_e2e_python_image = e2ePythonImage;
           openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";

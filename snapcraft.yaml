@@ -11,7 +11,8 @@ description: |
   policy-enforced egress routing, credential proxying, and privacy-aware
   profile-backed model-provider access.
 
-  The OpenShell snap ships a CLI (`openshell`), a terminal UI (`openshell.term`),
+  The OpenShell snap ships a CLI (`openshell.os` with alias `os`, also available
+  as `openshell`), a terminal UI (`openshell.term`),
   a standalone policy prover (`openshell.prover` with alias `openshell-prover`),
   and a managed gateway daemon (`openshell.user-gateway`). The user gateway is
   disabled by default so that one selected user can run it.
@@ -106,8 +107,22 @@ platforms:
     build-for: [arm64]
 
 apps:
+  # Runs the CLI directly, without the rename notice, until every Store
+  # installation has the `os` alias.
   openshell:
-    command: bin/openshell
+    command: bin/os
+    environment:
+      XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
+      XDG_DATA_HOME: "$SNAP_USER_COMMON/.local/share"
+      XDG_STATE_HOME: "$SNAP_USER_COMMON/.local/state"
+    plugs:
+      - home
+      - network
+      - system-observe
+  os:
+    command: bin/os
+    aliases:
+      - os
     environment:
       XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
       XDG_DATA_HOME: "$SNAP_USER_COMMON/.local/share"
@@ -117,7 +132,7 @@ apps:
       - network
       - system-observe
   term:
-    command: bin/openshell term
+    command: bin/os term
     desktop: meta/gui/term.desktop
     environment:
       XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
@@ -190,7 +205,7 @@ parts:
       set -euo pipefail
 
       MISSING=()
-      for bin in openshell openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do
+      for bin in os openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do
         if [ ! -f "$CRAFT_PART_SRC/$bin" ]; then
           MISSING+=("$bin")
         fi
@@ -206,8 +221,8 @@ parts:
         exit 1
       fi
 
-      install -D -m 0755 "$CRAFT_PART_SRC/openshell" \
-        "$CRAFT_PART_INSTALL/bin/openshell"
+      install -D -m 0755 "$CRAFT_PART_SRC/os" \
+        "$CRAFT_PART_INSTALL/bin/os"
       install -D -m 0755 "$CRAFT_PART_SRC/openshell-prover" \
         "$CRAFT_PART_INSTALL/bin/openshell-prover"
       install -D -m 0755 "$CRAFT_PART_SRC/openshell-gateway" \

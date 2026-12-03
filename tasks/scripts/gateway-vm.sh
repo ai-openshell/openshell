@@ -27,7 +27,7 @@
 #
 # This script also writes ~/.config/openshell/active_gateway so the
 # `openshell` CLI automatically targets this gateway in subsequent shells.
-# No need to run `openshell gateway select`. Inside this repo you can
+# No need to run `os gateway select`. Inside this repo you can
 # override per-developer with OPENSHELL_GATEWAY in `.env` (mise loads it).
 # An explicit `--gateway` / `--gateway-endpoint` flag still wins.
 
@@ -170,7 +170,7 @@ EOF
   chown_invoking_user "${config_home}/openshell"
 }
 
-# Mirror what `openshell gateway select <name>` does: write the gateway name
+# Mirror what `os gateway select <name>` does: write the gateway name
 # to $XDG_CONFIG_HOME/openshell/active_gateway. The CLI picks it up as the
 # default target when neither --gateway nor OPENSHELL_GATEWAY is set.
 save_active_gateway() {

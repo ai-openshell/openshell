@@ -604,7 +604,7 @@ configuration:
 
 ```shell
 cargo build --package openshell-cli
-OPENSHELL_BIN="$PWD/target/debug/openshell" \
+OPENSHELL_BIN="$PWD/target/debug/os" \
   cargo nextest run \
     --locked \
     --manifest-path tests/suites/conformance/Cargo.toml \

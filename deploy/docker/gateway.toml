@@ -42,7 +42,7 @@ kid_path         = "/var/lib/openshell/tls/jwt/kid"
 gateway_id       = "openshell-docker"
 
 [openshell.drivers.docker]
-# Default image pulled for `openshell sandbox create` without --from.
+# Default image pulled for `os sandbox create` without --from.
 default_image     = "nvcr.io/nvidia/base/ubuntu:24.04"
 # Sandbox runtime image from which the openshell-sandbox binary is extracted.
 sandbox_runtime_image = "quay.io/ai-openshell/sandbox:latest"

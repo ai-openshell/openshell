@@ -448,7 +448,7 @@ Set this through the CLI with the public driver-keyed envelope. The gateway
 forwards only the `kubernetes` object to this driver:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --driver-config-json '{"kubernetes":{"pod":{"runtime_class_name":"kata-containers","node_selector":{"pool":"gpu"}}}}' \
   -- claude
 ```
@@ -476,7 +476,7 @@ mount paths persist through the external PVC; other `/sandbox` paths come from
 the current sandbox image.
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --driver-config-json '{
     "kubernetes": {
       "volumes": [{

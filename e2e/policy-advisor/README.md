@@ -24,11 +24,11 @@ Run against an ephemeral Docker gateway:
 DEMO_GITHUB_OWNER=<your-handle> \
 DEMO_GITHUB_REPO=openshell-policy-demo \
 e2e/with-docker-gateway.sh bash -lc '
-  target/debug/openshell settings set --global \
+  target/debug/os settings set --global \
     --key agent_policy_proposals_enabled \
     --value true \
     --yes
-  OPENSHELL_BIN="$PWD/target/debug/openshell" bash e2e/policy-advisor/test.sh
+  OPENSHELL_BIN="$PWD/target/debug/os" bash e2e/policy-advisor/test.sh
 '
 ```
 
@@ -36,13 +36,13 @@ To keep the sandbox for debugging, start a local gateway first with
 `mise run gateway:docker`, then run:
 
 ```bash
-target/debug/openshell settings set --global \
+target/debug/os settings set --global \
   --key agent_policy_proposals_enabled \
   --value true \
   --yes
 
 OPENSHELL_GATEWAY=docker-dev \
-OPENSHELL_BIN="$PWD/target/debug/openshell" \
+OPENSHELL_BIN="$PWD/target/debug/os" \
 DEMO_KEEP_SANDBOX=1 \
 DEMO_GITHUB_OWNER=<your-handle> \
 DEMO_GITHUB_REPO=openshell-policy-demo \

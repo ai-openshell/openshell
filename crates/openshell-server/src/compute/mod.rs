@@ -8834,7 +8834,7 @@ fn rewrite_user_facing_conditions(status: &mut Option<SandboxStatus>, spec: Opti
                 && condition.status.eq_ignore_ascii_case("false")
                 && condition.reason.eq_ignore_ascii_case("Unschedulable")
             {
-                condition.message = "GPU sandbox could not be scheduled on the active gateway. Another GPU sandbox may already be using the available GPU, or the gateway may not currently be able to satisfy GPU placement. Please refer to documentation and use `openshell doctor` commands to inspect GPU support and gateway configuration.".to_string();
+                condition.message = "GPU sandbox could not be scheduled on the active gateway. Another GPU sandbox may already be using the available GPU, or the gateway may not currently be able to satisfy GPU placement. Please refer to documentation and use `os doctor` commands to inspect GPU support and gateway configuration.".to_string();
             }
         }
     }
@@ -13784,7 +13784,7 @@ mod tests {
         let message = &status.unwrap().conditions[0].message;
         assert_eq!(
             message,
-            "GPU sandbox could not be scheduled on the active gateway. Another GPU sandbox may already be using the available GPU, or the gateway may not currently be able to satisfy GPU placement. Please refer to documentation and use `openshell doctor` commands to inspect GPU support and gateway configuration."
+            "GPU sandbox could not be scheduled on the active gateway. Another GPU sandbox may already be using the available GPU, or the gateway may not currently be able to satisfy GPU placement. Please refer to documentation and use `os doctor` commands to inspect GPU support and gateway configuration."
         );
     }
 

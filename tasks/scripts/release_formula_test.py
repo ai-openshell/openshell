@@ -80,6 +80,9 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     assert 'sha256 "' + "e" * 64 + '"' in formula
     assert 'resource("openshell-prover").stage' in formula
     assert 'bin.install "openshell-prover"' in formula
+    assert 'bin.install "os"' in formula
+    assert 'bin.install_symlink "os" => "openshell"' in formula
+    assert "#{bin}/os --version" in formula
     assert "#{bin}/openshell-prover --version" in formula
     assert "OPENSHELL_COMPUTE_DRIVER: " not in formula
     assert 'OPENSHELL_GATEWAY_CONFIG: "#{var}/openshell/gateway.toml"' not in formula
@@ -118,10 +121,7 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     assert formula.count("gateway_config.write gateway_config_contents") == 1
     assert "gateway_config.atomic_write gateway_config_contents" in formula
     assert '# compute_driver = "vm"' not in formula
-    assert (
-        "openshell gateway add https://localhost:17670 --local --name openshell"
-        in formula
-    )
+    assert "os gateway add https://localhost:17670 --local --name openshell" in formula
     assert 'run opt_libexec/"openshell-gateway-homebrew-service"' in formula
     assert 'xdg_config_home="${XDG_CONFIG_HOME:-${HOME}/.config}"' in formula
     assert 'xdg_gateway_config="${xdg_config_home}/openshell/gateway.toml"' in formula

@@ -155,7 +155,7 @@ async fn wait_for_sandbox_pod(name: &str, timeout_secs: u64) -> Result<(), Strin
 //   2. The test mutates the gateway StatefulSet via `kubectl set env`, which
 //      triggers a pod rollout mid-test. The wrapper's `kubectl port-forward`
 //      to the old pod is disrupted during the rollout, and the test's
-//      `openshell sandbox create` is spawned without capturing stderr, so
+//      `os sandbox create` is spawned without capturing stderr, so
 //      transient connection failures surface as a generic "sandbox did not
 //      appear within 60s" with no actionable signal.
 #[ignore = "broken: hardcoded docker exec container name + brittle mid-test gateway rollout (see header)"]

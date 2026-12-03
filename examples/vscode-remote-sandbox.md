@@ -17,7 +17,7 @@ extension so you get a full IDE experience inside the sandbox environment.
 ### 1. Create and open the sandbox in VS Code
 
 ```bash
-openshell sandbox create --editor vscode --name my-sandbox
+os sandbox create --editor vscode --name my-sandbox
 ```
 
 This launches VS Code directly into `/sandbox`, keeps the sandbox alive for the
@@ -29,7 +29,7 @@ remote session, and installs an OpenShell-managed SSH include file so your main
 To reopen an existing sandbox in VS Code:
 
 ```bash
-openshell sandbox connect my-sandbox --editor vscode
+os sandbox connect my-sandbox --editor vscode
 ```
 
 OpenShell maintains the generated `Host openshell-my-sandbox.default` entry in its own
@@ -40,7 +40,7 @@ managed SSH config include file.
 To inspect the generated SSH stanza, print it with:
 
 ```bash
-openshell sandbox ssh-config my-sandbox
+os sandbox ssh-config my-sandbox
 ```
 
 ### 4. Open VS Code manually
@@ -60,7 +60,7 @@ code --remote ssh-remote+openshell-my-sandbox.default /sandbox
 When you are done, delete the sandbox:
 
 ```bash
-openshell sandbox delete my-sandbox
+os sandbox delete my-sandbox
 ```
 
 This also removes any active port forwards.

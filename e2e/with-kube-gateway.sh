@@ -760,7 +760,7 @@ cleanup() {
       echo "=== Agent Sandbox resources ==="
       kctl -n "${NAMESPACE}" get sandboxes.agents.x-k8s.io -o yaml 2>&1 || true
       echo "=== gateway sandbox records ==="
-      "${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}" \
+      "${OPENSHELL_BIN:-${ROOT}/target/debug/os}" \
         sandbox list --all-workspaces --output json 2>&1 || true
       echo "=== sandbox-runtime supervisor Pods ==="
       kctl -n "${NAMESPACE}" get pods \
@@ -1023,7 +1023,7 @@ run_scenario() {
   fi
 
   e2e_import_example_provider_profiles \
-    "${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}" "${ROOT}" || return 1
+    "${OPENSHELL_BIN:-${ROOT}/target/debug/os}" "${ROOT}" || return 1
 
   echo "Running e2e command against ${GATEWAY_ENDPOINT}: ${E2E_CMD[*]}"
   "${E2E_CMD[@]}" || scenario_exit=$?
@@ -1886,7 +1886,7 @@ else
   fi
 
   e2e_import_example_provider_profiles \
-    "${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}" "${ROOT}" || exit 1
+    "${OPENSHELL_BIN:-${ROOT}/target/debug/os}" "${ROOT}" || exit 1
 
   echo "Running e2e command against ${GATEWAY_ENDPOINT}: $*"
   "$@"

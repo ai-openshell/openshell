@@ -399,7 +399,7 @@ run = "e2e/rust/e2e-docker.sh"
 description = "Run #2821 existing inspected-endpoint auto-approval regression"
 run = [
   "cargo build -p openshell-cli",
-  "e2e/with-docker-gateway.sh bash -lc 'target/debug/openshell settings set --global --key agent_policy_proposals_enabled --value true --yes && OPENSHELL_BIN=$PWD/target/debug/openshell bash e2e/policy-advisor/existing-endpoint-auto-approve.sh'",
+  "e2e/with-docker-gateway.sh bash -lc 'target/debug/os settings set --global --key agent_policy_proposals_enabled --value true --yes && OPENSHELL_BIN=$PWD/target/debug/os bash e2e/policy-advisor/existing-endpoint-auto-approve.sh'",
 ]
 
 ["e2e:docker:gpu"]

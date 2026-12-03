@@ -48,7 +48,7 @@ source "${ROOT}/e2e/support/conformance.sh"
 COMPRESSED_DIR="${ROOT}/target/vm-runtime-compressed"
 GATEWAY_BIN="${OPENSHELL_GATEWAY_BIN:-${ROOT}/target/debug/openshell-gateway}"
 DRIVER_BIN="${OPENSHELL_VM_DRIVER_BIN:-${ROOT}/target/debug/openshell-driver-vm}"
-CLI_BIN="${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}"
+CLI_BIN="${OPENSHELL_BIN:-${ROOT}/target/debug/os}"
 E2E_TEST_OVERRIDE="${OPENSHELL_E2E_VM_TEST:-}"
 # Unset or empty selects Rust defaults; e2e-conformance-only skips Rust tests.
 E2E_FEATURES="${OPENSHELL_E2E_VM_FEATURES:-e2e-vm}"
@@ -413,13 +413,13 @@ done
 
 if [ "${elapsed}" -ge "${GATEWAY_READY_TIMEOUT}" ]; then
   echo "ERROR: openshell-gateway did not become ready after ${GATEWAY_READY_TIMEOUT}s"
-  echo "=== last openshell status output ==="
+  echo "=== last os status output ==="
   if [ -n "${last_status_output}" ]; then
     printf '%s\n' "${last_status_output}"
   else
     echo "<no output>"
   fi
-  echo "=== end openshell status output ==="
+  echo "=== end os status output ==="
   exit 1
 fi
 

@@ -26,11 +26,11 @@ cd examples/kilo-provider
 Lint the profile, then import it at platform scope:
 
 ```shell
-openshell provider profile lint -f kilo.yaml
+os provider profile lint -f kilo.yaml
 ```
 
 ```shell
-openshell provider profile import -f kilo.yaml --global
+os provider profile import -f kilo.yaml --global
 ```
 
 Without `--global`, the import goes into the current workspace.
@@ -40,13 +40,13 @@ Without `--global`, the import goes into the current workspace.
 Create a provider named `kilo` from the `KILO_API_KEY` variable in your shell:
 
 ```shell
-openshell provider create --name kilo --type kilo --from-existing
+os provider create --name kilo --type kilo --from-existing
 ```
 
 ## 3. Run the smoke test
 
 ```shell
-openshell sandbox create --provider kilo \
+os sandbox create --provider kilo \
   --from ghcr.io/kilo-org/kilocode:latest-openshell -- \
   kilo run --model kilo/nvidia/nemotron-3.5-lightning:free 'reply with OK'
 ```
@@ -105,8 +105,8 @@ OpenShell still confines Kilo and every tool it runs.
 
 The image's environment reaches the sandbox's main command only, so start Kilo
 as that command, as the smoke test does. A process started with
-`openshell sandbox exec` does not get those variables. To reach every process,
-pass them with `--env` on `openshell sandbox create`.
+`os sandbox exec` does not get those variables. To reach every process,
+pass them with `--env` on `os sandbox create`.
 
 ### Other images
 

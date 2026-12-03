@@ -2213,7 +2213,7 @@ pub async fn validate_provider_profiles_present(
         };
         return Err(Status::failed_precondition(format!(
             "provider '{name}' references provider profile '{requested}', which is not in this gateway's profile catalog; \
-             import it with 'openshell provider profile import -f <file>{scope_flag}'"
+             import it with 'os provider profile import -f <file>{scope_flag}'"
         )));
     }
     Ok(())

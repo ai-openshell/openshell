@@ -245,7 +245,7 @@ async fn finished(
 
 /// Runs `openshell` with `args`, which are separated by single spaces.
 async fn openshell(args: &str, config: &Path, require_host_key: bool) -> Output {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
     command.args(args.split(' '));
     finished(command, config, require_host_key).await
 }
@@ -556,7 +556,7 @@ mod openssh {
         // The client is this test, so its proxy command names the test binary.
         let this_test = std::env::current_exe().unwrap();
         let this_test = shell_escape(&this_test.to_string_lossy()).replace('%', "%%");
-        let openshell = shell_escape(env!("CARGO_BIN_EXE_openshell")).replace('%', "%%");
+        let openshell = shell_escape(env!("CARGO_BIN_EXE_os")).replace('%', "%%");
         let arguments = sandbox_ssh_args(proxy.command(), "ERROR")
             .into_iter()
             .map(|argument| argument.replace(&this_test, &openshell));

@@ -121,7 +121,7 @@ impl SandboxGuard {
     ///
     /// # Arguments
     ///
-    /// * `args` — Extra arguments to `openshell sandbox create`, including
+    /// * `args` — Extra arguments to `os sandbox create`, including
     ///   `-- <command>` if needed.
     ///
     /// # Errors
@@ -386,7 +386,7 @@ impl SandboxGuard {
         })
     }
 
-    /// Upload local files to the sandbox via `openshell sandbox upload`.
+    /// Upload local files to the sandbox via `os sandbox upload`.
     ///
     /// # Arguments
     ///
@@ -475,7 +475,7 @@ impl SandboxGuard {
         Ok(combined)
     }
 
-    /// Run a one-shot command inside the sandbox via `openshell sandbox exec`.
+    /// Run a one-shot command inside the sandbox via `os sandbox exec`.
     ///
     /// Used by tests that need to pre-populate sandbox-side state (create
     /// files, symlinks, directories) without going through the upload flow.
@@ -528,7 +528,7 @@ impl SandboxGuard {
         Ok(combined)
     }
 
-    /// Download files from the sandbox via `openshell sandbox download`.
+    /// Download files from the sandbox via `os sandbox download`.
     ///
     /// # Arguments
     ///
@@ -615,7 +615,7 @@ impl SandboxGuard {
             .stderr(Stdio::piped())
             .output()
             .await
-            .map_err(|e| format!("failed to spawn openshell sandbox delete: {e}"))?;
+            .map_err(|e| format!("failed to spawn os sandbox delete: {e}"))?;
         if !output.status.success() {
             return Err(format!(
                 "sandbox delete {} failed (exit {:?}):\n{}{}",

@@ -1074,7 +1074,7 @@ pub(super) fn validate_no_reserved_provider_policy_keys(
         .map_err(|violations| Status::invalid_argument(violations.join("; ")))?;
     if !policy.provider_credential_rules.is_empty() {
         return Err(Status::invalid_argument(
-            "provider_credential_rules is managed by the gateway from attached providers; use 'openshell policy get <sandbox> --base' for a round-trippable base policy",
+            "provider_credential_rules is managed by the gateway from attached providers; use 'os policy get <sandbox> --base' for a round-trippable base policy",
         ));
     }
     Ok(())

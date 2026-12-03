@@ -35,11 +35,11 @@ The gateway starts with an empty provider-profile catalog. Validate and import
 the profile included with this example before creating the provider:
 
 ```shell
-openshell provider profile lint --file codex.yaml
+os provider profile lint --file codex.yaml
 ```
 
 ```shell
-openshell provider profile import --file codex.yaml
+os provider profile import --file codex.yaml
 ```
 
 ## 3. Create the provider
@@ -50,7 +50,7 @@ sandbox receives opaque handles for only the access token and account ID; it
 never receives the refresh token. Run these commands once per workspace.
 
 ```shell
-openshell provider create \
+os provider create \
   --name codex \
   --type codex \
   --credential "CODEX_AUTH_ACCESS_TOKEN=$(jq -er '.tokens.access_token' "$HOME/.codex/auth.json")" \
@@ -59,7 +59,7 @@ openshell provider create \
 
 ```shell
 env "CODEX_AUTH_REFRESH_TOKEN=$(jq -er '.tokens.refresh_token' "$HOME/.codex/auth.json")" \
-  openshell provider refresh configure codex \
+  os provider refresh configure codex \
     --credential-key CODEX_AUTH_ACCESS_TOKEN \
     --strategy oauth2-refresh-token \
     --material client_id=app_EMoamEEZ73f0CkXaXp7hrann \
@@ -67,14 +67,14 @@ env "CODEX_AUTH_REFRESH_TOKEN=$(jq -er '.tokens.refresh_token' "$HOME/.codex/aut
 ```
 
 ```shell
-openshell provider refresh rotate codex \
+os provider refresh rotate codex \
   --credential-key CODEX_AUTH_ACCESS_TOKEN
 ```
 
 ## 4. Launch the sandbox
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --name codex-app-server \
   --from openshell/codex-app-server:local \
   --expose 4500 \
@@ -105,8 +105,8 @@ codex --remote ws://default--codex-app-server.openshell.localhost:<gateway-port>
 ## Clean up
 
 ```shell
-openshell sandbox delete codex-app-server
-openshell provider delete codex
-openshell provider profile delete codex
+os sandbox delete codex-app-server
+os provider delete codex
+os provider profile delete codex
 docker image rm openshell/codex-app-server:local
 ```

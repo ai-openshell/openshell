@@ -61,7 +61,7 @@ render_html() {
 # local CLI needs to be built when CI has not supplied a prebuilt one.
 if [ -z "${OPENSHELL_BIN:-}" ]; then
   cargo build -p openshell-cli
-  export OPENSHELL_BIN="${ROOT}/target/debug/openshell"
+  export OPENSHELL_BIN="${ROOT}/target/debug/os"
 fi
 
 test_filter=()

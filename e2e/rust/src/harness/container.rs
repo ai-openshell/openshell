@@ -76,7 +76,7 @@ static NEXT_IMAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Builds a container image from a local Dockerfile via the active container
 /// engine and removes it on drop.
 ///
-/// `openshell sandbox create --from` no longer builds local Dockerfiles
+/// `os sandbox create --from` no longer builds local Dockerfiles
 /// itself (see the pre-0.1.0 breaking-change notes), so e2e tests that need a
 /// custom image build it out-of-band with this guard and pass the resulting
 /// `tag()` to `--from`.

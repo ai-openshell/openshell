@@ -27,5 +27,5 @@ EXPOSE 8080
 USER app
 
 # NOTE: The sandbox supervisor replaces CMD at runtime.  Pass the start
-# command explicitly:  openshell sandbox create ... -- python /sandbox/app.py
+# command explicitly:  os sandbox create ... -- python /sandbox/app.py
 CMD ["python", "app.py"]

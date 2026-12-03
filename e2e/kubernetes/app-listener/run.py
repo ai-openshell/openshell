@@ -48,7 +48,7 @@ def main():
     helm_args = [*config_args, *(["--kube-context", context] if context else [])]
     k = ["kubectl", *kube_args, "-n", namespace]
     helm = ["helm", *helm_args]
-    cli = Path(os.getenv("OPENSHELL_BIN", ROOT / "target/debug/openshell")).resolve()
+    cli = Path(os.getenv("OPENSHELL_BIN", ROOT / "target/debug/os")).resolve()
     evidence = (
         ROOT
         / "results/app-listener"

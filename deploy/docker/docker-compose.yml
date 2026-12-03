@@ -13,18 +13,18 @@
 #        docker compose up -d
 #
 #   2. Register the gateway with the CLI (one-time):
-#        openshell gateway add http://localhost:8080 --name openshell-docker
+#        os gateway add http://localhost:8080 --name openshell-docker
 #
 #   3. Configure an AI provider (example: Anthropic):
 #        ANTHROPIC_API_KEY=sk-ant-... \
-#          openshell provider create --type anthropic --from-existing
+#          os provider create --type anthropic --from-existing
 #
 #   4. Create a sandboxed agent — Claude Code:
-#        openshell sandbox create -- claude
+#        os sandbox create -- claude
 #      For OpenClaw, use NemoClaw: https://github.com/NVIDIA/NemoClaw
 #
 # Sandbox containers are managed by the gateway, not by this Compose file.
-# Each `openshell sandbox create` call launches a fresh container; the gateway
+# Each `os sandbox create` call launches a fresh container; the gateway
 # tracks their lifecycle.
 #
 # Configuration:

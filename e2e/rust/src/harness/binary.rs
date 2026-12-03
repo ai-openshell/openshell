@@ -4,7 +4,7 @@
 //! CLI binary resolution for e2e tests.
 //!
 //! Resolves the `openshell` binary from `OPENSHELL_BIN`, or from
-//! `<workspace>/target/debug/openshell` for local runs. The local binary must
+//! `<workspace>/target/debug/os` for local runs. The local binary must
 //! already be built — the E2E mise tasks do this before running the tests.
 
 use std::path::{Path, PathBuf};
@@ -23,16 +23,14 @@ fn workspace_root() -> PathBuf {
 /// Return the path to the `openshell` CLI binary.
 ///
 /// Uses `OPENSHELL_BIN` when set, otherwise expects the binary at
-/// `<workspace>/target/debug/openshell`.
+/// `<workspace>/target/debug/os`.
 ///
 /// # Panics
 ///
 /// Panics if the configured or locally-built binary is not found.
 pub fn openshell_bin() -> PathBuf {
-    let bin = std::env::var_os("OPENSHELL_BIN").map_or_else(
-        || workspace_root().join("target/debug/openshell"),
-        PathBuf::from,
-    );
+    let bin = std::env::var_os("OPENSHELL_BIN")
+        .map_or_else(|| workspace_root().join("target/debug/os"), PathBuf::from);
     assert!(
         bin.is_file(),
         "openshell binary not found at {} — set OPENSHELL_BIN or run `cargo build -p openshell-cli` first",

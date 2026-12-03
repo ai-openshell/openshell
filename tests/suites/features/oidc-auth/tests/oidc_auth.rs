@@ -382,7 +382,7 @@ async fn workspace_user_denied_management(cx: &mut Context) -> Result {
         .failure()?;
     let report = compact(&denied.report_text());
     let remediation = compact(&format!(
-        "openshell workspace member add --workspace '{}' --subject '{}' --role admin",
+        "os workspace member add --workspace '{}' --subject '{}' --role admin",
         ws.name(),
         user.subject()
     ));

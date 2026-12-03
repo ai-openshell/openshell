@@ -193,7 +193,7 @@ async fn proxy_exits_with_stdin_open(relay_status: Status, admission: Admission)
     let expected_code = relay_status.code();
     let (address, gateway, server) = Gateway::start(vec![admission], relay_status, None).await;
     let config = tempfile::tempdir().unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"))
         .args([
             "ssh-proxy",
             "--server",
@@ -347,7 +347,7 @@ exit 1
 
 #[cfg(unix)]
 fn sandbox_cli(config: &tempfile::TempDir, address: SocketAddr) -> tokio::process::Command {
-    let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
     cli.args([
         "--gateway",
         "test",

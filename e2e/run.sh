@@ -235,8 +235,8 @@ target_dir="$(e2e_cargo_target_dir "${ROOT}" mise x -- cargo)"
 ensure_build_nofile_limit
 
 echo "==> Building native host openshell CLI"
-mise x -- cargo build "${cargo_jobs[@]}" -p openshell-cli --bin openshell
-host_cli_bin="${target_dir}/debug/openshell"
+mise x -- cargo build "${cargo_jobs[@]}" -p openshell-cli --bin os
+host_cli_bin="${target_dir}/debug/os"
 
 echo "==> Preparing ${linux_musl_target} build target"
 mise x -- rustup target add "${linux_musl_target}" >/dev/null

@@ -8,7 +8,7 @@
 //!    with that endpoint. A URL no gateway is registered for is used as is:
 //!    plaintext, or TLS without a client certificate.
 //! 2. `OPENSHELL_GATEWAY`: the name of a gateway registered with the CLI.
-//! 3. The CLI's active gateway, set by `openshell gateway select`.
+//! 3. The CLI's active gateway, set by `os gateway select`.
 //!
 //! A registered gateway's endpoint and auth mode come from its
 //! `metadata.json`. For mTLS, the CA and client certificate come from its
@@ -70,7 +70,7 @@ impl Gateway {
                 Error::msg(format!(
                     "no gateway selected; set {GATEWAY_ENV} to a registered gateway, \
                      {ENDPOINT_ENV} to a gateway URL, or select one with \
-                     `openshell gateway select`"
+                     `os gateway select`"
                 ))
             })?;
         let metadata = openshell_bootstrap::load_gateway_metadata(&name)

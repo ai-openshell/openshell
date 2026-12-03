@@ -158,7 +158,7 @@ mise run e2e:workloads:build
 or to set `OPENSHELL_E2E_WORKLOAD_MANIFEST` to an external manifest.
 
 Each manifest entry supplies the sandbox image and command. OpenShell runs that
-command through `openshell sandbox create --gpu --from <image> -- <command>`.
+command through `os sandbox create --gpu --from <image> -- <command>`.
 The test runner iterates all GPU-tagged workload entries and enforces each
 entry's declared expectation:
 
