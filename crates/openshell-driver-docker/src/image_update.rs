@@ -645,6 +645,9 @@ impl DockerComputeDriver {
             .ok_or_else(|| invalid("Docker workload labels are missing"))?;
         labels.insert(OPERATION_LABEL.into(), p.operation_id.clone());
         labels.insert(REVISION_LABEL.into(), p.revision.to_string());
+        // The source can predate this label. An empty value keeps the new
+        // image's label off the workload.
+        labels.insert(LABEL_PROVIDER_LAUNCH_SPIFFE_ID.into(), String::new());
         let container_name = source
             .name
             .as_deref()

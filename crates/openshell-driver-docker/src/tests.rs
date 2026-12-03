@@ -83,6 +83,26 @@ pub fn test_launch_authentication() -> Vec<u8> {
     .unwrap()
 }
 
+/// Launch authentication with the provider identities of `sandbox_id`. Its
+/// launch SPIFFE ID names `generation`, as the gateway builds it.
+pub fn test_verified_launch_authentication(
+    sandbox_id: &str,
+    generation: &str,
+) -> SandboxLaunchAuthentication {
+    let mut authentication: SandboxLaunchAuthentication =
+        serde_json::from_slice(&test_launch_authentication()).unwrap();
+    authentication.supervisor.runtime_generation =
+        openshell_core::sandbox_generation::SandboxGenerationId::parse(generation).unwrap();
+    let stable = format!(
+        "spiffe://example.test/openshell/gateway/{}/sandbox/{sandbox_id}",
+        authentication.gateway_id
+    );
+    authentication.supervisor.provider_launch_spiffe_id =
+        Some(format!("{stable}/launch/{generation}"));
+    authentication.supervisor.provider_spiffe_id = Some(stable);
+    authentication
+}
+
 #[tokio::test]
 async fn restart_rotates_bootstrap_descriptor_and_provisioning_evidence_together() {
     let config = runtime_config();
@@ -368,6 +388,7 @@ pub fn runtime_config() -> DockerDriverRuntimeConfig {
         proxy_ca_bundle: None,
         ipv6_egress: SupervisorIpv6EgressConfig::default(),
         provider_spiffe_workload_api_socket: None,
+        provider_workload_identity: false,
         app_armor_profile: Some(AppArmorProfile::Unconfined),
         network_trust: None,
     }
@@ -610,6 +631,136 @@ fn capabilities_report_static_resource_support() {
         .unwrap();
     assert!(gpu.default_selection_supported);
     assert!(gpu.count_selection_supported);
+}
+
+#[tokio::test]
+async fn provider_workload_identity_is_offered_only_when_selected_and_qualified() {
+    use crate::workspace::tests::docker_api;
+    use serde_json::{Value, json};
+
+    let loopback = "http://127.0.0.1:8443";
+    let remote = "http://host.openshell.internal:8443";
+    let present = Some(PROVIDER_WORKLOAD_SOCKET_PROBE_PRESENT);
+    let hidden = Some(PROVIDER_WORKLOAD_SOCKET_PROBE_UNAVAILABLE);
+    // (gateway's selection, socket configured, gateway endpoint, probe exit,
+    // offered). A standalone driver has no selection from a gateway.
+    for case in [
+        (Some(true), true, loopback, present, true),
+        (Some(false), true, loopback, None, false),
+        (None, true, loopback, present, true),
+        (None, false, loopback, None, false),
+        (Some(true), false, loopback, None, false),
+        (Some(true), true, remote, None, false),
+        // An image that predates the probe prints its help and exits 0.
+        (Some(true), true, loopback, Some(0), false),
+        (Some(true), true, loopback, hidden, false),
+    ] {
+        let (gateway_selected, socket, endpoint, probe_exit, offered) = case;
+        let mut config = runtime_config();
+        config.provider_spiffe_workload_api_socket =
+            socket.then(|| PathBuf::from("/run/spire/agent.sock"));
+        config.supervisor_grpc_endpoint = endpoint.to_string();
+        // Only a driver that passes the earlier checks runs the probe.
+        let replies = probe_exit.map_or_else(Vec::new, |exit| {
+            let created = json!({"Id": "probe", "Warnings": []});
+            vec![
+                ("POST", String::new(), 201, created),
+                ("POST", "/start".into(), 204, Value::Null),
+                ("POST", String::new(), 200, json!({"StatusCode": exit})),
+                ("DELETE", String::new(), 204, Value::Null),
+            ]
+        });
+        let (docker, engine) = docker_api(replies).await;
+        config.provider_workload_identity =
+            docker_offers_provider_workload_identity(&docker, &config, gateway_selected).await;
+        assert_eq!(config.provider_workload_identity, offered, "{case:?}");
+        if let Some(probe) = engine.await.unwrap().first() {
+            let socket = "/spiffe-workload-api/agent.sock";
+            assert_eq!(
+                probe["Cmd"],
+                json!([PROVIDER_WORKLOAD_IDENTITY_PROBE, socket])
+            );
+            assert_eq!(probe["User"], format!("{SUPERVISOR_UID}:{SUPERVISOR_GID}"));
+            assert_eq!(probe["HostConfig"]["NetworkMode"], "none");
+            let mount = &probe["HostConfig"]["Mounts"][0];
+            assert_eq!(mount["Source"], "/run/spire");
+            assert_eq!(mount["Target"], "/spiffe-workload-api");
+            assert_eq!(mount["ReadOnly"], true);
+        }
+        let capabilities = test_driver_with_config(config)
+            .capabilities()
+            .extension
+            .unwrap()
+            .supported_capabilities;
+        assert_eq!(
+            capabilities
+                .iter()
+                .any(|capability| capability == COMPUTE_PROVIDER_WORKLOAD_IDENTITY),
+            offered,
+            "{case:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn launch_bundle_identities_must_belong_to_the_sandbox_launch() {
+    let mut config = runtime_config();
+    let own = test_verified_launch_authentication("sbx-123", "generation-1");
+    let launch = |config: &DockerDriverRuntimeConfig,
+                  generation: &str,
+                  bundle: &SandboxLaunchAuthentication| {
+        docker_provider_launch_spiffe_id(config, "sbx-123", generation, bundle)
+    };
+
+    // A driver that does not offer the mode runs only bundles without identities.
+    let plain = decode_docker_launch_authentication(&test_launch_authentication()).unwrap();
+    assert_eq!(launch(&config, "generation-1", &plain).unwrap(), None);
+    assert_eq!(
+        launch(&config, "generation-1", &own).unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    config.provider_workload_identity = true;
+    assert_eq!(
+        launch(&config, "generation-1", &own).unwrap(),
+        own.supervisor.provider_launch_spiffe_id
+    );
+    let other_sandbox = test_verified_launch_authentication("sbx-other", "generation-1");
+    let mut other_launch = own.clone();
+    other_launch.supervisor.provider_launch_spiffe_id =
+        test_verified_launch_authentication("sbx-123", "generation-2")
+            .supervisor
+            .provider_launch_spiffe_id;
+    let mut one_identity = own.clone();
+    one_identity.supervisor.provider_launch_spiffe_id = None;
+    for (case, generation, bundle) in [
+        ("another sandbox", "generation-1", &other_sandbox),
+        ("another generation", "generation-2", &own),
+        ("another launch", "generation-1", &other_launch),
+        ("one identity", "generation-1", &one_identity),
+    ] {
+        assert_eq!(
+            launch(&config, generation, bundle).unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "{case}"
+        );
+    }
+
+    // Create rejects the bundle before it reserves or provisions anything.
+    let mut sandbox = test_sandbox();
+    sandbox.spec.as_mut().unwrap().launch_authentication =
+        serde_json::to_vec(&other_sandbox).unwrap();
+    let driver = test_driver_with_config(config);
+    let error = ComputeDriver::create_sandbox(
+        &driver,
+        Request::new(CreateSandboxRequest {
+            sandbox: Some(sandbox),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(driver.pending.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -3936,6 +4087,46 @@ fn build_container_create_body_uses_runtime_namespace_label() {
         Some(&"tenant-a".to_string()),
         "namespace label must reflect the driver's runtime config"
     );
+}
+
+#[test]
+fn only_the_supervisor_carries_the_launch_label_and_only_from_its_bundle() {
+    let config = runtime_config();
+    let launch = "spiffe://example.test/gateway/gw/sandbox/sbx-123/launch/generation-1";
+    let mut spoofing = test_sandbox();
+    let template = spoofing.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.labels.insert(
+        LABEL_PROVIDER_LAUNCH_SPIFFE_ID.into(),
+        "spiffe://caller/launch".into(),
+    );
+    // The supervisor carries these labels and no template label.
+    let fixed = [
+        (LABEL_MANAGED_BY, "openshell"),
+        (LABEL_SANDBOX_ID, "sbx-123"),
+        (LABEL_SANDBOX_NAME, "demo"),
+        (LABEL_SANDBOX_NAMESPACE, "default"),
+        (LABEL_ISOLATION_ROLE, LABEL_ISOLATION_ROLE_SUPERVISOR),
+    ];
+
+    for sandbox in [test_sandbox(), spoofing] {
+        for bundle_launch in [Some(launch), None] {
+            let expected = fixed
+                .into_iter()
+                .chain(bundle_launch.map(|launch| (LABEL_PROVIDER_LAUNCH_SPIFFE_ID, launch)))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>();
+            assert_eq!(
+                docker_supervisor_labels(&sandbox, &config, bundle_launch),
+                expected
+            );
+        }
+        // An empty value keeps a template or image label off the workload.
+        let workload = build_container_create_body(&sandbox, &config).unwrap();
+        assert_eq!(
+            workload.labels.unwrap()[LABEL_PROVIDER_LAUNCH_SPIFFE_ID],
+            ""
+        );
+    }
 }
 
 #[test]
