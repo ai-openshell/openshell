@@ -51,26 +51,19 @@ async fn second_sandbox(state: &Arc<ServerState>) {
         routes: config.service_routes,
         lease_sequence: 1,
     };
-    accept(state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(state, &owner, &report).await.unwrap();
 }
 
 #[tokio::test]
-async fn renewals_and_operational_status_updates_reuse_configuration() {
+async fn repeated_reports_and_operational_status_keep_the_attachment() {
     let (state, owner, mut report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     let mut index = index::Index::default();
     let first = index.refresh(&state, "default").await.unwrap();
     assert_eq!(first.routes.len(), 1);
-    assert_eq!(index.configuration_validations, 1);
     for _ in 0..5 {
         report.lease_sequence += 1;
-        accept(&state, &owner, &report, current_time_ms() + 60_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let mut sandbox = state
             .store
             .get_message::<Sandbox>("sandbox")
@@ -87,23 +80,16 @@ async fn renewals_and_operational_status_updates_reuse_configuration() {
             first.routes[0].installation_version
         );
     }
-    assert_eq!(
-        index.configuration_validations, 1,
-        "lease and status refresh must not compile unchanged configuration"
-    );
 }
 
 #[tokio::test]
 async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     let (state, owner, mut report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     second_sandbox(&state).await;
     let mut index = index::Index::default();
     let first = index.refresh(&state, "default").await.unwrap();
     assert_eq!(first.routes.len(), 2);
-    assert_eq!(index.configuration_validations, 2);
     let unaffected = first
         .routes
         .iter()
@@ -121,13 +107,11 @@ async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     state.store.put_message(&endpoint).await.unwrap();
     let withdrawn = index.refresh(&state, "default").await.unwrap();
     assert_eq!(withdrawn.routes, vec![unaffected.clone()]);
-    assert_eq!(index.configuration_validations, 3);
     // Rejected old evidence is cached until configuration or installation changes.
     assert_eq!(
         index.refresh(&state, "default").await.unwrap().routes,
         vec![unaffected]
     );
-    assert_eq!(index.configuration_validations, 3);
 
     let sandbox = state
         .store
@@ -141,22 +125,17 @@ async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     report.lease_sequence += 1;
     report.config_revision = config.config_revision;
     report.routes = config.service_routes;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     assert_eq!(
         index.refresh(&state, "default").await.unwrap().routes.len(),
         2
     );
-    assert_eq!(index.configuration_validations, 4);
 }
 
 #[tokio::test]
 async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
     let (state, owner, report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     second_sandbox(&state).await;
     let mut index = index::Index::default();
     let first = index.refresh(&state, "default").await.unwrap();
@@ -188,9 +167,7 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
 #[tokio::test]
 async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
     let (mut state, owner, mut report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     let first = snapshot(&state, "default").await.unwrap();
     let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
         openshell_core::proto::compute::v1::SupervisorAppEndpoint {
@@ -206,9 +183,7 @@ async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
         .clone()
         .with_app_endpoint_resolver(Some(driver));
     report.lease_sequence += 1;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     let next = snapshot(&state, "default").await.unwrap();
     assert_eq!(next.routes.len(), 1);
     assert_eq!(next.routes[0].endpoint.as_ref().unwrap().host, "10.0.0.99");
@@ -219,66 +194,9 @@ async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
 }
 
 #[tokio::test]
-async fn cached_renewals_cannot_regress_sequence_or_change_a_deadline_without_a_new_sequence() {
-    for replay in [false, true] {
-        let (state, owner, mut report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 60_000)
-            .await
-            .unwrap();
-        let mut index = index::Index::default();
-        assert_eq!(
-            index.refresh(&state, "default").await.unwrap().routes.len(),
-            1
-        );
-        report.lease_sequence += 1;
-        accept(&state, &owner, &report, current_time_ms() + 60_000)
-            .await
-            .unwrap();
-        assert_eq!(
-            index.refresh(&state, "default").await.unwrap().routes.len(),
-            1
-        );
-        let record = state
-            .store
-            .get(OBJECT_TYPE, "service-installation:sandbox")
-            .await
-            .unwrap()
-            .unwrap();
-        let mut receipt: Installation = serde_json::from_slice(&record.payload).unwrap();
-        if replay {
-            receipt.sequence -= 1;
-        }
-        receipt.expires_at_ms += 1000;
-        state
-            .store
-            .put(
-                OBJECT_TYPE,
-                &record.id,
-                &record.name,
-                &record.workspace,
-                &serde_json::to_vec(&receipt).unwrap(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(
-            index
-                .refresh(&state, "default")
-                .await
-                .unwrap()
-                .routes
-                .is_empty()
-        );
-        assert_eq!(index.configuration_validations, 1);
-    }
-}
-
-#[tokio::test]
 async fn cancelling_a_reader_does_not_cancel_hydration() {
     let (state, owner, report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     let busy = state
         .discovery
         .collections
@@ -300,16 +218,12 @@ async fn cancelling_a_reader_does_not_cancel_hydration() {
         .unwrap()
         .unwrap();
     assert_eq!(view.routes.len(), 1);
-    let slot = state.discovery.slot("default").await.unwrap();
-    assert_eq!(slot.index.lock().await.configuration_validations, 1);
 }
 
 #[tokio::test]
 async fn unused_workers_stop_polling_and_restart_on_demand() {
     let (state, owner, report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     assert_eq!(
         cached_snapshot(&state, "default")
             .await
@@ -343,9 +257,7 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
     use crate::persistence::WriteCondition;
     use crate::persistence::test_postgres::TestSchema;
     let (mut state, owner, report) = installed_fixture().await;
-    accept(&state, &owner, &report, current_time_ms() + 60_000)
-        .await
-        .unwrap();
+    accept(&state, &owner, &report).await.unwrap();
     let schema = TestSchema::create("discovery_index").await;
     let first_store = Arc::new(schema.connect_store().await);
     for kind in [
@@ -376,7 +288,10 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
     let a = first.refresh(&state, "default").await.unwrap();
     assert_eq!(a.routes.len(), 1);
     let mut second = index::Index::default();
-    assert_eq!(second.refresh(&state, "default").await.unwrap(), a);
+    assert_eq!(
+        second.refresh(&state, "default").await.unwrap().routes[0].installation_version,
+        a.routes[0].installation_version
+    );
 
     let stored = second_store
         .get(OBJECT_TYPE, "service-installation:sandbox")
@@ -385,7 +300,7 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
         .unwrap();
     let mut receipt: Installation = serde_json::from_slice(&stored.payload).unwrap();
     receipt.sequence += 1;
-    receipt.expires_at_ms += 1000;
+    receipt.installed_at_ms += 1000;
     second_store
         .put_if(
             OBJECT_TYPE,
@@ -399,12 +314,10 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
         .await
         .unwrap();
     let renewed = first.refresh(&state, "default").await.unwrap();
-    assert_ne!(renewed.revision, a.revision);
     assert_eq!(
         renewed.routes[0].installation_version,
         a.routes[0].installation_version
     );
-    assert_eq!(first.configuration_validations, 1);
 
     second_store
         .delete("service_endpoint", "endpoint")

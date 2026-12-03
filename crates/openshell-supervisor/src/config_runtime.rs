@@ -1276,10 +1276,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
     client: C,
 ) -> Result<()> {
     let mut config_apply_rx = ctx.config_apply_rx.take();
-    let _app_configuration = ctx
-        .app_routes
-        .clone()
-        .map(crate::app_listener::Routes::configuration_guard);
     let (status_sender, status_receiver) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run_policy_status_reporter(
         client.clone(),
@@ -1414,13 +1410,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
         }
     }
 
-    // Accepted configurations must renew app routes before their freshness
-    // lease expires, including when a gateway uses polling instead of push.
-    let interval = if ctx.app_routes.is_some() {
-        Duration::from_secs(ctx.interval_secs).min(Duration::from_secs(5))
-    } else {
-        Duration::from_secs(ctx.interval_secs)
-    };
+    let interval = Duration::from_secs(ctx.interval_secs);
     loop {
         if let Some(updates) = config_push_updates.as_ref() {
             config_push_enabled = *updates.borrow();
@@ -1429,14 +1419,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             // The session's bootstrap supersedes a polled result that was
             // not reconciled yet.
             pending_result = None;
-            // A quiet push stream still has authenticated session freshness.
-            // Renew only installed, unexpired routes. Poll mode renews by
-            // successfully applying a complete configuration instead.
-            if ctx.supervisor_session_id.borrow().is_some()
-                && let Some(routes) = &ctx.app_routes
-            {
-                routes.renew();
-            }
             let delay = next_poll_delay(&ctx.extension_credentials, interval);
             tokio::select! {
                 changed = async {
@@ -3625,7 +3607,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn app_listener_caps_polling_interval_without_changing_disabled_behavior() {
+    async fn app_listener_preserves_configured_polling_interval() {
         for listener_enabled in [false, true] {
             let initial = settings_poll_result(
                 Some(proto_policy_fixture()),
@@ -3650,7 +3632,7 @@ mod tests {
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
-                let expected = 1 + if listener_enabled { step } else { step / 12 };
+                let expected = 1 + step / 12;
                 assert_eq!(
                     poll_calls.load(Ordering::SeqCst),
                     expected,

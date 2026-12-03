@@ -2966,9 +2966,7 @@ async fn run_session_loop(
     let bootstrap_timeout = tokio::time::sleep(Duration::from_mins(2));
     tokio::pin!(bootstrap_timeout);
     let mut bootstrap_complete = !session.pushes_config;
-    let mut app_timer = tokio::time::interval(crate::grpc::service_advertisement::REPORT_INTERVAL);
-    app_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut app_lease = crate::grpc::service_advertisement::LeaseWindow::default();
+    let mut last_installation: Option<openshell_core::proto::SupervisorServiceAdvertisement> = None;
 
     loop {
         tokio::select! {
@@ -3004,14 +3002,33 @@ async fn run_session_loop(
                             bootstrap_complete = true;
                         }
                         if let Some(supervisor_message::Payload::ServiceAdvertisement(report)) = &msg.payload {
-                            if let Some(lease) = app_lease.claim(report.lease_sequence) {
-                                match tokio::time::timeout(Duration::from_secs(2), crate::grpc::service_advertisement::accept_lease(state, owner_guard, report, lease)).await {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => debug!(sandbox_id, sequence = report.lease_sequence, %error, "service installation report rejected"),
-                                    Err(_) => debug!(sandbox_id, sequence = report.lease_sequence, "service installation report acceptance timed out"),
-                                }
+                            if !session.advertises_services {
+                                continue;
+                            }
+                            let accepted = if last_installation.as_ref() == Some(report) {
+                                true
                             } else {
-                                debug!(sandbox_id, sequence = report.lease_sequence, "service installation report lease is stale or already claimed");
+                                match tokio::time::timeout(Duration::from_secs(2),
+                                    crate::grpc::service_advertisement::accept(state, owner_guard, report)).await {
+                                    Ok(Ok(())) => {
+                                        last_installation = Some(report.clone());
+                                        true
+                                    }
+                                    Ok(Err(error)) => {
+                                        debug!(sandbox_id, sequence = report.lease_sequence, %error, "service installation report rejected");
+                                        false
+                                    }
+                                    Err(_) => {
+                                        debug!(sandbox_id, sequence = report.lease_sequence, "service installation acceptance timed out; supervisor will retry");
+                                        false
+                                    }
+                                }
+                            };
+                            if accepted {
+                                let ack = GatewayMessage { payload: Some(gateway_message::Payload::ServiceAdvertisementAck(
+                                    openshell_core::proto::ServiceAdvertisementAck { sequence: report.lease_sequence }
+                                )) };
+                                if tx.try_send(ack).is_err() { break; }
                             }
                             continue;
                         }
@@ -3044,27 +3061,6 @@ async fn run_session_loop(
                         break;
                     }
                 }
-            }
-            _ = app_timer.tick(), if session.advertises_services => {
-                let authority = match tokio::time::timeout(Duration::from_secs(2),
-                    crate::grpc::service_advertisement::prepare_lease(state, owner_guard)).await {
-                    Ok(Ok(Some(authority))) => authority,
-                    Ok(Ok(None)) => {
-                        debug!(sandbox_id, "service installation lease authority unavailable");
-                        continue;
-                    }
-                    Ok(Err(error)) => {
-                        debug!(sandbox_id, %error, "service installation lease preparation failed");
-                        continue;
-                    }
-                    Err(_) => {
-                        debug!(sandbox_id, "service installation lease preparation timed out");
-                        continue;
-                    }
-                };
-                let Some(lease) = app_lease.issue(authority) else { break; };
-                let message = GatewayMessage { payload: Some(gateway_message::Payload::ServiceRouteLease(lease)) };
-                if tx.try_send(message).is_err() { break; }
             }
             _ = heartbeat_timer.tick() => {
                 let hb = GatewayMessage {
