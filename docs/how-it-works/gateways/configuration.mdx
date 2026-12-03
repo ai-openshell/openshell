@@ -2623,20 +2623,23 @@ mean the workspace has no routes. Watches end after one minute; reconnect and
 relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
 
 Discovery limits apply per gateway process: 1,000 installation records, 4,096
-routes, and 4 MiB per snapshot, with a ten-second collection timeout. Up to four
-collections and 16 unary requests run concurrently. Collections wait for a free
-slot within the ten-second timeout; unary requests are limited
+routes, and 4 MiB per snapshot, with a ten-second request deadline. Up to four
+background index refreshes and 16 unary requests run concurrently. Requests wait
+for a fresh index frame within that deadline; unary requests are limited
 to four per principal and eight per workspace. Watches are limited to 32 total,
 four per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
 `RESOURCE_EXHAUSTED`; storage failures, configuration changes during collection,
 and timeouts return `UNAVAILABLE`; corrupt
 records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITION`.
 
-Consumers share a one-second collection cache, bounded to 16 workspaces. Cache reuse adds at most one refresh interval to collection freshness;
-cached routes never outlive their advertised expiry. Collections publish the
-latest accepted renewal for an unchanged, revalidated installation; the gateway
-does not create a new lease when serving discovery. Watches recheck bearer
-credentials and workspace access every second and terminate if either is lost.
+Discovery reads a maintained route index that synchronizes durable changes across
+gateway replicas once per refresh interval. Renewals update deadlines without
+rebuilding unchanged route configuration. Indexes are bounded to 16 workspaces;
+unused workers stop polling after five seconds. Initial hydration continues if a
+caller times out. Retry `UNAVAILABLE` while the index becomes ready. A stale frame
+is not returned, and cached routes never outlive their advertised expiry.
+The gateway does not create a new lease when serving discovery. Watches recheck
+bearer credentials and workspace access every second and terminate if either is lost.
 OIDC token revocation follows the configured verifier's semantics; offline JWT
 verification cannot detect issuer-side revocation before token expiry.
 

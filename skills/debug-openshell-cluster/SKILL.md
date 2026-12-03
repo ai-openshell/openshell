@@ -1968,13 +1968,25 @@ of configuration renewal; include membership failure detection when measuring a
 partition's stale-owner interval. Storage failures prevent renewal.
 
 Application ingress consumers call the separate `openshell.v1.ServiceDiscovery`
-service, rather than `OpenShell`. Discovery snapshots share a one-second cache
-per workspace (16 cached workspaces, four concurrent collections). The gateway
-admits 16 unary requests (four per principal, eight per workspace), and 32 watches
-(four per principal, 16 per workspace). `RESOURCE_EXHAUSTED` means capacity or
-record/route/byte limits; `UNAVAILABLE` means storage or collection timeout.
-Watches recheck bearer credentials and membership every second. Allow one refresh
-interval for withdrawals; route lease expiry remains independently enforced.
+service, rather than `OpenShell`. Discovery reads a maintained route index;
+background refreshes compare durable version headers and fetch changed records
+across replicas. Configuration changes invalidate affected sandbox entries;
+receipt renewals and operational-status updates reuse validated configuration.
+Publication still checks current generation, ownership, member freshness and
+ready acknowledgements against the synchronized view. Snapshot/watch messages
+remain full replacements, including lease-only updates.
+
+There are at most 16 indexed workspaces and four concurrent refreshes. Idle
+workers stop polling after five seconds. A reader cancellation does not cancel
+initial hydration; retry `UNAVAILABLE` while the index warms. Fresh frames are
+shared for one second, and expired receipts are never returned. The gateway
+admits 16 unary requests (four per principal, eight per explicit workspace) and
+32 watches (four per principal, 16 per explicit workspace). `RESOURCE_EXHAUSTED`
+means capacity or record/route/byte limits; `UNAVAILABLE` includes storage,
+synchronization, or index-readiness failure. Watches recheck bearer credentials
+and membership every second. Allow one refresh interval for withdrawals;
+route lease expiry remains independently enforced. Ready gateway/supervisor Pods
+do not establish index readiness or working public ingress.
 
 For incorrect public service URLs, inspect
 `[openshell.gateway].enable_gateway_service_routing` first. The Helm chart defaults it

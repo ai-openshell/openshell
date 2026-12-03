@@ -428,8 +428,9 @@ In-process factories opt in with
 changes. Standalone drivers register the extension on their existing endpoint.
 The generic
 store key is prefixed `service-installation:`; records are ephemeral and do not
-change durable sandbox protobufs. Reads revalidate owner, configuration,
-generation, and expiry. Cleanup scans bounded pages and uses conditional deletes
+change durable sandbox protobufs. Admission validates the configuration and
+trusted endpoint; the discovery index tracks later configuration, ownership,
+generation, and freshness changes. Cleanup scans bounded pages and uses conditional deletes
 so concurrent renewals are preserved. Cursor progress survives partial sweep
 timeouts; bounded record attempts prevent a malformed or stalled record from
 starving later cleanup. Failed attempts are revisited on the next scan.
@@ -455,23 +456,34 @@ snapshot revision includes lease renewals; `installation_version` remains stable
 across those renewals and changes when installation identity changes. These
 records establish neither application health nor ingress readiness.
 
-Collection shares the provider catalog, global settings and bounded service
-declarations within one scan, and checks their versions before publication.
-Large or unsuitable declaration batches retain the per-sandbox lookup. Sandbox
-policy, provider records, settings and live ownership remain individually checked.
-Before publication, discovery reads the latest accepted receipts: unchanged
-serving identities can use renewed deadlines after configuration revalidation;
-replacement or withdrawn installations are omitted. Lease renewals do not
-invalidate the whole view, and reads never manufacture or extend a lease.
-This is not a cross-resource transaction. Reads are bounded
-to 1,000 records, 4,096 routes, 4 MiB, and ten seconds. A per-workspace cache shares
-one collection for a one-second refresh interval, retains at most 16 workspaces,
-and never returns expired routes. At most four collections and 16 unary snapshot
-requests run concurrently per gateway. Collections wait for a free slot within
-the ten-second timeout. Unary admission permits four requests per
-principal and eight per workspace. Overflow returns `RESOURCE_EXHAUSTED`; storage
-failure, configuration changes during collection or timeout return `UNAVAILABLE`;
-malformed records return `INTERNAL`.
+Discovery reads a materialized index per workspace. A background worker compares
+batched durable version headers once per refresh interval, fetches changed
+installation/authority records, and detects deletions across gateway replicas.
+It validates configuration for new or changed installations and invalidates
+entries affected by service, sandbox, policy, settings, or provider changes.
+Shared provider catalogs and credential-expiration clocks remain current even
+without a configuration write. Sandbox operational-status updates and receipt
+renewals reuse validated configuration. Configuration bodies are not fetched
+by the version scan; cached authority records omit sandbox policy bodies and
+provider credentials.
+
+Publication applies the same ownership/generation predicates as admission to
+the synchronized authority view, including live shared members and acknowledged
+ready reports. Renewals preserve installation identity and use only the accepted
+receipt's deadline. Withdrawals and expired authority remove the affected routes;
+storage/synchronization errors are errors, not empty replacements. Public snapshot
+and watch messages remain full replacements, including expiry-only updates.
+
+The index retains at most 16 workspaces and allows four concurrent refreshes.
+Unused workers stop polling after five seconds and restart on demand. Initial
+hydration survives an individual caller's timeout, avoiding repeated cold scans.
+Requests wait at most ten seconds for a fresh frame and return `UNAVAILABLE`
+until one is ready; a frame older than one refresh interval is not served.
+Snapshots remain bounded to 1,000 installations, 4,096 routes, and 4 MiB.
+At most 16 unary requests run concurrently, with four per principal and eight
+per explicitly selected workspace. Overflow returns `RESOURCE_EXHAUSTED`;
+storage failure, concurrent configuration invalidation, or index readiness
+failure returns `UNAVAILABLE`; malformed installation records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
 Each gateway allows 32 watches, at most four per principal. The eight-snapshot /

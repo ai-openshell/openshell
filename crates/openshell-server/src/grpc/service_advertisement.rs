@@ -140,7 +140,7 @@ fn runtime_identity(sandbox: &Sandbox) -> Result<&str, Status> {
         .ok_or_else(|| Status::failed_precondition("sandbox runtime identity unavailable"))
 }
 
-fn validate_routes(
+pub(super) fn validate_routes(
     report: &SupervisorServiceAdvertisement,
     declared: &[SandboxServiceRoute],
 ) -> Result<(), Status> {
@@ -498,6 +498,14 @@ pub(super) async fn current_sandbox(
     state: &ServerState,
     record: &Installation,
 ) -> Result<Option<Sandbox>, Status> {
+    current_sandbox_from(state, record, state.store.as_ref()).await
+}
+
+pub(super) async fn current_sandbox_from(
+    state: &ServerState,
+    record: &Installation,
+    reader: &impl crate::persistence::object_view::ObjectReader,
+) -> Result<Option<Sandbox>, Status> {
     if !state.config.supervisor_app_listener.enabled
         || record.expires_at_ms <= current_time_ms()
         || record.service_domain != state.config.supervisor_app_listener.domain()
@@ -505,14 +513,15 @@ pub(super) async fn current_sandbox(
     {
         return Ok(None);
     }
-    let Some(sandbox) = state
-        .store
-        .get_message::<Sandbox>(&record.sandbox_id)
+    let Some(sandbox) = reader
+        .record("sandbox", &record.sandbox_id)
         .await
         .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
     else {
         return Ok(None);
     };
+    let sandbox: Sandbox = crate::persistence::decode_record(sandbox)
+        .map_err(|_| Status::internal("invalid sandbox record"))?;
     if sandbox
         .metadata
         .as_ref()
@@ -521,13 +530,18 @@ pub(super) async fn current_sandbox(
     {
         return Ok(None);
     }
-    let Some(owner) = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-        .read(&record.sandbox_id)
+    let Some(owner) = reader
+        .record(
+            "supervisor_session_owner",
+            &format!("supervisor-owner:{}", record.sandbox_id),
+        )
         .await
         .map_err(|_| Status::unavailable("supervisor ownership unavailable"))?
     else {
         return Ok(None);
     };
+    let (_, owner) = crate::supervisor_owner::decode_owner_record(&owner)
+        .map_err(|_| Status::internal("invalid supervisor owner record"))?;
     if !owner.is_fresh(OWNER_TTL)
         || owner.session_id != record.session_id
         || owner.supervisor_instance_id != record.supervisor_instance_id
@@ -548,7 +562,7 @@ pub(super) async fn current_sandbox(
             pool_route: record.pool_route.clone(),
             ownership_epoch: record.ownership_epoch,
         };
-        if !crate::supervisor_pool::app_endpoint_current(&state.store, &sandbox, &endpoint)
+        if !crate::supervisor_pool::app_endpoint_current_from(reader, &sandbox, &endpoint)
             .await
             .map_err(|_| Status::unavailable("pool application authority unavailable"))?
         {

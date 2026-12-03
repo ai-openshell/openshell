@@ -10,7 +10,7 @@ struct Prepared {
     state: Arc<ServerState>,
     owner: OwnerGuard,
     report: SupervisorServiceAdvertisement,
-    inputs: DiscoveryConfigInputs,
+    index: index::Index,
     validated: Vec<ValidatedInstallation>,
 }
 
@@ -20,29 +20,21 @@ impl Prepared {
         accept(&state, &owner, &report, current_time_ms() + 10_000)
             .await
             .unwrap();
-        let inputs = DiscoveryConfigInputs::load(&state, "default")
-            .await
-            .unwrap();
-        let validated = validate_installations(
-            &state,
-            "default",
-            &inputs,
-            records(&state, "default").await.unwrap(),
-        )
-        .await
-        .unwrap();
+        let mut index = index::Index::default();
+        index.refresh(&state, "default").await.unwrap();
+        let validated = index.validated.values().cloned().collect::<Vec<_>>();
         assert_eq!(validated.len(), 1);
         Self {
             state,
             owner,
             report,
-            inputs,
+            index,
             validated,
         }
     }
 
-    async fn publish(self) -> Result<ServiceRouteSnapshot, Status> {
-        publish_installations(&self.state, "default", &self.inputs, self.validated).await
+    async fn publish(mut self) -> Result<ServiceRouteSnapshot, Status> {
+        self.index.refresh(&self.state, "default").await
     }
 }
 
@@ -136,9 +128,8 @@ async fn shared_declaration_edits_invalidate_the_captured_view() {
         .unwrap();
     endpoint.target_port += 1;
     p.state.store.put_message(&endpoint).await.unwrap();
-    let error = p.publish().await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unavailable);
-    assert!(error.message().contains("configuration changed"));
+    // A changed declaration withdraws only the obsolete installation.
+    assert!(p.publish().await.unwrap().routes.is_empty());
 }
 
 #[tokio::test]
@@ -180,13 +171,21 @@ async fn global_settings_and_catalog_changes_invalidate_shared_inputs() {
                 .await
                 .unwrap();
             settings.revision += 1;
+            settings.settings.insert(
+                "ocsf_json_enabled".into(),
+                super::super::StoredSettingValue::Bool(true),
+            );
             super::super::policy::save_global_settings(&p.state.store, &settings)
                 .await
                 .unwrap();
         }
-        let error = p.publish().await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unavailable);
-        assert!(error.message().contains("configuration changed"));
+        let snapshot = p.publish().await.unwrap();
+        if catalog {
+            // A display-name-only catalog edit does not change this sandbox's configuration.
+            assert_eq!(snapshot.routes.len(), 1);
+        } else {
+            assert!(snapshot.routes.is_empty());
+        }
     }
 }
 
@@ -215,7 +214,10 @@ async fn unsuitable_bulk_declarations_fall_back_without_blocking_other_sandboxes
 async fn receipt_identity_changes_and_deletion_cannot_extend_a_validated_route() {
     for mutation in 0..3 {
         let p = Prepared::new().await;
-        let id = &p.validated[0].id;
+        let id = &format!(
+            "service-installation:{}",
+            p.validated[0].installation.sandbox_id
+        );
         if mutation == 0 {
             p.state.store.delete(OBJECT_TYPE, id).await.unwrap();
         } else {
@@ -224,7 +226,7 @@ async fn receipt_identity_changes_and_deletion_cannot_extend_a_validated_route()
             value.sequence += 1;
             value.expires_at_ms = current_time_ms() + 14_000;
             if mutation == 1 {
-                value.host = "10.0.0.99".into();
+                value.supervisor_instance_id = "replacement-supervisor".into();
             } else {
                 value.runtime_identity = "replacement-runtime".into();
             }
