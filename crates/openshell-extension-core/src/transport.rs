@@ -589,6 +589,27 @@ mod tests {
         }
     }
 
+    /// With instant refusals the retries run at 0, 5, 15, 35, 75, 155, 255 and
+    /// 355 ms. The deadline leaves the last one 1 ms, which a refusal that
+    /// takes 5 ms to arrive overruns, even though the backoff woke in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_started_just_before_the_deadline_returns_the_transport_failure() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(356);
+        let result: Result<(), Status> = tokio::time::timeout_at(
+            deadline,
+            call_with_retries(Some(deadline), || async move {
+                if start.elapsed() >= Duration::from_millis(300) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(connect_failure(io::ErrorKind::ConnectionRefused))
+            }),
+        )
+        .await
+        .expect("timed out instead of reporting the transport failure");
+        assert!(call_was_not_processed(&result.unwrap_err()));
+    }
+
     /// The first attempt is not bounded here: a slow service is a timeout.
     #[tokio::test(start_paused = true)]
     async fn a_first_attempt_running_at_the_deadline_is_left_to_the_caller() {
