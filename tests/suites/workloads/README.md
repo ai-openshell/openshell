@@ -40,7 +40,6 @@ OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE=localhost/openshell/workload-make:dev \
 
 1. Add `<workload>/Dockerfile`.
 2. Build it and publish its variable in `workloads.yaml`, and pass the
-   Dockerfile as a setup input of the `workloads` feature in
-   `tests/tmachine/config.nix`.
+   Dockerfile as a setup input in `tests/tmachine/features/workloads.nix`.
 3. Add `src/<workload>.rs` with a `#[testkit::test]` and a `mod` line in
    `src/lib.rs`, and a row in the table above.

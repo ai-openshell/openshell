@@ -378,7 +378,7 @@ it. The environment and the suite share a contract: a set of
 `OPENSHELL_TEST_<SERVICE>_*` environment variables that say how to reach the
 service.
 
-- **Environment.** Add an environment to `tests/tmachine/config.nix` whose
+- **Environment.** Add a feature environment, described below, whose
   setup playbook starts the service (with a restart policy, since setup is
   cached as a disk) and writes the variables as `KEY=VALUE` lines to
   `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
@@ -389,16 +389,17 @@ service.
   without quoting.
 - **Fixture.** Put the service's fixture in a support crate under
   `tests/support/<service>`, named `<service>-support`, so any suite can
-  depend on it, or reuse the existing one. It defines the variable names as constants and a
+  depend on it, or reuse the existing one. The `tests/support` workspace picks
+  up every directory, so the crate needs no `members` entry. It defines the variable names as constants and a
   `<Service>Context::new(cx)` that reads them, waits for the service, and
   wraps the testkit `Context`. Each test calls it on its first line.
   Nextest runs each test in its own process, so the fixture builds its
   clients there from the variables. A missing variable fails the test; it
   never skips it.
-- **Documentation.** Document the variables in the fixture's module docs, so
-  anyone can run the suite against their own deployment by setting them, and
-  add a row for each to the
-  [environment contract table](tests/support/README.md#environment-contract).
+- **Documentation.** Document the variables, and the environment that sets
+  them, in the fixture's module docs, so anyone can run the suite against
+  their own deployment by setting them. Don't add them to a shared list; see
+  the [environment contract](tests/support/README.md#environment-contract).
 
 The Keycloak fixture is `tests/support/keycloak`. Run the suite that uses it
 with:
@@ -420,10 +421,11 @@ nix run .#openshell-test-runner -- run \
 
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
-or `ubuntu-docker-rootful-cdi`. `features` in `tests/tmachine/config.nix` lists
-each feature's setup playbooks, the inputs they read, and the bases it supports.
-To add one, add an entry there and use the generated environment name in the
-suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
+or `ubuntu-docker-rootful-cdi`. Each feature is a file,
+`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
+playbooks, the inputs they read, and the bases it supports. To add one, add a
+file there (`git add` it, since the flake only sees tracked files) and use the
+generated environment name in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
@@ -460,12 +462,15 @@ nix run .#openshell-test-runner -- run \
 ```
 
 The `upgrade` disruption installs the candidate over a released package. Use the
-`deb-upgrade-source` installer, which installs the latest release as the baseline.
+`deb-upgrade-source` installer, or `rpm-upgrade-source` on `fedora-podman-rootless` or
+`fedora-podman-rootful`, which installs the latest release as the baseline.
 The candidate is this checkout's `nix run .#build-artifacts` output, which CI also
 builds. CI downloads the baseline; locally, put the release's Debian package at
 `artifacts/upgrade/deb/source/openshell.deb` and its sandbox and supervisor images,
 saved with `docker save`, at
-`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`.
+`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`. For
+`rpm-upgrade-source`, the packages go at `artifacts/upgrade/rpm/source/openshell.rpm`
+and `artifacts/upgrade/rpm/source/openshell-gateway.rpm`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -562,7 +567,6 @@ Suites:
   the selected deployment.
 - Docker suite (`--features e2e-docker`) - includes Docker-only coverage such as Dockerfile image builds, Docker preflight checks, and managed Docker gateway start.
 - Docker GPU suite (`--features e2e-docker-gpu`) - Docker suite plus GPU sandbox smoke coverage.
-- Configuration push suite (`--features e2e-config-push`) - conformance and the policy tests against a Docker gateway with `config_delivery_mode = "push"`. Run it with `mise run e2e:rust:push`.
 - VM suite (`--features e2e-vm`) - runs e2e tests on a VM.
 - Kubernetes credential-driver suite (`--features e2e-kubernetes-credential-drivers`) - targeted Kubernetes Secrets and Vault provider credential storage coverage.
 
