@@ -80,7 +80,6 @@ fn snapshot(version: &str) -> serde_json::Value {
                                 digest: format!("sha256:{}", "a".repeat(64)),
                             },
                             target: "/opt/tools".into(),
-                            approval: openshell_core::resource_admission::ImageMountApproval::Repository,
                         }],
                     }
                 ).unwrap(),
