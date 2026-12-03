@@ -251,14 +251,16 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // NetworkEndpoint adds a scalar transport enum to both schemas. Legacy
+    // endpoint records decode as unspecified and select the endpoint default.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "f7d47ed04a29f7ce099d8b89460e6a6c2006609b82201876996f5ec499980f9c";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "d28a01f623e82c759d0f8f72114ea6bb75b608a3cd0a7ff659d7a11ce93b6eec";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+        "97abfec3c823db17b2904317f7da01c6d68a5db35398f788f2d9460ccdd1673a";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -817,15 +819,30 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
-                (104, 23),
-                (88, 23),
+                (369, 33),
+                (104, 24),
+                (88, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn network_endpoint_without_transport_decodes_unspecified() {
+        // Encoded using the descriptor before transport was added.
+        let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
+        let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice()).unwrap();
+        assert_eq!(endpoint.host, "api.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert_eq!(
+            endpoint.transport,
+            openshell_core::proto::NetworkTransport::Unspecified as i32
+        );
+        assert_eq!(endpoint.encode_to_vec(), bytes);
     }
 
     #[test]

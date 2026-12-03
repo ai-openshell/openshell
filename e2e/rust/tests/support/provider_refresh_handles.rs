@@ -71,6 +71,7 @@ fn write_profile(
         .suffix(".yaml")
         .tempfile()
         .map_err(|error| format!("create profile: {error}"))?;
+    let transport = if github { "tls" } else { "plaintext" };
     let profile = format!(
         r"id: {PROFILE_ID}
 display_name: Stable refresh handle E2E
@@ -97,6 +98,7 @@ endpoints:
     port: {resource_port}
     path: /probe
     protocol: rest
+    transport: {transport}
     access: full
     enforcement: enforce
     allowed_ips:
@@ -137,6 +139,7 @@ fn write_policy(
         .suffix(".yaml")
         .tempfile()
         .map_err(|error| format!("create policy: {error}"))?;
+    let transport = if github { "tls" } else { "plaintext" };
     let policy = format!(
         r"version: 1
 filesystem_policy:
@@ -156,6 +159,7 @@ network_policies:
         port: {resource_port}
         path: /probe
         protocol: rest
+        transport: {transport}
         access: full
         enforcement: enforce
         allowed_ips:

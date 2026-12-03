@@ -126,8 +126,13 @@ impl LoadedPolicy {
             );
         }
         let mut providers = Vec::new();
-        for rule in policy.provider_credential_rules.values() {
-            for endpoint in &rule.endpoints {
+        for (rule_name, rule) in &policy.provider_credential_rules {
+            for (index, endpoint) in rule.endpoints.iter().enumerate() {
+                if endpoint.transport != 0 {
+                    miette::bail!(
+                        "provider policy '{rule_name}' endpoint[{index}] sets explicit transport, which is not yet supported with Cedar policies"
+                    );
+                }
                 providers.push(ProviderEndpoint::from_proto(endpoint));
             }
         }

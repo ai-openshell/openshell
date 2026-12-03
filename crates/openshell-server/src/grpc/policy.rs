@@ -2608,7 +2608,8 @@ pub(super) async fn validate_candidate_sandbox_credential_policy(
         policy.cloned().unwrap_or_default(),
     )
     .await?;
-    validate_uninspected_credentialed_endpoints(&effective)
+    validate_uninspected_credentialed_endpoints(&effective)?;
+    validate_endpoint_ambiguities(&effective)
 }
 
 fn truncate_for_log(input: &str, max_chars: usize) -> String {
@@ -3082,6 +3083,9 @@ async fn build_sandbox_config_snapshot_with_sources(
             openshell_core::policy_identity::stamp_global_token_grant_owners(effective_policy);
         }
         if let Err(error) = validate_uninspected_credentialed_endpoints(effective_policy) {
+            configuration_error = bounded_configuration_diagnostic(error.message());
+        } else if let Err(error) = validate_endpoint_ambiguities(effective_policy) {
+            // Credential provenance can tighten an endpoint's default transport.
             configuration_error = bounded_configuration_diagnostic(error.message());
         }
         policy_hash = deterministic_policy_hash(effective_policy);
@@ -7689,6 +7693,7 @@ fn map_policy_merge_error(error: openshell_policy::PolicyMergeError) -> Status {
         }
         openshell_policy::PolicyMergeError::InvalidInputPolicy { .. }
         | openshell_policy::PolicyMergeError::McpContractConflict { .. }
+        | openshell_policy::PolicyMergeError::TransportContractConflict { .. }
         | openshell_policy::PolicyMergeError::NewBinaryWouldInheritAuthorization { .. }
         | openshell_policy::PolicyMergeError::ExistingBinariesWouldInheritAuthorization {
             ..
@@ -7832,7 +7837,8 @@ fn validate_operator_merged_credential_policy(
     // Recompute the credential flags without clearing owner IDs that provider
     // composition already derived for this effective policy.
     stamp_provider_credentialed_endpoints(effective_policy, &credentialed_scopes);
-    validate_uninspected_credentialed_endpoints(effective_policy)
+    validate_uninspected_credentialed_endpoints(effective_policy)?;
+    validate_endpoint_ambiguities(effective_policy)
 }
 
 fn stage_validated_merge_operation(

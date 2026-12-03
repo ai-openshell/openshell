@@ -1311,6 +1311,7 @@ fn network_endpoint_from_json(
         protocol: endpoint.protocol,
         tls: openshell_policy::network_tls_mode_from_str(&endpoint.tls)
             .ok_or_else(|| format!("unknown tls value '{}'", endpoint.tls))? as i32,
+        transport: 0,
         enforcement: openshell_policy::network_enforcement_mode_from_str(&endpoint.enforcement)
             .ok_or_else(|| format!("unknown enforcement value '{}'", endpoint.enforcement))?
             as i32,
