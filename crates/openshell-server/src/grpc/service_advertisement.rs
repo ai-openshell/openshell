@@ -441,14 +441,39 @@ const CLEANUP_RECORD_TIMEOUT: Duration = Duration::from_secs(1);
 async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(), Status> {
     let installation: Installation = serde_json::from_slice(&record.payload)
         .map_err(|_| Status::internal("invalid stored service installation"))?;
-    if !is_current(state, &installation).await? {
-        // Conditional deletion cannot erase a newer installation.
-        state
-            .store
-            .delete_if(OBJECT_TYPE, &record.id, record.resource_version)
-            .await
-            .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
+    if is_current(state, &installation).await? {
+        return Ok(());
     }
+
+    // Deleting and recreating a row resets its resource version. Serialize
+    // with reports and other collectors, then recheck the scanned identity.
+    let _guard = state
+        .compute
+        .mutation_guard(MutationScope::sandbox(
+            &record.workspace,
+            &installation.sandbox_id,
+        ))
+        .await
+        .map_err(|_| Status::unavailable("service installation cleanup lock unavailable"))?;
+    let Some(current) = state
+        .store
+        .get(OBJECT_TYPE, &record.id)
+        .await
+        .map_err(|_| Status::unavailable("service installation storage unavailable"))?
+    else {
+        return Ok(());
+    };
+    if current.resource_version != record.resource_version
+        || current.payload != record.payload
+        || is_current(state, &installation).await?
+    {
+        return Ok(());
+    }
+    state
+        .store
+        .delete_if(OBJECT_TYPE, &current.id, current.resource_version)
+        .await
+        .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
     Ok(())
 }
 
@@ -588,6 +613,91 @@ mod tests {
         .await;
         assert_eq!(*processed.lock().unwrap(), vec!["0002"]);
         assert!(cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_installation_recreated_after_an_older_scan() {
+        let (state, owner, report) = installed_fixture().await;
+        assert_stale_cleanup_preserves_recreated_installation(&state, &state, &owner, report).await;
+    }
+
+    async fn assert_stale_cleanup_preserves_recreated_installation(
+        state: &Arc<ServerState>,
+        collector: &ServerState,
+        owner: &OwnerGuard,
+        mut report: SupervisorServiceAdvertisement,
+    ) {
+        let mut empty = report.clone();
+        empty.routes.clear();
+        accept(state, owner, &empty).await.unwrap();
+        let id = "service-installation:sandbox";
+        let scanned = collector.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+
+        // Another replica cleans up the initial empty report before the
+        // supervisor installs its services. Recreating the row restarts its
+        // resource version, so a version check alone cannot identify it.
+        cleanup_record(state, scanned.clone()).await.unwrap();
+        report.lease_sequence += 1;
+        accept(state, owner, &report).await.unwrap();
+        let installed = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+        assert_eq!(installed.resource_version, scanned.resource_version);
+
+        cleanup_record(collector, scanned).await.unwrap();
+        assert!(
+            state.store.get(OBJECT_TYPE, id).await.unwrap().is_some(),
+            "an older cleanup scan must not delete the newly acknowledged installation"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; mise run test:rust:postgres"]
+    async fn postgres_installation_cleanup_preserves_recreation_across_replicas() {
+        let (mut writer, owner, report) = installed_fixture().await;
+        let (mut collector, _, _) = installed_fixture().await;
+        let schema =
+            crate::persistence::test_postgres::TestSchema::create("installation_cleanup").await;
+        let store = Arc::new(schema.connect_store().await);
+        for kind in [
+            "workspace",
+            "sandbox",
+            "service_endpoint",
+            "supervisor_session_owner",
+            "provider_profile",
+        ] {
+            for row in writer.store.list_by_type(kind, 1000, 0).await.unwrap() {
+                store
+                    .put_if(
+                        kind,
+                        &row.id,
+                        &row.name,
+                        &row.workspace,
+                        &row.payload,
+                        row.labels.as_deref(),
+                        WriteCondition::MustCreate,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let other_store = Arc::new(schema.connect_store().await);
+        for (state, store) in [(&mut writer, store), (&mut collector, other_store)] {
+            let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
+                openshell_core::proto::compute::v1::SupervisorAppEndpoint {
+                    host: "10.0.0.7".into(),
+                    port: 9443,
+                    runtime_identity: "runtime-a".into(),
+                    ..Default::default()
+                },
+            ));
+            let inner = Arc::get_mut(state).unwrap();
+            inner.compute =
+                crate::compute::new_test_runtime_with_driver(store.clone(), "test", driver.clone())
+                    .with_app_endpoint_resolver(Some(driver));
+            inner.store = store;
+        }
+        assert_stale_cleanup_preserves_recreated_installation(&writer, &collector, &owner, report)
+            .await;
+        schema.drop_schema().await;
     }
 
     #[tokio::test]
