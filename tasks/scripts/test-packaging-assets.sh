@@ -237,17 +237,18 @@ assert_contains "$snap_publish_workflow" 'cancel-in-progress: false'
 assert_contains "$snap_publish_workflow" 'queue: max'
 assert_contains "$snapcraft" 'for bin in os openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do'
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/os"'
-# The CLI is `os`; the snap's `openshell` app runs it without the rename notice.
+assert_contains "$snapcraft" 'ln -s os "$CRAFT_PART_INSTALL/bin/openshell"'
+# The CLI is `os`; the snap's `openshell` app runs it through the deprecated link.
 if ! awk '
   /^  openshell:$/ { app = "openshell"; next }
   /^  os:$/ { app = "os"; next }
   /^  [[:alnum:]_-]+:$/ { app = ""; next }
-  app == "openshell" && /^    command: bin\/os$/ { openshell_cmd = 1 }
+  app == "openshell" && /^    command: bin\/openshell$/ { openshell_cmd = 1 }
   app == "os" && /^    command: bin\/os$/ { os_cmd = 1 }
   app == "os" && /^      - os$/ { os_alias = 1 }
   END { exit !(openshell_cmd && os_cmd && os_alias) }
 ' "$snapcraft"; then
-  echo "FAIL: snap must run bin/os as openshell and as os with the os alias" >&2
+  echo "FAIL: snap must run bin/openshell as openshell and bin/os as os with the os alias" >&2
   exit 1
 fi
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/openshell-prover"'
@@ -290,8 +291,8 @@ assert_contains "$snap_install_docs" "Existing HTTPS registrations continue to w
 assert_contains "$snapcraft" "Existing HTTPS registrations"
 assert_contains "$snap_install_docs" "/var/snap/openshell/common/tls"
 assert_contains "$snap_install_docs" 'old_registration="NAME_FROM_GATEWAY_LIST"'
-assert_contains "$snap_install_docs" 'openshell gateway remove "$old_registration"'
-assert_contains "$snap_install_docs" "openshell gateway add https://127.0.0.1:17670 --local --name openshell"
+assert_contains "$snap_install_docs" 'os gateway remove "$old_registration"'
+assert_contains "$snap_install_docs" "os gateway add https://127.0.0.1:17670 --local --name openshell"
 assert_contains "$snap_install_docs" "sudo snap set openshell gateway-mode=disable"
 assert_contains "$snap_install_docs" 'tls-backup-$(date +%s%N)'
 assert_contains "$snap_install_docs" "sudo snap set openshell gateway-mode=user"

@@ -1359,7 +1359,7 @@ snap_gateway_uses_mtls() {
 }
 
 register_system_snap_gateway() {
-  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell.os}"
 
   if snap_gateway_uses_mtls; then
     _endpoint="https://127.0.0.1:${LOCAL_GATEWAY_PORT}"
@@ -1391,7 +1391,7 @@ register_system_snap_gateway() {
 }
 
 register_user_snap_gateway() {
-  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell.os}"
   _endpoint="https://127.0.0.1:${LOCAL_GATEWAY_PORT}"
 
   if _add_output="$(as_target_user "$_register_bin" gateway add "$_endpoint" --local --name openshell 2>&1)"; then
@@ -1538,7 +1538,7 @@ Install Docker Engine from a system package or Docker's package repository, then
     wait_for_user_snap_gateway_listener
     register_user_snap_gateway
   fi
-  OPENSHELL_REGISTER_BIN="/snap/bin/openshell"
+  OPENSHELL_REGISTER_BIN="/snap/bin/openshell.os"
   wait_for_local_gateway_status
 }
 

@@ -241,9 +241,10 @@ jobs:
           snap info openshell | grep -E '^tracking: +latest/edge$'
           docker info
           sudo snap connections openshell | grep -E '^docker +openshell:docker +:docker +'
-          openshell --version
-          # The renamed CLI; the bare `os` alias depends on Snap Store approval.
+          os --version
           openshell.os --version
+          # The deprecated command still runs the CLI and prints the rename notice.
+          openshell --version 2>&1 | grep -F 'has been renamed to `os`'
           openshell-prover --version
           snap services openshell
           systemctl --user is-enabled --quiet snap.openshell.user-gateway.service
@@ -267,8 +268,8 @@ jobs:
           ! systemctl is-active --quiet snap.openshell.system-gateway.service
           journalctl --user -u snap.openshell.user-gateway.service --no-pager |
             grep -F "mTLS user authentication enabled"
-          openshell gateway list | grep -F "https://127.0.0.1:17670"
-          openshell status
+          os gateway list | grep -F "https://127.0.0.1:17670"
+          os status
 
       - name: Check a policy boundary with the snap prover
         run: |
@@ -296,9 +297,9 @@ jobs:
         run: |
           set -euo pipefail
           sandbox="rc-${GITHUB_RUN_ID}"
-          openshell sandbox create --name "$sandbox" --detach
-          openshell sandbox exec --name "$sandbox" --no-tty -- true
-          openshell sandbox delete "$sandbox"
+          os sandbox create --name "$sandbox" --detach
+          os sandbox exec --name "$sandbox" --no-tty -- true
+          os sandbox delete "$sandbox"
 
       - name: Collect snap diagnostics
         if: failure()
