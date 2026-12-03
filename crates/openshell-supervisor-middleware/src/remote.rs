@@ -284,7 +284,7 @@ mod tests {
         http_preflight_result, http_request_hook_event, http_request_hook_result,
         http_response_hook_event, http_response_hook_result,
     };
-    use openshell_extension_core::call_with_retries;
+    use openshell_extension_core::{Unprocessed, call_before};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -572,12 +572,17 @@ mod tests {
                 tokio::spawn(async move {
                     let mut answered = 0_usize;
                     while !stop.load(Ordering::SeqCst) {
-                        call_with_retries(None, || {
-                            client.evaluate_http_request(Request::new(
-                                HttpRequestEvaluation::default(),
-                            ))
-                        })
+                        call_before(
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                            Unprocessed::Retry,
+                            || {
+                                client.evaluate_http_request(Request::new(
+                                    HttpRequestEvaluation::default(),
+                                ))
+                            },
+                        )
                         .await
+                        .expect("the call did not time out")
                         .expect("call answered across a hand-over");
                         answered += 1;
                     }
@@ -664,10 +669,13 @@ mod tests {
                 .await
                 .expect("connect");
         let call = tokio::spawn(async move {
-            call_with_retries(None, || {
-                client.evaluate_http_request(Request::new(HttpRequestEvaluation::default()))
-            })
+            call_before(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                Unprocessed::Retry,
+                || client.evaluate_http_request(Request::new(HttpRequestEvaluation::default())),
+            )
             .await
+            .expect("the call did not time out")
         });
 
         received

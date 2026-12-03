@@ -19,7 +19,7 @@ use openshell_core::proto::gateway_interceptor::v1::{
 };
 use openshell_extension_core::{
     BearerTokenInterceptor, BearerTokenSlot, ExtensionChannelConfig, ExtensionServerTrust,
-    call_with_retries, connect_channel,
+    Unprocessed, call_before, connect_channel,
 };
 use tonic::Request;
 use tracing::{info, warn};
@@ -215,20 +215,17 @@ impl ExecutionPlan {
             );
             let gateway = gateway_metadata(ExtensionFamily::GatewayInterceptor);
             let deadline = tokio::time::Instant::now() + timeout;
-            let manifest = tokio::time::timeout_at(
-                deadline,
-                call_with_retries(Some(deadline), || {
-                    let mut client = client.clone();
-                    let gateway = gateway.clone();
-                    async move {
-                        client
-                            .describe(Request::new(DescribeRequest {
-                                gateway: Some(gateway),
-                            }))
-                            .await
-                    }
-                }),
-            )
+            let manifest = call_before(deadline, Unprocessed::Retry, || {
+                let mut client = client.clone();
+                let gateway = gateway.clone();
+                async move {
+                    client
+                        .describe(Request::new(DescribeRequest {
+                            gateway: Some(gateway),
+                        }))
+                        .await
+                }
+            })
             .await
             .map_err(|_| {
                 InterceptorError::Transport(format!("Describe timed out for '{}'", config.name))

@@ -917,34 +917,7 @@ impl MiddlewareServiceState {
     }
 }
 
-/// Whether a call the service did not process is sent again before `timeout`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unprocessed {
-    Retry,
-    /// For a fail-open binding, which is skipped on its first failure so a
-    /// service that is down does not delay the request.
-    Fail,
-}
-
-/// The outer result tracks the local timer. The inner result preserves the service status.
-async fn call_before_deadline<T, Fut>(
-    deadline: tokio::time::Instant,
-    unprocessed: Unprocessed,
-    mut call: impl FnMut() -> Fut,
-) -> std::result::Result<std::result::Result<T, tonic::Status>, tokio::time::error::Elapsed>
-where
-    Fut: Future<Output = std::result::Result<T, tonic::Status>>,
-{
-    tokio::time::timeout_at(deadline, async {
-        match unprocessed {
-            Unprocessed::Retry => {
-                openshell_extension_core::call_with_retries(Some(deadline), call).await
-            }
-            Unprocessed::Fail => call().await,
-        }
-    })
-    .await
-}
+use openshell_extension_core::Unprocessed;
 
 async fn call_with_timeout<T, F, Fut>(
     timeout: Duration,
@@ -956,7 +929,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
 {
-    call_before_deadline(tokio::time::Instant::now() + timeout, unprocessed, call)
+    openshell_extension_core::call_before(tokio::time::Instant::now() + timeout, unprocessed, call)
         .await
         .map_err(|_| {
             tonic::Status::deadline_exceeded(format!("middleware {operation} timed out"))
@@ -2368,7 +2341,7 @@ impl ChainRunner {
                     }
                 }
             }
-            let evaluated = match call_before_deadline(
+            let evaluated = match openshell_extension_core::call_before(
                 now + entry.timeout.min(remaining),
                 match entry.on_error() {
                     OnError::FailClosed => Unprocessed::Retry,

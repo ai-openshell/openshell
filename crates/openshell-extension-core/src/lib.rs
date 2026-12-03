@@ -18,6 +18,6 @@ pub use jwt::{
 };
 pub use store::ExtensionCredentialStore;
 pub use transport::{
-    ExtensionChannelConfig, ExtensionServerTrust, TransportError, call_with_retries,
+    ExtensionChannelConfig, ExtensionServerTrust, TransportError, Unprocessed, call_before,
     connect_channel,
 };
