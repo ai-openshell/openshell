@@ -189,6 +189,27 @@
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
+    # The Kubernetes driver suite inspects the objects the driver keeps for
+    # its sandboxes. See tests/support/kube. test-env.yaml creates
+    # /etc/openshell-test, so publish before copying the kubeconfig there.
+    - name: Publish Kubernetes test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: kube
+        test_env_vars:
+          OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
+          OPENSHELL_TEST_KUBE_NAMESPACE: openshell
+          OPENSHELL_TEST_KUBE_RELEASE: openshell
+
+    - name: Give the test user the cluster's kubeconfig
+      ansible.builtin.copy:
+        src: /etc/rancher/k3s/k3s.yaml
+        remote_src: true
+        dest: /etc/openshell-test/kubeconfig
+        owner: tmachine
+        group: tmachine
+        mode: "0600"
+
     - name: Discover the gateway ClusterIP and gRPC port
       ansible.builtin.command:
         argv:

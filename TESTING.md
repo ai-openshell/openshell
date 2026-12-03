@@ -680,7 +680,10 @@ builds in `branch-e2e.yml` and `rust-cache.yml`. The Docker and Podman driver
 suites (`tests/suites/drivers/{docker,podman}`) check what the driver does with
 a sandbox's containers when its workload stops or an ephemeral sandbox
 finishes. The Podman suite also compares OpenShell and direct Podman
-user-namespace mappings.
+user-namespace mappings. The Kubernetes driver suite
+(`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
+sandbox. It runs on the `k3s` and `k3s-ha` installers, which publish the
+cluster's kubeconfig and the release namespace for `tests/support/kube`.
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
 the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
 with every installer; CI runs it with `rpm`:
