@@ -15,7 +15,7 @@ use openshell_core::proto::gateway_interceptor::v1::{
     InterceptorEvaluation, InterceptorResult, JsonPatch, ModifyOperationEvaluation,
     PostCommitEvaluation, ValidateEvaluation, interceptor_evaluation,
 };
-use openshell_extension_core::{BearerTokenSlot, Unprocessed, call_before};
+use openshell_extension_core::{BearerTokenSlot, call_with_retries};
 use prost::Message as _;
 use prost_types::Struct;
 use serde_json::{Map, Value};
@@ -335,15 +335,18 @@ async fn evaluate_plan(
         let request = Request::new(request.clone());
         async move { client.evaluate(request).await }
     };
-    let unprocessed = match plan.failure_policy {
-        FailurePolicy::FailClosed => Unprocessed::Retry,
-        FailurePolicy::FailOpen => Unprocessed::Fail,
-    };
-    let result = call_before(deadline, unprocessed, evaluate)
-        .await
-        .map_err(|_| InterceptorError::Transport("evaluation timed out".to_string()))?
-        .map_err(|status| InterceptorError::Transport(status.to_string()))?
-        .into_inner();
+    // A fail-open binding is bypassed on its first failure, so a service
+    // that is down does not delay the operation.
+    let result = tokio::time::timeout_at(deadline, async {
+        match plan.failure_policy {
+            FailurePolicy::FailClosed => call_with_retries(Some(deadline), evaluate).await,
+            FailurePolicy::FailOpen => evaluate().await,
+        }
+    })
+    .await
+    .map_err(|_| InterceptorError::Transport("evaluation timed out".to_string()))?
+    .map_err(|status| InterceptorError::Transport(status.to_string()))?
+    .into_inner();
     let encoded_len = result.encoded_len();
     histogram!("openshell_gateway_interceptor_latency_seconds")
         .record(start.elapsed().as_secs_f64());
