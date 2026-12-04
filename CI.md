@@ -672,8 +672,10 @@ operating-system CVEs remain the responsibility of the standalone scan.
 
 `Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
 adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM) and their support
-files, which are moving to `ai-openshell/desktop` with their git history
+paths are the desktop compute drivers (Docker, Podman, VM), their support
+files and the sources of the Docker and Podman driver suites
+(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
+aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
 ([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
 Changes landing here after the import would be lost, so driver work goes to
 `ai-openshell/desktop` instead.
