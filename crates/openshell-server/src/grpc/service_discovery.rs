@@ -317,7 +317,7 @@ impl Selection {
     fn tenant_scope(&self) -> Option<&[String]> {
         match self {
             Self::Named(names) => Some(names),
-            _ => None,
+            Self::All => None,
         }
     }
 }
