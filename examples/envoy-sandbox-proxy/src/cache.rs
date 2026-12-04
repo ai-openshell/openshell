@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::ProxyConfig;
@@ -21,6 +18,8 @@ pub const REVOKE_EVENT_ID: u64 = 1;
 
 #[derive(Clone)]
 pub struct Route {
+    pub workspace: String,
+    metadata_bytes: usize,
     pub endpoint: SocketAddr,
     pub version: String,
     pub deadline: Instant,
@@ -45,11 +44,13 @@ pub struct Checkout {
 struct State {
     routes: BTreeMap<String, Route>,
     active: HashMap<u64, ActiveConnection>,
+    ready_scopes: HashSet<String>,
+    seen_scopes: HashSet<String>,
 }
 
 pub struct RouteRegistry {
     state: Mutex<State>,
-    discovery_ready: AtomicBool,
+    expected_scopes: usize,
     max_routes: usize,
     max_connections_per_host: usize,
     max_lease: Duration,
@@ -64,13 +65,16 @@ impl RouteRegistry {
         max_connections_per_host: usize,
         max_lease: Duration,
         retain_stale_routes: bool,
+        expected_scopes: usize,
     ) -> Self {
         Self {
             state: Mutex::new(State {
                 routes: BTreeMap::new(),
                 active: HashMap::new(),
+                ready_scopes: HashSet::new(),
+                seen_scopes: HashSet::new(),
             }),
-            discovery_ready: AtomicBool::new(false),
+            expected_scopes,
             max_routes,
             max_connections_per_host,
             max_lease,
@@ -102,12 +106,9 @@ impl RouteRegistry {
         Ok((deadline > now).then_some(deadline))
     }
 
-    pub fn set_ready(&self, ready: bool) {
-        self.discovery_ready.store(ready, Ordering::Release);
-    }
-
     pub fn is_ready(&self) -> bool {
-        self.discovery_ready.load(Ordering::Acquire)
+        let state = self.state.lock().expect("registry lock");
+        state.seen_scopes.len() == self.expected_scopes && !state.ready_scopes.is_empty()
     }
 
     /// Look up an unexpired route, acquire a per-hostname permit, and register
@@ -152,12 +153,16 @@ impl RouteRegistry {
         state.active.remove(&conn_id);
     }
 
-    /// Clear all cached routes (e.g. on authorization failure) and revoke all active connections.
-    pub fn clear_and_revoke_all(&self) -> usize {
+    /// Clear the failed subscription and revoke only its affected connections.
+    pub fn clear_and_revoke(&self, cfg: &ProxyConfig) -> usize {
         let to_revoke: Vec<Box<dyn EnvoyNetworkFilterScheduler>> = {
             let mut state = self.state.lock().expect("registry lock");
-            state.routes.clear();
-            state.active.drain().map(|(_, c)| c.scheduler).collect()
+            state.ready_scopes.remove(cfg.scope_key());
+            state.seen_scopes.insert(cfg.scope_key().to_string());
+            state
+                .routes
+                .retain(|_, route| !cfg.allows_workspace(&route.workspace));
+            collect_revoked(&mut state, Instant::now(), self.retain_stale_routes)
         };
         let count = to_revoke.len();
         for scheduler in to_revoke {
@@ -166,7 +171,7 @@ impl RouteRegistry {
         count
     }
 
-    /// Atomically replace the route view and immediately revoke any active
+    /// Atomically replace this subscription's view and immediately revoke any active
     /// connection whose route was withdrawn, expired, or replaced.
     pub fn replace_snapshot(
         &self,
@@ -181,16 +186,25 @@ impl RouteRegistry {
 
         let to_revoke: Vec<Box<dyn EnvoyNetworkFilterScheduler>> = {
             let mut state = self.state.lock().expect("registry lock");
-            let mut next = BTreeMap::new();
-            let mut metadata_bytes = snapshot.revision.len();
+            let mut next: BTreeMap<String, Route> = state
+                .routes
+                .iter()
+                .filter(|(_, route)| !cfg.allows_workspace(&route.workspace))
+                .map(|(hostname, route)| (hostname.clone(), route.clone()))
+                .collect();
+            let mut metadata_bytes = next.values().fold(snapshot.revision.len(), |total, route| {
+                total.saturating_add(route.metadata_bytes)
+            });
 
             for route in snapshot.routes {
-                metadata_bytes = metadata_bytes
-                    .saturating_add(route.hostname.len())
+                let route_bytes = route
+                    .hostname
+                    .len()
                     .saturating_add(route.installation_version.len())
                     .saturating_add(route.workspace.len())
                     .saturating_add(route.sandbox.len())
                     .saturating_add(route.name.len());
+                metadata_bytes = metadata_bytes.saturating_add(route_bytes);
                 if metadata_bytes > MAX_METADATA_BYTES
                     || !valid_workspace(&route.workspace)
                     || !cfg.allows_workspace(&route.workspace)
@@ -241,6 +255,8 @@ impl RouteRegistry {
                     .insert(
                         route.hostname,
                         Route {
+                            workspace: route.workspace,
+                            metadata_bytes: route_bytes,
                             endpoint: socket_addr,
                             version: route.installation_version,
                             deadline,
@@ -252,9 +268,14 @@ impl RouteRegistry {
                 {
                     return Err("duplicate discovered hostname");
                 }
+                if next.len() > self.max_routes {
+                    return Err("combined snapshot route limit exceeded");
+                }
             }
 
             state.routes = next;
+            state.ready_scopes.insert(cfg.scope_key().to_string());
+            state.seen_scopes.insert(cfg.scope_key().to_string());
             collect_revoked(&mut state, now, self.retain_stale_routes)
         };
 
@@ -335,7 +356,7 @@ pub fn valid_workspace(name: &str) -> bool {
 mod tests {
     use super::*;
     use openshell_core::proto::{DiscoveredServiceRoute, ServiceRouteEndpoint};
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestScheduler(Arc<AtomicU64>);
     impl EnvoyNetworkFilterScheduler for TestScheduler {
@@ -382,7 +403,7 @@ mod tests {
 
     #[test]
     fn renewal_keeps_connection_alive_and_version_change_revokes_it() {
-        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false);
+        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false, 1);
         reg.replace_snapshot(make_snapshot("owner-1", 10_000), &test_config())
             .unwrap();
 
@@ -411,7 +432,7 @@ mod tests {
 
     #[test]
     fn lease_expiry_revokes_connection_during_outage() {
-        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false);
+        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false, 1);
         reg.replace_snapshot(make_snapshot("owner-1", 50), &test_config())
             .unwrap();
 
@@ -430,7 +451,7 @@ mod tests {
 
     #[test]
     fn clock_rollback_cannot_extend_an_absolute_lease() {
-        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false);
+        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false, 1);
         let expiry = reg.wall_epoch_ms + 15_000;
         let deadline = reg
             .deadline(expiry, reg.wall_epoch_ms, reg.epoch)
@@ -454,7 +475,7 @@ mod tests {
 
     #[test]
     fn retained_routes_survive_expiry_but_not_withdrawal() {
-        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), true);
+        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), true, 1);
         reg.replace_snapshot(make_snapshot("owner-1", 50), &test_config())
             .unwrap();
         let revoked = Arc::new(AtomicU64::new(0));
@@ -487,20 +508,72 @@ mod tests {
     }
 
     #[test]
-    fn workspace_sets_validate_the_complete_view_before_replacement() {
-        let reg = RouteRegistry::new(64, 8, Duration::from_secs(15), false);
+    fn workspace_watches_replace_and_revoke_only_their_own_routes() {
+        let reg = RouteRegistry::new(2, 8, Duration::from_secs(15), false, 2);
         let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["default","team-b"]}"#).unwrap();
-        let mut snapshot = make_snapshot("owner-1", 10_000);
-        let mut second = snapshot.routes[0].clone();
-        second.workspace = "team-b".into();
-        second.hostname = "other.example.com".into();
-        snapshot.routes.push(second);
-        reg.replace_snapshot(snapshot.clone(), &cfg).unwrap();
+        let scopes = cfg.subscriptions();
+        let first = make_snapshot("owner-1", 10_000);
+        let mut second = first.clone();
+        second.routes[0].workspace = "team-b".into();
+        second.routes[0].hostname = "other.example.com".into();
+        reg.replace_snapshot(first.clone(), &scopes[0]).unwrap();
+        assert!(!reg.is_ready());
+        reg.replace_snapshot(second.clone(), &scopes[1]).unwrap();
+        assert!(reg.is_ready());
+        let a = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(AtomicU64::new(0));
+        let counter = a.clone();
+        let _a = reg
+            .checkout_and_register(1, "demo.example.com", || Box::new(TestScheduler(counter)))
+            .unwrap();
+        let counter = b.clone();
+        let _b = reg
+            .checkout_and_register(2, "other.example.com", || Box::new(TestScheduler(counter)))
+            .unwrap();
+
+        let mut oversized = second.clone();
+        let mut extra = oversized.routes[0].clone();
+        extra.hostname = "third.example.com".into();
+        oversized.routes.push(extra);
+        assert!(reg.replace_snapshot(oversized, &scopes[1]).is_err());
         assert_eq!(reg.state.lock().unwrap().routes.len(), 2);
-        snapshot.routes[1].workspace = "forbidden".into();
-        assert!(reg.replace_snapshot(snapshot, &cfg).is_err());
-        assert_eq!(reg.state.lock().unwrap().routes.len(), 2);
-        assert!(reg.clear_and_revoke_all() == 0);
-        assert!(reg.state.lock().unwrap().routes.is_empty());
+        let mut wrong_scope = first.clone();
+        wrong_scope.routes[0].workspace = "team-b".into();
+        assert!(reg.replace_snapshot(wrong_scope, &scopes[0]).is_err());
+        assert_eq!(reg.clear_and_revoke(&scopes[0]), 1);
+        assert!(reg.is_ready());
+        assert_eq!(a.load(Ordering::SeqCst), REVOKE_EVENT_ID);
+        assert_eq!(b.load(Ordering::SeqCst), 0);
+        assert!(
+            reg.state
+                .lock()
+                .unwrap()
+                .routes
+                .contains_key("other.example.com")
+        );
+        reg.replace_snapshot(first, &scopes[0]).unwrap();
+        assert!(reg.is_ready());
+        assert_eq!(
+            reg.replace_snapshot(
+                ServiceRouteSnapshot {
+                    revision: "withdrawn".into(),
+                    routes: vec![]
+                },
+                &scopes[1]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(b.load(Ordering::SeqCst), REVOKE_EVENT_ID);
+        assert!(
+            reg.state
+                .lock()
+                .unwrap()
+                .routes
+                .contains_key("demo.example.com")
+        );
+        reg.clear_and_revoke(&scopes[0]);
+        reg.clear_and_revoke(&scopes[1]);
+        assert!(!reg.is_ready());
     }
 }

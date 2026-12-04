@@ -12,13 +12,16 @@ using the Rust SDK and the service discovery API.
 ## Discovery and route lifetime
 
 Select one `workspace`, a finite `workspaces` array, or `all_workspaces: true`.
+The finite array opens one watch per workspace and combines the views. Each
+snapshot replaces only its workspace's routes; all-workspaces mode uses one watch.
 Use HTTPS with `gateway_ca` and either `discovery_client_cert` /
 `discovery_client_key` or `discovery_token_file`. Credential files are reread when
 the watch reconnects. The watch begins with a complete snapshot, so initialization
 does not perform a separate snapshot RPC.
 
 Route withdrawal, installation-version changes, and endpoint changes close active
-connections. Authorization failures and invalid discovery data clear the view.
+connections. Authorization failures and invalid discovery data clear the affected
+subscription's view.
 Timely lease renewals preserve existing connections. Deadlines use the gateway's
 absolute expiry and a monotonic clock anchor; clock rollback cannot extend a lease.
 
@@ -41,14 +44,20 @@ The module receives JSON through `filter_config` in `envoy.yaml`.
 | `discovery_token_file` | none | Bearer token path; exclusive with mTLS |
 | `retain_stale_routes` | `false` | Retain previously accepted installations during outages |
 | `max_connections_per_host` | `64` | Concurrent connections per hostname |
-| `max_routes` | `4096` | Routes allowed in one complete view |
+| `max_routes` | `4096` | Combined route limit across configured workspaces |
 | `max_lease_secs` | `15` | Local upper bound on an accepted fresh lease |
 | `readiness_address` | none | Optional HTTP endpoint reporting first valid view / hard error state |
 | `allow_insecure_gateway` | `false` | Credential-free loopback HTTP for the mock harness |
 
-The readiness endpoint stays ready through normal watch reconnects and transient
-outages. It becomes unready on hard discovery errors until a valid view arrives.
+Readiness waits for every subscription to return a valid view or a hard error,
+and requires at least one valid view. A workspace with a hard error is withdrawn
+while other healthy workspaces keep serving. All failed subscriptions make the
+proxy unready. Normal reconnects and transient outages retain readiness after
+initialization.
 Keep this endpoint private. Envoy's admin listener is loopback-only.
+
+Size the gateway's `openshell.gateway.auth.discovery.max_watches` and
+`max_watches_per_principal` budgets for all proxy replicas and workspace watches.
 
 Size Envoy's global downstream resource monitor, network connection limit, and
 upstream circuit breaker along with the module's per-host limit. Operators can
