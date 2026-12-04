@@ -465,6 +465,19 @@ export OPENSHELL_PROVISION_TIMEOUT="${SANDBOX_PROVISION_TIMEOUT}"
 
 OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
   e2e_run_openshell_conformance "VM"
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  # The additional-ca feature suite signs its server's certificate with the
+  # fixture's CA, which the gateway trusts.
+  echo "==> Running the additional-ca feature suite"
+  OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
+    OPENSHELL_TEST_ADDITIONAL_CA_CERT="${ADDITIONAL_CA_DIR}/ca.crt" \
+    OPENSHELL_TEST_ADDITIONAL_CA_KEY="${ADDITIONAL_CA_DIR}/ca.key" \
+    cargo-nextest nextest run --locked \
+    --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
+    --package additional-ca \
+    --config-file "${ROOT}/tests/runner/src/program-nextest.toml" \
+    --profile openshell --no-tests fail
+fi
 if [ "${E2E_FEATURES}" = "e2e-conformance-only" ]; then
   echo "::notice::Skipping Rust e2e tests (e2e-conformance-only)"
   exit 0

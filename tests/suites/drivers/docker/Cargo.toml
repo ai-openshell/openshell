@@ -13,6 +13,11 @@ repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
 [[test]]
+name = "docker-additional-ca"
+path = "tests/additional_ca.rs"
+harness = false
+
+[[test]]
 name = "docker-lifecycle"
 path = "tests/lifecycle.rs"
 harness = false
@@ -20,5 +25,6 @@ harness = false
 [dependencies]
 container-engine-support = { path = "../../../support/container-engine" }
 openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
 
 [workspace]
