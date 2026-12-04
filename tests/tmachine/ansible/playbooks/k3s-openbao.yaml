@@ -40,6 +40,8 @@
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
+    # Helm can return before the StatefulSet creates the pod, and kubectl
+    # wait fails at once on a pod that doesn't exist yet.
     - name: Wait for the OpenBao server
       ansible.builtin.command:
         argv:
@@ -50,6 +52,10 @@
           - --for=condition=Ready
           - pod/openbao-0
           - --timeout=300s
+      register: openbao_ready
+      until: openbao_ready.rc == 0
+      retries: 30
+      delay: 2
       changed_when: false
 
     - name: Read the OpenBao CA
