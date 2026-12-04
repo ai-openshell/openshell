@@ -5,15 +5,14 @@ syntax = "proto3";
 
 package openshell.datamodel.v1;
 
-import "google/protobuf/timestamp.proto";
 import "options.proto";
+import "google/protobuf/timestamp.proto";
 
 // Selects the workspace scope for a public API request.
 //
 // Requests that operate on one workspace require a non-empty `workspace`.
 // Cross-workspace requests additionally accept `all_workspaces` when documented.
-// An omitted
-// selector is invalid for workspace-scoped operations.
+// An omitted selector is invalid for workspace-scoped operations.
 message WorkspaceSelector {
   oneof selection {
     // One explicitly named workspace. Use `default` to select the gateway's
