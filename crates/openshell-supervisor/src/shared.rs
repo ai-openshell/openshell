@@ -33,6 +33,8 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
+    let identity_token_file = args.identity_token_file;
+    let node_supervisor = args.node_supervisor;
     let runtime_listen = args
         .runtime_listen
         .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
@@ -124,6 +126,7 @@ from sandbox runtimes)",
             endpoint: gateway_endpoint.clone(),
             token_file,
             limits,
+            identity_token_file,
         };
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
@@ -166,8 +169,11 @@ from sandbox runtimes)",
             _ = interrupt.recv() => {}
         }
         // A pool member hands its instances to other members while it still
-        // hears from the gateway.
-        host.leave(POOL_LEAVE_TIMEOUT).await;
+        // hears from the gateway. A node supervisor's instances are pinned to
+        // its node, so leaving would only wait for moves that never happen.
+        if !node_supervisor {
+            host.leave(POOL_LEAVE_TIMEOUT).await;
+        }
         stop.send_replace(true);
         let _ = probes.await;
         let _ = attachment.await;
