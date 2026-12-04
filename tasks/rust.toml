@@ -41,8 +41,6 @@ run = [
   "cargo clippy --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings",
-  "cargo clippy --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings",
-  "cargo clippy --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings",
 ]
@@ -62,8 +60,6 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all",
-  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all",
 ]
@@ -82,8 +78,6 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check",
-  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check",
 ]

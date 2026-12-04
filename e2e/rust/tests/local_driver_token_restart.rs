@@ -6,7 +6,8 @@
 //! VM-driver E2E regression for sandbox bootstrap JWT material. Launch-scoped
 //! bootstrap tokens must remain valid long enough for driver recovery, so
 //! restarting the VM gateway reconnects the running sandbox. The Docker and
-//! Podman stop-is-terminal checks live in `tests/suites/drivers`.
+//! Podman stop-is-terminal checks live in `tests/suites/drivers` of
+//! `ai-openshell/desktop`.
 
 use std::fs;
 use std::path::PathBuf;

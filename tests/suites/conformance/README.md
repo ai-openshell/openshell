@@ -101,8 +101,8 @@ leave driver behavior alone.
 - Assert `phase` and `exit_code`. Don't assert condition reasons.
 - Check that something did not happen by reading state, not by sleeping.
 - Don't test behavior that only some drivers have. A test that can't pass on
-  every environment isn't conformance; put it in `tests/suites/features` or
-  `tests/suites/drivers`.
+  every environment isn't conformance; put it in `tests/suites/features`, or for one driver in
+  `tests/suites/drivers` of `ai-openshell/desktop`.
 - Use the CLI for upload, download, connect and forward. Rely on its exit code
   and `--output json`.
 - Add a testkit helper instead of calling raw gRPC from a test.

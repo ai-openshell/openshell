@@ -269,7 +269,7 @@ jobs:
           set -euo pipefail
           # Retry dependency preparation, then build once.
           nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
-          for family in features drivers/docker drivers/podman; do
+          for family in features; do
             nix run .#openshell-test-runner -- build \
               --family "$family" --out "artifacts/e2e-bundles/${family//\//-}"
           done
@@ -277,18 +277,6 @@ jobs:
         with:
           name: openshell-e2e-bundle-features-x86_64-unknown-linux-musl
           path: artifacts/e2e-bundles/features
-          retention-days: 5
-          if-no-files-found: error
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: openshell-e2e-bundle-drivers-docker-x86_64-unknown-linux-musl
-          path: artifacts/e2e-bundles/drivers-docker
-          retention-days: 5
-          if-no-files-found: error
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: openshell-e2e-bundle-drivers-podman-x86_64-unknown-linux-musl
-          path: artifacts/e2e-bundles/drivers-podman
           retention-days: 5
           if-no-files-found: error
 
@@ -481,23 +469,6 @@ jobs:
     uses: ./.github/workflows/e2e-suites.yml
     with:
       family: features
-      prebuilt: true
-      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
-      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
-    secrets:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-  # Run the testkit driver suites (tests/suites/drivers) on tmachine. The
-  # environments and suites are listed in e2e-suites.yml.
-  driver-specific-integration:
-    needs: [prepare-integration, build-e2e-bundles]
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-suites.yml
-    with:
-      family: drivers
       prebuilt: true
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
@@ -822,7 +793,6 @@ jobs:
       - build-vm-driver-macos
       - conformance-integration
       - feature-specific-integration
-      - driver-specific-integration
       - podman-e2e-integration
       - docker-e2e
       - podman-e2e
