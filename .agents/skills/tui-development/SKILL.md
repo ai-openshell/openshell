@@ -609,7 +609,7 @@ cargo clippy -p openshell-tui
 
 ### Verification
 
-Follow Choose Verification for the Change in `CONTRIBUTING.md`. Select format, lint, and tests for the affected TUI behavior and its dependencies. Use `mise run pre-commit` when its broader scope is warranted.
+Follow Choose Verification for the Change in `CONTRIBUTING.md`. Select format, lint, and tests for the affected TUI behavior and its dependencies. `mise run pre-commit` selects checks from staged paths; use `mise run pre-commit:full` when its broader scope is warranted.
 
 ### Gateway changes
 

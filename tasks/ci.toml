@@ -75,6 +75,11 @@ depends = ["ci"]
 hide = true
 
 ["pre-commit"]
-description = "Run lint, formatting, and license checks"
+description = "Run formatting and lint checks relevant to staged paths"
+run = "uv run --no-project python tasks/scripts/pre_commit.py"
+hide = true
+
+["pre-commit:full"]
+description = "Run all formatting, lint, and license checks"
 depends = ["fmt", "lint"]
 hide = true
