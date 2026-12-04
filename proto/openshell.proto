@@ -3531,6 +3531,7 @@ message GatewayMessage {
     SessionRedirect session_redirect = 6;
     ConfigUpdate config_update = 7;
     ServiceRouteLease service_route_lease = 8;
+    ServiceAdvertisementAck service_advertisement_ack = 9;
   }
 }
 
@@ -4541,7 +4542,8 @@ message EndpointFailure {
   string request_id = 8;
 }
 
-// Gateway lease challenge on an authenticated sandbox supervisor session.
+// Legacy gateway lease challenge. New deployments acknowledge installation
+// snapshots without making serving authority depend on periodic renewal.
 // Expiry is measured from gateway issuance, never report receipt.
 message ServiceRouteLease {
   uint64 sequence = 1;
@@ -4551,16 +4553,23 @@ message ServiceRouteLease {
   google.protobuf.Timestamp expires_at = 3;
 }
 
-// Complete installed-route replacement for a live lease challenge. The
-// supervisor reports only if its remaining serving freshness covers duration.
+// Complete installed-route replacement for the current sandbox attachment.
 // No address is accepted from the supervisor; the compute driver supplies it.
+// Unacknowledged reports are retried, without a serving-expiry deadline.
 message SupervisorServiceAdvertisement {
+  // Session-local report ordering; the legacy field name is retained on wire.
   uint64 lease_sequence = 1;
   string configuration_instance_id = 2;
   uint64 config_revision = 3;
   repeated openshell.sandbox.v1.SandboxServiceRoute routes = 4;
   // Domain actually installed by the process listener, not the gateway URL.
   string service_domain = 5;
+}
+
+// Acknowledges durable acceptance on the current authenticated supervisor
+// session. Reports are retried until acknowledged; this grants no timed lease.
+message ServiceAdvertisementAck {
+  uint64 sequence = 1;
 }
 
 // Select one workspace, or all active workspaces with an explicit platform grant.
@@ -4571,9 +4580,9 @@ message GetServiceRouteSnapshotResponse {
   ServiceRouteSnapshot snapshot = 1;
 }
 // Same workspace authorization as GetServiceRouteSnapshot. A watch sends an
-// initial replacement and later replacements, including lease-only renewal.
-// Clients reconnect/relist when the bounded stream ends and expire cached
-// routes during discovery errors; errors are not empty replacements.
+// initial replacement and later replacements, including freshness hints.
+// Clients reconnect/relist when the bounded stream ends and choose their cache
+// retention policy during discovery errors; errors are not empty replacements.
 message WatchServiceRoutesRequest {
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
 }
@@ -4600,9 +4609,11 @@ message DiscoveredServiceRoute {
   string name = 3;
   string hostname = 4;
   ServiceRouteEndpoint endpoint = 5;
-  // Changes on owner/backend/declaration replacement, but not lease renewal.
+  // Changes on attachment/backend/declaration replacement, not control-session reconnect.
   string installation_version = 6;
   uint64 declaration_revision = 7;
+  // Consumer refresh hint for this discovery observation. This does not expire
+  // the supervisor's installed route or grant/revoke serving authority.
   google.protobuf.Timestamp expires_at = 8;
 }
 
