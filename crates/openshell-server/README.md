@@ -433,6 +433,10 @@ assignment, ownership epoch, and acknowledged ready report. New admission still
 requires live member authority. Conditional, bounded cleanup removes obsolete
 records without deleting a newer installation.
 
+Cleanup retains installation evidence during reversible stop, suspend, and delete
+transitions. Those routes remain unpublished until rollback restores the attachment;
+a completed transition makes the evidence eligible for collection.
+
 These records establish neither application health nor external ingress readiness.
 
 ## Workspace service discovery
