@@ -269,6 +269,18 @@ let
         tls = true;
         testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
       })
+      # A two-member shared supervisor pool behind the HA gateway. The shared
+      # supervisor requires gateway TLS.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-ha";
+        fixtures = [ "postgres" ];
+        values = [
+          "ansible/playbooks/files/k3s-values-ha.yaml"
+          (chartValues "values-supervisor-ha.yaml")
+        ];
+        tls = true;
+        testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
+      })
       (k3sInstaller {
         name = "k3s-workspace-managed";
         fixtures = [ "regcred" ];

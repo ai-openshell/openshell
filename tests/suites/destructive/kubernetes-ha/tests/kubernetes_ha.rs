@@ -13,11 +13,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use kube_support::Cluster;
 use kube_support::KubeResultExt as _;
 use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::Pod;
 use kube_support::kube::api::{DeleteParams, ListParams, Patch, PatchParams};
+use kube_support::{Cluster, gateway_replicas};
 use sha2::{Digest, Sha256};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,7 +26,6 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-const REPLICAS_ENV: &str = "OPENSHELL_TEST_GATEWAY_REPLICAS";
 const GATEWAY_CONTAINER: &str = "openshell-gateway";
 const HA_SYNC_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 const HA_SYNC_TIMEOUT: Duration = Duration::from_mins(10);
@@ -188,19 +187,6 @@ async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Resul
         "downloaded marker mismatch: {marker:?}"
     );
     Ok(())
-}
-
-/// The replica count the environment runs the gateway with.
-fn gateway_replicas() -> Result<usize> {
-    let value = testkit::required_env(REPLICAS_ENV, "the gateway's replica count")?;
-    let replicas = value
-        .parse::<usize>()
-        .map_err(|error| Error::msg(format!("{REPLICAS_ENV}={value:?}: {error}")))?;
-    testkit::ensure!(
-        replicas >= 2,
-        "{REPLICAS_ENV}={replicas}; a high-availability gateway runs at least two replicas"
-    );
-    Ok(replicas)
 }
 
 /// The gateway's Pods select on the chart's selector labels.

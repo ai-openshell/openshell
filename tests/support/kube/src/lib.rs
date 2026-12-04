@@ -9,6 +9,7 @@
 //! | `OPENSHELL_TEST_KUBECONFIG` | A kubeconfig file whose current context is the cluster the gateway runs in |
 //! | `OPENSHELL_TEST_KUBE_NAMESPACE` | The namespace of the gateway's Helm release, where it creates sandboxes |
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
+//! | `OPENSHELL_TEST_GATEWAY_REPLICAS` | How many gateway replicas a high-availability environment runs |
 //! | `OPENSHELL_TEST_KILL_CONTAINER` | An executable that SIGKILLs a container by ID, for [`shared_supervisor::kill_abruptly`] |
 //!
 //! Under `openshell-test-runner`, the tmachine `k3s` and `k3s-ha` installers
@@ -32,6 +33,9 @@ use kube::{Api, Client, Config};
 use testkit::{Error, Result};
 
 pub mod shared_supervisor;
+mod workload;
+
+pub use workload::{GATEWAY_REPLICAS_ENV, ROLLOUT_TIMEOUT, gateway_replicas};
 
 pub use k8s_openapi;
 pub use kube;

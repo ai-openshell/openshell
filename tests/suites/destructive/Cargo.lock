@@ -1941,6 +1941,7 @@ dependencies = [
  "openshell-crypto",
  "openshell-testkit",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1953,6 +1954,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "kubernetes-shared-supervisor"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "kube-support",
+ "openshell-testkit",
+ "sqlx",
  "tokio",
 ]
 

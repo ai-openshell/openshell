@@ -17,6 +17,7 @@ kube = { version = "=5.2.0", default-features = false, features = ["client", "ru
 openshell-crypto = { path = "../../../crates/openshell-crypto" }
 openshell-testkit = { path = "../../testkit/testkit" }
 serde = "1"
+serde_json = "1"
 tokio = { version = "1.43", features = ["io-util", "net", "process", "rt", "time"] }
 
 [dev-dependencies]
