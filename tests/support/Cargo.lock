@@ -1978,11 +1978,13 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
+ "host-server-support",
  "k8s-openapi",
  "kube",
  "openshell-crypto",
  "openshell-testkit",
  "serde",
+ "tokio",
 ]
 
 [[package]]

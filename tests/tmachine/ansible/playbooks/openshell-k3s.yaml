@@ -200,6 +200,24 @@
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
+    # Destructive tests SIGKILL a container the way the runner's continuity
+    # disruptions change the environment: through an executable here.
+    - name: Create disruptions directory
+      ansible.builtin.file:
+        path: /var/lib/openshell-qualification/disruptions
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Stage the kill-container disruption
+      ansible.builtin.copy:
+        src: files/k3s-kill-container.sh
+        dest: /var/lib/openshell-qualification/disruptions/kill-container
+        owner: root
+        group: root
+        mode: "0755"
+
     # The Kubernetes driver suite inspects the objects the driver keeps for
     # its sandboxes. See tests/support/kube. test-env.yaml creates
     # /etc/openshell-test, so publish before copying the kubeconfig there.
@@ -211,6 +229,7 @@
           OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
           OPENSHELL_TEST_KUBE_NAMESPACE: openshell
           OPENSHELL_TEST_KUBE_RELEASE: openshell
+          OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
 
     - name: Publish the installer's test variables
       ansible.builtin.include_tasks: test-env.yaml
