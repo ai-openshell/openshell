@@ -9,6 +9,9 @@ use sqlx::Row as _;
 
 use super::{ObjectRecord, PersistenceResult, PostgresStore, SqliteStore, Store, map_db_error};
 
+#[cfg(test)]
+mod tests;
+
 /// A small inventory entry. Payloads are fetched only for changed records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectVersion {
@@ -67,24 +70,34 @@ impl ObjectView {
         store: &Store,
         workspace: &str,
         types: &[&str],
-        payload_types: &[&str],
     ) -> PersistenceResult<Vec<ObjectVersion>> {
-        let mut versions: HashMap<_, _> = store
-            .object_versions(workspace, types)
-            .await?
-            .into_iter()
-            .map(|v| (v.id.clone(), v))
-            .collect();
+        self.synchronize_versions(store, store.object_versions(workspace, types).await?)
+            .await
+    }
+
+    /// Refresh only the globally stored authority objects referenced by a
+    /// workspace's installations, including removals and same-name replacements.
+    pub async fn synchronize_named(
+        &mut self,
+        store: &Store,
+        names: &[(&str, String)],
+    ) -> PersistenceResult<Vec<ObjectVersion>> {
+        self.synchronize_versions(store, store.named_object_versions(names).await?)
+            .await
+    }
+
+    async fn synchronize_versions(
+        &mut self,
+        store: &Store,
+        versions: Vec<ObjectVersion>,
+    ) -> PersistenceResult<Vec<ObjectVersion>> {
+        let mut versions: HashMap<_, _> = versions.into_iter().map(|v| (v.id.clone(), v)).collect();
         let changed: Vec<_> = versions
             .values()
             .filter(|v| self.versions.get(&v.id) != Some(*v))
             .cloned()
             .collect();
-        let ids: Vec<_> = changed
-            .iter()
-            .filter(|v| payload_types.contains(&v.object_type.as_str()))
-            .map(|v| v.id.as_str())
-            .collect();
+        let ids: Vec<_> = changed.iter().map(|v| v.id.as_str()).collect();
         let fetched = store.object_records(&ids).await?;
         // Configuration stamps must match their payload. Receipt/authority
         // renewal is expected during the read: use its newer identity and
@@ -109,7 +122,7 @@ impl ObjectView {
                 current.resource_version = record.resource_version;
                 current.updated_at_ms = record.updated_at_ms;
                 current.labels.clone_from(&record.labels);
-            } else if payload_types.contains(&v.object_type.as_str()) {
+            } else {
                 // A concurrent deletion is a withdrawal, not a reason to
                 // retain the old object until its deadline.
                 versions.remove(&v.id);
@@ -189,6 +202,16 @@ impl Store {
         }
     }
 
+    pub(crate) async fn named_object_versions(
+        &self,
+        names: &[(&str, String)],
+    ) -> PersistenceResult<Vec<ObjectVersion>> {
+        match self {
+            Self::Postgres(s) => s.named_object_versions(names).await,
+            Self::Sqlite(s) => s.named_object_versions(names).await,
+        }
+    }
+
     pub(crate) async fn object_records(
         &self,
         ids: &[&str],
@@ -200,19 +223,44 @@ impl Store {
     }
 }
 
+const VERSION_SELECT: &str = "SELECT id, object_type, workspace, name, scope, CAST(labels AS TEXT) AS labels, resource_version, updated_at_ms FROM objects o WHERE ";
+
 macro_rules! implement_view_reads {
     ($store:ty, $db:ty) => {
         impl $store {
             async fn object_versions(&self, workspace: &str, types: &[&str]) -> PersistenceResult<Vec<ObjectVersion>> {
                 if types.is_empty() { return Ok(Vec::new()); }
-                let mut sql = sqlx::QueryBuilder::<$db>::new("SELECT id, object_type, workspace, name, scope, CAST(labels AS TEXT) AS labels, resource_version, updated_at_ms FROM objects o WHERE (workspace = '' OR workspace = ");
-                sql.push_bind(workspace).push(") AND object_type IN (");
+                let mut sql = sqlx::QueryBuilder::<$db>::new(VERSION_SELECT);
+                sql.push("workspace = ").push_bind(workspace).push(" AND object_type IN (");
                 let mut items = sql.separated(", ");
                 for kind in types { items.push_bind(*kind); }
                 items.push_unseparated(")");
-                // Only the latest desired policy is a configuration dependency.
-                sql.push(" AND (object_type <> 'sandbox_policy' OR NOT EXISTS (SELECT 1 FROM objects newer WHERE newer.object_type = o.object_type AND newer.scope = o.scope AND newer.version > o.version))");
                 sql.push(" AND (object_type <> 'sandbox' OR EXISTS (SELECT 1 FROM objects receipt WHERE receipt.object_type = 'supervisor_service_installation' AND receipt.name = o.id AND receipt.workspace = o.workspace))");
+                self.read_object_versions(&mut sql).await
+            }
+
+            async fn named_object_versions(&self, names: &[(&str, String)]) -> PersistenceResult<Vec<ObjectVersion>> {
+                let mut by_type: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+                for (kind, name) in names {
+                    by_type.entry(*kind).or_default().push(name);
+                }
+                let mut versions = Vec::new();
+                // Grouping by type lets the existing (type, workspace, name)
+                // index serve these lookups on both SQLite and PostgreSQL.
+                for (kind, names) in by_type {
+                    for batch in names.chunks(super::EXISTING_IDS_BATCH_SIZE - 1) {
+                        let mut sql = sqlx::QueryBuilder::<$db>::new(VERSION_SELECT);
+                        sql.push("workspace = '' AND object_type = ").push_bind(kind).push(" AND name IN (");
+                        let mut items = sql.separated(", ");
+                        for name in batch { items.push_bind(*name); }
+                        items.push_unseparated(")");
+                        versions.extend(self.read_object_versions(&mut sql).await?);
+                    }
+                }
+                Ok(versions)
+            }
+
+            async fn read_object_versions(&self, sql: &mut sqlx::QueryBuilder<$db>) -> PersistenceResult<Vec<ObjectVersion>> {
                 sql.build().fetch_all(&self.pool).await.map_err(|e| map_db_error(&e))?
                     .into_iter().map(|row| {
                         let version: i64 = row.get("resource_version");

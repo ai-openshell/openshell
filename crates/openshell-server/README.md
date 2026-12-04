@@ -462,6 +462,8 @@ A per-workspace materialized index compares batched durable version headers and
 fetches changed declaration/attachment records across replicas. Publication joins
 the installed allowlist with current declarations and authoritative attachment
 identity. Editing or deleting one service does not withdraw unrelated services.
+Each workspace caches only the global owners, assignments, and reports referenced
+by its installations; empty workspaces do not hydrate fleet-wide authority state.
 This path does not rebuild policy, provider or settings configuration. Authority
 records omit duplicate workload configuration. Storage/synchronization errors
 remain errors rather than empty replacements.

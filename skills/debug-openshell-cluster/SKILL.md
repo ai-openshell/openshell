@@ -1952,7 +1952,8 @@ a consumer refresh hint, not permission for the supervisor to serve.
 
 Discovery joins acknowledged routes with current declarations and attachment
 identity. The version-header scan tracks cross-replica changes without rebuilding
-policy, provider or settings configuration. An edit to one service does not
+policy, provider or settings configuration. Each workspace caches only authority
+records referenced by its installations. An edit to one service does not
 withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
