@@ -45,9 +45,9 @@ branch's `MXC agent launched` acknowledgement only after native spawn succeeds.
 
 The driver resolves its gateway endpoint and TLS server-name defaults from
 generic gateway inputs. The host supervisor authenticates its gateway session
-and retains main-process I/O. MXC has no foreground attachment adapter; create
-command workloads with `--detach`. Preflight rejects foreground attachment
-before provisioning. TCP readiness remains gated by authenticated session acceptance.
+and retains main-process I/O. Foreground attachment without a terminal is served by the in-process SSH server
+of the host supervisor; MXC has no ConPTY adapter, so preflight rejects a
+foreground `--tty` request before provisioning. TCP readiness remains gated by authenticated session acceptance.
 
 Windows boundary execution is implemented by the `openshell-mxc-boundary`
 library behind the dedicated `openshell-windows-sandbox.exe`. The compute driver does not
@@ -432,6 +432,22 @@ metacharacters), the requested working directory and environment, exit statuses
 clear spawn error for a missing executable. It then restarts the sandbox from
 `Completed` and from `Stopped` and requires a fresh main process each time with
 the workspace retained. Select it with `-Scenario exec-restart`.
+
+The default `foreground-capture` scenario runs a foreground `sandbox create --no-tty`
+the way CI and scripts do: the runner captures the CLI's stdout and stderr through
+pipes, with every `PATH` entry that holds an `ssh.exe` removed. It requires 400
+ordered lines on each stream, no line on the wrong stream, and the workload's exit
+status (7). Select it with `-Scenario foreground-capture`.
+
+The default `foreground-stdin` scenario gives a foreground `sandbox create --no-tty` a
+finite stdin and runs `sort`, which prints only after it has read everything and seen
+end of input. It requires the sorted output and exit status 0. Select it with
+`-Scenario foreground-stdin`.
+
+The default `foreground-client-gone` scenario starts an ephemeral (`--no-keep`) foreground
+`sandbox create` and kills the CLI as soon as the sandbox exists, before it can attach.
+The workload completes with nobody left to receive its result, and the sandbox must still
+be removed. Select it with `-Scenario foreground-client-gone`.
 
 The default `gateway-restart` scenario covers a graceful gateway stop with
 persisted state. It runs the gateway on a SQLite file, creates a sandbox with a

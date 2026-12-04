@@ -26,8 +26,35 @@ under development and is not a production-qualified security boundary:
   Exclusive supervisor-mediated egress and live access revocation are unverified.
 - The loopback exception can expose unrelated host-local services to workloads.
   Treat the gateway host as trusted.
-- Foreground main-process attachment and ConPTY resize are unavailable. Create
-  command workloads with `--detach`.
+- A foreground `sandbox create -- <command>` without a terminal streams the
+  workload's stdout and stderr to the CLI and returns its exit code. An
+  interactive terminal (`--tty`) and ConPTY resize are unavailable; use
+  `--no-tty` or `--detach`. The attach does not use `ssh.exe`, so a script or CI
+  job can capture the CLI's stdout and stderr through pipes. Set
+  `OPENSHELL_ATTACH_SSH_EXE=1` to attach through the `ssh` client instead.
+  The CLI's standard input goes to the workload, and when it ends (for example
+  `openshell sandbox create -- sort < input.txt`) the workload's stdin is closed so
+  it can finish reading. Once closed, the workload's stdin stays closed. Only the
+  attachment made by the create does this; a later attach to the same sandbox, for
+  example after a dropped connection, does not close the workload's stdin when its
+  input ends.
+  If the CLI exits before it attaches, the supervisor stops waiting for it after 30
+  seconds, so an ephemeral (`--no-keep`) sandbox is still removed once its workload
+  has finished.
+  A foreground create keeps up to 64 MiB of the workload's output for a client that
+  attaches late or reads slowly. Each chunk the workload writes also counts a small
+  fixed overhead, so a workload that writes a few bytes at a time keeps less text than
+  that. If the output is not read before it no longer fits, the CLI prints that output
+  was lost and exits with status 74 instead of reporting success.
+- Commands that start `ssh` (for example `forward`) run the `ssh` found on `PATH`.
+  Windows' inbox OpenSSH client (Win32-OpenSSH 9.5) does not exit after it writes to
+  a pipe when it runs from a service or SSH login session (Session 0), so there
+  redirect those commands' output to files rather than pipes, or put Git for
+  Windows' `ssh` first on `PATH`. The proxy command is quoted for the command line
+  the inbox client launches. Git for Windows' `ssh` runs it through bash, where `$`
+  and backticks mean something else, so with Git's `ssh` an install directory whose
+  path contains `$` or a backtick cannot start it. The entry that `sandbox ssh-config`
+  prints has the same limit.
 - Gateway exit ends sandbox workloads, and there is no restart recovery. When
   the gateway process ends (a graceful stop with Ctrl-C, a crash, or a kill), the
   sandbox processes it started end with it, workloads included. After the gateway
@@ -114,8 +141,8 @@ Configure `compute_driver = "mxc"` and use the matching
 [Windows gateway configuration](https://github.com/NVIDIA/OpenShell/blob/windows/docs/how-it-works/gateways/configuration.mdx#configure-mxc)
 and [example gateway TOML](https://github.com/NVIDIA/OpenShell/blob/windows/crates/openshell-driver-mxc/examples/mxc-gateway.toml).
 Command-based sandbox creation requires administrator opt-in with
-`allow_driver_config = true`, a workload command and working directory, and
-`--detach`. Use a sandbox policy to grant the required filesystem and network
+`allow_driver_config = true`, and a workload command and working directory. A
+foreground create needs `--no-tty`; `--tty` is rejected. Use a sandbox policy to grant the required filesystem and network
 access.
 
 ## Run additional commands and restart a sandbox

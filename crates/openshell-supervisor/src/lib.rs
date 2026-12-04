@@ -769,7 +769,7 @@ async fn run_sandbox_with_backend(
     } = config;
     // The current client attachment adapter is SSH; retaining a process's I/O
     // internally does not make it reachable by a foreground client.
-    if await_main_process_attachment && (!cfg!(unix) || ssh_socket_path.is_none()) {
+    if await_main_process_attachment && ssh_socket_path.is_none() {
         return Err(miette::miette!(
             "foreground attachment to the main process requires a supported SSH access adapter; create the sandbox with --detach"
         ));
@@ -1317,6 +1317,9 @@ async fn run_sandbox_with_backend(
             agent.clone(),
             Some(supervisor_session_updates),
             ssh_host_key,
+            // Only a backend that opts in changes how its foreground create keeps output
+            // and ends stdin; every other backend keeps its retained-session behaviour.
+            backend_setup::marks_foreground_create(backend_setup, await_main_process_attachment),
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.access.start"))
         .await?;

@@ -18,6 +18,10 @@ impl BackendSetup for MxcBackendSetup {
         openshell_mxc_boundary::BACKEND_NAME
     }
 
+    fn foreground_create_attachment(&self) -> bool {
+        true
+    }
+
     fn decode(
         &self,
         payload: &[u8],

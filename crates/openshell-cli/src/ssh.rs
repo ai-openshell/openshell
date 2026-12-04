@@ -3,6 +3,8 @@
 
 //! SSH connection and proxy utilities.
 
+#[cfg(any(windows, test))]
+mod russh_attach;
 mod upload;
 
 use crate::color::Colorize;
@@ -14,8 +16,9 @@ use miette::{IntoDiagnostic, Report, Result, WrapErr};
 use nix::sys::signal::Signal;
 use openshell_core::driver_mounts;
 use openshell_core::forward::{
-    ForwardSpec, build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args,
-    shell_escape, validate_ssh_session_response, write_forward_pid,
+    ForwardSpec, build_proxy_command, format_gateway_url, proxy_command_escape,
+    resolve_ssh_gateway, sandbox_ssh_args, shell_escape, validate_ssh_session_response,
+    write_forward_pid,
 };
 use openshell_core::proto::{
     CreateSshSessionRequest, GetSandboxRequest, SandboxPhase, SshRelayTarget, TcpForwardFrame,
@@ -293,7 +296,20 @@ fn main_attach_command(session: &SshSessionConfig) -> Command {
     command
 }
 
-async fn run_main_attach(session: &SshSessionConfig, replace_process: bool) -> Result<i32> {
+async fn run_main_attach(
+    session: &SshSessionConfig,
+    replace_process: bool,
+    tls: &TlsOptions,
+    workspace: &str,
+) -> Result<i32> {
+    // Foreground create attaches here. Windows `ssh.exe` hangs on piped output in a
+    // non-interactive session, so a non-terminal attach does not use it.
+    #[cfg(windows)]
+    if russh_attach::use_in_process_attach(session.main_terminal) {
+        return russh_attach::run(session, workspace, tls).await;
+    }
+    #[cfg(not(windows))]
+    let _ = (tls, workspace);
     let command = main_attach_command(session);
     exec_or_wait(command, replace_process).await
 }
@@ -397,9 +413,19 @@ async fn terminate_and_reap_child(child: &mut Child, signal: Signal) -> Result<i
 async fn run_main_attach_supervised(
     session: &SshSessionConfig,
     cancellation: &mut ConnectCancellation,
+    tls: &TlsOptions,
+    workspace: &str,
 ) -> Result<i32> {
     #[cfg(not(unix))]
     let _ = cancellation;
+
+    // Same in-process attach as `run_main_attach` (see russh_attach.rs).
+    #[cfg(windows)]
+    if russh_attach::use_in_process_attach(session.main_terminal) {
+        return russh_attach::run(session, workspace, tls).await;
+    }
+    #[cfg(not(windows))]
+    let _ = (tls, workspace);
 
     let mut command = TokioCommand::from(main_attach_command(session));
     command.kill_on_drop(true);
@@ -589,7 +615,8 @@ async fn sandbox_connect_supervised(
         };
 
         let attach_started = Instant::now();
-        let exit_code = run_main_attach_supervised(&session, &mut cancellation).await?;
+        let exit_code =
+            run_main_attach_supervised(&session, &mut cancellation, tls, workspace).await?;
         let attached_for = attach_started.elapsed();
         let recovery_active = recovery_deadline.is_some();
         let main_has_terminal_result = if exit_code == SSH_TRANSPORT_FAILURE_EXIT_CODE {
@@ -666,7 +693,7 @@ async fn sandbox_connect_with_mode(
     )
     .await?;
 
-    run_main_attach(&session, replace_process).await
+    run_main_attach(&session, replace_process, tls, workspace).await
 }
 
 /// Connect to a sandbox via SSH.
@@ -2126,13 +2153,13 @@ fn host_alias(name: &str, workspace: &str) -> String {
 
 fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> String {
     let exe = std::env::current_exe().expect("failed to resolve OpenShell executable");
-    let exe = shell_escape(&exe.to_string_lossy());
+    let exe = proxy_command_escape(&exe.to_string_lossy());
 
     let proxy_cmd = format!(
         "{exe} ssh-proxy --gateway-name {} --name {} --workspace {}",
-        shell_escape(gateway),
-        shell_escape(name),
-        shell_escape(workspace),
+        proxy_command_escape(gateway),
+        proxy_command_escape(name),
+        proxy_command_escape(workspace),
     );
     let host_alias = host_alias(name, workspace);
     format!(
@@ -2329,6 +2356,14 @@ pub fn print_ssh_config(gateway: &str, name: &str, workspace: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ssh_commands_run_the_ssh_found_on_path_on_every_platform() {
+        // The Windows inbox client is not substituted for the user's `ssh`: it hangs when a
+        // script captures its output through pipes from a service or SSH login session.
+        let command = ssh_base_command("openshell ssh-proxy");
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("ssh"));
+    }
 
     #[test]
     fn ssh_verbosity_reaches_nested_proxy_commands_and_respects_override() {
@@ -2790,9 +2825,17 @@ mod tests {
             config.contains("Host openshell-demo.beta"),
             "host alias should be workspace-qualified: {config}"
         );
+        // The ProxyCommand arguments are quoted for the host platform (a POSIX shell, or the
+        // Windows command-line parser), so build the expectation the same way production does.
+        let expected = format!(
+            "--gateway-name {} --name {} --workspace {}",
+            proxy_command_escape("my-gw"),
+            proxy_command_escape("demo"),
+            proxy_command_escape("beta"),
+        );
         assert!(
-            config.contains("--workspace beta"),
-            "ProxyCommand should include --workspace: {config}"
+            config.contains(&expected),
+            "ProxyCommand should carry the escaped gateway, name and workspace ({expected}): {config}"
         );
     }
 

@@ -31,6 +31,15 @@ pub fn platform_setup() -> &'static dyn BackendSetup {
     }
 }
 
+/// Whether the main process of this run is a foreground create that the backend keeps output
+/// and stdin handling for. Both the client's request and the backend's opt-in are required.
+pub fn marks_foreground_create(
+    setup: &dyn BackendSetup,
+    await_main_process_attachment: bool,
+) -> bool {
+    await_main_process_attachment && setup.foreground_create_attachment()
+}
+
 /// Coordinates decoded by the selected trusted backend. Shared startup checks
 /// these against admission before credentials or discovery reach that backend.
 pub struct LaunchIdentity {
@@ -64,6 +73,14 @@ pub struct BuiltBackend {
 pub trait BackendSetup: Sync {
     /// Name chosen by trusted composition and checked against admission before decoding.
     fn backend_name(&self) -> &str;
+
+    /// Whether a foreground create's main process keeps its output for the one client
+    /// that attaches after it starts, and ends the process's stdin when that client's
+    /// input ends. Off unless the backend turns it on, so other backends keep the
+    /// retained-session behaviour they had.
+    fn foreground_create_attachment(&self) -> bool {
+        false
+    }
 
     /// Decode native launch data without starting workload code. The returned
     /// identity must describe the same resource retained by the prepared backend.

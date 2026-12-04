@@ -906,7 +906,7 @@ pub fn format_gateway_url(scheme: &str, host: &str, port: u16) -> String {
     format!("{scheme}://{}:{port}", bracket_ipv6_host(host))
 }
 
-/// Shell-escape a value for use inside a `ProxyCommand` string.
+/// POSIX shell-escape a value for use in command strings.
 pub fn shell_escape(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
@@ -923,11 +923,60 @@ pub fn shell_escape(value: &str) -> String {
     format!("'{escaped}'")
 }
 
+/// Quote one argument for the Windows command-line parser used by
+/// `CreateProcessW`-launched programs.
+///
+/// OpenSSH executes `ProxyCommand` directly on Windows instead of passing it
+/// through `/bin/sh`. Always quoting each argument keeps executable paths with
+/// spaces intact. Backslashes immediately before a quote or the closing quote
+/// are doubled according to the Windows C runtime argument parsing rules.
+#[cfg(any(windows, test))]
+fn windows_command_line_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    let mut backslashes = 0;
+    for character in value.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let count = if character == '"' {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        escaped.extend(std::iter::repeat_n('\\', count));
+        backslashes = 0;
+        escaped.push(character);
+    }
+    escaped.extend(std::iter::repeat_n('\\', backslashes * 2));
+    escaped.push('"');
+    escaped
+}
+
+/// Escape one argument for the command-launch behavior OpenSSH uses for
+/// `ProxyCommand` on the current host platform.
+///
+/// OpenSSH expands `%` tokens (`%h`, `%p`, `%r`, ...) in `ProxyCommand` before it
+/// launches anything, on every platform and with every launcher, so a literal
+/// percent sign is written as `%%` first and the launcher quoting is applied after.
+pub fn proxy_command_escape(value: &str) -> String {
+    let value = value.replace('%', "%%");
+    #[cfg(not(windows))]
+    {
+        shell_escape(&value)
+    }
+    #[cfg(windows)]
+    {
+        windows_command_line_escape(&value)
+    }
+}
+
 /// Build the SSH `ProxyCommand` string used to tunnel to a sandbox.
 ///
-/// Every interpolated argument is shell-escaped so that server-supplied values
-/// (gateway URL, sandbox name, workspace, token, gateway name) cannot inject shell
-/// metacharacters into the command that OpenSSH executes via `/bin/sh -c`.
+/// On Unix, every interpolated argument is shell-escaped for the `/bin/sh -c`
+/// invocation used by OpenSSH. On Windows, every argument is quoted for the
+/// command line that OpenSSH launches through `CreateProcessW`.
 pub fn build_proxy_command(
     exe: &str,
     gateway_url: &str,
@@ -938,12 +987,12 @@ pub fn build_proxy_command(
 ) -> String {
     format!(
         "{} ssh-proxy --gateway {} --sandbox {} --workspace {} --token {} --gateway-name {}",
-        shell_escape(exe),
-        shell_escape(gateway_url),
-        shell_escape(sandbox_name),
-        shell_escape(workspace),
-        shell_escape(token),
-        shell_escape(gateway_name),
+        proxy_command_escape(exe),
+        proxy_command_escape(gateway_url),
+        proxy_command_escape(sandbox_name),
+        proxy_command_escape(workspace),
+        proxy_command_escape(token),
+        proxy_command_escape(gateway_name),
     )
 }
 
@@ -1346,6 +1395,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn build_proxy_command_escapes_shell_metacharacters() {
         // Attacker-controlled values in every escapable position.
@@ -1369,6 +1419,7 @@ mod tests {
         assert!(!outside_single_quotes(&cmd).contains('\n'));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn build_proxy_command_empty_values_quote_rather_than_vanish() {
         // An empty value must become `''` rather than disappearing — otherwise
@@ -1378,6 +1429,7 @@ mod tests {
         assert!(cmd.contains("--workspace ''"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn build_proxy_command_safe_values_pass_through_unquoted() {
         let cmd = build_proxy_command(
@@ -1411,8 +1463,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_command_line_escape_round_trips_through_crt_parsing() {
+        assert_eq!(windows_command_line_escape(""), r#""""#);
+        assert_eq!(
+            windows_command_line_escape(r"C:\Program Files\openshell.exe"),
+            r#""C:\Program Files\openshell.exe""#
+        );
+        assert_eq!(windows_command_line_escape(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(windows_command_line_escape(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(windows_command_line_escape(r"dir\"), r#""dir\\""#);
+        assert_eq!(windows_command_line_escape(r"a\b"), r#""a\b""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_proxy_command_quotes_every_windows_argument() {
+        let cmd = build_proxy_command(
+            r"C:\Program Files\openshell.exe",
+            "gw",
+            "",
+            "ws & calc",
+            "tok",
+            "name",
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\openshell.exe" ssh-proxy --gateway "gw" --sandbox "" --workspace "ws & calc" --token "tok" --gateway-name "name""#
+        );
+    }
+
+    /// What OpenSSH does to a `ProxyCommand` before launching it: `%%` becomes `%`
+    /// and any other `%x` is a token that would be replaced (here: reported).
+    fn expand_openssh_percent_tokens(command: &str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut chars = command.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some(token) => return Err(format!("%{token} would be expanded by OpenSSH")),
+                None => return Err("dangling % in ProxyCommand".to_string()),
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn proxy_command_escape_writes_literal_percent_signs_as_double_percent() {
+        for value in ["%path", "a%pb", "100%", "%%p", "%h%p%r", "plain"] {
+            let escaped = proxy_command_escape(value);
+            let expanded = expand_openssh_percent_tokens(&escaped)
+                .unwrap_or_else(|error| panic!("{value:?} escaped to {escaped:?}: {error}"));
+            // After OpenSSH's expansion only the launcher quoting is left, and it
+            // quotes the original value, so the launched program sees `value`.
+            #[cfg(not(windows))]
+            assert_eq!(expanded, shell_escape(value), "value {value:?}");
+            #[cfg(windows)]
+            assert_eq!(
+                expanded,
+                windows_command_line_escape(value),
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_proxy_command_cannot_trigger_openssh_tokens_from_an_install_path() {
+        let cmd = build_proxy_command(
+            r"C:\Tools %path %h %p\openshell.exe",
+            "http://gw:1234",
+            "box",
+            "default",
+            "tok",
+            "name",
+        );
+        let expanded = expand_openssh_percent_tokens(&cmd).unwrap();
+        assert!(
+            expanded.contains(r"%path %h %p"),
+            "the path reaches the launcher unchanged: {expanded}"
+        );
+    }
+
     /// Helper: return the concatenation of characters that appear outside
     /// POSIX single-quoted runs. Used by the metacharacter assertions above.
+    #[cfg(not(windows))]
     fn outside_single_quotes(s: &str) -> String {
         let mut out = String::new();
         let mut inside = false;
@@ -1872,6 +2010,53 @@ mod tests {
             80,
             None,
             Some("sbx-2"),
+            None
+        ));
+    }
+
+    #[test]
+    fn args_match_ssh_forward_with_a_percent_sign_in_the_install_path() {
+        // The ProxyCommand writes a literal `%` as `%%`, so the running ssh's command line
+        // carries `%%` in the executable path. Sandbox and workspace names are DNS labels
+        // and never contain `%`, so only the path is affected, and it is not compared.
+        let proxy = build_proxy_command(
+            "/opt/100%/openshell",
+            "https://127.0.0.1:9443",
+            "sbx-1",
+            "team-a",
+            "tok_123",
+            "local",
+        );
+        assert!(
+            proxy.contains("100%%"),
+            "the percent sign is doubled: {proxy}"
+        );
+        let mut argv = vec!["ssh".to_string(), "-N".to_string(), "-o".to_string()];
+        argv.extend(expand_proxy_command_arg(&format!("ProxyCommand={proxy}")));
+        argv.extend(
+            [
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-L",
+                "127.0.0.1:80:127.0.0.1:80",
+                "sandbox",
+            ]
+            .map(String::from),
+        );
+        let tokens: Vec<&str> = argv.iter().map(String::as_str).collect();
+
+        assert!(args_match_ssh_forward(
+            &tokens,
+            80,
+            Some("team-a"),
+            Some("sbx-1"),
+            None
+        ));
+        assert!(!args_match_ssh_forward(
+            &tokens,
+            80,
+            Some("team-b"),
+            Some("sbx-1"),
             None
         ));
     }
