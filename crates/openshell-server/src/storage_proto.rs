@@ -254,7 +254,7 @@ mod tests {
     // Supervisor installation acknowledgement adds one session-protocol
     // message without changing durable schemas or discovery response fields.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "aed3d40bfff8721632e47ef4e918dfe375bec26b69d36873eb5a109c20b7cd6b";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
