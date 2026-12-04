@@ -476,6 +476,25 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption upgrade
 ```
 
+### Destructive suites (`tests/suites/destructive/`)
+
+A destructive test changes the gateway for every sandbox: it sets global
+settings, scales or restarts the gateway or supervisors, upgrades the Helm
+release, or reconfigures SPIRE. If the runner applies the change between test
+phases instead, the test is a continuity scenario.
+
+Each test calls `testkit::require_disposable_gateway()` first. It fails unless
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, which every tmachine environment sets, so
+a destructive test never runs against a shared gateway. Restore anything the
+test changes, even when it fails, with `cx.on_cleanup`. Each package gets its
+own CI row with `"test_threads":1`, so its tests never overlap:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-ha \
+  --family destructive --package kubernetes-ha --test-threads 1
+```
+
 ### E2E Python image (`e2e/workload/`)
 
 `mise run e2e:python-image:build` builds `openshell/e2e-python:dev` from
@@ -503,6 +522,7 @@ against published core gateways.
 | A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
 | Driver-specific behavior | `tests/suites/drivers/<driver>`; use the Podman suite as a model. |
 | State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
+| To change the gateway for every sandbox: global settings, scaling, restarts, upgrades | [Destructive suites](#destructive-suites-testssuitesdestructive) |
 
 If your test needs an environment or suite that doesn't exist yet, ask a
 maintainer where to add it.

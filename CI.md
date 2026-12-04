@@ -249,6 +249,11 @@ packages and runtime images itself, with the `prepare-upgrade-source` action and
 that `select` resolves once, so a failed download affects only that row. Callers run
 the row with `upgrade-source`. Release Dev and Pre-release run them.
 
+The destructive suites (`tests/suites/destructive`) change the gateway for every
+sandbox, so each package has its own row with `"test_threads":1` and its own
+tmachine guest. They run under `test:e2e`. See
+[TESTING.md](TESTING.md#destructive-suites-testssuitesdestructive).
+
 The GitHub ruleset should require the `OpenShell / ...` statuses published by
 `Required CI Gates` plus the direct `OpenShell / Trivy Changes` result, not the
 push-triggered workflow jobs themselves.
