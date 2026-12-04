@@ -467,7 +467,8 @@ Unused workers stop polling after five seconds and restart on demand. Initial
 hydration survives an individual caller's timeout, avoiding repeated cold scans.
 Requests wait at most ten seconds for a fresh frame and return `UNAVAILABLE`
 until one is ready; a frame older than one refresh interval is not served.
-Snapshots remain bounded to 1,000 installations, 4,096 routes, and 4 MiB.
+Installation payloads per workspace and combined snapshots remain bounded to
+4 MiB each, without a fixed installation or route count ceiling.
 At most 16 unary requests run concurrently, with four per principal and eight
 per explicitly selected workspace. Overflow returns `RESOURCE_EXHAUSTED`;
 storage failure, concurrent configuration invalidation, or index readiness
@@ -559,11 +560,11 @@ admission budgets remain independent.
 All-workspaces collection includes future active workspaces and omits terminating
 ones, without a fixed workspace-count ceiling. Active workspace metadata is
 bounded to 4 MiB within the collection deadline. Selected-workspace collection
-does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+does not scan unrelated workspaces. Combined snapshots retain the 4-MiB output bound
 and ten-second deadline covering setup, collection, and final reauthorization.
 Caller/global capacity is reserved before workspace lookups. Watches retain
 caller capacity, with tenant-local permits only for single-workspace requests.
-Each refresh has the same ten-second deadline. Each workspace scan retains its existing
-1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
+Each refresh has the same ten-second deadline. Each workspace scan retains its
+4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.

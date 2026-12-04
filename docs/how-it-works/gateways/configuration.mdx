@@ -2618,8 +2618,9 @@ serving deadline. Consumers choose cache retention during API errors; an error
 does not mean the workspace has no routes. Watches end after one minute; reconnect and
 relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
 
-Discovery limits apply per gateway process: 1,000 installation records, 4,096
-routes, and 4 MiB per snapshot, with a ten-second request deadline. Up to four
+Discovery limits apply per gateway process: 4 MiB of installation payloads per
+workspace and 4 MiB per combined snapshot, with a ten-second request deadline.
+Installation and route counts have no fixed ceiling within these size bounds. Up to four
 background index refreshes and 16 unary requests run concurrently. Requests wait
 for a fresh index frame within that deadline; unary requests are limited
 to four per principal and eight per workspace. Watches are limited to 32 total,

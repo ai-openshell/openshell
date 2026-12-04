@@ -143,9 +143,7 @@ impl Index {
             .values()
             .filter(|r| r.object_type == OBJECT_TYPE && r.workspace == workspace)
             .collect();
-        if records.len() > MAX_RECORDS
-            || records.iter().map(|r| r.payload.len()).sum::<usize>() > MAX_BYTES
-        {
+        if records.iter().map(|r| r.payload.len()).sum::<usize>() > MAX_BYTES {
             return Err(Status::resource_exhausted(
                 "service discovery collection limit exceeded",
             ));
@@ -167,16 +165,6 @@ impl Index {
         #[cfg(test)]
         {
             self.refreshes += 1;
-        }
-        let count = state
-            .store
-            .count_in_workspace(OBJECT_TYPE, workspace)
-            .await
-            .map_err(|_| Status::unavailable("service installation storage unavailable"))?;
-        if count > u64::try_from(MAX_RECORDS).expect("bounded record limit") {
-            return Err(Status::resource_exhausted(
-                "service discovery collection limit exceeded",
-            ));
         }
         let changes = self
             .view
@@ -275,11 +263,6 @@ impl Index {
                 &sandbox,
                 current,
             )?);
-            if routes.len() > MAX_ROUTES {
-                return Err(Status::resource_exhausted(
-                    "too many discovered service routes",
-                ));
-            }
         }
         finish_snapshot(routes)
     }

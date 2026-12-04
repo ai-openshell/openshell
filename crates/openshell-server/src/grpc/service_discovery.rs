@@ -30,8 +30,6 @@ use crate::auth::workspace_authz::{
 };
 use crate::persistence::{ObjectCursor, current_time_ms};
 
-const MAX_RECORDS: usize = 1000;
-const MAX_ROUTES: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const WATCH_LIFETIME: Duration = Duration::from_mins(1);
@@ -440,7 +438,7 @@ async fn selected_snapshot(
             .buffered(MAX_COLLECTIONS);
         while let Some(part) = parts.try_next().await? {
             bytes = bytes.saturating_add(part.encoded_len());
-            if bytes > MAX_BYTES - 128 || result.routes.len() + part.routes.len() > MAX_ROUTES {
+            if bytes > MAX_BYTES - 128 {
                 return Err(Status::resource_exhausted(
                     "combined discovery limit exceeded",
                 ));
@@ -678,11 +676,6 @@ fn materialize_routes(
                 .map_err(|_| Status::internal("invalid discovery freshness deadline"))?,
             ),
         });
-        if routes.len() > MAX_ROUTES {
-            return Err(Status::resource_exhausted(
-                "too many discovered service routes",
-            ));
-        }
     }
     Ok(routes)
 }
@@ -698,11 +691,6 @@ fn route_is_live(route: &DiscoveredServiceRoute) -> bool {
 fn finish_snapshot(
     mut routes: Vec<DiscoveredServiceRoute>,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    if routes.len() > MAX_ROUTES {
-        return Err(Status::resource_exhausted(
-            "too many discovered service routes",
-        ));
-    }
     routes.retain(route_is_live);
     routes.sort_by(|a, b| {
         (&a.workspace, &a.sandbox, &a.name).cmp(&(&b.workspace, &b.sandbox, &b.name))
@@ -1374,20 +1362,19 @@ mod tests {
     }
 
     #[test]
-    fn route_and_wire_size_limits_reject_partial_views() {
+    fn snapshots_allow_large_route_counts_within_the_wire_size_bound() {
+        let routes = 6000;
         assert_eq!(
-            finish_snapshot(vec![discovered(); MAX_ROUTES])
+            finish_snapshot(vec![discovered(); routes])
                 .unwrap()
                 .routes
                 .len(),
-            MAX_ROUTES
+            routes
         );
-        assert_eq!(
-            finish_snapshot(vec![discovered(); MAX_ROUTES + 1])
-                .unwrap_err()
-                .code(),
-            tonic::Code::ResourceExhausted
-        );
+    }
+
+    #[test]
+    fn wire_size_limit_rejects_partial_views() {
         let mut route = discovered();
         route.hostname = "a".repeat(MAX_BYTES);
         assert_eq!(
@@ -1755,10 +1742,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_count_limit_is_enforced_before_decoding() {
-        let (state, _, _) = installed_fixture().await;
-        for n in 0..=MAX_RECORDS {
+    async fn installation_count_is_bounded_by_payload_size_not_a_fixed_count() {
+        let (state, owner, report) = installed_fixture().await;
+        accept(&state, &owner, &report).await.unwrap();
+        let record = state
+            .store
+            .get(OBJECT_TYPE, "service-installation:sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut installation: Installation = serde_json::from_slice(&record.payload).unwrap();
+        for n in 0..1500 {
             let id = format!("record-{n}");
+            // Retained records without a current sandbox are not published.
+            installation.sandbox_id = id.clone();
+            let payload = serde_json::to_vec(&installation).unwrap();
             state
                 .store
                 .put_if(
@@ -1766,17 +1764,16 @@ mod tests {
                     &id,
                     &id,
                     "default",
-                    b"{}",
+                    &payload,
                     None,
                     crate::persistence::WriteCondition::MustCreate,
                 )
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            snapshot(&state, "default").await.unwrap_err().code(),
-            tonic::Code::ResourceExhausted
-        );
+        let routes = snapshot(&state, "default").await.unwrap().routes;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].name, report.routes[0].name);
     }
 
     #[tokio::test]
