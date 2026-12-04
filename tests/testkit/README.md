@@ -313,8 +313,9 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, features or drivers test can't pass in one CI environment,
-keep it in the row and skip it there instead of using `#[ignore]` everywhere:
+When a conformance, continuity, features or drivers test can't pass in one CI
+environment, keep it in the row and skip it there instead of using `#[ignore]`
+everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
@@ -332,14 +333,16 @@ entries separated by commas or whitespace:
 export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
-`<test>` is the crate name (`conformance` for conformance, the `[[test]]` target
+`<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target
 name for features and drivers, with `_` for `-`), then `::` and the name listed
 by nextest. Features and drivers integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.
 
-`cargo test` and nextest treat unsupported tests as ignored. Testkit's `list`
-marks them `[unsupported: <issue>]`, and its `run` prints the entries and
-includes them in its summary and JUnit report.
+`cargo test` and nextest treat unsupported tests as ignored, except in the
+continuity crate, which libtest runs: there an unsupported test passes without
+running and prints its issue. Testkit's `list` marks them
+`[unsupported: <issue>]`, and its `run` prints the entries and includes them in
+its summary and JUnit report.
 
 A program applies only the entries for crates it links, so one value can serve
 several programs. Branch Checks rejects unknown crates. A bad entry for a

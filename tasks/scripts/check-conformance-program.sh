@@ -20,7 +20,8 @@ trap 'rm -rf "${work}"' EXIT
 # Cargo metadata includes auto-discovered integration targets, but not their
 # harness settings. Check the manifest for the explicit opt-out.
 # The conformance binary registers tests from its library, not its own crate.
-printf '%s\n' conformance > "${work}/crates"
+# Libtest runs the continuity crate's tests.
+printf '%s\n' conformance continuity > "${work}/crates"
 for manifest in "${manifests[@]}"; do
     # shellcheck disable=SC2016 # $manifest inside the yq expression is a yq variable.
     cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest}" \

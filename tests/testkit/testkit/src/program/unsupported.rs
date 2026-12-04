@@ -93,6 +93,19 @@ impl Unsupported {
     }
 }
 
+/// The issue [`ENV`] lists for the test `name` in `module_path`, for a test
+/// that libtest runs instead of a program, such as a continuity scenario.
+/// Libtest can't ignore a test at run time, so the caller skips it. Panics on
+/// a bad value, which fails the test.
+pub fn libtest_issue(module_path: &str, name: &str) -> Option<String> {
+    let unsupported =
+        Unsupported::from_env(&crate::registry::TESTS).unwrap_or_else(|error| panic!("{error}"));
+    unsupported
+        .0
+        .get(&format!("{module_path}::{name}"))
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::Unsupported;

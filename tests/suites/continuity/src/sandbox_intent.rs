@@ -104,7 +104,15 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         stopped.name()
     );
 
-    if cx.compute_driver().await? == "vm" {
+    // The VM driver reports its driver name as `openshell-driver-vm`, so
+    // `compute_driver` doesn't recognize it.
+    let vm = cx
+        .gateway_info()
+        .await?
+        .compute_drivers
+        .iter()
+        .any(|driver| driver.name == "vm");
+    if vm {
         let state = vm_support::StateDir::from_env()?;
         let expiry = vm_support::token_expiry(&state.sandbox_token(running.name())?)?;
         let now = SystemTime::now()
