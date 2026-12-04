@@ -25,7 +25,6 @@
         k3s_namespace: "{{ item }}"
       loop: [openbao, openshell]
 
-    # The setup layer rendered the chart with the same values to pull its image.
     - name: Install OpenBao
       ansible.builtin.command:
         argv:
@@ -35,9 +34,7 @@
           - /var/lib/openshell/k3s/openbao.tgz
           - --namespace=openbao
           - --values=/var/lib/openshell/k3s/openbao-values.yaml
-          - --set=server.dev.enabled=true
           - --set=server.dev.devRootToken={{ openbao_token }}
-          - --set=injector.enabled=false
           - --wait
           - --timeout=5m
       environment:

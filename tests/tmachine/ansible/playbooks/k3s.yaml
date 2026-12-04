@@ -102,7 +102,6 @@
         - name: postgres.yaml
           src: "{{ postgres_fixture }}"
 
-    # The installer (k3s-openbao.yaml) sets the same values.
     - name: Render the OpenBao fixture
       ansible.builtin.command:
         argv:
@@ -111,8 +110,6 @@
           - openbao
           - /var/lib/openshell/k3s/openbao.tgz
           - --values=/var/lib/openshell/k3s/openbao-values.yaml
-          - --set=server.dev.enabled=true
-          - --set=injector.enabled=false
       register: k3s_openbao_render
       changed_when: false
 
