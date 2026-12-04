@@ -55,14 +55,32 @@ fn default_max_lease_secs() -> u64 {
 }
 
 impl ProxyConfig {
+    pub fn subscriptions(&self) -> Vec<Self> {
+        if self.workspaces.is_empty() {
+            return vec![self.clone()];
+        }
+        self.workspaces
+            .iter()
+            .map(|workspace| Self {
+                workspace: workspace.clone(),
+                workspaces: Vec::new(),
+                ..self.clone()
+            })
+            .collect()
+    }
+
+    pub fn scope_key(&self) -> &str {
+        if self.all_workspaces {
+            "*"
+        } else {
+            &self.workspace
+        }
+    }
+
     pub fn selection(&self) -> openshell_core::proto::WorkspaceSelector {
-        use openshell_core::proto::{
-            all_workspaces_selector, workspace_selector, workspaces_selector,
-        };
+        use openshell_core::proto::{all_workspaces_selector, workspace_selector};
         if self.all_workspaces {
             all_workspaces_selector()
-        } else if !self.workspaces.is_empty() {
-            workspaces_selector(self.workspaces.clone())
         } else {
             workspace_selector(&self.workspace)
         }
@@ -103,6 +121,16 @@ impl ProxyConfig {
         {
             return Err("select a workspace, workspaces, or all_workspaces".to_string());
         }
+        if self.workspaces.len() > 64
+            || self
+                .workspaces
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.workspaces.len()
+        {
+            return Err("workspaces must contain at most 64 distinct names".to_string());
+        }
         if gateway.scheme() != "https" {
             let loopback = gateway.host_str().is_some_and(|host| {
                 host == "localhost"
@@ -140,5 +168,34 @@ impl ProxyConfig {
             return Err("limits must be positive".to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_configuration_builds_named_or_platform_subscriptions() {
+        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["team-a","team-b"]}"#).unwrap();
+        let scopes = cfg.subscriptions();
+        assert_eq!(scopes.len(), 2);
+        for (scope, workspace) in scopes.iter().zip(["team-a", "team-b"]) {
+            assert_eq!(
+                scope.selection(),
+                openshell_core::proto::workspace_selector(workspace)
+            );
+            assert!(scope.workspaces.is_empty());
+        }
+        let all = ProxyConfig::parse_and_validate(
+            br#"{"gateway_endpoint":"https://gateway.example.com","all_workspaces":true}"#,
+        )
+        .unwrap();
+        assert_eq!(all.subscriptions().len(), 1);
+        assert_eq!(
+            all.selection(),
+            openshell_core::proto::all_workspaces_selector()
+        );
+        assert!(ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["team-a","team-a"]}"#).is_err());
     }
 }
