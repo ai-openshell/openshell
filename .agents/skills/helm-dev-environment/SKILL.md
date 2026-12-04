@@ -53,6 +53,9 @@ Override with env vars before running `helm:k3s:create`:
 - `HELM_K3S_LB_HOST_PORT` (default: `8080`)
 - `HELM_K3S_PRELOAD_SANDBOX_IMAGE` (default:
   `nvcr.io/nvidia/base/ubuntu:24.04`; set to an empty value to skip)
+- `HELM_K3S_NODE_IMAGE` selects the k3s image for a newly created cluster. It does
+  not replace an existing cluster. For Kubernetes image volumes, use a k3s image
+  based on Kubernetes 1.36 or later, for example `rancher/k3s:v1.36.6-k3s1`.
 - `HELM_K3S_COLLECTOR_IMAGE` (default:
   `mcr.microsoft.com/dotnet/aspire-dashboard:latest`)
 - `HELM_K3S_COLLECTOR_HEALTH_TIMEOUT` (default: `120` seconds)
@@ -507,6 +510,22 @@ credential-publication repair and deletion. Follow
 `OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` opts in only its fresh gateway and refuses
 an existing endpoint. On Docker Desktop without host networking, select the
 documented bridge override rather than changing engine settings.
+
+For Kubernetes OCI image mounts, run
+`mise run e2e:kubernetes:image-mounts`. The task applies
+`deploy/helm/openshell/ci/values-image-mounts-e2e.yaml`, disables caller driver
+configuration, and approves the pinned Alpine 3.22 fixture plus one isolated
+`registry.k8s.io/pause` digest used to verify missing-image pull failures. The
+suite reads the rendered gateway TOML from the deployed ConfigMap before it
+creates sandboxes, then checks the advertised capability, CLI, Rust SDK, saved
+templates, admission boundaries, stop/start and primary-image replacement, and
+the mounted filesystem's read-only behavior. Without an existing kube context,
+the task creates a fresh ephemeral cluster for each Agent Sandbox API version.
+For an existing cluster, run
+`AGENT_SANDBOX_VERSION=v1.0.3 mise run e2e:kubernetes:image-mounts:single` or
+`AGENT_SANDBOX_VERSION=v0.4.6 mise run e2e:kubernetes:image-mounts:single` in
+separate clusters. Kubernetes 1.36 or later is required for stable, enabled-by-
+default image volumes; CI pins the tested Kind node image to Kubernetes 1.37.0.
 
 Image updates default to disabled outside test fixtures. The e2e wrapper opts
 in only for a fresh gateway fixture that it owns; set

@@ -10,6 +10,7 @@ import "google/protobuf/timestamp.proto";
 import "extension.proto";
 import "options.proto";
 import "sandbox.proto";
+import "datamodel.proto";
 
 // Gateway/compute-driver extension contract.
 //
@@ -378,6 +379,9 @@ message DriverSandboxTemplate {
   // map this portable intent to their compute platform; when unset, the
   // driver's configured default applies.
   optional bool user_namespaces = 13;
+  // Read-only digest-pinned OCI image content attached for the sandbox
+  // lifetime. The effective filesystem policy must already allow access.
+  repeated openshell.datamodel.v1.ImageMount image_mounts = 14;
 }
 
 // Typed compute-resource requirements.

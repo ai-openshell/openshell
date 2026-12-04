@@ -587,6 +587,17 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
     );
     let admission = openshell_core::resource_admission::DriverAdmissionConfig {
         allow_driver_config: true,
+        resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+            image_mounts: vec![
+                openshell_core::resource_admission::ImageMountAdmissionRule {
+                    workspace: "team-a".into(),
+                    registry: "registry.example.com".into(),
+                    repository: "team/harness".into(),
+                    digest: None,
+                },
+            ],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let inputs = ConfigureInputs {
@@ -628,6 +639,8 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
     let sent: openshell_core::resource_admission::DriverAdmissionConfig =
         serde_json::from_str(&request.resource_admission_policy_json).unwrap();
     assert!(sent.allow_driver_config);
+    assert_eq!(sent, admission);
+    assert!(admission.acknowledgement().starts_with("v2:"));
     assert_eq!(
         telemetry.collector.unwrap().ca_file,
         ca.display().to_string()

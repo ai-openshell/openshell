@@ -678,7 +678,9 @@ WHERE objects.object_type = $1 AND objects.name IS NULL AND objects.workspace = 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openshell_core::proto::{ObjectMeta, SandboxSpec, SandboxStatus, SandboxTemplate};
+    use openshell_core::proto::{
+        ImageMount, ObjectMeta, SandboxSpec, SandboxStatus, SandboxTemplate,
+    };
 
     fn sandbox() -> Sandbox {
         Sandbox {
@@ -692,6 +694,10 @@ mod tests {
             spec: Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image: "old-image".into(),
+                    image_mounts: vec![ImageMount {
+                        image: format!("registry.example.com/team/tools@sha256:{}", "a".repeat(64)),
+                        target: "/opt/tools".into(),
+                    }],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -751,6 +757,24 @@ mod tests {
         let original = sandbox();
         let (accepted, state) = project_begin(original.clone(), None, 5, 0, &intent()).unwrap();
         assert_eq!(image(&accepted), "new-image");
+        assert_eq!(
+            accepted
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            original
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts
+        );
         assert_eq!(resource_version(&accepted), 6);
         let operation = accepted
             .status
@@ -768,6 +792,24 @@ mod tests {
         assert_eq!(state.pending, Some(intent()));
         let (completed, state) = project_complete(accepted, Some(state), &intent()).unwrap();
         assert_eq!(resource_version(&completed), 7);
+        assert_eq!(
+            completed
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            original
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts
+        );
         assert_eq!(completed.status, original.status);
         assert_eq!(state.revision, 1);
         assert!(state.pending.is_none());
@@ -1030,6 +1072,89 @@ mod tests {
             .unwrap()
             .unwrap();
         (store, stored)
+    }
+
+    #[tokio::test]
+    async fn sqlite_image_update_preserves_image_mounts_through_acceptance_and_completion() {
+        let (store, original) = fixture().await;
+        let mounts = original
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .as_ref()
+            .unwrap()
+            .image_mounts
+            .clone();
+        let accepted = store
+            .begin_sandbox_image_update("sandbox-id", resource_version(&original), 0, &intent())
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            mounts
+        );
+        let completed = store
+            .complete_sandbox_image_update("sandbox-id", &intent())
+            .await
+            .unwrap();
+        assert_eq!(
+            completed
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            mounts
+        );
+        let rollback = StoredSandboxImageUpdate {
+            operation_id: "rollback-operation".into(),
+            previous_image: "new-image".into(),
+            image: "old-image".into(),
+            revision: 2,
+            ..Default::default()
+        };
+        let accepted_rollback = store
+            .begin_sandbox_image_update("sandbox-id", resource_version(&completed), 1, &rollback)
+            .await
+            .unwrap();
+        assert_eq!(image(&accepted_rollback), "old-image");
+        assert_eq!(
+            accepted_rollback
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            mounts
+        );
+        let rolled_back = store
+            .complete_sandbox_image_update("sandbox-id", &rollback)
+            .await
+            .unwrap();
+        assert_eq!(image(&rolled_back), "old-image");
+        assert_eq!(
+            rolled_back
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .as_ref()
+                .unwrap()
+                .image_mounts,
+            mounts
+        );
     }
 
     async fn assert_atomic_sandbox_deletion(store: &Store) {

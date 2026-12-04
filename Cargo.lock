@@ -4863,6 +4863,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "rcgen",
+ "regex",
  "reqwest 0.12.28",
  "rustix 1.1.6",
  "rustls",

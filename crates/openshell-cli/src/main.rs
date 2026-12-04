@@ -1522,7 +1522,7 @@ enum SandboxCommands {
         name: Option<String>,
 
         /// Create the sandbox from a named sandbox template.
-        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from"])]
+        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from", "image_mounts"])]
         template: Option<String>,
 
         /// Sandbox source: a rootfs tar archive (`.tar`, `.tar.gz`, or `.tgz`)
@@ -1533,6 +1533,12 @@ enum SandboxCommands {
         /// reference here. A rootfs tar is staged for the VM compute driver.
         #[arg(long, value_hint = ValueHint::AnyPath)]
         from: Option<String>,
+
+        /// Attach a read-only, digest-pinned image at an absolute sandbox path.
+        /// Repeat as `image=REF,target=PATH`; commas are delimiters and cannot
+        /// appear in either value.
+        #[arg(long = "image-mount", value_name = "image=REF,target=PATH")]
+        image_mounts: Vec<String>,
 
         /// Upload local files into the sandbox before running.
         ///
@@ -2078,6 +2084,12 @@ enum SandboxTemplateCommands {
         /// When omitted, the gateway's default sandbox image is used at create time.
         #[arg(long)]
         image: Option<String>,
+
+        /// Attach a read-only, digest-pinned image at an absolute sandbox path.
+        /// Repeat as `image=REF,target=PATH`; commas are delimiters and cannot
+        /// appear in either value.
+        #[arg(long = "image-mount", value_name = "image=REF,target=PATH")]
+        image_mounts: Vec<String>,
 
         /// CPU limit for sandboxes created from this template (for example: 500m, 1, 2.5).
         #[arg(long)]
@@ -3626,6 +3638,7 @@ async fn run_async() -> Result<()> {
                     name,
                     template,
                     from,
+                    image_mounts,
                     upload,
                     no_git_ignore,
                     keep,
@@ -3688,6 +3701,7 @@ async fn run_async() -> Result<()> {
                     // Parse --label and --annotation flags into maps.
                     let labels_map = run::parse_key_value_pairs(&labels, "--label")?;
                     let annotations_map = run::parse_key_value_pairs(&annotations, "--annotation")?;
+                    let image_mounts = run::parse_image_mount_pairs(&image_mounts)?;
 
                     // Parse --env flags into a HashMap<String, String>.
                     let mut env_map = run::parse_env_pairs(&envs)?;
@@ -3728,6 +3742,7 @@ async fn run_async() -> Result<()> {
                             name: name.as_deref(),
                             template: template.as_deref(),
                             from: from.as_deref(),
+                            image_mounts: &image_mounts,
                             uploads: &upload_specs,
                             keep,
                             gpu_requirements,
@@ -4018,6 +4033,7 @@ async fn run_async() -> Result<()> {
                             SandboxTemplateCommands::Create {
                                 name,
                                 image,
+                                image_mounts,
                                 cpu,
                                 memory,
                                 gpu,
@@ -4034,12 +4050,14 @@ async fn run_async() -> Result<()> {
                                 let annotations =
                                     run::parse_key_value_pairs(&annotations, "--annotation")?;
                                 let environment = run::parse_env_pairs(&envs)?;
+                                let image_mounts = run::parse_image_mount_pairs(&image_mounts)?;
                                 let gpu_requirements: Option<GpuResourceRequirements> =
                                     gpu.map(Into::into);
                                 run::sandbox_template_create(
                                     endpoint,
                                     &name,
                                     image.as_deref(),
+                                    &image_mounts,
                                     cpu.as_deref(),
                                     memory.as_deref(),
                                     gpu_requirements,
@@ -7106,6 +7124,29 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_parses_repeated_image_mounts() {
+        let image_a = format!("registry.example.com/tools/a@sha256:{}", "a".repeat(64));
+        let image_b = format!("registry.example.com/tools/b@sha256:{}", "b".repeat(64));
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--image-mount",
+            &format!("image={image_a},target=/opt/a"),
+            "--image-mount",
+            &format!("target=/opt/b,image={image_b}"),
+        ])
+        .expect("repeated image mounts should parse");
+        match cli.command {
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { image_mounts, .. }),
+                ..
+            }) => assert_eq!(image_mounts.len(), 2),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
     fn sandbox_create_template_conflicts_with_inline_workload_flags() {
         for (label, extra_args) in [
             ("--from", &["--from", "python:3.12"][..]),
@@ -7113,6 +7154,13 @@ mod tests {
             ("--cpu", &["--cpu", "1"][..]),
             ("--memory", &["--memory", "2Gi"][..]),
             ("--env", &["--env", "FOO=bar"][..]),
+            (
+                "--image-mount",
+                &[
+                    "--image-mount",
+                    "image=registry.example.com/tools/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,target=/opt/a",
+                ][..],
+            ),
             (
                 "--driver-config-json",
                 &["--driver-config-json", r#"{"kubernetes":{}}"#][..],
@@ -7137,6 +7185,8 @@ mod tests {
             "gpu-kata",
             "--image",
             "registry.example.com/agent:latest",
+            "--image-mount",
+            "image=registry.example.com/tools/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,target=/opt/a",
             "--cpu",
             "2",
             "--memory",
@@ -7167,6 +7217,7 @@ mod tests {
                     Some(SandboxCommands::Template(SandboxTemplateCommands::Create {
                         name,
                         image,
+                        image_mounts,
                         cpu,
                         memory,
                         gpu,
@@ -7183,6 +7234,7 @@ mod tests {
             }) => {
                 assert_eq!(name, "gpu-kata");
                 assert_eq!(image.as_deref(), Some("registry.example.com/agent:latest"));
+                assert_eq!(image_mounts.len(), 1);
                 assert_eq!(cpu.as_deref(), Some("2"));
                 assert_eq!(memory.as_deref(), Some("4Gi"));
                 assert_eq!(gpu, Some(GpuCliRequest::Count(1)));
