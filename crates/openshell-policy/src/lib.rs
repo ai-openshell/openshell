@@ -2678,7 +2678,7 @@ pub fn validate_authored_rule_names(
     for name in names {
         if is_provider_rule_name(name) {
             violations.push(format!(
-                "network_policies key '{name}' uses reserved '_provider_' prefix for provider composition; use 'openshell policy get <sandbox> --base' for a round-trippable base policy, or use 'openshell policy get <sandbox> --full' to inspect the effective policy including provider entries"
+                "network_policies key '{name}' uses reserved '_provider_' prefix for provider composition; use 'os policy get <sandbox> --base' for a round-trippable base policy, or use 'os policy get <sandbox> --full' to inspect the effective policy including provider entries"
             ));
         }
     }

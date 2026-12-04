@@ -154,7 +154,7 @@ rule with `enforcement: audit`, run your workload, then look for violation
 events in the sandbox log:
 
 ```shell
-openshell logs my-sandbox --since 5m --source sandbox
+os logs my-sandbox --since 5m --source sandbox
 ```
 
 Do not filter this log with `--level warn`, which hides policy events. When the
@@ -195,9 +195,9 @@ The following rules cover common services and protocols. Replace the example
 hosts, paths, and binaries with your own values, and make sure the sandbox
 contains the client executable.
 
-When a single `openshell policy update` command can create a rule, the example
+When a single `os policy update` command can create a rule, the example
 shows it. Otherwise, add the YAML under the `network_policies` section of a
-complete policy file and apply it with `openshell policy set`, as described in
+complete policy file and apply it with `os policy set`, as described in
 [Replace the Complete
 Policy](/how-it-works/policies/manage-policies#replace-the-complete-policy).
 After you apply a rule, [verify the
@@ -213,7 +213,7 @@ anything. The `read-only` preset permits `GET`, `HEAD`, and `OPTIONS`.
 <Tab title="CLI">
 
 ```shell
-openshell policy update my-sandbox \
+os policy update my-sandbox \
   --rule-name github_readonly \
   --binary /usr/bin/curl \
   --add-endpoint api.github.com:443:read-only:rest:enforce \
@@ -241,10 +241,10 @@ github_readonly:
 Verify an allowed `GET` and a denied `POST`:
 
 ```shell
-openshell sandbox exec -n my-sandbox --no-login-shell -- \
+os sandbox exec -n my-sandbox --no-login-shell -- \
   /usr/bin/curl --silent --show-error --fail \
   https://api.github.com/zen
-openshell sandbox exec -n my-sandbox --no-login-shell -- \
+os sandbox exec -n my-sandbox --no-login-shell -- \
   /usr/bin/curl --silent --show-error \
   --request POST https://api.github.com/zen
 ```
@@ -288,7 +288,7 @@ list the webhooks path and everything under it separately for the same reason.
 The allow rule grants every HTTP method under the repository path, including
 writes, so narrow it if the agent needs only specific operations. It does not
 cover Git transport or GraphQL requests. To add a deny rule to an existing rule
-without a complete policy file, use `openshell policy update` with `--add-deny`,
+without a complete policy file, use `os policy update` with `--add-deny`,
 as described in [Add or Remove Network
 Access](/how-it-works/policies/manage-policies#add-or-remove-network-access).
 
@@ -333,7 +333,7 @@ index, replace the hosts with your index's hosts.
 For a sandbox with `pip` installed, verify that a download succeeds:
 
 ```shell
-openshell sandbox exec -n my-sandbox --no-login-shell -- \
+os sandbox exec -n my-sandbox --no-login-shell -- \
   /usr/bin/python3 -m pip download --no-deps --dest /tmp/pypi-check requests
 ```
 
@@ -366,12 +366,12 @@ replace `access: read-only` with explicit rules that also allow the audit's
 
 To set the option on a live sandbox without replacing the policy, add
 `allow-encoded-slash` to the `--add-endpoint` options segment of
-`openshell policy update`, which requires a `rest` or `websocket` endpoint.
+`os policy update`, which requires a `rest` or `websocket` endpoint.
 
 Verify that a scoped package lookup succeeds:
 
 ```shell
-openshell sandbox exec -n my-sandbox --no-login-shell -- \
+os sandbox exec -n my-sandbox --no-login-shell -- \
   /usr/bin/npm view @types/node version
 ```
 
@@ -395,7 +395,7 @@ allows read-only access to an internal API only at addresses in `10.20.0.0/16`:
 <Tab title="CLI">
 
 ```shell
-openshell policy update my-sandbox \
+os policy update my-sandbox \
   --rule-name internal_api \
   --binary /usr/bin/curl \
   --add-endpoint 'api.internal.example:443:read-only:rest:enforce:allowed-ip=10.20.0.0/16' \
@@ -576,7 +576,7 @@ described in [MCP Version
 Selection](/how-it-works/policies/schema#mcp-version-selection). Server
 responses and SSE messages are relayed without MCP policy parsing. Do not put an
 MCP endpoint on the same host and port as an endpoint that uses a different
-protocol. `openshell policy update` rejects this combination.
+protocol. `os policy update` rejects this combination.
 
 A server that uses the sessionless `2026-07-28` revision has no initialization
 step. Its clients send their protocol version and capabilities with every
@@ -638,7 +638,7 @@ glob:
 <Tab title="CLI">
 
 ```shell
-openshell policy update my-sandbox \
+os policy update my-sandbox \
   --rule-name postgres \
   --binary '/usr/lib/postgresql/*/bin/psql' \
   --add-endpoint db.internal.example:5432::tcp \

@@ -98,7 +98,7 @@ impl Session {
     }
 }
 
-/// Write the CLI configuration `openshell gateway add --oidc-issuer` and a
+/// Write the CLI configuration `os gateway add --oidc-issuer` and a
 /// login would: the registration, the token, and the gateway's CA, with no
 /// client certificate.
 fn write_cli_session(

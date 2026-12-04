@@ -5,10 +5,10 @@
 
 [term]
 description = "Launch the OpenShell TUI"
-run = "openshell term"
+run = "os term"
 hide = true
 
 ["term:dev"]
 description = "Launch the OpenShell TUI with hot-reload on file changes"
-run = "cargo watch -s 'openshell term'"
+run = "cargo watch -s 'os term'"
 hide = true

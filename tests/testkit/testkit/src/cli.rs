@@ -94,7 +94,7 @@ impl Cli {
         }
     }
 
-    /// Check that the CLI reaches the gateway: `openshell status` must report
+    /// Check that the CLI reaches the gateway: `os status` must report
     /// it connected.
     pub async fn check_connected(&self) -> Result {
         let output = self.run(["status", "--output", "json"]).await?.success()?;

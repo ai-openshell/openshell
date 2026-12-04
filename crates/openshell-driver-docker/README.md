@@ -242,7 +242,7 @@ Example:
 ```shell
 docker volume create openshell-work
 
-openshell sandbox create \
+os sandbox create \
   --driver-config-json '{"docker":{"mounts":[{"type":"volume","source":"openshell-work","target":"/sandbox/work"}]}}' \
   -- claude
 ```

@@ -2175,8 +2175,8 @@ pub async fn relay_prepared_ssh(
     } else {
         // The `ssh` of such a client accepts any host key.
         eprintln!(
-            "openshell: warning: the OpenShell client that started this SSH connection predates host-key verification, so the SSH host key is NOT verified.\n\
-             Restart that client (the openshell command or openshell term)."
+            "os: warning: the OpenShell client that started this SSH connection predates host-key verification, so the SSH host key is NOT verified.\n\
+             Restart that client (the os command or os term)."
         );
         permit_unverified().into_diagnostic()?;
         None
@@ -2463,20 +2463,20 @@ fn stale_ssh_config_warning(gateway: &str, workspace: &str, sandbox: &str) -> St
         "-g"
     };
     let openshell = format!(
-        "openshell {selector} {} --workspace {}",
+        "os {selector} {} --workspace {}",
         shell_escape(gateway),
         shell_escape(workspace)
     );
     let name = shell_escape(sandbox);
     format!(
-        "openshell: warning: this SSH config entry for sandbox '{sandbox}' (workspace '{workspace}') predates host-key verification, so the SSH host key is NOT verified.\n\
+        "os: warning: this SSH config entry for sandbox '{sandbox}' (workspace '{workspace}') predates host-key verification, so the SSH host key is NOT verified.\n\
          Regenerate it: {openshell} sandbox connect {name} --editor vscode\n\
          Or replace the entry with the output of: {openshell} sandbox ssh-config {name}"
     )
 }
 
 fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<String> {
-    let exe = std::env::current_exe().into_diagnostic()?;
+    let exe = openshell_core::forward::cli_executable()?;
     let (selector, target) = match gateway.split_once("://") {
         Some((scheme, rest))
             if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -2495,7 +2495,7 @@ fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<Strin
         None if !gateway.contains(['/', '\r', '\n']) => ("--gateway-name", gateway.to_owned()),
         _ => {
             return Err(miette::miette!(
-                "A saved SSH configuration needs a named gateway profile for this private endpoint. Register the endpoint with `openshell gateway add <endpoint> --name <profile>`."
+                "A saved SSH configuration needs a named gateway profile for this private endpoint. Register the endpoint with `os gateway add <endpoint> --name <profile>`."
             ));
         }
     };
@@ -2889,7 +2889,7 @@ mod tests {
         let pin = KnownHostsPin::at(known_hosts.clone(), "demo", "default").unwrap();
         let host_key =
             HostKeyCheck::for_relay(PUBLISHED_FINGERPRINT.parse().unwrap(), pin).unwrap();
-        let proxy = SandboxProxyCommand::new("openshell ssh-proxy".to_string(), host_key);
+        let proxy = SandboxProxyCommand::new("os ssh-proxy".to_string(), host_key);
         (proxy, known_hosts)
     }
 
@@ -3319,13 +3319,13 @@ mod tests {
     fn stale_ssh_config_warning_names_the_gateway_and_workspace_of_the_entry() {
         assert_eq!(
             stale_ssh_config_warning("my gw", "beta", "demo"),
-            "openshell: warning: this SSH config entry for sandbox 'demo' (workspace 'beta') predates host-key verification, so the SSH host key is NOT verified.\n\
-             Regenerate it: openshell -g 'my gw' --workspace beta sandbox connect demo --editor vscode\n\
-             Or replace the entry with the output of: openshell -g 'my gw' --workspace beta sandbox ssh-config demo"
+            "os: warning: this SSH config entry for sandbox 'demo' (workspace 'beta') predates host-key verification, so the SSH host key is NOT verified.\n\
+             Regenerate it: os -g 'my gw' --workspace beta sandbox connect demo --editor vscode\n\
+             Or replace the entry with the output of: os -g 'my gw' --workspace beta sandbox ssh-config demo"
         );
         assert!(
             stale_ssh_config_warning("https://gw.example.com", "beta", "demo").contains(
-                "Regenerate it: openshell --gateway-endpoint 'https://gw.example.com' --workspace beta sandbox connect demo"
+                "Regenerate it: os --gateway-endpoint 'https://gw.example.com' --workspace beta sandbox connect demo"
             )
         );
     }

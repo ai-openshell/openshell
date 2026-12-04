@@ -21,8 +21,8 @@
 #   OPENSHELL_DEV_OTLP_ENDPOINT=http://127.0.0.1:4317 mise run gateway:docker
 #
 # After the gateway is running, point the CLI at it with either:
-#   openshell --gateway docker-dev <command>
-#   openshell gateway use docker-dev   # then plain `openshell <command>`
+#   os --gateway docker-dev <command>
+#   os gateway use docker-dev   # then plain `openshell <command>`
 
 set -euo pipefail
 
@@ -225,8 +225,8 @@ echo "  namespace: ${SANDBOX_NAMESPACE}"
 echo "  state dir: ${STATE_DIR}"
 echo
 echo "Point the CLI at this gateway with one of:"
-echo "  openshell --gateway ${GATEWAY_NAME} status"
-echo "  openshell gateway select ${GATEWAY_NAME}"
+echo "  os --gateway ${GATEWAY_NAME} status"
+echo "  os gateway select ${GATEWAY_NAME}"
 echo
 
 exec "${GATEWAY_BIN}" \

@@ -22,7 +22,7 @@ OpenShell treats a policy file as Cedar when its extension is `.cedar`, in any c
 
 Host selectors, including host globs, must not exceed 253 bytes.
 
-The gateway and the sandbox supervisor must both be built with Cedar support. A gateway built without Cedar rejects Cedar policies on sandbox create and policy update; the CLI displays the gateway error. If it runs on state that already holds Cedar sandboxes, for example after you switch from a development build to a stable one, it refuses to start those sandboxes, deliver their configuration, change their policy or providers, or show their policy. Delete them with `openshell sandbox delete`, or switch back to a development build. A gateway with Cedar support does not deliver a Cedar policy to a supervisor without it. Stable CLIs read, send, and show Cedar policies, but only a gateway with Cedar support accepts them. Gateways predating Cedar support may ignore Cedar fields instead of rejecting them, so use a development gateway and supervisor that support Cedar.
+The gateway and the sandbox supervisor must both be built with Cedar support. A gateway built without Cedar rejects Cedar policies on sandbox create and policy update; the CLI displays the gateway error. If it runs on state that already holds Cedar sandboxes, for example after you switch from a development build to a stable one, it refuses to start those sandboxes, deliver their configuration, change their policy or providers, or show their policy. Delete them with `os sandbox delete`, or switch back to a development build. A gateway with Cedar support does not deliver a Cedar policy to a supervisor without it. Stable CLIs read, send, and show Cedar policies, but only a gateway with Cedar support accepts them. Gateways predating Cedar support may ignore Cedar fields instead of rejecting them, so use a development gateway and supervisor that support Cedar.
 
 To build Cedar support from source, enable the experimental feature bundle in both binaries:
 
@@ -35,20 +35,20 @@ Deploy both binaries using your runtime's normal configuration, or use published
 Create a sandbox with a Cedar policy:
 
 ```shell
-openshell sandbox create --policy ./policy.cedar -- claude
+os sandbox create --policy ./policy.cedar -- claude
 ```
 
 Replace the policy on a running sandbox:
 
 ```shell
-openshell policy set <name> --policy ./policy.cedar --wait
+os policy set <name> --policy ./policy.cedar --wait
 ```
 
 The CLI sends the file's text to the gateway, which validates it and rejects an invalid policy with the reason. If the sandbox cannot load a revision, the `policy_validation_failure_mode` setting applies as it does for YAML policies. Refer to [Manage Policies](/how-it-works/policies/manage-policies).
 
-`openshell policy get <name>` prints the Cedar text of a Cedar sandbox's policy.
+`os policy get <name>` prints the Cedar text of a Cedar sandbox's policy.
 
-The CLI does not currently configure middleware, endpoint settings, or a custom process identity for Cedar policies. When one of these, or Landlock compatibility, is set through the policy API, `openshell policy set` with a Cedar file keeps it and replaces only the Cedar source. YAML policies retain their existing configuration sections.
+The CLI does not currently configure middleware, endpoint settings, or a custom process identity for Cedar policies. When one of these, or Landlock compatibility, is set through the policy API, `os policy set` with a Cedar file keeps it and replaces only the Cedar source. YAML policies retain their existing configuration sections.
 
 ## Policy Model
 
@@ -429,7 +429,7 @@ A provider's token grant applies to a request only when Cedar allows the request
 
 A few provider rule forms cannot be expressed in Cedar, and OpenShell compiles them so they withhold tokens rather than grant them: allow rules with `?` in a glob, GraphQL `fields` globs, or an endpoint `path` glob other than `*` or a trailing `/**` grant no token, and deny rules with them withhold tokens more broadly; and a glob with `[`, `{`, or `\` withholds every token. The sandbox logs each such rule when it loads the policy. JSON-RPC requests whose method is not uppercase and hash-only GraphQL persisted queries also get no token.
 
-Use `openshell policy get <name> --full --output json` to inspect the provider credential rules delivered to the sandbox. `--base` omits provider-derived rules.
+Use `os policy get <name> --full --output json` to inspect the provider credential rules delivered to the sandbox. `--base` omits provider-derived rules.
 
 ```cedar
 permit (
@@ -451,7 +451,7 @@ when { context.method == "GET" };
 
 - A sandbox cannot switch between YAML and Cedar after creation. Recreate the sandbox to change formats.
 - Global policies must be YAML.
-- Incremental `openshell policy update` merges are not available for Cedar policies. Use `openshell policy set` with the full policy.
+- Incremental `os policy update` merges are not available for Cedar policies. Use `os policy set` with the full policy.
 - Policy templates are not supported.
 - A policy cannot nest brackets more than 64 deep or chain more than 1,024 operators in one policy. Replace a long `||` chain with a set literal such as `["a", "b"].contains(context.path)`, or split the policy.
 - A request whose path, query key or value, method, or other inspected field is longer than 16 KiB is denied.

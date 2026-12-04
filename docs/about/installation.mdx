@@ -21,8 +21,10 @@ curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install
 The script picks a package for your platform and starts the gateway. Confirm the CLI can reach it:
 
 ```shell
-openshell status
+os status
 ```
+
+The CLI command is `os`. Earlier releases named it `openshell`. That name still runs the same command and prints a rename notice to standard error, and it will be removed in a future release. Set `OPENSHELL_SUPPRESS_RENAME_WARNING=1` to hide the notice in scripts you have not updated yet.
 
 To install a specific release, set `OPENSHELL_VERSION` to a release tag. Release artifacts are also on the [GitHub Releases](https://github.com/ai-openshell/openshell/releases) page.
 
@@ -168,14 +170,14 @@ The global command prevents automatic activation for other users but does not st
 systemctl --user disable --now snap.openshell.user-gateway.service
 ```
 
-The snap installs the standalone policy prover as `openshell.prover` with an alias to `openshell-prover`. Installs of locally-built snaps will not have the alias. The prover reads local policy files through the `home` interface and does not connect to the gateway.
+The snap installs the CLI as `openshell.os` with an alias to `os`, and the standalone policy prover as `openshell.prover` with an alias to `openshell-prover`. Installs of locally-built snaps will not have the aliases; run `openshell.os` instead of `os` there. The snap's `openshell` command still runs the CLI and prints the rename notice. The prover reads local policy files through the `home` interface and does not connect to the gateway.
 
 The gateway runs at `https://127.0.0.1:17670`. It reads `~/snap/openshell/common/.config/openshell/gateway.toml` when that file exists. Its database defaults to `~/snap/openshell/common/.local/state/openshell/gateway/openshell.db`, and its TLS material lives under `~/snap/openshell/common/.local/state/openshell/tls`. Register it from the same user account:
 
 ```shell
 snap services openshell.user-gateway
-openshell gateway add https://127.0.0.1:17670 --local --name openshell
-openshell status
+os gateway add https://127.0.0.1:17670 --local --name openshell
+os status
 ```
 
 Existing installations upgraded from the former `openshell.gateway` service retain their state under `/var/snap/openshell/common` through `openshell.system-gateway`. Existing HTTPS registrations continue to work because the endpoint and TLS identity do not change.
@@ -192,14 +194,14 @@ sudo install -o "$USER" -g "$(id -gn)" -m 600 \
   /var/snap/openshell/common/tls/client/tls.crt "$d/client/"
 sudo install -o "$USER" -g "$(id -gn)" -m 600 \
   /var/snap/openshell/common/tls/client/tls.key "$d/client/"
-openshell gateway list
+os gateway list
 old_registration="NAME_FROM_GATEWAY_LIST"
-openshell gateway remove "$old_registration"
-openshell gateway add https://127.0.0.1:17670 --local --name openshell
-openshell status
+os gateway remove "$old_registration"
+os gateway add https://127.0.0.1:17670 --local --name openshell
+os status
 ```
 
-Set `old_registration` to the name shown by `openshell gateway list`, and omit the variable assignment and `openshell gateway remove` when no registration exists. Older direct snap instructions may have used `openshell-gateway`, while the install script uses `openshell`.
+Set `old_registration` to the name shown by `os gateway list`, and omit the variable assignment and `os gateway remove` when no registration exists. Older direct snap instructions may have used `openshell-gateway`, while the install script uses `openshell`.
 
 ### Change the snap gateway mode
 
@@ -227,11 +229,11 @@ To use the user gateway, start it and replace the previous CLI registration afte
 sudo snap set openshell gateway-mode=user
 systemctl --user enable --now snap.openshell.user-gateway.service
 systemctl --user is-active snap.openshell.user-gateway.service
-openshell gateway list
+os gateway list
 old_registration="NAME_FROM_GATEWAY_LIST"
-openshell gateway remove "$old_registration"
-openshell gateway add https://127.0.0.1:17670 --local --name openshell
-openshell status
+os gateway remove "$old_registration"
+os gateway add https://127.0.0.1:17670 --local --name openshell
+os status
 ```
 
 Setting `gateway-mode=user` disables the system gateway but does not enable or disable any user's gateway service. Enable the service for only one selected user. To hand the gateway to another user, first run `systemctl --user disable --now snap.openshell.user-gateway.service` from the current gateway user's session, then run the enable command from the new user's session. Otherwise, the two services will compete for `127.0.0.1:17670`.
@@ -249,14 +251,14 @@ sudo install -o "$USER" -g "$(id -gn)" -m 600 \
   /var/snap/openshell/common/tls/client/tls.crt "$tls/client/"
 sudo install -o "$USER" -g "$(id -gn)" -m 600 \
   /var/snap/openshell/common/tls/client/tls.key "$tls/client/"
-openshell gateway list
+os gateway list
 old_registration="NAME_FROM_GATEWAY_LIST"
-openshell gateway remove "$old_registration"
-openshell gateway add https://127.0.0.1:17670 --local --name openshell
-openshell status
+os gateway remove "$old_registration"
+os gateway add https://127.0.0.1:17670 --local --name openshell
+os status
 ```
 
-Set `old_registration` to the name shown by `openshell gateway list`, and omit the variable assignment and remove command when no registration exists. If a transition is interrupted while both services are disabled, select `gateway-mode=user` or `gateway-mode=system` to resume it. Keep the TLS backup until the selected gateway works and can create a sandbox.
+Set `old_registration` to the name shown by `os gateway list`, and omit the variable assignment and remove command when no registration exists. If a transition is interrupted while both services are disabled, select `gateway-mode=user` or `gateway-mode=system` to resume it. Keep the TLS backup until the selected gateway works and can create a sandbox.
 
 To install a locally built snap, connect its interfaces manually. The user gateway may reach systemd's start limit before Docker is connected, so reset the failed unit and restart it from the affected user session after connecting the interfaces:
 

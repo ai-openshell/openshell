@@ -59,26 +59,26 @@ Then run:
 export XDG_CONFIG_HOME="$(mktemp -d)"
 export GATEWAY=http://127.0.0.1:8097
 
-openshell --gateway-endpoint "$GATEWAY" profile import \
+os --gateway-endpoint "$GATEWAY" profile import \
   -f examples/spiffe-token-grant-demo/provider-profile.yaml
 
-openshell --gateway-endpoint "$GATEWAY" provider create \
+os --gateway-endpoint "$GATEWAY" provider create \
   --name spiffe-token-demo \
   --type spiffe-token-demo \
   --runtime-credentials
 
-openshell --gateway-endpoint "$GATEWAY" sandbox create \
+os --gateway-endpoint "$GATEWAY" sandbox create \
   --name spiffe-token-demo \
   --provider spiffe-token-demo \
   --no-tty \
   -- echo "sandbox ready"
 
-openshell --gateway-endpoint "$GATEWAY" sandbox exec \
+os --gateway-endpoint "$GATEWAY" sandbox exec \
   --name spiffe-token-demo \
   --no-tty \
   -- curl -sS http://alpha.default.svc.cluster.local/
 
-openshell --gateway-endpoint "$GATEWAY" sandbox exec \
+os --gateway-endpoint "$GATEWAY" sandbox exec \
   --name spiffe-token-demo \
   --no-tty \
   -- curl -sS http://beta.default.svc.cluster.local/
@@ -128,7 +128,7 @@ KUBECONFIG=kubeconfig bash examples/spiffe-token-grant-demo/demo.sh
 Delete the sandbox through OpenShell:
 
 ```bash
-openshell --gateway-endpoint "$GATEWAY" sandbox delete spiffe-token-demo
+os --gateway-endpoint "$GATEWAY" sandbox delete spiffe-token-demo
 ```
 
 Delete the demo workloads with Kubernetes:

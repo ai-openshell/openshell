@@ -80,7 +80,7 @@ fi
 
 if [ -n "${OPENSHELL_GATEWAY_ENDPOINT:-}" ] && [ -z "${OPENSHELL_BIN:-}" ]; then
   cargo build -p openshell-cli
-  export OPENSHELL_BIN="${ROOT}/target/debug/openshell"
+  export OPENSHELL_BIN="${ROOT}/target/debug/os"
 fi
 
 # The conformance suite runs on every lane, including e2e-conformance-only,

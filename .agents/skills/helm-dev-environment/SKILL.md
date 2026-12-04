@@ -223,9 +223,9 @@ Both members share the single k3d node, so exercise Pod failures:
 
 ```bash
 export KUBECONFIG=kubeconfig OPENSHELL_GATEWAY_ENDPOINT=https://localhost:8090
-openshell sandbox create --detach --name ha-probe -- sh -c 'echo $$ > /sandbox/main.pid; exec sleep infinity'
-openshell sandbox exec --name ha-probe --no-tty -- cat /sandbox/main.pid
-openshell sandbox get ha-probe  # note the sandbox ID
+os sandbox create --detach --name ha-probe -- sh -c 'echo $$ > /sandbox/main.pid; exec sleep infinity'
+os sandbox exec --name ha-probe --no-tty -- cat /sandbox/main.pid
+os sandbox get ha-probe  # note the sandbox ID
 # Supervisor logs name the instance by its route, not its sandbox ID.
 kubectl get sandboxes.agents.x-k8s.io -A -l openshell.ai/sandbox-name=ha-probe \
   -o jsonpath='{.items[0].metadata.annotations.openshell\.ai/sandbox-runtime-supervisor-session}'
@@ -238,7 +238,7 @@ kubectl -n openshell logs -l app.kubernetes.io/name=openshell,app.kubernetes.io/
   -c openshell-gateway --prefix --tail=200 | grep 'taking over a shared sandbox instance'
 kubectl -n openshell logs -l openshell.ai/sandbox-id=<sandbox-id>,openshell.ai/boundary-role=workload \
   --tail=200 | grep -E 'sandbox-supervisor-|Supervisor takeover confirmed'
-openshell sandbox exec --name ha-probe --no-tty -- cat /sandbox/main.pid  # same PID
+os sandbox exec --name ha-probe --no-tty -- cat /sandbox/main.pid  # same PID
 ```
 
 A plain `kubectl delete pod` exercises the graceful leave instead: the member
@@ -387,13 +387,13 @@ active, so the forwarding task uses local port `8090` for the gateway. In a
 second terminal, confirm that the gateway is registered and active:
 
 ```bash
-openshell gateway list
+os gateway list
 ```
 
 **Plaintext (default Skaffold deploy):**
 
 ```bash
-openshell sandbox list
+os sandbox list
 ```
 
 **With mTLS enabled** — extract the client cert the PKI hook wrote to the cluster,
@@ -413,7 +413,7 @@ The server cert SANs include `localhost` and `127.0.0.1`, so hostname verificati
 passes over a port-forward without any extra flags:
 
 ```bash
-openshell sandbox list --gateway-endpoint https://localhost:8090
+os sandbox list --gateway-endpoint https://localhost:8090
 ```
 
 ---
@@ -481,12 +481,12 @@ KUBECONFIG=kubeconfig kubectl get svc -A \
   -l gateway.envoyproxy.io/owning-gateway-name=openshell
 KUBECONFIG=kubeconfig kubectl -n <envoy-service-namespace> port-forward \
   svc/<envoy-service-name> 8080:80
-openshell gateway add http://127.0.0.1:8080 --name openshell --local
+os gateway add http://127.0.0.1:8080 --name openshell --local
 ```
 
 When running e2e tests manually through Envoy, register gateway metadata (as
 above) instead of relying only on `OPENSHELL_GATEWAY_ENDPOINT`; some tests call
-`openshell gateway info` and expect metadata for the active gateway.
+`os gateway info` and expect metadata for the active gateway.
 
 ### Kubernetes E2E Notes
 

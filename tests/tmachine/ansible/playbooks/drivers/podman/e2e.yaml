@@ -54,26 +54,26 @@
     # the gateway as openshell, using the package default network and namespace.
     - name: Detect the installer
       ansible.builtin.stat:
-        path: /usr/local/bin/openshell
+        path: /usr/local/bin/os
       register: podman_e2e_binaries_cli
 
     - name: Select the gateway under test
       ansible.builtin.set_fact:
         podman_e2e_binaries: "{{ podman_e2e_binaries_cli.stat.exists }}"
-        podman_e2e_cli: "{{ '/usr/local/bin/openshell' if podman_e2e_binaries_cli.stat.exists else '/usr/bin/openshell' }}"
+        podman_e2e_cli: "{{ '/usr/local/bin/os' if podman_e2e_binaries_cli.stat.exists else '/usr/bin/os' }}"
         podman_e2e_gateway: "{{ 'tmachine' if podman_e2e_binaries_cli.stat.exists else 'openshell' }}"
 
     - name: Remove any previous OpenShell gateway registration
       when: podman_e2e_binaries
       ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, remove, tmachine]
+        argv: [/usr/local/bin/os, gateway, remove, tmachine]
       changed_when: false
       failed_when: false
 
     - name: Register the configured OpenShell gateway
       when: podman_e2e_binaries
       ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, add, http://127.0.0.1:17670, --local, --name, tmachine]
+        argv: [/usr/local/bin/os, gateway, add, http://127.0.0.1:17670, --local, --name, tmachine]
 
     - name: Run Podman E2E archive tests
       ansible.builtin.command:

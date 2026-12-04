@@ -308,7 +308,7 @@ impl SshTarget {
             let id = Uuid::new_v4();
             let listener = ipc::Listener::bind(id).into_diagnostic()?;
             let handle = format!("{}-{id}", std::process::id());
-            let exe = std::env::current_exe().into_diagnostic()?;
+            let exe = crate::forward::cli_executable()?;
             let command =
                 build_proxy_command(&exe.to_string_lossy(), &handle, &self.name, &self.workspace);
             Ok((listener, command))

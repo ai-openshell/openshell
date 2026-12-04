@@ -236,10 +236,10 @@ The server certificate SANs include `localhost` and `127.0.0.1`, so hostname ver
 In another terminal, register the gateway with the user authentication mode you configured and verify it is reachable. For example, with OIDC:
 
 ```shell
-openshell gateway add https://127.0.0.1:8080 --local --name k8s \
+os gateway add https://127.0.0.1:8080 --local --name k8s \
   --oidc-issuer https://your-idp.example.com/realms/openshell \
   --oidc-client-id openshell-cli
-openshell status
+os status
 ```
 
 </Steps>

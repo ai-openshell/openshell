@@ -214,11 +214,11 @@ GATEWAY_OIDC_LOGIN_SCOPES="openid profile email" \
 bash "$OPENSHELL_REPO/examples/spiffe-token-exchange-demo/podman/start-gateway.sh"
 ```
 
-The script prints the matching `openshell gateway add ... --oidc-issuer ...`
+The script prints the matching `os gateway add ... --oidc-issuer ...`
 command after the gateway is ready. You can also run it directly:
 
 ```shell
-openshell gateway add http://127.0.0.1:8888 \
+os gateway add http://127.0.0.1:8888 \
   --name podman-spiffe-demo \
   --oidc-issuer https://idp.example.com/realms/openshell \
   --oidc-client-id openshell-cli \
@@ -303,7 +303,7 @@ The script deletes demo containers and the sandbox on exit unless you set
 Manual cleanup:
 
 ```shell
-openshell --gateway "$GATEWAY_NAME" --gateway-endpoint "$GATEWAY_ENDPOINT" \
+os --gateway "$GATEWAY_NAME" --gateway-endpoint "$GATEWAY_ENDPOINT" \
   sandbox delete spiffe-podman-demo
 
 podman rm -f \

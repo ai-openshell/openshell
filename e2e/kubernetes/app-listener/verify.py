@@ -38,7 +38,7 @@ def main():
         help="Maintain an API port-forward to this Service across gateway restarts (e.g. service/listener-review)",
     )
     parser.add_argument("--app-ca", type=Path, required=True)
-    parser.add_argument("--cli", default="target/debug/openshell")
+    parser.add_argument("--cli", default="target/debug/os")
     parser.add_argument("--domain", default="services.example.com")
     parser.add_argument("--port", default="9443")
     parser.add_argument(

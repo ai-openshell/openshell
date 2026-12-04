@@ -38,7 +38,7 @@ You need Linux, macOS on Apple Silicon, or Windows with WSL 2 (experimental), pl
 
 ```shell
 curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
-openshell sandbox create --name demo
+os sandbox create --name demo
 ```
 
 The installer sets up the CLI and a local gateway. The default sandbox image is minimal Ubuntu with no agent installed. To run a real agent, follow [Run Your First Agent](https://docs.nvidia.com/openshell/latest/about/run-your-first-agent): it runs OpenCode against a free OpenRouter model and shows how to approve new access as the agent needs it.

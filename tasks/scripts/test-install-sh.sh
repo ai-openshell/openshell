@@ -636,7 +636,7 @@ if ! grep -Fq "Docker daemon at /var/run/docker.sock did not become reachable as
   exit 1
 fi
 
-if ! grep -Fq '/snap/bin/openshell' "${ROOT}/install.sh"; then
+if ! grep -Fq '/snap/bin/openshell.os' "${ROOT}/install.sh"; then
   echo "FAIL: snap installs must use the snap CLI explicitly" >&2
   exit 1
 fi
@@ -658,7 +658,7 @@ if ! (
 fi
 registration_calls="$(cat "$registration_calls_file")"
 if [ "$registration_calls" != "copy:client-bundle
-target:/snap/bin/openshell gateway add https://127.0.0.1:17670 --local --name openshell" ]; then
+target:/snap/bin/openshell.os gateway add https://127.0.0.1:17670 --local --name openshell" ]; then
   echo "FAIL: mTLS snap gateway registration must copy the client bundle and use HTTPS" >&2
   printf '%s\n' "$registration_calls" >&2
   exit 1
@@ -677,7 +677,7 @@ if ! (
   exit 1
 fi
 registration_calls="$(cat "$registration_calls_file")"
-if [ "$registration_calls" != "target:/snap/bin/openshell gateway add http://127.0.0.1:17670 --local --name openshell" ]; then
+if [ "$registration_calls" != "target:/snap/bin/openshell.os gateway add http://127.0.0.1:17670 --local --name openshell" ]; then
   echo "FAIL: legacy snap gateway registration must use HTTP without copying certificates" >&2
   printf '%s\n' "$registration_calls" >&2
   exit 1
@@ -845,7 +845,7 @@ if ! (
   cat "$err" >&2 || true
   exit 1
 fi
-if [[ $(cat "$registration_calls_file") != "target:/snap/bin/openshell gateway add https://127.0.0.1:17670 --local --name openshell" ]]; then
+if [[ $(cat "$registration_calls_file") != "target:/snap/bin/openshell.os gateway add https://127.0.0.1:17670 --local --name openshell" ]]; then
   echo "FAIL: user snap gateway registration must use its own local TLS bundle" >&2
   cat "$registration_calls_file" >&2
   exit 1

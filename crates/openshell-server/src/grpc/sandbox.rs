@@ -7699,10 +7699,7 @@ mod tests {
         let message = err.message();
         assert!(message.contains("'orphan'"), "{message}");
         assert!(message.contains("'never-imported'"), "{message}");
-        assert!(
-            message.contains("openshell provider profile import"),
-            "{message}"
-        );
+        assert!(message.contains("os provider profile import"), "{message}");
     }
 
     #[tokio::test]
@@ -7737,10 +7734,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         let message = err.message();
         assert!(message.contains("'never-imported'"), "{message}");
-        assert!(
-            message.contains("openshell provider profile import"),
-            "{message}"
-        );
+        assert!(message.contains("os provider profile import"), "{message}");
     }
 
     #[tokio::test]

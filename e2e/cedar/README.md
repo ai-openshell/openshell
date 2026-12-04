@@ -57,7 +57,7 @@ Against an already running development gateway and supervisor:
 
 ```shell
 OPENSHELL_GATEWAY=<gateway-name> \
-OPENSHELL_BIN="$PWD/target/debug/openshell" \
+OPENSHELL_BIN="$PWD/target/debug/os" \
 mise run e2e:cedar
 ```
 

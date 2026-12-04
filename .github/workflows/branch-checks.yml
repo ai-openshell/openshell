@@ -215,7 +215,7 @@ jobs:
           include: >-
             *.rs *.proto *.py *.sh *.toml *.yaml *.yml *.rego
             *.ts *.tsx *.mts *.cts *.mjs *.css *.in *.service *.tpl
-            Dockerfile* */Dockerfile* scripts/bin/openshell
+            Dockerfile* */Dockerfile* scripts/bin/os
             scripts/keycloak-realm.json
             sdk/conformance/oauth-client-credentials.json
             sdk/conformance/oidc-token-bundle.json

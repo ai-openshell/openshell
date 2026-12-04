@@ -222,7 +222,7 @@ printf "SPIRE agent Workload API socket: %s\n" "$SPIRE_AGENT_SOCKET_HOST_PATH"
 if [[ -n "$GATEWAY_OIDC_ISSUER" ]]; then
     printf "OpenShell gateway OIDC issuer: %s\n" "$GATEWAY_OIDC_ISSUER"
     printf "Register/login with:\n"
-    printf "  openshell gateway add http://127.0.0.1:%s --name %s --oidc-issuer %s --oidc-client-id %s --oidc-audience %s" \
+    printf "  os gateway add http://127.0.0.1:%s --name %s --oidc-issuer %s --oidc-client-id %s --oidc-audience %s" \
         "$GATEWAY_PORT" "$GATEWAY_ID" "$GATEWAY_OIDC_ISSUER" "$GATEWAY_OIDC_CLIENT_ID" "$GATEWAY_OIDC_AUDIENCE"
     if [[ -n "$GATEWAY_OIDC_LOGIN_SCOPES" ]]; then
         printf " --oidc-scopes %s" "$GATEWAY_OIDC_LOGIN_SCOPES"

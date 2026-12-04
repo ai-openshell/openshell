@@ -940,7 +940,7 @@ start_user_gateway() {
   if ! as_target_user systemctl --user daemon-reload; then
     info "could not reach the user systemd manager for ${TARGET_USER}"
     info "restart the gateway later with: systemctl --user enable openshell-gateway && systemctl --user restart openshell-gateway"
-    info "then register it with: openshell gateway add https://127.0.0.1:17670 --local --name openshell"
+    info "then register it with: os gateway add https://127.0.0.1:17670 --local --name openshell"
     return 0
   fi
 
@@ -1081,18 +1081,27 @@ wait_for_local_gateway_listener() {
   error "local gateway listener did not become reachable at ${_probe_url} within ${_timeout}s"
 }
 
+# The CLI is `os`; releases before the rename install only `openshell`.
+default_register_bin() {
+  if has_cmd os; then
+    printf 'os\n'
+  else
+    printf 'openshell\n'
+  fi
+}
+
 wait_for_local_gateway_status() {
   _timeout="${OPENSHELL_INSTALL_GATEWAY_TIMEOUT:-30}"
   _elapsed=0
   _status_output=""
-  _register_bin="${OPENSHELL_REGISTER_BIN:-openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-$(default_register_bin)}"
 
-  info "waiting for openshell status to report connected..."
+  info "waiting for os status to report connected..."
   while [ "$_elapsed" -lt "$_timeout" ]; do
     if _status_output="$(as_target_user env NO_COLOR=1 "$_register_bin" status 2>&1)"; then
       case "$_status_output" in
         *"Version:"*)
-          info "openshell status reports connected"
+          info "os status reports connected"
           return 0
           ;;
       esac
@@ -1103,7 +1112,7 @@ wait_for_local_gateway_status() {
 
   [ -z "$_status_output" ] || printf '%s\n' "$_status_output" >&2
   dump_local_gateway_diagnostics
-  error "openshell status did not report connected within ${_timeout}s"
+  error "os status did not report connected within ${_timeout}s"
 }
 
 remove_local_gateway_registration_from() {
@@ -1140,7 +1149,7 @@ remove_snap_gateway_registration() {
 }
 
 register_local_gateway() {
-  _register_bin="${OPENSHELL_REGISTER_BIN:-openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-$(default_register_bin)}"
   _endpoint="$(local_gateway_endpoint)"
 
   if _add_output="$(as_target_user "$_register_bin" gateway add "$_endpoint" --local --name openshell 2>&1)"; then
@@ -1350,7 +1359,7 @@ snap_gateway_uses_mtls() {
 }
 
 register_system_snap_gateway() {
-  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell.os}"
 
   if snap_gateway_uses_mtls; then
     _endpoint="https://127.0.0.1:${LOCAL_GATEWAY_PORT}"
@@ -1382,7 +1391,7 @@ register_system_snap_gateway() {
 }
 
 register_user_snap_gateway() {
-  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell}"
+  _register_bin="${OPENSHELL_REGISTER_BIN:-/snap/bin/openshell.os}"
   _endpoint="https://127.0.0.1:${LOCAL_GATEWAY_PORT}"
 
   if _add_output="$(as_target_user "$_register_bin" gateway add "$_endpoint" --local --name openshell 2>&1)"; then
@@ -1529,7 +1538,7 @@ Install Docker Engine from a system package or Docker's package repository, then
     wait_for_user_snap_gateway_listener
     register_user_snap_gateway
   fi
-  OPENSHELL_REGISTER_BIN="/snap/bin/openshell"
+  OPENSHELL_REGISTER_BIN="/snap/bin/openshell.os"
   wait_for_local_gateway_status
 }
 
@@ -1573,12 +1582,14 @@ install_macos_homebrew() {
   if ! as_target_user brew services restart "$_formula_ref"; then
     warn "could not restart the OpenShell Homebrew service"
     info "restart it later with: brew services restart ${_formula_ref}"
-    info "then register it with: openshell gateway add $(local_gateway_endpoint) --local --name openshell"
+    info "then register it with: os gateway add $(local_gateway_endpoint) --local --name openshell"
     return 0
   fi
 
   _brew_prefix="$(as_target_user brew --prefix 2>/dev/null || true)"
-  if [ -n "$_brew_prefix" ] && [ -x "${_brew_prefix}/bin/openshell" ]; then
+  if [ -n "$_brew_prefix" ] && [ -x "${_brew_prefix}/bin/os" ]; then
+    OPENSHELL_REGISTER_BIN="${_brew_prefix}/bin/os"
+  elif [ -n "$_brew_prefix" ] && [ -x "${_brew_prefix}/bin/openshell" ]; then
     OPENSHELL_REGISTER_BIN="${_brew_prefix}/bin/openshell"
   fi
 

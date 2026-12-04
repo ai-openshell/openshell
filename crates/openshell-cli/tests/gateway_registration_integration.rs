@@ -87,7 +87,7 @@ fn status_without_gateway_prints_registration_hint() {
     );
     assert!(output.combined.contains("No gateway configured"));
     assert!(
-        output.combined.contains("openshell gateway add <endpoint>"),
+        output.combined.contains("os gateway add <endpoint>"),
         "{}",
         output.combined
     );

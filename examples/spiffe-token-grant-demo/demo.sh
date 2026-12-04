@@ -27,7 +27,7 @@ PF_PID=""
 
 cleanup() {
     if [[ "$KEEP_SANDBOX" != "1" ]]; then
-        openshell --gateway-endpoint "$GATEWAY_ENDPOINT" sandbox delete "$SANDBOX_NAME" >/dev/null 2>&1 || true
+        os --gateway-endpoint "$GATEWAY_ENDPOINT" sandbox delete "$SANDBOX_NAME" >/dev/null 2>&1 || true
     fi
     if [[ -n "$PF_PID" ]]; then
         kill "$PF_PID" >/dev/null 2>&1 || true
@@ -71,7 +71,7 @@ sandbox_curl_until() {
     local output=""
 
     for attempt in $(seq 1 12); do
-        printf "\n$ openshell sandbox exec %s curl (attempt %s)\n" "$label" "$attempt"
+        printf "\n$ os sandbox exec %s curl (attempt %s)\n" "$label" "$attempt"
         if output=$("${OS[@]}" sandbox exec --name "$SANDBOX_NAME" --no-tty -- curl -sS --max-time 10 "$url" 2>&1); then
             printf "%s\n" "$output"
             if [[ "$output" == *"$expected"* ]]; then
@@ -89,7 +89,7 @@ sandbox_curl_until() {
     exit 1
 }
 
-OS=(openshell --gateway-endpoint "$GATEWAY_ENDPOINT")
+OS=(os --gateway-endpoint "$GATEWAY_ENDPOINT")
 
 printf "\n$ kubectl -n default create secret generic openshell-spiffe-token-demo --from-literal=access-token-secret=*** --dry-run=client -o yaml | kubectl apply -f -\n"
 kubectl -n default create secret generic openshell-spiffe-token-demo \

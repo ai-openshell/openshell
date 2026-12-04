@@ -11,7 +11,8 @@ description: |
   policy-enforced egress routing, credential proxying, and privacy-aware
   profile-backed model-provider access.
 
-  The OpenShell snap ships a CLI (`openshell`), a terminal UI (`openshell.term`),
+  The OpenShell snap ships a CLI (`openshell.os` with alias `os`; the former
+  `openshell` command still runs it), a terminal UI (`openshell.term`),
   a standalone policy prover (`openshell.prover` with alias `openshell-prover`),
   and a managed gateway daemon (`openshell.user-gateway`). The user gateway is
   disabled by default so that one selected user can run it.
@@ -52,8 +53,8 @@ description: |
     2. Register the per-user gateway after it provisions its mTLS credentials:
 
          snap services openshell.user-gateway
-         openshell gateway add https://127.0.0.1:17670 --local --name openshell
-         openshell status
+         os gateway add https://127.0.0.1:17670 --local --name openshell
+         os status
 
   **Legacy upgrades**
 
@@ -74,11 +75,11 @@ description: |
       /var/snap/openshell/common/tls/client/tls.crt "$d/client/"
     sudo install -o "$USER" -g "$(id -gn)" -m 600 \
       /var/snap/openshell/common/tls/client/tls.key "$d/client/"
-    openshell gateway list
+    os gateway list
     old_registration="NAME_FROM_GATEWAY_LIST"
-    openshell gateway remove "$old_registration"
-    openshell gateway add https://127.0.0.1:17670 --local --name openshell
-    openshell status
+    os gateway remove "$old_registration"
+    os gateway add https://127.0.0.1:17670 --local --name openshell
+    os status
 
   The user and system gateways have separate state. See the OpenShell
   installation guide before changing `gateway-mode`; use `gateway-mode=disable`
@@ -106,6 +107,8 @@ platforms:
     build-for: [arm64]
 
 apps:
+  # Deprecated command name; runs the CLI through the `openshell` link so it
+  # prints the rename notice.
   openshell:
     command: bin/openshell
     environment:
@@ -116,8 +119,20 @@ apps:
       - home
       - network
       - system-observe
+  os:
+    command: bin/os
+    aliases:
+      - os
+    environment:
+      XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
+      XDG_DATA_HOME: "$SNAP_USER_COMMON/.local/share"
+      XDG_STATE_HOME: "$SNAP_USER_COMMON/.local/state"
+    plugs:
+      - home
+      - network
+      - system-observe
   term:
-    command: bin/openshell term
+    command: bin/os term
     desktop: meta/gui/term.desktop
     environment:
       XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
@@ -190,7 +205,7 @@ parts:
       set -euo pipefail
 
       MISSING=()
-      for bin in openshell openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do
+      for bin in os openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do
         if [ ! -f "$CRAFT_PART_SRC/$bin" ]; then
           MISSING+=("$bin")
         fi
@@ -206,8 +221,9 @@ parts:
         exit 1
       fi
 
-      install -D -m 0755 "$CRAFT_PART_SRC/openshell" \
-        "$CRAFT_PART_INSTALL/bin/openshell"
+      install -D -m 0755 "$CRAFT_PART_SRC/os" \
+        "$CRAFT_PART_INSTALL/bin/os"
+      ln -s os "$CRAFT_PART_INSTALL/bin/openshell"
       install -D -m 0755 "$CRAFT_PART_SRC/openshell-prover" \
         "$CRAFT_PART_INSTALL/bin/openshell-prover"
       install -D -m 0755 "$CRAFT_PART_SRC/openshell-gateway" \

@@ -258,7 +258,7 @@ impl TestGateway {
         let baseline = std::env::var_os("OPENSHELL_STREAMING_TEST_BASELINE_CLI");
         let executable = baseline
             .as_deref()
-            .map_or_else(|| Path::new(env!("CARGO_BIN_EXE_openshell")), Path::new);
+            .map_or_else(|| Path::new(env!("CARGO_BIN_EXE_os")), Path::new);
         let mut command = Command::new(executable);
         command.args([
             "--gateway",

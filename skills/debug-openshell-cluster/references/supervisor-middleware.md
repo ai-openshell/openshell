@@ -15,7 +15,7 @@ For operator-run supervisor middleware, inspect `[[openshell.supervisor.middlewa
 rg -n 'supervisor|middleware|grpc_endpoint|tls_ca_cert_path|audience|allow_insecure_transport|binding_policy|bindings|max_payload_bytes|timeout|gateway_jwt' /etc/openshell/gateway.toml
 journalctl -u <middleware-service> --no-pager --lines=200
 journalctl -u openshell-gateway --no-pager --lines=200
-openshell logs <sandbox-name> --tail --source sandbox
+os logs <sandbox-name> --tail --source sandbox
 ```
 
 ## Startup and authentication

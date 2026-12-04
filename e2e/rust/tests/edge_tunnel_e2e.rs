@@ -96,7 +96,7 @@ fn seed_edge_gateway_config(
 // Test 12: gRPC health check against a gateway
 // -------------------------------------------------------------------
 
-/// `openshell status` should report a healthy gateway when connected to a
+/// `os status` should report a healthy gateway when connected to a
 /// configured gateway.
 ///
 /// This test verifies the normal gateway path:
@@ -108,10 +108,7 @@ async fn gateway_status_reports_healthy() {
     let (output, code) = run_cli(&["status"]).await;
     let clean = strip_ansi(&output);
 
-    assert_eq!(
-        code, 0,
-        "openshell status should exit 0 against gateway:\n{clean}"
-    );
+    assert_eq!(code, 0, "os status should exit 0 against gateway:\n{clean}");
 
     // The status output should show the gateway as healthy/connected.
     assert!(
@@ -134,7 +131,7 @@ async fn gateway_status_reports_healthy() {
 /// CLI → local TCP proxy → WebSocket → /_ws_tunnel → loopback TCP → gRPC
 ///
 /// The test seeds a temporary config directory with edge auth metadata and a
-/// dummy token, then runs `openshell status` against the live plaintext
+/// dummy token, then runs `os status` against the live plaintext
 /// gateway.
 ///
 /// Note: The dummy token won't be validated (no edge auth middleware on
@@ -208,7 +205,7 @@ async fn ws_tunnel_status_through_edge_proxy() {
     let clean = strip_ansi(&output);
     assert_eq!(
         code, 0,
-        "openshell status through WS tunnel should exit 0:\n{clean}"
+        "os status through WS tunnel should exit 0:\n{clean}"
     );
     assert!(
         clean.to_lowercase().contains("healthy")

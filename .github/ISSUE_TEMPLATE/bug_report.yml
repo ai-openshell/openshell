@@ -62,7 +62,7 @@ body:
       label: Reproduction Steps
       description: Provide minimal steps using only an OpenShell deployment. Do not install third-party tools solely to reproduce the issue.
       placeholder: |
-        1. Run `openshell sandbox create ...`
+        1. Run `os sandbox create ...`
         2. ...
     validations:
       required: true
@@ -82,7 +82,7 @@ body:
       label: Environment
       description: Include the OpenShell version and relevant OpenShell deployment details.
       placeholder: |
-        - OpenShell: v0.x.x (output of `openshell --version`)
+        - OpenShell: v0.x.x (output of `os --version`)
         - OS: macOS 15.2 / Ubuntu 24.04 / Windows 11 + WSL2
         - OpenShell deployment mode and runtime: <relevant details>
     validations:

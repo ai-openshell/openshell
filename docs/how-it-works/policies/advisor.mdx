@@ -85,7 +85,7 @@ requests that were denied before you enabled the policy advisor.
 Enable the policy advisor for every sandbox on the gateway:
 
 ```shell
-openshell settings set --global \
+os settings set --global \
   --key agent_policy_proposals_enabled \
   --value true \
   --yes
@@ -95,18 +95,18 @@ To enable it for one sandbox instead, set the key on that sandbox. This works
 only when the key has no gateway-wide value:
 
 ```shell
-openshell settings set <sandbox-name> \
+os settings set <sandbox-name> \
   --key agent_policy_proposals_enabled \
   --value true
 ```
 
-To check the setting for a sandbox, run `openshell settings get <sandbox-name>`.
+To check the setting for a sandbox, run `os settings get <sandbox-name>`.
 The output shows whether the value comes from the gateway, the sandbox, or
 neither. To let individual sandboxes control the setting again, delete the
 gateway-wide value:
 
 ```shell
-openshell settings delete --global \
+os settings delete --global \
   --key agent_policy_proposals_enabled \
   --yes
 ```
@@ -118,7 +118,7 @@ them. List a sandbox's pending proposals with the rule each would add, the
 agent's reason, and the results of the risk checks:
 
 ```shell
-openshell rule get <sandbox-name> --status pending
+os rule get <sandbox-name> --status pending
 ```
 
 A transport-level endpoint (`L4` or `tcp`) sets no HTTP method or path filter of its own.
@@ -126,14 +126,14 @@ Approve a proposal when its rule grants only the access you intend. Use the ID
 from the proposal's `Chunk` line:
 
 ```shell
-openshell rule approve <sandbox-name> --chunk-id <proposal-id>
+os rule approve <sandbox-name> --chunk-id <proposal-id>
 ```
 
 Otherwise, reject it with a reason. OpenShell sends the reason and the risk
 check findings to the agent, which can submit a narrower proposal:
 
 ```shell
-openshell rule reject <sandbox-name> \
+os rule reject <sandbox-name> \
   --chunk-id <proposal-id> \
   --reason "Scope this to docs/ paths only."
 ```
@@ -146,10 +146,10 @@ background. Each change rechecks up to 32 of the newest pending proposals.
 
 If a proposal's inputs changed after you listed it, for example because the
 sandbox's providers changed, `rule approve` rechecks it and stops. Review the
-updated proposal with `openshell rule get <sandbox-name> --status pending`,
+updated proposal with `os rule get <sandbox-name> --status pending`,
 then approve it again. While a global policy is active, OpenShell cannot approve proposals,
 including automatically. You can also review proposals in the terminal UI with
-`openshell term`, but it rejects proposals without a reason.
+`os term`, but it rejects proposals without a reason.
 
 ## Approve Proposals Automatically
 
@@ -173,7 +173,7 @@ sandbox can gain access to public hosts without your review.
 Turn on automatic mode for every sandbox on the gateway:
 
 ```shell
-openshell settings set --global \
+os settings set --global \
   --key proposal_approval_mode \
   --value auto \
   --yes
@@ -183,7 +183,7 @@ To turn it on for one sandbox, set the key on that sandbox, or pass
 `--approval-mode auto` when you create it:
 
 ```shell
-openshell sandbox create --name <name> --approval-mode auto
+os sandbox create --name <name> --approval-mode auto
 ```
 
 The accepted values are `manual`, the default, and `auto`. A gateway-wide value
@@ -262,7 +262,7 @@ Agents cannot propose `protocol: tcp` or `tls: skip`, because OpenShell cannot
 inspect that traffic. The API also has no fields for GraphQL operation rules,
 MCP tool rules, query matchers, credential settings, or endpoint path selectors,
 and it ignores them if an agent sends them. Review the rule that
-`openshell rule get` shows, not the agent's description of it. Add rules that
+`os rule get` shows, not the agent's description of it. Add rules that
 need those fields yourself, as described in [Manage Sandbox
 Policies](/how-it-works/policies/manage-policies).
 
@@ -305,7 +305,7 @@ new sandboxes do not receive the guide, and denial responses do not mention
 To follow a proposal in the sandbox log, run:
 
 ```shell
-openshell logs <sandbox-name> --since 10m
+os logs <sandbox-name> --since 10m
 ```
 
 Look for the denied request (`HTTP:<method> ... DENIED`) or blocked connection

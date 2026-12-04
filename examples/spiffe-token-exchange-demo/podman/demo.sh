@@ -88,7 +88,7 @@ default_gateway_name() {
 }
 
 GATEWAY_NAME="$(default_gateway_name)"
-OS=(openshell --gateway "$GATEWAY_NAME" --gateway-endpoint "$GATEWAY_ENDPOINT")
+OS=(os --gateway "$GATEWAY_NAME" --gateway-endpoint "$GATEWAY_ENDPOINT")
 
 run() {
     printf "\n$ %s\n" "$*"
@@ -261,7 +261,7 @@ cleanup_container() {
 dump_diagnostics() {
     set +e
 
-    printf "\n=== diagnostics: openshell sandbox logs ===\n" >&2
+    printf "\n=== diagnostics: os sandbox logs ===\n" >&2
     "${OS[@]}" logs "$SANDBOX_NAME" -n 120 --source sandbox >&2
 
     printf "\n=== diagnostics: podman containers ===\n" >&2
@@ -561,7 +561,7 @@ sandbox_curl_until() {
     local output=""
 
     for attempt in $(seq 1 18); do
-        printf "\n$ openshell sandbox exec %s curl (attempt %s)\n" "$label" "$attempt"
+        printf "\n$ os sandbox exec %s curl (attempt %s)\n" "$label" "$attempt"
         if output=$("${OS[@]}" sandbox exec --name "$SANDBOX_NAME" --no-tty -- curl -sS --max-time 10 "$url" 2>&1); then
             printf "%s\n" "$output"
             if [[ "$output" == *"$expected"* ]]; then
@@ -649,7 +649,7 @@ run "${OS[@]}" sandbox create --name "$SANDBOX_NAME" --provider "$PROVIDER_NAME"
 
 SANDBOX_ID="$(sandbox_id)"
 if [[ -z "$SANDBOX_ID" ]]; then
-    printf "could not determine sandbox ID from openshell sandbox get\n" >&2
+    printf "could not determine sandbox ID from os sandbox get\n" >&2
     exit 1
 fi
 printf "\nSandbox ID: %s\n" "$SANDBOX_ID"

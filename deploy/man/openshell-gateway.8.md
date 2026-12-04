@@ -303,8 +303,8 @@ Start the gateway as a systemd user service:
 
 Check gateway health from the CLI:
 
-    openshell gateway add --local https://127.0.0.1:17670
-    openshell status
+    os gateway add --local https://127.0.0.1:17670
+    os status
 
 Override the API port in TOML:
 

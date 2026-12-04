@@ -262,7 +262,7 @@ pub async fn oidc_browser_auth_flow(
         () = tokio::time::sleep(AUTH_TIMEOUT) => {
             return Err(miette::miette!(
                 "OIDC authentication timed out after {} seconds.\n\
-                 Try again with: openshell gateway login",
+                 Try again with: os gateway login",
                 AUTH_TIMEOUT.as_secs()
             ));
         }
@@ -501,9 +501,7 @@ async fn oidc_refresh_token(
     insecure: bool,
 ) -> Result<OidcTokenBundle> {
     let refresh_token = bundle.refresh_token.as_deref().ok_or_else(|| {
-        miette::miette!(
-            "no refresh token available — re-authenticate with: openshell gateway login"
-        )
+        miette::miette!("no refresh token available — re-authenticate with: os gateway login")
     })?;
 
     let scopes = scopes.map_or_else(Vec::new, |scopes| {
@@ -556,7 +554,7 @@ pub async fn oidc_renew_token(
     }
     if std::env::var_os(CLIENT_SECRET_ENV).is_none() {
         return Err(miette::miette!(
-            "token was issued via client credentials; set {CLIENT_SECRET_ENV} to renew it, or run: openshell gateway login"
+            "token was issued via client credentials; set {CLIENT_SECRET_ENV} to renew it, or run: os gateway login"
         ));
     }
     oidc_client_credentials_flow(
@@ -578,7 +576,7 @@ pub async fn ensure_valid_oidc_token_bundle(
         openshell_bootstrap::oidc_token::load_oidc_token(gateway_name).ok_or_else(|| {
             miette::miette!(
                 "No OIDC token stored for gateway '{gateway_name}'.\n\
-             Authenticate with: openshell gateway login"
+             Authenticate with: os gateway login"
             )
         })?;
 
