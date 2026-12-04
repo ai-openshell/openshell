@@ -40,20 +40,18 @@ for feature in core-aws-lc sdk-aws-lc; do
   fi
 done
 
-products=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.workspace_members as $members | .packages[] | select(.id as $id | $members | index($id)) | select(any(.targets[]; .kind | index("bin"))) | .name')
+# The desktop compute drivers (docker, podman, vm) are frozen in this repository
+# while they move to ai-openshell/desktop (#5200, #6167). Their manifests cannot
+# change here, so their executable AWS-LC defaults are asserted in that
+# repository instead. The minimal VM special case (guest init performs no
+# crypto) moves with them.
+desktop_drivers='^(openshell-driver-docker|openshell-driver-podman|openshell-driver-vm)$'
+products=$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg drivers "$desktop_drivers" '.workspace_members as $members | .packages[] | select(.id as $id | $members | index($id)) | select(any(.targets[]; .kind | index("bin"))) | select(.name | test($drivers) | not) | .name')
 for product in $products; do
   for mode in default minimal; do
     args=(--locked -p "$product")
     if [[ "$mode" == minimal ]]; then args+=(--no-default-features); fi
     tree=$(cargo tree "${args[@]}" --edges normal,build --target all --prefix none --format '{p} {f}')
-    # The minimal VM package builds guest init only, which performs no crypto.
-    if [[ "$product:$mode" == openshell-driver-vm:minimal ]]; then
-      if grep -Eq '^(aws-lc-rs|aws-lc-sys|aws-lc-fips-sys) v' <<< "$tree"; then
-        echo "ERROR: VM guest init unexpectedly selected AWS-LC" >&2
-        exit 1
-      fi
-      continue
-    fi
     if ! grep -E '^openshell-crypto v.*[ ,]aws-lc(,|$)' <<< "$tree" >/dev/null; then
       echo "ERROR: $product ($mode) lost its AWS-LC backend" >&2
       exit 1
