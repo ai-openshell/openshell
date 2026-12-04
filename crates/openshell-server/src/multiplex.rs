@@ -303,7 +303,14 @@ impl MultiplexService {
             SupervisorHostServer::new(crate::grpc::supervisor_host::SupervisorHostService::new(
                 self.state.clone(),
             ))
-            .max_decoding_message_size(MAX_GRPC_DECODE_SIZE),
+            .max_decoding_message_size(
+                self.state
+                    .compute
+                    .supervisor_host()
+                    .map_or(MAX_GRPC_DECODE_SIZE, |controller| {
+                        controller.pool_limits().max_host_message_bytes()
+                    }),
+            ),
             openshell,
         );
         let reflection = self.state.reflection_service.clone();
@@ -321,11 +328,7 @@ impl MultiplexService {
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
-        let authz_policy = self.state.config.oidc.as_ref().map(|oidc| AuthzPolicy {
-            admin_role: oidc.admin_role.clone(),
-            user_role: oidc.user_role.clone(),
-            scopes_enabled: !oidc.scopes_claim.is_empty(),
-        });
+        let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
         let grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
@@ -833,6 +836,10 @@ fn gateway_principal_fields(principal: &Principal) -> BTreeMap<String, String> {
             fields.insert("kind".to_string(), "peer".to_string());
             fields.insert("replica_id".to_string(), peer.replica_id.clone());
             fields.insert("pod_uid".to_string(), peer.pod_uid.clone());
+        }
+        Principal::SupervisorRegistration(identity) => {
+            fields.insert("kind".into(), "supervisor_registration".into());
+            fields.insert("route".into(), identity.route.clone());
         }
         Principal::Supervisor(supervisor) => {
             fields.insert("kind".to_string(), "supervisor".to_string());
@@ -1429,6 +1436,11 @@ where
                         "supervisor tokens may call only the supervisor assignment stream",
                     )
                 }
+                Principal::SupervisorRegistration(_)
+                    if path != crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH =>
+                {
+                    method_denied("physical supervisors may only register for their own claim")
+                }
                 Principal::Anonymous => {
                     return Ok(status_response(tonic::Status::unauthenticated(
                         "anonymous callers may not call authenticated methods",
@@ -1437,7 +1449,8 @@ where
                 Principal::Operator(_)
                 | Principal::Sandbox(_)
                 | Principal::Peer(_)
-                | Principal::Supervisor(_) => None,
+                | Principal::Supervisor(_)
+                | Principal::SupervisorRegistration(_) => None,
             };
             if let Some((denial, status)) = denial {
                 audit::emit_authorization_denial_for(&path, &origin, &principal, denial);
@@ -1716,7 +1729,8 @@ mod tests {
     use tower::Service;
 
     #[derive(Clone)]
-    struct PostCommitTestInterceptor;
+    struct PostCommitTestInterceptor(&'static str);
+    const CREATE_SANDBOX_RPC: &str = "openshell.v1.OpenShell/CreateSandbox";
 
     #[tonic::async_trait]
     impl GatewayInterceptor for PostCommitTestInterceptor {
@@ -1730,7 +1744,7 @@ mod tests {
                 bindings: vec![InterceptorBinding {
                     id: "audit-create-sandbox".to_string(),
                     selector: Some(InterceptorSelector {
-                        rpc: "openshell.v1.OpenShell/CreateSandbox".to_string(),
+                        rpc: self.0.to_string(),
                         service: String::new(),
                         method: String::new(),
                     }),
@@ -1774,13 +1788,16 @@ mod tests {
         Bytes::from(frame)
     }
 
-    async fn post_commit_test_runtime() -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>)
-    {
+    async fn post_commit_test_runtime(
+        rpc: &'static str,
+    ) -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor))
+                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor(
+                    rpc,
+                )))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1794,6 +1811,66 @@ mod tests {
         .unwrap()
         .unwrap();
         (runtime, task)
+    }
+
+    #[tokio::test]
+    async fn direct_ssh_preserves_ssh_session_interceptor_bindings() {
+        use openshell_core::forward::DIRECT_SSH_HEADER;
+        use openshell_core::proto::{
+            GetSandboxRequest, Sandbox, SandboxPhase, TcpForwardFrame, TcpForwardInit,
+            datamodel::v1::ObjectMeta, open_shell_client::OpenShellClient, tcp_forward_frame,
+            tcp_forward_init, workspace_selector,
+        };
+        for rpc in [
+            "openshell.v1.OpenShell/CreateSshSession",
+            "openshell.v1.OpenShell/RevokeSshSession",
+            CREATE_SANDBOX_RPC,
+        ] {
+            let (runtime, task) = post_commit_test_runtime(rpc).await;
+            let mut state = crate::grpc::test_support::test_server_state().await;
+            Arc::get_mut(&mut state).unwrap().gateway_interceptors = Some(runtime);
+            let mut sandbox = Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "agent".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sandbox.set_phase(SandboxPhase::Ready as i32);
+            state.store.put_message(&sandbox).await.unwrap();
+            let mut client = OpenShellClient::new(OpenShellServer::with_interceptor(
+                OpenShellService::new(state),
+                crate::test_support::authenticate_as_dev_user,
+            ));
+            let lookup = GetSandboxRequest {
+                name: "agent".into(),
+                workspace_scope: Some(workspace_selector("default")),
+            };
+            let response = client.get_sandbox(lookup).await.unwrap();
+            assert_eq!(
+                response.metadata().contains_key(DIRECT_SSH_HEADER),
+                rpc == CREATE_SANDBOX_RPC,
+                "{rpc}"
+            );
+            if rpc != CREATE_SANDBOX_RPC {
+                let frame = TcpForwardFrame {
+                    payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
+                        workspace: "default".into(),
+                        sandbox: "agent".into(),
+                        target: Some(tcp_forward_init::Target::DirectSshSandboxId("sb-1".into())),
+                        ..Default::default()
+                    })),
+                };
+                let denied = client
+                    .forward_tcp(tokio_stream::iter([frame]))
+                    .await
+                    .unwrap_err();
+                assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{rpc}");
+            }
+            task.abort();
+        }
     }
 
     #[test]
@@ -1995,7 +2072,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_commit_decode_failure_preserves_committed_response() {
-        let (runtime, interceptor_task) = post_commit_test_runtime().await;
+        let (runtime, interceptor_task) = post_commit_test_runtime(CREATE_SANDBOX_RPC).await;
         let committed = Arc::new(AtomicUsize::new(0));
         let committed_for_service = committed.clone();
         let committed_body = Bytes::from_static(b"malformed committed gRPC response");
@@ -2043,7 +2120,7 @@ mod tests {
             &self,
             request: tonic::Request<DescribeRequest>,
         ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
-            let mut manifest = PostCommitTestInterceptor
+            let mut manifest = PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .describe(request)
                 .await?
                 .into_inner();
@@ -2101,7 +2178,7 @@ mod tests {
             &self,
             request: tonic::Request<ProviderProfileSnapshotRequest>,
         ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
-            PostCommitTestInterceptor
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .snapshot_provider_profiles(request)
                 .await
         }
@@ -3785,6 +3862,33 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn physical_supervisors_reach_only_deferred_registration() {
+            let registration = crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH;
+            for path in crate::auth::method_authz::all_paths() {
+                let (recorder, seen) = PrincipalRecorder::new();
+                let principal = Principal::SupervisorRegistration(
+                    openshell_core::proto::compute::v1::SupervisorRegistrationIdentity::default(),
+                );
+                let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(
+                    Ok(Authentication::Accepted(principal)),
+                ))]);
+                let response = AuthGrpcRouter::new(recorder, Some(chain), None)
+                    .call(empty_request(path))
+                    .await
+                    .unwrap();
+                if path == registration {
+                    assert!(grpc_status(&response).is_none());
+                    assert!(matches!(
+                        *seen.lock().unwrap(),
+                        Some(Principal::SupervisorRegistration(_))
+                    ));
+                } else if !crate::auth::method_authz::is_unauthenticated(path) {
+                    assert_eq!(grpc_status(&response).as_deref(), Some("7"), "{path}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn supervisor_tokens_reach_only_the_assignment_stream() {
             let attach = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
             let supervisor = Principal::Supervisor(crate::auth::principal::SupervisorPrincipal {
@@ -3801,6 +3905,7 @@ mod tests {
             };
             for (method, permitted) in [
                 (attach, true),
+                (crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH, false),
                 ("/openshell.v1.OpenShell/ListSandboxes", false),
                 ("/openshell.v1.OpenShell/ConnectSupervisor", false),
                 ("/openshell.v1.OpenShell/GetSandboxConfig", false),
@@ -4499,6 +4604,39 @@ mod tests {
             assert_boundary_finding(&events[0], &events[1]);
         }
 
+        /// Answers every request with `status` and its details, in the
+        /// response headers, or in the trailers of a stream when `streamed`.
+        #[derive(Clone)]
+        struct DetailedStatusHandler {
+            status: tonic::Status,
+            streamed: bool,
+        }
+
+        impl<B: Send + 'static> Service<Request<B>> for DetailedStatusHandler {
+            type Response = Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: Request<B>) -> Self::Future {
+                use http_body::Frame;
+                use http_body_util::StreamBody;
+                let response = self.status.clone().into_http::<tonic::body::Body>();
+                if !self.streamed {
+                    return Box::pin(async move { Ok(response) });
+                }
+                let trailers = response.headers().clone();
+                let body = tonic::body::Body::new(StreamBody::new(tokio_stream::iter([
+                    Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"frame"))),
+                    Ok(Frame::trailers(trailers)),
+                ])));
+                Box::pin(async move { Ok(Response::new(body)) })
+            }
+        }
+
         /// Answers every request with `code`.
         #[derive(Clone)]
         struct StatusHandler(tonic::Code);
@@ -4749,6 +4887,70 @@ mod tests {
                     detail,
                     "{event}"
                 );
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_mutation_records_the_gateway_error_reason() {
+            use http_body_util::BodyExt;
+            use openshell_core::rpc_error::{ERROR_DOMAIN, ErrorDetails, StatusExt};
+            let with_reason = |reason: &str, domain: &str| {
+                tonic::Status::with_error_details(
+                    tonic::Code::Aborted,
+                    "refused",
+                    ErrorDetails::with_error_info(reason, domain, std::collections::HashMap::new()),
+                )
+            };
+            let cases = [
+                (
+                    openshell_core::rpc_error::resource_version_conflict("stale", Some(7)),
+                    "rejected:aborted:RESOURCE_VERSION_CONFLICT",
+                ),
+                (
+                    openshell_core::rpc_error::failed_precondition(
+                        "REQUEST_OUTCOME_UNCERTAIN",
+                        "uncertain",
+                    ),
+                    "rejected:failed_precondition:REQUEST_OUTCOME_UNCERTAIN",
+                ),
+                (
+                    with_reason("UPSTREAM_REASON", "example.com"),
+                    "rejected:aborted",
+                ),
+                (
+                    with_reason("not a reason", ERROR_DOMAIN),
+                    "rejected:aborted",
+                ),
+                (
+                    with_reason(&"A".repeat(65), ERROR_DOMAIN),
+                    "rejected:aborted",
+                ),
+            ];
+            for streamed in [false, true] {
+                for (status, detail) in &cases {
+                    let capture = OcsfCapture::default();
+                    let _guard = capture.install();
+
+                    let handler = DetailedStatusHandler {
+                        status: status.clone(),
+                        streamed,
+                    };
+                    let res = user_router(handler)
+                        .call(request_with_id("/openshell.v1.OpenShell/UpdateConfig"))
+                        .await
+                        .unwrap();
+                    res.into_body().collect().await.unwrap();
+
+                    let events = authorization_events(&capture);
+                    assert_eq!(events.len(), 1, "{events:?}");
+                    let event = &events[0];
+                    assert_eq!(event["status_id"], 2, "{event}");
+                    assert_eq!(
+                        event["status_detail"], *detail,
+                        "streamed={streamed} {event}"
+                    );
+                    assert_eq!(event["message"], format!("mutation failed: {detail}"));
+                }
             }
         }
 
