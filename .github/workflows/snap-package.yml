@@ -70,7 +70,7 @@ jobs:
       - name: Configure prebuilt binaries
         run: |
           set -euo pipefail
-          chmod +x prebuilt/cli/openshell
+          chmod +x prebuilt/cli/os
           chmod +x prebuilt/prover/openshell-prover
           chmod +x prebuilt/gateway/openshell-gateway
           chmod +x prebuilt/docker-driver/openshell-driver-docker
@@ -82,7 +82,7 @@ jobs:
           set -euo pipefail
           mkdir -p snap/prebuilt
 
-          cp prebuilt/cli/openshell snap/prebuilt/openshell
+          cp prebuilt/cli/os snap/prebuilt/os
           cp prebuilt/prover/openshell-prover snap/prebuilt/openshell-prover
           cp prebuilt/gateway/openshell-gateway snap/prebuilt/openshell-gateway
           cp prebuilt/docker-driver/openshell-driver-docker snap/prebuilt/openshell-driver-docker

@@ -341,7 +341,7 @@ e2e_import_example_provider_profiles() {
 #
 # The browser PKCE flow the CLI normally uses cannot run unattended, so mint an
 # admin access token with Keycloak's password grant and write the same token
-# bundle `openshell gateway login` would have stored. Used only to establish a
+# bundle `os gateway login` would have stored. Used only to establish a
 # setup identity; the tests themselves still authenticate however they choose.
 e2e_register_oidc_admin_session() {
   local config_home=$1
@@ -497,7 +497,7 @@ e2e_build_gateway_binaries() {
   target_dir="$(e2e_cargo_target_dir "${root}")"
   printf -v "${target_var}" '%s' "${target_dir}"
   printf -v "${gateway_var}" '%s' "${OPENSHELL_GATEWAY_BIN:-${target_dir}/debug/openshell-gateway}"
-  printf -v "${cli_var}" '%s' "${OPENSHELL_BIN:-${target_dir}/debug/openshell}"
+  printf -v "${cli_var}" '%s' "${OPENSHELL_BIN:-${target_dir}/debug/os}"
 
   if [ -z "${OPENSHELL_GATEWAY_BIN:-}" ]; then
     echo "Building openshell-gateway..."

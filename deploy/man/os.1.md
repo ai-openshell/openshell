@@ -1,22 +1,22 @@
 ---
-title: OPENSHELL
+title: OS
 section: 1
 header: OpenShell Manual
-footer: openshell
+footer: os
 date: 2026
 ---
 
 # NAME
 
-openshell - CLI for managing OpenShell sandboxes, gateway registrations, and providers
+os - CLI for managing OpenShell sandboxes, gateway registrations, and providers
 
 # SYNOPSIS
 
-**openshell** \[*OPTIONS*\] *COMMAND* \[*ARGS*\]
+**os** \[*OPTIONS*\] *COMMAND* \[*ARGS*\]
 
 # DESCRIPTION
 
-**openshell** is the command-line interface for OpenShell, a platform
+**os** is the command-line interface for OpenShell, a platform
 providing safe, sandboxed runtimes for autonomous AI agents. It manages
 gateway registrations, sandbox lifecycle, credential providers,
 network policies, and provider attachments.
@@ -24,6 +24,10 @@ network policies, and provider attachments.
 The CLI communicates with a gateway server over gRPC. The gateway can
 run as a package-managed systemd user service, a Helm deployment, a
 development task, or behind a cloud reverse proxy.
+
+The CLI was previously named **openshell**. That name still runs the same
+command and prints a rename notice to standard error; it will be removed in a
+future release.
 
 # COMMANDS
 
@@ -168,6 +172,9 @@ development task, or behind a cloud reverse proxy.
 **OPENSHELL_GATEWAY_ENDPOINT**
 :   Direct gateway URL (bypasses metadata lookup).
 
+**OPENSHELL_SUPPRESS_RENAME_WARNING**
+:   Set to any non-empty value to hide the notice printed when the CLI runs as **openshell**.
+
 **ANTHROPIC_API_KEY**, **OPENAI_API_KEY**, **OPENROUTER_API_KEY**
 :   API keys discovered by auto-provider creation.
 
@@ -186,21 +193,21 @@ development task, or behind a cloud reverse proxy.
 
 Register the local RPM gateway and create a sandbox:
 
-    openshell gateway add --local https://127.0.0.1:17670
-    openshell sandbox create -- claude
+    os gateway add --local https://127.0.0.1:17670
+    os sandbox create -- claude
 
 List sandboxes and connect to one:
 
-    openshell sandbox list
-    openshell sandbox connect my-sandbox
+    os sandbox list
+    os sandbox connect my-sandbox
 
 Create a provider from a local environment variable:
 
-    openshell provider create --name openai --type openai --from-existing
+    os provider create --name openai --type openai --from-existing
 
 Check gateway health:
 
-    openshell status
+    os status
 
 # SEE ALSO
 
@@ -208,4 +215,4 @@ Check gateway health:
 
 Full documentation: *https://docs.nvidia.com/openshell/*
 
-Run **openshell** *COMMAND* **--help** for detailed help on any command.
+Run **os** *COMMAND* **--help** for detailed help on any command.

@@ -534,7 +534,7 @@ fn render_connect_page(
                 btn.disabled = false;
                 btn.textContent = 'Connect to Gateway';
                 status.className = 'status status-err';
-                status.textContent = 'Could not reach the CLI. Is openshell still running?';
+                status.textContent = 'Could not reach the CLI. Is os still running?';
             }});
         }}
     </script>

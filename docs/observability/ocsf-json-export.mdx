@@ -79,13 +79,13 @@ Use the `ocsf_json_enabled` setting to toggle JSON export. The setting can be ap
 Global:
 
 ```shell
-openshell settings set --global --key ocsf_json_enabled --value true
+os settings set --global --key ocsf_json_enabled --value true
 ```
 
 Per-sandbox:
 
 ```shell
-openshell settings set my-sandbox --key ocsf_json_enabled --value true
+os settings set my-sandbox --key ocsf_json_enabled --value true
 ```
 
 The setting takes effect on the next poll cycle, by default every 10 seconds. No sandbox restart is required.
@@ -93,7 +93,7 @@ The setting takes effect on the next poll cycle, by default every 10 seconds. No
 To disable:
 
 ```shell
-openshell settings set --global --key ocsf_json_enabled --value false
+os settings set --global --key ocsf_json_enabled --value false
 ```
 
 ### Windows MXC gateways
@@ -141,9 +141,9 @@ podman logs --follow <supervisor-container>
 kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
 ```
 
-JSON stderr output works independently of writable log storage and the diagnostic log filter. Disabling the setting stops new JSON records. The console writer uses a bounded queue of 1,024 complete lines shared by diagnostics, shorthand, and JSON; when the queue is full, new lines are dropped rather than blocking enforcement. Delivery is best-effort, and retention depends on your runtime and external collector. The gateway log API and `openshell logs` continue to return shorthand.
+JSON stderr output works independently of writable log storage and the diagnostic log filter. Disabling the setting stops new JSON records. The console writer uses a bounded queue of 1,024 complete lines shared by diagnostics, shorthand, and JSON; when the queue is full, new lines are dropped rather than blocking enforcement. Delivery is best-effort, and retention depends on your runtime and external collector. The gateway log API and `os logs` continue to return shorthand.
 
-When file logging is available, supervisors also write plain JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable `/var/log`; a missing file sink does not disable JSON stderr output.
+When file logging is available, supervisors also write plain JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in their own filesystem, separate from the workload. `os sandbox exec` cannot read those files. File output requires a writable `/var/log`; a missing file sink does not disable JSON stderr output.
 
 This file contains supervisor-originated events, not the [sandbox-runtime events](/observability/accessing-logs#main-process-output) emitted into workload container logs.
 

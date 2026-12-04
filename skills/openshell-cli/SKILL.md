@@ -5,18 +5,18 @@ description: Guide agents through using the OpenShell CLI (openshell) for sandbo
 
 # OpenShell CLI
 
-Guide agents through using the `openshell` CLI for sandbox and platform management -- from basic operations to advanced multi-step workflows.
+Guide agents through using the `os` CLI for sandbox and platform management -- from basic operations to advanced multi-step workflows.
 
 ## Overview
 
-The OpenShell CLI (`openshell`) is the primary interface for managing sandboxes, providers, policies, settings, exposed services, and gateway registrations. Gateway service lifecycle is handled outside the CLI by packages, systemd, or Helm. This skill teaches agents how to orchestrate CLI commands for common and complex workflows.
+The OpenShell CLI (`os`) is the primary interface for managing sandboxes, providers, policies, settings, exposed services, and gateway registrations. Gateway service lifecycle is handled outside the CLI by packages, systemd, or Helm. This skill teaches agents how to orchestrate CLI commands for common and complex workflows.
 
 **Companion skill**: For creating or modifying sandbox policy YAML content (network rules, L7 inspection, access presets), use the `generate-sandbox-policy` skill. This skill covers the CLI *commands* for the policy lifecycle; `generate-sandbox-policy` covers policy *content authoring*.
 
 **Self-teaching**: The CLI has comprehensive built-in help. When you encounter a command or option not covered in this skill, walk the help tree:
 
 ```bash
-openshell --help                    # Top-level commands
+os --help                    # Top-level commands
 openshell <group> --help            # Subcommands in a group
 openshell <group> <cmd> --help      # Flags for a specific command
 ```
@@ -25,14 +25,14 @@ This is your primary fallback. Use it freely -- the CLI's help output is authori
 
 ## Prerequisites
 
-- `openshell` is on the PATH. Follow the published [installation guide](https://docs.nvidia.com/openshell/latest/about/installation.md) when it is not installed.
+- `os` is on the PATH. Releases before the rename name it `openshell`. Follow the published [installation guide](https://docs.nvidia.com/openshell/latest/about/installation.md) when it is not installed.
 - A reachable OpenShell gateway backed by Docker, Podman, Kubernetes, or the experimental VM driver
 - Docker is running only when using BYOC local builds or a Docker-backed gateway
 - For Kubernetes deployments: `kubectl` and Helm access to the target cluster
 
 ## Authoritative References
 
-Use `openshell --help` and nested `--help` output as the authority for the installed CLI version. Use the published documentation for product concepts and supported workflows:
+Use `os --help` and nested `--help` output as the authority for the installed CLI version. Use the published documentation for product concepts and supported workflows:
 
 - [Manage gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview)
 - [Manage sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview)
@@ -50,22 +50,22 @@ Use this workflow when the user has a gateway endpoint and wants to get a sandbo
 ### Step 1: Register a gateway
 
 ```bash
-openshell gateway add http://127.0.0.1:8080 --local --name local
+os gateway add http://127.0.0.1:8080 --local --name local
 ```
 
-Use an `http://` endpoint only for trusted local port-forwarding or a protected private path. For a gateway behind an authenticated reverse proxy, register its HTTPS endpoint with `openshell gateway add https://gateway.example.com`.
+Use an `http://` endpoint only for trusted local port-forwarding or a protected private path. For a gateway behind an authenticated reverse proxy, register its HTTPS endpoint with `os gateway add https://gateway.example.com`.
 
 ### Step 2: Verify the gateway
 
 ```bash
-openshell status
-openshell whoami
+os status
+os whoami
 ```
 
 Confirm the gateway is reachable, authentication is valid or not required, and
 the output shows a version. `Status: Connected` only proves the public health
 endpoint is reachable; inspect the separate `Authentication` line before
-running protected commands. `openshell whoami` reports the identity validated
+running protected commands. `os whoami` reports the identity validated
 by the gateway, including the subject an administrator uses for workspace
 membership. Add `--output json` for automation.
 
@@ -74,7 +74,7 @@ membership. Add `--output json` for automation.
 The simplest way to get a sandbox running:
 
 ```bash
-openshell sandbox create
+os sandbox create
 ```
 
 This creates a sandbox whose canonical main process is `/bin/bash -l` and
@@ -108,8 +108,8 @@ exist but a profile with that ID is available, the CLI can create it from local
 credentials:
 
 ```bash
-openshell sandbox create --from registry.example.com/your-org/claude-agent:latest --provider claude-code -- claude
-openshell sandbox create --from registry.example.com/your-org/codex-agent:latest --provider codex -- codex
+os sandbox create --from registry.example.com/your-org/claude-agent:latest --provider claude-code -- claude
+os sandbox create --from registry.example.com/your-org/codex-agent:latest --provider codex -- codex
 ```
 
 The agent will be prompted interactively if credentials are missing.
@@ -119,7 +119,7 @@ The agent will be prompted interactively if credentials are missing.
 Exit the sandbox shell with `exit`, or detach with Ctrl-D, then:
 
 ```bash
-openshell sandbox delete <name>
+os sandbox delete <name>
 ```
 
 ---
@@ -129,14 +129,14 @@ openshell sandbox delete <name>
 Providers supply credentials and provider-specific configuration to sandboxes. Provider profiles are import-only: a gateway serves exactly what an operator imported, and a new gateway serves an empty catalog. Never rely on a hard-coded type list or on a legacy alias such as `gh` or `claude` — `--type` matches a profile ID exactly. Discover the profiles available on the selected gateway:
 
 ```shell
-openshell profile list
-openshell profile list --type provider --output json
+os profile list
+os profile list --type provider --output json
 ```
 
 ### Create a provider from local credentials
 
 ```bash
-openshell provider create --name my-github --type github --from-existing
+os provider create --name my-github --type github --from-existing
 ```
 
 The `--from-existing` flag discovers credentials from local state (e.g., `gh auth` tokens, Claude config files).
@@ -144,7 +144,7 @@ The `--from-existing` flag discovers credentials from local state (e.g., `gh aut
 ### Create a provider with explicit credentials
 
 ```bash
-openshell provider create --name my-openai --type openai \
+os provider create --name my-openai --type openai \
   --credential OPENAI_API_KEY
 ```
 
@@ -193,10 +193,10 @@ flags. Labels work with each credential source. List selectors require every
 comma-separated key-value pair to match and apply before pagination.
 
 ```shell
-openshell provider create --name public-pypi --type pypi --label env=dev --label team=ml
-openshell provider list --label-selector env=dev,team=ml
-openshell provider list --all-workspaces --label-selector team=ml --output json
-openshell provider get public-pypi
+os provider create --name public-pypi --type pypi --label env=dev --label team=ml
+os provider list --label-selector env=dev,team=ml
+os provider list --all-workspaces --label-selector team=ml --output json
+os provider get public-pypi
 ```
 
 Use an imported profile, such as `pypi` in this example. `get` displays labels;
@@ -207,12 +207,12 @@ Admin access. Preserve the selector and workspace scope when passing the next
 ### Inspect and manage provider profiles
 
 ```shell
-openshell profile describe github
-openshell profile export github --output yaml
-openshell profile lint --file ./my-profile.yaml
-openshell profile import --file ./my-profile.yaml
-openshell profile lint --url https://example.com/profiles/my-profile.yaml
-openshell profile import --url https://example.com/profiles/my-profile.yaml
+os profile describe github
+os profile export github --output yaml
+os profile lint --file ./my-profile.yaml
+os profile import --file ./my-profile.yaml
+os profile lint --url https://example.com/profiles/my-profile.yaml
+os profile import --url https://example.com/profiles/my-profile.yaml
 ```
 
 `--url` accepts one HTTP or HTTPS YAML or JSON profile. Review its endpoint and
@@ -225,16 +225,16 @@ Existing scripts can continue using `provider list-profiles` and `provider profi
 
 ### List, inspect, update, delete
 
-Use `openshell sandbox provider status --help` and the attach, detach, and update help to find the installed version's wait options. Add `--wait` when the next step depends on a provider change taking effect. Without it, a successful command only confirms that the gateway saved the change. Save the returned `receipt_id` to check that same change later, and inspect the result for every selected sandbox. Credential refresh status confirms that OpenShell obtained credentials; provider status confirms that the sandbox applied them, activated the policy, and updated the environment for new processes. If the status is `superseded`, explain that a later change replaced the request and inspect that change separately.
+Use `os sandbox provider status --help` and the attach, detach, and update help to find the installed version's wait options. Add `--wait` when the next step depends on a provider change taking effect. Without it, a successful command only confirms that the gateway saved the change. Save the returned `receipt_id` to check that same change later, and inspect the result for every selected sandbox. Credential refresh status confirms that OpenShell obtained credentials; provider status confirms that the sandbox applied them, activated the policy, and updated the environment for new processes. If the status is `superseded`, explain that a later change replaced the request and inspect that change separately.
 
 If attach, detach, or update reports `CONFIG_OPERATION_STORAGE_UNCERTAIN`, explain that the change may already be saved and its readiness receipt may be unavailable. Do not blindly retry the mutation. Inspect the provider and sandbox state and reconcile the saved change before deciding on another mutation; the error proves neither rollback nor readiness.
 
 ```bash
-openshell provider list
-openshell provider list --output json
-openshell provider get my-github
-openshell provider update my-github --from-existing
-openshell provider delete my-github
+os provider list
+os provider list --output json
+os provider get my-github
+os provider update my-github --from-existing
+os provider delete my-github
 ```
 
 `provider update` does not take `--type`. It updates credentials, config, or credential expiry on the existing provider.
@@ -246,18 +246,18 @@ For an external updater whose workload must retain its original environment refe
 Use refresh commands only when the provider profile and gateway support refreshable credentials:
 
 ```bash
-openshell provider refresh status my-provider
-openshell provider refresh configure my-provider \
+os provider refresh status my-provider
+os provider refresh configure my-provider \
   --credential-key MS_GRAPH_ACCESS_TOKEN \
   --strategy oauth2-refresh-token \
   --secret-material-env REFRESH_TOKEN=MS_GRAPH_REFRESH_TOKEN \
   --credential-expires-at 2026-07-16T00:00:00Z
-openshell provider refresh rotate my-provider --credential-key ACCESS_TOKEN
+os provider refresh rotate my-provider --credential-key ACCESS_TOKEN
 ```
 
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
-When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches the token endpoints it was created with (`--allowed-endpoint`); one created without them is reveal-only and cannot be referenced. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `os secret update` reaches every referencing provider at its next refresh. A secret only reaches the token endpoints it was created with (`--allowed-endpoint`); one created without them is reveal-only and cannot be referenced. and `os secret delete` fails while a refresh references it; run `os provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `os secret --help`.
 
 For GitHub App installations, check installed refresh help for
 `github-app-installation` and read the
@@ -336,7 +336,7 @@ workload handles, so restart processes holding them.
 ### Create with options
 
 ```bash
-openshell sandbox create \
+os sandbox create \
   --name my-sandbox \
   --provider my-github \
   --provider my-claude \
@@ -391,14 +391,14 @@ Create from a reusable workload template when several sandboxes should share
 image, environment, sizing, or driver-specific configuration:
 
 ```bash
-openshell sandbox template create gpu-kata \
+os sandbox template create gpu-kata \
   --image registry.example.com/agents/python:latest \
   --cpu 2 \
   --memory 4Gi \
   --gpu 1 \
   --driver-config-json '{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}'
 
-openshell sandbox create --name my-sandbox --template gpu-kata --provider my-github -- claude
+os sandbox create --name my-sandbox --template gpu-kata --provider my-github -- claude
 ```
 
 Driver config is disabled by default. These template and one-off
@@ -414,18 +414,18 @@ denial. Put driver config on a template only when it should be reused.
 ### Manage sandbox workload templates
 
 ```bash
-openshell sandbox template create gpu-kata \
+os sandbox template create gpu-kata \
   --image registry.example.com/agents/python:latest \
   --cpu 2 \
   --memory 4Gi \
   --gpu 1 \
   --label team=runtime \
   --env FEATURE_FLAG=on
-openshell sandbox template list
-openshell sandbox template list --label-selector team=runtime
-openshell sandbox template list --all-workspaces --output json
-openshell sandbox template get gpu-kata
-openshell sandbox template delete gpu-kata
+os sandbox template list
+os sandbox template list --label-selector team=runtime
+os sandbox template list --all-workspaces --output json
+os sandbox template get gpu-kata
+os sandbox template delete gpu-kata
 ```
 
 Template `--image` accepts an OCI image reference. If omitted, the gateway
@@ -436,9 +436,9 @@ the initial command stay on `sandbox create`.
 ### List and inspect sandboxes
 
 ```bash
-openshell sandbox list
-openshell sandbox list --selector team=agents --output json
-openshell sandbox get my-sandbox
+os sandbox list
+os sandbox list --selector team=agents --output json
+os sandbox get my-sandbox
 ```
 
 Most commands with an optional sandbox name use the last-used sandbox. Pass an explicit name in automation.
@@ -446,8 +446,8 @@ Most commands with an optional sandbox name use the last-used sandbox. Pass an e
 ### Connect to a running sandbox
 
 ```bash
-openshell sandbox connect my-sandbox
-openshell sandbox connect my-sandbox --editor vscode
+os sandbox connect my-sandbox
+os sandbox connect my-sandbox --editor vscode
 ```
 
 Attaches to the sandbox's existing canonical main process. Disconnecting leaves
@@ -464,7 +464,7 @@ attachment, `Ctrl-C` or `Ctrl-D` exits the viewer and leaves main and other
 attachments running. Configure VS Code Remote-SSH with:
 
 ```bash
-openshell sandbox ssh-config my-sandbox >> ~/.ssh/config
+os sandbox ssh-config my-sandbox >> ~/.ssh/config
 ```
 
 A writable attachment that finds another attachment holding stdin reports `attached read-only; retry input after the owner disconnects`. Automatic recovery can hit this when it reattaches before the supervisor closes the dead connection. The supervisor closes a connection 60 seconds after it last received bytes from it, which can be later than 60 seconds after the network failed if the relay buffered data. After the old owner disconnects or times out, send the input you meant to type next. If stdin is free, the attachment prints `input enabled` and forwards that input to the process, so do not probe with Enter or a prompt answer such as `y`. If nothing prints, the old connection still holds stdin. Input sent while the attachment was read-only never reaches the process, so send it again later. `Ctrl-C`, `Ctrl-D`, and `Ctrl-P` then `Ctrl-Q` still exit a read-only attachment instead of enabling input; enable input first if you need `Ctrl-C` to interrupt the process. Recovery never takes stdin from a healthy owner, and an explicitly read-only attachment stays read-only.
@@ -482,10 +482,10 @@ An explicit `sandbox stop` cancels a pending restart.
 
 ```bash
 # Upload local files to the sandbox working directory
-openshell sandbox upload my-sandbox ./src
+os sandbox upload my-sandbox ./src
 
 # Download a path relative to the sandbox working directory
-openshell sandbox download my-sandbox output ./local-output
+os sandbox download my-sandbox output ./local-output
 ```
 
 Uploads use bounded streaming and wait for sandbox input consumption; the 4 MiB process-input budget is not a total upload-size limit. Upgrade both the CLI and the supervisor runtime used by the sandbox. An older supervisor rejects the upload protocol before file data is sent. Failed or canceled uploads may leave incomplete files in the destination; check it before retrying or remove the partial files.
@@ -505,8 +505,8 @@ within it.
 ### Execute a non-interactive command
 
 ```bash
-openshell sandbox exec my-sandbox --workdir /workspace -- ls -la
-openshell sandbox exec --name my-sandbox --env MODE=test -- cargo test
+os sandbox exec my-sandbox --workdir /workspace -- ls -la
+os sandbox exec --name my-sandbox --env MODE=test -- cargo test
 ```
 
 The sandbox is a positional name or `--name`, not both; omit it to use the
@@ -526,11 +526,11 @@ provider instead of passing API keys, tokens, or other secrets to `sandbox exec`
 ### Change attached providers
 
 ```bash
-openshell sandbox provider list my-sandbox
-openshell sandbox provider list my-sandbox --output json
-openshell sandbox provider attach my-sandbox my-github --wait --timeout 30
-openshell sandbox provider status my-sandbox my-github --output json
-openshell sandbox provider detach my-sandbox my-github --wait --timeout 30
+os sandbox provider list my-sandbox
+os sandbox provider list my-sandbox --output json
+os sandbox provider attach my-sandbox my-github --wait --timeout 30
+os sandbox provider status my-sandbox my-github --output json
+os sandbox provider detach my-sandbox my-github --wait --timeout 30
 ```
 
 Structured attachment output contains provider names, types, and sorted
@@ -541,24 +541,24 @@ config values.
 
 ```bash
 # Recent logs
-openshell logs my-sandbox
+os logs my-sandbox
 
 # Stream live logs
-openshell logs my-sandbox --tail
+os logs my-sandbox --tail
 
 # Filter by source and level
-openshell logs my-sandbox --tail --source sandbox --level warn
+os logs my-sandbox --tail --source sandbox --level warn
 
 # Logs from the last 5 minutes
-openshell logs my-sandbox --since 5m
+os logs my-sandbox --since 5m
 ```
 
 ### Delete sandboxes
 
 ```bash
-openshell sandbox delete my-sandbox
-openshell sandbox delete sandbox-1 sandbox-2 sandbox-3   # Multiple at once
-openshell sandbox delete --all
+os sandbox delete my-sandbox
+os sandbox delete sandbox-1 sandbox-2 sandbox-3   # Multiple at once
+os sandbox delete --all
 ```
 
 `deletion accepted` means cleanup is still pending. Inspect the sandbox until
@@ -572,8 +572,8 @@ Use stop to halt compute while retaining the sandbox and its persistent
 workspace:
 
 ```bash
-openshell sandbox stop [name]
-openshell sandbox start [name]
+os sandbox stop [name]
+os sandbox start [name]
 ```
 
 Both commands default to the last-used sandbox. Stop stops background
@@ -613,8 +613,8 @@ On a gateway whose compute driver and isolation backend support it, suspend
 freezes a `Ready` sandbox and retains its memory state:
 
 ```bash
-openshell sandbox suspend [name]
-openshell sandbox resume [name]
+os sandbox suspend [name]
+os sandbox resume [name]
 ```
 
 Suspend waits for `Suspended`, then stops background forwards. A rejected
@@ -686,7 +686,7 @@ This is the most important multi-step workflow. It enables a tight feedback cycl
 
 **Key concept**: Policies have static fields (immutable after activation: `filesystem_policy`, `landlock`, `process`) and two dynamic fields: `network_policies` and `network_middlewares`. Both dynamic fields can be updated without recreating the sandbox when the selected compute driver supports live policy updates. Drivers without the standard supervisor fetch revisions through the sandbox configuration API and report whether they loaded them.
 
-If startup reports `ConfigurationInvalid`, inspect `openshell sandbox get` and
+If startup reports `ConfigurationInvalid`, inspect `os sandbox get` and
 repair the complete policy or provider set through the gateway. The workload
 has not started on its first activation, so static fields can also be replaced
 during this initial repair. A previously activated sandbox retains static-field
@@ -728,14 +728,14 @@ Create sandbox with initial policy
   Verify reload succeeded ─────────┘
 ```
 
-Validate an authored policy offline with `openshell policy lint policy.yaml`
+Validate an authored policy offline with `os policy lint policy.yaml`
 before creating or updating a sandbox. Gateway-dependent provider, middleware
 registration, image and driver checks are deferred until application.
 
 ### Step 1: Create sandbox with initial policy
 
 ```bash
-openshell sandbox create --name dev --from registry.example.com/your-org/claude-agent:latest --policy ./initial-policy.yaml -- claude
+os sandbox create --name dev --from registry.example.com/your-org/claude-agent:latest --policy ./initial-policy.yaml -- claude
 ```
 
 Sandboxes stay alive by default for iteration. Add `--no-keep` only when the sandbox should be deleted automatically after the initial session.
@@ -745,7 +745,7 @@ Sandboxes stay alive by default for iteration. Add `--no-keep` only when the san
 In a separate terminal or as the agent:
 
 ```bash
-openshell logs dev --tail --source sandbox
+os logs dev --tail --source sandbox
 ```
 
 Look for `DENIED` log lines. `NET:OPEN [MED] DENIED` marks a blocked connection, and `HTTP:<METHOD> [MED] DENIED` marks a blocked request. Policy events are INFO-level log records, so do not add `--level warn`. The logs include:
@@ -758,7 +758,7 @@ Look for `DENIED` log lines. `NET:OPEN [MED] DENIED` marks a blocked connection,
 
 ```bash
 set -o pipefail
-openshell policy get dev --base | sed '1,/^---$/d' > current-policy.yaml
+os policy get dev --base | sed '1,/^---$/d' > current-policy.yaml
 ```
 
 `--base` returns the editable policy without provider-composed entries; OpenShell composes attached provider rules separately. The command prints revision details, a `---` line, and then the policy YAML. The `sed` expression keeps only the YAML, because `policy set` cannot parse the revision details. Use `--full` only to inspect the effective policy, not as input to `policy set`.
@@ -786,7 +786,7 @@ and `debug-openshell-cluster` to investigate middleware failures.
 ### Step 5: Push the updated policy
 
 ```bash
-openshell policy set dev --policy current-policy.yaml --wait
+os policy set dev --policy current-policy.yaml --wait
 ```
 
 The gateway validates the complete effective candidate—including attached
@@ -808,7 +808,7 @@ The `--wait` flag blocks until the sandbox confirms the policy is loaded (polls 
 ### Step 6: Verify the update
 
 ```bash
-openshell policy list dev
+os policy list dev
 ```
 
 Check that the latest revision shows status `loaded`. If `failed`, check the error column for details.
@@ -822,23 +822,23 @@ Return to Step 2. Continue monitoring logs and refining the policy until all req
 View all revisions to understand how the policy evolved:
 
 ```bash
-openshell policy list dev --page-size 50
-openshell policy list dev --output json
+os policy list dev --page-size 50
+os policy list dev --output json
 ```
 
 Fetch a specific historical revision:
 
 ```bash
-openshell policy get dev --rev 3 --full
+os policy get dev --rev 3 --full
 ```
 
 Gateway-global policy commands use `--global` and require confirmation unless `--yes` is supplied:
 
 ```bash
-openshell policy get --global --full
-openshell policy set --global --policy ./global-policy.yaml
-openshell policy list --global
-openshell policy delete --global
+os policy get --global --full
+os policy set --global --policy ./global-policy.yaml
+os policy list --global
+os policy delete --global
 ```
 
 Avoid `--yes` during interactive work. A global policy locks policy control for all sandboxes on the gateway.
@@ -848,10 +848,10 @@ Avoid `--yes` during interactive work. A global policy locks policy control for 
 Sandboxes created with `--approval-mode manual` place every proposal in the review inbox. `auto` approves only valid effective-policy candidates with an empty prover delta; findings still require review. The CLI binds approval to the candidate's current review token. If live policy, provider, or credential inputs change, approval leaves the chunk pending with a refreshed candidate and requires a fresh review.
 
 ```bash
-openshell rule get dev --status pending
-openshell rule approve dev --chunk-id <chunk-id>
-openshell rule reject dev --chunk-id <chunk-id> --reason "too broad"
-openshell rule history dev
+os rule get dev --status pending
+os rule approve dev --chunk-id <chunk-id>
+os rule reject dev --chunk-id <chunk-id> --reason "too broad"
+os rule history dev
 ```
 
 Review the proposed scope, candidate hash, prover findings, and application errors before approval. Treat `rule approve-all --include-security-flagged` as a high-risk bulk action.
@@ -868,7 +868,7 @@ Build a custom container image and run it as a sandbox.
 
 ```bash
 docker build -t my-app:latest .
-openshell sandbox create --from my-app:latest --name my-app
+os sandbox create --from my-app:latest --name my-app
 ```
 
 The `--from` flag accepts an explicit OCI image reference such as `myregistry.com/img:tag`. It does not expand catalog aliases. Build local Dockerfiles first with the same container engine as the local gateway, then pass the image tag.
@@ -887,10 +887,10 @@ files, mounted volumes, or devices.
 
 ```bash
 # Foreground (blocks)
-openshell forward start 8080 my-app
+os forward start 8080 my-app
 
 # Background (returns immediately)
-openshell forward start 8080 my-app -d
+os forward start 8080 my-app -d
 ```
 
 The service is now reachable at `localhost:8080`.
@@ -901,17 +901,17 @@ managed by `forward stop`; foreground forwards end when the command exits.
 Manage or iterate on the sandbox:
 
 ```bash
-openshell forward list
-openshell forward stop 8080 my-app
-openshell sandbox delete my-app
-openshell sandbox create --from my-app:latest --name my-app --forward 8080
+os forward list
+os forward stop 8080 my-app
+os sandbox delete my-app
+os sandbox create --from my-app:latest --name my-app --forward 8080
 ```
 
 Use structured output when automation needs the tracked forward metadata and
 validated process state:
 
 ```bash
-openshell forward list --output json
+os forward list --output json
 ```
 
 Each record includes `workspace`, `sandbox`, `bind_address`, `port`, `pid`, and
@@ -921,7 +921,7 @@ process identity; it does not probe the forwarded socket.
 Create and forward in one command:
 
 ```bash
-openshell sandbox create --from my-app:latest --forward 8080 -- ./start-server.sh
+os sandbox create --from my-app:latest --forward 8080 -- ./start-server.sh
 ```
 
 The `--forward` flag starts a background port forward before the command runs.
@@ -933,7 +933,7 @@ Support a human working in a sandbox while an agent monitors activity and refine
 Create the sandbox and keep it alive:
 
 ```bash
-openshell sandbox create \
+os sandbox create \
   --name work-session \
   --provider github \
   --provider claude \
@@ -943,21 +943,21 @@ openshell sandbox create \
 Tell the user to connect in another shell:
 
 ```bash
-openshell sandbox connect work-session
-openshell sandbox connect work-session --editor vscode
+os sandbox connect work-session
+os sandbox connect work-session --editor vscode
 ```
 
 Monitor denied activity:
 
 ```bash
-openshell logs work-session --tail --source sandbox
+os logs work-session --tail --source sandbox
 ```
 
 When denied actions appear:
 
 1. Prefer incremental updates for additive network changes:
-   `openshell policy update work-session --add-endpoint api.github.com:443:read-only:rest:enforce --binary /usr/bin/gh --wait`
-   `openshell policy update work-session --rule-name allow_api_github_com_443 --binary /usr/bin/gh --add-allow 'api.github.com:443:POST:/repos/*/issues' --wait`
+   `os policy update work-session --add-endpoint api.github.com:443:read-only:rest:enforce --binary /usr/bin/gh --wait`
+   `os policy update work-session --rule-name allow_api_github_com_443 --binary /usr/bin/gh --add-allow 'api.github.com:443:POST:/repos/*/issues' --wait`
 
    A rule authorizes every binary it lists to reach every endpoint it lists, so
    an update that adds a binary or an endpoint to an existing rule must declare
@@ -973,15 +973,15 @@ When denied actions appear:
    `policy update` cannot express, including any change that would otherwise
    require restating a large existing scope. Filesystem, Landlock, and process
    changes still require recreating the sandbox:
-   `openshell policy get work-session --base | sed '1,/^---$/d' > policy.yaml`
+   `os policy get work-session --base | sed '1,/^---$/d' > policy.yaml`
    Modify the policy with the `generate-sandbox-policy` skill.
-   `openshell policy set work-session --policy policy.yaml --wait`
-3. Verify with `openshell policy list work-session`.
+   `os policy set work-session --policy policy.yaml --wait`
+3. Verify with `os policy list work-session`.
 
 The user does not need to disconnect. Policy updates are hot-reloaded; `--wait` blocks until the sandbox confirms the revision or the timeout expires. Delete the sandbox when the session ends:
 
 ```bash
-openshell sandbox delete work-session
+os sandbox delete work-session
 ```
 
 ## Workflow 7: Inference with Attached Providers
@@ -991,10 +991,10 @@ services. Import or select a profile that authorizes the provider's native
 endpoint, create the provider, and attach it only to sandboxes that need it:
 
 ```bash
-openshell provider profile import -f ./inference-provider.yaml
-openshell provider create --name model-provider --type <profile-id> --credential <KEY>
-openshell sandbox provider attach work-session model-provider --wait --timeout 30
-openshell sandbox exec work-session -- <client-command>
+os provider profile import -f ./inference-provider.yaml
+os provider create --name model-provider --type <profile-id> --credential <KEY>
+os sandbox provider attach work-session model-provider --wait --timeout 30
+os sandbox exec work-session -- <client-command>
 ```
 
 The application owns the native base URL, model, request shape, and timeout.
@@ -1012,24 +1012,24 @@ revokes retained references and removes them from future process environments.
 List, switch, and verify gateways:
 
 ```bash
-openshell gateway select
-openshell gateway list --output json
-openshell gateway select production
-openshell gateway info --name production
-openshell status
+os gateway select
+os gateway list --output json
+os gateway select production
+os gateway info --name production
+os status
 ```
 
-`openshell gateway info` reports the immutable startup snapshot for compute drivers, credential drivers, gateway interceptors, and supervisor middleware. Use each entry's protocol version, implementation version, supported capabilities, and gateway requirements when diagnosing extension skew; implementation versions do not identify underlying Docker, Kubernetes, or credential backends.
+`os gateway info` reports the immutable startup snapshot for compute drivers, credential drivers, gateway interceptors, and supervisor middleware. Use each entry's protocol version, implementation version, supported capabilities, and gateway requirements when diagnosing extension skew; implementation versions do not identify underlying Docker, Kubernetes, or credential backends.
 
 Register or remove gateways:
 
 ```bash
-openshell gateway add http://127.0.0.1:8080 --local --name local
-openshell gateway add https://gateway.example.com --name production
-openshell gateway remove local
+os gateway add http://127.0.0.1:8080 --local --name local
+os gateway add https://gateway.example.com --name production
+os gateway remove local
 ```
 
-`https://` registrations default to edge authentication. Use `gateway login` and `gateway logout` to refresh or clear stored authentication. For an OIDC gateway, supply `--oidc-issuer` and, when needed, `--oidc-client-id`, `--oidc-audience`, and `--oidc-scopes`. If automatic OIDC refresh fails, protected commands stop before sending an RPC and direct the user to run `openshell gateway login <name>`; `openshell status` still reports gateway reachability and authentication separately. For remote mTLS gateways, use `--remote USER@HOST` or an `ssh://` endpoint.
+`https://` registrations default to edge authentication. Use `gateway login` and `gateway logout` to refresh or clear stored authentication. For an OIDC gateway, supply `--oidc-issuer` and, when needed, `--oidc-client-id`, `--oidc-audience`, and `--oidc-scopes`. If automatic OIDC refresh fails, protected commands stop before sending an RPC and direct the user to run `os gateway login <name>`; `os status` still reports gateway reachability and authentication separately. For remote mTLS gateways, use `--remote USER@HOST` or an `ssh://` endpoint.
 
 For one-off automation, `--gateway-endpoint URL` connects directly without stored metadata. Limit `--gateway-insecure` to explicitly trusted development endpoints.
 
@@ -1049,20 +1049,20 @@ For Docker, Podman, and VM-backed gateways, inspect the gateway process or conta
 Manage sandbox-scoped or gateway-global settings:
 
 ```bash
-openshell settings get work-session
-openshell settings set work-session --key ocsf_json_enabled --value true
-openshell settings delete work-session --key ocsf_json_enabled
+os settings get work-session
+os settings set work-session --key ocsf_json_enabled --value true
+os settings delete work-session --key ocsf_json_enabled
 
-openshell settings get --global --json
-openshell settings set --global --key ocsf_json_enabled --value true
+os settings get --global --json
+os settings set --global --key ocsf_json_enabled --value true
 ```
 
-Enabling `ocsf_json_enabled` adds compact `OCSF-JSON` records to the supervisor's stderr, alongside shorthand, and to its JSONL file when file storage is available. Collect these records through the supervisor's platform logs (`docker logs`, `podman logs`, or `kubectl logs`); `openshell logs` still serves shorthand. Match the `OCSF-JSON` marker after the timestamp and parse the remainder as JSON. See the published [OCSF JSON export guide](https://docs.nvidia.com/openshell/latest/observability/ocsf-json-export) for delivery and retention limits.
+Enabling `ocsf_json_enabled` adds compact `OCSF-JSON` records to the supervisor's stderr, alongside shorthand, and to its JSONL file when file storage is available. Collect these records through the supervisor's platform logs (`docker logs`, `podman logs`, or `kubectl logs`); `os logs` still serves shorthand. Match the `OCSF-JSON` marker after the timestamp and parse the remainder as JSON. See the published [OCSF JSON export guide](https://docs.nvidia.com/openshell/latest/observability/ocsf-json-export) for delivery and retention limits.
 
 Global mutations prompt for confirmation. Use `--yes` only in reviewed automation.
 
 `policy_validation_failure_mode` is gateway startup configuration, not a
-mutable `openshell settings` key. Set it under `[openshell.gateway]` in
+mutable `os settings` key. Set it under `[openshell.gateway]` in
 `gateway.toml` and restart the gateway. The security-first default is
 `fail_closed`; `retain_last_valid` is an explicit availability tradeoff. OCSF
 configuration events state whether the previous generation is active after a
@@ -1074,13 +1074,13 @@ Use `forward` for local access and `service` for a gateway-managed HTTP endpoint
 
 ```bash
 # SSH-based same-port forwarding; optional bind address is accepted.
-openshell forward start 127.0.0.1:8080 my-app -d
+os forward start 127.0.0.1:8080 my-app -d
 
 # gRPC relay to a loopback TCP service, with an optional dynamic local port.
-openshell forward service my-app --target-port 8000 --local 127.0.0.1:0
+os forward service my-app --target-port 8000 --local 127.0.0.1:0
 
 # Create a sandbox with its unnamed HTTP or WebSocket service exposed.
-openshell sandbox create \
+os sandbox create \
   --name my-app \
   --from my-app:latest \
   --expose 8080 \
@@ -1089,24 +1089,24 @@ openshell sandbox create \
   -- ./start-server.sh
 
 # Expose and manage a named HTTP service.
-openshell service expose my-app 8080 web \
+os service expose my-app 8080 web \
   --authorization-mode bearer-passthrough
-openshell service list my-app
-openshell service list my-app --output json
-openshell service get my-app web
-openshell service delete my-app web
+os service list my-app
+os service list my-app --output json
+os service get my-app web
+os service delete my-app web
 
 # Expose a service that listens for cleartext HTTP/2, such as native gRPC.
-openshell service expose my-app 50051 agent --backend-http-version 2
+os service expose my-app 50051 agent --backend-http-version 2
 ```
 
-Use `openshell service list --all-workspaces` for a Platform Admin view across
+Use `os service list --all-workspaces` for a Platform Admin view across
 workspaces. A sandbox name and `--all-workspaces` are mutually exclusive.
 
 `sandbox create --expose PORT` registers the unnamed endpoint in the create
 request and keeps the sandbox running. Add `--output json` for automation; the
 result contains a `service_urls` map whose empty key is the unnamed endpoint.
-Use `openshell service expose` after creation to add or update named endpoints.
+Use `os service expose` after creation to add or update named endpoints.
 An HTTP/2 backend requires the supervisor application listener. Clients use the
 application URL with HTTP/2 over TLS.
 
@@ -1132,19 +1132,19 @@ Prefer loopback binds unless the user explicitly needs LAN-visible local access.
 
 When you encounter a command or option not covered in this skill:
 
-1. **Start broad**: `openshell --help` to see all command groups.
-2. **Narrow down**: `openshell <group> --help` to see subcommands (e.g., `openshell sandbox --help`).
-3. **Get specific**: `openshell <group> <cmd> --help` for flags and usage (e.g., `openshell sandbox create --help`).
+1. **Start broad**: `os --help` to see all command groups.
+2. **Narrow down**: `openshell <group> --help` to see subcommands (e.g., `os sandbox --help`).
+3. **Get specific**: `openshell <group> <cmd> --help` for flags and usage (e.g., `os sandbox create --help`).
 
 The CLI help is always authoritative. If the help output contradicts this skill, follow the help output -- the CLI may have been updated since this skill was written.
 
 ### Example: discovering an unfamiliar command
 
 ```bash
-$ openshell sandbox --help
+$ os sandbox --help
 # Shows: create, get, list, stop, start, delete, exec, connect, upload, download, ssh-config, provider, template
 
-$ openshell sandbox upload --help
+$ os sandbox upload --help
 # Shows: positional arguments (name, path, dest), usage examples
 ```
 

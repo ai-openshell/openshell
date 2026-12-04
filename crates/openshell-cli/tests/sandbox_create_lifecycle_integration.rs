@@ -3197,7 +3197,7 @@ async fn ssh_profile_credentials_follow_the_selected_endpoint() {
     prepare_cli_xdg(&server, &xdg, "openshell");
     write_oidc_test_credentials(&server, &xdg, "https://unused.invalid", 4_102_444_800);
     let cli = || {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
         command
             .env_remove("OPENSHELL_GATEWAY")
             .env_remove("OPENSHELL_GATEWAY_ENDPOINT")
@@ -3334,7 +3334,7 @@ async fn selected_ssh_profile_wins_over_an_active_profile_on_the_same_host() {
     .into_iter()
     .enumerate()
     {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"))
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"))
             .args(args)
             .env("OPENSHELL_GATEWAY", "openshell")
             .env("OPENSHELL_GATEWAY_ENDPOINT", &endpoint)
@@ -3637,7 +3637,7 @@ async fn run_cli_sandbox_create_with_xdg_and_env(
     extra_args: &[&str],
     environment: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("OPENSHELL_")) {
         cmd.env_remove(&key);
     }
@@ -3780,8 +3780,14 @@ async fn sandbox_create_upload_warns_and_reaches_ssh_outside_git_repository() {
                 stderr.contains("Sandbox 'upload-non-repository' was created and still exists"),
                 "{stderr}"
             );
-            assert!(stderr.contains("openshell sandbox upload"), "{stderr}");
-            assert!(stderr.contains("openshell sandbox delete"), "{stderr}");
+            // The diagnostic wraps at the terminal width, so compare unwrapped words.
+            let unwrapped = stderr
+                .split_whitespace()
+                .filter(|word| *word != "│")
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(unwrapped.contains("os sandbox upload"), "{stderr}");
+            assert!(unwrapped.contains("os sandbox delete"), "{stderr}");
             assert_eq!(create_requests(&server).await.len(), 1);
             assert!(
                 fake_ssh_dir.path().join("ssh.called").is_file(),
@@ -3844,7 +3850,7 @@ async fn run_cli_sandbox_template_create(
         fs::copy(server.dir.path().join(filename), tls_dir.join(filename)).unwrap();
     }
 
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("OPENSHELL_")) {
         cmd.env_remove(&key);
     }
@@ -3987,7 +3993,7 @@ async fn sandbox_create_fails_before_mutation_when_expired_oidc_refresh_is_rejec
         "unexpected error: {stderr}"
     );
     assert!(
-        stderr.contains("openshell gateway login openshell"),
+        stderr.contains("os gateway login openshell"),
         "error should explain how to re-authenticate: {stderr}"
     );
     assert!(
@@ -4098,7 +4104,7 @@ async fn sandbox_template_create_warns_for_credential_env_vars() {
     );
     assert!(
         stderr.contains(
-            "openshell provider create --name my-openai --type openai --credential OPENAI_API_KEY"
+            "os provider create --name my-openai --type openai --credential OPENAI_API_KEY"
         ),
         "warning should recommend existing-credential provider setup: {stderr}"
     );
@@ -4142,7 +4148,7 @@ async fn sandbox_template_create_suppresses_credential_env_warnings() {
 }
 
 // ---------------------------------------------------------------------------
-// `openshell forward service` (`run::service_forward_tcp`)
+// `os forward service` (`run::service_forward_tcp`)
 // ---------------------------------------------------------------------------
 
 /// Pick a free loopback port for the forward to bind.
@@ -4504,7 +4510,7 @@ async fn policy_update_rejects_a_cedar_sandbox_before_merging() {
         .await
         .unwrap_err();
         assert!(
-            error.to_string().contains("openshell policy set"),
+            error.to_string().contains("os policy set"),
             "dry_run={dry_run}: {error}"
         );
     }
@@ -5926,7 +5932,7 @@ async fn sandbox_create_no_create_retry_conflict_shows_the_delete_hint() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("hint: delete it first with: openshell sandbox delete"),
+        stderr.contains("hint: delete it first with: os sandbox delete"),
         "a conflict that skips the retry loop must explain how to free the name: {stderr}"
     );
     assert!(stderr.contains("or use a different name"), "{stderr}");
@@ -5975,7 +5981,7 @@ async fn sandbox_create_unnamed_conflict_shows_the_delete_hint_without_a_phase_p
 
             let msg = err.to_string();
             assert!(
-                msg.contains("hint: delete it first with: openshell sandbox delete"),
+                msg.contains("hint: delete it first with: os sandbox delete"),
                 "{msg}"
             );
             assert!(msg.contains("or use a different name"), "{msg}");

@@ -616,13 +616,13 @@ async fn connect_to_gateway(name: &str, endpoint: &str) -> Result<(Channel, Edge
         let bundle = openshell_bootstrap::oidc_token::load_oidc_token(name).ok_or_else(|| {
             miette::miette!(
                 "No OIDC token for gateway '{name}'.\n\
-                     Authenticate with: openshell gateway login"
+                     Authenticate with: os gateway login"
             )
         })?;
         if openshell_bootstrap::oidc_token::is_token_expired(&bundle) {
             miette::bail!(
                 "OIDC token for gateway '{name}' has expired.\n\
-                 Re-authenticate with: openshell gateway login"
+                 Re-authenticate with: os gateway login"
             );
         }
         let interceptor = EdgeAuthInterceptor::new(Some(&bundle.access_token), None)?;
@@ -975,7 +975,7 @@ async fn fetch_sandbox_detail(app: &mut App) {
 
 /// Suspend the TUI, launch an interactive SSH shell to the sandbox, resume on exit.
 ///
-/// This replicates the `openshell sandbox connect` flow but uses `Command::status()`
+/// This replicates the `os sandbox connect` flow but uses `Command::status()`
 /// instead of `exec()` so the TUI process survives.
 async fn handle_shell_connect(
     app: &mut App,
@@ -1109,7 +1109,7 @@ async fn run_sandbox_ssh(
 use openshell_core::forward::{sandbox_ssh_args, shell_escape};
 
 /// The status line shows one row, so it carries the first line of an error.
-/// `openshell sandbox connect` prints the rest of a host key refusal.
+/// `os sandbox connect` prints the rest of a host key refusal.
 fn first_line(error: &miette::Report) -> String {
     let error = error.to_string();
     error.lines().next().unwrap_or_default().to_string()

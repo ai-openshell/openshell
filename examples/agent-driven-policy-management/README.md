@@ -20,7 +20,7 @@ Run the full agent-driven policy loop end-to-end:
    This is the load-bearing UX point: the agent burns zero LLM tokens while
    it waits; it's literally sleeping on a socket.
 6. You approve the proposal from the host with one keystroke after seeing the
-   exact rule and the prover verdict in `openshell rule get`.
+   exact rule and the prover verdict in `os rule get`.
 7. The agent's `/wait` returns within ~1 second of the approval. The sandbox
    has hot-reloaded the merged policy; the agent retries the original PUT
    once and exits.
@@ -31,7 +31,7 @@ the policy round-trip itself.
 
 ## Prerequisites
 
-- An active OpenShell gateway (`openshell gateway start`).
+- An active OpenShell gateway (`os gateway start`).
 - `gh auth login` (or a `GITHUB_TOKEN` env var with contents-write on a
   scratch repo).
 - `codex login` on the host.
@@ -84,7 +84,7 @@ reject with `--reason "scope to docs/ paths only"` and the agent reads
 | `DEMO_APPROVAL_TIMEOUT_SECS` | `240` (auto), `1800` (manual mode) |
 | `DEMO_CODEX_MODEL` | `gpt-5.4-mini` (pinned for ChatGPT-account compatibility; override if your account supports a different model) |
 | `DEMO_CODEX_REASONING` | `low` (the demo task is mechanical; `medium`/`high` slow it down without changing outcomes) |
-| `OPENSHELL_BIN` | `target/debug/openshell` if present, else `openshell` on `PATH` |
+| `OPENSHELL_BIN` | `target/debug/os` if present, else `openshell` on `PATH` |
 
 ## What the agent sees
 
@@ -105,8 +105,8 @@ with three parts, each with a different trust level:
 | `validation_result` (prover output) | gateway-side prover | trust signal — but this surface is in progress (see [RFC 0002](../../rfc/0002-agent-driven-policy-management/README.md)) |
 
 The MVP today shows the structured rule plus the agent's rationale in
-`openshell rule get` and the TUI inbox panel. With prover validation wired
-into the gateway, `openshell rule get` also shows a `Validation:` line for
+`os rule get` and the TUI inbox panel. With prover validation wired
+into the gateway, `os rule get` also shows a `Validation:` line for
 agent-authored chunks. The value is the prover's verdict in OCSF-shorthand
 style — one short, scannable string per chunk:
 
@@ -125,7 +125,7 @@ issue — surfaces in the gateway log, not as proposal failure), `merge failed:
 (merged policy fails the structural safety check).
 
 Read the structured rule (Endpoints + Binary). Read the Validation line.
-Approve if both look right. The demo's `openshell rule approve-all`
+Approve if both look right. The demo's `os rule approve-all`
 auto-approves to keep the loop short; in a real session a developer makes
 that judgment per chunk before pressing `a`.
 

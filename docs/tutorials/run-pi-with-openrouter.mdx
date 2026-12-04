@@ -126,11 +126,11 @@ Here's what the main sections do:
 Check the profile, import it, and create a provider named `openrouter`:
 
 ```shell
-openshell profile lint -f provider-openrouter.yaml
-openshell profile import -f provider-openrouter.yaml
+os profile lint -f provider-openrouter.yaml
+os profile import -f provider-openrouter.yaml
 
 OPENROUTER_API_KEY=your-key \
-  openshell provider create \
+  os provider create \
     --name openrouter \
     --type openrouter \
     --from-existing
@@ -145,7 +145,7 @@ OpenShell to read the key from that variable.
 Next, create a sandbox from the image, attach the provider, and start Pi:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --name pi \
   --from pi-agent:local \
   --provider openrouter \
@@ -174,13 +174,13 @@ While Pi is running, open another terminal and take a look at the sandbox's
 status, access, providers, and logs:
 
 ```shell
-openshell sandbox list
-openshell policy get pi --full
-openshell sandbox provider list pi
-openshell logs pi --tail
+os sandbox list
+os policy get pi --full
+os sandbox provider list pi
+os logs pi --tail
 ```
 
-`openshell logs` streams the sandbox's activity, including any connections it
+`os logs` streams the sandbox's activity, including any connections it
 blocks. When you're done, type `/quit` in Pi to exit.
 
 ## Work on a Local Project
@@ -191,7 +191,7 @@ You cannot combine `--upload` with a trailing command, so start Pi from the
 shell that opens.
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --name pi-project \
   --from pi-agent:local \
   --provider openrouter \
@@ -201,7 +201,7 @@ openshell sandbox create \
 In the sandbox shell, run `pi`.
 
 Pi's changes stay inside the sandbox. To copy them back, run
-`openshell sandbox download` from another terminal while Pi is still running.
+`os sandbox download` from another terminal while Pi is still running.
 Refer to [Transfer Files](/how-it-works/sandboxes/overview#transfer-files).
 
 ## Clean Up
@@ -209,7 +209,7 @@ Refer to [Transfer Files](/how-it-works/sandboxes/overview#transfer-files).
 When you're finished, delete both sandboxes:
 
 ```shell
-openshell sandbox delete pi pi-project
+os sandbox delete pi pi-project
 ```
 
 </Steps>

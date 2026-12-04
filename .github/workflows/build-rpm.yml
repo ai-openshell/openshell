@@ -105,7 +105,7 @@ jobs:
       - name: Configure package inputs
         run: |
           set -euo pipefail
-          chmod +x package-binaries/openshell{,-gateway,-prover,-driver-podman,-driver-docker}
+          chmod +x package-binaries/{os,openshell-gateway,openshell-prover,openshell-driver-podman,openshell-driver-docker}
           ls -lah package-binaries
 
       - name: Mark workspace safe for git

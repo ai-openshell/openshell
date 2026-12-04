@@ -56,7 +56,7 @@ async fn sandbox_logs(name: &str) -> Result<String, String> {
         .stderr(Stdio::piped())
         .output()
         .await
-        .map_err(|e| format!("failed to spawn openshell logs: {e}"))?;
+        .map_err(|e| format!("failed to spawn os logs: {e}"))?;
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -65,7 +65,7 @@ async fn sandbox_logs(name: &str) -> Result<String, String> {
     if output.status.success() {
         Ok(combined)
     } else {
-        Err(format!("openshell logs failed:\n{combined}"))
+        Err(format!("os logs failed:\n{combined}"))
     }
 }
 

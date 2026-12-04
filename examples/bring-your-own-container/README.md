@@ -23,14 +23,14 @@ your local machine through port forwarding.
 ```bash
 # Docker gateway
 docker build -t openshell-byoc:latest examples/bring-your-own-container
-openshell sandbox create \
+os sandbox create \
     --from openshell-byoc:latest \
     --forward 8080 \
     -- python /sandbox/app.py
 
 # Podman gateway
 podman build -t localhost/openshell-byoc:latest examples/bring-your-own-container
-openshell sandbox create \
+os sandbox create \
     --from localhost/openshell-byoc:latest \
     --forward 8080 \
     -- python /sandbox/app.py
@@ -98,5 +98,5 @@ bridges the tunnel to `127.0.0.1:<port>` inside the container.
 Delete the sandbox when you're done (this also stops port forwards):
 
 ```bash
-openshell sandbox delete <sandbox-name>
+os sandbox delete <sandbox-name>
 ```

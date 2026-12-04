@@ -87,6 +87,8 @@ assert_contains \
   'ExecStartPre=/usr/bin/openshell-gateway generate-certs --output-dir ${OPENSHELL_LOCAL_TLS_DIR} --server-san host.openshell.internal'
 assert_contains "$spec" 'ExecStartPre=/usr/bin/openshell-gateway config preflight'
 assert_contains "$spec" '%package prover'
+assert_contains "$spec" 'install -Dpm 0755 "${OPENSHELL_PREBUILT_BINARIES_DIR}/os" %{buildroot}%{_bindir}/os'
+assert_contains "$spec" 'ln -s os %{buildroot}%{_bindir}/%{name}'
 assert_contains "$spec" '%files prover'
 assert_contains "$spec" '%{_bindir}/%{name}-prover'
 assert_contains "$spec" 'test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell-driver-podman"'
@@ -233,7 +235,21 @@ assert_contains "$snap_publish_workflow" 'component_args+=(--component "${compon
 assert_contains "$snap_publish_workflow" 'group: snap-publish-${{ inputs.upload-channel }}-${{ matrix.arch }}'
 assert_contains "$snap_publish_workflow" 'cancel-in-progress: false'
 assert_contains "$snap_publish_workflow" 'queue: max'
-assert_contains "$snapcraft" 'for bin in openshell openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do'
+assert_contains "$snapcraft" 'for bin in os openshell-prover openshell-gateway openshell-driver-docker openshell-sandbox openshell-gateway-wrapper; do'
+assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/os"'
+# The CLI is `os`; the snap's `openshell` app runs it without the rename notice.
+if ! awk '
+  /^  openshell:$/ { app = "openshell"; next }
+  /^  os:$/ { app = "os"; next }
+  /^  [[:alnum:]_-]+:$/ { app = ""; next }
+  app == "openshell" && /^    command: bin\/os$/ { openshell_cmd = 1 }
+  app == "os" && /^    command: bin\/os$/ { os_cmd = 1 }
+  app == "os" && /^      - os$/ { os_alias = 1 }
+  END { exit !(openshell_cmd && os_cmd && os_alias) }
+' "$snapcraft"; then
+  echo "FAIL: snap must run bin/os as openshell and as os with the os alias" >&2
+  exit 1
+fi
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/openshell-prover"'
 if ! awk '
   /^  prover:$/ { in_prover = 1; next }
@@ -310,11 +326,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   package_work=$(mktemp -d "${TMPDIR:-/tmp}/openshell-package-assets.XXXXXX")
   trap 'rm -rf "$package_work"' EXIT
   mkdir -p "$package_work/bin" "$package_work/output"
-  for binary in openshell openshell-gateway openshell-prover openshell-driver-vm openshell-driver-podman openshell-driver-docker; do
+  for binary in os openshell-gateway openshell-prover openshell-driver-vm openshell-driver-podman openshell-driver-docker; do
     printf '#!/bin/sh\nexit 0\n' >"$package_work/bin/$binary"
     chmod +x "$package_work/bin/$binary"
   done
-  OPENSHELL_CLI_BINARY="$package_work/bin/openshell" \
+  OPENSHELL_CLI_BINARY="$package_work/bin/os" \
     OPENSHELL_GATEWAY_BINARY="$package_work/bin/openshell-gateway" \
     OPENSHELL_PROVER_BINARY="$package_work/bin/openshell-prover" \
     OPENSHELL_DRIVER_VM_BINARY="$package_work/bin/openshell-driver-vm" \
@@ -329,6 +345,16 @@ if command -v dpkg-deb >/dev/null 2>&1; then
       >"$package_work/staged.service"
   if ! cmp -s "$service" "$package_work/staged.service"; then
     echo "FAIL: package-deb did not stage the current Debian service" >&2
+    exit 1
+  fi
+  if ! dpkg-deb --fsys-tarfile "$package_work/output/openshell_0.0.0_amd64.deb" \
+    | tar -tvf - | grep -E ' \./usr/bin/openshell -> os$' >/dev/null; then
+    echo "FAIL: package-deb did not link openshell to os" >&2
+    exit 1
+  fi
+  if ! dpkg-deb --fsys-tarfile "$package_work/output/openshell_0.0.0_amd64.deb" \
+    | tar -tf - | grep -x './usr/bin/os' >/dev/null; then
+    echo "FAIL: package-deb did not stage os" >&2
     exit 1
   fi
   if ! dpkg-deb --fsys-tarfile "$package_work/output/openshell_0.0.0_amd64.deb" \

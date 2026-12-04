@@ -35,8 +35,8 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/${INSTALL_SHA}/install.sh | sh
-          openshell --version
-          openshell status
+          os --version
+          os status
 
       # GitHub-hosted macOS runners do not expose the Hypervisor.framework
       # support libkrun needs. Sandbox launch is covered by the VM E2E lane.
@@ -86,11 +86,11 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/${INSTALL_SHA}/install.sh | sh
-          openshell status
+          os status
           sandbox="rc-${GITHUB_RUN_ID}"
-          openshell sandbox create --name "$sandbox" --detach
-          openshell sandbox exec --name "$sandbox" --no-tty -- true
-          openshell sandbox delete "$sandbox"
+          os sandbox create --name "$sandbox" --detach
+          os sandbox exec --name "$sandbox" --no-tty -- true
+          os sandbox delete "$sandbox"
 
   fedora:
     name: Fedora RPM
@@ -181,10 +181,10 @@ jobs:
             "$OPENSHELL_TELEMETRY_ENABLED" > "${HOME}/.config/openshell/gateway.env"
           podman info
           curl -LsSf "${INSTALL_SH_URL}" | sh
-          openshell status
-          openshell sandbox create --name "$CANARY_SANDBOX" --detach
-          openshell sandbox exec --name "$CANARY_SANDBOX" --no-tty -- true
-          openshell sandbox delete "$CANARY_SANDBOX"
+          os status
+          os sandbox create --name "$CANARY_SANDBOX" --detach
+          os sandbox exec --name "$CANARY_SANDBOX" --no-tty -- true
+          os sandbox delete "$CANARY_SANDBOX"
           EOF
 
       - name: Stop Fedora systemd container
@@ -242,6 +242,8 @@ jobs:
           docker info
           sudo snap connections openshell | grep -E '^docker +openshell:docker +:docker +'
           openshell --version
+          # The renamed CLI; the bare `os` alias depends on Snap Store approval.
+          openshell.os --version
           openshell-prover --version
           snap services openshell
           systemctl --user is-enabled --quiet snap.openshell.user-gateway.service
@@ -467,12 +469,12 @@ jobs:
       - name: Register kind gateway and check status
         run: |
           set -euo pipefail
-          openshell gateway add http://127.0.0.1:8080 --local --name "$KIND_GATEWAY_NAME"
-          openshell status
+          os gateway add http://127.0.0.1:8080 --local --name "$KIND_GATEWAY_NAME"
+          os status
           sandbox="rc-${GITHUB_RUN_ID}"
-          openshell sandbox create --name "$sandbox" --detach
-          openshell sandbox exec --name "$sandbox" --no-tty -- true
-          openshell sandbox delete "$sandbox"
+          os sandbox create --name "$sandbox" --detach
+          os sandbox exec --name "$sandbox" --no-tty -- true
+          os sandbox delete "$sandbox"
 
       - name: Diagnostics on failure
         if: failure()
@@ -492,7 +494,7 @@ jobs:
             --tail=200 --all-containers --prefix
           echo "--- port-forward log ---"
           cat port-forward.log 2>/dev/null
-          echo "--- openshell gateway list ---"
-          openshell gateway list 2>/dev/null
+          echo "--- os gateway list ---"
+          os gateway list 2>/dev/null
           echo "--- openshell version ---"
-          openshell --version 2>/dev/null
+          os --version 2>/dev/null

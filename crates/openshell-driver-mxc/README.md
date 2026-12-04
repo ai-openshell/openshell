@@ -77,7 +77,7 @@ Supply workload settings for each sandbox. The public config is keyed by driver 
 
 ```powershell
 $config = '{"mxc":{"command":["cmd","/c","echo hello > C:\\\\work\\\\demo\\\\hello.txt"],"cwd":"C:\\\\work\\\\demo"}}'
-openshell sandbox create --name mxc-demo --policy demo.yaml `
+os sandbox create --name mxc-demo --policy demo.yaml `
   --driver-config-json $config --env MODE=demo --no-tty
 ```
 
@@ -155,7 +155,7 @@ gateway host before applying sandbox and TLS overrides, so required Windows
 bootstrap values remain available without exposing the gateway's full
 environment. The development export surface remains the
 [`policy-to-mxc`](examples/policy-to-mxc.rs) example; there is no production
-`openshell policy export-mxc` subcommand yet.
+`os policy export-mxc` subcommand yet.
 
 If governed egress is disabled, any network rule fails closed rather than launching without an enforcement path.
 

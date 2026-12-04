@@ -13,7 +13,7 @@ Comprehensive reference for any agent working on the OpenShell TUI.
 
 The OpenShell TUI is a ratatui-based terminal UI for the OpenShell platform. It provides a keyboard-driven interface for managing gateways, sandboxes, and logs — the same operations available via the `openshell` CLI, but with a live, interactive dashboard.
 
-- **Launched via:** `openshell term` or `mise run term`
+- **Launched via:** `os term` or `mise run term`
 - **Crate:** `crates/openshell-tui/`
 - **Key dependencies:**
   - `ratatui` (workspace version) — uses `frame.area()` for the drawable terminal area
@@ -170,7 +170,7 @@ Phase 1: GetSandboxLogs  →  500 initial lines  →  send via Event::LogLines
 Phase 2: WatchSandbox(follow_logs: true)  →  live tail  →  send via Event::LogLines
 ```
 
-**Sandboxes**: Fetched via `ListSandboxes` in a background collection-refresh task scheduled from the 2-second tick, scoped to the current workspace (or all workspaces). Follow `next_page_token` until empty so the dashboard reflects the complete collection. The NOTES column summarizes active `ConfigurationInvalid` readiness conditions as `Invalid config` before port forwards and clears the note on refresh after repair. Full diagnostics remain available through `openshell sandbox get <name> -o json`. Timed-out provisioning attempts show `Provisioning timed out` with cleanup pending or compute reclaimed, preserving port forwards. The sandbox detail pane wraps the full configuration error in its Notes field.
+**Sandboxes**: Fetched via `ListSandboxes` in a background collection-refresh task scheduled from the 2-second tick, scoped to the current workspace (or all workspaces). Follow `next_page_token` until empty so the dashboard reflects the complete collection. The NOTES column summarizes active `ConfigurationInvalid` readiness conditions as `Invalid config` before port forwards and clears the note on refresh after repair. Full diagnostics remain available through `os sandbox get <name> -o json`. Timed-out provisioning attempts show `Provisioning timed out` with cleanup pending or compute reclaimed, preserving port forwards. The sandbox detail pane wraps the full configuration error in its Notes field.
 
 **Providers**: Fetched via `ListProviders` in the background collection-refresh task. Provider profiles are fetched per-workspace via `ListProviderProfiles` and cached in a `ProviderProfileCache` keyed by `(workspace, profile_id)`. Follow each list RPC's `next_page_token` until empty.
 
@@ -232,7 +232,7 @@ Colors and styles are defined in `crates/openshell-tui/src/theme.rs` via the `Th
 
 Theme mode is controlled by three mechanisms (highest priority first):
 
-1. `--theme dark|light|auto` CLI flag on `openshell term`
+1. `--theme dark|light|auto` CLI flag on `os term`
 2. `OPENSHELL_THEME` environment variable
 3. Auto-detection via `COLORFGBG` env var (falls back to dark)
 
@@ -315,18 +315,18 @@ The `confirm_delete` flag in `App` gates destructive key handling — while true
 
 ### CLI parity
 
-TUI actions should parallel `openshell` CLI commands so users have familiar mental models:
+TUI actions should parallel `os` CLI commands so users have familiar mental models:
 
 | CLI Command | TUI Equivalent |
 | --- | --- |
-| `openshell sandbox list` | Sandbox table on Dashboard |
-| `openshell sandbox delete <name>` | `[d]` on sandbox detail, then `[y]` to confirm |
-| `openshell sandbox create` | `[c]` on sandbox panel to open create form |
-| `openshell sandbox connect` | `[s]` on sandbox policy view to launch SSH shell |
-| `openshell logs <name>` | `[l]` on sandbox detail to open log viewer |
-| `openshell provider list` | Provider table on Dashboard (middle pane) |
-| `openshell provider create` | `[c]` on provider panel |
-| `openshell status` | Status in title bar + gateway list |
+| `os sandbox list` | Sandbox table on Dashboard |
+| `os sandbox delete <name>` | `[d]` on sandbox detail, then `[y]` to confirm |
+| `os sandbox create` | `[c]` on sandbox panel to open create form |
+| `os sandbox connect` | `[s]` on sandbox policy view to launch SSH shell |
+| `os logs <name>` | `[l]` on sandbox detail to open log viewer |
+| `os provider list` | Provider table on Dashboard (middle pane) |
+| `os provider create` | `[c]` on provider panel |
+| `os status` | Status in title bar + gateway list |
 
 When adding new TUI features, check what the CLI offers and maintain consistency.
 

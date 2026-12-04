@@ -130,16 +130,16 @@ fn resolve_gateway(
         .ok_or_else(|| {
             miette::miette!(
                 "No active gateway.\n\
-                 Set one with: openshell gateway select <name>\n\
-                 Or register one with: openshell gateway add <endpoint>"
+                 Set one with: os gateway select <name>\n\
+                 Or register one with: os gateway add <endpoint>"
             )
         })?;
 
     let metadata = load_gateway_metadata(&name).map_err(|_| {
         miette::miette!(
             "Unknown gateway '{name}'.\n\
-             Register it first: openshell gateway add <endpoint> --name {name}\n\
-             Or list available gateways: openshell gateway select"
+             Register it first: os gateway add <endpoint> --name {name}\n\
+             Or list available gateways: os gateway select"
         )
     })?;
 
@@ -198,7 +198,7 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
                 None
             } else {
                 Some(format!(
-                    "edge credentials are missing; run `openshell gateway login {gateway_name}`"
+                    "edge credentials are missing; run `os gateway login {gateway_name}`"
                 ))
             }
         }
@@ -206,7 +206,7 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
             let Some(bundle) = openshell_bootstrap::oidc_token::load_oidc_token(gateway_name)
             else {
                 return Some(format!(
-                    "OIDC credentials are missing; run `openshell gateway login {gateway_name}`"
+                    "OIDC credentials are missing; run `os gateway login {gateway_name}`"
                 ));
             };
             if openshell_bootstrap::oidc_token::is_token_expired(&bundle) {
@@ -236,7 +236,7 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
                         tracing::warn!("OIDC token refresh failed: {e}");
                         if openshell_bootstrap::oidc_token::is_token_actually_expired(&bundle) {
                             Some(format!(
-                                "OIDC token refresh failed: {e}\ncached OIDC token has expired; run `openshell gateway login {gateway_name}`"
+                                "OIDC token refresh failed: {e}\ncached OIDC token has expired; run `os gateway login {gateway_name}`"
                             ))
                         } else {
                             tls.oidc_token = Some(bundle.access_token);
@@ -269,7 +269,7 @@ fn resolve_sandbox_name(name: Option<String>, gateway: &str, workspace: &str) ->
     let last = load_last_sandbox(gateway, workspace).ok_or_else(|| {
         miette::miette!(
             "No sandbox name provided and no last-used sandbox.\n\
-             Specify a sandbox name or connect to one first: openshell sandbox connect <name>"
+             Specify a sandbox name or connect to one first: os sandbox connect <name>"
         )
     })?;
     eprintln!("{} Using sandbox '{}' (last used)", "→".bold(), last.bold());
@@ -310,9 +310,9 @@ const HELP_TEMPLATE: &str = "\
 {options}
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell sandbox create
-  $ openshell gateway add http://127.0.0.1:8080 --local
-  $ openshell logs my-sandbox
+  $ os sandbox create
+  $ os gateway add http://127.0.0.1:8080 --local
+  $ os logs my-sandbox
 
 \x1b[1mLEARN MORE\x1b[0m
   Use `openshell <command> --help` for more information about a command.
@@ -344,123 +344,123 @@ const SANDBOX_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   sb
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell sandbox create
-  $ openshell sandbox create --from registry.example.com/agents/python:latest
-  $ openshell sandbox connect my-sandbox
-  $ openshell sandbox list
-  $ openshell sandbox delete my-sandbox
+  $ os sandbox create
+  $ os sandbox create --from registry.example.com/agents/python:latest
+  $ os sandbox connect my-sandbox
+  $ os sandbox list
+  $ os sandbox delete my-sandbox
 ";
 
 const FORWARD_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   fwd
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell forward start 8080
-  $ openshell forward start 3000 my-sandbox
-  $ openshell forward service my-sandbox --target-port 8000 --local 8000
-  $ openshell forward stop 8080
-  $ openshell forward list
+  $ os forward start 8080
+  $ os forward start 3000 my-sandbox
+  $ os forward service my-sandbox --target-port 8000 --local 8000
+  $ os forward stop 8080
+  $ os forward list
 ";
 
 const SERVICE_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   svc
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell service expose my-sandbox 8080
-  $ openshell service expose my-sandbox 8080 web
-  $ openshell service list
-  $ openshell service list my-sandbox
-  $ openshell service get my-sandbox web
-  $ openshell service delete my-sandbox web
+  $ os service expose my-sandbox 8080
+  $ os service expose my-sandbox 8080 web
+  $ os service list
+  $ os service list my-sandbox
+  $ os service get my-sandbox web
+  $ os service delete my-sandbox web
 ";
 
 const LOGS_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   lg
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell logs my-sandbox
-  $ openshell logs my-sandbox --tail
-  $ openshell logs --since 5m
-  $ openshell logs --source sandbox --level debug
+  $ os logs my-sandbox
+  $ os logs my-sandbox --tail
+  $ os logs --since 5m
+  $ os logs --source sandbox --level debug
 ";
 
 const POLICY_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   pol
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell policy get my-sandbox
-  $ openshell policy set my-sandbox --policy policy.yaml
-  $ openshell policy update my-sandbox --add-endpoint api.github.com:443:read-only:rest:enforce
-  $ openshell policy update my-sandbox --add-endpoint realtime.example.com:443:read-write:websocket:enforce:websocket-credential-rewrite,allowed-ip=10.0.0.0/8
-  $ openshell policy update my-sandbox --rule-name github --binary /usr/bin/gh --add-allow 'api.github.com:443:GET:/repos/**'
-  $ openshell policy set --global --policy policy.yaml
-  $ openshell policy delete --global
-  $ openshell policy list my-sandbox
+  $ os policy get my-sandbox
+  $ os policy set my-sandbox --policy policy.yaml
+  $ os policy update my-sandbox --add-endpoint api.github.com:443:read-only:rest:enforce
+  $ os policy update my-sandbox --add-endpoint realtime.example.com:443:read-write:websocket:enforce:websocket-credential-rewrite,allowed-ip=10.0.0.0/8
+  $ os policy update my-sandbox --rule-name github --binary /usr/bin/gh --add-allow 'api.github.com:443:GET:/repos/**'
+  $ os policy set --global --policy policy.yaml
+  $ os policy delete --global
+  $ os policy list my-sandbox
 ";
 
 const SETTINGS_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
-  $ openshell settings get my-sandbox
-  $ openshell settings get --global
-  $ openshell settings set my-sandbox --key ocsf_json_enabled --value true
-  $ openshell settings set --global --key ocsf_json_enabled --value true
-  $ openshell settings delete --global --key ocsf_json_enabled
+  $ os settings get my-sandbox
+  $ os settings get --global
+  $ os settings set my-sandbox --key ocsf_json_enabled --value true
+  $ os settings set --global --key ocsf_json_enabled --value true
+  $ os settings delete --global --key ocsf_json_enabled
 ";
 
 const PROVIDER_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
-  $ openshell provider create --name openai --type openai --credential OPENAI_API_KEY
-  $ openshell provider create --name anthropic --type anthropic --from-existing
-  $ openshell provider list
-  $ openshell provider get openai
-  $ openshell provider delete openai
+  $ os provider create --name openai --type openai --credential OPENAI_API_KEY
+  $ os provider create --name anthropic --type anthropic --from-existing
+  $ os provider list
+  $ os provider get openai
+  $ os provider delete openai
 ";
 
 const PROFILE_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
-  $ openshell profile list
-  $ openshell profile list --type provider -o json
-  $ openshell profile describe openai
-  $ openshell profile export openai
-  $ openshell profile import -f custom-api.yaml
+  $ os profile list
+  $ os profile list --type provider -o json
+  $ os profile describe openai
+  $ os profile export openai
+  $ os profile import -f custom-api.yaml
 ";
 
 const WORKSPACE_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   ws
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell workspace create --name staging
-  $ openshell workspace list
-  $ openshell workspace get staging
-  $ openshell workspace delete staging
+  $ os workspace create --name staging
+  $ os workspace list
+  $ os workspace get staging
+  $ os workspace delete staging
 ";
 
 const SECRET_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
-  $ openshell secret create acme-oauth-client --value-env CLIENT_SECRET \\
+  $ os secret create acme-oauth-client --value-env CLIENT_SECRET \\
       --allowed-endpoint https://login.example.com/oauth/token
-  $ openshell secret create signing-key --value-file ./signing-key.pem
-  $ openshell secret update acme-oauth-client --value-file ./client-secret
-  $ openshell secret list
-  $ openshell secret delete acme-oauth-client
+  $ os secret create signing-key --value-file ./signing-key.pem
+  $ os secret update acme-oauth-client --value-file ./client-secret
+  $ os secret list
+  $ os secret delete acme-oauth-client
 ";
 
 const GATEWAY_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   gw
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell gateway add http://127.0.0.1:8080 --local
-  $ openshell gateway select my-gateway
-  $ openshell gateway info
-  $ openshell gateway remove my-gateway
+  $ os gateway add http://127.0.0.1:8080 --local
+  $ os gateway select my-gateway
+  $ os gateway info
+  $ os gateway remove my-gateway
 ";
 
 const DOCTOR_HELP: &str = "\x1b[1mALIAS\x1b[0m
   dr
 
 \x1b[1mEXAMPLES\x1b[0m
-  $ openshell doctor check
+  $ os doctor check
 ";
 
 /// `OpenShell` CLI - agent execution and management.
 #[derive(Parser, Debug)]
-#[command(name = "openshell")]
+#[command(name = "os")]
 #[command(author, version = openshell_core::VERSION, about, long_about = None)]
 #[command(propagate_version = true)]
 #[command(help_template = HELP_TEMPLATE)]
@@ -759,22 +759,22 @@ shell before testing whether completions are working.
 First, ensure that you install `bash-completion` using your package manager.
 
   mkdir -p ~/.local/share/bash-completion/completions
-  openshell completions bash > ~/.local/share/bash-completion/completions/openshell
+  os completions bash > ~/.local/share/bash-completion/completions/os
 
 On macOS with Homebrew (install bash-completion first):
 
   mkdir -p $(brew --prefix)/etc/bash_completion.d
-  openshell completions bash > $(brew --prefix)/etc/bash_completion.d/openshell.bash-completion
+  os completions bash > $(brew --prefix)/etc/bash_completion.d/os.bash-completion
 
 \x1b[1mFISH\x1b[0m
 
   mkdir -p ~/.config/fish/completions
-  openshell completions fish > ~/.config/fish/completions/openshell.fish
+  os completions fish > ~/.config/fish/completions/os.fish
 
 \x1b[1mZSH\x1b[0m
 
   mkdir -p ~/.zfunc
-  openshell completions zsh > ~/.zfunc/_openshell
+  os completions zsh > ~/.zfunc/_os
 
 Then add the following to your .zshrc before compinit:
 
@@ -782,7 +782,7 @@ Then add the following to your .zshrc before compinit:
 
 \x1b[1mPOWERSHELL\x1b[0m
 
-   openshell completions powershell >> $PROFILE
+   os completions powershell >> $PROFILE
 
 If no profile exists yet, create one first:
 
@@ -792,7 +792,50 @@ If no profile exists yet, create one first:
 fn normalize_completion_script(output: Vec<u8>, executable: &std::path::Path) -> Result<String> {
     let script = String::from_utf8(output)
         .map_err(|e| miette::miette!("generated completions were not valid UTF-8: {e}"))?;
-    Ok(script.replace(executable.to_string_lossy().as_ref(), "openshell"))
+    Ok(script.replace(executable.to_string_lossy().as_ref(), "os"))
+}
+
+/// Former command name, still installed as a link to `os` during the transition.
+const DEPRECATED_COMMAND_NAME: &str = "openshell";
+
+/// Set to a non-empty value to hide the notice printed when invoked as `openshell`.
+const SUPPRESS_RENAME_WARNING_ENV: &str = "OPENSHELL_SUPPRESS_RENAME_WARNING";
+
+const RENAME_WARNING: &str = "warning: `openshell` has been renamed to `os`; `openshell` will be removed in a future release.";
+
+/// Whether running as `openshell` prints the rename notice.
+const RENAME_WARNING_ON_BY_DEFAULT: bool = true;
+
+/// Whether the process was started through the deprecated `openshell` name.
+fn invoked_as_deprecated_name(argv0: Option<&std::ffi::OsStr>) -> bool {
+    argv0
+        .map(std::path::Path::new)
+        .and_then(std::path::Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            name == DEPRECATED_COMMAND_NAME
+                || name.eq_ignore_ascii_case(&format!("{DEPRECATED_COMMAND_NAME}.exe"))
+        })
+}
+
+fn rename_warning_suppressed(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
+fn rename_warning_enabled(on_by_default: bool, suppress: Option<std::ffi::OsString>) -> bool {
+    on_by_default && !rename_warning_suppressed(suppress)
+}
+
+fn warn_if_invoked_as_deprecated_name() {
+    let argv0 = std::env::args_os().next();
+    if invoked_as_deprecated_name(argv0.as_deref())
+        && rename_warning_enabled(
+            RENAME_WARNING_ON_BY_DEFAULT,
+            std::env::var_os(SUPPRESS_RENAME_WARNING_ENV),
+        )
+    {
+        eprintln!("{RENAME_WARNING}");
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -1366,7 +1409,7 @@ impl ProfileCommands {
 enum GatewayCommands {
     /// Add an existing gateway.
     ///
-    /// Registers a gateway endpoint so it appears in `openshell gateway select`.
+    /// Registers a gateway endpoint so it appears in `os gateway select`.
     ///
     /// An `http://...` endpoint is treated as a direct plaintext gateway and
     /// skips both mTLS client certificate lookup and browser authentication.
@@ -1502,7 +1545,7 @@ enum DoctorCommands {
     /// reachable. Reports version info and socket path.
     ///
     /// Examples:
-    ///   openshell doctor check
+    ///   os doctor check
     #[command(help_template = LEAF_HELP_TEMPLATE)]
     Check,
 }
@@ -1614,7 +1657,7 @@ enum SandboxCommands {
         forward: Option<String>,
 
         /// Expose a loopback HTTP or WebSocket service after the sandbox is ready.
-        /// Keeps the sandbox alive. Use `openshell service expose` to add a named service.
+        /// Keeps the sandbox alive. Use `os service expose` to add a named service.
         #[arg(
             long,
             value_name = "PORT",
@@ -1832,10 +1875,10 @@ enum SandboxCommands {
     /// For interactive shell sessions, use `sandbox connect` instead.
     ///
     /// Examples:
-    ///   openshell sandbox exec my-sandbox -- ls -la /workspace
-    ///   openshell sandbox exec --name my-sandbox -- ls -la /workspace
-    ///   openshell sandbox exec -n my-sandbox --workdir /app -- python script.py
-    ///   echo "hello" | openshell sandbox exec -n my-sandbox -- cat
+    ///   os sandbox exec my-sandbox -- ls -la /workspace
+    ///   os sandbox exec --name my-sandbox -- ls -la /workspace
+    ///   os sandbox exec -n my-sandbox --workdir /app -- python script.py
+    ///   echo "hello" | os sandbox exec -n my-sandbox -- cat
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Exec {
         /// Sandbox name (defaults to last-used sandbox).
@@ -2847,6 +2890,7 @@ fn run_main() -> Result<()> {
 #[allow(clippy::large_stack_frames)] // CLI dispatch holds many futures; run on an expanded Windows stack.
 async fn run_async() -> Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
+    warn_if_invoked_as_deprecated_name();
 
     let (cli, explicit_gateway, explicit_endpoint) = {
         let mut args = Cli::command().get_matches();
@@ -2884,7 +2928,7 @@ async fn run_async() -> Result<()> {
     };
 
     // The fmt formatter defaults to ANSI on with no terminal detection, and it
-    // writes to stdout, so without this `openshell -v ... | ...` pipes escapes
+    // writes to stdout, so without this `os -v ... | ...` pipes escapes
     // to the caller.
     tracing_subscriber::fmt()
         .with_ansi(color::stdout_enabled())
@@ -2937,8 +2981,8 @@ async fn run_async() -> Result<()> {
                     .ok_or_else(|| {
                         miette::miette!(
                             "No active gateway.\n\
-                         Specify a gateway name: openshell gateway remove <name>\n\
-                         Or list available gateways: openshell gateway select"
+                         Specify a gateway name: os gateway remove <name>\n\
+                         Or list available gateways: os gateway select"
                         )
                     })?;
                 run::gateway_remove(&name)?;
@@ -2949,8 +2993,8 @@ async fn run_async() -> Result<()> {
                     .ok_or_else(|| {
                         miette::miette!(
                             "No active gateway.\n\
-                             Specify a gateway name: openshell gateway login <name>\n\
-                             Or set one with: openshell gateway select <name>"
+                             Specify a gateway name: os gateway login <name>\n\
+                             Or set one with: os gateway select <name>"
                         )
                     })?;
                 run::gateway_login(&name, cli.gateway_insecure).await?;
@@ -2961,8 +3005,8 @@ async fn run_async() -> Result<()> {
                     .ok_or_else(|| {
                         miette::miette!(
                             "No active gateway.\n\
-                             Specify a gateway name: openshell gateway logout <name>\n\
-                             Or set one with: openshell gateway select <name>"
+                             Specify a gateway name: os gateway logout <name>\n\
+                             Or set one with: os gateway select <name>"
                         )
                     })?;
                 run::gateway_logout(&name)?;
@@ -3035,7 +3079,7 @@ async fn run_async() -> Result<()> {
                 println!();
                 println!(
                     "Register a gateway with: {}",
-                    "openshell gateway add <endpoint>".dimmed()
+                    "os gateway add <endpoint>".dimmed()
                 );
             }
         }
@@ -3202,7 +3246,7 @@ async fn run_async() -> Result<()> {
                         spec.port,
                     );
                     eprintln!("  Access at: {}", spec.access_url());
-                    eprintln!("  Stop with: openshell forward stop {} {name}", spec.port);
+                    eprintln!("  Stop with: os forward stop {} {name}", spec.port);
                 }
             }
         },
@@ -4647,7 +4691,7 @@ mod tests {
     #[test]
     fn policy_update_parses_explicit_l7_scope_and_endpoint_path() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "policy",
             "update",
             "sandbox-1",
@@ -4688,7 +4732,7 @@ mod tests {
     #[test]
     fn policy_update_any_binary_is_explicit_and_conflicts_with_binary() {
         let args = [
-            "openshell",
+            "os",
             "policy",
             "update",
             "--rule-name",
@@ -4715,7 +4759,7 @@ mod tests {
     #[test]
     fn policy_update_add_endpoint_keeps_scope_defaults() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "policy",
             "update",
             "--add-endpoint",
@@ -4760,7 +4804,7 @@ mod tests {
     #[test]
     fn completions_engine_returns_candidates() {
         let mut cmd = Cli::command();
-        let args: Vec<OsString> = vec!["openshell".into(), "".into()];
+        let args: Vec<OsString> = vec!["os".into(), "".into()];
         let candidates = clap_complete::engine::complete(&mut cmd, args, 1, None)
             .expect("completion engine failed");
         let names: Vec<String> = candidates
@@ -4789,7 +4833,7 @@ mod tests {
     #[test]
     fn completions_subcommand_appears_in_candidates() {
         let mut cmd = Cli::command();
-        let args: Vec<OsString> = vec!["openshell".into(), "comp".into()];
+        let args: Vec<OsString> = vec!["os".into(), "comp".into()];
         let candidates = clap_complete::engine::complete(&mut cmd, args, 1, None)
             .expect("completion engine failed");
         let names: Vec<String> = candidates
@@ -4805,7 +4849,7 @@ mod tests {
     #[test]
     fn sandbox_provider_subcommands_parse() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "provider",
             "attach",
@@ -4834,7 +4878,7 @@ mod tests {
 
         // Returns (target, command, tty) or the clap error kind.
         let parse = |args: &[&str]| {
-            let mut argv = vec!["openshell", "sandbox", "exec"];
+            let mut argv = vec!["os", "sandbox", "exec"];
             argv.extend(args);
             let cli = Cli::try_parse_from(argv).map_err(|e| e.kind())?;
             let Some(Commands::Sandbox {
@@ -4915,7 +4959,7 @@ mod tests {
     fn provider_readiness_commands_have_bounded_waits_and_structured_output() {
         for action in ["attach", "detach", "status"] {
             let cli = Cli::try_parse_from([
-                "openshell",
+                "os",
                 "sandbox",
                 "provider",
                 action,
@@ -4947,7 +4991,7 @@ mod tests {
         for timeout in ["0", "3601"] {
             assert!(
                 Cli::try_parse_from([
-                    "openshell",
+                    "os",
                     "provider",
                     "update",
                     "provider",
@@ -4960,7 +5004,7 @@ mod tests {
         }
         assert!(
             Cli::try_parse_from([
-                "openshell",
+                "os",
                 "sandbox",
                 "provider",
                 "status",
@@ -4981,7 +5025,7 @@ mod tests {
 
         let mut cmd = Cli::command();
         let args: Vec<OsString> = vec![
-            "openshell".into(),
+            "os".into(),
             "sandbox".into(),
             "create".into(),
             "--policy".into(),
@@ -5010,19 +5054,12 @@ mod tests {
 
         let cases: Vec<(Vec<&str>, usize, &str)> = vec![
             (
-                vec!["openshell", "sandbox", "upload", "demo", "Do"],
+                vec!["os", "sandbox", "upload", "demo", "Do"],
                 4,
                 "Dockerfile",
             ),
             (
-                vec![
-                    "openshell",
-                    "sandbox",
-                    "download",
-                    "demo",
-                    "/sandbox/file",
-                    "Do",
-                ],
+                vec!["os", "sandbox", "download", "demo", "/sandbox/file", "Do"],
                 5,
                 "Dockerfile",
             ),
@@ -5072,7 +5109,7 @@ mod tests {
 
         let mut cmd = Cli::command();
         let args: Vec<OsString> = vec![
-            "openshell".into(),
+            "os".into(),
             "sandbox".into(),
             "upload".into(),
             "demo".into(),
@@ -5104,9 +5141,9 @@ mod tests {
                 .expect("store gateway beta");
 
             for (raw_args, index) in [
-                (vec!["openshell", "--gateway", "a"], 2),
-                (vec!["openshell", "gateway", "select", "a"], 3),
-                (vec!["openshell", "gateway", "remove", "a"], 3),
+                (vec!["os", "--gateway", "a"], 2),
+                (vec!["os", "gateway", "select", "a"], 3),
+                (vec!["os", "gateway", "remove", "a"], 3),
             ] {
                 let mut cmd = Cli::command();
                 let args: Vec<OsString> = raw_args.iter().copied().map(Into::into).collect();
@@ -5184,15 +5221,62 @@ mod tests {
     }
 
     #[test]
-    fn completion_script_uses_openshell_command_name() {
+    fn completion_script_uses_os_command_name() {
         let script = normalize_completion_script(
-            b"/tmp/custom/openshell -- \"${words[@]}\"\n#compdef openshell\n".to_vec(),
-            std::path::Path::new("/tmp/custom/openshell"),
+            b"/tmp/custom/os -- \"${words[@]}\"\n#compdef os\n".to_vec(),
+            std::path::Path::new("/tmp/custom/os"),
         )
         .expect("normalize completion script");
 
-        assert!(script.contains("openshell -- \"${words[@]}\""));
-        assert!(!script.contains("/tmp/custom/openshell"));
+        assert!(script.contains("os -- \"${words[@]}\""));
+        assert!(!script.contains("/tmp/custom/os"));
+    }
+
+    #[test]
+    fn deprecated_name_detection_matches_only_openshell() {
+        use std::ffi::OsStr;
+
+        for argv0 in [
+            "openshell",
+            "/usr/bin/openshell",
+            "/snap/bin/openshell",
+            "openshell.exe",
+            "OPENSHELL.EXE",
+        ] {
+            assert!(
+                invoked_as_deprecated_name(Some(OsStr::new(argv0))),
+                "{argv0} should be treated as the deprecated name"
+            );
+        }
+        for argv0 in [
+            "os",
+            "/usr/bin/os",
+            "os.exe",
+            "openshell-gateway",
+            "openshell.term",
+        ] {
+            assert!(
+                !invoked_as_deprecated_name(Some(OsStr::new(argv0))),
+                "{argv0} should not be treated as the deprecated name"
+            );
+        }
+        assert!(!invoked_as_deprecated_name(None));
+    }
+
+    #[test]
+    fn rename_warning_suppression_requires_non_empty_value() {
+        assert!(!rename_warning_suppressed(None));
+        assert!(!rename_warning_suppressed(Some("".into())));
+        assert!(rename_warning_suppressed(Some("1".into())));
+    }
+
+    #[test]
+    fn rename_warning_follows_default_unless_suppressed() {
+        assert!(!rename_warning_enabled(false, None));
+        assert!(!rename_warning_enabled(false, Some("".into())));
+        assert!(rename_warning_enabled(true, None));
+        assert!(rename_warning_enabled(true, Some("".into())));
+        assert!(!rename_warning_enabled(true, Some("1".into())));
     }
 
     #[test]
@@ -5238,7 +5322,7 @@ mod tests {
     #[test]
     fn sandbox_create_upload_flag_accepts_multiple_values() {
         let result = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--upload",
@@ -5265,16 +5349,8 @@ mod tests {
 
     #[test]
     fn sandbox_create_upload_conflicts_with_command_and_help_says_so() {
-        let err = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--upload",
-            ".",
-            "--",
-            "true",
-        ])
-        .expect_err("--upload with a trailing command should be rejected");
+        let err = Cli::try_parse_from(["os", "sandbox", "create", "--upload", ".", "--", "true"])
+            .expect_err("--upload with a trailing command should be rejected");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 
         let cmd = Cli::command();
@@ -5326,7 +5402,7 @@ mod tests {
             let err = resolve_sandbox_name(None, "unknown-gateway", "default").unwrap_err();
             let msg = err.to_string();
             assert!(
-                msg.contains("openshell sandbox connect"),
+                msg.contains("os sandbox connect"),
                 "expected helpful hint in error, got: {msg}"
             );
         });
@@ -5457,7 +5533,7 @@ mod tests {
     fn ssh_proxy_rejects_tokens_in_arguments() {
         assert!(
             Cli::try_parse_from([
-                "openshell",
+                "os",
                 "ssh-proxy",
                 "--gateway",
                 "gw",
@@ -5474,7 +5550,7 @@ mod tests {
     fn ssh_proxy_accepts_generated_and_saved_commands() {
         for name_flag in ["--sandbox", "--name"] {
             let cli = Cli::try_parse_from([
-                "openshell",
+                "os",
                 "ssh-proxy",
                 "--gateway-name",
                 "my-gateway",
@@ -5517,14 +5593,7 @@ mod tests {
         ));
         for (format, expected) in [("json", OutputFormat::Json), ("yaml", OutputFormat::Yaml)] {
             let cli = Cli::try_parse_from([
-                "openshell",
-                "profile",
-                "list",
-                "--type",
-                "provider",
-                "-o",
-                format,
-                "--global",
+                "os", "profile", "list", "--type", "provider", "-o", format, "--global",
             ])
             .expect("profile list with type, output, and scope");
             assert!(matches!(cli.command, Some(Commands::Profile {
@@ -5546,7 +5615,7 @@ mod tests {
             ("yaml", OutputFormat::Yaml),
         ] {
             let cli = Cli::try_parse_from([
-                "openshell",
+                "os",
                 "--workspace",
                 "team",
                 "profile",
@@ -5585,7 +5654,7 @@ mod tests {
             command: Some(ProfileCommands::Export {id, output: OutputFormat::Yaml, global: false})
         }) if id == "custom-api"));
         let update = Cli::try_parse_from([
-            "openshell",
+            "os",
             "profile",
             "update",
             "custom-api",
@@ -5598,7 +5667,7 @@ mod tests {
             command: Some(ProfileCommands::Update {id, file, global: true})
         }) if id == "custom-api" && file == std::path::Path::new("custom-api.yaml")));
         let delete = Cli::try_parse_from([
-            "openshell",
+            "os",
             "profile",
             "delete",
             "custom-api",
@@ -5615,15 +5684,9 @@ mod tests {
     fn profile_import_and_lint_require_exactly_one_source() {
         for verb in ["import", "lint"] {
             for source in ["-f", "--from", "--url"] {
-                let cli = Cli::try_parse_from([
-                    "openshell",
-                    "profile",
-                    verb,
-                    source,
-                    "./profiles",
-                    "--global",
-                ])
-                .expect("profile source should parse");
+                let cli =
+                    Cli::try_parse_from(["os", "profile", verb, source, "./profiles", "--global"])
+                        .expect("profile source should parse");
                 let (file, from, url, global) = match cli.command {
                     Some(Commands::Profile {
                         command:
@@ -5652,7 +5715,7 @@ mod tests {
             assert!(Cli::try_parse_from(["openshell", "profile", verb]).is_err());
             assert!(
                 Cli::try_parse_from([
-                    "openshell",
+                    "os",
                     "profile",
                     verb,
                     "-f",
@@ -5700,7 +5763,7 @@ mod tests {
         ));
         for (format, expected) in [("json", OutputFormat::Json), ("yaml", OutputFormat::Yaml)] {
             let cli = Cli::try_parse_from([
-                "openshell",
+                "os",
                 "provider",
                 "list-profiles",
                 "--workspace",
@@ -5756,7 +5819,7 @@ mod tests {
             assert!(Cli::try_parse_from(["openshell", "provider", "profile", verb]).is_err());
             assert!(
                 Cli::try_parse_from([
-                    "openshell",
+                    "os",
                     "provider",
                     "profile",
                     verb,
@@ -5840,7 +5903,7 @@ mod tests {
         ));
 
         let workspace_member = Cli::try_parse_from([
-            "openshell",
+            "os",
             "workspace",
             "member",
             "list",
@@ -5895,7 +5958,7 @@ mod tests {
             assert_eq!(output, expected);
 
             let workspace_member = Cli::try_parse_from([
-                "openshell",
+                "os",
                 "workspace",
                 "member",
                 "list",
@@ -6123,7 +6186,7 @@ mod tests {
     #[test]
     fn provider_create_accepts_custom_profile_type_ids() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "create",
             "--name",
@@ -6164,17 +6227,8 @@ mod tests {
             vec!["--runtime-credentials"],
         ] {
             let mut args = vec![
-                "openshell",
-                "provider",
-                "create",
-                "--name",
-                "labeled",
-                "--type",
-                "github",
-                "--label",
-                "env=dev",
-                "--label",
-                "team=ml",
+                "os", "provider", "create", "--name", "labeled", "--type", "github", "--label",
+                "env=dev", "--label", "team=ml",
             ];
             args.extend(source);
             let cli = Cli::try_parse_from(args).unwrap();
@@ -6196,7 +6250,7 @@ mod tests {
             vec!["-o", "yaml"],
         ] {
             let mut args = vec![
-                "openshell",
+                "os",
                 "provider",
                 "list",
                 "--all-workspaces",
@@ -6225,7 +6279,7 @@ mod tests {
     #[test]
     fn provider_create_accepts_no_credential_source() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "create",
             "--name",
@@ -6253,7 +6307,7 @@ mod tests {
     #[test]
     fn provider_create_accepts_runtime_credentials() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "create",
             "--name",
@@ -6291,7 +6345,7 @@ mod tests {
     #[test]
     fn provider_create_rejects_from_gcloud_adc_with_from_existing() {
         let err = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "create",
             "--name",
@@ -6311,7 +6365,7 @@ mod tests {
     #[test]
     fn provider_create_rejects_from_gcloud_adc_with_credential() {
         let err = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "create",
             "--name",
@@ -6332,7 +6386,7 @@ mod tests {
     #[test]
     fn github_app_refresh_command_parses() {
         let config = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "configure",
@@ -6365,7 +6419,7 @@ mod tests {
     #[test]
     fn provider_refresh_commands_parse() {
         let status = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "status",
@@ -6385,7 +6439,7 @@ mod tests {
         ));
 
         let config = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "configure",
@@ -6419,7 +6473,7 @@ mod tests {
         ));
 
         let rotate = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "rotate",
@@ -6439,7 +6493,7 @@ mod tests {
         ));
 
         let delete = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "delete",
@@ -6462,7 +6516,7 @@ mod tests {
     #[test]
     fn provider_update_accepts_credential_expiry() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "update",
             "my-graph",
@@ -6487,7 +6541,7 @@ mod tests {
     #[test]
     fn provider_refresh_config_accepts_rfc3339_credential_expiry() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "provider",
             "refresh",
             "configure",
@@ -6517,7 +6571,7 @@ mod tests {
     #[test]
     fn settings_set_global_parses_yes_flag() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "settings",
             "set",
             "--global",
@@ -6567,16 +6621,9 @@ mod tests {
 
     #[test]
     fn policy_get_json_output_parses() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "policy",
-            "get",
-            "my-sandbox",
-            "--full",
-            "-o",
-            "json",
-        ])
-        .expect("policy get -o json should parse");
+        let cli =
+            Cli::try_parse_from(["os", "policy", "get", "my-sandbox", "--full", "-o", "json"])
+                .expect("policy get -o json should parse");
 
         match cli.command {
             Some(Commands::Policy {
@@ -6637,7 +6684,7 @@ mod tests {
     #[test]
     fn settings_delete_global_parses_yes_flag() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "settings",
             "delete",
             "--global",
@@ -6717,7 +6764,7 @@ mod tests {
     #[test]
     fn sandbox_create_annotation_is_repeatable() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--annotation",
@@ -6755,14 +6802,9 @@ mod tests {
 
     #[test]
     fn sandbox_create_restart_policy_accepts_on_failure() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--restart-policy",
-            "on-failure",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["os", "sandbox", "create", "--restart-policy", "on-failure"])
+                .unwrap();
         match cli.command {
             Some(Commands::Sandbox {
                 command: Some(SandboxCommands::Create { restart_policy, .. }),
@@ -6815,14 +6857,8 @@ mod tests {
         );
         assert_eq!(create_retry_flags(&["--no-create-retry"]), (None, true));
         assert!(
-            Cli::try_parse_from([
-                "openshell",
-                "sandbox",
-                "create",
-                "--create-retry-timeout",
-                "0"
-            ])
-            .is_err(),
+            Cli::try_parse_from(["os", "sandbox", "create", "--create-retry-timeout", "0"])
+                .is_err(),
             "a zero retry budget must be rejected; --no-create-retry disables retries"
         );
     }
@@ -6843,7 +6879,7 @@ mod tests {
     fn sandbox_create_restart_policy_rejects_unknown_value() {
         assert!(
             Cli::try_parse_from([
-                "openshell",
+                "os",
                 "sandbox",
                 "create",
                 "--restart-policy",
@@ -6856,13 +6892,7 @@ mod tests {
     #[test]
     fn sandbox_create_detach_parses_with_main_command() {
         let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--detach",
-            "--",
-            "worker",
-            "--serve",
+            "os", "sandbox", "create", "--detach", "--", "worker", "--serve",
         ])
         .expect("sandbox create --detach should parse");
 
@@ -6884,7 +6914,7 @@ mod tests {
     #[test]
     fn sandbox_create_detach_accepts_ephemeral_sandbox() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--detach",
@@ -6916,7 +6946,7 @@ mod tests {
     #[test]
     fn sandbox_create_rejects_upload_with_main_command() {
         let result = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--upload",
@@ -6969,7 +6999,7 @@ mod tests {
     #[test]
     fn sandbox_create_approval_mode_rejects_unknown_value() {
         let result = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--approval-mode",
@@ -7002,7 +7032,7 @@ mod tests {
     #[test]
     fn sandbox_create_detached_command_accepts_structured_output() {
         Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--detach",
@@ -7018,15 +7048,7 @@ mod tests {
     #[test]
     fn sandbox_create_resource_flags_parse() {
         let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--cpu",
-            "500m",
-            "--memory",
-            "2Gi",
-            "--",
-            "claude",
+            "os", "sandbox", "create", "--cpu", "500m", "--memory", "2Gi", "--", "claude",
         ])
         .expect("sandbox create resource flags should parse");
 
@@ -7052,14 +7074,8 @@ mod tests {
     #[test]
     fn sandbox_create_driver_config_json_flag_parses() {
         let json = r#"{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}"#;
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--driver-config-json",
-            json,
-        ])
-        .expect("sandbox create driver config JSON flag should parse");
+        let cli = Cli::try_parse_from(["os", "sandbox", "create", "--driver-config-json", json])
+            .expect("sandbox create driver config JSON flag should parse");
 
         match cli.command {
             Some(Commands::Sandbox {
@@ -7078,7 +7094,7 @@ mod tests {
     #[test]
     fn sandbox_create_template_flag_parses() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--template",
@@ -7130,7 +7146,7 @@ mod tests {
     fn sandbox_template_create_parses_workload_flags() {
         let json = r#"{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}"#;
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "template",
             "create",
@@ -7202,7 +7218,7 @@ mod tests {
     #[test]
     fn sandbox_template_list_parses_names_and_all_workspaces() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "template",
             "list",
@@ -7243,7 +7259,7 @@ mod tests {
     #[test]
     fn workspace_create_and_get_accept_output_format() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "workspace",
             "create",
             "--name",
@@ -7272,13 +7288,7 @@ mod tests {
     #[test]
     fn sandbox_template_list_names_conflicts_with_output() {
         let result = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "template",
-            "list",
-            "--names",
-            "--output",
-            "json",
+            "os", "sandbox", "template", "list", "--names", "--output", "json",
         ]);
         assert!(result.is_err());
     }
@@ -7302,15 +7312,8 @@ mod tests {
 
     #[test]
     fn sandbox_template_create_gpu_parses_driver_default() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "template",
-            "create",
-            "gpu-kata",
-            "--gpu",
-        ])
-        .expect("sandbox template create --gpu should parse");
+        let cli = Cli::try_parse_from(["os", "sandbox", "template", "create", "gpu-kata", "--gpu"])
+            .expect("sandbox template create --gpu should parse");
 
         match cli.command {
             Some(Commands::Sandbox {
@@ -7375,16 +7378,8 @@ mod tests {
 
     #[test]
     fn sandbox_create_gpu_count_allows_trailing_command() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--gpu",
-            "2",
-            "--",
-            "claude",
-        ])
-        .expect("sandbox create --gpu 2 -- claude should parse");
+        let cli = Cli::try_parse_from(["os", "sandbox", "create", "--gpu", "2", "--", "claude"])
+            .expect("sandbox create --gpu 2 -- claude should parse");
 
         match cli.command {
             Some(Commands::Sandbox {
@@ -7433,15 +7428,8 @@ mod tests {
 
     #[test]
     fn sandbox_create_accepts_service_exposure() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--expose",
-            "4500",
-            "--detach",
-        ])
-        .expect("sandbox create --expose should parse");
+        let cli = Cli::try_parse_from(["os", "sandbox", "create", "--expose", "4500", "--detach"])
+            .expect("sandbox create --expose should parse");
 
         match cli.command {
             Some(Commands::Sandbox {
@@ -7466,14 +7454,8 @@ mod tests {
 
     #[test]
     fn sandbox_create_rejects_service_exposure_with_no_keep() {
-        let result = Cli::try_parse_from([
-            "openshell",
-            "sandbox",
-            "create",
-            "--expose",
-            "4500",
-            "--no-keep",
-        ]);
+        let result =
+            Cli::try_parse_from(["os", "sandbox", "create", "--expose", "4500", "--no-keep"]);
 
         assert!(result.is_err());
     }
@@ -7488,7 +7470,7 @@ mod tests {
     #[test]
     fn sandbox_create_parses_bearer_passthrough_and_requires_expose() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "sandbox",
             "create",
             "--expose",
@@ -7513,7 +7495,7 @@ mod tests {
 
         assert!(
             Cli::try_parse_from([
-                "openshell",
+                "os",
                 "sandbox",
                 "create",
                 "--expose-authorization-mode",
@@ -7525,15 +7507,8 @@ mod tests {
 
     #[test]
     fn service_expose_accepts_positional_target_port_and_service() {
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "service",
-            "expose",
-            "my-sandbox",
-            "8080",
-            "api",
-        ])
-        .expect("service expose positional target port should parse");
+        let cli = Cli::try_parse_from(["os", "service", "expose", "my-sandbox", "8080", "api"])
+            .expect("service expose positional target port should parse");
 
         match cli.command {
             Some(Commands::Service {
@@ -7584,7 +7559,7 @@ mod tests {
     #[test]
     fn service_expose_parses_bearer_passthrough_and_http2_backend() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "service",
             "expose",
             "my-sandbox",
@@ -7641,7 +7616,7 @@ mod tests {
     #[test]
     fn service_list_accepts_optional_sandbox_and_paging() {
         let cli = Cli::try_parse_from([
-            "openshell",
+            "os",
             "service",
             "list",
             "my-sandbox",
@@ -7692,13 +7667,8 @@ mod tests {
 
     #[test]
     fn service_list_rejects_sandbox_with_all_workspaces() {
-        let result = Cli::try_parse_from([
-            "openshell",
-            "service",
-            "list",
-            "my-sandbox",
-            "--all-workspaces",
-        ]);
+        let result =
+            Cli::try_parse_from(["os", "service", "list", "my-sandbox", "--all-workspaces"]);
 
         assert!(result.is_err());
     }

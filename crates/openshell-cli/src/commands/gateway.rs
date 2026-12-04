@@ -429,7 +429,7 @@ pub async fn gateway_info(
 
 pub fn gateway_info_not_configured() -> Result<()> {
     Err(miette!(
-        "No gateway configured.\nRegister a gateway with: openshell gateway add <endpoint>"
+        "No gateway configured.\nRegister a gateway with: os gateway add <endpoint>"
     ))
 }
 
@@ -553,8 +553,8 @@ pub fn gateway_use(name: &str) -> Result<()> {
     get_gateway_metadata(name).ok_or_else(|| {
         miette::miette!(
             "No gateway metadata found for '{name}'.\n\
-              Register it first with: openshell gateway add <endpoint> --name {name}\n\
-              Or list available gateways: openshell gateway select"
+              Register it first with: os gateway add <endpoint> --name {name}\n\
+              Or list available gateways: os gateway select"
         )
     })?;
 
@@ -799,7 +799,7 @@ where
             eprintln!();
             eprintln!(
                 "Select a gateway with: {}",
-                "openshell gateway select <name>".dimmed()
+                "os gateway select <name>".dimmed()
             );
         }
         return Ok(());
@@ -918,7 +918,7 @@ pub async fn gateway_add(
         Some(GatewayMetadataSource::User) => {
             return Err(miette::miette!(
                 "Gateway '{}' already exists.\n\
-                 Remove it first with: openshell gateway remove {}\n\
+                 Remove it first with: os gateway remove {}\n\
                  Or choose a different name with: --name <name>",
                 name,
                 name,
@@ -1040,9 +1040,9 @@ pub async fn gateway_add(
         if has_mtls_certs {
             let https_endpoint = endpoint.replacen("http://", "https://", 1);
             let suggestion = if is_loopback_gateway_endpoint(&endpoint) {
-                format!("openshell gateway add --local {https_endpoint}")
+                format!("os gateway add --local {https_endpoint}")
             } else {
-                format!("openshell gateway add {https_endpoint}")
+                format!("os gateway add {https_endpoint}")
             };
             eprintln!(
                 "{} mTLS certificates found for gateway '{name}'. Did you mean to use https?",
@@ -1095,7 +1095,7 @@ pub async fn gateway_add(
                 "mTLS certificates for gateway '{name}' were not found.\n\
                  Expected them under the default gateway config directory.\n\
                  Start the gateway package first so it provisions client TLS material, \
-                 then retry: openshell gateway add {endpoint}{}",
+                 then retry: os gateway add {endpoint}{}",
                 if local { " --local" } else { "" },
             ));
         }
@@ -1194,7 +1194,7 @@ pub async fn gateway_login(name: &str, gateway_insecure: bool) -> Result<()> {
     let metadata = openshell_bootstrap::load_gateway_metadata(name).map_err(|_| {
         miette::miette!(
             "Unknown gateway '{name}'.\n\
-             List available gateways: openshell gateway select"
+             List available gateways: os gateway select"
         )
     })?;
 
@@ -1267,7 +1267,7 @@ pub fn gateway_logout(name: &str) -> Result<()> {
     let metadata = openshell_bootstrap::load_gateway_metadata(name).map_err(|_| {
         miette::miette!(
             "Unknown gateway '{name}'.\n\
-             List available gateways: openshell gateway select"
+             List available gateways: os gateway select"
         )
     })?;
 
@@ -1305,7 +1305,7 @@ pub fn gateway_list(gateway_flag: &Option<String>, output: &str) -> Result<()> {
         println!();
         println!(
             "Register a gateway with: {}",
-            "openshell gateway add <endpoint>".dimmed()
+            "os gateway add <endpoint>".dimmed()
         );
         return Ok(());
     }
@@ -1547,7 +1547,7 @@ pub fn gateway_remove(name: &str) -> Result<()> {
         None => {
             return Err(miette::miette!(
                 "No gateway metadata found for '{name}'.\n\
-                 List available gateways: openshell gateway select"
+                 List available gateways: os gateway select"
             ));
         }
     }

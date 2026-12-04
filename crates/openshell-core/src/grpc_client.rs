@@ -1372,7 +1372,7 @@ pub async fn discover_and_sync_policy(
 /// Sync an enriched policy back to the gateway.
 ///
 /// Used by the supervisor to push baseline-path-enriched policies so the
-/// gateway stores the effective policy users see via `openshell sandbox get`.
+/// gateway stores the effective policy users see via `os sandbox get`.
 pub async fn sync_policy(
     gateway: &GatewayEndpoint,
     sandbox: &str,

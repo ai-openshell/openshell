@@ -92,8 +92,8 @@ binaries:
 Lint and import the profile:
 
 ```shell
-openshell profile lint -f microsoft-graph-mail.yaml
-openshell profile import -f microsoft-graph-mail.yaml
+os profile lint -f microsoft-graph-mail.yaml
+os profile import -f microsoft-graph-mail.yaml
 ```
 
 The profile defines the refresh strategy and Graph network policy. The `tenant_id` refresh material selects the Microsoft token endpoint during gateway-managed refresh.
@@ -103,7 +103,7 @@ The profile defines the refresh strategy and Graph network policy. The `tenant_i
 Create the provider with the current Microsoft Graph access token:
 
 ```shell
-openshell provider create \
+os provider create \
   --name microsoft-mail \
   --type microsoft-graph-mail \
   --credential MS_GRAPH_ACCESS_TOKEN="$MS_GRAPH_ACCESS_TOKEN"
@@ -116,7 +116,7 @@ The current CLI requires an initial credential at provider creation time. Refres
 Configure gateway-managed OAuth2 refresh-token rotation:
 
 ```shell
-openshell provider refresh configure microsoft-mail \
+os provider refresh configure microsoft-mail \
   --credential-key MS_GRAPH_ACCESS_TOKEN \
   --strategy oauth2-refresh-token \
   --material tenant_id="$MS_TENANT_ID" \
@@ -131,14 +131,14 @@ openshell provider refresh configure microsoft-mail \
 Force the first refresh immediately:
 
 ```shell
-openshell provider refresh rotate microsoft-mail \
+os provider refresh rotate microsoft-mail \
   --credential-key MS_GRAPH_ACCESS_TOKEN
 ```
 
 Check refresh status:
 
 ```shell
-openshell provider refresh status microsoft-mail \
+os provider refresh status microsoft-mail \
   --credential-key MS_GRAPH_ACCESS_TOKEN
 ```
 
@@ -149,7 +149,7 @@ The status output shows refresh state, expiry, next refresh, and last refresh ti
 Launch a sandbox with the Microsoft Graph provider attached:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --name microsoft-graph-mail \
   --from registry.example.com/team/agent-tools:1.0 \
   --provider microsoft-mail \

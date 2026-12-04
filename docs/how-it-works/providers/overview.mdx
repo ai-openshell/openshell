@@ -61,10 +61,10 @@ Lint and import the profile into your current workspace, then view the available
 profiles:
 
 ```shell
-openshell profile lint -f github.yaml
-openshell profile import -f github.yaml
-openshell profile list
-openshell profile describe github
+os profile lint -f github.yaml
+os profile import -f github.yaml
+os profile list
+os profile describe github
 ```
 
 ### Provider Examples
@@ -84,14 +84,14 @@ token that has only read permissions. Passing `--credential GITHUB_TOKEN` withou
 a value reads the token from the environment.
 
 ```shell
-openshell provider create --name my-github --type github --credential GITHUB_TOKEN
+os provider create --name my-github --type github --credential GITHUB_TOKEN
 ```
 
 Because the profile declares `discovery`, `--from-existing` does the same
 lookup for every discoverable credential:
 
 ```shell
-openshell provider create --name my-github --type github --from-existing
+os provider create --name my-github --type github --from-existing
 ```
 
 `--credential GITHUB_TOKEN=<value>` stores an explicit value instead, but
@@ -108,7 +108,7 @@ matches your imported profile. Attach `my-github` and make an authenticated
 request inside the sandbox:
 
 ```shell
-openshell sandbox create --no-keep --from "$SANDBOX_IMAGE" --provider my-github -- \
+os sandbox create --no-keep --from "$SANDBOX_IMAGE" --provider my-github -- \
   sh -c 'curl --fail --silent --show-error -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
 ```
 
@@ -121,8 +121,8 @@ contribute network policy entries. Each static credential resolves only for
 endpoints in its profile, or for sandbox policy endpoints explicitly bound to
 an endpointless profile.
 
-To change the providers on an existing sandbox, use `openshell sandbox provider attach`
-or `openshell sandbox provider detach`. See
+To change the providers on an existing sandbox, use `os sandbox provider attach`
+or `os sandbox provider detach`. See
 [Attach and Detach Providers](/how-it-works/providers/profiles#attach-and-detach-providers).
 
 Provider attachment checks credential inspection against the latest saved sandbox
@@ -138,7 +138,7 @@ For profiles with a `discovery` section, pass the imported profile ID to
 credentials before attaching it:
 
 ```shell
-openshell sandbox create --no-keep --from "$SANDBOX_IMAGE" --provider github -- \
+os sandbox create --no-keep --from "$SANDBOX_IMAGE" --provider github -- \
   sh -c 'curl --fail --silent --show-error -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
 ```
 
@@ -154,8 +154,8 @@ from the command or from the profile's `binaries` list.
 List providers in the current workspace and inspect `my-github`:
 
 ```shell
-openshell provider list
-openshell provider get my-github
+os provider list
+os provider get my-github
 ```
 
 Use `-o json` or `-o yaml` for machine-readable output. The list envelope contains
@@ -167,13 +167,13 @@ to continue.
 To replace the GitHub token, export the replacement as `GITHUB_TOKEN` and run:
 
 ```shell
-openshell provider update my-github --credential GITHUB_TOKEN
+os provider update my-github --credential GITHUB_TOKEN
 ```
 
 Add `--wait` to wait for currently attached sandboxes to apply the update:
 
 ```shell
-openshell provider update my-github --credential GITHUB_TOKEN --wait --timeout 30 --output json
+os provider update my-github --credential GITHUB_TOKEN --wait --timeout 30 --output json
 ```
 
 The result includes a change ID and an outcome for each selected sandbox.
@@ -192,7 +192,7 @@ To record when a token expires, pass an RFC3339 timestamp or Unix epoch
 milliseconds:
 
 ```shell
-openshell provider update my-github \
+os provider update my-github \
   --credential GITHUB_TOKEN \
   --credential-expires-at GITHUB_TOKEN=2027-01-01T00:00:00Z
 ```
@@ -220,10 +220,10 @@ binaries: [/usr/bin/python3]
 Import it, create a labeled provider, and filter by its labels:
 
 ```shell
-openshell profile import -f pypi.yaml
-openshell provider create --name public-pypi --type pypi --label env=dev --label team=ml
-openshell provider list --label-selector env=dev,team=ml
-openshell provider get public-pypi
+os profile import -f pypi.yaml
+os provider create --name public-pypi --type pypi --label env=dev --label team=ml
+os provider list --label-selector env=dev,team=ml
+os provider get public-pypi
 ```
 
 A comma-separated selector matches providers with every listed key-value pair.
@@ -323,7 +323,7 @@ identity assertion or an upstream credential.
 Export the profile to inspect its credential boundary:
 
 ```shell
-openshell profile export github -o yaml
+os profile export github -o yaml
 ```
 
 ## Update or Remove a Profile
@@ -332,8 +332,8 @@ To edit the GitHub profile, export it, change the metadata or policy, and keep
 its `id` and exported `resource_version`:
 
 ```shell
-openshell profile export github -o yaml > github-profile.yaml
-openshell profile update github -f github-profile.yaml
+os profile export github -o yaml > github-profile.yaml
+os profile update github -f github-profile.yaml
 ```
 
 Import fails if the profile ID already exists. Use `profile update` for
@@ -346,8 +346,8 @@ Then delete the providers and profiles, adding `github` to the provider list if
 you used the auto-discovery shortcut:
 
 ```shell
-openshell provider delete my-github public-pypi
-openshell profile delete github pypi
+os provider delete my-github public-pypi
+os profile delete github pypi
 ```
 
 Both delete commands accept multiple names or IDs. If one deletion fails,
@@ -355,7 +355,7 @@ OpenShell attempts the remaining deletions and returns a nonzero exit code.
 
 ## Available Provider Types
 
-Run `openshell profile list` to see which profile IDs you can use with `--type`.
+Run `os profile list` to see which profile IDs you can use with `--type`.
 Write your own profile using the [profile schema](/how-it-works/providers/profiles#profile-schema).
 
 ## Credential Refresh
@@ -368,28 +368,28 @@ and [Dynamic Token Grants](/how-it-works/providers/profiles#dynamic-token-grants
 ### Shared Secret Material
 
 A [workspace secret](/how-it-works/gateways/configuration#workspace-secrets) can
-hold a client secret for multiple providers. Create it with `openshell secret create`,
+hold a client secret for multiple providers. Create it with `os secret create`,
 passing `--value-env` for the secret's environment variable and `--allowed-endpoint`
-for each permitted token endpoint. Reference it from `openshell provider refresh configure`
+for each permitted token endpoint. Reference it from `os provider refresh configure`
 with `--material-secret KEY=SECRET`. The gateway reads the current value at each
 mint. Refresh tokens must remain separate for each provider. The gateway
 operator must enable workspace secrets with `enable_workspace_secrets`.
 
-Rotate the shared value with `openshell secret update <name> --value-file <path>`.
+Rotate the shared value with `os secret update <name> --value-file <path>`.
 The file is stored exactly as read, including any trailing newline, so write it
 with `printf '%s'`. Each provider uses the new value at its next refresh;
-`openshell provider refresh rotate` applies it immediately.
+`os provider refresh rotate` applies it immediately.
 
 Set the allowed endpoints at creation. A secret without one cannot be used for
 refresh. The gateway does not follow token endpoint redirects when a workspace
 secret is in use. Workspace secrets work with the OAuth2, Google service account, and GitHub App
 installation strategies, not `aws_sts_assume_role`.
 
-Before deleting a referenced secret, use `openshell provider refresh inline-secrets`
+Before deleting a referenced secret, use `os provider refresh inline-secrets`
 to remove the reference without replacing the provider's current grant. Use
-`openshell provider refresh status` to find which secrets a provider references.
-If credential storage fails during deletion, `openshell secret list` shows the
-secret as `deleting`. Rerun `openshell secret delete` to finish the cleanup.
+`os provider refresh status` to find which secrets a provider references.
+If credential storage fails during deletion, `os secret list` shows the
+secret as `deleting`. Rerun `os secret delete` to finish the cleanup.
 
 ### Replace a token endpoint with a literal caret
 
@@ -398,9 +398,9 @@ sending credentials. For example, `/a^b` and `/a%5Eb` can reach different
 handlers on the same server. A secret granted access to `/a^b` needs a new
 grant to reach `/a%5Eb`.
 
-1. Before upgrading, check each workspace with `openshell secret list` and
+1. Before upgrading, check each workspace with `os secret list` and
    follow any `--page-token`. This lists grants without revealing secret values.
-   Use `openshell profile list` and `openshell profile export ID` to check
+   Use `os profile list` and `os profile export ID` to check
    refresh and dynamic token-grant URLs, including profiles that use inline
    credentials. Add `--global` to inspect platform profiles. An existing refresh
    record can still use the URL from an earlier profile revision.
@@ -413,10 +413,10 @@ grant to reach `/a%5Eb`.
    new name, supply the value through `--value-env` or `--value-file`, and set
    `--allowed-endpoint` to the exact URL the owner approved. A GitHub App
    grant uses the numeric installation ID.
-4. For each affected refresh credential, run `openshell provider refresh
+4. For each affected refresh credential, run `os provider refresh
    configure` with its complete material and any new secret references. Run
-   `openshell provider refresh rotate NAME --credential-key KEY` and verify a
-   new successful mint with `openshell provider refresh status NAME`. Restart
+   `os provider refresh rotate NAME --credential-key KEY` and verify a
+   new successful mint with `os provider refresh status NAME`. Restart
    workloads that hold the previous credential handle.
 
 Apply the same steps to any old refresh record that reports a literal-caret

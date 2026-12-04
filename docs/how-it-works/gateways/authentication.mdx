@@ -25,9 +25,9 @@ The CLI loads gateway metadata from `~/.config/openshell/gateways/<name>/metadat
 
 ## Authentication Status
 
-`openshell status` reports gateway reachability and authentication separately. The public health RPC determines whether the gateway is connected and supplies its version. The CLI then calls the existing protected gateway-info capability query to verify the configured credentials. An authorization denial still confirms that the gateway authenticated the caller.
+`os status` reports gateway reachability and authentication separately. The public health RPC determines whether the gateway is connected and supplies its version. The CLI then calls the existing protected gateway-info capability query to verify the configured credentials. An authorization denial still confirms that the gateway authenticated the caller.
 
-For example, an expired bearer token can produce `Status: Connected` and `Authentication: Failed`. This means the gateway is healthy but protected commands cannot use the current credentials. Run `openshell gateway login <name>` to re-authenticate. When a gateway predates the gateway-info capability query, the CLI reports `Authentication: Unverified` rather than treating a successful public health check as proof of authentication.
+For example, an expired bearer token can produce `Status: Connected` and `Authentication: Failed`. This means the gateway is healthy but protected commands cannot use the current credentials. Run `os gateway login <name>` to re-authenticate. When a gateway predates the gateway-info capability query, the CLI reports `Authentication: Unverified` rather than treating a successful public health check as proof of authentication.
 
 ## Authentication Modes
 
@@ -51,7 +51,7 @@ Set these environment variables before starting the gateway:
 For local access, the server certificate must be valid for the endpoint the CLI uses. Include `localhost`, `127.0.0.1`, and `::1` in the certificate SANs when users connect to a local gateway through loopback.
 
 Package-managed local gateways generate this bundle automatically for the `openshell` gateway name. Homebrew registers `https://localhost:17670`; Debian and RPM use `https://127.0.0.1:17670`.
-When you register a package-managed local gateway with `openshell gateway add <endpoint> --local --name openshell`, the CLI refreshes its mTLS bundle from the package-managed TLS directory.
+When you register a package-managed local gateway with `os gateway add <endpoint> --local --name openshell`, the CLI refreshes its mTLS bundle from the package-managed TLS directory.
 On Homebrew, the gateway service also mirrors the gateway CA into `$HOME/.local/state/openshell/homebrew/tls` before startup so Docker Desktop can bind-mount gateway trust into supervisor containers. The driver does not mount the user client certificate or private key.
 
 The CLI loads its mTLS bundle from `~/.config/openshell/gateways/<name>/mtls/`:
@@ -201,14 +201,14 @@ HTTP hostname or non-loopback address.
 Register an OIDC gateway with the CLI:
 
 ```shell
-openshell gateway add https://gateway.example.com \
+os gateway add https://gateway.example.com \
   --name production \
   --oidc-issuer https://idp.example.com/realms/openshell \
   --oidc-client-id openshell-cli \
   --oidc-audience openshell-cli
 ```
 
-When you register or log in to an OIDC gateway, the CLI uses the Authorization Code flow with PKCE. It opens a browser, receives the authorization code on a localhost callback, exchanges the code for tokens, and stores the token bundle under the gateway credential directory. After `openshell gateway logout`, the next browser login asks the identity provider for a fresh login prompt so you can choose a different browser user instead of silently reusing the previous session. If `OPENSHELL_OIDC_CLIENT_SECRET` is set, the CLI uses the client credentials flow instead. Use that mode for CI and other non-interactive automation. The CLI renews an expired client credentials token by repeating the grant, so keep the variable set for as long as the commands run.
+When you register or log in to an OIDC gateway, the CLI uses the Authorization Code flow with PKCE. It opens a browser, receives the authorization code on a localhost callback, exchanges the code for tokens, and stores the token bundle under the gateway credential directory. After `os gateway logout`, the next browser login asks the identity provider for a fresh login prompt so you can choose a different browser user instead of silently reusing the previous session. If `OPENSHELL_OIDC_CLIENT_SECRET` is set, the CLI uses the client credentials flow instead. Use that mode for CI and other non-interactive automation. The CLI renews an expired client credentials token by repeating the grant, so keep the variable set for as long as the commands run.
 
 Official Python, TypeScript, and Go SDKs can perform renewable client-credentials
 authentication directly. Configure the service account at the identity provider
@@ -268,7 +268,7 @@ The connection flow:
 For a headless environment, set `OPENSHELL_NO_BROWSER=1` before registering or logging in to the gateway. When this variable is set and `OPENSHELL_OIDC_CLIENT_SECRET` is not configured, the CLI uses the Device Authorization Grant (RFC 8628) with S256 PKCE. This flow prompts the user to visit a verification URL on any device with a browser and enter a displayed code. The CLI polls the token endpoint until the user completes authorization. This requires the OIDC client to have the device authorization grant enabled on the identity provider.
 
 1. The CLI loads the stored OIDC token bundle.
-2. If the access token is expired or near expiry, the CLI refreshes it with the OIDC scopes saved in the gateway metadata. If refresh fails, the command stops before sending a protected request and directs you to run `openshell gateway login <name>`.
+2. If the access token is expired or near expiry, the CLI refreshes it with the OIDC scopes saved in the gateway metadata. If refresh fails, the command stops before sending a protected request and directs you to run `os gateway login <name>`.
 3. The CLI connects to the gateway and attaches `authorization: Bearer <token>` metadata to each gRPC request.
 4. The gateway validates the JWT signature, issuer, audience, expiration, subject, and key ID against the issuer's JWKS.
 5. The gateway extracts roles and optional scopes from the configured claim paths.
@@ -303,14 +303,14 @@ Supervisor-to-gateway RPCs do not use user OIDC tokens or mTLS user identity. TL
 Re-authenticate an OIDC gateway with:
 
 ```shell
-openshell gateway login production
+os gateway login production
 ```
 
 Inspect the identity the gateway validated:
 
 ```shell
-openshell whoami
-openshell whoami --output json
+os whoami
+os whoami --output json
 ```
 
 The output includes the stable subject used for workspace membership, the
@@ -324,7 +324,7 @@ a workspace. For membership commands, refer to
 
 For gateways behind a reverse proxy that handles authentication (e.g. Cloudflare Access), the CLI uses a browser-based login flow and routes traffic through a WebSocket tunnel. The tunnel is disabled by default; enable it with `enable_websocket_tunnel = true` under `[openshell.gateway]` (Helm: `server.enableWebsocketTunnel=true`).
 
-**Registration flow** (`openshell gateway add https://gateway.example.com`):
+**Registration flow** (`os gateway add https://gateway.example.com`):
 
 1. The CLI stores gateway metadata with the edge authentication mode.
 2. Opens your browser to the gateway's authentication endpoint.
@@ -342,7 +342,7 @@ For gateways behind a reverse proxy that handles authentication (e.g. Cloudflare
 
 This is transparent to the user. All CLI commands work the same regardless of whether the gateway uses mTLS, OIDC, or edge authentication.
 
-**Re-authentication**: If the token expires, run `openshell gateway login` to open the browser flow again and update the stored token.
+**Re-authentication**: If the token expires, run `os gateway login` to open the browser flow again and update the stored token.
 
 ### Browser Login Callbacks
 
@@ -358,7 +358,7 @@ When the CLI runs inside a container, the wrapper cannot know a randomly chosen 
 For example, a wrapper running the CLI in a container sets both variables and publishes the fixed port to host loopback only:
 
 ```shell
-OPENSHELL_CALLBACK_PORT=18080 OPENSHELL_CALLBACK_BIND_ADDRESS=0.0.0.0 openshell gateway login
+OPENSHELL_CALLBACK_PORT=18080 OPENSHELL_CALLBACK_BIND_ADDRESS=0.0.0.0 os gateway login
 ```
 
 The browser-facing callback URL derives from the bound address, so the callback matches the listener: IPv4 binds (including the default and `0.0.0.0`) use `http://127.0.0.1:<port>/callback`, and IPv6 binds use the bracketed RFC 8252 loopback form `http://[::1]:<port>/callback`. Identity providers that allowlist loopback redirects for native apps must include the `[::1]` form for IPv6 binds. The bundled Keycloak realm allows only `http://127.0.0.1:*` and `http://localhost:*`, because Keycloak rejects a port wildcard on an IPv6 literal, so IPv6 binds against it need an exact `http://[::1]:<port>/callback` redirect URI added to the `openshell-cli` client.
@@ -379,7 +379,7 @@ trusted reverse proxy or tunnel that handles TLS termination externally.
 Register a plaintext gateway with an explicit `http://` endpoint:
 
 ```shell
-openshell gateway add http://127.0.0.1:17670 --local
+os gateway add http://127.0.0.1:17670 --local
 ```
 
 For Kubernetes local development, the Helm Skaffold overlay enables `[openshell.gateway.auth] allow_unauthenticated_users = true` so a port-forwarded plaintext gateway works without OIDC or mTLS user credentials. Leave this disabled for shared and production clusters.

@@ -117,7 +117,7 @@ pub async fn browser_auth_flow(gateway_endpoint: &str) -> Result<String> {
     if no_browser {
         return Err(miette::miette!(
             "authentication skipped (OPENSHELL_NO_BROWSER is set).\n\
-             Authenticate later with: openshell gateway login"
+             Authenticate later with: os gateway login"
         ));
     }
 
@@ -179,7 +179,7 @@ pub async fn browser_auth_flow(gateway_endpoint: &str) -> Result<String> {
         () = tokio::time::sleep(AUTH_TIMEOUT) => {
             return Err(miette::miette!(
                 "authentication timed out after {} seconds.\n\
-                 Try again with: openshell gateway login",
+                 Try again with: os gateway login",
                 AUTH_TIMEOUT.as_secs()
             ));
         }

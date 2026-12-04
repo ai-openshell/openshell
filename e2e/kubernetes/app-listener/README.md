@@ -117,7 +117,7 @@ Deploy through the repository's Helm development workflow with these values.
 
 Create two sandboxes running an HTTP/WebSocket test application bound to loopback
 port 8080. Expose named and unnamed services using the existing CLI, including
-`openshell service expose <sandbox> 8080 web`. CLI URLs still use gateway mode in
+`os service expose <sandbox> 8080 web`. CLI URLs still use gateway mode in
 this stage. Use these direct-listener hostnames instead:
 
 - `default--<sandbox>.services.example.com` for the unnamed service.

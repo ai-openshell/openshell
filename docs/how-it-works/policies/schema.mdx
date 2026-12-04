@@ -97,7 +97,7 @@ were applied and skipped.
 A numeric ID must be from `1` through `4294967294`, so OpenShell rejects root.
 Each field is independent, so you can set one and let the compute driver choose the other. Docker and Podman use these fields to select the workload identity from the policy passed at creation; omitted fields use the image's `USER`. Kubernetes uses the identity configured for its driver.
 
-MicroVM preserves the driver's resolved overlay owner. An explicit numeric selector must match that owner; `sandbox` names the guest account reconciled to that owner. A conflicting selector fails before the workload starts, and omitted fields accept the driver default. `openshell sandbox get <name>` reports the resolved UID:GID in its `WorkloadIdentity` condition. This condition reports identity selection, not workload readiness. Sandbox policy updates cannot change process selectors; global policy updates must still match the resolved identity. Ordinary exec uses the same identity as the canonical process.
+MicroVM preserves the driver's resolved overlay owner. An explicit numeric selector must match that owner; `sandbox` names the guest account reconciled to that owner. A conflicting selector fails before the workload starts, and omitted fields accept the driver default. `os sandbox get <name>` reports the resolved UID:GID in its `WorkloadIdentity` condition. This condition reports identity selection, not workload readiness. Sandbox policy updates cannot change process selectors; global policy updates must still match the resolved identity. Ordinary exec uses the same identity as the canonical process.
 
 ```yaml showLineNumbers={false}
 process:
@@ -146,7 +146,7 @@ private addresses only through `allowed_ips`.
 Network policy never authorizes an outbound endpoint whose destination is
 loopback, link-local, or unspecified, including the cloud metadata address
 `169.254.169.254`. This does not prevent a workload from connecting to a
-sandbox-local service listening on loopback. `openshell policy update` rejects
+sandbox-local service listening on loopback. `os policy update` rejects
 an `allowed_ips` entry that overlaps the blocked ranges, and in a complete
 policy such an entry blocks every connection to the endpoint. OpenShell also
 blocks the Kubernetes and etcd control-plane ports 2379, 2380, 6443, 10250,

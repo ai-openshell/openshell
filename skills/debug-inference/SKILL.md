@@ -10,7 +10,7 @@ longer supplies a managed inference route, rewrites request shapes, or selects a
 model. The application calls the provider's native endpoint and owns its base
 URL, model, request format, and timeout.
 
-Use installed `openshell --help` output as the authority for command syntax.
+Use installed `os --help` output as the authority for command syntax.
 Refer to the published [provider management guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview)
 and [provider profile guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles)
 for current behavior.
@@ -20,9 +20,9 @@ for current behavior.
 ### 1. Confirm Gateway and Sandbox Context
 
 ```bash
-openshell status
-openshell gateway info
-openshell sandbox get <sandbox>
+os status
+os gateway info
+os sandbox get <sandbox>
 ```
 
 For a host-local model server, `host.openshell.internal` identifies the machine
@@ -33,8 +33,8 @@ container; bind it to an address reachable from the gateway runtime.
 ### 2. Inspect the Provider and Its Profile
 
 ```bash
-openshell provider get <provider>
-openshell profile export <profile-id> -o yaml
+os provider get <provider>
+os profile export <profile-id> -o yaml
 ```
 
 Check that the profile:
@@ -49,9 +49,9 @@ endpoint-bearing profile. A base URL stored only in provider configuration does
 not authorize a new endpoint.
 
 ```bash
-openshell profile lint -f ./provider-profile.yaml
-openshell profile import -f ./provider-profile.yaml
-openshell provider create --name <provider> --type <profile-id>
+os profile lint -f ./provider-profile.yaml
+os profile import -f ./provider-profile.yaml
+os provider create --name <provider> --type <profile-id>
 ```
 
 Add the required `--credential KEY` or `--credential KEY=VALUE` arguments shown
@@ -61,16 +61,16 @@ binding error.
 ### 3. Confirm Attachment
 
 ```bash
-openshell sandbox provider list <sandbox>
-openshell sandbox provider attach <sandbox> <provider> --wait --timeout 30
+os sandbox provider list <sandbox>
+os sandbox provider attach <sandbox> <provider> --wait --timeout 30
 ```
 
-Save the change's `receipt_id` and use `openshell sandbox provider status <sandbox> <provider> --receipt <receipt-id> --wait --timeout 30` to check when it takes effect. Success confirms that the sandbox applied the credentials, policy, and environment for new processes. If the result is pending, failed, withheld, or superseded, inspect its reason before launching the client.
+Save the change's `receipt_id` and use `os sandbox provider status <sandbox> <provider> --receipt <receipt-id> --wait --timeout 30` to check when it takes effect. Success confirms that the sandbox applied the credentials, policy, and environment for new processes. If the result is pending, failed, withheld, or superseded, inspect its reason before launching the client.
 
 Launch the client after the attachment wait succeeds so it receives the updated environment:
 
 ```bash
-openshell sandbox exec <sandbox> -- <client-command>
+os sandbox exec <sandbox> -- <client-command>
 ```
 
 After updating an ordinary static provider, wait for that change and launch a
@@ -83,7 +83,7 @@ Diagnose managed-refresh credentials according to their own lifecycle.
 Keep credentials and issued references out of diagnostic output. Acknowledged detach revokes future credential resolution and removes the reference from future process environments. Requests already forwarded may still finish:
 
 ```bash
-openshell sandbox provider detach <sandbox> <provider> --wait --timeout 30
+os sandbox provider detach <sandbox> <provider> --wait --timeout 30
 ```
 
 ### 4. Verify Native Client Configuration

@@ -1504,7 +1504,7 @@ async fn run_readiness_cli(server: &TestServer, args: &[&str]) -> std::process::
         )
         .unwrap();
     }
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
     for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("OPENSHELL_")) {
         command.env_remove(key);
     }
@@ -3289,7 +3289,7 @@ async fn profile_commands_dispatch_scope_and_output_to_gateway() {
     ] {
         let mut outputs = Vec::new();
         for legacy in [false, true] {
-            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_os"));
             command
                 .env("XDG_CONFIG_HOME", config.path())
                 .env("OPENSHELL_TELEMETRY_ENABLED", "false")
