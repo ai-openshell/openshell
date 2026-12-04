@@ -137,11 +137,6 @@ path = "tests/kubernetes_corporate_proxy.rs"
 required-features = ["e2e-kubernetes"]
 
 [[test]]
-name = "kubernetes_runtime_reconcile"
-path = "tests/kubernetes_runtime_reconcile.rs"
-required-features = ["e2e-kubernetes"]
-
-[[test]]
 name = "kubernetes_tracing"
 path = "tests/kubernetes_tracing.rs"
 required-features = ["e2e-kubernetes-tracing"]
