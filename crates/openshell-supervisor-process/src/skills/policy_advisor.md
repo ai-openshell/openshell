@@ -131,9 +131,9 @@ A complete narrow REST-inspected rule looks like this:
 
 Auto-approval is opt-in via the `proposal_approval_mode` setting,
 managed through the standard settings model. Reviewers set it at the
-gateway scope (fleet-wide) with `openshell settings set --global
-proposal_approval_mode auto` or at the sandbox scope with `openshell
-settings set <name> proposal_approval_mode auto`. The CLI's `openshell
+gateway scope (fleet-wide) with `os settings set --global
+proposal_approval_mode auto` or at the sandbox scope with `os
+settings set <name> proposal_approval_mode auto`. The CLI's `os
 sandbox create --approval-mode auto` is a shorthand that writes the
 sandbox-scoped setting at create time. Gateway scope wins when both are
 set; the default (no setting) is `"manual"`.

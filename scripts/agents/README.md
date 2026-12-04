@@ -99,7 +99,7 @@ Manifest paths support these prefixes:
      to the sandbox.
 14. Reuse or initialize refresh-backed provider credentials when declared by
      the manifest.
-15. Run `openshell sandbox create` from the resulting image reference, with the
+15. Run `os sandbox create` from the resulting image reference, with the
     runtime entrypoint persisted as the detached canonical main process.
 16. Mark the sandbox ephemeral unless `--keep` was supplied, allowing the
     gateway to delete it after the canonical process exits.

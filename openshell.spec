@@ -111,7 +111,7 @@ sed -i 's/^version = "0.0.0"/version = "%{openshell_cargo_version}"/' Cargo.toml
 grep -q 'version = "%{openshell_cargo_version}"' Cargo.toml || (echo "ERROR: Cargo.toml version patch failed" && exit 1)
 
 %build
-test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell"
+test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/os"
 test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell-gateway"
 test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell-prover"
 test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell-driver-podman"
@@ -125,12 +125,14 @@ test -x "${OPENSHELL_PREBUILT_BINARIES_DIR}/openshell-driver-docker"
 %{cargo_license} > LICENSE.dependencies
 
 # Build man pages from markdown
-pandoc -s -t man deploy/man/openshell.1.md -o openshell.1
+pandoc -s -t man deploy/man/os.1.md -o os.1
 pandoc -s -t man deploy/man/openshell-gateway.8.md -o openshell-gateway.8
 
 %install
 # --- CLI binary ---
-install -Dpm 0755 "${OPENSHELL_PREBUILT_BINARIES_DIR}/%{name}" %{buildroot}%{_bindir}/%{name}
+install -Dpm 0755 "${OPENSHELL_PREBUILT_BINARIES_DIR}/os" %{buildroot}%{_bindir}/os
+# Deprecated command name for the renamed CLI.
+ln -s os %{buildroot}%{_bindir}/%{name}
 
 # --- Standalone policy prover ---
 install -Dpm 0755 "${OPENSHELL_PREBUILT_BINARIES_DIR}/%{name}-prover" %{buildroot}%{_bindir}/%{name}-prover
@@ -210,7 +212,8 @@ install -pm 0644 deploy/rpm/CONFIGURATION.md %{buildroot}%{_docdir}/%{name}-gate
 install -pm 0644 deploy/rpm/TROUBLESHOOTING.md %{buildroot}%{_docdir}/%{name}-gateway/TROUBLESHOOTING.md
 
 # --- Man pages ---
-install -Dpm 0644 openshell.1 %{buildroot}%{_mandir}/man1/openshell.1
+install -Dpm 0644 os.1 %{buildroot}%{_mandir}/man1/os.1
+ln -s os.1 %{buildroot}%{_mandir}/man1/openshell.1
 install -Dpm 0644 openshell-gateway.8 %{buildroot}%{_mandir}/man8/openshell-gateway.8
 
 # --- Python SDK ---
@@ -306,7 +309,9 @@ grep -q 'gateway.toml.default.v1' %{buildroot}%{_userunitdir}/%{name}-gateway.se
 %license LICENSE.dependencies
 %license cargo-vendor.txt
 %doc README.md
+%{_bindir}/os
 %{_bindir}/%{name}
+%{_mandir}/man1/os.1*
 %{_mandir}/man1/openshell.1*
 
 %files prover

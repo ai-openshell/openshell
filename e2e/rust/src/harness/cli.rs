@@ -128,7 +128,7 @@ pub async fn wait_for_sandbox_exec_contains(
             }
             Err(err) => (
                 false,
-                format!("failed to spawn openshell sandbox exec: {err}"),
+                format!("failed to spawn os sandbox exec: {err}"),
             ),
         };
         (ready, last_output)

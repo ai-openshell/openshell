@@ -73,8 +73,8 @@ Use the identity validated by the gateway when an administrator needs your
 membership subject.
 
 ```shell
-openshell whoami
-openshell whoami --output json
+os whoami
+os whoami --output json
 ```
 
 The `subject` field is the stable identity used in workspace membership
@@ -90,14 +90,14 @@ OIDC users to that workspace automatically.
 Create a workspace:
 
 ```shell
-openshell workspace create --name team-ml
+os workspace create --name team-ml
 ```
 
-Ask the intended Workspace Admin to run `openshell whoami`, then add the
+Ask the intended Workspace Admin to run `os whoami`, then add the
 reported subject:
 
 ```shell
-openshell workspace member add \
+os workspace member add \
   --workspace team-ml \
   --subject 'oidc-subject-for-admin' \
   --role admin
@@ -106,7 +106,7 @@ openshell workspace member add \
 The Workspace Admin can add Workspace Users:
 
 ```shell
-openshell workspace member add \
+os workspace member add \
   --workspace team-ml \
   --subject 'oidc-subject-for-user' \
   --role user
@@ -121,9 +121,9 @@ All members can inspect membership in their workspace. Workspace Admins and
 Platform Admins can remove members.
 
 ```shell
-openshell workspace member list --workspace team-ml
+os workspace member list --workspace team-ml
 
-openshell workspace member remove \
+os workspace member remove \
   --workspace team-ml \
   --subject 'oidc-subject-for-user'
 ```
@@ -143,14 +143,14 @@ Attach labels when you create a workspace to track environment or team ownership
 Repeat `--label` for each key-value pair.
 
 ```shell
-openshell workspace create --name team-research --label env=dev --label team=ml
+os workspace create --name team-research --label env=dev --label team=ml
 ```
 
 List workspaces that match every key-value pair in a comma-separated selector.
 Filtering only returns workspaces you are authorized to view.
 
 ```shell
-openshell workspace list --label-selector env=dev,team=ml
+os workspace list --label-selector env=dev,team=ml
 ```
 
 Inspect a workspace to see its labels. Pass `--output json` or `--output yaml`
@@ -158,9 +158,9 @@ to `workspace create`, `workspace get`, or `workspace list` for structured
 output in automation.
 
 ```shell
-openshell workspace get team-research
-openshell workspace get team-research --output json
-openshell workspace list --label-selector env=dev --output json
+os workspace get team-research
+os workspace get team-research --output json
+os workspace list --label-selector env=dev --output json
 ```
 
 API clients set `CreateWorkspaceRequest.labels` and filter with
@@ -174,9 +174,9 @@ Pass `--workspace` to scope a resource operation. The flag is global, so it
 can appear before or after the subcommand.
 
 ```shell
-openshell sandbox list --workspace team-ml
-openshell provider list --workspace team-ml
-openshell sandbox create \
+os sandbox list --workspace team-ml
+os provider list --workspace team-ml
+os sandbox create \
   --workspace team-ml \
   --name research \
   --from registry.example.com/team/agent-tools:1.0 \
@@ -187,7 +187,7 @@ Set a default for the current shell with `OPENSHELL_WORKSPACE`:
 
 ```shell
 export OPENSHELL_WORKSPACE=team-ml
-openshell sandbox list
+os sandbox list
 ```
 
 When `--workspace` is omitted, the CLI intentionally selects the `default`
@@ -197,9 +197,9 @@ or all workspaces.
 Platform Admins can opt into cross-workspace list operations:
 
 ```shell
-openshell sandbox list --all-workspaces
-openshell provider list --all-workspaces
-openshell service list --all-workspaces
+os sandbox list --all-workspaces
+os provider list --all-workspaces
+os service list --all-workspaces
 ```
 
 Workspace-scoped public requests use the `workspace_scope` field with a
@@ -239,8 +239,8 @@ configuration.
 
 ## Diagnose Access Denials
 
-If `openshell workspace list` returns no rows, the authenticated subject has no
-workspace memberships. Run `openshell whoami` and send the `subject` value to
+If `os workspace list` returns no rows, the authenticated subject has no
+workspace memberships. Run `os whoami` and send the `subject` value to
 a Platform Admin.
 
 Workspace authorization errors include a copyable membership command. A
@@ -249,7 +249,7 @@ Admin access, the denial suggests `--role admin`; only a Platform Admin can run
 that assignment successfully.
 
 If the membership is correct but the request is still denied, inspect `roles`
-and `scopes` with `openshell whoami --output json`. Confirm that the token has
+and `scopes` with `os whoami --output json`. Confirm that the token has
 the configured OIDC user role and, when scope enforcement is enabled, the
 scope required by the operation.
 
@@ -259,7 +259,7 @@ Only a Platform Admin can delete a workspace. The `default` workspace cannot
 be deleted.
 
 ```shell
-openshell workspace delete team-ml
+os workspace delete team-ml
 ```
 
 A custom workspace must not contain sandboxes, sandbox workload templates,

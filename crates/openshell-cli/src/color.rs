@@ -18,7 +18,7 @@
 //! their own default, so [`init`] brings them under the same setting:
 //!
 //! - `tracing_subscriber` formats with ANSI on, does no terminal detection, and
-//!   writes to stdout. Left alone, `openshell -v ... | ...` leaks escapes into a
+//!   writes to stdout. Left alone, `os -v ... | ...` leaks escapes into a
 //!   pipe exactly like the styled tables did. `main` passes [`stdout_enabled`]
 //!   to `with_ansi`.
 //! - `indicatif` and `dialoguer` both style through `console`, which has its own

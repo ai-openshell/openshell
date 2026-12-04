@@ -31,7 +31,7 @@ cleanup() {
         # Give the bounded gateway log stream a moment to receive the final
         # network decision before fetching it and deleting the sandbox.
         sleep 1
-        if sandbox_logs="$(openshell logs "$SANDBOX_NAME" \
+        if sandbox_logs="$(os logs "$SANDBOX_NAME" \
             --source sandbox \
             --since 10m \
             -n 500 2>&1)"; then
@@ -47,7 +47,7 @@ cleanup() {
 
     printf '\nCleaning up...\n'
     if [[ "$SANDBOX_CREATED" == "1" ]]; then
-        openshell sandbox delete "$SANDBOX_NAME" >/dev/null 2>&1 || true
+        os sandbox delete "$SANDBOX_NAME" >/dev/null 2>&1 || true
     fi
     if [[ "$REDIS_CREATED" == "1" ]]; then
         docker rm --force "$REDIS_CONTAINER" >/dev/null 2>&1 || true
@@ -82,7 +82,7 @@ if ! docker network inspect "$DOCKER_NETWORK" >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! openshell sandbox list --page-size 1 >/dev/null 2>&1; then
+if ! os sandbox list --page-size 1 >/dev/null 2>&1; then
     printf 'The configured OpenShell gateway is not reachable.\n' >&2
     printf 'Start or select a Docker-backed gateway and try again.\n' >&2
     exit 1
@@ -93,7 +93,7 @@ if docker container inspect "$REDIS_CONTAINER" >/dev/null 2>&1; then
     exit 1
 fi
 
-if openshell sandbox get "$SANDBOX_NAME" >/dev/null 2>&1; then
+if os sandbox get "$SANDBOX_NAME" >/dev/null 2>&1; then
     printf 'Sandbox %q already exists; choose SANDBOX_NAME or delete it.\n' "$SANDBOX_NAME" >&2
     exit 1
 fi
@@ -129,7 +129,7 @@ fi
 
 printf '\nCreating a Docker-backed sandbox with an explicit TCP endpoint policy...\n'
 SANDBOX_CREATED=1
-run openshell sandbox create \
+run os sandbox create \
     --name "$SANDBOX_NAME" \
     --policy "$POLICY_FILE" \
     --upload "${CLIENT_FILE}:/sandbox" \
@@ -138,7 +138,7 @@ run openshell sandbox create \
     -- echo 'sandbox ready'
 
 printf '\nRunning native Redis commands from the sandbox...\n'
-run openshell sandbox exec \
+run os sandbox exec \
     --name "$SANDBOX_NAME" \
     --no-tty \
     -- python3 /sandbox/redis_client.py "$REDIS_REAL_IP" "$REDIS_CONTAINER"

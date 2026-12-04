@@ -10,10 +10,10 @@ Use the CLI or TUI for recent supervisor logs, and compute-driver tooling for su
 
 ## CLI
 
-Use `openshell logs` to stream logs from a running sandbox:
+Use `os logs` to stream logs from a running sandbox:
 
 ```shell
-openshell logs smoke-l4 --source sandbox
+os logs smoke-l4 --source sandbox
 ```
 
 The CLI receives logs from the gateway over gRPC. Each line includes a timestamp, source, level, and message:
@@ -27,7 +27,7 @@ The CLI receives logs from the gateway over gRPC. Each line includes a timestamp
 
 OCSF structured events show `OCSF` as the level. Standard tracing events show `INFO`, `WARN`, or `ERROR`.
 
-Gateway-originated policy mutations also appear in this stream. When the gateway merges `openshell policy update` operations or approves or removes draft policy chunks, it emits `gateway` `OCSF` `CONFIG:*` lines for the affected sandbox so you can see the exact logical change that produced a new policy revision.
+Gateway-originated policy mutations also appear in this stream. When the gateway merges `os policy update` operations or approves or removes draft policy chunks, it emits `gateway` `OCSF` `CONFIG:*` lines for the affected sandbox so you can see the exact logical change that produced a new policy revision.
 
 ## TUI
 
@@ -45,7 +45,7 @@ podman logs <sandbox-container>
 
 The sandbox runtime also emits OCSF shorthand events, including process-launch and Landlock filesystem events, into these container logs when its diagnostic log filter permits them. These runtime-originated events are not pushed to the gateway log stream or included in the supervisor's JSONL file. Collect workload container logs separately from supervisor logs to retain both sources.
 
-A main process started with a TTY writes only to its attachment; use `openshell sandbox connect` to view that output. Output from `sandbox exec` and SSH sessions does not reach the container log, and `openshell logs` does not include main process output.
+A main process started with a TTY writes only to its attachment; use `os sandbox connect` to view that output. Output from `sandbox exec` and SSH sessions does not reach the container log, and `os logs` does not include main process output.
 
 When the container runtime falls behind reading the log, the main process blocks on writes, as with any container.
 
@@ -63,7 +63,7 @@ The gateway and compute drivers color their console logs only when the output st
 
 ## Loss Awareness and Resume
 
-The watch stream behind `openshell logs` is loss-aware. Each resumable event (log line or platform event) carries an opaque `cursor` token. Status snapshots and warnings carry an empty cursor.
+The watch stream behind `os logs` is loss-aware. Each resumable event (log line or platform event) carries an opaque `cursor` token. Status snapshots and warnings carry an empty cursor.
 
 Do not parse a cursor. The only supported operation is comparing two cursors observed on the same stream and keeping the greater one as the resume point. That comparison is a plain string comparison in any language.
 
@@ -82,7 +82,7 @@ The gateway merges the log and platform event sources before emitting, so events
 
 ## Direct Filesystem Access
 
-The supervisor writes shorthand logs to `/var/log/openshell.YYYY-MM-DD.log` and, when enabled, OCSF JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in its own filesystem. `openshell sandbox exec` runs in the workload and does not give access to the supervisor's files.
+The supervisor writes shorthand logs to `/var/log/openshell.YYYY-MM-DD.log` and, when enabled, OCSF JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in its own filesystem. `os sandbox exec` runs in the workload and does not give access to the supervisor's files.
 
 | Compute driver | Supervisor log location | Local storage lifetime |
 |---|---|---|

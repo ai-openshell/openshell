@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Port forwarding with `openshell forward`.
+//! Port forwarding with `os forward`.
 //!
 //! Ported from the `port_forward` e2e test.
 

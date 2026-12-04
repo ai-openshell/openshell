@@ -10,12 +10,12 @@ use common::run_isolated;
 #[test]
 fn root_help_shows_top_level_commands() {
     let output = run_isolated(&["--help"]);
-    assert_eq!(output.code, 0, "openshell --help:\n{}", output.combined);
+    assert_eq!(output.code, 0, "os --help:\n{}", output.combined);
 
     for command in ["gateway", "status", "sandbox", "forward", "logs", "policy"] {
         assert!(
             output.combined.contains(command),
-            "expected '{command}' in openshell --help:\n{}",
+            "expected '{command}' in os --help:\n{}",
             output.combined
         );
     }

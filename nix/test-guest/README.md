@@ -168,7 +168,7 @@ prepared guest image to a particular build or driver configuration.
 
 `openshell-development` expects these copied guest paths:
 
-- `/usr/local/bin/openshell`
+- `/usr/local/bin/os`
 - `/usr/local/bin/openshell-gateway`
 - `/usr/local/lib/openshell-sandbox.tar`
 
@@ -181,12 +181,12 @@ check the development gateway after the rootless provisioners complete:
 ```shell
 nix run .#test-guest -- \
   --distro fedora --with podman-rootless --with selinux \
-  --copy ./openshell:/usr/local/bin/openshell \
+  --copy ./os:/usr/local/bin/os \
   --copy ./openshell-gateway:/usr/local/bin/openshell-gateway \
   --copy ./openshell-sandbox.tar:/usr/local/lib/openshell-sandbox.tar \
   --provision openshell-development \
   --provision gateway-podman \
-  -- /usr/local/bin/openshell status
+  -- /usr/local/bin/os status
 ```
 
 `openshell-rpm` expects OpenShell to have been installed with `--install`. It
@@ -260,7 +260,7 @@ Cache command options:
 Package existing ARM64 Linux binaries with the repository's `package:deb:arm64` mise task:
 
 ```shell
-OPENSHELL_CLI_BINARY="$PWD/target/aarch64-unknown-linux-musl/release/openshell" \
+OPENSHELL_CLI_BINARY="$PWD/target/aarch64-unknown-linux-musl/release/os" \
 OPENSHELL_GATEWAY_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-gateway" \
 OPENSHELL_DRIVER_VM_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-driver-vm" \
 OPENSHELL_DEB_VERSION=0.0.0-local \
@@ -275,7 +275,7 @@ nix run .#test-guest -- \
   --distro ubuntu-24-04 \
   --with docker \
   --install artifacts/openshell_0.0.0-local_arm64.deb \
-  -- openshell --version
+  -- os --version
 ```
 
 For an x86_64 Linux guest, supply x86_64 binaries and use `package:deb:amd64`. The package architecture must match the host and guest architecture.
@@ -291,8 +291,8 @@ permission bits. Supply a bare octal mode such as `755` to override them:
 ```shell
 nix run .#test-guest -- \
   --distro ubuntu-24-04 \
-  --copy ./openshell:/usr/local/bin/openshell:755 \
-  -- openshell --version
+  --copy ./os:/usr/local/bin/os:755 \
+  -- os --version
 ```
 
 The destination must be an absolute guest path. Use bare octal permission bits

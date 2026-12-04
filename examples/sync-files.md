@@ -1,26 +1,26 @@
 # Syncing Files To and From a Sandbox
 
 Move code, data, and artifacts between your local machine and an OpenShell
-sandbox using `openshell sandbox upload` and `openshell sandbox download`.
+sandbox using `os sandbox upload` and `os sandbox download`.
 
 ## Push local files into a sandbox
 
 Upload your current project directory into `/sandbox` on the sandbox:
 
 ```bash
-openshell sandbox upload my-sandbox .
+os sandbox upload my-sandbox .
 ```
 
 Push a specific directory to a custom destination:
 
 ```bash
-openshell sandbox upload my-sandbox ./src /sandbox/src
+os sandbox upload my-sandbox ./src /sandbox/src
 ```
 
 Push a single file:
 
 ```bash
-openshell sandbox upload my-sandbox ./config.yaml /sandbox/config.yaml
+os sandbox upload my-sandbox ./config.yaml /sandbox/config.yaml
 ```
 
 ## Pull files from a sandbox
@@ -28,13 +28,13 @@ openshell sandbox upload my-sandbox ./config.yaml /sandbox/config.yaml
 Download sandbox output to your local machine:
 
 ```bash
-openshell sandbox download my-sandbox /sandbox/output ./output
+os sandbox download my-sandbox /sandbox/output ./output
 ```
 
 Pull results to the current directory:
 
 ```bash
-openshell sandbox download my-sandbox /sandbox/results
+os sandbox download my-sandbox /sandbox/results
 ```
 
 ## Sync on create
@@ -42,7 +42,7 @@ openshell sandbox download my-sandbox /sandbox/results
 Push all files in the current directory into a new sandbox automatically:
 
 ```bash
-openshell sandbox create --upload . -- python main.py
+os sandbox create --upload . -- python main.py
 ```
 
 This uploads the current directory into `/sandbox` before the command runs.
@@ -51,17 +51,17 @@ This uploads the current directory into `/sandbox` before the command runs.
 
 ```bash
 # Create a sandbox and upload your repo
-openshell sandbox create --name dev --upload .
+os sandbox create --name dev --upload .
 
 # Make local changes, then push them
-openshell sandbox upload dev ./src /sandbox/src
+os sandbox upload dev ./src /sandbox/src
 
 # Run tests inside the sandbox
-openshell sandbox connect dev
+os sandbox connect dev
 # (inside sandbox) pytest
 
 # Pull test artifacts back
-openshell sandbox download dev /sandbox/coverage ./coverage
+os sandbox download dev /sandbox/coverage ./coverage
 ```
 
 ## How it works

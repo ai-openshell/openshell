@@ -63,7 +63,7 @@ cargo build --release \
 	-p openshell-driver-docker
 
 echo "==> Building Debian package"
-OPENSHELL_CLI_BINARY="${repo_root}/target/release/openshell" \
+OPENSHELL_CLI_BINARY="${repo_root}/target/release/os" \
 	OPENSHELL_GATEWAY_BINARY="${repo_root}/target/release/openshell-gateway" \
 	OPENSHELL_PROVER_BINARY="${repo_root}/target/release/openshell-prover" \
 	OPENSHELL_DRIVER_VM_BINARY="${repo_root}/target/release/openshell-driver-vm" \
@@ -83,7 +83,7 @@ esac
 echo "==> Installing ${deb_path}"
 sudo dpkg -i "$deb_path"
 
-openshell --version
+os --version
 openshell-gateway --version
 openshell-prover --version
 
@@ -94,4 +94,4 @@ systemctl --user is-active --quiet openshell-gateway
 
 echo "==> Registering local gateway"
 remove_existing_gateway_registration
-openshell gateway add "$GATEWAY_ENDPOINT" --local --name "$GATEWAY_NAME"
+os gateway add "$GATEWAY_ENDPOINT" --local --name "$GATEWAY_NAME"

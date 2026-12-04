@@ -484,7 +484,7 @@ fn parse_last_query(query: &str) -> Option<usize> {
 
 /// Walk the shorthand log files (most-recent first) and return up to `limit`
 /// raw denial lines in newest-first order. The agent receives the same
-/// human-readable text that `openshell logs` displays — no parsing back into
+/// human-readable text that `os logs` displays — no parsing back into
 /// structured form. Updating the shorthand format adds fields automatically;
 /// no schema rev required.
 ///
@@ -684,7 +684,7 @@ async fn submit_proposal(ctx: &PolicyLocalContext, body: &[u8]) -> (u16, serde_j
     };
 
     // One OCSF event per accepted chunk so the audit trace in
-    // `openshell logs <sandbox>` carries the propose beat alongside the
+    // `os logs <sandbox>` carries the propose beat alongside the
     // proxy deny and policy reload that bracket it.
     //
     // The gateway compresses its `accepted_chunk_ids` by skipping rejected

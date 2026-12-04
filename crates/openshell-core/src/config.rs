@@ -892,7 +892,7 @@ pub enum GatewayProviderProfileSourceConfig {
 
 pub(crate) const BUILTIN_PROFILE_SOURCE_REMOVED: &str = "provider profile source type \"builtin\" was removed: provider profiles are import-only. \
      Remove the entry and import the profiles this gateway needs with \
-     'openshell provider profile import --from providers --global'";
+     'os provider profile import --from providers --global'";
 
 impl<'de> Deserialize<'de> for GatewayProviderProfileSourceConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -1798,10 +1798,7 @@ mod tests {
                 .expect_err("the builtin source was removed");
         let message = error.to_string();
         assert!(message.contains("import-only"), "{message}");
-        assert!(
-            message.contains("openshell provider profile import"),
-            "{message}"
-        );
+        assert!(message.contains("os provider profile import"), "{message}");
     }
 
     #[test]

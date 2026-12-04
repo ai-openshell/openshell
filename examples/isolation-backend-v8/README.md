@@ -57,7 +57,7 @@ In another terminal, from this example directory:
 
 ```shell
 export OPENSHELL_GATEWAY_ENDPOINT=http://127.0.0.1:18770
-openshell sandbox create --name js-demo \
+os sandbox create --name js-demo \
   --keep --no-tty --no-auto-providers -- /work/guest.js
 ```
 
@@ -73,14 +73,14 @@ print an error and return exit code 1.
 `--keep` retains the sandbox so you can inspect that result after the command.
 
 Add `--detach` to run without attaching; detached creation does not stream guest
-output. Use `openshell sandbox connect js-demo` to attach afterward.
+output. Use `os sandbox connect js-demo` to attach afterward.
 
 ## Inspect and stop
 
 ```shell
-openshell sandbox list
-openshell logs js-demo
-openshell sandbox delete js-demo
+os sandbox list
+os logs js-demo
+os sandbox delete js-demo
 ```
 
 Wait for deletion, then press Ctrl-C in the script's terminal to stop all three

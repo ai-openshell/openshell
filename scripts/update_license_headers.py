@@ -53,7 +53,7 @@ COMMENT_STYLES: dict[str, str] = {
 
 # Extensionless source files that cannot be identified by suffix.
 FILE_COMMENT_STYLES: dict[str, str] = {
-    "scripts/bin/openshell": "#",
+    "scripts/bin/os": "#",
 }
 
 # Some consumer formats do not support comments. Keep SPDX data in

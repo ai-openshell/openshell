@@ -745,7 +745,7 @@ impl std::fmt::Display for ForwardSpec {
 /// If the port is already in use the error message includes an actionable
 /// hint:
 ///
-/// - If an existing openshell forward owns the port, suggest the stop command.
+/// - If an existing os forward owns the port, suggest the stop command.
 /// - Otherwise, show the `lsof` output and suggest `kill` to terminate the
 ///   owning process.
 pub fn check_port_available(spec: &ForwardSpec) -> Result<()> {
@@ -765,7 +765,7 @@ pub fn check_port_available(spec: &ForwardSpec) -> Result<()> {
         return Ok(());
     }
 
-    // Port is occupied.  Check if it belongs to a tracked openshell forward.
+    // Port is occupied.  Check if it belongs to a tracked os forward.
     if let Ok(forwards) = list_forwards()
         && let Some(fwd) = forwards
             .iter()
@@ -773,7 +773,7 @@ pub fn check_port_available(spec: &ForwardSpec) -> Result<()> {
     {
         return Err(miette::miette!(
             "Port {port} is already forwarded to sandbox '{}'.\n\
-             Stop it with: openshell forward stop {port} {}",
+             Stop it with: os forward stop {port} {}",
             fwd.sandbox_name,
             fwd.sandbox_name,
         ));
@@ -949,6 +949,26 @@ pub fn build_proxy_command(exe: &str, handle: &str, sandbox: &str, workspace: &s
         shell_escape(handle),
     )
     .replace('%', "%%")
+}
+
+/// Path of the running CLI, for commands that it records or runs again.
+///
+/// A CLI started through the deprecated `openshell` link prefers the `os`
+/// binary beside it, so recorded commands survive the link's removal.
+pub fn cli_executable() -> Result<PathBuf> {
+    std::env::current_exe()
+        .into_diagnostic()
+        .map(prefer_renamed_cli)
+}
+
+fn prefer_renamed_cli(exe: PathBuf) -> PathBuf {
+    let renamed = match exe.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("openshell") => "os",
+        Some(name) if name.eq_ignore_ascii_case("openshell.exe") => "os.exe",
+        _ => return exe,
+    };
+    let candidate = exe.with_file_name(renamed);
+    if candidate.is_file() { candidate } else { exe }
 }
 
 /// The `ProxyCommand` of a sandbox SSH connection, with the host-key decision
@@ -1428,6 +1448,28 @@ mod tests {
 
     const HOST_KEY_FINGERPRINT: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
 
+    #[test]
+    fn renamed_cli_replaces_deprecated_link_when_os_is_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let deprecated = dir.path().join("openshell");
+        let renamed = dir.path().join("os");
+        std::fs::write(&deprecated, b"").unwrap();
+        assert_eq!(prefer_renamed_cli(deprecated.clone()), deprecated);
+
+        std::fs::write(&renamed, b"").unwrap();
+        assert_eq!(prefer_renamed_cli(deprecated), renamed);
+    }
+
+    #[test]
+    fn renamed_cli_keeps_other_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("os"), b"").unwrap();
+        for name in ["os", "openshell-gateway", "custom-cli"] {
+            let exe = dir.path().join(name);
+            assert_eq!(prefer_renamed_cli(exe.clone()), exe);
+        }
+    }
+
     fn sandbox_proxy(exe: &str, known_hosts: &std::path::Path) -> SandboxProxyCommand {
         let pin = KnownHostsPin::at(known_hosts.to_path_buf(), "sbx-1", "team-a").unwrap();
         let host_key = HostKeyCheck::for_relay(HOST_KEY_FINGERPRINT.parse().unwrap(), pin).unwrap();
@@ -1440,7 +1482,7 @@ mod tests {
     #[test]
     fn sandbox_ssh_args_disable_connection_sharing() {
         let dir = tempfile::tempdir().unwrap();
-        let proxy = sandbox_proxy("openshell", &dir.path().join("pin"));
+        let proxy = sandbox_proxy("os", &dir.path().join("pin"));
         let args = sandbox_ssh_args(&proxy, "DEBUG");
         let options: Vec<&str> = args
             .chunks(2)
@@ -1449,7 +1491,7 @@ mod tests {
                 pair[1].as_str()
             })
             .collect();
-        assert!(options[0].starts_with("ProxyCommand=openshell ssh-proxy "));
+        assert!(options[0].starts_with("ProxyCommand=os ssh-proxy "));
         assert!(options.contains(&"LogLevel=DEBUG"));
         for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
             assert!(options.contains(&option), "missing {option}");
@@ -1682,9 +1724,9 @@ mod tests {
     #[test]
     fn ssh_forward_command_matches_exact_l_argument() {
         let command =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 80:127.0.0.1:80 sandbox";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 80:127.0.0.1:80 sandbox";
         let compact =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L80:127.0.0.1:80 sandbox";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L80:127.0.0.1:80 sandbox";
 
         assert!(command_matches_ssh_forward(
             command,
@@ -1702,8 +1744,9 @@ mod tests {
 
     #[test]
     fn ssh_forward_command_matches_bind_prefixed_l_argument() {
-        let command = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:80:127.0.0.1:80 sandbox";
-        let compact = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L[::1]:80:127.0.0.1:80 sandbox";
+        let command = "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:80:127.0.0.1:80 sandbox";
+        let compact =
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L[::1]:80:127.0.0.1:80 sandbox";
 
         assert!(command_matches_ssh_forward(
             command,
@@ -1721,7 +1764,7 @@ mod tests {
 
     #[test]
     fn ssh_forward_command_rejects_substring_port_collision() {
-        let command = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:8080:127.0.0.1:8080 sandbox";
+        let command = "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:8080:127.0.0.1:8080 sandbox";
 
         assert!(!command_matches_ssh_forward(
             command,
@@ -1734,9 +1777,9 @@ mod tests {
     #[test]
     fn ssh_forward_command_requires_matching_sandbox_name() {
         let command =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-2 -N -L 80:127.0.0.1:80 sandbox";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-2 -N -L 80:127.0.0.1:80 sandbox";
         let equals =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox=sbx-1 -N -L 80:127.0.0.1:80 sandbox";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox=sbx-1 -N -L 80:127.0.0.1:80 sandbox";
 
         assert!(!command_matches_ssh_forward(
             command,
@@ -1750,8 +1793,10 @@ mod tests {
 
     #[test]
     fn ssh_forward_command_rejects_sandbox_name_prefix_collision() {
-        let split = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-10 -N -L 80:127.0.0.1:80 sandbox";
-        let equals = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox=sbx-10 -N -L 80:127.0.0.1:80 sandbox";
+        let split =
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-10 -N -L 80:127.0.0.1:80 sandbox";
+        let equals =
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox=sbx-10 -N -L 80:127.0.0.1:80 sandbox";
 
         assert!(!command_matches_ssh_forward(split, 80, None, Some("sbx-1")));
         assert!(!command_matches_ssh_forward(
@@ -1764,10 +1809,11 @@ mod tests {
 
     #[test]
     fn ssh_forward_command_rejects_host_port_ambiguity() {
-        let wrong_remote_port = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 80:127.0.0.1:8080 sandbox";
-        let wrong_local_port = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:8080:127.0.0.1:80 sandbox";
+        let wrong_remote_port =
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 80:127.0.0.1:8080 sandbox";
+        let wrong_local_port = "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 127.0.0.1:8080:127.0.0.1:80 sandbox";
         let wrong_remote_host =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N -L 80:localhost:80 sandbox";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N -L 80:localhost:80 sandbox";
 
         assert!(!command_matches_ssh_forward(
             wrong_remote_port,
@@ -1990,10 +2036,10 @@ mod tests {
     #[test]
     fn ssh_forward_command_rejects_remote_command_l_argument() {
         let remote_arg =
-            "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 -N sandbox -L 80:127.0.0.1:80";
+            "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 -N sandbox -L 80:127.0.0.1:80";
         let missing_no_command = "ssh ssh-proxy --sandbox sbx-1 -L 80:127.0.0.1:80 sandbox";
-        let remote_command_lookalike = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-1 real-host echo -N -L 80:127.0.0.1:80 sandbox";
-        let sandbox_name_in_remote_command = "ssh -o ProxyCommand=openshell ssh-proxy --sandbox sbx-2 real-host --sandbox sbx-1 -N -L 80:127.0.0.1:80 sandbox";
+        let remote_command_lookalike = "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-1 real-host echo -N -L 80:127.0.0.1:80 sandbox";
+        let sandbox_name_in_remote_command = "ssh -o ProxyCommand=os ssh-proxy --sandbox sbx-2 real-host --sandbox sbx-1 -N -L 80:127.0.0.1:80 sandbox";
 
         assert!(!command_matches_ssh_forward(
             remote_arg,

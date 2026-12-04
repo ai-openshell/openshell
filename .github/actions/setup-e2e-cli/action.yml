@@ -19,7 +19,7 @@ runs:
     - name: Configure prebuilt CLI
       shell: bash
       run: |
-        cli="$GITHUB_WORKSPACE/.e2e/prebuilt-cli/openshell"
+        cli="$GITHUB_WORKSPACE/.e2e/prebuilt-cli/os"
         chmod +x "$cli"
         "$cli" --version
         echo "OPENSHELL_BIN=$cli" >> "$GITHUB_ENV"

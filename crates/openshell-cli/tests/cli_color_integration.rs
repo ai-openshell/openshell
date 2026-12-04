@@ -35,7 +35,7 @@ fn config_dir_with_forward(root: &Path) {
 }
 
 fn forward_list(config_dir: &Path, args: &[&str], no_color: Option<&str>) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os"));
     command
         .args(["forward", "list"])
         .args(args)
@@ -47,7 +47,7 @@ fn forward_list(config_dir: &Path, args: &[&str], no_color: Option<&str>) -> Str
         command.env("NO_COLOR", value);
     }
 
-    let output = command.output().expect("run openshell forward list");
+    let output = command.output().expect("run os forward list");
     let stdout = String::from_utf8(output.stdout).expect("stdout is utf-8");
     assert!(
         stdout.contains(SANDBOX),
@@ -129,7 +129,7 @@ fn explicit_color_flag_overrides_no_color() {
 /// escapes to reach a pipe.
 fn failing_connect(args: &[&str]) -> (String, String) {
     let tmpdir = tempfile::tempdir().expect("create tmpdir");
-    let output = Command::new(env!("CARGO_BIN_EXE_openshell"))
+    let output = Command::new(env!("CARGO_BIN_EXE_os"))
         .args([
             "sandbox",
             "list",
@@ -146,7 +146,7 @@ fn failing_connect(args: &[&str]) -> (String, String) {
         .env_remove("FORCE_COLOR")
         .env_remove("OPENSHELL_COLOR")
         .output()
-        .expect("run openshell sandbox list");
+        .expect("run os sandbox list");
 
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -235,7 +235,7 @@ fn run_with_stdout_tty(mut command: Command) -> (String, String) {
 #[cfg(target_os = "linux")]
 fn split_streams_stdout_tty(args: &[&str]) -> (String, String) {
     let tmpdir = tempfile::tempdir().expect("create tmpdir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os"));
     command
         .args([
             "sandbox",
@@ -276,7 +276,7 @@ fn forward_list_on_pty(term: &str, args: &[&str], stderr_on_tty: bool) -> String
     let tmpdir = tempfile::tempdir().expect("create tmpdir");
     config_dir_with_forward(tmpdir.path());
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os"));
     command
         .args(["forward", "list"])
         .args(args)

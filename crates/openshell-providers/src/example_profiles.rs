@@ -5,7 +5,7 @@
 //!
 //! `OpenShell` does not compile any provider profile into a release binary. The
 //! YAML under `providers/` is reviewable example data that an operator imports
-//! explicitly with `openshell provider profile import`.
+//! explicitly with `os provider profile import`.
 //!
 //! Tests still need those files: they are the fixtures that keep the examples
 //! honest, and they stand in for "what an operator imported" in gateway and CLI

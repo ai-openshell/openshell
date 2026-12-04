@@ -24,7 +24,7 @@ For local evaluation, forward the service and register the forwarded endpoint:
 
 ```bash
 kubectl -n openshell port-forward svc/openshell 8080:8080
-openshell gateway add http://127.0.0.1:8080 --local --name local
+os gateway add http://127.0.0.1:8080 --local --name local
 ```
 
 Production deployments should keep TLS enabled or place the gateway behind a trusted TLS-terminating ingress, load balancer, or access proxy.
@@ -34,13 +34,13 @@ Production deployments should keep TLS enabled or place the gateway behind a tru
 Register a gateway that is already running:
 
 ```bash
-openshell gateway add https://gateway.example.com --name production
+os gateway add https://gateway.example.com --name production
 ```
 
 Verify the gateway:
 
 ```bash
-openshell status
+os status
 ```
 
 Expected output:
@@ -54,14 +54,14 @@ Version: <version>
 ## Create a Sandbox
 
 ```bash
-openshell sandbox create --name hello -- echo "it works"
-openshell sandbox connect hello
+os sandbox create --name hello -- echo "it works"
+os sandbox connect hello
 ```
 
 Clean up the sandbox when finished:
 
 ```bash
-openshell sandbox delete hello
+os sandbox delete hello
 ```
 
 ## Edge-Authenticated Gateway
@@ -69,7 +69,7 @@ openshell sandbox delete hello
 For gateways running behind a reverse proxy that handles authentication, such as Cloudflare Access, register the endpoint and authenticate via browser:
 
 ```bash
-openshell gateway add https://gateway.example.com
+os gateway add https://gateway.example.com
 ```
 
 This opens your browser for the proxy's login flow. After authentication, the CLI stores a bearer token and sets the gateway as active.
@@ -77,7 +77,7 @@ This opens your browser for the proxy's login flow. After authentication, the CL
 To re-authenticate after token expiry:
 
 ```bash
-openshell gateway login
+os gateway login
 ```
 
 ### How Edge-Authenticated Connections Differ
@@ -97,19 +97,19 @@ This is transparent to the user. CLI commands work the same regardless of whethe
 List all registered gateways:
 
 ```bash
-openshell gateway select
+os gateway select
 ```
 
 Switch the active gateway:
 
 ```bash
-openshell gateway select production
+os gateway select production
 ```
 
 Override the active gateway for a single command:
 
 ```bash
-openshell status -g production
+os status -g production
 ```
 
 ## Troubleshooting
@@ -117,8 +117,8 @@ openshell status -g production
 Check gateway registration details:
 
 ```bash
-openshell gateway info
-openshell status
+os gateway info
+os status
 ```
 
 For Helm deployments, inspect the release and gateway workload:

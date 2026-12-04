@@ -7655,7 +7655,7 @@ fn require_mergeable_policy(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
     }
     Err(Status::failed_precondition(
         "incremental policy updates are not available for Cedar policies; edit the Cedar \
-         policy and replace it with `openshell policy set`",
+         policy and replace it with `os policy set`",
     ))
 }
 
@@ -17021,7 +17021,7 @@ mod tests {
     }
 
     /// Test helper: pin the proposal approval mode for a sandbox via the
-    /// settings model, mirroring what `openshell settings set <name>
+    /// settings model, mirroring what `os settings set <name>
     /// proposal_approval_mode <mode>` would do at runtime.
     async fn seed_sandbox_approval_mode(state: &Arc<ServerState>, sandbox_name: &str, mode: &str) {
         let mut settings = load_sandbox_settings(state.store.as_ref(), "default", sandbox_name)
@@ -17038,7 +17038,7 @@ mod tests {
     }
 
     /// Test helper: pin the gateway-wide proposal approval mode, mirroring
-    /// `openshell settings set --global proposal_approval_mode <mode>`.
+    /// `os settings set --global proposal_approval_mode <mode>`.
     async fn seed_global_approval_mode(state: &Arc<ServerState>, mode: &str) {
         let mut settings = load_global_settings(state.store.as_ref()).await.unwrap();
         settings.settings.insert(
@@ -19527,7 +19527,7 @@ mod tests {
             .unwrap()
             .review_token;
 
-        // `openshell policy set`: a full policy replacement through UpdateConfig.
+        // `os policy set`: a full policy replacement through UpdateConfig.
         handle_update_config(
             &state,
             with_user(Request::new(UpdateConfigRequest {
@@ -23679,7 +23679,7 @@ mod tests {
             // A gateway without Cedar support refuses to read a stored Cedar
             // revision before it reaches the merge.
             assert!(
-                err.message().contains("openshell policy set")
+                err.message().contains("os policy set")
                     || (!cfg!(feature = "experimental")
                         && sandbox == "cedar-revision"
                         && err.message().contains("without Cedar policy support")),

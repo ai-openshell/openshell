@@ -646,7 +646,8 @@ impl CreateRetry {
 }
 
 /// Hint shown when a live sandbox keeps the requested name.
-const SANDBOX_NAME_TAKEN_HINT: &str = "\n\nhint: delete it first with: openshell sandbox delete <name>\n      or use a different name";
+const SANDBOX_NAME_TAKEN_HINT: &str =
+    "\n\nhint: delete it first with: os sandbox delete <name>\n      or use a different name";
 
 /// Report for a create that failed with `AlreadyExists` without retrying.
 fn already_exists_report(status: &Status) -> miette::Report {
@@ -1059,7 +1060,7 @@ pub async fn sandbox_create(
 
     if editor.is_some() && !command.is_empty() {
         return Err(miette::miette!(
-            "--editor cannot be used with a trailing command; use `openshell sandbox connect <name> --editor ...` after the sandbox is ready"
+            "--editor cannot be used with a trailing command; use `os sandbox connect <name> --editor ...` after the sandbox is ready"
         ));
     }
     if !uploads.is_empty() && !command.is_empty() {
@@ -1092,7 +1093,7 @@ pub async fn sandbox_create(
         format!(
             "failed to connect to gateway '{gateway_name}' at {server}. \
                  Start the gateway service with the installed package manager, \
-                 or register a different endpoint with `openshell gateway add <endpoint>`."
+                 or register a different endpoint with `os gateway add <endpoint>`."
         )
     })?;
     let effective_server = server.to_string();
@@ -1285,7 +1286,7 @@ pub async fn sandbox_create(
     // Persist `--approval-mode` as a sandbox-scoped setting now that the
     // sandbox exists. `manual` is the implicit default (no setting needed);
     // any other value is written so it survives sandbox restarts and can be
-    // flipped later via `openshell settings set <name> proposal_approval_mode`.
+    // flipped later via `os settings set <name> proposal_approval_mode`.
     // If the write fails the sandbox still runs in default `manual` — surface
     // the recovery command so the user can retry.
     if approval_mode != "manual" {
@@ -1305,7 +1306,7 @@ pub async fn sandbox_create(
             Ok(_) => {}
             Err(status) => {
                 eprintln!(
-                    "{} failed to set approval mode '{approval_mode}' on sandbox '{sandbox_name}': {}\n  retry with: openshell settings set {sandbox_name} proposal_approval_mode {approval_mode}",
+                    "{} failed to set approval mode '{approval_mode}' on sandbox '{sandbox_name}': {}\n  retry with: os settings set {sandbox_name} proposal_approval_mode {approval_mode}",
                     "warning:".yellow().bold(),
                     status.message(),
                 );
@@ -1618,7 +1619,7 @@ pub async fn sandbox_create(
                 .await
                 .wrap_err_with(|| {
                     format!(
-                        "Sandbox '{sandbox_name}' was created and still exists.\nRetry the upload with 'openshell sandbox upload', or remove the sandbox with 'openshell sandbox delete'",
+                        "Sandbox '{sandbox_name}' was created and still exists.\nRetry the upload with 'os sandbox upload', or remove the sandbox with 'os sandbox delete'",
                     )
                 })?;
                 eprintln!("  {} Files uploaded", "\u{2713}".green().bold());
@@ -1643,10 +1644,7 @@ pub async fn sandbox_create(
                     spec.port,
                 );
                 eprintln!("  Access at: {}", spec.access_url());
-                eprintln!(
-                    "  Stop with: openshell forward stop {} {sandbox_name}",
-                    spec.port,
-                );
+                eprintln!("  Stop with: os forward stop {} {sandbox_name}", spec.port);
             }
 
             if let Some(target_port) = expose
@@ -1810,7 +1808,7 @@ fn retained_sandbox_timeout_message(
         "repair its configuration"
     };
     format!(
-        "{error_reason}\nSandbox '{sandbox_name}' was retained. Inspect it with `openshell sandbox get {sandbox_name}`; {recovery}, then run `openshell sandbox start {sandbox_name}` after cleanup completes."
+        "{error_reason}\nSandbox '{sandbox_name}' was retained. Inspect it with `os sandbox get {sandbox_name}`; {recovery}, then run `os sandbox start {sandbox_name}` after cleanup completes."
     )
 }
 
@@ -1864,7 +1862,7 @@ fn resolve_from(value: &str) -> Result<ResolvedSource> {
              Build and tag the image with the container engine used by the gateway, then pass the resulting image reference:\n  \
              docker build -t <image> {}  # Docker gateway\n  \
              podman build -t <image> {}  # Podman gateway\n  \
-             openshell sandbox create --from <image>\n\
+             os sandbox create --from <image>\n\
              If the gateway cannot access the selected engine's local image store (for example, a remote or Kubernetes gateway), push the image to a registry that the gateway can pull from.",
             path.display(),
             build_context,
@@ -2411,7 +2409,7 @@ const MAX_EXEC_STDIN_BYTES: usize = 4 * 1024 * 1024;
 /// How long `sandbox exec` waits for piped stdin to reach EOF before it starts
 /// the command and streams the rest of the input as it arrives.
 ///
-/// Small pipes such as `echo x | openshell sandbox exec ...` close well within
+/// Small pipes such as `echo x | os sandbox exec ...` close well within
 /// this window and keep using the single-request path that older gateways
 /// need. A pipe that stays open (a CI runner, a supervisor, a harness that
 /// never closes stdin) must not block the command: after the grace period the
@@ -6606,13 +6604,13 @@ pub async fn sandbox_policy_update(
 
     if current.policy_source == PolicySource::Global as i32 {
         return Err(miette!(
-            "policy is managed globally; delete the global policy before using `openshell policy update`"
+            "policy is managed globally; delete the global policy before using `os policy update`"
         ));
     }
     if current.policy.as_ref().is_some_and(SandboxPolicy::is_cedar) {
         return Err(miette!(
             "incremental policy updates are not available for Cedar policies; edit the Cedar \
-             policy and replace it with `openshell policy set`"
+             policy and replace it with `os policy set`"
         ));
     }
 
@@ -7578,9 +7576,8 @@ fn draft_approval_error(status: Status, name: &str) -> miette::Report {
         && status.message().contains("refetch and review again")
     {
         return miette::miette!(
-            help = format!(
-                "review it with `openshell rule get {name} --status pending`, then approve again"
-            ),
+            help =
+                format!("review it with `os rule get {name} --status pending`, then approve again"),
             "the sandbox policy or its inputs changed after this rule was fetched, so the gateway re-evaluated it"
         );
     }
@@ -7761,7 +7758,7 @@ fn format_endpoints(rule: &openshell_core::proto::NetworkPolicyRule) -> String {
 /// can tell L4-only access apart from a method/path-scoped L7 grant. The L7
 /// fields (`protocol: rest`, `rules`, `access`) materially change what gets
 /// allowed; surfacing them in the default text output is what makes
-/// `openshell rule get` useful for approval review.
+/// `os rule get` useful for approval review.
 fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String {
     let host_port = if endpoint.port > 0 {
         format!("{}:{}", endpoint.host, endpoint.port)
@@ -7973,7 +7970,7 @@ mod tests {
         );
         assert!(refreshed.to_string().contains("re-evaluated"));
         let help = refreshed.help().expect("help text").to_string();
-        assert!(help.contains("openshell rule get my-agent --status pending"));
+        assert!(help.contains("os rule get my-agent --status pending"));
 
         let other = draft_approval_error(Status::not_found("chunk not found"), "my-agent");
         assert!(other.to_string().contains("chunk not found"));
@@ -9979,8 +9976,8 @@ mod tests {
         assert!(message.contains("image preparation and supervisor startup diagnostics"));
         assert!(message.contains("image_preparation_timeout_seconds"));
         assert!(!message.contains("repair its configuration"));
-        assert!(message.contains("openshell sandbox get cold-image"));
-        assert!(message.contains("openshell sandbox start cold-image` after cleanup completes"));
+        assert!(message.contains("os sandbox get cold-image"));
+        assert!(message.contains("os sandbox start cold-image` after cleanup completes"));
 
         // An admission timeout retains preparation timestamps. Its completed
         // transition must select configuration repair rather than a larger budget.
@@ -9997,9 +9994,7 @@ mod tests {
             );
             assert!(message.contains("repair its configuration"));
             assert!(!message.contains("image_preparation_timeout_seconds"));
-            assert!(
-                message.contains("openshell sandbox start invalid-policy` after cleanup completes")
-            );
+            assert!(message.contains("os sandbox start invalid-policy` after cleanup completes"));
         }
     }
 

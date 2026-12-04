@@ -26,7 +26,7 @@ const URL_TIMEOUT: Duration = Duration::from_secs(15);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const CURL_MAX_TIME: &str = "10";
 
-/// A finished `openshell gateway add --oidc-issuer` browser login.
+/// A finished `os gateway add --oidc-issuer` browser login.
 pub struct BrowserLogin {
     /// The URL the CLI opened in the browser.
     pub authorization_url: Url,

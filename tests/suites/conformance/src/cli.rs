@@ -21,7 +21,7 @@ const ATTACH_BEFORE_EXIT: &str = "sleep 5";
 /// `ssh -tt`, as it does when run from a terminal.
 const TERMINAL_MODES: [(&str, &str); 2] = [("--no-tty", ""), ("--tty", "t")];
 
-/// `openshell status` succeeds, and a sandbox created with the CLI is
+/// `os status` succeeds, and a sandbox created with the CLI is
 /// retrievable and Ready, appears in `sandbox list`, runs `sandbox exec`, and is
 /// gone from `sandbox list` after `sandbox delete`.
 #[testkit::test]

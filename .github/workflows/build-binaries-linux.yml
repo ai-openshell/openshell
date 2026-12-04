@@ -37,7 +37,9 @@ jobs:
     name: openshell (${{ matrix.triple }})
     env:
       PACKAGE: openshell-cli
-      BINARY: openshell
+      BINARY: os
+      # Release assets keep the openshell package name; the binary inside is os.
+      ARTIFACT_NAME: openshell-${{ matrix.triple }}
     strategy:
       matrix:
         include:
@@ -60,6 +62,7 @@ jobs:
         with:
           package: ${{ env.PACKAGE }}
           binary: ${{ env.BINARY }}
+          artifact-name: ${{ env.ARTIFACT_NAME }}
           triple: ${{ matrix.triple }}
           cargo-version: ${{ inputs.cargo-version }}
           supervisor-image-tag: ${{ inputs.supervisor-image-tag }}

@@ -2238,7 +2238,7 @@ impl KubernetesComputeDriver {
             })?
         {
             return Err(tonic::Status::failed_precondition(
-                "GPU sandbox requested, but the active gateway has no allocatable GPUs. Please refer to documentation and use `openshell doctor` commands to inspect GPU support and gateway configuration.",
+                "GPU sandbox requested, but the active gateway has no allocatable GPUs. Please refer to documentation and use `os doctor` commands to inspect GPU support and gateway configuration.",
             ));
         }
         Ok(())

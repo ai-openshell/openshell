@@ -81,7 +81,7 @@ systemctl --user status openshell-gateway
 The CLI needs to know where the gateway is. Register it:
 
 ```shell
-openshell gateway add --local https://127.0.0.1:17670
+os gateway add --local https://127.0.0.1:17670
 ```
 
 This discovers the pre-provisioned mTLS certificates at
@@ -91,7 +91,7 @@ as active.
 Verify the connection:
 
 ```shell
-openshell status
+os status
 ```
 
 ## Persist across reboots
@@ -113,7 +113,7 @@ Set your API key in the environment, then create a sandbox:
 
 ```shell
 export ANTHROPIC_API_KEY=sk-...
-openshell sandbox create -- claude
+os sandbox create -- claude
 ```
 
 The CLI detects the agent, prompts to create a credential provider
@@ -123,8 +123,8 @@ and connects you to the running sandbox.
 Other agents:
 
 ```shell
-openshell sandbox create -- opencode
-openshell sandbox create -- codex
+os sandbox create -- opencode
+os sandbox create -- codex
 ```
 
 ## Set up providers manually
@@ -133,14 +133,14 @@ If you prefer to configure providers before creating sandboxes:
 
 ```shell
 # Create a provider from a local environment variable
-openshell provider create --name anthropic --type anthropic --from-existing
+os provider create --name anthropic --type anthropic --from-existing
 
 # Or supply the credential directly
-openshell provider create --name openai --type openai \
+os provider create --name openai --type openai \
   --credential OPENAI_API_KEY=sk-...
 
 # List configured providers
-openshell provider list
+os provider list
 ```
 
 ## Configure provider-backed inference (optional)
@@ -148,7 +148,7 @@ openshell provider list
 To grant a sandbox access to a model provider:
 
 ```shell
-openshell sandbox provider attach <sandbox> openai
+os sandbox provider attach <sandbox> openai
 
 # Configure the workload to call the provider's native endpoint and select
 # the model in the client.

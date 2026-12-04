@@ -22,7 +22,7 @@ diagnostics() {
   set +e
   echo "=== upgrade failed; diagnostics ===" >&2
   dpkg-query --show --showformat='${Package} ${Version}\n' openshell >&2
-  openshell --version >&2
+  os --version >&2
   systemctl --user status "${unit}" --no-pager >&2
   journalctl --user -u "${unit}" --no-pager -n 100 >&2
   sudo -n docker images >&2
@@ -44,6 +44,13 @@ sudo -n env DEBIAN_FRONTEND=noninteractive \
 after=$(version_of)
 if [ "${after}" != "${candidate}" ]; then
   echo "installed ${after}, expected the candidate ${candidate}" >&2
+  exit 1
+fi
+
+# The CLI is os; the openshell command remains a link to it.
+os --version >/dev/null
+if [ "$(readlink -f "$(command -v openshell)")" != "$(readlink -f "$(command -v os)")" ]; then
+  echo "openshell does not resolve to the os binary after the upgrade" >&2
   exit 1
 fi
 

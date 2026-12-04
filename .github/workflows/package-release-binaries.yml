@@ -25,13 +25,16 @@ jobs:
       matrix:
         include:
           - artifact: openshell-x86_64-unknown-linux-musl
-            binary: openshell
+            binary: os
+            deprecated-link: openshell
             package: cli-linux-amd64
           - artifact: openshell-aarch64-unknown-linux-musl
-            binary: openshell
+            binary: os
+            deprecated-link: openshell
             package: cli-linux-arm64
           - artifact: openshell-aarch64-apple-darwin
-            binary: openshell
+            binary: os
+            deprecated-link: openshell
             package: cli-macos
           - artifact: openshell-gateway-x86_64-unknown-linux-gnu
             binary: openshell-gateway
@@ -101,10 +104,17 @@ jobs:
         env:
           ARTIFACT: ${{ matrix.artifact }}
           BINARY: ${{ matrix.binary }}
+          DEPRECATED_LINK: ${{ matrix.deprecated-link }}
         run: |
           set -euo pipefail
           chmod +x "raw/${BINARY}"
-          tar -czf "${ARTIFACT}.tar.gz" -C raw "${BINARY}"
+          entries=("${BINARY}")
+          # Keep the deprecated command name as a link to the renamed binary.
+          if [ -n "${DEPRECATED_LINK}" ]; then
+            ln -s "${BINARY}" "raw/${DEPRECATED_LINK}"
+            entries+=("${DEPRECATED_LINK}")
+          fi
+          tar -czf "${ARTIFACT}.tar.gz" -C raw "${entries[@]}"
 
       - name: Upload ${{ matrix.package }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

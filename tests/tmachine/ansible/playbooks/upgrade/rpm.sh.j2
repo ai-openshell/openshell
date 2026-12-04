@@ -40,7 +40,7 @@ diagnostics() {
   set +e
   echo "=== upgrade failed; diagnostics ===" >&2
   versions_of openshell openshell-gateway >&2
-  openshell --version >&2
+  os --version >&2
   as_gateway_user systemctl --user status "${unit}" --no-pager >&2
   as_gateway_user journalctl --user -u "${unit}" --no-pager -n 100 >&2
   as_gateway_user podman images >&2
@@ -89,6 +89,13 @@ sudo -n dnf --assumeyes install --allowerasing \
 after=$(versions_of openshell openshell-gateway)
 if [ "${after}" != "${candidate}" ]; then
   echo "installed $(tr '\n' ' ' <<< "${after}"), expected the candidates $(tr '\n' ' ' <<< "${candidate}")" >&2
+  exit 1
+fi
+
+# The CLI is os; the openshell command remains a link to it.
+os --version >/dev/null
+if [ "$(readlink -f "$(command -v openshell)")" != "$(readlink -f "$(command -v os)")" ]; then
+  echo "openshell does not resolve to the os binary after the upgrade" >&2
   exit 1
 fi
 

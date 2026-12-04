@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn upload_command(local_path: &Path, config_dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os"));
     command
         .args([
             "--gateway",
@@ -49,7 +49,7 @@ fn run_upload(
         command.env("OPENSHELL_TEST_GIT_MARKER", marker);
     }
 
-    command.output().expect("run openshell sandbox upload")
+    command.output().expect("run os sandbox upload")
 }
 
 #[test]

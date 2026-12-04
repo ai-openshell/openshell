@@ -37,7 +37,9 @@ jobs:
       matrix:
         include:
           - package: openshell-cli
-            binary: openshell
+            binary: os
+            # Release assets keep the openshell package name; the binary inside is os.
+            artifact-name: openshell-aarch64-apple-darwin
             triple: aarch64-apple-darwin
           - package: openshell-prover-cli
             binary: openshell-prover
@@ -69,6 +71,7 @@ jobs:
         with:
           package: ${{ matrix.package }}
           binary: ${{ matrix.binary }}
+          artifact-name: ${{ matrix.artifact-name }}
           triple: ${{ matrix.triple }}
           cargo-version: ${{ inputs.cargo-version }}
           supervisor-image-tag: ${{ inputs.supervisor-image-tag }}

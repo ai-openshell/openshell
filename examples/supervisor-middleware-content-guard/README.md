@@ -86,7 +86,7 @@ The `network_middlewares` map key `prototype-content-guard` is the stable policy
 The included policy allows `curl` to POST to `https://httpbin.org/anything` and `https://httpbingo.org/anything`. Only `httpbin.org` matches the middleware selector, where the content guard replaces `prototype-secret` or `internal-only` in the request body:
 
 ```shell
-openshell sandbox create --policy examples/supervisor-middleware-content-guard/policy.yaml
+os sandbox create --policy examples/supervisor-middleware-content-guard/policy.yaml
 ```
 
 From the sandbox, send a matching request:

@@ -80,8 +80,8 @@ and sandbox `ServiceAccount` when an operation first needs them, such as
 provisioning a sandbox:
 
 ```shell
-openshell workspace create --name team-ml
-openshell sandbox create --workspace team-ml
+os workspace create --name team-ml
+os sandbox create --workspace team-ml
 ```
 
 In an OIDC deployment, assign a Workspace Admin or Workspace User membership
@@ -123,7 +123,7 @@ Delete the workspace through OpenShell after removing its sandboxes and other
 workspace resources:
 
 ```shell
-openshell workspace delete team-ml
+os workspace delete team-ml
 ```
 
 The gateway asks the Kubernetes driver to delete the managed namespace during
