@@ -58,10 +58,11 @@ use openshell_core::proto::{
     ListSandboxesRequest, ListSandboxesResponse, ListServicesRequest, ListServicesResponse,
     ListWorkspaceMembersRequest, ListWorkspaceMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, MemoryResourceCapabilities, NegotiatedExtensionInfo,
-    PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse, PeerRelayFrame,
-    ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest, PushSandboxLogsResponse,
-    RefreshSandboxTokenRequest, RefreshSandboxTokenResponse, RejectDraftChunkRequest,
-    RejectDraftChunkResponse, RelayFrame, RemoveWorkspaceMemberRequest,
+    PeerGetSandboxLogsRequest, PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse,
+    PeerPublishSandboxEventsRequest, PeerPublishSandboxEventsResponse, PeerRelayFrame,
+    PeerWatchSandboxRequest, ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest,
+    PushSandboxLogsResponse, RefreshSandboxTokenRequest, RefreshSandboxTokenResponse,
+    RejectDraftChunkRequest, RejectDraftChunkResponse, RelayFrame, RemoveWorkspaceMemberRequest,
     RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest, ReportEndpointStatusResponse,
     ReportMainProcessExitRequest, ReportMainProcessExitResponse, ReportPolicyStatusRequest,
     ReportPolicyStatusResponse, ReportProviderReadinessRequest, ReportProviderReadinessResponse,
@@ -1387,6 +1388,29 @@ impl OpenShell for OpenShellService {
         request: Request<PeerNotifyConfigUpdateRequest>,
     ) -> Result<Response<PeerNotifyConfigUpdateResponse>, Status> {
         crate::config_delivery::handle_peer_notify_config_update(&self.state, request)
+    }
+
+    async fn peer_publish_sandbox_events(
+        &self,
+        request: Request<PeerPublishSandboxEventsRequest>,
+    ) -> Result<Response<PeerPublishSandboxEventsResponse>, Status> {
+        policy::handle_peer_publish_sandbox_events(&self.state, request)
+    }
+
+    async fn peer_get_sandbox_logs(
+        &self,
+        request: Request<PeerGetSandboxLogsRequest>,
+    ) -> Result<Response<GetSandboxLogsResponse>, Status> {
+        policy::handle_peer_get_sandbox_logs(&self.state, request)
+    }
+
+    type PeerWatchSandboxStream = sandbox::WatchSandboxStream;
+
+    async fn peer_watch_sandbox(
+        &self,
+        request: Request<PeerWatchSandboxRequest>,
+    ) -> Result<Response<Self::PeerWatchSandboxStream>, Status> {
+        sandbox::handle_peer_watch_sandbox(&self.state, request)
     }
 }
 

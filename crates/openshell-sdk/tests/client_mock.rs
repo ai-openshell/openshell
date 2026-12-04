@@ -273,6 +273,30 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("not used by this test server"))
     }
 
+    async fn peer_publish_sandbox_events(
+        &self,
+        _request: tonic::Request<proto::PeerPublishSandboxEventsRequest>,
+    ) -> Result<Response<proto::PeerPublishSandboxEventsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_get_sandbox_logs(
+        &self,
+        _request: tonic::Request<proto::PeerGetSandboxLogsRequest>,
+    ) -> Result<Response<proto::GetSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    type PeerWatchSandboxStream =
+        tokio_stream::wrappers::ReceiverStream<Result<proto::SandboxStreamEvent, Status>>;
+
+    async fn peer_watch_sandbox(
+        &self,
+        _request: tonic::Request<proto::PeerWatchSandboxRequest>,
+    ) -> Result<Response<Self::PeerWatchSandboxStream>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
     async fn peer_notify_config_update(
         &self,
         _request: tonic::Request<proto::PeerNotifyConfigUpdateRequest>,

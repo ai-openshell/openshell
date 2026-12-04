@@ -60,6 +60,29 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("not used by this test server"))
     }
 
+    async fn peer_publish_sandbox_events(
+        &self,
+        _request: tonic::Request<openshell_core::proto::PeerPublishSandboxEventsRequest>,
+    ) -> Result<Response<openshell_core::proto::PeerPublishSandboxEventsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_get_sandbox_logs(
+        &self,
+        _request: tonic::Request<openshell_core::proto::PeerGetSandboxLogsRequest>,
+    ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    type PeerWatchSandboxStream = ReceiverStream<Result<SandboxStreamEvent, Status>>;
+
+    async fn peer_watch_sandbox(
+        &self,
+        _request: tonic::Request<openshell_core::proto::PeerWatchSandboxRequest>,
+    ) -> Result<Response<Self::PeerWatchSandboxStream>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
     async fn peer_notify_config_update(
         &self,
         _request: tonic::Request<openshell_core::proto::PeerNotifyConfigUpdateRequest>,

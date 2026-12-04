@@ -745,6 +745,8 @@ pub fn sandbox_instance_launch(
         }));
     let (log_tx, log_rx) =
         tokio::sync::mpsc::channel(openshell_supervisor_process::log_push::LOG_PUSH_QUEUE_LINES);
+    let (accepted_gateway, parent_gateway) = watch::channel(None);
+    config.accepted_gateway = Some(accepted_gateway);
     let bindings = SandboxInstanceBindings {
         gateway_credentials,
         event_context: Arc::new(config.event_context()),
@@ -758,7 +760,12 @@ pub fn sandbox_instance_launch(
     let body: SandboxInstanceBody = Box::new(move |controls| {
         Box::pin(async move {
             let _log_push = log_push.map(|(sandbox_id, gateway)| {
-                openshell_supervisor_process::log_push::start_log_push(gateway, sandbox_id, log_rx)
+                openshell_supervisor_process::log_push::start_log_push(
+                    gateway,
+                    sandbox_id,
+                    log_rx,
+                    Some(parent_gateway),
+                )
             });
             Box::pin(crate::run_sandbox_instance(
                 backend_setup.as_ref(),
