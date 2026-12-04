@@ -462,11 +462,13 @@ allow its traffic without MCP inspection.
 
 Use the response's error code and detail to distinguish a protocol problem from a policy denial:
 
+OpenShell answers a policy refusal of an MCP JSON-RPC message in-protocol, because MCP clients read an HTTP `401` or `403` as a request for authorization. A refused request gets HTTP `200` with a JSON-RPC error that echoes its `id`: code `-32600` with `data.supportedVersions` for a revision that `mcp.versions` excludes, or `-32601` for a denied method or tool call. A refused notification gets an empty HTTP `202`. The sandbox log records the denial either way.
+
 - `unsupported_mcp_protocol_version` (`400`) means this OpenShell build does not support the header's revision. Configure the client to use a revision that OpenShell and the server support and that `mcp.versions` permits.
-- `mcp_protocol_version_not_allowed` (`403`) means the selected revision is supported but excluded by the endpoint policy. Use a compatible revision the policy permits, or ask the policy owner to review `mcp.versions`.
+- `mcp_protocol_version_not_allowed` (JSON-RPC error `-32600`) means the selected revision is supported but excluded by the endpoint policy. Use a compatible revision the policy permits, or ask the policy owner to review `mcp.versions`.
 - A detail that names the missing-header fallback means OpenShell selected `2025-03-26`, even if the policy defaults to `2025-11-25`. Send the client/server revision explicitly in `MCP-Protocol-Version`; the policy must permit it.
 - `invalid_mcp_request` (`400`) can mean the method is unavailable in the selected revision. For example, `tasks/get` is unavailable in `2025-06-18`. Use a method available in that revision, or configure the client and server to use a compatible revision that includes it and is permitted by policy. Adding an allow rule or enabling `allow_all_known_mcp_methods` cannot override this protocol check.
-- A rule denial (`403` under `enforcement: enforce`) requires a policy review. An extension method needs an exact method allow rule; a denied tool call may need a matching tool selector. An explicit deny rule takes precedence, so adding an allow rule cannot override it. Ask the policy owner to review the relevant allow or deny rule.
+- A rule denial (JSON-RPC error `-32601` under `enforcement: enforce`) requires a policy review. An extension method needs an exact method allow rule; a denied tool call may need a matching tool selector. An explicit deny rule takes precedence, so adding an allow rule cannot override it. Ask the policy owner to review the relevant allow or deny rule.
 
 #### Sessionless MCP Requests
 

@@ -637,8 +637,10 @@ async fn native_protocol_denials_do_not_resolve_grants_or_forward_bytes() {
                 .exchange_body("/native", &native_protocol_body(protocol, "blocked"))
                 .await;
             let capture = connection.finish().await;
+            // MCP refusals are JSON-RPC errors on HTTP 200, not an HTTP 403.
+            let status = if protocol == "mcp" { "200" } else { "403" };
             assert!(
-                response.starts_with("HTTP/1.1 403"),
+                response.starts_with(&format!("HTTP/1.1 {status}")),
                 "{protocol}: {response}"
             );
             fixture.resolver.assert_calls(&[]);

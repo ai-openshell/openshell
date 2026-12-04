@@ -1230,12 +1230,7 @@ async fn production_single_mcp_policy_deny_correlates_record_and_receipt() {
     .await;
 
     assert!(exchange.output.forwarded.is_empty());
-    assert!(
-        exchange
-            .output
-            .response
-            .starts_with(b"HTTP/1.1 403 Forbidden\r\n")
-    );
+    assert!(exchange.output.response.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let event = assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp");
     assert!(
         event["message"]
