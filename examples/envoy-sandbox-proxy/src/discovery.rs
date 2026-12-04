@@ -64,7 +64,15 @@ pub fn spawn_background(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
                         }
                     });
                 }
-                run_loop(cfg, registry).await;
+                let mut subscriptions = tokio::task::JoinSet::new();
+                for scope in cfg.subscriptions() {
+                    subscriptions.spawn(run_loop(scope, registry.clone()));
+                }
+                while let Some(result) = subscriptions.join_next().await {
+                    if let Err(error) = result {
+                        envoy_log_warn!("openshell-envoy-proxy: discovery task stopped: {}", error);
+                    }
+                }
             });
         })
         .expect("spawn openshell discovery thread");
@@ -135,7 +143,6 @@ async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(),
         registry
             .replace_snapshot(snapshot, cfg)
             .map_err(Status::data_loss)?;
-        registry.set_ready(true);
     }
 }
 
@@ -155,10 +162,9 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
                         | Code::FailedPrecondition
                         | Code::DataLoss
                 ) {
-                    registry.set_ready(false);
-                    let revoked = registry.clear_and_revoke_all();
+                    let revoked = registry.clear_and_revoke(&cfg);
                     envoy_log_warn!(
-                        "openshell-envoy-proxy: hard discovery error ({:?}), cleared cache and revoked {} connection(s)",
+                        "openshell-envoy-proxy: hard discovery error ({:?}), cleared subscription and revoked {} connection(s)",
                         err.code(),
                         revoked
                     );

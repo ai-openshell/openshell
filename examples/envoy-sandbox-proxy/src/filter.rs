@@ -46,13 +46,14 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
         cfg.max_connections_per_host,
         Duration::from_secs(cfg.max_lease_secs),
         cfg.retain_stale_routes,
+        cfg.subscriptions().len(),
     ));
 
     envoy_log_info!(
-        "openshell-envoy-proxy ({}): starting ServiceDiscovery against {} (selector={:?})",
+        "openshell-envoy-proxy ({}): starting ServiceDiscovery against {} (subscriptions={})",
         filter_name,
         cfg.gateway_endpoint,
-        cfg.selection()
+        cfg.subscriptions().len()
     );
     discovery::spawn_background(cfg, registry.clone());
 
