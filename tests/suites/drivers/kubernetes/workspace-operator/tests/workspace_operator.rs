@@ -124,13 +124,15 @@ async fn gateway_has_no_secret_access_without_workspace_chart(cx: &mut Context) 
     let namespace = cx.name("rbac");
     for verb in ["get", "list", "create", "patch", "delete"] {
         testkit::ensure!(
-            !cluster.gateway_can(verb, "secrets", &namespace).await?,
+            !cluster
+                .gateway_can(verb, "secrets", None, &namespace)
+                .await?,
             "the gateway must not {verb} Secrets in namespace {namespace} without the workspace chart"
         );
     }
     testkit::ensure!(
         !cluster
-            .gateway_can("patch", "secrets/openshell-client-tls", &namespace)
+            .gateway_can("patch", "secrets", Some("openshell-client-tls"), &namespace)
             .await?,
         "the gateway must not patch the client TLS Secret in namespace {namespace} without the workspace chart"
     );

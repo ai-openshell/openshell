@@ -137,17 +137,8 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
     );
 
     cluster
-        .api_in::<ServiceAccount>(&namespace)
-        .get_opt(SANDBOX_SERVICE_ACCOUNT)
-        .await
-        .kube_context(format!(
-            "get ServiceAccount {SANDBOX_SERVICE_ACCOUNT} in {namespace}"
-        ))?
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "ServiceAccount {SANDBOX_SERVICE_ACCOUNT} does not exist in {namespace}"
-            ))
-        })?;
+        .get_in::<ServiceAccount>(&namespace, SANDBOX_SERVICE_ACCOUNT)
+        .await?;
 
     // Each runtime generation gets its own immutable copy of the configured
     // image-pull Secret; the configured name is never created here.
@@ -187,17 +178,8 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
     // NetworkPolicies are allowlists, so admitting only gateway pods on the
     // SSH port denies sandbox-to-sandbox SSH.
     let policy = cluster
-        .api_in::<NetworkPolicy>(&namespace)
-        .get_opt(SSH_NETWORK_POLICY)
-        .await
-        .kube_context(format!(
-            "get NetworkPolicy {SSH_NETWORK_POLICY} in {namespace}"
-        ))?
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "NetworkPolicy {SSH_NETWORK_POLICY} does not exist in {namespace}"
-            ))
-        })?;
+        .get_in::<NetworkPolicy>(&namespace, SSH_NETWORK_POLICY)
+        .await?;
     let spec = serde_json::to_value(&policy.spec).context("serialize the NetworkPolicy spec")?;
     testkit::ensure!(
         spec["podSelector"]["matchLabels"][MANAGED_BY] == MANAGED_BY_VALUE,
@@ -350,31 +332,35 @@ async fn managed_gateway_cannot_read_or_modify_workspace_secrets(
 
     for verb in ["get", "patch"] {
         testkit::ensure!(
-            !cluster.gateway_can(verb, "secrets", &namespace).await?,
+            !cluster
+                .gateway_can(verb, "secrets", None, &namespace)
+                .await?,
             "the gateway must not {verb} arbitrary Secrets in workspace namespace {namespace}"
         );
         testkit::ensure!(
             !cluster
-                .gateway_can(verb, "secrets/unrelated-secret", &namespace)
+                .gateway_can(verb, "secrets", Some("unrelated-secret"), &namespace)
                 .await?,
             "the gateway must not {verb} an unrelated Secret in workspace namespace {namespace}"
         );
     }
     testkit::ensure!(
-        !cluster.gateway_can("list", "secrets", &namespace).await?,
+        !cluster
+            .gateway_can("list", "secrets", None, &namespace)
+            .await?,
         "the gateway must not list Secrets in workspace namespace {namespace}"
     );
     for copied in [CLIENT_TLS_SECRET, regcred.as_str()] {
         testkit::ensure!(
             !cluster
-                .gateway_can("get", &format!("secrets/{copied}"), &namespace)
+                .gateway_can("get", "secrets", Some(copied), &namespace)
                 .await?,
             "the gateway must not read Secret {copied} in workspace namespace {namespace}"
         );
     }
     testkit::ensure!(
         cluster
-            .gateway_can("get", "secrets", cluster.namespace())
+            .gateway_can("get", "secrets", None, cluster.namespace())
             .await?,
         "the gateway must still read provider credential Secrets in {}",
         cluster.namespace()

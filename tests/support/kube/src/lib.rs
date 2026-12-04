@@ -57,6 +57,9 @@ pub struct Cluster {
     client: Client,
     namespace: String,
     release: String,
+    /// The Agent Sandbox `Sandbox` resource at the version the cluster
+    /// prefers, so tests follow the installed Agent Sandbox release.
+    sandbox_resource: ApiResource,
 }
 
 impl Cluster {
@@ -73,10 +76,17 @@ impl Cluster {
             .map_err(|error| Error::msg(format!("load {KUBECONFIG_ENV} {path}: {error}")))?;
         openshell_crypto::tls::ensure_default_provider();
         let client = Client::try_from(config).kube_context("build the Kubernetes client")?;
+        let group = kube::discovery::group(&client, SANDBOX_GROUP)
+            .await
+            .kube_context(format!("discover API group {SANDBOX_GROUP}"))?;
+        let (sandbox_resource, _) = group.recommended_kind("Sandbox").ok_or_else(|| {
+            Error::msg(format!("API group {SANDBOX_GROUP} serves no Sandbox kind"))
+        })?;
         Ok(Self {
             client,
             namespace,
             release,
+            sandbox_resource,
         })
     }
 
@@ -110,6 +120,23 @@ impl Cluster {
         Api::namespaced(self.client.clone(), namespace)
     }
 
+    /// Object `name` in `namespace`, failing if it doesn't exist.
+    pub async fn get_in<K>(&self, namespace: &str, name: &str) -> Result<K>
+    where
+        K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + serde::de::DeserializeOwned
+            + fmt::Debug,
+        <K as kube::Resource>::DynamicType: Default,
+    {
+        let kind = K::kind(&K::DynamicType::default()).into_owned();
+        self.api_in::<K>(namespace)
+            .get_opt(name)
+            .await
+            .kube_context(format!("get {kind} {name} in {namespace}"))?
+            .ok_or_else(|| Error::msg(format!("{kind} {name} does not exist in {namespace}")))
+    }
+
     /// An API for cluster-scoped objects.
     pub fn cluster_api<K>(&self) -> Api<K>
     where
@@ -125,17 +152,23 @@ impl Cluster {
         format!("system:serviceaccount:{}:{}", self.namespace, self.release)
     }
 
-    /// Whether the gateway's ServiceAccount may `verb` `resource` in
-    /// `namespace`, as `kubectl auth can-i --as` answers it. `resource` is a
-    /// plural resource name, optionally followed by `/<object name>`, such as
-    /// `secrets/openshell-client-tls`.
-    pub async fn gateway_can(&self, verb: &str, resource: &str, namespace: &str) -> Result<bool> {
+    /// Whether the gateway's ServiceAccount may `verb` `resource`, a plural
+    /// resource name such as `secrets`, in `namespace`, as `kubectl auth
+    /// can-i --as` answers it. With `name`, the question is about that one
+    /// object.
+    pub async fn gateway_can(
+        &self,
+        verb: &str,
+        resource: &str,
+        name: Option<&str>,
+        namespace: &str,
+    ) -> Result<bool> {
         use k8s_openapi::api::authorization::v1::{
             ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
         };
-        let (resource_name, object_name) = match resource.split_once('/') {
-            Some((resource, name)) => (resource, Some(name.to_string())),
-            None => (resource, None),
+        let target = match name {
+            Some(name) => format!("{resource}/{name}"),
+            None => resource.to_string(),
         };
         let user = self.gateway_service_account();
         let review = SubjectAccessReview {
@@ -149,8 +182,8 @@ impl Cluster {
                 resource_attributes: Some(ResourceAttributes {
                     namespace: Some(namespace.to_string()),
                     verb: Some(verb.to_string()),
-                    resource: Some(resource_name.to_string()),
-                    name: object_name,
+                    resource: Some(resource.to_string()),
+                    name: name.map(str::to_string),
                     ..ResourceAttributes::default()
                 }),
                 ..SubjectAccessReviewSpec::default()
@@ -161,7 +194,7 @@ impl Cluster {
             .create(&PostParams::default(), &review)
             .await
             .kube_context(format!(
-                "review whether {user} can {verb} {resource} in {namespace}"
+                "review whether {user} can {verb} {target} in {namespace}"
             ))?;
         Ok(review.status.is_some_and(|status| status.allowed))
     }
@@ -240,7 +273,6 @@ impl Cluster {
     pub async fn sandbox_object_names_in(&self, namespace: &str) -> Result<Vec<String>> {
         let list = self
             .sandbox_api_in(namespace)
-            .await?
             .list(&ListParams::default())
             .await
             .kube_context(format!("list Sandbox objects in {namespace}"))?;
@@ -251,26 +283,9 @@ impl Cluster {
             .collect())
     }
 
-    /// The Agent Sandbox `Sandbox` resource at the version the cluster
-    /// prefers, so tests follow the installed Agent Sandbox release.
-    pub async fn sandbox_resource_type(&self) -> Result<ApiResource> {
-        let group = kube::discovery::group(&self.client, SANDBOX_GROUP)
-            .await
-            .kube_context(format!("discover API group {SANDBOX_GROUP}"))?;
-        let (resource, _) = group.recommended_kind("Sandbox").ok_or_else(|| {
-            Error::msg(format!("API group {SANDBOX_GROUP} serves no Sandbox kind"))
-        })?;
-        Ok(resource)
-    }
-
     /// The API for Agent Sandbox `Sandbox` objects in `namespace`.
-    pub async fn sandbox_api_in(&self, namespace: &str) -> Result<Api<DynamicObject>> {
-        let resource = self.sandbox_resource_type().await?;
-        Ok(Api::namespaced_with(
-            self.client.clone(),
-            namespace,
-            &resource,
-        ))
+    pub fn sandbox_api_in(&self, namespace: &str) -> Api<DynamicObject> {
+        Api::namespaced_with(self.client.clone(), namespace, &self.sandbox_resource)
     }
 
     /// The one Agent Sandbox `Sandbox` object the driver keeps for the
@@ -282,8 +297,8 @@ impl Cluster {
     /// The one Agent Sandbox `Sandbox` object the driver keeps for the
     /// sandbox named `name` in `namespace`.
     pub async fn sandbox_object_in(&self, namespace: &str, name: &str) -> Result<DynamicObject> {
-        let api = self.sandbox_api_in(namespace).await?;
-        let list = api
+        let list = self
+            .sandbox_api_in(namespace)
             .list(&ListParams::default().labels(&format!("{SANDBOX_NAME_LABEL}={name}")))
             .await
             .kube_context(format!("list Sandbox objects for {name} in {namespace}"))?;
@@ -303,41 +318,18 @@ impl Cluster {
             .metadata
             .namespace
             .as_deref()
-            .unwrap_or(&self.namespace);
+            .ok_or_else(|| Error::msg("Sandbox object has no namespace"))?;
         let name = object
             .metadata
             .name
             .as_deref()
             .ok_or_else(|| Error::msg("Sandbox object has no name"))?;
         self.sandbox_api_in(namespace)
-            .await?
             .replace(name, &PostParams::default(), object)
             .await
             .kube_context(format!("replace Sandbox object {namespace}/{name}"))
     }
-}
 
-/// The sandbox ID the driver labelled `object` with.
-pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
-    object
-        .metadata
-        .labels
-        .as_ref()
-        .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
-        .map(String::as_str)
-        .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
-}
-
-/// The buffered result of a command run in a pod with [`Cluster::exec`].
-#[derive(Debug)]
-pub struct PodExecOutput {
-    pub stdout: String,
-    pub stderr: String,
-    /// Whether the command exited 0.
-    pub success: bool,
-}
-
-impl Cluster {
     /// Run `argv` in the first container of pod `pod` in `namespace`, as
     /// `kubectl exec` does, and buffer its output. A non-zero exit is
     /// returned, not raised.
@@ -380,4 +372,24 @@ impl Cluster {
             success: status.is_some_and(|status| status.status.as_deref() == Some("Success")),
         })
     }
+}
+
+/// The sandbox ID the driver labelled `object` with.
+pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
+    object
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
+        .map(String::as_str)
+        .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
+}
+
+/// The buffered result of a command run in a pod with [`Cluster::exec`].
+#[derive(Debug)]
+pub struct PodExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// Whether the command exited 0.
+    pub success: bool,
 }
