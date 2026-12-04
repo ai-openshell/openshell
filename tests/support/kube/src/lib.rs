@@ -355,12 +355,24 @@ impl Cluster {
             request = request.header(*name, *value);
         }
         let request = request
-            .body(Vec::new())
+            .body(kube::client::Body::empty())
             .map_err(|error| Error::msg(format!("{what}: build request: {error}")))?;
-        match self.client.request_text(request).await {
-            Ok(body) => Ok(Some(body)),
-            Err(kube::Error::Api(status)) if status.code == 404 => Ok(None),
-            Err(error) => Err(error).kube_context(what),
+        // `request_text` parses any JSON error body as a Kubernetes `Status`,
+        // which loses the pod's own status code and message.
+        let response = self.client.send(request).await.kube_context(&what)?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect_bytes()
+            .await
+            .kube_context(&what)?;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        if status == http::StatusCode::NOT_FOUND {
+            Ok(None)
+        } else if status.is_success() {
+            Ok(Some(body))
+        } else {
+            Err(Error::msg(format!("{what}: HTTP {status}: {body}")))
         }
     }
 }
