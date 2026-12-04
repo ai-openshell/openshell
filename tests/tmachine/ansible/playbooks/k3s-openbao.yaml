@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# A k3s installer fixture: an OpenBao development server for the gateway's
-# Vault credential driver (deploy/helm/openshell/ci/values-credential-driver-vault.yaml).
-# It serves TLS from its own CA, published to the gateway namespace as
+# A k3s installer fixture: an OpenBao server for the gateway's Vault
+# credential driver (deploy/helm/openshell/ci/values-credential-driver-vault.yaml).
+# It serves TLS from a CA generated here, published to the gateway namespace as
 # ConfigMap openbao-ca, and lets ServiceAccount openshell/openshell log in with
-# role openshell-gateway. The setup layer (k3s.yaml) staged the chart, its
-# values and its image.
+# role openshell-gateway. Tests boot the disk cached after this runs, so the
+# server keeps its data on the node and unseals itself (see
+# tests/support/kube/fixtures/openbao-values.yaml). The setup layer (k3s.yaml)
+# staged the chart, its values and its image.
 ---
 - name: Stage OpenBao for the Vault credential driver
   hosts: all
   become: true
   gather_facts: false
   vars:
-    openbao_token: root
+    openbao_pki: /var/lib/openshell/openbao-pki
     openbao_exec: [/usr/local/bin/k3s, kubectl, --namespace, openbao, exec, --stdin, openbao-0, --]
     openbao_cli: "{{ openbao_exec + ['env', 'BAO_TOKEN=' ~ openbao_token, 'bao'] }}"
   tasks:
@@ -25,6 +27,43 @@
         k3s_namespace: "{{ item }}"
       loop: [openbao, openshell]
 
+    # The server image runs as UID 100, GID 1000.
+    - name: Create the OpenBao data directory
+      ansible.builtin.file:
+        path: /var/lib/openshell/openbao
+        state: directory
+        owner: "100"
+        group: "1000"
+        mode: "0700"
+
+    - name: Generate the OpenBao CA, certificate and unseal key
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "{{ openbao_pki }}"
+          cd "{{ openbao_pki }}"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -days 3650 -subj /CN=openbao-e2e-ca -keyout ca.key -out ca.crt
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj /CN=openbao-0 -keyout tls.key -out tls.csr
+          openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -days 3650 -out tls.crt -extfile <(printf '%s\n' \
+              'basicConstraints=critical,CA:FALSE' \
+              'extendedKeyUsage=serverAuth' \
+              'subjectAltName=DNS:openbao-0,DNS:openbao-0.openbao-internal.openbao.svc.cluster.local,DNS:openbao.openbao.svc,DNS:openbao.openbao.svc.cluster.local,DNS:localhost,IP:127.0.0.1')
+          openssl rand -out seal.key 32
+        creates: "{{ openbao_pki }}/seal.key"
+
+    - name: Create the OpenBao Secrets
+      ansible.builtin.command:
+        argv: "{{ ['/usr/local/bin/k3s', 'kubectl', '--namespace=openbao', 'create', 'secret', 'generic'] + item }}"
+      loop:
+        - [openbao-tls, "--from-file={{ openbao_pki }}/ca.crt", "--from-file={{ openbao_pki }}/tls.crt", "--from-file={{ openbao_pki }}/tls.key"]
+        - [openbao-seal, "--from-file=key={{ openbao_pki }}/seal.key"]
+
+    # Without --wait: the server isn't ready until it is initialized below.
     - name: Install OpenBao
       ansible.builtin.command:
         argv:
@@ -34,15 +73,31 @@
           - /var/lib/openshell/k3s/openbao.tgz
           - --namespace=openbao
           - --values=/var/lib/openshell/k3s/openbao-values.yaml
-          - --set=server.dev.devRootToken={{ openbao_token }}
-          - --wait
-          - --timeout=5m
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
-    # Helm can return before the StatefulSet creates the pod, and kubectl
-    # wait fails at once on a pod that doesn't exist yet.
-    - name: Wait for the OpenBao server
+    # Exit code 2 means the server is up but not initialized.
+    - name: Wait for the OpenBao server to listen
+      ansible.builtin.command:
+        argv: "{{ openbao_exec + ['bao', 'operator', 'init', '-status'] }}"
+      register: openbao_status
+      until: openbao_status.rc in [0, 2]
+      failed_when: openbao_status.rc not in [0, 2]
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Initialize OpenBao
+      ansible.builtin.command:
+        argv: "{{ openbao_exec + ['bao', 'operator', 'init', '-recovery-shares=1', '-recovery-threshold=1', '-format=json'] }}"
+      register: openbao_init
+
+    - name: Record the root token
+      ansible.builtin.set_fact:
+        openbao_token: "{{ (openbao_init.stdout | from_json).root_token }}"
+      no_log: true
+
+    - name: Wait for OpenBao to unseal
       ansible.builtin.command:
         argv:
           - /usr/local/bin/k3s
@@ -52,16 +107,6 @@
           - --for=condition=Ready
           - pod/openbao-0
           - --timeout=300s
-      register: openbao_ready
-      until: openbao_ready.rc == 0
-      retries: 30
-      delay: 2
-      changed_when: false
-
-    - name: Read the OpenBao CA
-      ansible.builtin.command:
-        argv: "{{ openbao_exec + ['cat', '/openbao/tls/vault-ca.pem'] }}"
-      register: openbao_ca
       changed_when: false
 
     - name: Publish the OpenBao CA to the gateway
@@ -73,9 +118,9 @@
           - create
           - configmap
           - openbao-ca
-          - --from-literal=ca.crt={{ openbao_ca.stdout }}
+          - --from-file=ca.crt={{ openbao_pki }}/ca.crt
 
-    # The name the gateway uses, which OpenBao's development certificate covers.
+    # The name the gateway uses, which OpenBao's certificate covers.
     - name: Alias OpenBao in the gateway namespace
       ansible.builtin.command:
         argv:
@@ -88,12 +133,9 @@
           - openbao-0
           - --external-name=openbao-0.openbao-internal.openbao.svc.cluster.local
 
-    # A development server may already mount secret/ as KV version 2.
     - name: Enable the KV store
       ansible.builtin.command:
         argv: "{{ openbao_cli + ['secrets', 'enable', '-path=secret', 'kv-v2'] }}"
-      register: openbao_kv
-      failed_when: openbao_kv.rc != 0 and 'path is already in use' not in openbao_kv.stderr
 
     - name: Enable Kubernetes auth
       ansible.builtin.command:
