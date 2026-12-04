@@ -1153,18 +1153,6 @@ impl DockerComputeDriver {
         sandbox: &'a DriverSandbox,
         config: &DockerDriverRuntimeConfig,
     ) -> Result<ValidatedDockerSandbox<'a>, Status> {
-        if let Some(template) = sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.template.as_ref())
-        {
-            let mounts =
-                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
-                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            config
-                .resource_admission
-                .admit_image_mounts(&sandbox.workspace, &mounts)?;
-        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             config.allow_driver_config,
             sandbox,
@@ -1203,11 +1191,6 @@ impl DockerComputeDriver {
     }
 
     fn validate_sandbox_template_base(template: &DriverSandboxTemplate) -> Result<(), Status> {
-        if !template.image_mounts.is_empty() {
-            return Err(Status::failed_precondition(
-                "docker compute driver does not support first-class image mounts",
-            ));
-        }
         if template.image.trim().is_empty() {
             return Err(Status::failed_precondition(
                 "docker sandboxes require a template image",

@@ -1595,28 +1595,6 @@ impl VmDriver {
     // gRPC API surface; boxing here would diverge from every other handler.
     #[allow(clippy::result_large_err)]
     pub fn validate_sandbox(&self, sandbox: &Sandbox) -> Result<(), Status> {
-        if let Some(template) = sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.template.as_ref())
-        {
-            let mounts =
-                openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
-                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            self.config
-                .resource_admission
-                .admit_image_mounts(&sandbox.workspace, &mounts)?;
-        }
-        if sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.template.as_ref())
-            .is_some_and(|template| !template.image_mounts.is_empty())
-        {
-            return Err(Status::failed_precondition(
-                "vm compute driver does not support first-class image mounts",
-            ));
-        }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -15101,37 +15079,6 @@ while :; do sleep 0.05; done"#,
             ))
             .collect(),
         }
-    }
-
-    #[test]
-    fn validate_rejects_first_class_image_mounts_until_supported() {
-        let mut driver = test_driver_with_extensions(LifecycleExtensionRegistry::new());
-        driver.config.resource_admission.enabled = false;
-        let sandbox = Sandbox {
-            workspace: "default".into(),
-            spec: Some(SandboxSpec {
-                template: Some(SandboxTemplate {
-                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
-                        image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-                        target: "/opt/agent-tools".into(),
-                    }],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let error = driver
-            .validate_sandbox(&sandbox)
-            .expect_err("VM support remains disabled in P1");
-
-        assert_eq!(error.code(), Code::FailedPrecondition);
-        assert!(
-            error
-                .message()
-                .contains("does not support first-class image mounts")
-        );
     }
 
     #[tokio::test]
