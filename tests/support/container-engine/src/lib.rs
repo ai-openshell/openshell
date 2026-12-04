@@ -25,6 +25,8 @@ mod tar;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use testkit::{Context, Error, Result, ResultExt as _};
 use tokio::process::Command;
 
@@ -151,6 +153,55 @@ impl Engine {
     pub async fn inspect_container(&self, id: &str, format: &str) -> Result<String> {
         self.output(["container", "inspect", "--format", format, id])
             .await
+    }
+
+    /// `container inspect --format format` for one container, where `format`
+    /// prints JSON, such as `{{json .Mounts}}`, parsed as `T`.
+    pub async fn inspect_json<T: DeserializeOwned>(&self, id: &str, format: &str) -> Result<T> {
+        let output = self.inspect_container(id, format).await?;
+        serde_json::from_str(output.trim()).context(format!("parse {format} of {id}"))
+    }
+
+    /// The supervisor container the driver created for `sandbox`.
+    pub async fn supervisor(&self, sandbox: &str) -> Result<String> {
+        self.container_for_role(sandbox, "supervisor").await
+    }
+
+    /// A container's mounts.
+    pub async fn mounts(&self, id: &str) -> Result<Vec<Mount>> {
+        self.inspect_json(id, "{{json .Mounts}}").await
+    }
+
+    /// A container's command, `.Config.Cmd`.
+    pub async fn command(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .inspect_json::<Option<_>>(id, "{{json .Config.Cmd}}")
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// A container's environment, `NAME=value` per entry.
+    pub async fn env(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .inspect_json::<Option<_>>(id, "{{json .Config.Env}}")
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// The names of the Podman secrets a container gets.
+    pub async fn secret_names(&self, id: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Secret {
+            #[serde(rename = "Name")]
+            name: String,
+        }
+        let secrets: Option<Vec<Secret>> =
+            self.inspect_json(id, "{{json .Config.Secrets}}").await?;
+        Ok(secrets
+            .unwrap_or_default()
+            .into_iter()
+            .map(|secret| secret.name)
+            .collect())
     }
 
     /// The IDs of every container, running or not, that the driver labeled
@@ -310,4 +361,70 @@ pub struct ContainerLogs {
 fn utf8(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::msg(format!("{} is not UTF-8", path.display())))
+}
+
+/// A container mount, as `container inspect` reports it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Mount {
+    #[serde(rename = "Source")]
+    pub source: String,
+    #[serde(rename = "Destination")]
+    pub destination: String,
+    #[serde(rename = "RW")]
+    pub rw: bool,
+}
+
+/// The one mount at `destination`. Fails unless there is exactly one and it
+/// is read-only.
+pub fn one_read_only_at<'a>(mounts: &'a [Mount], destination: &str) -> Result<&'a Mount> {
+    let at: Vec<_> = mounts
+        .iter()
+        .filter(|mount| mount.destination == destination)
+        .collect();
+    match at.as_slice() {
+        [mount] if !mount.rw => Ok(mount),
+        _ => Err(Error::msg(format!(
+            "expected one read-only mount at {destination}: {mounts:#?}"
+        ))),
+    }
+}
+
+/// The values `command` passes for `flag` (`<flag> <value>`), in order.
+pub fn flag_values<'a>(command: &'a [String], flag: &str) -> Vec<&'a str> {
+    command
+        .windows(2)
+        .filter(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount(destination: &str, rw: bool) -> Mount {
+        Mount {
+            source: format!("/host{destination}"),
+            destination: destination.to_string(),
+            rw,
+        }
+    }
+
+    #[test]
+    fn finds_the_one_read_only_mount() {
+        let mounts: Vec<Mount> = serde_json::from_str(
+            r#"[{"Type":"bind","Source":"/a","Destination":"/ca","Mode":"","RW":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(one_read_only_at(&mounts, "/ca").unwrap().source, "/a");
+        assert!(one_read_only_at(&mounts, "/other").is_err());
+        assert!(one_read_only_at(&[mount("/ca", true)], "/ca").is_err());
+        assert!(one_read_only_at(&[mount("/ca", false), mount("/ca", false)], "/ca").is_err());
+    }
+
+    #[test]
+    fn reads_flag_values() {
+        let command = ["run", "--ca", "/a", "--x", "--ca", "/b"].map(String::from);
+        assert_eq!(flag_values(&command, "--ca"), ["/a", "/b"]);
+    }
 }
