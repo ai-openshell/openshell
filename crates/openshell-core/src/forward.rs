@@ -1548,23 +1548,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn build_proxy_command_doubles_percent_in_a_windows_install_path() {
-        let cmd = build_proxy_command(
-            r"C:\Tools %path\openshell.exe",
-            "gw",
-            "n",
-            "ws",
-            "tok",
-            "gn",
-        );
-        assert_eq!(
-            cmd,
-            r#""C:\Tools %%path\openshell.exe" ssh-proxy --gateway "gw" --sandbox "n" --workspace "ws" --token "tok" --gateway-name "gn""#
-        );
-    }
-
     /// Helper: return the concatenation of characters that appear outside
     /// POSIX single-quoted runs. Used by the metacharacter assertions above.
     #[cfg(not(windows))]

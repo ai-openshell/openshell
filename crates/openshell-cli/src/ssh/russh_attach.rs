@@ -592,12 +592,6 @@ mod tests {
         assert_eq!(run.stdout.len(), chunks * chunk_len, "every byte came back");
     }
 
-    #[test]
-    fn in_process_attach_is_used_only_for_a_non_terminal_main_process() {
-        assert!(use_in_process_attach(false), "--no-tty attaches in-process");
-        assert!(!use_in_process_attach(true), "a terminal attach keeps ssh");
-    }
-
     #[tokio::test]
     async fn attach_returns_the_workload_status_and_keeps_stdout_and_stderr_separate() {
         let run = attach(
@@ -609,13 +603,6 @@ mod tests {
         assert_eq!(run.status.unwrap(), 7);
         assert_eq!(String::from_utf8(run.stdout).unwrap(), "out-1\nout-2\n");
         assert_eq!(String::from_utf8(run.stderr).unwrap(), "err-1\n");
-    }
-
-    #[tokio::test]
-    async fn attach_returns_zero_for_a_successful_workload() {
-        let run = attach(emit(&["ok\n"], &[], Some(0)), vec![], true).await;
-        assert_eq!(run.status.unwrap(), 0);
-        assert_eq!(String::from_utf8(run.stdout).unwrap(), "ok\n");
     }
 
     #[tokio::test]

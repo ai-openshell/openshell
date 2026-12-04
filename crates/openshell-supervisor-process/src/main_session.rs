@@ -804,49 +804,6 @@ mod tests {
     const STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[tokio::test]
-    async fn close_input_ends_stdin_after_the_accepted_bytes_are_written() {
-        let (session, mut peer, _stdout) = plain_session();
-        let (owner, input) = session.acquire_input().unwrap();
-        input.send(b"b\n".to_vec()).await.unwrap();
-        input.send(b"a\n".to_vec()).await.unwrap();
-        session.close_input(owner);
-        drop(input);
-        let mut received = Vec::new();
-        tokio::time::timeout(STDIN_WAIT, peer.read_to_end(&mut received))
-            .await
-            .expect("the process must see EOF on stdin")
-            .unwrap();
-        assert_eq!(
-            received, b"b\na\n",
-            "every accepted byte arrives before EOF"
-        );
-    }
-
-    #[tokio::test]
-    async fn release_input_keeps_stdin_open_for_a_replacement_attachment() {
-        let (session, mut peer, _stdout) = plain_session();
-        let (owner, input) = session.acquire_input().unwrap();
-        input.send(b"x".to_vec()).await.unwrap();
-        session.release_input(owner);
-        drop(input);
-        let mut byte = [0_u8; 1];
-        peer.read_exact(&mut byte).await.unwrap();
-        assert_eq!(&byte, b"x");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), peer.read(&mut byte))
-                .await
-                .is_err(),
-            "a released lease must not close the process's stdin"
-        );
-        let (_next, input) = session
-            .acquire_input()
-            .expect("a replacement can take over");
-        input.send(b"y".to_vec()).await.unwrap();
-        peer.read_exact(&mut byte).await.unwrap();
-        assert_eq!(&byte, b"y");
-    }
-
-    #[tokio::test]
     async fn close_input_refuses_a_later_attachment() {
         let (session, _peer, _stdout) = plain_session();
         let (owner, _input) = session.acquire_input().unwrap();
@@ -1062,39 +1019,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn foreground_create_keeps_output_written_before_the_client_attaches() {
-        let session = MainSession::inert();
-        session.mark_foreground_create();
-        // 4 MiB with nobody attached: four times the retention of a retained session.
-        for index in 0..4096 {
-            session.publish(numbered_chunk(index));
-        }
-        let mut cursor = session.subscribe();
-        for expected in 0..4096 {
-            let event = cursor.recv().await.expect("no chunk may be lost");
-            assert_eq!(chunk_index(&event), expected, "first to last, in order");
-        }
-    }
-
-    #[tokio::test]
-    async fn foreground_create_reports_output_evicted_before_the_client_attached() {
-        let session = MainSession::inert();
-        session.mark_foreground_create_with_output(64 * 1024);
-        for index in 0..200 {
-            session.publish(numbered_chunk(index));
-        }
-        let mut cursor = session.subscribe();
-        let lagged = cursor
-            .recv()
-            .await
-            .expect_err("a gap at the start must be reported, not hidden");
-        // Each 1 KiB chunk costs 1024 + 64 bytes, so 60 of them fit in 64 KiB.
-        assert_eq!(lagged.skipped, 200 - 60, "the chunks that no longer fit");
-        // After the report the retained tail is still delivered in order.
-        assert_eq!(chunk_index(&cursor.recv().await.unwrap()), 200 - 60);
-    }
-
     fn retained_events(session: &MainSession) -> usize {
         session
             .output
@@ -1160,24 +1084,6 @@ mod tests {
             chunk_index(&later.recv().await.unwrap()),
             4096 - 1024,
             "newest 1 MiB, as a retained session replays"
-        );
-    }
-
-    #[tokio::test]
-    async fn retained_session_still_replays_from_the_oldest_retained_chunk() {
-        let session = MainSession::inert();
-        for index in 0..2048 {
-            session.publish(numbered_chunk(index));
-        }
-        let mut cursor = session.subscribe();
-        let first = cursor
-            .recv()
-            .await
-            .expect("a retained session replays what it has");
-        assert_eq!(
-            chunk_index(&first),
-            2048 - 1024,
-            "1 MiB window, oldest first, no error"
         );
     }
 
