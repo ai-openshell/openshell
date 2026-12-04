@@ -569,6 +569,15 @@ server:
     kubernetes:
       # -- Allow caller driver JSON; external resources still require approval.
       allowDriverConfig: false
+      # -- Allow sandbox requests to select existing registry pull Secrets by
+      # name via driver_config.kubernetes.pod.image_pull_secrets. Layered on top
+      # of allowDriverConfig (the selection arrives in driver config, which that
+      # flag gates) and additionally grants the gateway `get` on Secrets. RBAC
+      # cannot restrict that get to metadata: it returns the full data of every
+      # Secret in the sandbox namespace, so prefer a namespace separate from the
+      # gateway's own TLS/database Secrets. Selections are reference-only and
+      # still require operator approval labels; rejected in managed workspace mode.
+      allowDriverConfigImagePullSecrets: false
       resourceAdmission:
         # -- Require operator approval labels on external sandbox attachments (GPU attachments exempt).
         enabled: true

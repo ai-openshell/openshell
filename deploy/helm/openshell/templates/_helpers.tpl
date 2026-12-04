@@ -781,6 +781,9 @@ absent fields so every chart consumer observes the same configuration.
 {{- $legacyKubernetes := .Values.server.drivers.kubernetes | default dict -}}
 {{- $legacyServer := .Values.server | default dict -}}
 {{- if not (hasKey $kubernetes "allow_driver_config") -}}{{- $_ := set $kubernetes "allow_driver_config" (get $legacyKubernetes "allowDriverConfig" | default false) -}}{{- end -}}
+{{- if and (get $legacyKubernetes "allowDriverConfigImagePullSecrets" | default false) (not (hasKey $kubernetes "allow_driver_config_image_pull_secrets")) -}}
+{{- $_ := set $kubernetes "allow_driver_config_image_pull_secrets" true -}}
+{{- end -}}
 {{- if and (ne (get $legacyKubernetes "workspaceMode" | default "shared") "shared") (not (hasKey $kubernetes "workspace_mode")) -}}
 {{- $_ := set $kubernetes "workspace_mode" (get $legacyKubernetes "workspaceMode") -}}
 {{- end -}}

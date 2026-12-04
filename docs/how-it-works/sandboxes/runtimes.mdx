@@ -377,6 +377,29 @@ openshell sandbox create \
 | `containers.agent.volume_mounts[].sub_path` | Optional relative path within the PVC. |
 | `containers.agent.volume_mounts[].read_only` | Defaults to `true`. Read-write mounts require a read-write volume. |
 
+### Kubernetes Image-Pull Secrets
+
+Select existing registry pull Secrets per sandbox through driver config. The
+gateway appends them to any operator-configured pull Secrets. This path is
+opt-in: because the selection arrives in driver config, the operator must enable
+both `allow_driver_config = true` and `allow_driver_config_image_pull_secrets =
+true`, and it is rejected in managed workspace mode. Each Secret is
+reference-only — the gateway never uploads or copies credentials — must already
+exist in the sandbox namespace, and must carry the same
+`openshell.ai/sandbox-attachable` and `openshell.ai/sandbox-attachable-workspace`
+labels as caller PVCs. List up to eight Secret names.
+
+```shell
+openshell sandbox create \
+  --from registry.example.com/team/claude-code:1.0 \
+  --driver-config-json '{
+    "kubernetes": {
+      "pod": {"image_pull_secrets": ["acme-registry"]}
+    }
+  }' \
+  -- claude
+```
+
 ## Sandbox User Identity
 
 On Docker and Podman, set `process.run_as_user` and `process.run_as_group` in the creation policy to choose the sandbox user. Selectors accept `sandbox` or numeric IDs from `1` through `4294967294`. Kubernetes and MicroVM select the identity through driver configuration. When a field is unset, the driver supplies it:
