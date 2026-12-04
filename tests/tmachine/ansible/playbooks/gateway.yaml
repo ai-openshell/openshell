@@ -5,6 +5,10 @@
 - name: Configure OpenShell gateway
   hosts: all
   gather_facts: false
+  vars:
+    # The binaries installer's gateway keeps its own name; the role defaults to
+    # `openshell`.
+    openshell_client_gateway_name: tmachine
   roles:
     - openshell_gateway
     - openshell_client

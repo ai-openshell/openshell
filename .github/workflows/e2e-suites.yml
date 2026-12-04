@@ -4,10 +4,9 @@
 # Runs testkit suites in tmachine environments on CI. Each row of `ROWS` below
 # names a tmachine environment and installer, the family (the path of a
 # workspace under tests/suites/, such as conformance or drivers/podman) and,
-# optionally, the package in it, the gateway name the installer registers, and
-# the runner label for the environment's architecture. `openshell-test-runner`
-# builds the tests, boots the environment, runs them inside it and checks the
-# results. With `prebuilt`, the rows run what the caller built once for the
+# optionally, the package in it and the runner label for the environment's
+# architecture. `openshell-test-runner` builds the tests, boots the environment,
+# runs them inside it and checks the results. With `prebuilt`, the rows run what the caller built once for the
 # run instead: conformance rows the static `openshell-conformance`, the other
 # rows their family's test bundle. The `family` input selects the rows of one
 # family, including the workspaces under it (drivers selects drivers/docker
@@ -87,9 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           # Only amd64 for now: CI has no arm64 runner with KVM for tmachine,
-          # and the caller only builds amd64 inputs. A row may set `gateway`
-          # to the name its installer registers with the CLI; the default is
-          # `openshell`, which every installer a row uses registers. A row without a
+          # and the caller only builds amd64 inputs. A row without a
           # package runs every package in the workspace; each driver suite is a
           # workspace of its own.
           rows='[
@@ -287,7 +284,6 @@ jobs:
           INSTALLER: ${{ matrix.installer }}
           FAMILY: ${{ matrix.family }}
           PACKAGE: ${{ matrix.package }}
-          GATEWAY: ${{ matrix.gateway }}
           DISRUPTION: ${{ matrix.disruption }}
           TEST_THREADS: ${{ matrix.test_threads }}
         run: |
@@ -326,10 +322,6 @@ jobs:
           # A continuity row seeds state, applies the disruption, and verifies.
           if [ -n "${DISRUPTION}" ]; then
             selection+=(--disruption "${DISRUPTION}")
-          fi
-          # A row that omits `gateway` keeps the runner's default, `openshell`.
-          if [ -n "${GATEWAY}" ]; then
-            selection+=(--gateway "${GATEWAY}")
           fi
           nix run .#openshell-test-runner -- run \
             --environment "${ENVIRONMENT}" \
