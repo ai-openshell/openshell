@@ -682,8 +682,29 @@ a sandbox's containers when its workload stops or an ephemeral sandbox
 finishes. The Podman suite also compares OpenShell and direct Podman
 user-namespace mappings. The Kubernetes driver suite
 (`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
-sandbox. It runs on the `k3s` and `k3s-ha` installers, which publish the
-cluster's kubeconfig and the release namespace for `tests/support/kube`.
+sandbox. Each of its packages needs one way of installing the chart: `runtime`
+runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
+`workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
+and `credential-drivers` on `k3s-credentials-secrets` and
+`k3s-credentials-vault`. Every k3s installer publishes the cluster's
+kubeconfig and the release namespace for `tests/support/kube`.
+
+A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
+playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
+depends on, such as PostgreSQL or OpenBao, then Helm values files applied in
+order, mTLS, and variables published to tests. Add a variant there rather than
+a new playbook. CI rebuilds installer layers on every run but caches the
+`ubuntu-k3s` setup layer, so `ansible/playbooks/k3s.yaml` stages the Agent
+Sandbox manifest, the fixture charts and the images they use. A fixture that
+deploys a new image adds its manifest or chart there, so installers need no
+network.
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-workspace-managed \
+  --family drivers/kubernetes --package workspace-managed
+```
+
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
 the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
 with every installer; CI runs it with `rpm`:
@@ -815,14 +836,6 @@ Run the VM-backed Rust CLI e2e suite:
 
 ```shell
 mise run e2e:vm
-```
-
-Run the targeted Kubernetes credential-driver e2e suite. This deploys an
-OpenBao fixture for the Vault-compatible driver path and validates Kubernetes
-Secrets and Vault storage backends one at a time:
-
-```shell
-mise run e2e:kubernetes:credential-drivers
 ```
 
 ### Kubernetes E2E (`e2e/rust/e2e-kubernetes.sh`)
@@ -976,9 +989,6 @@ Available task variants:
 | `e2e:kubernetes` | Default Rust e2e against Helm-deployed gateway |
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
-| `e2e:kubernetes:credential-drivers` | Kubernetes Secrets and Vault credential storage |
-| `e2e:kubernetes:workspace-managed` | Managed workspace mode (auto-created namespaces) |
-| `e2e:kubernetes:workspace-operator` | Operator workspace mode (pre-provisioned namespaces) |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
 | `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |

@@ -16,9 +16,12 @@
 //! `~/.kube/config`, so a test can't reach a cluster the environment didn't
 //! name. A missing variable fails the test; it never skips it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use kube::api::{ApiResource, DynamicObject, ListParams, PostParams};
+use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
 use testkit::{Error, Result};
@@ -116,6 +119,138 @@ impl Cluster {
         Api::all(self.client.clone())
     }
 
+    /// The gateway's ServiceAccount, as Kubernetes authorizes it. The chart
+    /// names it after the release.
+    pub fn gateway_service_account(&self) -> String {
+        format!("system:serviceaccount:{}:{}", self.namespace, self.release)
+    }
+
+    /// Whether the gateway's ServiceAccount may `verb` `resource` in
+    /// `namespace`, as `kubectl auth can-i --as` answers it. `resource` is a
+    /// plural resource name, optionally followed by `/<object name>`, such as
+    /// `secrets/openshell-client-tls`.
+    pub async fn gateway_can(&self, verb: &str, resource: &str, namespace: &str) -> Result<bool> {
+        use k8s_openapi::api::authorization::v1::{
+            ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
+        };
+        let (resource_name, object_name) = match resource.split_once('/') {
+            Some((resource, name)) => (resource, Some(name.to_string())),
+            None => (resource, None),
+        };
+        let user = self.gateway_service_account();
+        let review = SubjectAccessReview {
+            spec: SubjectAccessReviewSpec {
+                user: Some(user.clone()),
+                groups: Some(vec![
+                    "system:serviceaccounts".to_string(),
+                    format!("system:serviceaccounts:{}", self.namespace),
+                    "system:authenticated".to_string(),
+                ]),
+                resource_attributes: Some(ResourceAttributes {
+                    namespace: Some(namespace.to_string()),
+                    verb: Some(verb.to_string()),
+                    resource: Some(resource_name.to_string()),
+                    name: object_name,
+                    ..ResourceAttributes::default()
+                }),
+                ..SubjectAccessReviewSpec::default()
+            },
+            ..SubjectAccessReview::default()
+        };
+        let review = Api::<SubjectAccessReview>::all(self.client.clone())
+            .create(&PostParams::default(), &review)
+            .await
+            .kube_context(format!(
+                "review whether {user} can {verb} {resource} in {namespace}"
+            ))?;
+        Ok(review.status.is_some_and(|status| status.allowed))
+    }
+
+    /// The namespace `name`, if it exists.
+    pub async fn get_namespace(&self, name: &str) -> Result<Option<Namespace>> {
+        self.cluster_api::<Namespace>()
+            .get_opt(name)
+            .await
+            .kube_context(format!("get namespace {name}"))
+    }
+
+    /// Create namespace `name` with `labels`, and delete it when the test
+    /// ends. The delete is registered first, so it also covers a create the
+    /// API server applied but reported as failed.
+    pub async fn create_namespace(
+        &self,
+        cx: &testkit::Context,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> Result<Namespace> {
+        self.delete_namespace_on_cleanup(cx, name);
+        let namespace = Namespace {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                        .collect(),
+                ),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        self.cluster_api::<Namespace>()
+            .create(&PostParams::default(), &namespace)
+            .await
+            .kube_context(format!("create namespace {name}"))
+    }
+
+    /// Delete namespace `name`, if it exists, when the test ends, without
+    /// waiting for it to go.
+    pub fn delete_namespace_on_cleanup(&self, cx: &testkit::Context, name: &str) {
+        let api = self.cluster_api::<Namespace>();
+        let owned = name.to_string();
+        cx.on_cleanup(format!("delete namespace {name}"), async move || match api
+            .delete(&owned, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+            Err(error) => Err(Error::msg(format!("delete namespace {owned}: {error}"))),
+        });
+    }
+
+    /// Replace the labels of namespace `name` with what `update` leaves of
+    /// them.
+    pub async fn update_namespace_labels(
+        &self,
+        name: &str,
+        update: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<Namespace> {
+        let api = self.cluster_api::<Namespace>();
+        let mut namespace = api
+            .get(name)
+            .await
+            .kube_context(format!("get namespace {name}"))?;
+        update(namespace.metadata.labels.get_or_insert_default());
+        api.replace(name, &PostParams::default(), &namespace)
+            .await
+            .kube_context(format!("replace namespace {name}"))
+    }
+
+    /// The names of the Agent Sandbox `Sandbox` objects in `namespace`.
+    pub async fn sandbox_object_names_in(&self, namespace: &str) -> Result<Vec<String>> {
+        let list = self
+            .sandbox_api_in(namespace)
+            .await?
+            .list(&ListParams::default())
+            .await
+            .kube_context(format!("list Sandbox objects in {namespace}"))?;
+        Ok(list
+            .items
+            .into_iter()
+            .filter_map(|object| object.metadata.name)
+            .collect())
+    }
+
     /// The Agent Sandbox `Sandbox` resource at the version the cluster
     /// prefers, so tests follow the installed Agent Sandbox release.
     pub async fn sandbox_resource_type(&self) -> Result<ApiResource> {
@@ -191,4 +326,58 @@ pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
         .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
         .map(String::as_str)
         .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
+}
+
+/// The buffered result of a command run in a pod with [`Cluster::exec`].
+#[derive(Debug)]
+pub struct PodExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// Whether the command exited 0.
+    pub success: bool,
+}
+
+impl Cluster {
+    /// Run `argv` in the first container of pod `pod` in `namespace`, as
+    /// `kubectl exec` does, and buffer its output. A non-zero exit is
+    /// returned, not raised.
+    pub async fn exec(&self, namespace: &str, pod: &str, argv: &[&str]) -> Result<PodExecOutput> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::AttachParams;
+        use tokio::io::AsyncReadExt as _;
+
+        let what = format!("exec {argv:?} in pod {namespace}/{pod}");
+        let mut process = self
+            .api_in::<Pod>(namespace)
+            .exec(pod, argv.iter().copied(), &AttachParams::default())
+            .await
+            .kube_context(&what)?;
+        let status = process
+            .take_status()
+            .ok_or_else(|| Error::msg(format!("{what}: no exit status")))?;
+        let mut stdout_reader = process
+            .stdout()
+            .ok_or_else(|| Error::msg(format!("{what}: no stdout")))?;
+        let mut stderr_reader = process
+            .stderr()
+            .ok_or_else(|| Error::msg(format!("{what}: no stderr")))?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let (read_stdout, read_stderr) = tokio::join!(
+            stdout_reader.read_to_end(&mut stdout),
+            stderr_reader.read_to_end(&mut stderr)
+        );
+        read_stdout.map_err(|error| Error::msg(format!("{what}: read stdout: {error}")))?;
+        read_stderr.map_err(|error| Error::msg(format!("{what}: read stderr: {error}")))?;
+        let status = status.await;
+        process
+            .join()
+            .await
+            .map_err(|error| Error::msg(format!("{what}: {error}")))?;
+        Ok(PodExecOutput {
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            success: status.is_some_and(|status| status.status.as_deref() == Some("Success")),
+        })
+    }
 }

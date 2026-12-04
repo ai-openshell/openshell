@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use openshell_sdk::raw::proto;
-use openshell_sdk::{DeleteOptions, OpenShellClient};
+use openshell_sdk::{DeleteOptions, OpenShellClient, WorkspaceScopedClient};
 
 use crate::cleanup::Cleanup;
 use crate::cli::Cli;
@@ -70,6 +70,17 @@ pub struct Workspace {
 impl Workspace {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// A gateway client scoped to the workspace. Track what it creates with
+    /// [`Workspace::track_sandbox`] and [`Workspace::track_provider`].
+    pub fn client(&self) -> WorkspaceScopedClient {
+        self.client.workspace(&self.name)
+    }
+
+    /// The CLI pointed at the workspace.
+    pub fn cli(&self) -> &Cli {
+        &self.cli
     }
 
     /// Delete sandbox `name` in the workspace when the test ends, before the

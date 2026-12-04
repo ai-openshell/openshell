@@ -1,24 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Each driver suite is its own workspace, with its own lockfile.
-[package]
-name = "kubernetes"
-description = "Drivers suite: Kubernetes driver behavior, such as the objects it keeps for a sandbox"
-version = "0.0.0"
-edition = "2024"
-rust-version = "1.95"
-license = "Apache-2.0"
-repository = "https://github.com/ai-openshell/openshell"
-publish = false
-
-[[test]]
-name = "kubernetes-reconcile"
-path = "tests/reconcile.rs"
-harness = false
-
-[dependencies]
-kube-support = { path = "../../../support/kube" }
-openshell-testkit = { path = "../../../testkit/testkit" }
-serde_json = "1"
-
+# Each driver suite is its own workspace, with its own lockfile. A package here
+# holds the tests for one way of installing the gateway on Kubernetes, so a CI
+# row selects the package its installer supports.
 [workspace]
+resolver = "2"
+members = ["*"]
+exclude = ["target"]
