@@ -169,7 +169,9 @@ the desktop host, as it does for the supervisor's trace endpoint.
 
 When you start `openshell-driver-podman` directly, use a directory dedicated to the driver,
 for example `--bind-socket "$XDG_RUNTIME_DIR/openshell-podman/driver.sock"`.
-The driver sets the socket's parent directory to mode `0700`, even if it already exists.
+The socket uses mode `0600`. The driver creates missing directories with mode `0700`,
+subject to the process umask.
+An existing parent directory must be owned by the driver user and must not allow group or other writes.
 If you used the default TCP listener for
 local development, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
 

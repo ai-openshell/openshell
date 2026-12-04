@@ -2428,9 +2428,10 @@ socket_path = "/run/openshell/kyma-compute-driver.sock"
 When you start the Podman or Kubernetes driver as a standalone service, choose a
 socket path in a directory dedicated to that driver. For example, pass
 `--bind-socket "$XDG_RUNTIME_DIR/openshell-podman/driver.sock"` for Podman, or set
-`OPENSHELL_COMPUTE_DRIVER_SOCKET` to the same path. The driver sets the socket's
-parent directory to mode `0700`, even if it already exists. Avoid placing the
-socket directly in a shared directory such as `/tmp`.
+`OPENSHELL_COMPUTE_DRIVER_SOCKET` to the same path. The driver sets the socket mode to `0600`. It creates missing directories
+with mode `0700`, subject to the process umask. It preserves the permissions of an existing parent directory, which must be
+owned by the driver user and must not allow group or other writes. For example, an owned
+`0755` directory is allowed, and a shared writable directory such as `/tmp` is refused.
 For local development over TCP, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
 To configure the same listener through the environment, set
 `OPENSHELL_COMPUTE_DRIVER_ALLOW_UNAUTHENTICATED_TCP=true` and `OPENSHELL_COMPUTE_DRIVER_BIND=127.0.0.1:50061`.
