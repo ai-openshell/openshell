@@ -16,6 +16,11 @@ use crate::scenario::{name, sandbox};
 /// The time `seed` ran, in seconds since the epoch on the sandbox's clock,
 /// and the sandbox's SSH host key fingerprint, one per line.
 const MARKER: &str = "/sandbox/.continuity-intent";
+/// How much later than `seed` the restarted sandbox's first process must
+/// have started. Both times are whole seconds, and the kernel's boot time,
+/// from which the start time is computed, can move by a second when the
+/// clock is adjusted. A restart takes longer than this.
+const RESTART_MARGIN_SECS: u64 = 2;
 
 /// Creates a running sandbox that records when `seed` ran and its host key,
 /// and a sandbox that is stopped.
@@ -65,8 +70,9 @@ async fn verify(cx: &mut Context) -> testkit::Result {
     let observed =
         Probe::parse(&probe.stdout).context(format!("read the probe output {:?}", probe.stdout))?;
     testkit::ensure!(
-        observed.started > observed.seeded,
-        "sandbox {} has run since {}, before seed recorded {}: the disruption didn't restart it",
+        observed.started >= observed.seeded + RESTART_MARGIN_SECS,
+        "sandbox {} has run since {}, within {RESTART_MARGIN_SECS}s of seed recording {}: the \
+         disruption didn't restart it",
         running.name(),
         observed.started,
         observed.seeded
