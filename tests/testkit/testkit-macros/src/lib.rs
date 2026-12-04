@@ -19,7 +19,8 @@
 //!   `testkit::run`, with the original function nested in it;
 //! - under `#[cfg(test)]`, a `#[tokio::test]` wrapper with the same name that
 //!   calls it, so `cargo test` and nextest run the test like any other and the
-//!   test name is the function name;
+//!   test name is the function name. It returns without running the test
+//!   when `OPENSHELL_TEST_UNSUPPORTED` lists it;
 //! - an entry in `testkit`'s test registry, with the test's family, name,
 //!   description, and `#[ignore]`, which `testkit::main()` runs.
 //!
@@ -160,6 +161,12 @@ fn expand(
         #[cfg(test)]
         #[::testkit::__private::tokio::test(crate = "::testkit::__private::tokio")]
         #vis async fn #name() {
+            if let ::core::option::Option::Some(issue) =
+                ::testkit::__private::unsupported_issue(::core::module_path!(), #name_str)
+            {
+                ::std::eprintln!("[{}] skipped, unsupported: {}", #name_str, issue);
+                return;
+            }
             #entry().await;
         }
 
