@@ -355,7 +355,7 @@ KUBECONFIG=../../../kubeconfig skaffold run -p high-availability
 The `high-availability` profile expects a Secret named `openshell-ha-pg` in the `openshell`
 namespace with a `uri` key. For local manual testing, either create your own
 PostgreSQL Secret or use the e2e PostgreSQL fixture manifest in
-`e2e/kubernetes/postgres-fixture.yaml`.
+`tests/support/kube/fixtures/postgres.yaml`.
 
 For the `high-availability` profile, return to the repository root and apply the
 GatewayClass and BackendTrafficPolicy manifest after Skaffold has installed

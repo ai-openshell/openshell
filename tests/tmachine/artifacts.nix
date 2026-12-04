@@ -513,6 +513,7 @@ rec {
 
       mkdir -p artifacts/helm
       helm package deploy/helm/openshell --destination artifacts/helm
+      helm package deploy/helm/openshell-workspace --destination artifacts/helm
     '';
   };
 

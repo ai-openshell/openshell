@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: an OpenBao development server for the gateway's
+# Vault credential driver (deploy/helm/openshell/ci/values-credential-driver-vault.yaml).
+# It serves TLS from its own CA, published to the gateway namespace as
+# ConfigMap openbao-ca, and lets ServiceAccount openshell/openshell log in with
+# role openshell-gateway. The setup layer (k3s.yaml) staged the chart, its
+# values and its image.
+---
+- name: Stage OpenBao for the Vault credential driver
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    openbao_token: root
+    openbao_exec: [/usr/local/bin/k3s, kubectl, --namespace, openbao, exec, --stdin, openbao-0, --]
+    openbao_cli: "{{ openbao_exec + ['env', 'BAO_TOKEN=' ~ openbao_token, 'bao'] }}"
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the fixture namespaces
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: "{{ item }}"
+      loop: [openbao, openshell]
+
+    # The setup layer rendered the chart with the same values to pull its image.
+    - name: Install OpenBao
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - install
+          - openbao
+          - /var/lib/openshell/k3s/openbao.tgz
+          - --namespace=openbao
+          - --values=/var/lib/openshell/k3s/openbao-values.yaml
+          - --set=server.dev.enabled=true
+          - --set=server.dev.devRootToken={{ openbao_token }}
+          - --set=injector.enabled=false
+          - --wait
+          - --timeout=5m
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+    - name: Wait for the OpenBao server
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace=openbao
+          - wait
+          - --for=condition=Ready
+          - pod/openbao-0
+          - --timeout=300s
+      changed_when: false
+
+    - name: Read the OpenBao CA
+      ansible.builtin.command:
+        argv: "{{ openbao_exec + ['cat', '/openbao/tls/vault-ca.pem'] }}"
+      register: openbao_ca
+      changed_when: false
+
+    - name: Publish the OpenBao CA to the gateway
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace=openshell
+          - create
+          - configmap
+          - openbao-ca
+          - --from-literal=ca.crt={{ openbao_ca.stdout }}
+
+    # The name the gateway uses, which OpenBao's development certificate covers.
+    - name: Alias OpenBao in the gateway namespace
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace=openshell
+          - create
+          - service
+          - externalname
+          - openbao-0
+          - --external-name=openbao-0.openbao-internal.openbao.svc.cluster.local
+
+    # A development server may already mount secret/ as KV version 2.
+    - name: Enable the KV store
+      ansible.builtin.command:
+        argv: "{{ openbao_cli + ['secrets', 'enable', '-path=secret', 'kv-v2'] }}"
+      register: openbao_kv
+      failed_when: openbao_kv.rc != 0 and 'path is already in use' not in openbao_kv.stderr
+
+    - name: Enable Kubernetes auth
+      ansible.builtin.command:
+        argv: "{{ openbao_cli + ['auth', 'enable', 'kubernetes'] }}"
+
+    - name: Configure Kubernetes auth
+      ansible.builtin.command:
+        argv: >-
+          {{ openbao_cli + ['write', 'auth/kubernetes/config',
+                            'kubernetes_host=https://kubernetes.default.svc',
+                            'kubernetes_ca_cert=@/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'] }}
+
+    - name: Write the provider storage policy
+      ansible.builtin.command:
+        argv: "{{ openbao_cli + ['policy', 'write', 'openshell-provider-storage', '-'] }}"
+        stdin: |
+          path "secret/data/openshell/provider-credentials/*" {
+            capabilities = ["create", "read", "update", "delete"]
+          }
+          path "secret/metadata/openshell/provider-credentials/*" {
+            capabilities = ["read", "delete", "list"]
+          }
+
+    - name: Bind the gateway ServiceAccount to the policy
+      ansible.builtin.command:
+        argv: >-
+          {{ openbao_cli + ['write', 'auth/kubernetes/role/openshell-gateway',
+                            'bound_service_account_names=openshell',
+                            'bound_service_account_namespaces=openshell',
+                            'policies=openshell-provider-storage',
+                            'ttl=1h'] }}
+
+    - name: Publish OpenBao test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: vault
+        test_env_vars:
+          OPENSHELL_TEST_VAULT_NAMESPACE: openbao
+          OPENSHELL_TEST_VAULT_POD: openbao-0
+          OPENSHELL_TEST_VAULT_TOKEN: "{{ openbao_token }}"
