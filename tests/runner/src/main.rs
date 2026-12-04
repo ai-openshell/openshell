@@ -185,9 +185,6 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         .await
         .context("build task panicked")??
     };
-    if let Some(secs) = args.test_timeout.and_then(NonZeroU64::new) {
-        bundle.set_test_timeout(secs)?;
-    }
 
     let tmachine = load_tmachine(&root)?;
     let status = execute::run(
@@ -199,6 +196,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
             bundle: &bundle,
             filters: &filters,
             test_threads: args.test_threads,
+            test_timeout: args.test_timeout.and_then(NonZeroU64::new),
             results: &results,
             keep: args.keep,
             disruption,
