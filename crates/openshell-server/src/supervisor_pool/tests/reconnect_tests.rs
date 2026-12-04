@@ -10,6 +10,24 @@ struct TestHostService(SupervisorHostController);
 impl openshell_core::proto::supervisor_host::v1::supervisor_host_server::SupervisorHost
     for TestHostService
 {
+    type RegisterSupervisorStream = tokio_stream::Empty<
+        Result<
+            openshell_core::proto::supervisor_host::v1::RegisterSupervisorResponse,
+            tonic::Status,
+        >,
+    >;
+
+    async fn register_supervisor(
+        &self,
+        _request: tonic::Request<
+            openshell_core::proto::supervisor_host::v1::RegisterSupervisorRequest,
+        >,
+    ) -> Result<tonic::Response<Self::RegisterSupervisorStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "registration is not used by the reconnect fixture",
+        ))
+    }
+
     type AttachStream = tokio_stream::wrappers::ReceiverStream<
         Result<openshell_core::proto::supervisor_host::v1::HostGatewayMessage, tonic::Status>,
     >;
