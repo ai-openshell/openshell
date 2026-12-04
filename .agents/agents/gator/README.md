@@ -174,6 +174,33 @@ Before enabling this flow, require `OpenShell / Maintainer Approval` from
 GitHub Actions in the `main` ruleset and verify that GitHub counts the App
 review toward its native approving-review requirement.
 
+## Supported repositories
+
+`repos.json` registers every repository gator may work in. It ships in the image
+at `/etc/openshell/gator-repos.json`. Each run targets exactly one registered
+repository. Per repository it sets:
+
+- `approval`: `enabled`, `maintainers_file`, `required_check`, and
+  `required_check_integration_id`. Approval is off unless `enabled` is true, so
+  gator reviews, labels, and comments in a new repository but never approves.
+- `note`: why the repository is configured this way, and what must change
+  before approval is enabled. JSON has no comments, so keep the reason here.
+- `workflow_approval`: the workflow paths `approve-gator-workflow` may approve.
+  An empty list approves nothing.
+
+To add a repository:
+
+1. Add it to `repos.json`, leaving approval disabled.
+2. Copy its rules in `providers/github-gator.yaml` and
+   `providers/github-app-gator.yaml`, and add its repository ID to the App
+   installation's `repository_ids` in `agent.yaml`.
+3. Bump `payload_version` in `agent.yaml` and the version check in
+   `tests/review_feedback_ledger_test.sh`.
+4. To allow approval, add the maintainer roster file and a required check from
+   GitHub Actions to the repository, then set `approval.enabled`.
+
+`ai-openshell/desktop` is registered with approval disabled.
+
 ## Tests
 
 The test suite requires Bash, Ruby, Node.js, jq, and ripgrep on the host. It mocks image, gateway, credential, and GitHub operations.

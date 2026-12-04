@@ -8,6 +8,7 @@ set -euo pipefail
 GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
+export OPENSHELL_GATOR_REPOS_FILE="$SCRIPT_DIR/../repos.json"
 
 assert_status() {
     local expected="$1"
@@ -508,6 +509,17 @@ for arg in --approve -a; do
         exit 1
     fi
 done
+# Approval is opt-in per repo: desktop is registered with approval disabled and
+# an unregistered repo is denied the same way.
+for denied_repo in ai-openshell/desktop ai-openshell/unregistered; do
+    jq -n --arg commit "$head77" '{event:"APPROVE",commit_id:$commit,body:"> **gator-agent**\n\n## Gator Approval"}' > "$approval_dir/review.json"
+    if PATH="$(dirname "$WRAPPER"):$PATH" APPROVAL_LOG="$approval_dir/log" APPROVAL_AUTHOR=maint-one \
+        OPENSHELL_AGENT_OPTION_GITHUB=app OPENSHELL_REAL_GH="$approval_dir/mock-gh" "$WRAPPER" api --method POST \
+        "repos/$denied_repo/pulls/77/reviews" --input "$approval_dir/review.json" >/dev/null 2>&1; then
+        echo "FAIL: Gator approved a PR in $denied_repo without repos.json approval" >&2
+        exit 1
+    fi
+done
 # The App and user identities can both submit a COMMENT review.
 jq -n '{event:"COMMENT",body:"note"}' > "$approval_dir/review.json"
 for identity in user app; do
@@ -520,6 +532,8 @@ ruby -ryaml -e '
   endpoints = YAML.safe_load_file(ARGV.fetch(0)).fetch("endpoints")
   writes = endpoints.flat_map { |e| e.fetch("rules", []) }
     .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
+  desktop = "/repos/ai-openshell/desktop/pulls/*/reviews"
+  abort "App cannot submit COMMENT reviews to desktop" unless writes.any? { |rule| rule.fetch("path") == desktop }
   abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
 ' "$profile"
 rm -rf "$approval_dir"

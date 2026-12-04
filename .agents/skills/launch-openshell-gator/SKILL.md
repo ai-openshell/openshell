@@ -65,8 +65,10 @@ Use `gh api user` as the health check. It works with provider-scoped tokens and 
 
 ```bash
 gh api user --jq '.login'
-gh api repos/ai-openshell/openshell --jq '{full_name,default_branch}'
+gh api repos/<repo> --jq '{full_name,default_branch}'
 ```
+
+`<repo>` is `ai-openshell/openshell` unless the operator names another repository registered in `.agents/agents/gator/repos.json`. Set `repo` to it before the launch commands below; each gator targets one repository.
 
 If this fails, refresh host `gh` auth before launching. Do not rely on `gh auth status` alone inside provider-backed sandboxes.
 
@@ -234,7 +236,7 @@ sandbox_name="gtr-pr-${pr_number}-watch"
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
-  "Review and monitor PR #${pr_number} in ai-openshell/openshell through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow."
+  "Review and monitor PR #${pr_number} in ${repo:-ai-openshell/openshell} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow."
 ```
 
 Native GitHub Actions approval replaces `/ok to test`; a test label selects the
@@ -289,7 +291,7 @@ new `--github-provider NAME`.
 This keeps the old provider serving while the replacement mints its first
 token. After the new launch succeeds, use the new provider name on subsequent
 launches. `--reset-refresh` does not reset the App provider. App launches cover only
-`ai-openshell/openshell`; use the default identity for private advisory forks.
+the repositories in the App installation; use the default identity for private advisory forks.
 
 ### Review With The Team
 
