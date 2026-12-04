@@ -71,7 +71,9 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   long-running sandbox is `.command(["sleep", "infinity"])`.
   `cx.python_sandbox(suffix, policy)` builds one from
   `testkit::python_image()` with `policy`, for tests that run Python clients
-  in it. The returned
+  in it. `named(name)` overrides the generated name, and `keep()` leaves the
+  sandbox for a later test, such as a continuity `verify`, that adopts it.
+  The returned
   `Sandbox` can wait for ready or finished, stop, start, exec or
   `poll_exec` until the output matches, read its config and draft policy, set
   a setting, read `sandbox get` JSON with `get_json()`, read its policy

@@ -7,54 +7,36 @@
 //! again, so that sandbox's processes start after `seed`, with the same SSH
 //! host key. It leaves the stopped sandbox stopped.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use testkit::sdk::SandboxPhase;
-use testkit::{Context, Poll, ResultExt as _};
+use testkit::sdk::{SandboxPhase, SandboxRef};
+use testkit::{Context, ResultExt as _};
 
 use crate::probe::Probe;
-use crate::scenario::{create_and_run, name};
+use crate::scenario::{name, sandbox};
 
 /// The time `seed` ran, in seconds since the epoch on the sandbox's clock,
 /// and the sandbox's SSH host key fingerprint, one per line.
 const MARKER: &str = "/sandbox/.continuity-intent";
-const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Creates a running sandbox that records when `seed` ran and its host key,
 /// and a sandbox that is stopped.
 #[testkit::test]
 async fn seed(cx: &mut Context) -> testkit::Result {
-    let (running, stopped) = (name("run")?, name("stop")?);
-    create_and_run(cx, &stopped, "true").await?;
-    cx.cli(["sandbox", "stop", &stopped])
+    sandbox(cx, "stop")?.create_ready().await?.stop().await?;
+
+    let running = sandbox(cx, "run")?.create_ready().await?;
+    let fingerprint = host_key(&running.get().await?)?;
+    running
+        .exec([
+            "sh",
+            "-c",
+            "printf '%s\\n%s\\n' \"$(date +%s)\" \"$1\" > \"$2\" && sync",
+            "sh",
+            &fingerprint,
+            MARKER,
+        ])
         .await?
         .success()
-        .context("stop the sandbox")?;
-    testkit::poll_until(
-        &format!("sandbox {stopped} to be Stopped"),
-        STOP_TIMEOUT,
-        Duration::from_secs(2),
-        async || {
-            let phase = cx.client().get_sandbox(&stopped).await?.phase;
-            Ok(if phase == SandboxPhase::Stopped {
-                Poll::Ready(())
-            } else {
-                Poll::Pending(format!("phase {phase:?}"))
-            })
-        },
-    )
-    .await?;
-
-    create_and_run(cx, &running, "true").await?;
-    let fingerprint = host_key(cx, &running).await?;
-    let record =
-        format!("printf '%s\\n%s\\n' \"$(date +%s)\" '{fingerprint}' > '{MARKER}' && sync");
-    cx.cli([
-        "sandbox", "exec", "--name", &running, "--no-tty", "--", "sh", "-c", &record,
-    ])
-    .await?
-    .success()
-    .context("record the seed time and host key")?;
+        .context("record the seed time and host key")?;
     Ok(())
 }
 
@@ -71,7 +53,7 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         .adopt(&name("stop")?)
         .await
         .context("find the stopped sandbox")?;
-    running.wait_ready().await?;
+    let ready = running.wait_ready().await?;
 
     // The marker, the kernel's boot time, the clock tick rate, and the stat
     // line of the sandbox's first process.
@@ -89,7 +71,7 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         observed.started,
         observed.seeded
     );
-    let fingerprint = host_key(cx, running.name()).await?;
+    let fingerprint = host_key(&ready)?;
     testkit::ensure!(
         fingerprint == observed.fingerprint,
         "sandbox {}'s host key changed from {} to {fingerprint}",
@@ -98,38 +80,23 @@ async fn verify(cx: &mut Context) -> testkit::Result {
     );
 
     // The running sandbox is ready, so the gateway has reconciled both.
-    let phase = stopped.get().await?.phase;
-    testkit::ensure!(
-        phase == SandboxPhase::Stopped,
-        "sandbox {} was stopped before the disruption and is {phase:?} after it",
-        stopped.name()
-    );
+    stopped
+        .expect_listed(SandboxPhase::Stopped)
+        .await
+        .context("the sandbox stopped before the disruption")?;
 
     if cx.compute_driver().await? == "vm" {
-        let state = vm_support::StateDir::from_env()?;
-        let expiry = vm_support::token_expiry(&state.sandbox_token(running.name())?)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| testkit::Error::msg(format!("read the clock: {err}")))?
-            .as_secs();
-        // A token without a lifetime has exp 0.
-        testkit::ensure!(
-            expiry == 0 || expiry > now,
-            "the VM driver relaunched sandbox {} with a token that expired at {expiry}; now is {now}",
-            running.name()
-        );
+        vm_support::ensure_token_live(&vm_support::StateDir::from_env()?, running.name())?;
     }
     Ok(())
 }
 
-/// The sandbox's SSH host key fingerprint.
-async fn host_key(cx: &Context, sandbox: &str) -> testkit::Result<String> {
-    cx.client()
-        .get_sandbox(sandbox)
-        .await
-        .context(format!("get sandbox {sandbox}"))?
-        .host_key_fingerprint
-        .ok_or_else(|| {
-            testkit::Error::msg(format!("sandbox {sandbox} has no host key fingerprint"))
-        })
+/// A sandbox's SSH host key fingerprint.
+fn host_key(sandbox: &SandboxRef) -> testkit::Result<String> {
+    sandbox.host_key_fingerprint.clone().ok_or_else(|| {
+        testkit::Error::msg(format!(
+            "sandbox {} has no host key fingerprint",
+            sandbox.name
+        ))
+    })
 }

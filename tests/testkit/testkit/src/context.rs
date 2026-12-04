@@ -205,6 +205,7 @@ impl Context {
                 name: Some(self.sandbox_name(suffix)),
                 ..SandboxSpec::default()
             },
+            keep: false,
         }
     }
 
@@ -465,9 +466,31 @@ pub struct SandboxBuilder {
     driver_config: Option<serde_json::Value>,
     log_level: Option<String>,
     spec: SandboxSpec,
+    keep: bool,
 }
 
 impl SandboxBuilder {
+    /// Name the sandbox `name` instead of `cx.name(suffix)`, for a sandbox a
+    /// later test finds by name.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than [`MAX_SANDBOX_NAME_LEN`].
+    #[track_caller]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        check_sandbox_name(&name);
+        self.spec.name = Some(name);
+        self
+    }
+
+    /// Leave the sandbox for a later test: cleanup doesn't delete it. That
+    /// test should [`Context::adopt`] it, so its cleanup deletes it.
+    pub fn keep(mut self) -> Self {
+        self.keep = true;
+        self
+    }
+
     /// The sandbox's main command. Empty selects the gateway's default.
     pub fn command<I, S>(mut self, command: I) -> Self
     where
@@ -541,12 +564,14 @@ impl SandboxBuilder {
         Ok(sandbox)
     }
 
-    /// Create the sandbox. It is tracked for cleanup before the request is
-    /// sent, so a create that fails after the gateway accepted it is still
-    /// cleaned up.
+    /// Create the sandbox. Unless it is [kept](Self::keep), it is tracked for
+    /// cleanup before the request is sent, so a create that fails after the
+    /// gateway accepted it is still cleaned up.
     pub async fn create(self) -> Result<Sandbox> {
         let name = self.spec.name.clone().unwrap_or_default();
-        self.handles.track(&name);
+        if !self.keep {
+            self.handles.track(&name);
+        }
         let id = if self.policy.is_none()
             && self.driver_config.is_none()
             && self.log_level.is_none()

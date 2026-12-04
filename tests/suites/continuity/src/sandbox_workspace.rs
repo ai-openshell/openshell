@@ -5,7 +5,7 @@
 
 use testkit::{Context, ResultExt as _};
 
-use crate::scenario::{create_and_run, id, name};
+use crate::scenario::{id, name, sandbox};
 
 const MARKER: &str = "/sandbox/.continuity-marker";
 
@@ -13,9 +13,21 @@ const MARKER: &str = "/sandbox/.continuity-marker";
 /// file in its workspace.
 #[testkit::test]
 async fn seed(cx: &mut Context) -> testkit::Result {
-    let (sandbox, id) = (name("ws")?, id()?);
-    let write = format!("printf '%s\\n' '{id}' > '{MARKER}' && sync");
-    create_and_run(cx, &sandbox, &write).await
+    sandbox(cx, "ws")?
+        .create_ready()
+        .await?
+        .exec([
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$1\" > \"$2\" && sync",
+            "sh",
+            &id()?,
+            MARKER,
+        ])
+        .await?
+        .success()
+        .context("write the marker")?;
+    Ok(())
 }
 
 /// The sandbox is still listed and ready, its file is intact, and a sandbox

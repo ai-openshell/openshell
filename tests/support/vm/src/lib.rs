@@ -9,6 +9,7 @@
 //! the test; it never skips it.
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use openshell_core::proto::compute::v1::DriverSandbox;
@@ -71,6 +72,27 @@ impl StateDir {
     }
 }
 
+/// Fail unless the driver launches sandbox `name` with a token that hasn't
+/// expired.
+pub fn ensure_token_live(state: &StateDir, name: &str) -> Result {
+    let expiry = token_expiry(&state.sandbox_token(name)?)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| Error::msg(format!("read the clock: {err}")))?
+        .as_secs();
+    testkit::ensure!(
+        live(expiry, now),
+        "the VM driver launches sandbox {name} with a token that expired at {expiry}; now is {now}"
+    );
+    Ok(())
+}
+
+/// Whether a token with `exp` claim `expiry` is live at `now`. A token
+/// without a lifetime has 0.
+fn live(expiry: u64, now: u64) -> bool {
+    expiry == 0 || expiry > now
+}
+
 /// The `exp` claim of JWT `token`, unverified. A token without a lifetime has
 /// 0.
 pub fn token_expiry(token: &str) -> Result<u64> {
@@ -98,5 +120,12 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":42}"#);
         assert_eq!(token_expiry(&format!("h.{payload}.s")).unwrap(), 42);
         assert!(token_expiry("no-payload").is_err());
+    }
+
+    #[test]
+    fn a_token_is_live_until_it_expires() {
+        assert!(live(0, 100));
+        assert!(live(101, 100));
+        assert!(!live(100, 100));
     }
 }
