@@ -438,10 +438,40 @@ pub(super) async fn validated_routes(
 const CLEANUP_PAGE_SIZE: u16 = 128;
 const CLEANUP_RECORD_TIMEOUT: Duration = Duration::from_secs(1);
 
+async fn retain_installation(
+    state: &ServerState,
+    installation: &Installation,
+) -> Result<bool, Status> {
+    if !installation.routes.is_empty()
+        && state
+            .store
+            .get_message::<Sandbox>(&installation.sandbox_id)
+            .await
+            .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
+            .and_then(|sandbox| sandbox.status)
+            .is_some_and(|status| {
+                matches!(
+                    openshell_core::proto::SandboxPhase::try_from(status.phase).ok(),
+                    Some(
+                        openshell_core::proto::SandboxPhase::Stopping
+                            | openshell_core::proto::SandboxPhase::Suspending
+                            | openshell_core::proto::SandboxPhase::Deleting
+                    )
+                )
+            })
+    {
+        // Failed lifecycle operations can restore the same attachment without
+        // changing its acknowledged report. Suppress publication, but retain
+        // the evidence until the transition commits or rolls back.
+        return Ok(true);
+    }
+    is_current(state, installation).await
+}
+
 async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(), Status> {
     let installation: Installation = serde_json::from_slice(&record.payload)
         .map_err(|_| Status::internal("invalid stored service installation"))?;
-    if is_current(state, &installation).await? {
+    if retain_installation(state, &installation).await? {
         return Ok(());
     }
 
@@ -465,7 +495,7 @@ async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(),
     };
     if current.resource_version != record.resource_version
         || current.payload != record.payload
-        || is_current(state, &installation).await?
+        || retain_installation(state, &installation).await?
     {
         return Ok(());
     }
@@ -619,6 +649,65 @@ mod tests {
     async fn cleanup_preserves_installation_recreated_after_an_older_scan() {
         let (state, owner, report) = installed_fixture().await;
         assert_stale_cleanup_preserves_recreated_installation(&state, &state, &owner, report).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_retains_reversible_lifecycle_transitions_until_they_commit() {
+        use openshell_core::proto::SandboxPhase;
+
+        for (transition, terminal) in [
+            (SandboxPhase::Stopping, Some(SandboxPhase::Stopped)),
+            (SandboxPhase::Suspending, Some(SandboxPhase::Suspended)),
+            (SandboxPhase::Deleting, None),
+        ] {
+            let (state, owner, report) = installed_fixture().await;
+            let mut sandbox = state
+                .store
+                .get_message::<Sandbox>("sandbox")
+                .await
+                .unwrap()
+                .unwrap();
+            sandbox.status.get_or_insert_with(Default::default).phase = SandboxPhase::Ready.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            accept(&state, &owner, &report).await.unwrap();
+            let id = "service-installation:sandbox";
+            let record = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+            let installation: Installation = serde_json::from_slice(&record.payload).unwrap();
+
+            sandbox.status.as_mut().unwrap().phase = transition.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            assert!(!is_current(&state, &installation).await.unwrap());
+            cleanup_record(&state, record.clone()).await.unwrap();
+            assert_eq!(
+                state
+                    .store
+                    .get(OBJECT_TYPE, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .payload,
+                record.payload
+            );
+
+            // Rollback must recover publication without another supervisor report.
+            sandbox.status.as_mut().unwrap().phase = SandboxPhase::Ready.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            assert_eq!(
+                current_routes(&state, &installation)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                report.routes
+            );
+            if let Some(terminal) = terminal {
+                sandbox.status.as_mut().unwrap().phase = terminal.into();
+                state.store.put_message(&sandbox).await.unwrap();
+            } else {
+                state.store.delete("sandbox", "sandbox").await.unwrap();
+            }
+            cleanup_record(&state, record).await.unwrap();
+            assert!(state.store.get(OBJECT_TYPE, id).await.unwrap().is_none());
+        }
     }
 
     async fn assert_stale_cleanup_preserves_recreated_installation(
