@@ -9,8 +9,7 @@
 //!
 //! Ported from `e2e/rust/tests/additional_ca.rs`.
 
-use container_engine_support::{Engine, flag_values};
-use serde_json::Value;
+use container_engine_support::{Engine, flag_values, one_read_only_at};
 use testkit::Context;
 
 fn main() -> std::process::ExitCode {
@@ -37,56 +36,36 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
         .command(["sleep", "infinity"])
         .create_ready()
         .await?;
-    let supervisor = engine
-        .container_for_role(sandbox.name(), "supervisor")
-        .await?;
+    let supervisor = engine.supervisor(sandbox.name()).await?;
 
-    let mounts = engine.inspect_json(&supervisor, "{{json .Mounts}}").await?;
-    let mounts = mounts.as_array().cloned().unwrap_or_default();
-    let additional: Vec<&Value> = mounts
-        .iter()
-        .filter(|mount| mount["Destination"] == ADDITIONAL_CA_PATH)
-        .collect();
-    testkit::ensure!(
-        matches!(additional.as_slice(), [mount] if mount["RW"] == false),
-        "the supervisor should have one read-only mount at {ADDITIONAL_CA_PATH}: {mounts:#?}"
-    );
-
+    let mounts = engine.mounts(&supervisor).await?;
+    let additional = one_read_only_at(&mounts, ADDITIONAL_CA_PATH)?;
     match mounts
         .iter()
-        .find(|mount| mount["Destination"] == GATEWAY_CA_PATH)
+        .find(|mount| mount.destination == GATEWAY_CA_PATH)
     {
         Some(gateway) => testkit::ensure!(
-            gateway["Source"] != additional[0]["Source"],
+            gateway.source != additional.source,
             "the gateway's mTLS CA and the additional CA should come from different files: \
              {mounts:#?}"
         ),
         None => {
-            let secrets = engine
-                .inspect_json(&supervisor, "{{json .Config.Secrets}}")
-                .await?;
-            let has_secret = secrets.as_array().is_some_and(|secrets| {
-                secrets.iter().any(|secret| {
-                    secret["Name"]
-                        .as_str()
-                        .is_some_and(|name| name.starts_with(GATEWAY_CA_SECRET_PREFIX))
-                })
-            });
+            let secrets = engine.secret_names(&supervisor).await?;
             testkit::ensure!(
-                has_secret,
+                secrets
+                    .iter()
+                    .any(|name| name.starts_with(GATEWAY_CA_SECRET_PREFIX)),
                 "the supervisor should get the gateway's mTLS CA at {GATEWAY_CA_PATH} or in a \
-                 {GATEWAY_CA_SECRET_PREFIX}* secret; mounts: {mounts:#?}; secrets: {secrets}"
+                 {GATEWAY_CA_SECRET_PREFIX}* secret; mounts: {mounts:#?}; secrets: {secrets:?}"
             );
         }
     }
 
-    let command = engine
-        .inspect_json(&supervisor, "{{json .Config.Cmd}}")
-        .await?;
+    let command = engine.command(&supervisor).await?;
     testkit::ensure!(
-        flag_values(&command, "--additional-ca-bundle")? == [ADDITIONAL_CA_PATH],
+        flag_values(&command, "--additional-ca-bundle") == [ADDITIONAL_CA_PATH],
         "the supervisor command should pass --additional-ca-bundle {ADDITIONAL_CA_PATH} once: \
-         {command}"
+         {command:?}"
     );
     Ok(())
 }

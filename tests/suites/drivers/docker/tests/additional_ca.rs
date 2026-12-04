@@ -9,8 +9,8 @@
 //!
 //! Ported from `e2e/rust/tests/additional_ca.rs`.
 
-use container_engine_support::{Engine, flag_values};
-use testkit::Context;
+use container_engine_support::{Engine, flag_values, one_read_only_at};
+use testkit::{Context, ResultExt as _};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -34,47 +34,25 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
         .command(["sleep", "infinity"])
         .create_ready()
         .await?;
-    let supervisor = engine
-        .container_for_role(sandbox.name(), "supervisor")
-        .await?;
+    let supervisor = engine.supervisor(sandbox.name()).await?;
 
-    let mounts = engine.inspect_json(&supervisor, "{{json .Mounts}}").await?;
-    let mounts = mounts.as_array().cloned().unwrap_or_default();
-    // Exactly one mount at the path, and it is read-only.
-    let one_read_only_at = |path: &str| {
-        let at: Vec<_> = mounts
-            .iter()
-            .filter(|mount| mount["Destination"] == path)
-            .collect();
-        matches!(at.as_slice(), [mount] if mount["RW"] == false)
-    };
-    testkit::ensure!(
-        one_read_only_at(ADDITIONAL_CA_PATH),
-        "the supervisor should have one read-only mount at {ADDITIONAL_CA_PATH}: {mounts:#?}"
-    );
-    testkit::ensure!(
-        one_read_only_at(SUPERVISOR_STATE_PATH),
-        "the supervisor should have its state volume read-only at {SUPERVISOR_STATE_PATH}: \
-         {mounts:#?}"
-    );
+    let mounts = engine.mounts(&supervisor).await?;
+    one_read_only_at(&mounts, ADDITIONAL_CA_PATH)?;
+    one_read_only_at(&mounts, SUPERVISOR_STATE_PATH)
+        .context("the supervisor's state volume, which holds the gateway's mTLS CA")?;
 
-    let env = engine
-        .inspect_json(&supervisor, "{{json .Config.Env}}")
-        .await?;
+    let env = engine.env(&supervisor).await?;
     testkit::ensure!(
-        env.as_array()
-            .is_some_and(|env| env.iter().any(|var| var == GATEWAY_CA_ENV)),
+        env.iter().any(|var| var == GATEWAY_CA_ENV),
         "the supervisor should read the gateway's mTLS CA from its state volume ({GATEWAY_CA_ENV}): \
-         {env}"
+         {env:?}"
     );
 
-    let command = engine
-        .inspect_json(&supervisor, "{{json .Config.Cmd}}")
-        .await?;
+    let command = engine.command(&supervisor).await?;
     testkit::ensure!(
-        flag_values(&command, "--additional-ca-bundle")? == [ADDITIONAL_CA_PATH],
+        flag_values(&command, "--additional-ca-bundle") == [ADDITIONAL_CA_PATH],
         "the supervisor command should pass --additional-ca-bundle {ADDITIONAL_CA_PATH} once: \
-         {command}"
+         {command:?}"
     );
     Ok(())
 }
