@@ -15,5 +15,6 @@ publish = false
 [dependencies]
 openshell-testkit = { path = "../../testkit/testkit" }
 tokio = { version = "1", features = ["time"] }
+vm-support = { path = "../../support/vm" }
 
 [workspace]
