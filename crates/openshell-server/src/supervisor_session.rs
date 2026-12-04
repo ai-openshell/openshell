@@ -1537,7 +1537,15 @@ pub(crate) async fn forward_sandbox_events_to_peer(
         .peer_publish_sandbox_events(request)
         .await
         .map(drop)
-        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+        .inspect_err(|status| {
+            // The peer answered, so its channel is healthy.
+            if !matches!(
+                status.code(),
+                tonic::Code::ResourceExhausted | tonic::Code::OutOfRange
+            ) {
+                state.peer_routes.evict_channel(endpoint);
+            }
+        })
 }
 
 pub(crate) async fn forward_sandbox_logs_to_peer(

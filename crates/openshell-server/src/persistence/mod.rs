@@ -971,6 +971,28 @@ impl Store {
         store_dispatch_traced!(self.existing_ids(object_type, ids))
     }
 
+    /// Fetch the objects among `ids` that exist for an object type, using
+    /// bounded primary-key lookups.
+    #[tracing::instrument(
+        name = "store",
+        level = "debug",
+        skip_all,
+        fields(
+            otel.name = "store.get_many",
+            otel.status_code = tracing::field::Empty,
+            object_type = %object_type,
+            object_count = ids.len(),
+            batch_count = ids.len().div_ceil(EXISTING_IDS_BATCH_SIZE),
+        )
+    )]
+    pub async fn get_many(
+        &self,
+        object_type: &str,
+        ids: &[String],
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch_traced!(self.get_many(object_type, ids))
+    }
+
     /// Count objects of a given type within a workspace.
     #[tracing::instrument(
         name = "store",

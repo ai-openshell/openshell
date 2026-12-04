@@ -43,6 +43,8 @@ pub const MUTATION_LOCK_TIMEOUTS_TOTAL: &str = "openshell_server_mutation_lock_t
 pub const MUTATION_LOCK_ERRORS_TOTAL: &str = "openshell_server_mutation_lock_errors_total";
 pub const PROVISIONING_DEADLINE_SKIPS_TOTAL: &str =
     "openshell_server_provisioning_deadline_skips_total";
+pub const SANDBOX_LOG_EVENTS_DROPPED_TOTAL: &str =
+    "openshell_server_sandbox_log_events_dropped_total";
 // Histograms (explicit buckets, see BUCKETED_HISTOGRAMS)
 pub const RELAY_CLAIM_DURATION_SECONDS: &str = "openshell_server_relay_claim_duration_seconds";
 pub const PEER_REQUEST_DURATION_SECONDS: &str = "openshell_server_peer_request_duration_seconds";
@@ -129,6 +131,24 @@ impl RelayRejection {
         match self {
             Self::ReplicaCapacity => "replica_capacity",
             Self::SandboxCapacity => "sandbox_capacity",
+        }
+    }
+}
+
+/// Why a sandbox log line or platform event bound for its log home was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogEventDrop {
+    QueueFull,
+    ForwardFailed,
+}
+
+impl LogEventDrop {
+    pub const ALL: [Self; 2] = [Self::QueueFull, Self::ForwardFailed];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::ForwardFailed => "forward_failed",
         }
     }
 }
@@ -346,6 +366,11 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         Unit::Count,
         "Times the provisioning deadline scan skipped a sandbox because its local mutation locks were busy."
     );
+    describe_counter!(
+        SANDBOX_LOG_EVENTS_DROPPED_TOTAL,
+        Unit::Count,
+        "Sandbox log lines and platform events this replica dropped instead of buffering them on the sandbox's log home replica."
+    );
     describe_histogram!(
         RELAY_CLAIM_DURATION_SECONDS,
         Unit::Seconds,
@@ -400,6 +425,9 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(0);
     }
     counter!(RELAY_EXPIRED_TOTAL).increment(0);
+    for reason in LogEventDrop::ALL {
+        counter!(SANDBOX_LOG_EVENTS_DROPPED_TOTAL, LABEL_REASON => reason.label()).increment(0);
+    }
     for scope in LockScope::ALL {
         counter!(MUTATION_LOCK_TIMEOUTS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
         counter!(MUTATION_LOCK_ERRORS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
@@ -492,6 +520,13 @@ pub fn record_relay_rejected(reason: RelayRejection) {
 pub fn record_relay_expired(count: usize) {
     if count > 0 {
         counter!(RELAY_EXPIRED_TOTAL).increment(count as u64);
+    }
+}
+
+pub fn record_log_events_dropped(reason: LogEventDrop, count: usize) {
+    if count > 0 {
+        counter!(SANDBOX_LOG_EVENTS_DROPPED_TOTAL, LABEL_REASON => reason.label())
+            .increment(count as u64);
     }
 }
 

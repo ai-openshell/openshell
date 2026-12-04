@@ -43,7 +43,12 @@ fn route(
         return Some(event);
     };
     // Tracing callers cannot wait, so a full queue drops the event.
-    let _ = router.try_send((sandbox_id.to_string(), event));
+    if router.try_send((sandbox_id.to_string(), event)).is_err() {
+        crate::gateway_metrics::record_log_events_dropped(
+            crate::gateway_metrics::LogEventDrop::QueueFull,
+            1,
+        );
+    }
     None
 }
 
