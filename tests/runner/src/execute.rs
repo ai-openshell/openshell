@@ -34,8 +34,7 @@ const READY_TIMEOUT_SECS: u64 = 300;
 /// How long the test run may take in total. Individual tests are bounded by
 /// the nextest profile's slow-timeout; this catches a run that stops making
 /// progress some other way.
-const RUN_TIMEOUT: Duration = Duration::from_mins(RUN_TIMEOUT_MINUTES);
-pub const RUN_TIMEOUT_MINUTES: u64 = 45;
+pub const RUN_TIMEOUT: Duration = Duration::from_mins(45);
 /// Slack beyond the readiness check's own timeout for SSH and process start.
 const READY_SLACK: Duration = Duration::from_mins(1);
 /// nextest's exit code when a test failed, as opposed to nextest itself

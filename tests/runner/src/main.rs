@@ -88,16 +88,16 @@ struct RunArgs {
     /// Maximum number of tests nextest runs at once [default: 1].
     #[arg(long, value_name = "N")]
     test_threads: Option<NonZeroUsize>,
-    /// Terminate each test after this many minutes instead of two. It applies
-    /// to every test in the run, so put slow tests in rows of their own. It
-    /// must be shorter than the whole run's limit.
+    /// Terminate each test after this many seconds instead of two minutes. It
+    /// applies to every test in the run, so put slow tests in rows of their
+    /// own. It must be shorter than the whole run's limit.
     #[arg(
         long,
-        value_name = "MINUTES",
+        value_name = "SECS",
         conflicts_with = "program",
-        value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT_MINUTES)
+        value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT.as_secs())
     )]
-    test_timeout_minutes: Option<u64>,
+    test_timeout: Option<u64>,
     /// The gateway name the installer registers with the CLI. The packaged
     /// installers register `openshell`.
     #[arg(long, default_value = "openshell")]
@@ -185,8 +185,8 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         .await
         .context("build task panicked")??
     };
-    if let Some(minutes) = args.test_timeout_minutes.and_then(NonZeroU64::new) {
-        bundle.set_test_timeout(minutes)?;
+    if let Some(secs) = args.test_timeout.and_then(NonZeroU64::new) {
+        bundle.set_test_timeout(secs)?;
     }
 
     let tmachine = load_tmachine(&root)?;
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_timeout_is_minutes_below_the_run_limit_for_nextest_bundles() {
+    fn test_timeout_is_seconds_below_the_run_limit_for_nextest_bundles() {
         let args = [
             "runner",
             "run",
@@ -309,17 +309,18 @@ mod tests {
             "k3s-ha",
             "--family",
             "drivers/kubernetes",
-            "--test-timeout-minutes",
+            "--test-timeout",
         ];
         let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra));
-        let Command::Run(run) = parse(&["20", "--bundle", "b"]).unwrap().command else {
+        let Command::Run(run) = parse(&["1200", "--bundle", "b"]).unwrap().command else {
             panic!("not run")
         };
-        assert_eq!(run.test_timeout_minutes, Some(20));
-        for bad in ["0", "45", "1.5", "20m"] {
+        assert_eq!(run.test_timeout, Some(1200));
+        assert!(parse(&["2699"]).is_ok());
+        for bad in ["0", "2700", "1.5", "20m"] {
             assert!(parse(&[bad]).is_err(), "{bad}");
         }
-        assert!(parse(&["20", "--program", "p"]).is_err());
+        assert!(parse(&["1200", "--program", "p"]).is_err());
     }
 
     #[test]

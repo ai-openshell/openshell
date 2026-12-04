@@ -37,17 +37,16 @@ pub const READY_BINARY: &str = "testkit-ready";
 /// instead of holding the lane until the job times out.
 const SLOW_PERIOD_SECS: u64 = 30;
 const SLOW_TERMINATE_AFTER: u64 = 4;
-/// The slow period when a row sets its own per-test timeout in minutes.
-const MINUTE_SECS: u64 = 60;
 /// How long a terminated test has between SIGTERM and SIGKILL.
 const GRACE_PERIOD_SECS: u64 = 10;
 
 /// The nextest configuration written into a nextest bundle. Each test is
-/// terminated after `timeout_minutes`, or after two minutes without one.
-fn nextest_config(timeout_minutes: Option<NonZeroU64>) -> String {
-    let (period, terminate_after) = timeout_minutes
-        .map_or((SLOW_PERIOD_SECS, SLOW_TERMINATE_AFTER), |minutes| {
-            (MINUTE_SECS, minutes.get())
+/// terminated after `timeout_secs`, as in a program bundle, or after two
+/// minutes without one.
+fn nextest_config(timeout_secs: Option<NonZeroU64>) -> String {
+    let (period, terminate_after) = timeout_secs
+        .map_or((SLOW_PERIOD_SECS, SLOW_TERMINATE_AFTER), |secs| {
+            (secs.get(), 1)
         });
     format!(
         r#"# Written by the OpenShell test runner.
@@ -100,15 +99,15 @@ impl Bundle {
         self.1
     }
 
-    /// Terminate each test of a nextest bundle after `minutes` instead of
-    /// two minutes. The bundle is the runner's own copy, so this changes only
-    /// this run.
-    pub fn set_test_timeout(&self, minutes: NonZeroU64) -> Result<()> {
+    /// Terminate each test of a nextest bundle after `secs` seconds instead
+    /// of two minutes. The bundle is the runner's own copy, so this changes
+    /// only this run.
+    pub fn set_test_timeout(&self, secs: NonZeroU64) -> Result<()> {
         ensure!(
             self.1 == Kind::Nextest,
             "a per-test timeout applies to nextest bundles, not to a prebuilt program"
         );
-        std::fs::write(self.path().join(CONFIG), nextest_config(Some(minutes)))
+        std::fs::write(self.path().join(CONFIG), nextest_config(Some(secs)))
             .context("write the bundle's nextest config")
     }
 }
@@ -392,11 +391,11 @@ mod tests {
         write_bundle(dir.path(), "features", &[]);
         let bundle = prebuilt(dir.path(), "features", &[]).unwrap();
         bundle
-            .set_test_timeout(NonZeroU64::new(20).unwrap())
+            .set_test_timeout(NonZeroU64::new(1200).unwrap())
             .unwrap();
         let config = std::fs::read_to_string(bundle.path().join(CONFIG)).unwrap();
         assert!(config.contains(
-            r#"slow-timeout = { period = "60s", terminate-after = 20, grace-period = "10s" }"#
+            r#"slow-timeout = { period = "1200s", terminate-after = 1, grace-period = "10s" }"#
         ));
         assert!(config.contains(&format!("[profile.{PROFILE}.junit]\n")));
         // The prebuilt bundle itself is unchanged.

@@ -331,9 +331,9 @@ the runner builds the suite or uses `--bundle` or `--program`. The default
 is one. CI rows can opt in with `test_threads`.
 
 The runner terminates a test after two minutes, or after 15 minutes for
-`--program`. `--test-timeout-minutes N` raises the limit to N minutes (below
-the run's 45-minute limit) for a built or `--bundle` run, and CI rows set it
-with `test_timeout_minutes`. The limit applies to every test in the row, so a
+`--program`. `--test-timeout <secs>` sets the limit (below the run's 45-minute
+limit) for a built or `--bundle` run, and CI rows set it with
+`test_timeout_secs`. The limit applies to every test in the row, so a
 row runs at its slowest test's limit: put slow tests in rows of their own.
 Keep it above the test's own step timeouts, so those report first.
 
