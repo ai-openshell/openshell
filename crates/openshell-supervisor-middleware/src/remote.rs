@@ -629,6 +629,11 @@ mod tests {
             unknown += caller_unknown;
         }
         assert!(answered > 0);
+        // Only calls caught at a close can end this way, a few per run.
+        assert!(
+            unknown * 20 < answered,
+            "{unknown} calls had an unknown outcome against {answered} answered"
+        );
         assert_eq!(
             answered,
             handled.load(Ordering::SeqCst),
