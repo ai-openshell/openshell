@@ -182,29 +182,31 @@ template: `supervisor.yaml` (Deployment), `supervisor-service.yaml`,
 `supervisor-networkpolicy.yaml`, `supervisor-token-secret.yaml`,
 `supervisor-pdb.yaml`, and `supervisor-hpa.yaml`.
 `ci/values-supervisor-ha.yaml` selects two replicas and a 60-second recovery
-timeout. The topology needs gateway TLS: the e2e harness keeps it on with
-`ci/values-tls-port-forward.yaml` and `OPENSHELL_E2E_KUBE_TLS=1`, which reaches
-the gateway over mTLS through its port-forward. `mise run
-e2e:kubernetes:shared-supervisor-ha` sets both, creates a task-scoped k3d
-cluster, kills the supervisor Pod that owns a sandbox, and checks that the
-sandbox keeps its Pod, generation, main process, and in-memory state.
+timeout. The topology needs gateway TLS. The destructive
+`kubernetes-shared-supervisor` suite kills the supervisor Pod that owns a
+sandbox and checks that the sandbox keeps its Pod, generation, main process,
+and in-memory state:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha \
+  --family destructive --package kubernetes-shared-supervisor
+```
 
 The rendered gateway configuration and supervisor Pod template do not
 depend on `supervisor.replicas`; `deploy/helm/test-supervisor-pool-scaling.sh`
 (part of `mise run helm:test`) renders a pool at 1, 2, and 3 replicas and
-fails if anything but the replica count differs. `mise run
-e2e:kubernetes:shared-supervisor-scaling` installs a one-member pool
-(`ci/values-supervisor-ha-scaling.yaml`), then the test runs `helm upgrade
+fails if anything but the replica count differs. The destructive
+`kubernetes-shared-supervisor-scaling` suite (installer
+`k3s-shared-supervisor-scaling`) starts from a one-member pool
+(`ci/values-supervisor-ha-scaling.yaml`), then runs `helm upgrade
 --reuse-values --set supervisor.replicas=2` and back to 1 against the chart
-the harness installed (`OPENSHELL_E2E_KUBE_CHART`), probing exec and
+the installer used (`OPENSHELL_TEST_KUBE_CHART`), probing exec and
 policy-mediated networking throughout. It checks that scaling up moves
 nothing, that the member removed by scaling down hands its sandboxes to the
 other (`cause=leaving`), that no workload, gateway Pod, or remaining member
 restarts, and that a new sandbox runs after each step. It upgrades its
-release, so it runs on a release of its own; the two pool tests also share a
-nextest test group that never runs them at once. Against an existing cluster
-whose kubeconfig the shell environment may override, set
-`OPENSHELL_E2E_KUBECONFIG` (passed as `--kubeconfig` to kubectl and helm).
+release, so it runs on a release of its own.
 
 On k3d, deploy the pool with the Skaffold profile, which layers the overlay and
 turns gateway TLS back on over `ci/values-skaffold.yaml`:
@@ -540,15 +542,11 @@ The kube e2e wrapper creates only one port-forward, to `svc/openshell`; it no
 longer forwards the unauthenticated health listener or runs a `/readyz` e2e
 target. `/readyz` remains covered by server unit/integration tests.
 
-Use `mise run e2e:kubernetes:ha-rebalancing` for full-suite HA coverage. The
-task creates an external PostgreSQL fixture, installs Envoy Gateway, applies
-`deploy/kube/manifests/envoy-gateway-openshell.yaml`, enables the chart
-`GRPCRoute`, and runs the full Kubernetes e2e suite, including
-`kubernetes_ha_rebalancing`. That coverage validates sandbox create/watch and
-exec through the Envoy proxy while gateway replicas scale up, scale down, and
-rotate. It also keeps a long-running sandbox alive and runs upload/download
-operations while gateway pods roll, so file sync exercises the same relay retry
-path as interactive sessions.
+The destructive `kubernetes-ha` suite (installer `k3s-ha`) covers gateway
+high availability. It validates sandbox create/watch and exec while gateway
+replicas scale up, scale down, and rotate. It also keeps a long-running sandbox
+alive and runs upload/download operations while gateway pods roll, so file sync
+exercises the same relay retry path as interactive sessions.
 
 If you reuse an existing Skaffold cluster for the full kube suite, make sure the
 chart has `server.hostGatewayIP` set so sandbox pods can resolve
