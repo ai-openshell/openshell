@@ -78,7 +78,6 @@ pub use yaml_file::YamlFile;
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::program::libtest_issue as unsupported_issue;
     pub use crate::registry::TESTS;
     pub use linkme;
     pub use tokio;

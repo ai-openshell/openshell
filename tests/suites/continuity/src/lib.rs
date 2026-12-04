@@ -15,6 +15,7 @@
 //! through the CLI, which testkit doesn't track, and `verify` adopts them so
 //! its own cleanup removes them.
 
+pub mod probe;
 mod sandbox_intent;
 mod sandbox_workspace;
 mod scenario;

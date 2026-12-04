@@ -338,11 +338,9 @@ name for features and drivers, with `_` for `-`), then `::` and the name listed
 by nextest. Features and drivers integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.
 
-`cargo test` and nextest treat unsupported tests as ignored, except in the
-continuity crate, which libtest runs: there an unsupported test passes without
-running and prints its issue. Testkit's `list` marks them
-`[unsupported: <issue>]`, and its `run` prints the entries and includes them in
-its summary and JUnit report.
+`cargo test` and nextest treat unsupported tests as ignored. Testkit's `list`
+marks them `[unsupported: <issue>]`, and its `run` prints the entries and
+includes them in its summary and JUnit report.
 
 A program applies only the entries for crates it links, so one value can serve
 several programs. Branch Checks rejects unknown crates. A bad entry for a

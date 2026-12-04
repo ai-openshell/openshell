@@ -317,7 +317,8 @@ impl Context {
 
     /// The gateway's compute driver, such as `docker` or `kubernetes`, for
     /// tests whose setup depends on it. Fails unless gateway info reports
-    /// exactly one driver, under the same configured and driver name.
+    /// exactly one driver, under the same configured and driver name (the VM
+    /// driver reports `openshell-driver-vm`).
     pub async fn compute_driver(&self) -> Result<String> {
         single_compute_driver(&self.gateway_info().await?)
     }
@@ -359,13 +360,19 @@ fn single_compute_driver(info: &proto::GetGatewayInfoResponse) -> Result<String>
         })
         .collect();
     match drivers.as_slice() {
-        [(configured, reported)] if configured == reported && !configured.is_empty() => {
+        [(configured, reported)] if !configured.is_empty() && agree(configured, reported) => {
             Ok((*configured).to_string())
         }
         _ => Err(Error::msg(format!(
             "the gateway reports compute drivers (name, driver name) {drivers:?}; expected exactly one"
         ))),
     }
+}
+
+/// Whether a driver configured as `configured` may report itself as
+/// `reported`. The VM driver reports its binary name.
+fn agree(configured: &str, reported: &str) -> bool {
+    configured == reported || (configured, reported) == ("vm", "openshell-driver-vm")
 }
 
 /// Register the cleanup hook that deletes sandbox `name`, unless it is
@@ -1243,9 +1250,15 @@ mod tests {
             single_compute_driver(&gateway_info(&[("docker", "docker")])).expect("one driver"),
             "docker"
         );
+        assert_eq!(
+            single_compute_driver(&gateway_info(&[("vm", "openshell-driver-vm")]))
+                .expect("the VM driver"),
+            "vm"
+        );
         for drivers in [
             &[][..],
             &[("docker", "podman")][..],
+            &[("docker", "openshell-driver-vm")][..],
             &[("", "")][..],
             &[("docker", "docker"), ("podman", "podman")][..],
         ] {
