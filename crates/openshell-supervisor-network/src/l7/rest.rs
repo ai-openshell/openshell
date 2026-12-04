@@ -1586,9 +1586,8 @@ where
             if let Some(guard) = options.generation_guard {
                 guard.ensure_current()?;
             }
-            let sign = || {
-                crate::oci_signature::sign_request(&full_request, options.host, &signing_key)
-            };
+            let sign =
+                || crate::oci_signature::sign_request(&full_request, options.host, &signing_key);
             let signed = sign_staged(options, correlation, "oci", sign)?;
             upstream.write_all(&signed).await.into_diagnostic()?;
             "sign_body"
