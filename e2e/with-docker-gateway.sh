@@ -119,17 +119,11 @@ DOCKER_NETWORK_NAME=""
 DOCKER_NETWORK_CONNECTED_CONTAINER=""
 DOCKER_NETWORK_MANAGED=0
 GPU_MODE="${OPENSHELL_E2E_DOCKER_GPU:-0}"
-IMAGE_UPDATES_MODE="${OPENSHELL_E2E_DOCKER_IMAGE_UPDATES:-0}"
 SUPERVISOR_NETWORK_MODE="${OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE:-}"
 case "${SUPERVISOR_NETWORK_MODE}" in
   ""|host|bridge|auto) ;;
   *) echo "ERROR: invalid Docker supervisor network mode for e2e." >&2; exit 2 ;;
 esac
-
-if [ "${IMAGE_UPDATES_MODE}" = "1" ] && [ -n "${OPENSHELL_GATEWAY_ENDPOINT:-}" ]; then
-  echo "ERROR: Docker image-update qualification requires a new gateway owned by this wrapper." >&2
-  exit 2
-fi
 
 # Isolate CLI/SDK gateway metadata from the developer's real config.
 export XDG_CONFIG_HOME="${WORKDIR}/config"
@@ -608,9 +602,6 @@ GATEWAY_CONFIG="${STATE_DIR}/gateway.toml"
   printf '[openshell.drivers.docker]\n'
   if [ -n "${SUPERVISOR_NETWORK_MODE}" ]; then
     printf 'supervisor_network_mode = %s\n' "$(toml_string "${SUPERVISOR_NETWORK_MODE}")"
-  fi
-  if [ "${IMAGE_UPDATES_MODE}" = "1" ]; then
-    printf 'persist_workspace = true\n'
   fi
   printf 'allow_driver_config = true\n'
   printf 'sandbox_label = %s\n'        "$(toml_string "${E2E_NAMESPACE}")"

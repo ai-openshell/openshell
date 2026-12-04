@@ -510,14 +510,9 @@ this Kubernetes lane does not qualify that path. Docker requires locally cached
 images, a matching numeric target `USER UID:GID`, and no image-declared volumes.
 Do not treat a skipped Docker lane as live image-replacement coverage.
 
-The separate `docker-updates` testkit suite qualifies the full Docker path
-through an owned mTLS gateway, including SSH exec, image replacement, restart,
-credential-publication repair and deletion. Follow
-`tests/suites/features/docker-updates/README.md`; the wrapper's
-`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` configures a fresh gateway with Docker
-workspace persistence and refuses an existing endpoint. On Docker Desktop without
-host networking, select the documented bridge override rather than changing
-engine settings.
+The Docker driver's own image-update checks (container replacement, workspace volume,
+runtime descriptor and deletion) live in the `drivers/docker` suite of the desktop
+repository (`ai-openshell/desktop`).
 
 Sandbox updates do not require a gateway setting. For mixed-version deployments,
 follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
