@@ -20,18 +20,14 @@ const MARKER: &str = "openshell-runtime-reconcile";
 const MARKER_PATH: &str = "/sandbox/.openshell-runtime-reconcile";
 const BOUNDARY_ROLE: &str = "openshell.ai/boundary-role";
 
-/// The index of the stored bootstrap init container in a `Sandbox` object.
-fn bootstrap_index(object: &kube::api::DynamicObject) -> testkit::Result<usize> {
+/// The stored bootstrap init container in a `Sandbox` object.
+fn bootstrap_container(object: &mut kube::api::DynamicObject) -> testkit::Result<&mut Value> {
     object.data["spec"]["podTemplate"]["spec"]["initContainers"]
-        .as_array()
+        .as_array_mut()
         .ok_or_else(|| Error::msg("Sandbox object has no stored init containers"))?
-        .iter()
-        .position(|container| container["name"] == BOOTSTRAP_CONTAINER)
+        .iter_mut()
+        .find(|container| container["name"] == BOOTSTRAP_CONTAINER)
         .ok_or_else(|| Error::msg("Sandbox object has no stored bootstrap init container"))
-}
-
-fn bootstrap_image(object: &kube::api::DynamicObject, index: usize) -> &Value {
-    &object.data["spec"]["podTemplate"]["spec"]["initContainers"][index]["image"]
 }
 
 /// The Service named `<prefix>-<sandbox ID>` the driver keeps for a sandbox.
@@ -87,8 +83,7 @@ async fn start_refreshes_stale_bootstrap_image(cx: &mut Context) -> testkit::Res
 
     // An older gateway stored its own runtime image in the resource.
     let mut before = cluster.sandbox_object(sandbox.name()).await?;
-    let index = bootstrap_index(&before)?;
-    let original_image = bootstrap_image(&before, index).clone();
+    let original_image = bootstrap_container(&mut before)?["image"].take();
     let boundary = service(&services, &before, "os-boundary").await?;
     let supervisor = service(&services, &before, "os-supervisor").await?;
     // A legacy sandbox has no supervisor Service. Adding it on start must
@@ -98,8 +93,7 @@ async fn start_refreshes_stale_bootstrap_image(cx: &mut Context) -> testkit::Res
         .delete(&supervisor_name, &Default::default())
         .await
         .kube_context(format!("delete Service {supervisor_name}"))?;
-    before.data["spec"]["podTemplate"]["spec"]["initContainers"][index]["image"] =
-        Value::from(STALE_IMAGE);
+    bootstrap_container(&mut before)?["image"] = Value::from(STALE_IMAGE);
     cluster.replace_sandbox_object(&before).await?;
 
     sandbox.start().await?;
@@ -110,7 +104,7 @@ async fn start_refreshes_stale_bootstrap_image(cx: &mut Context) -> testkit::Res
         "the workspace marker should survive the restart:\n{}",
         marker.stdout
     );
-    let after = cluster.sandbox_object(sandbox.name()).await?;
+    let mut after = cluster.sandbox_object(sandbox.name()).await?;
     testkit::ensure!(
         after.metadata.uid == before.metadata.uid,
         "the Sandbox object was replaced: {:?} became {:?}",
@@ -139,11 +133,10 @@ async fn start_refreshes_stale_bootstrap_image(cx: &mut Context) -> testkit::Res
         "the supervisor Service selects {:?}",
         role(&recreated)
     );
-    let after_index = bootstrap_index(&after)?;
+    let restored = &bootstrap_container(&mut after)?["image"];
     testkit::ensure!(
-        *bootstrap_image(&after, after_index) == original_image,
-        "start should restore the bootstrap image {original_image}, found {}",
-        bootstrap_image(&after, after_index)
+        *restored == original_image,
+        "start should restore the bootstrap image {original_image}, found {restored}"
     );
     Ok(())
 }

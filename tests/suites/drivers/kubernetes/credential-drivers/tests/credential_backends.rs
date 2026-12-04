@@ -56,10 +56,15 @@ impl StoredCredential {
 }
 
 /// The credential driver the gateway runs, and how to read its backend.
-enum Backend {
-    KubernetesSecrets(Cluster),
+struct Backend {
+    cluster: Cluster,
+    store: Store,
+}
+
+/// Where the driver keeps credentials.
+enum Store {
+    KubernetesSecrets,
     Vault {
-        cluster: Cluster,
         namespace: String,
         pod: String,
         token: String,
@@ -69,31 +74,36 @@ enum Backend {
 impl Backend {
     async fn from_env() -> testkit::Result<Self> {
         let driver = testkit::required_env(DRIVER_ENV, "the gateway's credential driver")?;
-        let cluster = Cluster::from_env().await?;
-        match driver.as_str() {
-            "kubernetes-secrets" => Ok(Self::KubernetesSecrets(cluster)),
-            "vault" => Ok(Self::Vault {
-                cluster,
+        let store = match driver.as_str() {
+            "kubernetes-secrets" => Store::KubernetesSecrets,
+            "vault" => Store::Vault {
                 namespace: testkit::required_env(
                     VAULT_NAMESPACE_ENV,
                     "the namespace of the OpenBao pod",
                 )?,
                 pod: testkit::required_env(VAULT_POD_ENV, "the OpenBao pod")?,
                 token: testkit::required_env(VAULT_TOKEN_ENV, "an OpenBao token")?,
-            }),
-            other => Err(Error::msg(format!(
-                "{DRIVER_ENV} is {other}; expected kubernetes-secrets or vault"
-            ))),
-        }
+            },
+            other => {
+                return Err(Error::msg(format!(
+                    "{DRIVER_ENV} is {other}; expected kubernetes-secrets or vault"
+                )));
+            }
+        };
+        Ok(Self {
+            cluster: Cluster::from_env().await?,
+            store,
+        })
     }
 
     /// The stored credential value, or `None` if the backend has none.
     async fn read(&self, credential: &StoredCredential) -> testkit::Result<Option<String>> {
         let hash = credential.hash()?;
-        match self {
-            Self::KubernetesSecrets(cluster) => {
+        match &self.store {
+            Store::KubernetesSecrets => {
                 let name = format!("openshell-cred-{hash}");
-                let Some(secret) = cluster
+                let Some(secret) = self
+                    .cluster
                     .api::<Secret>()
                     .get_opt(&name)
                     .await
@@ -110,15 +120,15 @@ impl Backend {
                     .map(Some)
                     .map_err(|error| Error::msg(format!("Secret {name} is not UTF-8: {error}")))
             }
-            Self::Vault {
-                cluster,
+            Store::Vault {
                 namespace,
                 pod,
                 token,
             } => {
                 let path = format!("secret/openshell/provider-credentials/{hash}");
                 let token = format!("BAO_TOKEN={token}");
-                let output = cluster
+                let output = self
+                    .cluster
                     .exec(
                         namespace,
                         pod,
