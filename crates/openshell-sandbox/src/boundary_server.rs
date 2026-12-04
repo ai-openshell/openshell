@@ -256,11 +256,17 @@ mod linux {
             format!("decode boundary config {}: {error}", config_path.display())
         })?;
         validate_config(&config)?;
-        if config.privileged.is_some() {
-            return Err(
-                "boundary config selects privileged mode; launch openshell-sandbox with --privileged"
-                    .to_string(),
-            );
+        match config.privileged_profile() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(
+                    "boundary config selects privileged mode; launch openshell-sandbox with --privileged"
+                        .to_string(),
+                );
+            }
+            Err(error) => {
+                return Err(format!("invalid privileged boundary config claim: {error}"));
+            }
         }
         validate_runtime_resource_claims(&config)?;
         validate_running_identity(
@@ -321,15 +327,13 @@ mod linux {
             format!("decode boundary config {}: {error}", config_path.display())
         })?;
         validate_config(&config)?;
-        let Some(profile) = config.privileged else {
-            return Err(
+        let profile = config
+            .privileged_profile()
+            .map_err(|error| format!("invalid privileged profile: {error}"))?
+            .ok_or_else(|| {
                 "openshell-sandbox --privileged requires a privileged boundary bootstrap"
-                    .to_string(),
-            );
-        };
-        profile
-            .validate()
-            .map_err(|error| format!("invalid privileged profile: {error}"))?;
+                    .to_string()
+            })?;
         validate_runtime_resource_claims(&config)?;
         std::fs::remove_file(config_path).map_err(|error| {
             format!("consume boundary config {}: {error}", config_path.display())
@@ -401,6 +405,7 @@ mod linux {
         runtime: Arc<BoundaryRuntime>,
     ) -> Result<(), String> {
         let result = serve(config, runtime);
+        crate::process_events::log().close();
         process_runtime.shutdown_timeout(PROCESS_RUNTIME_SHUTDOWN_TIMEOUT);
         result
     }
@@ -443,8 +448,8 @@ mod linux {
     }
 
     fn validate_config(config: &BoundaryConfig) -> Result<(), String> {
-        if config.boundary_id.is_empty() {
-            return Err("boundary ID must not be empty".to_string());
+        if config.boundary_id.is_empty() && config.resource_claims.is_empty() {
+            return Err("unassigned boundary requires physical resource claims".to_string());
         }
         if config.generation.is_empty() {
             return Err("boundary generation must not be empty".to_string());
@@ -1153,6 +1158,7 @@ mod linux {
                     }
                 }
                 _ = discovery.tick(), if spares.pooled => {
+                    // The gateway can transfer ownership before the first authenticated request.
                     discover_route_owner(&pool, &mut spares, &server_config, &runtime, &active_connections)
                         .await;
                 }
@@ -1786,6 +1792,7 @@ mod linux {
             openshell_sandbox_backend::isolation_protocol::validate_open(
                 &request,
                 &self.runtime.config,
+                &principal,
             )?;
             self.connection_expiry
                 .update(principal.session().expires_at);
@@ -2914,8 +2921,6 @@ mod linux {
             workload_launcher: crate::linux::workload_launcher::WorkloadLauncher,
             qualification: crate::RuntimeQualification,
         ) -> Result<Self, String> {
-            let sandbox_id = SandboxId::parse(config.boundary_id.clone())
-                .map_err(|error| format!("validate sandbox ID: {error}"))?;
             let runtime_generation =
                 openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     config.generation.clone(),
@@ -2935,13 +2940,25 @@ mod linux {
             )
             .map_err(|error| format!("configure Sandbox Protocol JWT verifier: {error}"))?;
             let filesystem_flush = FilesystemFlush::for_listener(&config.listener);
-            Ok(Self {
-                authenticator: SandboxProtocolAuthenticator::new(
+            let authenticator = if config.boundary_id.is_empty() {
+                SandboxProtocolAuthenticator::unassigned(
                     verifier,
-                    sandbox_id,
+                    config.resource_claims.clone(),
                     runtime_generation,
                     config.auth_epoch,
-                ),
+                )
+                .map_err(|error| format!("configure unassigned runtime: {error}"))?
+            } else {
+                SandboxProtocolAuthenticator::new(
+                    verifier,
+                    SandboxId::parse(config.boundary_id.clone())
+                        .map_err(|error| format!("validate sandbox ID: {error}"))?,
+                    runtime_generation,
+                    config.auth_epoch,
+                )
+            };
+            Ok(Self {
+                authenticator,
                 connections: SandboxConnectionRegistry::new(
                     config.session_id,
                     config.session_rotation,
@@ -3077,7 +3094,7 @@ mod linux {
                     .map(|()| true)
                     .map_err(|error| error.to_string()),
                 // Waiting reads status and may block for the process lifetime.
-                Request::Wait { .. } => self
+                Request::Wait { .. } | Request::ReadProcessEvents { .. } => self
                     .connections
                     .require_active(principal)
                     .map(|()| true)
@@ -3617,6 +3634,21 @@ mod linux {
                     provider_files,
                 ),
                 Request::Wait { process_id } => self.wait(&process_id),
+                Request::ReadProcessEvents {
+                    after_sequence,
+                    wait,
+                } => {
+                    let (events, lost) = crate::process_events::log().read(
+                        after_sequence,
+                        crate::process_events::MAX_READ,
+                        if wait {
+                            crate::process_events::READ_WAIT
+                        } else {
+                            Duration::ZERO
+                        },
+                    );
+                    Response::ProcessEvents { events, lost }
+                }
                 Request::Signal { process_id, signal } => self.signal(&process_id, signal),
                 Request::Terminate { process_id } => self.terminate(&process_id),
                 Request::Resize {
@@ -5850,7 +5882,6 @@ mod linux {
                     host_gateway_ip: None,
                     resource_claims: config.resource_claims.clone(),
                     provisioning_evidence: config.provisioning_evidence.clone(),
-                    privileged: None,
                 };
             OpenBoundaryRequest {
                 session_id: config.session_id.to_string(),
@@ -5954,7 +5985,6 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
-                privileged: None,
             };
             let debug = format!("{config:?}");
             assert!(debug.contains("test-key"));
@@ -6069,7 +6099,6 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
-                privileged: None,
             };
             assert!(allows_runtime_supplementary_groups(&config));
         }
@@ -6154,7 +6183,6 @@ mod linux {
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
-                    privileged: None,
                 },
                 tokio::runtime::Handle::current(),
                 broker,
@@ -6628,7 +6656,6 @@ mod linux {
                             workload_identity: test_workload_identity(),
                             provisioning_evidence: test_provisioning_evidence(),
                             child_env: std::collections::HashMap::new(),
-                            privileged: None,
                         },
                         process_runtime.handle().clone(),
                         network_broker,
@@ -7149,7 +7176,6 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
-                privileged: None,
             };
 
             validate_config(&config).unwrap();
@@ -7330,7 +7356,6 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
-                privileged: None,
             };
             for address in [
                 "127.0.0.1:5500",
@@ -7563,11 +7588,11 @@ mod linux {
                 .build()
                 .expect("test process runtime");
             let _entered = process_runtime.enter();
-            for pooled in [false, true] {
+            for (pooled, assigned) in [(false, true), (true, true), (true, false)] {
                 let gateway = TestGateway::new();
                 let boundary = takeover_test_runtime(
                     &gateway,
-                    "sandbox-probe",
+                    if assigned { "sandbox-probe" } else { "" },
                     "generation-probe",
                     &process_runtime,
                 );
@@ -7579,7 +7604,7 @@ mod linux {
                 let route = new_route_handle();
                 let supervisor =
                     RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).expect("bind supervisor");
-                let _registration = supervisor
+                let registration = supervisor
                     .register(&route, &client_tls)
                     .expect("supervisor hosts route");
                 if pooled {
@@ -7598,11 +7623,13 @@ mod linux {
                     .expect("bind service");
                 let service_address = service.local_addr().expect("service address");
                 let dialed = Arc::new(AtomicUsize::new(0));
-                let target = supervisor.local_addr();
+                let (service_target, current_target) =
+                    tokio::sync::watch::channel(supervisor.local_addr());
                 let counter = dialed.clone();
                 let forwarding = process_runtime.spawn(async move {
                     while let Ok((mut inbound, _)) = service.accept().await {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        let target = *current_target.borrow();
                         tokio::spawn(async move {
                             if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
@@ -7622,6 +7649,35 @@ mod linux {
                     Duration::from_millis(100),
                 ));
                 std::thread::sleep(Duration::from_millis(1200));
+                if pooled && !assigned {
+                    // The original member keeps its parked TLS connection after losing
+                    // the gateway stream. New Service dials reach its replacement.
+                    assert!(registration.has_parked_connection());
+                    let replacement = RuntimeRouter::bind(
+                        (
+                            "127.0.0.2".parse::<std::net::IpAddr>().unwrap(),
+                            supervisor.local_addr().port(),
+                        )
+                            .into(),
+                    )
+                    .unwrap();
+                    replacement.set_directory(
+                        Some(replacement.local_addr()),
+                        std::collections::HashMap::new(),
+                    );
+                    let next = replacement.register(&route, &client_tls).unwrap();
+                    service_target.send_replace(replacement.local_addr());
+                    process_runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while !next.has_parked_connection() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .expect("replacement gets a TLS connection before first authentication");
+                    });
+                    assert!(registration.has_parked_connection());
+                }
                 let connections = dialed.load(Ordering::SeqCst);
                 control.abort();
                 forwarding.abort();
@@ -7637,6 +7693,143 @@ mod linux {
                     );
                 }
             }
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn prepared_runtime_activates_on_its_original_tls_connection() {
+            let process_runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = process_runtime.enter();
+            let activation = async {
+                let gateway = TestGateway::new();
+                let boundary =
+                    takeover_test_runtime(&gateway, "", "generation-1", &process_runtime);
+                assert!(!boundary.authenticator.is_assigned());
+                let directory = tempfile::tempdir().unwrap();
+                let (server_tls, client_tls) = stage_test_tls(directory.path(), "warm");
+                let server_config = Arc::new(load_tls_server_config(&server_tls).unwrap());
+                let route = new_route_handle();
+                let supervisor = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                supervisor.set_directory(
+                    Some(supervisor.local_addr()),
+                    std::collections::HashMap::new(),
+                );
+                let prepared = supervisor.register(&route, &client_tls).unwrap();
+                let active = Arc::new(AtomicUsize::new(0));
+                let control_task = tokio::spawn(run_routed_runtime_control(
+                    SupervisorRoute {
+                        addresses: vec![supervisor.local_addr()],
+                        route,
+                    },
+                    server_config,
+                    boundary.clone(),
+                    active.clone(),
+                    Duration::from_millis(50),
+                ));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while active.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Several discovery intervals pass with no logical assignment
+                // and no consumer of the supervisor's TLS spare queue.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!boundary.authenticator.is_assigned());
+                assert_eq!(active.load(Ordering::SeqCst), 1);
+                let delivered =
+                    tokio::time::timeout(Duration::from_secs(5), prepared.accept(&client_tls))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut delivered = Some(delivered);
+                let channel =
+                    tonic::transport::Endpoint::from_static("http://boundary.openshell.internal")
+                        .connect_with_connector(tower::service_fn(
+                            move |_: tonic::transport::Uri| {
+                                let stream = delivered.take();
+                                async move {
+                                    stream.map(hyper_util::rt::TokioIo::new).ok_or_else(|| {
+                                        io::Error::other(
+                                            "activation must reuse the delivered connection",
+                                        )
+                                    })
+                                }
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                let mut control = openshell_sandbox_backend::backend_proto::isolation_backend_client::IsolationBackendClient::new(channel);
+                control
+                    .describe(DescribeIsolationBackendRequest {
+                        supervisor: Some(openshell_sandbox_backend::isolation_protocol::metadata(
+                            "test/supervisor",
+                        )),
+                    })
+                    .await
+                    .unwrap();
+                let mut opening = test_open_request(&boundary.config);
+                let mut descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor = serde_json::from_slice(&opening.driver_descriptor).unwrap();
+                descriptor.boundary_id = "claimed-sandbox".into();
+                opening.driver_descriptor = serde_json::to_vec(&descriptor).unwrap();
+
+                // Ordinary credentials cannot claim a prepared physical runtime.
+                let ordinary = gateway.token("claimed-sandbox", "generation-1", 1);
+                assert_eq!(
+                    control
+                        .open_boundary(bearer_request(opening.clone(), &ordinary))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::Unauthenticated
+                );
+                assert!(!boundary.authenticator.is_assigned());
+                let token = gateway
+                    .issuer
+                    .mint_bound_sandbox_token(
+                        &SandboxRuntimeIdentity {
+                            sandbox_id: SandboxId::parse("claimed-sandbox").unwrap(),
+                            runtime_generation:
+                                openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                                    "generation-1",
+                                )
+                                .unwrap(),
+                            auth_epoch: CredentialEpoch::new(1).unwrap(),
+                        },
+                        boundary.config.resource_claims.clone(),
+                    )
+                    .unwrap();
+                let opened = control
+                    .open_boundary(bearer_request(opening.clone(), token.token.expose_secret()))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(!opened.boundary_id.is_empty());
+                assert!(boundary.authenticator.is_assigned());
+                // Renewals work after assignment; the descriptor still must
+                // name the sandbox authenticated by the credential.
+                control
+                    .open_boundary(bearer_request(opening.clone(), &ordinary))
+                    .await
+                    .unwrap();
+                descriptor.boundary_id = "another-sandbox".into();
+                opening.driver_descriptor = serde_json::to_vec(&descriptor).unwrap();
+                assert_eq!(
+                    control
+                        .open_boundary(bearer_request(opening, &ordinary))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+                control_task.abort();
+                let _ = control_task.await;
+            };
+            process_runtime.block_on(activation);
         }
 
         /// The gateway granted a pool runtime's route to member B while the
@@ -7987,7 +8180,6 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
-                privileged: None,
             };
 
             validate_config(&config).expect("valid runtime claim configuration");
@@ -8285,7 +8477,6 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
-                        privileged: None,
                     },
                     tokio::runtime::Handle::current(),
                     network_broker,
@@ -8595,7 +8786,6 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
-                        privileged: None,
                     },
                     process_runtime.handle().clone(),
                     network_broker,
@@ -9014,7 +9204,6 @@ mod linux {
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
-                    privileged: None,
                 },
                 process_runtime.handle().clone(),
                 network_broker,
@@ -9230,12 +9419,18 @@ mod linux {
                         address: "127.0.0.1:5500".parse().expect("control address"),
                         tls: placeholder_server_tls(),
                     },
-                    resource_claims: std::collections::BTreeMap::new(),
+                    resource_claims: if sandbox.is_empty() {
+                        std::collections::BTreeMap::from([(
+                            "kubernetes.workload_pod_uid".into(),
+                            "prepared-pod".into(),
+                        )])
+                    } else {
+                        std::collections::BTreeMap::new()
+                    },
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
-                    privileged: None,
                 },
                 process_runtime.handle().clone(),
                 network_broker,
@@ -9580,6 +9775,26 @@ mod linux {
                     .all(|process| process.kind == ProcessKindWire::Main)
             );
 
+            // Reading process events holds no ownership guard, so a long
+            // poll never delays a promotion. Only the owner in force starts a
+            // read; one already waiting at promotion can still return events
+            // to the previous owner.
+            let read_events = Request::ReadProcessEvents {
+                after_sequence: None,
+                wait: true,
+            };
+            assert!(
+                boundary
+                    .authorize_request(&old, &read_events)
+                    .expect("the owner reads process events")
+                    .is_none()
+            );
+            assert!(
+                boundary
+                    .authorize_request(&candidate, &read_events)
+                    .is_err()
+            );
+
             // The owner is authorized for an operation and, still holding
             // that authorization, starts an exec the replacement's staged
             // snapshot does not show.
@@ -9653,9 +9868,16 @@ mod linux {
                     provider_files: std::collections::HashMap::new(),
                 },
                 Request::TerminateBoundary,
+                read_events.clone(),
             ] {
                 assert!(boundary.authorize_request(&old, &request).is_err());
             }
+            assert!(
+                boundary
+                    .authorize_request(&candidate, &read_events)
+                    .expect("the promoted owner reads process events")
+                    .is_none()
+            );
             let resumed = boundary.running_process(&process_id).expect("workload");
             assert!(!resumed.has_exited());
 
@@ -10656,7 +10878,6 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
-                        privileged: None,
                     },
                     process_runtime.handle().clone(),
                     network_broker,
@@ -11087,7 +11308,6 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
-                        privileged: None,
                     },
                     process_runtime.handle().clone(),
                     broker,

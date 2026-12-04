@@ -22,9 +22,9 @@ use crate::rootfs::{
     clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
     ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
     prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
-    sandbox_guest_init_arg, sandbox_guest_init_path, sandbox_guest_runtime_identity,
-    sandbox_guest_user_ids_from_image, sandbox_guest_user_ids_from_overlay_image,
-    set_rootfs_image_file_mode, validate_host_supervisor, write_rootfs_image_file,
+    sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
+    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
+    validate_host_supervisor, write_rootfs_image_file,
 };
 use crate::runtime::VmBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -262,7 +262,7 @@ const IMAGE_REFERENCE_FILE: &str = "image-reference";
 const IMAGE_PREP_INIT_MODE: &str = "image-prep";
 const IMAGE_PREP_CONSOLE_LOG: &str = "image-prep-console.log";
 /// Directory the guest image-prep init writes at the root of the prepared disk
-/// once preparation succeeds (`image_root` in `openshell-sandbox vm-init`).
+/// once preparation succeeds (`image_root` in `openshell-vm-sandbox-init.sh`).
 pub(crate) const PREPARED_IMAGE_ROOTFS_DIR: &str = "/image-rootfs";
 static IMAGE_CACHE_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 static OWNER_STATE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1588,7 +1588,6 @@ impl VmDriver {
                 .into_owned(),
             rootfs_tar_max_bytes: self.config.rootfs_tar_max_bytes(),
             extension: Some(extension),
-            supports_privileged: true,
         }
     }
 
@@ -2113,12 +2112,6 @@ impl VmDriver {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let is_privileged = sandbox.spec.as_ref().is_some_and(|spec| spec.privileged);
-        let sandbox_tls = if is_privileged {
-            privileged_guest_boundary_tls_paths(&boundary_generation)
-        } else {
-            guest_boundary_tls_paths(&boundary_generation)
-        };
         let provisioning = VmBoundarySpec {
             boundary_id: sandbox.id.clone(),
             generation: launch_authentication
@@ -2133,13 +2126,12 @@ impl VmDriver {
             image_identity,
             transport,
             supervisor_tls,
-            sandbox_tls,
+            sandbox_tls: guest_boundary_tls_paths(&boundary_generation),
             control_port: VM_CONTROL_PORT,
             agent_uid: sandbox_owner_state.uid,
             agent_gid: sandbox_owner_state.gid,
             child_env: merged_environment(&sandbox),
             gpu_requested: is_gpu,
-            privileged: is_privileged,
         }
         .provision()
         .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -2171,7 +2163,6 @@ impl VmDriver {
             command.arg("--vm-image-disk").arg(image_disk);
         }
         command.arg("--vm-exec").arg(sandbox_guest_init_path());
-        command.arg("--vm-arg").arg(sandbox_guest_init_arg());
         command.arg("--vm-workdir").arg("/");
         command.arg("--vm-console-output").arg(&console_output);
         command.arg("--vm-vcpus").arg(plan.vcpus.to_string());
@@ -4661,7 +4652,6 @@ impl VmDriver {
         command.arg("--vm-root-disk").arg(bootstrap_root_disk);
         command.arg("--vm-overlay-disk").arg(prep_disk);
         command.arg("--vm-exec").arg(sandbox_guest_init_path());
-        command.arg("--vm-arg").arg(sandbox_guest_init_arg());
         command.arg("--vm-workdir").arg("/");
         command.arg("--vm-console-output").arg(&console_output);
         command.arg("--vm-vcpus").arg(self.config.vcpus.to_string());
@@ -6775,9 +6765,6 @@ fn build_guest_environment(sandbox: &Sandbox, config: &VmDriverConfig) -> Vec<St
         openshell_core::sandbox_env::TELEMETRY_ENABLED.to_string(),
         openshell_core::telemetry::enabled_env_value().to_string(),
     );
-    if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged) {
-        environment.insert("OPENSHELL_VM_PRIVILEGED".to_string(), "1".to_string());
-    }
     let mut pairs = environment.into_iter().collect::<Vec<_>>();
     pairs.sort_by(|left, right| left.0.cmp(&right.0));
     pairs
@@ -7650,17 +7637,7 @@ fn inject_guest_boundary_bundle(
         ),
         (tls.private_key_path, material.private_key_pem.as_bytes()),
     ] {
-        // Privileged mode stages TLS material from `GUEST_BOUNDARY_CONFIG_DIR`
-        // into runtime-private `/run/openshell/bootstrap` before removing the
-        // staging directory from the workload overlay.
-        let staged_guest_path = if config.privileged.is_some()
-            && let Some(file_name) = guest_path.file_name().and_then(|n| n.to_str())
-        {
-            format!("{GUEST_BOUNDARY_CONFIG_DIR}/{file_name}")
-        } else {
-            guest_path.to_string_lossy().into_owned()
-        };
-        let path = overlay_upper_path(&staged_guest_path);
+        let path = overlay_upper_path(guest_path.to_string_lossy().as_ref());
         write_rootfs_image_file(overlay_disk, &path, contents)?;
         set_rootfs_image_file_mode(overlay_disk, &path, 0o600)?;
     }
@@ -7689,17 +7666,6 @@ fn guest_boundary_tls_paths(generation: &str) -> SandboxTlsServerConfig {
         )),
         private_key_path: PathBuf::from(format!(
             "{GUEST_BOUNDARY_CONFIG_DIR}/sandbox-{generation}.key"
-        )),
-    }
-}
-
-fn privileged_guest_boundary_tls_paths(generation: &str) -> SandboxTlsServerConfig {
-    SandboxTlsServerConfig {
-        certificate_chain_path: PathBuf::from(format!(
-            "/run/openshell/bootstrap/sandbox-{generation}.crt"
-        )),
-        private_key_path: PathBuf::from(format!(
-            "/run/openshell/bootstrap/sandbox-{generation}.key"
         )),
     }
 }
@@ -15027,6 +14993,65 @@ while :; do sleep 0.05; done"#,
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Runs `prepare_virtiofs_target` from the guest init script against a
+    /// host directory standing in for the guest root.
+    #[cfg(unix)]
+    fn run_prepare_virtiofs_target(root: &Path, target: &str) -> std::process::Output {
+        let script = include_str!("../scripts/openshell-vm-sandbox-init.sh");
+        let start = script
+            .find("prepare_virtiofs_target() {")
+            .expect("init script defines prepare_virtiofs_target");
+        let end = start + script[start..].find("\n}\n").expect("function end") + 3;
+        let program = format!(
+            "set -euo pipefail\nts() {{ echo \"$@\"; }}\n{}\nprepare_virtiofs_target \"$1\" \"$(id -u):$(id -g)\"\n",
+            &script[start..end]
+        );
+        std::process::Command::new("bash")
+            .args(["-c", &program, "test", target])
+            .env("ROOT_PREFIX", root)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_init_prepare_virtiofs_target_creates_missing_directories() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sandbox")).unwrap();
+        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/a/b");
+        assert!(output.status.success(), "{output:?}");
+        let expected = root.path().join("sandbox/a/b");
+        assert!(expected.is_dir());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected.display().to_string()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_init_prepare_virtiofs_target_refuses_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sandbox")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("sandbox/link")).unwrap();
+        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/link/x");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("traverses symlink"));
+        assert!(!elsewhere.path().join("x").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_init_prepare_virtiofs_target_refuses_non_directory() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sandbox")).unwrap();
+        fs::write(root.path().join("sandbox/file"), b"").unwrap();
+        let output = run_prepare_virtiofs_target(root.path(), "/sandbox/file/x");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("is not a directory"));
     }
 
     fn mounts_driver_config(source: &str, target: &str) -> Struct {

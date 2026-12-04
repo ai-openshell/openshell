@@ -4,12 +4,15 @@
 //! Privileged (true guest root) VM isolation profile and confirmation evidence.
 //!
 //! When a VM compute driver boots a hardened `CONFIG_BPF_LSM=y` guest kernel
-//! with an outer network fence, it may admit [`PrivilegedGuestProfile`] in both
-//! `BoundaryConfig::privileged` and `SandboxRuntimeDescriptor::privileged`.
+//! with an outer network fence, it may admit [`PrivilegedGuestProfile`] in the
+//! shared `resource_claims` map of both `BoundaryConfig` and
+//! `SandboxRuntimeDescriptor` under [`crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM`].
 //! The runtime boots as guest PID 1 from a read-only runtime root, loads a
 //! boot-once BPF LSM seal + policy program, and places workload processes as
 //! guest `UID 0` inside private mount, PID, cgroup, and loopback-only network
 //! namespaces with inherited `seccomp_notify` network mediation.
+
+use std::collections::BTreeMap;
 
 use openshell_isolation_interface::contract::BackendError;
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,31 @@ impl PrivilegedGuestProfile {
             ));
         }
         Ok(())
+    }
+
+    /// Validate and encode this profile into a boundary `resource_claims` map.
+    pub fn insert_claim(&self, claims: &mut BTreeMap<String, String>) -> Result<(), BackendError> {
+        self.validate()?;
+        let encoded = serde_json::to_string(self).map_err(|error| {
+            BackendError::Descriptor(format!("encode privileged guest profile: {error}"))
+        })?;
+        claims.insert(
+            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            encoded,
+        );
+        Ok(())
+    }
+
+    /// Decode and validate a privileged profile from a boundary `resource_claims` map.
+    pub fn from_claims(claims: &BTreeMap<String, String>) -> Result<Option<Self>, BackendError> {
+        let Some(raw) = claims.get(crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM) else {
+            return Ok(None);
+        };
+        let profile: Self = serde_json::from_str(raw).map_err(|error| {
+            BackendError::Descriptor(format!("decode privileged guest profile claim: {error}"))
+        })?;
+        profile.validate()?;
+        Ok(Some(profile))
     }
 }
 
