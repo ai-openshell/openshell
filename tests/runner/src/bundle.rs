@@ -109,11 +109,10 @@ impl Bundle {
         );
         // The copy keeps the source's mode, which may be read-only, so
         // replace the file rather than writing into it.
-        let staged = self.path().join(format!("{CONFIG}.new"));
-        std::fs::write(&staged, nextest_config(Some(secs)))
-            .context("write the bundle's nextest config")?;
-        std::fs::rename(&staged, self.path().join(CONFIG))
-            .context("replace the bundle's nextest config")
+        let config = self.path().join(CONFIG);
+        std::fs::remove_file(&config).context("remove the bundle's nextest config")?;
+        std::fs::write(&config, nextest_config(Some(secs)))
+            .context("write the bundle's nextest config")
     }
 }
 
@@ -397,11 +396,18 @@ mod tests {
         // A read-only source config, as in a read-only bundle directory.
         let read_only = std::fs::Permissions::from_mode(0o444);
         std::fs::set_permissions(dir.path().join(CONFIG), read_only).unwrap();
+        // An unrelated bundle entry whose name a staged config could take.
+        let neighbor = format!("{CONFIG}.new");
+        std::fs::create_dir(dir.path().join(&neighbor)).unwrap();
+        std::fs::write(dir.path().join(&neighbor).join("keep"), b"keep").unwrap();
         let bundle = prebuilt(dir.path(), "features", &[]).unwrap();
         bundle
             .set_test_timeout(NonZeroU64::new(1200).unwrap())
             .unwrap();
-        assert!(!bundle.path().join(format!("{CONFIG}.new")).exists());
+        assert_eq!(
+            std::fs::read(bundle.path().join(&neighbor).join("keep")).unwrap(),
+            b"keep"
+        );
         let config = std::fs::read_to_string(bundle.path().join(CONFIG)).unwrap();
         assert!(config.contains(
             r#"slow-timeout = { period = "1200s", terminate-after = 1, grace-period = "10s" }"#
