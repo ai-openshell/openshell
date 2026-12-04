@@ -843,6 +843,9 @@ enum CliProviderRefreshStrategy {
     GoogleServiceAccountJwt,
     AwsStsAssumeRole,
     GithubAppInstallation,
+    OciInstancePrincipal,
+    OciResourcePrincipal,
+    OciOkeWorkloadIdentity,
 }
 
 impl CliProviderRefreshStrategy {
@@ -853,6 +856,9 @@ impl CliProviderRefreshStrategy {
             Self::GoogleServiceAccountJwt => "google_service_account_jwt",
             Self::AwsStsAssumeRole => "aws_sts_assume_role",
             Self::GithubAppInstallation => "github_app_installation",
+            Self::OciInstancePrincipal => "oci_instance_principal",
+            Self::OciResourcePrincipal => "oci_resource_principal",
+            Self::OciOkeWorkloadIdentity => "oci_oke_workload_identity",
         }
     }
 }

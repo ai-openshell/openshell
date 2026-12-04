@@ -251,12 +251,16 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // ProviderCredentialRefreshStrategy gains the three OCI principal values
+    // (8, 9, 10). The enum is stored in refresh state, so the durable
+    // inventory moves with the public one; the overlap set is unchanged.
+    // Prior payloads carry only the earlier values and decode exactly as before.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "48c4ba0d44f8fd5aaddf1dd466f5a804396a4f47633aa0dc10dbd4367fca5036";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "4dc92c614fb609375ee8c1fe2e32d3c4df56a7f346e00f582317511b0f802496";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these

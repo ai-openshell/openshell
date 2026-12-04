@@ -24,6 +24,7 @@ pub mod identity;
 pub mod identity_source;
 pub mod l7;
 mod network_middleware;
+pub mod oci_signature;
 pub mod opa;
 pub(crate) mod policy_data;
 pub(crate) mod policy_dns;
