@@ -107,8 +107,13 @@ impl Bundle {
             self.1 == Kind::Nextest,
             "a per-test timeout applies to nextest bundles, not to a prebuilt program"
         );
-        std::fs::write(self.path().join(CONFIG), nextest_config(Some(secs)))
-            .context("write the bundle's nextest config")
+        // The copy keeps the source's mode, which may be read-only, so
+        // replace the file rather than writing into it.
+        let staged = self.path().join(format!("{CONFIG}.new"));
+        std::fs::write(&staged, nextest_config(Some(secs)))
+            .context("write the bundle's nextest config")?;
+        std::fs::rename(&staged, self.path().join(CONFIG))
+            .context("replace the bundle's nextest config")
     }
 }
 
@@ -389,10 +394,14 @@ mod tests {
     fn test_timeout_replaces_the_bundle_slow_timeout() {
         let dir = tempfile::tempdir().unwrap();
         write_bundle(dir.path(), "features", &[]);
+        // A read-only source config, as in a read-only bundle directory.
+        let read_only = std::fs::Permissions::from_mode(0o444);
+        std::fs::set_permissions(dir.path().join(CONFIG), read_only).unwrap();
         let bundle = prebuilt(dir.path(), "features", &[]).unwrap();
         bundle
             .set_test_timeout(NonZeroU64::new(1200).unwrap())
             .unwrap();
+        assert!(!bundle.path().join(format!("{CONFIG}.new")).exists());
         let config = std::fs::read_to_string(bundle.path().join(CONFIG)).unwrap();
         assert!(config.contains(
             r#"slow-timeout = { period = "1200s", terminate-after = 1, grace-period = "10s" }"#
@@ -403,6 +412,11 @@ mod tests {
             std::fs::read(dir.path().join(CONFIG)).unwrap(),
             CONFIG.as_bytes()
         );
+        let mode = std::fs::metadata(dir.path().join(CONFIG))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o444);
 
         let program_dir = tempfile::tempdir().unwrap();
         let path = program_dir.path().join("openshell-conformance");
