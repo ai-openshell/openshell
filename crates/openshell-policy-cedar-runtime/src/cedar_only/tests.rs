@@ -1844,6 +1844,271 @@ fn ctx_for(host: &str) -> L7EvalContext {
 }
 
 #[test]
+fn credentialed_cedar_path_sets_tls_default_for_its_authority() {
+    use openshell_core::policy_l7::AllowedTransports;
+
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 8443;
+    let cedar = PATHS_POLICY.replace(":443", ":8443");
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(&cedar, vec![provider]))
+        .expect("policy loads");
+    let configs = engine
+        .credential_guards("api.example.com", 8443)
+        .expect("configs build");
+
+    assert_eq!(configs.len(), 3);
+    assert!(configs.iter().all(|config| {
+        config.allowed_transports_for_port(8443).unwrap() == Some(AllowedTransports::Tls)
+    }));
+    assert_eq!(
+        configs
+            .iter()
+            .filter(|config| config.is_credentialed())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn uninspected_cedar_provider_route_drops_explicit_transport() {
+    use openshell_core::proto::NetworkTransport;
+
+    let mut unrelated = credentialed_endpoint();
+    unrelated.path = "/elsewhere/**".to_string();
+    unrelated.transport = NetworkTransport::Tls as i32;
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(PATHS_POLICY, vec![unrelated]))
+        .expect("policy loads");
+    let configs = engine
+        .credential_guards("api.example.com", 443)
+        .expect("configs build");
+
+    let uninspected = configs
+        .iter()
+        .find(|config| config.path == "/elsewhere/**")
+        .expect("uninspected provider config");
+    assert_eq!(uninspected.transport, NetworkTransport::Unspecified as i32);
+    assert_eq!(uninspected.allowed_transports_for_port(443), Ok(None));
+
+    // Also verify a host:port permitted only at L4 (no HttpRequest policy).
+    let l4_cedar = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:8443");
+"#;
+    let mut l4_provider = credentialed_endpoint();
+    l4_provider.port = 8443;
+    l4_provider.transport = NetworkTransport::Tls as i32;
+    let l4_engine = CedarOnlyEngine::from_proto(&provider_policy(l4_cedar, vec![l4_provider]))
+        .expect("L4 policy loads");
+    let l4_configs = l4_engine
+        .credential_guards("api.example.com", 8443)
+        .expect("L4 configs build");
+    assert_eq!(l4_configs.len(), 1);
+    assert_eq!(
+        l4_configs[0].transport,
+        NetworkTransport::Unspecified as i32
+    );
+    assert_eq!(l4_configs[0].allowed_transports_for_port(8443), Ok(None));
+}
+
+#[test]
+fn provider_plaintext_conflicting_with_cedar_443_default_fails_at_load_time() {
+    use openshell_core::proto::NetworkTransport;
+
+    // Provider only covers /ws on 443 with plaintext, while Cedar also inspects
+    // /graphql on 443 (default TLS) -> disjoint at load time.
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 443;
+    provider.transport = NetworkTransport::Plaintext as i32;
+    let error = CedarOnlyEngine::from_proto(&provider_policy(PATHS_POLICY, vec![provider]))
+        .expect_err("disjoint provider plaintext vs Cedar 443 default must fail at load time");
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting endpoint transports"),
+        "{error:?}"
+    );
+}
+
+const SINGLE_HTTP_AUTHORITY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" };
+"#;
+
+#[test]
+fn provider_plaintext_covering_entire_cedar_443_route_loads_cleanly() {
+    use openshell_core::policy_l7::AllowedTransports;
+    use openshell_core::proto::NetworkTransport;
+
+    let cedar = SINGLE_HTTP_AUTHORITY;
+    let mut provider = credentialed_endpoint();
+    provider.path.clear();
+    provider.port = 443;
+    provider.transport = NetworkTransport::Plaintext as i32;
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(cedar, vec![provider]))
+        .expect("full-coverage plaintext provider loads cleanly");
+    let configs = engine
+        .credential_guards("api.example.com", 443)
+        .expect("configs build");
+    assert_eq!(configs.len(), 1);
+    assert_eq!(
+        configs[0].allowed_transports_for_port(443),
+        Ok(Some(AllowedTransports::Plaintext))
+    );
+}
+
+#[test]
+fn scoped_setting_transport_conflict_is_rejected_before_connect() {
+    use openshell_core::proto::NetworkTransport;
+
+    let mut provider = credentialed_endpoint();
+    provider.path.clear();
+    provider.transport = NetworkTransport::Plaintext as i32;
+    let mut policy = provider_policy(SINGLE_HTTP_AUTHORITY, vec![provider.clone()]);
+    let mut scoped = setting("api.example.com", "/v1/**");
+    scoped.allow_encoded_slash = true;
+    policy.endpoint_settings = vec![scoped.clone()];
+    let error = CedarOnlyEngine::from_proto(&policy)
+        .expect_err("a settings-only route defaults to TLS on the shared port");
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting endpoint transports"),
+        "{error:?}"
+    );
+
+    // A different host, a different port, or a host-wide setting does not add
+    // an inspected path on this authority.
+    for (host, port, path) in [
+        ("other.example.com", 443, "/v1/**"),
+        ("api.example.com", 8443, "/v1/**"),
+        ("api.example.com", 443, ""),
+    ] {
+        let mut other = setting(host, path);
+        other.port = port;
+        other.allow_encoded_slash = true;
+        policy.endpoint_settings = vec![other];
+        CedarOnlyEngine::from_proto(&policy).expect("unrelated settings must not conflict");
+    }
+
+    // An explicit Provider route at the setting's exact path prevents a
+    // settings-only route. A wildcard Provider still covers the exact host.
+    let mut nested = provider.clone();
+    nested.path.clone_from(&scoped.path);
+    provider.host = "*.example.com".into();
+    let mut covered = provider_policy(SINGLE_HTTP_AUTHORITY, vec![provider, nested]);
+    covered.endpoint_settings = vec![scoped];
+    let engine =
+        CedarOnlyEngine::from_proto(&covered).expect("both paths explicitly select plaintext");
+    let configs = engine.credential_guards("api.example.com", 443).unwrap();
+    assert_eq!(configs.len(), 2);
+    assert!(configs.iter().all(|c| c.allowed_transports_for_port(443)
+        == Ok(Some(
+            openshell_core::policy_l7::AllowedTransports::Plaintext
+        ))));
+}
+
+#[test]
+fn setting_transport_coverage_follows_runtime_host_matching() {
+    use openshell_core::proto::NetworkTransport;
+    let mut base = credentialed_endpoint();
+    base.path.clear();
+    base.transport = NetworkTransport::Plaintext as i32;
+    let mut scoped = setting("api.example.com", "/v1/**");
+    scoped.allow_encoded_slash = true;
+    let mut nested = base.clone();
+    nested.path.clone_from(&scoped.path);
+    for host in ["ap?.example.com", "ap[i].example.com"] {
+        nested.host = host.into();
+        let mut policy = provider_policy(SINGLE_HTTP_AUTHORITY, vec![base.clone(), nested.clone()]);
+        policy.endpoint_settings = vec![scoped.clone()];
+        let error = CedarOnlyEngine::from_proto(&policy).expect_err("non-star selector is literal");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting endpoint transports"),
+            "{error:?}"
+        );
+    }
+    base.host = "*.example.com".into();
+    scoped.host = base.host.clone();
+    nested.host = "**.example.com".into();
+    let mut covered = provider_policy(GLOB_INSPECTED, vec![base.clone(), nested.clone()]);
+    covered.endpoint_settings = vec![scoped.clone()];
+    CedarOnlyEngine::from_proto(&covered)
+        .expect("recursive wildcard covers every one-label subdomain");
+
+    let deeper = GLOB_INSPECTED.replace("*.example.com", "*.sub.example.com");
+    base.host = "*.sub.example.com".into();
+    scoped.host = base.host.clone();
+    nested.host = "*.example.com".into();
+    let mut uncovered = provider_policy(&deeper, vec![base, nested]);
+    uncovered.endpoint_settings = vec![scoped];
+    let error =
+        CedarOnlyEngine::from_proto(&uncovered).expect_err("one label cannot cover a deeper host");
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting endpoint transports"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn setting_transport_distinguishes_disjoint_and_nested_host_globs() {
+    use openshell_core::proto::NetworkTransport;
+    let mut base = credentialed_endpoint();
+    base.path.clear();
+    base.transport = NetworkTransport::Plaintext as i32;
+    base.host = "a*.example.com".into();
+    let mut scoped = setting("b*.example.com", "/v1/**");
+    scoped.allow_encoded_slash = true;
+    let mut disjoint = provider_policy(GLOB_INSPECTED, vec![base.clone()]);
+    disjoint.endpoint_settings = vec![scoped.clone()];
+    CedarOnlyEngine::from_proto(&disjoint).expect("disjoint host globs share no connection");
+
+    let mut nested = base.clone();
+    nested.path.clone_from(&scoped.path);
+    base.host = "*.example.com".into();
+    scoped.host = "ab*.example.com".into();
+    let mut covered = provider_policy(GLOB_INSPECTED, vec![base, nested]);
+    covered.endpoint_settings = vec![scoped.clone()];
+    CedarOnlyEngine::from_proto(&covered).expect("a* covers the entire ab* setting");
+    covered.endpoint_settings[0].host = "b*.example.com".into();
+    CedarOnlyEngine::from_proto(&covered)
+        .expect_err("b* has no plaintext provider for the scoped path");
+}
+
+#[test]
+fn credentialed_provider_plaintext_on_8443_does_not_stamp_tls_on_cedar_siblings() {
+    use openshell_core::policy_l7::AllowedTransports;
+    use openshell_core::proto::NetworkTransport;
+
+    let mut provider = credentialed_endpoint();
+    provider.path = "/ws".to_string();
+    provider.port = 8443;
+    provider.transport = NetworkTransport::Plaintext as i32;
+    let cedar = PATHS_POLICY.replace(":443", ":8443");
+    let engine = CedarOnlyEngine::from_proto(&provider_policy(&cedar, vec![provider]))
+        .expect("plaintext credentialed provider on 8443 loads cleanly");
+    let configs = engine
+        .credential_guards("api.example.com", 8443)
+        .expect("configs build");
+    let effective = configs.iter().try_fold(None, |acc, config| {
+        let next = config.allowed_transports_for_port(8443).unwrap();
+        match (acc, next) {
+            (None, value) | (value, None) => Ok(value),
+            (Some(a), Some(b)) => a.intersect(b).map(Some).ok_or(()),
+        }
+    });
+    assert_eq!(effective, Ok(Some(AllowedTransports::Plaintext)));
+}
+
+#[test]
 fn provider_endpoints_take_the_inspection_of_their_path() {
     let mut ws = credentialed_endpoint();
     ws.path = "/ws".to_string();

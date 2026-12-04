@@ -835,6 +835,7 @@ fn write_policy(
         .map(|(host, port)| {
             json!({"host": host, "port": port, "path": "/**", "protocol": "rest",
             "access": "full", "enforcement": "enforce",
+            "transport": "tls",
             "allowed_ips": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]})
         })
         .collect::<Vec<_>>();

@@ -9,7 +9,9 @@
 //! L7 endpoint field combinations, preventing drift between lint-time
 //! and runtime checks.
 
-use crate::proto::{NetworkAccessPreset, NetworkEnforcementMode, NetworkTlsMode};
+use crate::proto::{
+    NetworkAccessPreset, NetworkEndpoint, NetworkEnforcementMode, NetworkTlsMode, NetworkTransport,
+};
 
 #[allow(deprecated)]
 pub fn network_tls_mode_from_str(value: &str) -> Option<NetworkTlsMode> {
@@ -30,6 +32,141 @@ pub fn network_tls_mode_to_str(value: i32) -> Option<&'static str> {
         NetworkTlsMode::Terminate => Some("terminate"),
         NetworkTlsMode::Passthrough => Some("passthrough"),
     }
+}
+
+/// The permitted transports for an inspected HTTP connection, after defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedTransports {
+    Tls,
+    Plaintext,
+    Both,
+}
+
+impl AllowedTransports {
+    /// Intersect two transport allowlists on a shared `host:port`.
+    ///
+    /// Returns `None` when the sets are disjoint (`Tls` vs `Plaintext`) and
+    /// no single connection transport can satisfy both.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Tls, Self::Tls | Self::Both) | (Self::Both, Self::Tls) => Some(Self::Tls),
+            (Self::Plaintext, Self::Plaintext | Self::Both) | (Self::Both, Self::Plaintext) => {
+                Some(Self::Plaintext)
+            }
+            (Self::Both, Self::Both) => Some(Self::Both),
+            (Self::Tls, Self::Plaintext) | (Self::Plaintext, Self::Tls) => None,
+        }
+    }
+}
+
+pub fn network_transport_from_str(value: &str) -> Option<NetworkTransport> {
+    match value {
+        "" => Some(NetworkTransport::Unspecified),
+        "tls" => Some(NetworkTransport::Tls),
+        "plaintext" => Some(NetworkTransport::Plaintext),
+        _ => None,
+    }
+}
+
+pub fn network_transport_to_str(value: i32) -> Option<&'static str> {
+    match NetworkTransport::try_from(value).ok()? {
+        NetworkTransport::Unspecified => Some(""),
+        NetworkTransport::Tls => Some("tls"),
+        NetworkTransport::Plaintext => Some("plaintext"),
+    }
+}
+
+/// Returns the inspected L7 protocol when `tls` does not skip termination.
+#[must_use]
+pub fn inspected_l7_protocol(protocol: &str, tls: i32) -> Option<L7Protocol> {
+    if tls == NetworkTlsMode::Unspecified as i32 {
+        L7Protocol::parse(protocol)
+    } else {
+        None
+    }
+}
+
+/// Validate the authored `transport` without assigning defaults to an omitted field.
+pub fn validate_endpoint_transport(
+    transport: i32,
+    protocol: &str,
+    tls: i32,
+) -> Option<&'static str> {
+    parse_endpoint_transport(transport, inspected_l7_protocol(protocol, tls)).err()
+}
+
+fn parse_endpoint_transport(
+    explicit: i32,
+    protocol: Option<L7Protocol>,
+) -> Result<Option<AllowedTransports>, &'static str> {
+    let transport = match NetworkTransport::try_from(explicit) {
+        Ok(NetworkTransport::Unspecified) => return Ok(None),
+        Ok(NetworkTransport::Tls) => AllowedTransports::Tls,
+        Ok(NetworkTransport::Plaintext) => AllowedTransports::Plaintext,
+        Err(_) => return Err("transport accepts only tls or plaintext"),
+    };
+    if !protocol.is_some_and(L7Protocol::is_http) {
+        return Err(
+            "transport requires an inspected HTTP protocol and cannot be combined with tls: skip",
+        );
+    }
+    Ok(Some(transport))
+}
+
+/// Resolve once for the destination port. An opaque connection has no HTTP
+/// transport policy. Invalid values are errors, never permission to relay raw TCP.
+pub fn effective_allowed_transports(
+    explicit: i32,
+    protocol: Option<L7Protocol>,
+    credentialed: bool,
+    port: u32,
+) -> Result<Option<AllowedTransports>, &'static str> {
+    if let Some(transports) = parse_endpoint_transport(explicit, protocol)? {
+        return Ok(Some(transports));
+    }
+    Ok(protocol.filter(|p| p.is_http()).map(|_| {
+        if port == 443 || credentialed {
+            AllowedTransports::Tls
+        } else {
+            AllowedTransports::Both
+        }
+    }))
+}
+
+/// Token-grant owner IDs alone are not credential provenance: the gateway
+/// stamps them on global policy endpoints even when no credential is attached.
+pub fn endpoint_is_credentialed(endpoint: &NetworkEndpoint) -> bool {
+    endpoint.provider_credentialed
+        || endpoint.credential_binding.is_some()
+        || !endpoint.credential_signing.is_empty()
+}
+
+pub fn endpoint_allowed_transports(
+    endpoint: &NetworkEndpoint,
+    port: u32,
+) -> Option<AllowedTransports> {
+    effective_allowed_transports(
+        endpoint.transport,
+        inspected_l7_protocol(&endpoint.protocol, endpoint.tls),
+        endpoint_is_credentialed(endpoint),
+        port,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Whether `endpoint` requires a supervisor that advertises
+/// `POLICY_ENDPOINT_TRANSPORTS_V1`.
+///
+/// Only explicit `transport` values trigger capability gating so that
+/// gateway-first rolling upgrades (such as Helm/Docker deployments with
+/// long-lived sandboxes) do not fail-close existing sandboxes whose policies
+/// omit `transport`. Upgraded supervisors still enforce the TLS-by-default
+/// rule on port 443 and credentialed endpoints automatically.
+#[must_use]
+pub fn endpoint_requires_transport_enforcement(endpoint: &NetworkEndpoint) -> bool {
+    endpoint.transport != NetworkTransport::Unspecified as i32
 }
 
 pub fn network_enforcement_mode_from_str(value: &str) -> Option<NetworkEnforcementMode> {
@@ -114,6 +251,16 @@ impl L7Protocol {
         }
     }
 
+    /// Returns `true` for protocols carried over HTTP (`rest`, `websocket`,
+    /// `graphql`, `json-rpc`, `mcp`).
+    #[must_use]
+    pub const fn is_http(self) -> bool {
+        matches!(
+            self,
+            Self::Rest | Self::Websocket | Self::Graphql | Self::JsonRpc | Self::Mcp
+        )
+    }
+
     /// Returns `true` for protocols in the JSON-RPC family (`json-rpc`,
     /// `mcp`).
     pub fn is_jsonrpc_family(self) -> bool {
@@ -167,6 +314,101 @@ pub fn validate_explicit_tcp_additional_fields(
         "protocol tcp does not support L7-only fields: {}; remove those fields",
         present_fields.join(", ")
     )]
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_the_actual_port_and_credential_provenance() {
+        let mut endpoint = NetworkEndpoint {
+            protocol: "rest".into(),
+            ports: vec![443, 8443],
+            token_grant_owner: "global-owner".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 443),
+            Some(AllowedTransports::Tls)
+        );
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Both)
+        );
+        endpoint.provider_credentialed = true;
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Tls)
+        );
+        endpoint.transport = NetworkTransport::Plaintext as i32;
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 443),
+            Some(AllowedTransports::Plaintext)
+        );
+        endpoint.transport = NetworkTransport::Tls as i32;
+        assert_eq!(
+            endpoint_allowed_transports(&endpoint, 8443),
+            Some(AllowedTransports::Tls)
+        );
+    }
+
+    #[test]
+    fn invalid_transport_values_and_opaque_protocols_are_rejected() {
+        let tls = NetworkTransport::Tls as i32;
+        assert_eq!(validate_endpoint_transport(0, "rest", 0), None);
+        assert!(validate_endpoint_transport(99, "rest", 0).is_some());
+        for protocol in ["", "tcp", "sql", "ssh"] {
+            assert!(validate_endpoint_transport(tls, protocol, 0).is_some());
+            assert_eq!(
+                effective_allowed_transports(0, inspected_l7_protocol(protocol, 0), false, 443),
+                Ok(None)
+            );
+        }
+        assert!(validate_endpoint_transport(tls, "rest", NetworkTlsMode::Skip as i32).is_some());
+    }
+
+    #[test]
+    fn intersect_tightens_compatible_sets_and_rejects_disjoint_sets() {
+        use AllowedTransports::{Both, Plaintext, Tls};
+
+        assert_eq!(Tls.intersect(Tls), Some(Tls));
+        assert_eq!(Tls.intersect(Both), Some(Tls));
+        assert_eq!(Both.intersect(Tls), Some(Tls));
+        assert_eq!(Plaintext.intersect(Plaintext), Some(Plaintext));
+        assert_eq!(Plaintext.intersect(Both), Some(Plaintext));
+        assert_eq!(Both.intersect(Plaintext), Some(Plaintext));
+        assert_eq!(Both.intersect(Both), Some(Both));
+        assert_eq!(Tls.intersect(Plaintext), None);
+        assert_eq!(Plaintext.intersect(Tls), None);
+    }
+
+    #[test]
+    fn transport_enforcement_requirement_tracks_explicit_transport_only() {
+        let mut endpoint = NetworkEndpoint {
+            protocol: "rest".into(),
+            port: 8443,
+            ..Default::default()
+        };
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
+
+        // Omitted transport on port 443 or credentialed endpoints relies on
+        // supervisor defaults without fail-closing legacy supervisors during a
+        // gateway-first rolling upgrade.
+        endpoint.port = 443;
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.port = 8443;
+        endpoint.provider_credentialed = true;
+        assert!(!endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.provider_credentialed = false;
+        endpoint.transport = NetworkTransport::Tls as i32;
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
+
+        endpoint.transport = NetworkTransport::Plaintext as i32;
+        assert!(endpoint_requires_transport_enforcement(&endpoint));
+    }
 }
 
 #[cfg(test)]
@@ -756,7 +998,7 @@ pub struct EffectiveFilesystem {
 /// Returns the ports an endpoint selector lists, as written: `ports`, or else
 /// the singular `port`, even when it is unset (0).
 #[must_use]
-pub fn selector_ports(endpoint: &crate::proto::NetworkEndpoint) -> &[u32] {
+pub fn selector_ports(endpoint: &NetworkEndpoint) -> &[u32] {
     if endpoint.ports.is_empty() {
         std::slice::from_ref(&endpoint.port)
     } else {
@@ -767,7 +1009,7 @@ pub fn selector_ports(endpoint: &crate::proto::NetworkEndpoint) -> &[u32] {
 /// Returns the ports an endpoint selector covers: [`selector_ports`]
 /// without an unset singular `port`.
 #[must_use]
-pub fn effective_endpoint_ports(endpoint: &crate::proto::NetworkEndpoint) -> Vec<u32> {
+pub fn effective_endpoint_ports(endpoint: &NetworkEndpoint) -> Vec<u32> {
     if endpoint.ports.is_empty() {
         (endpoint.port != 0)
             .then_some(endpoint.port)

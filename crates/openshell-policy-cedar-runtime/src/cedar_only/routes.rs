@@ -11,7 +11,10 @@ use std::sync::Arc;
 use miette::Result;
 use openshell_core::endpoint_path::path_specificity;
 use openshell_core::policy_identity::deterministic_policy_hash;
-use openshell_core::proto::{NetworkPolicyRule, SandboxPolicy as ProtoSandboxPolicy};
+use openshell_core::policy_l7::AllowedTransports;
+use openshell_core::proto::{
+    NetworkPolicyRule, NetworkTransport, SandboxPolicy as ProtoSandboxPolicy,
+};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId, ocsf_emit};
 use openshell_policy_cedar::{
     AuthorizedNetworkEndpoint, CedarEngine, IpNet, L7Endpoint, L7Protocol, TokenGrantRules,
@@ -125,6 +128,14 @@ impl LoadedPolicy {
                     .build()
             );
         }
+        let transport_analysis =
+            openshell_policy_cedar_adapter::analyze_engine_provider_transports(&cedar, policy);
+        if !transport_analysis.conflicts.is_empty() {
+            return Err(miette::miette!(
+                "provider credential rules have conflicting endpoint transports with Cedar policy: {}",
+                transport_analysis.conflicts.join("; ")
+            ));
+        }
         let mut providers = Vec::new();
         for rule in policy.provider_credential_rules.values() {
             for endpoint in &rule.endpoints {
@@ -223,7 +234,38 @@ impl LoadedPolicy {
     /// effect, so a config carrying it is added when no other config exists.
     pub(super) fn endpoint_configs(&self, host: &str, port: u16) -> Vec<EndpointConfig> {
         let plan = self.route_plan(host, port);
-        plan.routes.iter().map(|route| plan.build(route)).collect()
+        let mut configs: Vec<_> = plan.routes.iter().map(|route| plan.build(route)).collect();
+        // Cedar derives separate request configs for paths on one connection.
+        // Intersect effective transports across inspected routes so a
+        // credentialed or TLS-only path tightens default-Both siblings to TLS
+        // without overriding an explicit plaintext selection.
+        let mut authority_transports: Option<AllowedTransports> = None;
+        let mut disjoint = false;
+        for config in &configs {
+            if let Ok(Some(allowed)) = config.allowed_transports_for_port(port) {
+                match authority_transports {
+                    None => authority_transports = Some(allowed),
+                    Some(previous) => {
+                        if let Some(narrowed) = previous.intersect(allowed) {
+                            authority_transports = Some(narrowed);
+                        } else {
+                            disjoint = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !disjoint && authority_transports == Some(AllowedTransports::Tls) {
+            for config in &mut configs {
+                if config.protocol.l7().is_some()
+                    && config.transport == NetworkTransport::Unspecified as i32
+                {
+                    config.transport = NetworkTransport::Tls as i32;
+                }
+            }
+        }
+        configs
     }
 
     /// Plans the endpoint configs for `host:port`, in the order
@@ -428,6 +470,9 @@ impl RoutePlan<'_> {
         );
         if let Some(inspection) = inspection {
             apply_inspection(&mut config, inspection);
+            if let Some(provider) = route.provider {
+                config.transport = provider.transport;
+            }
         }
         // Every inspected protocol binds grant reporting to the policy
         // selected before credential acquisition, as the YAML engine does.
@@ -756,6 +801,8 @@ struct ProviderEndpoint {
     ports: Vec<u16>,
     /// The endpoint's `allowed_ips`, empty for none, or why one is invalid.
     allowed_ips: ProviderRanges,
+    /// Authored `transport`, applied only when Cedar inspects the route.
+    transport: i32,
     /// The endpoint's credential settings, as the L7 config parser reads
     /// them (see [`provider_config`]).
     config: EndpointConfig,
@@ -784,6 +831,7 @@ impl ProviderEndpoint {
             host: endpoint.host.to_ascii_lowercase(),
             ports: connection_ports(endpoint),
             allowed_ips: parse_provider_allowed_ips(&endpoint.allowed_ips),
+            transport: endpoint.transport,
             config: provider_config(endpoint),
         }
     }
@@ -816,11 +864,7 @@ fn selector_matches(host_pattern: &str, ports: &[u16], host: &str, port: u16) ->
     if !ports.contains(&port) || host_pattern.is_empty() {
         return false;
     }
-    if host_pattern.contains('*') {
-        openshell_core::host_pattern::host_matches(host_pattern, host).unwrap_or(false)
-    } else {
-        host_pattern == host
-    }
+    openshell_policy_cedar_adapter::endpoint_host_matches(host_pattern, host)
 }
 
 /// One `endpoint_settings` entry: an endpoint selector and its settings.
@@ -979,6 +1023,7 @@ fn provider_config(endpoint: &openshell_core::proto::NetworkEndpoint) -> Endpoin
             .collect(),
         path: endpoint.path.clone(),
         tls: TlsSetting::from_proto(endpoint.tls),
+        has_credential_binding: endpoint.credential_binding.is_some(),
         allow_encoded_slash: endpoint.allow_encoded_slash,
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,

@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use miette::Result;
-use openshell_core::policy_l7::L7Protocol;
-use serde::Deserialize;
+use openshell_core::policy_l7::{
+    AllowedTransports, L7Protocol, effective_allowed_transports, network_transport_from_str,
+};
+use serde::{Deserialize, Deserializer};
 use tokio::sync::watch;
 
 /// The `protocol` of a policy endpoint.
@@ -236,6 +238,10 @@ pub struct EndpointConfig {
     pub path: String,
     pub protocol: EndpointProtocol,
     pub tls: TlsSetting,
+    /// Authored wire transport (`NetworkTransport` proto enum value). Zero
+    /// means the endpoint uses the port and credential defaults.
+    #[serde(deserialize_with = "deserialize_transport")]
+    pub transport: i32,
     pub enforcement: EnforcementSetting,
     pub access: AccessSetting,
     pub rules: Vec<L7Rule>,
@@ -247,6 +253,11 @@ pub struct EndpointConfig {
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
     pub provider_credentialed: bool,
+    #[serde(
+        rename = "credential_binding",
+        deserialize_with = "deserialize_credential_binding"
+    )]
+    pub has_credential_binding: bool,
     /// Set by the Cedar engine for a `websocket-graphql` endpoint; a YAML
     /// endpoint opts in through its GraphQL rules instead.
     pub websocket_graphql_policy: bool,
@@ -272,6 +283,81 @@ pub struct EndpointConfig {
     pub mcp_versions: Vec<String>,
     /// `None` takes the MCP default (strict).
     pub mcp_strict_tool_names: Option<bool>,
+}
+
+impl EndpointConfig {
+    /// Whether this endpoint can supply credentials to an inspected request.
+    pub fn is_credentialed(&self) -> bool {
+        self.provider_credentialed
+            || self.has_credential_binding
+            || !self.credential_signing.is_empty()
+    }
+
+    /// Resolve the inspected transport set for the actual destination port.
+    pub fn allowed_transports_for_port(
+        &self,
+        port: u16,
+    ) -> std::result::Result<Option<AllowedTransports>, &'static str> {
+        let protocol = match self.tls {
+            TlsSetting::Auto => self.protocol.l7(),
+            TlsSetting::Skip => None,
+            TlsSetting::Unknown => return Err("unknown endpoint TLS setting"),
+        };
+        effective_allowed_transports(
+            self.transport,
+            protocol,
+            self.is_credentialed(),
+            u32::from(port),
+        )
+    }
+}
+
+fn deserialize_transport<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<i32, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    network_transport_from_str(&value)
+        .map(|transport| transport as i32)
+        .ok_or_else(|| serde::de::Error::custom("invalid endpoint transport"))
+}
+
+fn deserialize_credential_binding<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    struct OptionalMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptionalMapVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a credential_binding mapping or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<String, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(true)
+        }
+    }
+
+    deserializer.deserialize_option(OptionalMapVisitor)
 }
 
 /// One policy endpoint as policy DNS reads it: its host selector, ports,

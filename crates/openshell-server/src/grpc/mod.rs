@@ -1492,6 +1492,8 @@ pub mod test_support {
         Apply,
         /// Applies streamed configuration but cannot enforce Cedar policies.
         ApplyWithoutCedar,
+        /// Applies streamed configuration but cannot enforce endpoint transports.
+        ApplyWithoutEndpointTransports,
     }
 
     /// Serve `state` on loopback and open a supervisor stream whose hello
@@ -1549,24 +1551,28 @@ pub mod test_support {
                 openshell_core::grpc_client::MAX_SUPERVISOR_STREAM_MESSAGE_BYTES,
             );
         let (outbound, rx) = mpsc::channel(4);
+        let supported_capabilities = match features {
+            StreamFeatures::Legacy => Vec::new(),
+            StreamFeatures::Apply => openshell_core::extension_protocol::policy_capabilities(true),
+            StreamFeatures::ApplyWithoutCedar => {
+                openshell_core::extension_protocol::policy_capabilities(false)
+            }
+            StreamFeatures::ApplyWithoutEndpointTransports => {
+                vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()]
+            }
+        };
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
                     supports_service_advertisements: false,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
-                    supports_config_push: matches!(
-                        features,
-                        StreamFeatures::Apply | StreamFeatures::ApplyWithoutCedar
-                    ),
+                    supports_config_push: features != StreamFeatures::Legacy,
                     connection_epoch,
                     supports_provider_readiness: false,
                     redirected: false,
                     supports_session_redirect: false,
-                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
-                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
-                        features == StreamFeatures::Apply,
-                    ),
+                    supported_capabilities,
                 })),
             })
             .await

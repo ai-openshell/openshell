@@ -43,6 +43,7 @@ const IDENTITY_AUDIENCE: &str = "identity-proxy";
 const IDENTITY_JWT_AUDIENCE: &str = "https://identity.openshell-e2e.test";
 const IDENTITY_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const SUBJECT_TOKEN_ENV: &str = "subject_token";
+const PLAINTEXT: i32 = proto::NetworkTransport::Plaintext as i32;
 
 /// Two sandboxes, each with its own provider, request the same host and
 /// port at the same time. Each request carries its provider's bearer token,
@@ -549,7 +550,7 @@ fn grants_profile(
                 }),
         )
         .endpoint(TEST_HOST, target_port, |ep| {
-            ep.rest(Access::ReadWrite).enforce().path("/**");
+            ep.rest(Access::ReadWrite).enforce().path("/**").transport = PLAINTEXT;
         })
         .binaries(["/**"])
 }
@@ -574,7 +575,8 @@ fn route_profile(profile_type: &str, token_port: u16, target_port: u16, route: &
         .endpoint(TEST_HOST, target_port, |ep| {
             ep.rest(Access::ReadWrite)
                 .enforce()
-                .path(&format!("/{route}/**"));
+                .path(&format!("/{route}/**"))
+                .transport = PLAINTEXT;
         })
         .binaries(["/**"])
 }
