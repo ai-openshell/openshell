@@ -230,6 +230,18 @@
           OPENSHELL_TEST_KUBE_NAMESPACE: openshell
           OPENSHELL_TEST_KUBE_RELEASE: openshell
           OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
+          OPENSHELL_TEST_KUBE_CHART: /etc/openshell-test/openshell.tgz
+
+    # Destructive tests upgrade the release with the chart it was installed
+    # from.
+    - name: Give tests the installed chart
+      ansible.builtin.copy:
+        src: /var/lib/openshell/artifacts/helm-chart.tgz
+        remote_src: true
+        dest: /etc/openshell-test/openshell.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"
 
     - name: Publish the installer's test variables
       ansible.builtin.include_tasks: test-env.yaml

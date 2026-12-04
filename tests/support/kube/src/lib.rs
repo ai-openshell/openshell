@@ -10,6 +10,7 @@
 //! | `OPENSHELL_TEST_KUBE_NAMESPACE` | The namespace of the gateway's Helm release, where it creates sandboxes |
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
 //! | `OPENSHELL_TEST_GATEWAY_REPLICAS` | How many gateway replicas a high-availability environment runs |
+//! | `OPENSHELL_TEST_KUBE_CHART` | The Helm chart the release was installed from, for tests that upgrade it |
 //! | `OPENSHELL_TEST_KILL_CONTAINER` | An executable that SIGKILLs a container by ID, for [`shared_supervisor::kill_abruptly`] |
 //!
 //! Under `openshell-test-runner`, the tmachine `k3s` and `k3s-ha` installers
@@ -43,6 +44,7 @@ pub use kube;
 pub const KUBECONFIG_ENV: &str = "OPENSHELL_TEST_KUBECONFIG";
 pub const NAMESPACE_ENV: &str = "OPENSHELL_TEST_KUBE_NAMESPACE";
 pub const RELEASE_ENV: &str = "OPENSHELL_TEST_KUBE_RELEASE";
+pub const CHART_ENV: &str = "OPENSHELL_TEST_KUBE_CHART";
 
 /// The Agent Sandbox API group the Kubernetes driver stores sandboxes in.
 pub const SANDBOX_GROUP: &str = "agents.x-k8s.io";

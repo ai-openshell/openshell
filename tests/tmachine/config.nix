@@ -281,6 +281,12 @@ let
         tls = true;
         testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
       })
+      # A one-member shared supervisor pool that tests scale with Helm.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-scaling";
+        values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
+        tls = true;
+      })
       (k3sInstaller {
         name = "k3s-workspace-managed";
         fixtures = [ "regcred" ];

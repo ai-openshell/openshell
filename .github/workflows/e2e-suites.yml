@@ -152,6 +152,7 @@ jobs:
             {"environment":"ubuntu-k3s","installer":"k3s","family":"destructive","package":"global-settings","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"destructive","package":"kubernetes-ha","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-k3s","installer":"k3s-shared-supervisor-ha","family":"destructive","package":"kubernetes-shared-supervisor","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":1},
+            {"environment":"ubuntu-k3s","installer":"k3s-shared-supervisor-scaling","family":"destructive","package":"kubernetes-shared-supervisor-scaling","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-docker-rootful","installer":"deb","family":"drivers/docker","gateway":"openshell","runner":"ubuntu-24.04"},
             {"environment":"ubuntu-k3s","installer":"k3s","family":"drivers/kubernetes","package":"runtime","gateway":"tmachine","runner":"ubuntu-24.04"},
             {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"drivers/kubernetes","package":"runtime","gateway":"tmachine","runner":"ubuntu-24.04"},
