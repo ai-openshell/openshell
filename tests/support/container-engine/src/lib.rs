@@ -153,6 +153,13 @@ impl Engine {
             .await
     }
 
+    /// `container inspect --format format` for one container, where `format`
+    /// prints JSON, such as `{{json .Mounts}}`.
+    pub async fn inspect_json(&self, id: &str, format: &str) -> Result<serde_json::Value> {
+        let output = self.inspect_container(id, format).await?;
+        serde_json::from_str(output.trim()).context(format!("parse {format} of {id}"))
+    }
+
     /// The IDs of every container, running or not, that the driver labeled
     /// with sandbox ID `sandbox_id`. Sandbox IDs are unique, so this finds
     /// only the containers of the sandbox the test created.
@@ -310,4 +317,17 @@ pub struct ContainerLogs {
 fn utf8(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::msg(format!("{} is not UTF-8", path.display())))
+}
+
+/// The values `command`, a container's `.Config.Cmd` as JSON, passes for
+/// `flag` (`<flag> <value>`), in order.
+pub fn flag_values<'a>(command: &'a serde_json::Value, flag: &str) -> Result<Vec<&'a str>> {
+    let args = command
+        .as_array()
+        .ok_or_else(|| Error::msg(format!("the command is not a list: {command}")))?;
+    Ok(args
+        .windows(2)
+        .filter(|pair| pair[0] == flag)
+        .filter_map(|pair| pair[1].as_str())
+        .collect())
 }

@@ -9,9 +9,8 @@
 //!
 //! Ported from `e2e/rust/tests/additional_ca.rs`.
 
-use container_engine_support::Engine;
-use serde_json::Value;
-use testkit::{Context, Error, ResultExt as _};
+use container_engine_support::{Engine, flag_values};
+use testkit::Context;
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -39,7 +38,7 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
         .container_for_role(sandbox.name(), "supervisor")
         .await?;
 
-    let mounts = inspect_json(&engine, &supervisor, "{{json .Mounts}}").await?;
+    let mounts = engine.inspect_json(&supervisor, "{{json .Mounts}}").await?;
     let mounts = mounts.as_array().cloned().unwrap_or_default();
     // Exactly one mount at the path, and it is read-only.
     let one_read_only_at = |path: &str| {
@@ -59,7 +58,9 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
          {mounts:#?}"
     );
 
-    let env = inspect_json(&engine, &supervisor, "{{json .Config.Env}}").await?;
+    let env = engine
+        .inspect_json(&supervisor, "{{json .Config.Env}}")
+        .await?;
     testkit::ensure!(
         env.as_array()
             .is_some_and(|env| env.iter().any(|var| var == GATEWAY_CA_ENV)),
@@ -67,28 +68,11 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
          {env}"
     );
 
-    let command = inspect_json(&engine, &supervisor, "{{json .Config.Cmd}}").await?;
-    expect_additional_ca_argument(&command)
-}
-
-async fn inspect_json(engine: &Engine, container: &str, format: &str) -> testkit::Result<Value> {
-    let output = engine.inspect_container(container, format).await?;
-    serde_json::from_str(output.trim()).context(format!("parse {format} of {container}"))
-}
-
-/// Fail unless `command` passes `--additional-ca-bundle` once, with
-/// [`ADDITIONAL_CA_PATH`].
-fn expect_additional_ca_argument(command: &Value) -> testkit::Result {
-    let args = command
-        .as_array()
-        .ok_or_else(|| Error::msg(format!("the supervisor command is not a list: {command}")))?;
-    let values: Vec<&Value> = args
-        .windows(2)
-        .filter(|pair| pair[0] == "--additional-ca-bundle")
-        .map(|pair| &pair[1])
-        .collect();
+    let command = engine
+        .inspect_json(&supervisor, "{{json .Config.Cmd}}")
+        .await?;
     testkit::ensure!(
-        values == [ADDITIONAL_CA_PATH],
+        flag_values(&command, "--additional-ca-bundle")? == [ADDITIONAL_CA_PATH],
         "the supervisor command should pass --additional-ca-bundle {ADDITIONAL_CA_PATH} once: \
          {command}"
     );
