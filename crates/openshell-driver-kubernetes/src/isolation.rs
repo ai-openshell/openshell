@@ -409,6 +409,7 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub host_gateway_ip: Option<IpAddr>,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    pub privileged: bool,
 }
 
 /// Protected workload-pod config and matching sandbox-runtime descriptor.
@@ -577,6 +578,10 @@ impl KubernetesSandboxRuntimeBoundarySpec {
             }),
         }
         .project(&self.generation)?;
+        if self.privileged {
+            openshell_sandbox_backend::privileged::PrivilegedGuestProfile::vm_bpf_lsm()
+                .insert_claim(&mut resource_claims)?;
+        }
         Ok(KubernetesSandboxRuntimeBoundaryProvisioning {
             boundary_config: BoundaryConfig {
                 boundary_id: self.boundary_id.clone(),
@@ -705,6 +710,7 @@ mod tests {
             )
             .unwrap(),
             child_env: HashMap::new(),
+            privileged: false,
         }
     }
 

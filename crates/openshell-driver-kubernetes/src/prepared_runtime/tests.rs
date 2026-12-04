@@ -80,6 +80,7 @@ fn spec(
         )
         .unwrap(),
         child_env: HashMap::new(),
+        privileged: false,
     }
 }
 
