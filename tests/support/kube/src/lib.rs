@@ -330,47 +330,38 @@ impl Cluster {
             .kube_context(format!("replace Sandbox object {namespace}/{name}"))
     }
 
-    /// Run `argv` in the first container of pod `pod` in `namespace`, as
-    /// `kubectl exec` does, and buffer its output. A non-zero exit is
-    /// returned, not raised.
-    pub async fn exec(&self, namespace: &str, pod: &str, argv: &[&str]) -> Result<PodExecOutput> {
+    /// GET `path` from `port` of pod `pod` in `namespace` through the API
+    /// server's pod proxy, with `headers`. With `scheme` `https` the API
+    /// server connects to the pod over TLS without verifying its certificate.
+    /// Returns `None` when the pod answers 404; fails when the pod doesn't
+    /// exist.
+    pub async fn pod_proxy_get(
+        &self,
+        namespace: &str,
+        pod: &str,
+        scheme: &str,
+        port: u16,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Option<String>> {
         use k8s_openapi::api::core::v1::Pod;
-        use kube::api::AttachParams;
-        use tokio::io::AsyncReadExt as _;
 
-        let what = format!("exec {argv:?} in pod {namespace}/{pod}");
-        let mut process = self
-            .api_in::<Pod>(namespace)
-            .exec(pod, argv.iter().copied(), &AttachParams::default())
-            .await
-            .kube_context(&what)?;
-        let status = process
-            .take_status()
-            .ok_or_else(|| Error::msg(format!("{what}: no exit status")))?;
-        let mut stdout_reader = process
-            .stdout()
-            .ok_or_else(|| Error::msg(format!("{what}: no stdout")))?;
-        let mut stderr_reader = process
-            .stderr()
-            .ok_or_else(|| Error::msg(format!("{what}: no stderr")))?;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let (read_stdout, read_stderr) = tokio::join!(
-            stdout_reader.read_to_end(&mut stdout),
-            stderr_reader.read_to_end(&mut stderr)
-        );
-        read_stdout.map_err(|error| Error::msg(format!("{what}: read stdout: {error}")))?;
-        read_stderr.map_err(|error| Error::msg(format!("{what}: read stderr: {error}")))?;
-        let status = status.await;
-        process
-            .join()
-            .await
-            .map_err(|error| Error::msg(format!("{what}: {error}")))?;
-        Ok(PodExecOutput {
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            success: status.is_some_and(|status| status.status.as_deref() == Some("Success")),
-        })
+        self.get_in::<Pod>(namespace, pod).await?;
+        let path = path.trim_start_matches('/');
+        let uri = format!("/api/v1/namespaces/{namespace}/pods/{scheme}:{pod}:{port}/proxy/{path}");
+        let what = format!("GET {path} from pod {namespace}/{pod}");
+        let mut request = http::Request::get(&uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request
+            .body(Vec::new())
+            .map_err(|error| Error::msg(format!("{what}: build request: {error}")))?;
+        match self.client.request_text(request).await {
+            Ok(body) => Ok(Some(body)),
+            Err(kube::Error::Api(status)) if status.code == 404 => Ok(None),
+            Err(error) => Err(error).kube_context(what),
+        }
     }
 }
 
@@ -383,13 +374,4 @@ pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
         .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
         .map(String::as_str)
         .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
-}
-
-/// The buffered result of a command run in a pod with [`Cluster::exec`].
-#[derive(Debug)]
-pub struct PodExecOutput {
-    pub stdout: String,
-    pub stderr: String,
-    /// Whether the command exited 0.
-    pub success: bool,
 }

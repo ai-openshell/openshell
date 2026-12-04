@@ -4,12 +4,13 @@
 //! backend: a Kubernetes Secret in the release's namespace with
 //! `kubernetes-secrets`, or a KV entry in OpenBao with `vault`. The
 //! environment names the driver in `OPENSHELL_TEST_CREDENTIAL_DRIVER`; with
-//! `vault` it also publishes the OpenBao pod to read the KV entry through:
+//! `vault` it also publishes the OpenBao pod, whose KV API the test reads
+//! through the API server's pod proxy:
 //!
 //! | Variable | Meaning |
 //! |---|---|
 //! | `OPENSHELL_TEST_VAULT_NAMESPACE` | The namespace of the OpenBao pod |
-//! | `OPENSHELL_TEST_VAULT_POD` | The OpenBao pod, which has the `bao` CLI |
+//! | `OPENSHELL_TEST_VAULT_POD` | The OpenBao pod |
 //! | `OPENSHELL_TEST_VAULT_TOKEN` | A token that may read the gateway's KV entries |
 
 use k8s_openapi::api::core::v1::Secret;
@@ -20,6 +21,8 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
+/// The port OpenBao serves its API on, over TLS.
+const OPENBAO_PORT: u16 = 8200;
 const DRIVER_ENV: &str = "OPENSHELL_TEST_CREDENTIAL_DRIVER";
 const VAULT_NAMESPACE_ENV: &str = "OPENSHELL_TEST_VAULT_NAMESPACE";
 const VAULT_POD_ENV: &str = "OPENSHELL_TEST_VAULT_POD";
@@ -125,17 +128,27 @@ impl Backend {
                 pod,
                 token,
             } => {
-                let path = format!("secret/openshell/provider-credentials/{hash}");
-                let token = format!("BAO_TOKEN={token}");
-                let output = self
+                let path = format!("v1/secret/data/openshell/provider-credentials/{hash}");
+                let Some(body) = self
                     .cluster
-                    .exec(
+                    .pod_proxy_get(
                         namespace,
                         pod,
-                        &["env", &token, "bao", "kv", "get", "-field=value", &path],
+                        "https",
+                        OPENBAO_PORT,
+                        &path,
+                        &[("X-Vault-Token", token)],
                     )
-                    .await?;
-                Ok(output.success.then(|| output.stdout.trim().to_string()))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let entry: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|error| Error::msg(format!("OpenBao {path}: {error}: {body}")))?;
+                entry["data"]["data"]["value"]
+                    .as_str()
+                    .map(|value| Some(value.to_string()))
+                    .ok_or_else(|| Error::msg(format!("OpenBao {path} has no value: {body}")))
             }
         }
     }
