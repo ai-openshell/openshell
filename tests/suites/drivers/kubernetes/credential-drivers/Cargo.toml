@@ -16,7 +16,7 @@ path = "tests/credential_backends.rs"
 harness = false
 
 [dependencies]
+http = "1"
 kube-support = { path = "../../../../support/kube" }
-openshell-crypto = { path = "../../../../../crates/openshell-crypto" }
 openshell-testkit = { path = "../../../../testkit/testkit" }
 serde_json = "1"

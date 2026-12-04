@@ -15,6 +15,10 @@
 //! client is built only from these variables; it never reads `KUBECONFIG` or
 //! `~/.kube/config`, so a test can't reach a cluster the environment didn't
 //! name. A missing variable fails the test; it never skips it.
+//!
+//! Only cluster access lives here. A variable that only some installers
+//! publish, such as the OpenBao or image-pull Secret fixture, belongs to the
+//! suite that needs it and is documented there.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,7 +51,7 @@ pub trait KubeResultExt<T> {
 
 impl<T> KubeResultExt<T> for kube::Result<T> {
     fn kube_context(self, context: impl fmt::Display) -> Result<T> {
-        self.map_err(|error| Error::msg(format!("{context}: {error}")))
+        self.map_err(|error| Error::from_error(&error).context(context))
     }
 }
 
@@ -69,11 +73,14 @@ impl Cluster {
         let namespace =
             testkit::required_env(NAMESPACE_ENV, "the namespace of the gateway's Helm release")?;
         let release = testkit::required_env(RELEASE_ENV, "the gateway's Helm release name")?;
-        let kubeconfig = Kubeconfig::read_from(&path)
-            .map_err(|error| Error::msg(format!("read {KUBECONFIG_ENV} {path}: {error}")))?;
+        let kubeconfig = Kubeconfig::read_from(&path).map_err(|error| {
+            Error::from_error(&error).context(format!("read {KUBECONFIG_ENV} {path}"))
+        })?;
         let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
             .await
-            .map_err(|error| Error::msg(format!("load {KUBECONFIG_ENV} {path}: {error}")))?;
+            .map_err(|error| {
+                Error::from_error(&error).context(format!("load {KUBECONFIG_ENV} {path}"))
+            })?;
         openshell_crypto::tls::ensure_default_provider();
         let client = Client::try_from(config).kube_context("build the Kubernetes client")?;
         let group = kube::discovery::group(&client, SANDBOX_GROUP)
@@ -247,7 +254,7 @@ impl Cluster {
         {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
-            Err(error) => Err(Error::msg(format!("delete namespace {owned}: {error}"))),
+            Err(error) => Err(error).kube_context(format!("delete namespace {owned}")),
         });
     }
 
@@ -328,52 +335,6 @@ impl Cluster {
             .replace(name, &PostParams::default(), object)
             .await
             .kube_context(format!("replace Sandbox object {namespace}/{name}"))
-    }
-
-    /// GET `path` from `port` of pod `pod` in `namespace` through the API
-    /// server's pod proxy, with `headers`. With `scheme` `https` the API
-    /// server connects to the pod over TLS without verifying its certificate.
-    /// Returns `None` when the pod answers 404; fails when the pod doesn't
-    /// exist.
-    pub async fn pod_proxy_get(
-        &self,
-        namespace: &str,
-        pod: &str,
-        scheme: &str,
-        port: u16,
-        path: &str,
-        headers: &[(&str, &str)],
-    ) -> Result<Option<String>> {
-        use k8s_openapi::api::core::v1::Pod;
-
-        self.get_in::<Pod>(namespace, pod).await?;
-        let path = path.trim_start_matches('/');
-        let uri = format!("/api/v1/namespaces/{namespace}/pods/{scheme}:{pod}:{port}/proxy/{path}");
-        let what = format!("GET {path} from pod {namespace}/{pod}");
-        let mut request = http::Request::get(&uri);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        let request = request
-            .body(kube::client::Body::empty())
-            .map_err(|error| Error::msg(format!("{what}: build request: {error}")))?;
-        // `request_text` parses any JSON error body as a Kubernetes `Status`,
-        // which loses the pod's own status code and message.
-        let response = self.client.send(request).await.kube_context(&what)?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect_bytes()
-            .await
-            .kube_context(&what)?;
-        let body = String::from_utf8_lossy(&body).into_owned();
-        if status == http::StatusCode::NOT_FOUND {
-            Ok(None)
-        } else if status.is_success() {
-            Ok(Some(body))
-        } else {
-            Err(Error::msg(format!("{what}: HTTP {status}: {body}")))
-        }
     }
 }
 

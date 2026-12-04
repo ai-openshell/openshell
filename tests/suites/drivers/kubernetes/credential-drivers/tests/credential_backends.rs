@@ -2,10 +2,13 @@
 
 //! The gateway's credential driver keeps a provider's credential in its
 //! backend: a Kubernetes Secret in the release's namespace with
-//! `kubernetes-secrets`, or a KV entry in OpenBao with `vault`. The
-//! environment names the driver in `OPENSHELL_TEST_CREDENTIAL_DRIVER`; with
-//! `vault` it also publishes the OpenBao pod, whose KV API the test reads
-//! through the API server's pod proxy:
+//! `kubernetes-secrets`, or a KV entry in OpenBao with `vault`. The test
+//! looks for the credential's unique value among the entries the driver
+//! manages, so it doesn't depend on how the driver names them.
+//!
+//! The environment names the driver in `OPENSHELL_TEST_CREDENTIAL_DRIVER`.
+//! With `vault` it also publishes the OpenBao pod, whose KV API the test
+//! reads through the API server's pod proxy:
 //!
 //! | Variable | Meaning |
 //! |---|---|
@@ -14,142 +17,143 @@
 //! | `OPENSHELL_TEST_VAULT_TOKEN` | A token that may read the gateway's KV entries |
 
 use k8s_openapi::api::core::v1::Secret;
-use kube_support::{Cluster, KubeResultExt as _, k8s_openapi};
+use kube_support::kube::api::ListParams;
+use kube_support::kube::client::Body;
+use kube_support::{Cluster, KubeResultExt as _, k8s_openapi, kube};
+use serde_json::Value;
 use testkit::{Context, Credential, Error, Profile, ResultExt as _};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-/// The port OpenBao serves its API on, over TLS.
-const OPENBAO_PORT: u16 = 8200;
 const DRIVER_ENV: &str = "OPENSHELL_TEST_CREDENTIAL_DRIVER";
 const VAULT_NAMESPACE_ENV: &str = "OPENSHELL_TEST_VAULT_NAMESPACE";
 const VAULT_POD_ENV: &str = "OPENSHELL_TEST_VAULT_POD";
 const VAULT_TOKEN_ENV: &str = "OPENSHELL_TEST_VAULT_TOKEN";
 const CREDENTIAL_KEY: &str = "E2E_BACKEND_API_KEY";
+/// The label the `kubernetes-secrets` driver puts on the Secrets it manages.
+const MANAGED_SECRETS: &str = "app.kubernetes.io/managed-by=openshell";
+/// The KV v2 metadata path the `vault` driver keeps provider credentials
+/// under, with its default mount.
+const VAULT_CREDENTIALS: &str = "secret/metadata/openshell/provider-credentials";
 
-/// Where the provider's ordinary credential is stored. Its storage object
-/// is the provider itself, so both drivers name it from these fields.
-struct StoredCredential {
-    workspace: String,
-    provider_id: String,
-    provider_name: String,
-}
-
-impl StoredCredential {
-    /// The first 40 hex digits of the SHA-256 of the workspace, provider ID,
-    /// provider name and credential key, separated by NUL bytes.
-    fn hash(&self) -> testkit::Result<String> {
-        let input = [
-            self.workspace.as_str(),
-            &self.provider_id,
-            &self.provider_name,
-            CREDENTIAL_KEY,
-        ]
-        .join("\0");
-        let digest = openshell_crypto::sha256(input.as_bytes())
-            .map_err(|error| Error::msg(format!("hash the credential identity: {error}")))?;
-        Ok(digest
-            .iter()
-            .take(20)
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
-    }
-}
-
-/// The credential driver the gateway runs, and how to read its backend.
-struct Backend {
-    cluster: Cluster,
-    store: Store,
-}
-
-/// Where the driver keeps credentials.
-enum Store {
-    KubernetesSecrets,
-    Vault {
-        namespace: String,
-        pod: String,
-        token: String,
-    },
+/// Where the gateway's credential driver keeps credentials.
+enum Backend {
+    KubernetesSecrets(Cluster),
+    Vault(OpenBao),
 }
 
 impl Backend {
     async fn from_env() -> testkit::Result<Self> {
         let driver = testkit::required_env(DRIVER_ENV, "the gateway's credential driver")?;
-        let store = match driver.as_str() {
-            "kubernetes-secrets" => Store::KubernetesSecrets,
-            "vault" => Store::Vault {
-                namespace: testkit::required_env(
-                    VAULT_NAMESPACE_ENV,
-                    "the namespace of the OpenBao pod",
-                )?,
-                pod: testkit::required_env(VAULT_POD_ENV, "the OpenBao pod")?,
-                token: testkit::required_env(VAULT_TOKEN_ENV, "an OpenBao token")?,
-            },
-            other => {
-                return Err(Error::msg(format!(
-                    "{DRIVER_ENV} is {other}; expected kubernetes-secrets or vault"
-                )));
+        let cluster = Cluster::from_env().await?;
+        match driver.as_str() {
+            "kubernetes-secrets" => Ok(Self::KubernetesSecrets(cluster)),
+            "vault" => Ok(Self::Vault(OpenBao::from_env(&cluster)?)),
+            other => Err(Error::msg(format!(
+                "{DRIVER_ENV} is {other}; expected kubernetes-secrets or vault"
+            ))),
+        }
+    }
+
+    /// Whether any entry the driver manages stores `value`.
+    async fn stores(&self, value: &str) -> testkit::Result<bool> {
+        match self {
+            Self::KubernetesSecrets(cluster) => {
+                let secrets = cluster
+                    .api::<Secret>()
+                    .list(&ListParams::default().labels(MANAGED_SECRETS))
+                    .await
+                    .kube_context(format!("list Secrets labelled {MANAGED_SECRETS}"))?;
+                Ok(secrets.items.into_iter().any(|secret| {
+                    secret
+                        .data
+                        .unwrap_or_default()
+                        .values()
+                        .any(|stored| stored.0 == value.as_bytes())
+                }))
             }
-        };
+            Self::Vault(openbao) => {
+                let Some(listed) = openbao
+                    .get(&format!("{VAULT_CREDENTIALS}?list=true"))
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let keys = listed["data"]["keys"].as_array().ok_or_else(|| {
+                    Error::msg(format!(
+                        "OpenBao listed {VAULT_CREDENTIALS} without keys: {listed}"
+                    ))
+                })?;
+                let data = VAULT_CREDENTIALS.replacen("/metadata/", "/data/", 1);
+                for key in keys.iter().filter_map(Value::as_str) {
+                    if let Some(entry) = openbao.get(&format!("{data}/{key}")).await?
+                        && entry["data"]["data"]["value"].as_str() == Some(value)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// OpenBao's HTTP API, reached through the API server's pod proxy, which
+/// connects to the pod over TLS without verifying its certificate.
+struct OpenBao {
+    client: kube::Client,
+    /// The proxy URI of the pod's `v1/` API.
+    api: String,
+    token: String,
+}
+
+impl OpenBao {
+    /// The port OpenBao serves its API on.
+    const PORT: u16 = 8200;
+
+    fn from_env(cluster: &Cluster) -> testkit::Result<Self> {
+        let namespace =
+            testkit::required_env(VAULT_NAMESPACE_ENV, "the namespace of the OpenBao pod")?;
+        let pod = testkit::required_env(VAULT_POD_ENV, "the OpenBao pod")?;
         Ok(Self {
-            cluster: Cluster::from_env().await?,
-            store,
+            client: cluster.client().clone(),
+            api: format!(
+                "/api/v1/namespaces/{namespace}/pods/https:{pod}:{}/proxy/v1/",
+                Self::PORT
+            ),
+            token: testkit::required_env(VAULT_TOKEN_ENV, "an OpenBao token")?,
         })
     }
 
-    /// The stored credential value, or `None` if the backend has none.
-    async fn read(&self, credential: &StoredCredential) -> testkit::Result<Option<String>> {
-        let hash = credential.hash()?;
-        match &self.store {
-            Store::KubernetesSecrets => {
-                let name = format!("openshell-cred-{hash}");
-                let Some(secret) = self
-                    .cluster
-                    .api::<Secret>()
-                    .get_opt(&name)
-                    .await
-                    .kube_context(format!("get Secret {name}"))?
-                else {
-                    return Ok(None);
-                };
-                let value = secret
-                    .data
-                    .unwrap_or_default()
-                    .remove(CREDENTIAL_KEY)
-                    .ok_or_else(|| Error::msg(format!("Secret {name} has no {CREDENTIAL_KEY}")))?;
-                String::from_utf8(value.0)
-                    .map(Some)
-                    .map_err(|error| Error::msg(format!("Secret {name} is not UTF-8: {error}")))
-            }
-            Store::Vault {
-                namespace,
-                pod,
-                token,
-            } => {
-                let path = format!("v1/secret/data/openshell/provider-credentials/{hash}");
-                let Some(body) = self
-                    .cluster
-                    .pod_proxy_get(
-                        namespace,
-                        pod,
-                        "https",
-                        OPENBAO_PORT,
-                        &path,
-                        &[("X-Vault-Token", token)],
-                    )
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let entry: serde_json::Value = serde_json::from_str(&body)
-                    .map_err(|error| Error::msg(format!("OpenBao {path}: {error}: {body}")))?;
-                entry["data"]["data"]["value"]
-                    .as_str()
-                    .map(|value| Some(value.to_string()))
-                    .ok_or_else(|| Error::msg(format!("OpenBao {path} has no value: {body}")))
-            }
+    /// The JSON OpenBao answers `GET v1/{path}` with, or `None` when it
+    /// answers 404 with no errors, as it does for a missing KV entry.
+    async fn get(&self, path: &str) -> testkit::Result<Option<Value>> {
+        let what = format!("OpenBao GET v1/{path}");
+        let request = http::Request::get(format!("{}{path}", self.api))
+            .header("X-Vault-Token", &self.token)
+            .body(Body::empty())
+            .map_err(|error| Error::from_error(&error).context(&what))?;
+        // `Client::request` would parse OpenBao's JSON errors as a Kubernetes
+        // `Status`, which loses OpenBao's status code and message.
+        let response = self.client.send(request).await.kube_context(&what)?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect_bytes()
+            .await
+            .kube_context(&what)?;
+        let reply = || format!("{what}: HTTP {status}: {}", String::from_utf8_lossy(&body));
+        let json: Value = serde_json::from_slice(&body).context(reply())?;
+        if status.is_success() {
+            Ok(Some(json))
+        } else if status == http::StatusCode::NOT_FOUND
+            && json["errors"].as_array().is_some_and(Vec::is_empty)
+        {
+            Ok(None)
+        } else {
+            Err(Error::msg(reply()))
         }
     }
 }
@@ -178,34 +182,9 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
         !shown.stdout.contains(&value) && !shown.stderr.contains(&value),
         "provider get {provider} exposed the credential value"
     );
-    let listed = cx
-        .cli_find_listed(&["provider", "list"], "providers", &provider)
-        .await?
-        .ok_or_else(|| Error::msg(format!("provider list does not list {provider}")))?;
-    let field = |key: &str| {
-        listed[key]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| Error::msg(format!("provider {provider} is listed without a {key}")))
-    };
-    let credential = StoredCredential {
-        workspace: field("workspace")?,
-        provider_id: field("id")?,
-        provider_name: provider.clone(),
-    };
     testkit::ensure!(
-        !credential.provider_id.is_empty(),
-        "provider {provider} is listed with an empty ID"
-    );
-
-    let stored = backend.read(&credential).await?;
-    testkit::ensure!(
-        stored.is_some(),
-        "the backend has no credential for provider {provider}"
-    );
-    testkit::ensure!(
-        stored.as_deref() == Some(value.as_str()),
-        "the backend stored an unexpected value for provider {provider}"
+        backend.stores(&value).await?,
+        "the backend has no entry with the credential of provider {provider}"
     );
 
     cx.cli(["provider", "delete", &provider])
@@ -213,7 +192,7 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
         .success()
         .context(format!("delete provider {provider}"))?;
     testkit::ensure!(
-        backend.read(&credential).await?.is_none(),
+        !backend.stores(&value).await?,
         "the backend still has the credential of deleted provider {provider}"
     );
     Ok(())

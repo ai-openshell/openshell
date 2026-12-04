@@ -585,8 +585,8 @@ checksum = "19d374276b40fb8bbdee95aef7c7fa6b5316ec764510eb64b8dd0e2ed0d7e7f5"
 name = "credential-drivers"
 version = "0.0.0"
 dependencies = [
+ "http",
  "kube-support",
- "openshell-crypto",
  "openshell-testkit",
  "serde_json",
 ]
@@ -1922,13 +1922,11 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
- "http",
  "k8s-openapi",
  "kube",
  "openshell-crypto",
  "openshell-testkit",
  "serde",
- "serde_json",
 ]
 
 [[package]]
