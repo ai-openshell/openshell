@@ -4,21 +4,20 @@
 //! A materialized join of desired declarations and acknowledged attachments.
 //! Control-session liveness does not revoke an installed route.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use openshell_core::proto::{SandboxStatus, ServiceEndpoint};
 
 use super::*;
-use crate::persistence::object_view::ObjectView;
+use crate::persistence::object_view::{ObjectReader, ObjectView};
 
-const TYPES: &[&str] = &[
+#[cfg(test)]
+mod tests;
+
+const WORKSPACE_TYPES: &[&str] = &[
     "supervisor_service_installation",
     "sandbox",
     "service_endpoint",
-    "supervisor_session_owner",
-    "supervisor_instance_owner",
-    "supervisor_instance_assignment",
-    "supervisor_instance_report",
 ];
 
 type Frame = Option<(tokio::time::Instant, Result<ServiceRouteSnapshot, Status>)>;
@@ -131,6 +130,7 @@ impl Slot {
 #[derive(Default)]
 pub(super) struct Index {
     view: ObjectView,
+    authority: ObjectView,
     #[cfg(test)]
     pub refreshes: usize,
 }
@@ -168,7 +168,7 @@ impl Index {
         }
         let changes = self
             .view
-            .synchronize(&state.store, workspace, TYPES, TYPES)
+            .synchronize(&state.store, workspace, WORKSPACE_TYPES)
             .await
             .map_err(|_| Status::unavailable("discovery index storage unavailable or changing"))?;
         for changed in changes {
@@ -190,6 +190,35 @@ impl Index {
                 .encode_to_vec();
             }
         }
+        let installations = self.installations(workspace)?;
+        let mut authority_names = BTreeSet::new();
+        for installation in &installations {
+            if installation.routes.is_empty()
+                || !self
+                    .view
+                    .records
+                    .get(&installation.sandbox_id)
+                    .is_some_and(|r| r.object_type == "sandbox" && r.workspace == workspace)
+            {
+                continue;
+            }
+            authority_names.insert(("supervisor_session_owner", installation.sandbox_id.clone()));
+            if !installation.pool_route.is_empty() {
+                authority_names.extend(crate::supervisor_pool::app_endpoint_authority_names(
+                    &installation.pool_route,
+                    installation.ownership_epoch,
+                ));
+            }
+        }
+        self.authority
+            .synchronize_named(
+                &state.store,
+                &authority_names.into_iter().collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|_| {
+                Status::unavailable("discovery authority storage unavailable or changing")
+            })?;
         let names = self
             .view
             .records
@@ -223,14 +252,14 @@ impl Index {
             }
         }
         let mut routes = Vec::new();
-        for (position, installation) in self.installations(workspace)?.into_iter().enumerate() {
+        for (position, installation) in installations.into_iter().enumerate() {
             if position % 64 == 0 {
                 tokio::task::yield_now().await;
             }
             let Some(sandbox) = super::super::service_advertisement::current_sandbox_from(
                 state,
                 &installation,
-                &self.view,
+                self,
             )
             .await?
             else {
@@ -265,5 +294,35 @@ impl Index {
             )?);
         }
         finish_snapshot(routes)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectReader for Index {
+    async fn record(
+        &self,
+        object_type: &str,
+        id: &str,
+    ) -> crate::persistence::PersistenceResult<Option<crate::persistence::ObjectRecord>> {
+        match self.view.record(object_type, id).await? {
+            Some(record) => Ok(Some(record)),
+            None => self.authority.record(object_type, id).await,
+        }
+    }
+
+    async fn named_record(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        name: &str,
+    ) -> crate::persistence::PersistenceResult<Option<crate::persistence::ObjectRecord>> {
+        match self.view.named_record(object_type, workspace, name).await? {
+            Some(record) => Ok(Some(record)),
+            None => {
+                self.authority
+                    .named_record(object_type, workspace, name)
+                    .await
+            }
+        }
     }
 }

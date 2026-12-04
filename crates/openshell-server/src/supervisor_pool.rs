@@ -174,6 +174,15 @@ fn report_object_name(route: &str, auth_epoch: u64) -> String {
     format!("{route}:{auth_epoch}")
 }
 
+/// Global records needed to validate one acknowledged application attachment.
+pub fn app_endpoint_authority_names(route: &str, auth_epoch: u64) -> [(&'static str, String); 3] {
+    [
+        (ASSIGNMENT_OBJECT_TYPE, route.to_string()),
+        (OWNER_OBJECT_TYPE, route.to_string()),
+        (REPORT_OBJECT_TYPE, report_object_name(route, auth_epoch)),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MemberPayload {
     member_id: String,
@@ -5961,6 +5970,20 @@ mod tests {
             connected_at_ms: now_ms(),
         };
         fixture.write_report(report.clone()).await;
+        let mut authority = crate::persistence::object_view::ObjectView::default();
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authority.records.len(), 3);
+        assert!(
+            app_endpoint_attached_from(&authority, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         assert!(
             app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
@@ -6059,6 +6082,18 @@ mod tests {
                 .unwrap(),
             "old acknowledged report cannot authorize the new term"
         );
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !app_endpoint_attached_from(&authority, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         fixture
             .write_report(ReportPayload {
                 auth_epoch: 2,
@@ -6067,6 +6102,19 @@ mod tests {
             .await;
         assert!(
             app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authority.records.len(), 3);
+        assert!(
+            app_endpoint_attached_from(&authority, &sandbox, &endpoint)
                 .await
                 .unwrap()
         );
