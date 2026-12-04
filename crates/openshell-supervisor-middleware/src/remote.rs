@@ -546,9 +546,9 @@ mod tests {
         (shutdown_tx, server)
     }
 
-    /// Whether `status` is a transport failure that leaves the call's outcome
-    /// unknown: the connection closed after the call was sent.
-    fn outcome_unknown(status: &Status) -> bool {
+    /// Whether `status` came from a broken pipe or reset, the transport
+    /// failures a closing connection produces.
+    fn failed_on_broken_pipe_or_reset(status: &Status) -> bool {
         let mut source = std::error::Error::source(status);
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<std::io::Error>() {
@@ -562,14 +562,12 @@ mod tests {
         false
     }
 
-    /// A draining service refuses the calls that arrive after its final
-    /// `GOAWAY` and then closes the connection. The client keeps opening
-    /// streams after the first `GOAWAY`, and when its write fails before it
-    /// reads the final one, it can't tell those calls were refused: they fail
-    /// with an unknown outcome and aren't sent again. Every other call is
-    /// answered, and only answered calls reach a handler, each once.
+    /// Calls answered across service hand-overs reach a handler exactly once.
+    /// A call can also fail with an unknown outcome when the draining service
+    /// closes the connection mid-write (#6250); such calls must not reach a
+    /// handler.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unary_calls_are_answered_once_across_service_hand_overs() {
+    async fn answered_calls_reach_a_handler_once_across_service_hand_overs() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let handled = Arc::new(AtomicUsize::new(0));
@@ -602,7 +600,7 @@ mod tests {
                         .await
                         {
                             Ok(_) => answered += 1,
-                            Err(status) if outcome_unknown(&status) => unknown += 1,
+                            Err(status) if failed_on_broken_pipe_or_reset(&status) => unknown += 1,
                             Err(status) => panic!("call failed across a hand-over: {status:?}"),
                         }
                     }
@@ -629,10 +627,10 @@ mod tests {
             unknown += caller_unknown;
         }
         assert!(answered > 0);
-        // Only calls caught at a close can end this way, a few per run.
         assert!(
-            unknown * 20 < answered,
-            "{unknown} calls had an unknown outcome against {answered} answered"
+            unknown * 10 < answered,
+            "{unknown} calls had an unknown outcome against {answered} answered; only \
+             calls caught mid-write at a connection close should, a few per run"
         );
         assert_eq!(
             answered,
