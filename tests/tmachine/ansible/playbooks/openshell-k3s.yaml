@@ -261,57 +261,12 @@
         gateway_port: "{{ k3s_gateway_address.stdout.split()[1] }}"
       ansible.builtin.set_fact:
         k3s_gateway_ip: "{{ gateway_ip }}"
-        k3s_gateway_port: "{{ gateway_port }}"
-        k3s_gateway_authority: "{{ ('[' ~ gateway_ip ~ ']') if ':' in gateway_ip else gateway_ip }}:{{ gateway_port }}"
+        k3s_gateway_endpoint: >-
+          {{ ('https://openshell.openshell.svc.cluster.local:' ~ gateway_port) if k3s_tls
+             else ('http://' ~ (('[' ~ gateway_ip ~ ']') if ':' in gateway_ip else gateway_ip) ~ ':' ~ gateway_port) }}
 
-    # The chart's server certificate covers the Service DNS name but not its
-    # ClusterIP, and the node resolver cannot reach cluster DNS.
-    - name: Resolve the gateway Service name to its ClusterIP
-      ansible.builtin.lineinfile:
-        path: /etc/hosts
-        regexp: '\sopenshell\.openshell\.svc\.cluster\.local$'
-        line: "{{ k3s_gateway_ip }} openshell.openshell.svc.cluster.local"
-      when: k3s_tls
-
-    - name: Read chart client TLS Secret
-      ansible.builtin.command:
-        argv: [/usr/local/bin/k3s, kubectl, --namespace, openshell, get, secret, openshell-client-tls, --output, json]
-      register: k3s_client_tls
-      changed_when: false
-      no_log: true
-      when: k3s_tls
-
-    # The client registers the gateway after this, so create every directory
-    # it writes to as the test user.
-    - name: Create guest mTLS directory
-      ansible.builtin.file:
-        path: "/home/tmachine/{{ item }}"
-        state: directory
-        owner: tmachine
-        group: tmachine
-      loop:
-        - .config
-        - .config/openshell
-        - .config/openshell/gateways
-        - .config/openshell/gateways/tmachine
-        - .config/openshell/gateways/tmachine/mtls
-      when: k3s_tls
-
-    - name: Restrict guest mTLS directory
-      ansible.builtin.file:
-        path: /home/tmachine/.config/openshell/gateways/tmachine/mtls
-        mode: "0700"
-      when: k3s_tls
-
-    - name: Write guest client TLS bundle
-      ansible.builtin.copy:
-        content: "{{ (k3s_client_tls.stdout | from_json).data[item] | b64decode }}"
-        dest: "/home/tmachine/.config/openshell/gateways/tmachine/mtls/{{ item }}"
-        owner: tmachine
-        group: tmachine
-        mode: "0600"
-      loop: [ca.crt, tls.crt, tls.key]
-      no_log: true
+    - name: Install the client TLS bundle
+      ansible.builtin.include_tasks: k3s-client-mtls.yaml
       when: k3s_tls
 
     # Deployment readiness doesn't establish that the controller reconciles
@@ -325,9 +280,6 @@
   hosts: all
   gather_facts: false
   vars:
-    openshell_client_gateway_endpoint: >-
-      {{ ('https://openshell.openshell.svc.cluster.local:' ~ k3s_gateway_port)
-         if openshell_k3s_tls | default(false) | bool
-         else ('http://' ~ k3s_gateway_authority) }}
+    openshell_client_gateway_endpoint: "{{ k3s_gateway_endpoint }}"
   roles:
     - openshell_client
