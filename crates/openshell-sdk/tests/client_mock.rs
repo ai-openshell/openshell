@@ -34,8 +34,7 @@ fn selected_workspace(scope: &Option<proto::datamodel::v1::WorkspaceSelector>) -
         proto::datamodel::v1::workspace_selector::Selection::Workspace(workspace) => {
             Some(workspace)
         }
-        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_)
-        | proto::datamodel::v1::workspace_selector::Selection::Workspaces(_) => None,
+        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_) => None,
     }
 }
 

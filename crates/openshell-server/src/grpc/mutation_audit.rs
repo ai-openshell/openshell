@@ -598,7 +598,7 @@ pub(super) fn scoped(
 ) -> Vec<ResourceDetails> {
     let workspace = match selector.and_then(|selector| selector.selection.as_ref()) {
         Some(Selection::Workspace(name)) => Some(requested("workspace", name)),
-        Some(Selection::AllWorkspaces(_) | Selection::Workspaces(_)) | None => None,
+        Some(Selection::AllWorkspaces(_)) | None => None,
     };
     workspace.into_iter().chain(targets).collect()
 }

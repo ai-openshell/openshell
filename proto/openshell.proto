@@ -4563,11 +4563,9 @@ message SupervisorServiceAdvertisement {
   string service_domain = 5;
 }
 
-// Select one workspace, a finite set, or all active workspaces with an explicit platform grant.
+// Select one workspace, or all active workspaces with an explicit platform grant.
 message GetServiceRouteSnapshotRequest {
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
-  reserved 2;
-  reserved "workspaces";
 }
 message GetServiceRouteSnapshotResponse {
   ServiceRouteSnapshot snapshot = 1;
@@ -4578,8 +4576,6 @@ message GetServiceRouteSnapshotResponse {
 // routes during discovery errors; errors are not empty replacements.
 message WatchServiceRoutesRequest {
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
-  reserved 2;
-  reserved "workspaces";
 }
 message WatchServiceRoutesResponse {
   ServiceRouteSnapshot snapshot = 1;

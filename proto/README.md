@@ -55,9 +55,7 @@ identifies the service being exposed.
   explicitly document and authorize cross-workspace access. The supported
   public collections are sandboxes, sandbox templates, providers, and
   services. Service-route snapshot/watch discovery also accepts this selector
-  with explicit platform discovery authorization. Discovery additionally supports
-  `WorkspaceSelector.workspaces`, a `WorkspaceSet` of canonical `names` (1–64).
-  Other requests reject finite selections. The oneof enforces exclusivity.
+  with explicit platform discovery authorization.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions

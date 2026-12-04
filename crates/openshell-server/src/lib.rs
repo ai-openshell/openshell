@@ -663,6 +663,11 @@ impl ServerState {
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
         credentials: credentials::CredentialRuntime,
     ) -> Result<Self> {
+        let discovery = grpc::service_discovery::DiscoveryState::new(&config.auth.discovery)
+            .map_err(Error::config)?;
+        let discovery_watches = Arc::new(tokio::sync::Semaphore::new(
+            config.auth.discovery.max_watches,
+        ));
         let sandbox_identity =
             spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
@@ -708,8 +713,8 @@ impl ServerState {
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             supervisor_spread: Arc::default(),
-            discovery: grpc::service_discovery::DiscoveryState::default(),
-            discovery_watches: Arc::new(tokio::sync::Semaphore::new(32)),
+            discovery,
+            discovery_watches,
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
             middleware_registry: Arc::new(MiddlewareRegistry::default()),
             oidc_cache,

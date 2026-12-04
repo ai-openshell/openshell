@@ -42,13 +42,14 @@ pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, St
 const MAX_UNARY: usize = 16;
 const MAX_COLLECTIONS: usize = 4;
 const MAX_CACHED_WORKSPACES: usize = 16;
-const WATCHES_PER_PRINCIPAL: usize = 4;
+const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
 type CachedView = Option<(tokio::time::Instant, Result<ServiceRouteSnapshot, Status>)>;
 type CacheSlot = Arc<tokio::sync::Mutex<CachedView>>;
 
 #[derive(Debug)]
 pub struct DiscoveryState {
+    max_watches_per_principal: usize,
     unary: Arc<tokio::sync::Semaphore>,
     collections: Arc<tokio::sync::Semaphore>,
     shares: std::sync::Mutex<
@@ -60,6 +61,8 @@ pub struct DiscoveryState {
 impl Default for DiscoveryState {
     fn default() -> Self {
         Self {
+            max_watches_per_principal: openshell_core::config::DiscoveryLimits::default()
+                .max_watches_per_principal,
             unary: Arc::new(tokio::sync::Semaphore::new(MAX_UNARY)),
             collections: Arc::new(tokio::sync::Semaphore::new(MAX_COLLECTIONS)),
             shares: std::sync::Mutex::default(),
@@ -83,6 +86,27 @@ fn principal_key(principal: &Principal) -> Result<String, Status> {
 }
 
 impl DiscoveryState {
+    pub fn new(limits: &openshell_core::config::DiscoveryLimits) -> Result<Self, &'static str> {
+        if [limits.max_watches, limits.max_watches_per_principal]
+            .iter()
+            .any(|value| *value == 0 || *value > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return Err("discovery watch limits must be positive and fit semaphore capacity");
+        }
+        Ok(Self {
+            max_watches_per_principal: limits.max_watches_per_principal,
+            ..Self::default()
+        })
+    }
+
+    fn caller_limit(&self, watch: bool) -> usize {
+        if watch {
+            self.max_watches_per_principal
+        } else {
+            UNARY_PER_PRINCIPAL
+        }
+    }
+
     fn share(
         &self,
         key: String,
@@ -122,7 +146,7 @@ impl DiscoveryState {
         }
         permits.push(self.share(
             format!("{kind}:{}", principal_key(principal)?),
-            WATCHES_PER_PRINCIPAL,
+            self.caller_limit(watch),
         )?);
         Ok(permits)
     }
@@ -274,7 +298,6 @@ async fn authorize(
 #[derive(Clone, Debug)]
 enum Selection {
     Named(Vec<String>),
-    Set(Vec<String>),
     All,
 }
 
@@ -283,22 +306,6 @@ fn selection(
 ) -> Result<Selection, Status> {
     use openshell_core::proto::workspace_selector::Selection as Scope;
     match scope.and_then(|scope| scope.selection.as_ref()) {
-        Some(Scope::Workspaces(set)) => {
-            if set.names.is_empty() || set.names.len() > crate::auth::discovery::MAX_WORKSPACES {
-                return Err(Status::invalid_argument(
-                    "select between 1 and 64 workspaces",
-                ));
-            }
-            let mut names = set.names.clone();
-            for name in &names {
-                super::workspace::validate_workspace_name(name)?;
-            }
-            names.sort();
-            if names.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(Status::invalid_argument("duplicate workspace selection"));
-            }
-            Ok(Selection::Set(names))
-        }
         Some(Scope::AllWorkspaces(_)) => Ok(Selection::All),
         _ => Ok(Selection::Named(vec![
             selected_workspace_name(scope)?.to_string(),
@@ -334,7 +341,7 @@ async fn authorize_selection(
                 AuthzDenial::DiscoveryGrantRequired,
                 "all-workspaces discovery grant required",
             )),
-            Selection::Named(names) | Selection::Set(names) if !grant.all_workspaces => names
+            Selection::Named(names) if !grant.all_workspaces => names
                 .iter()
                 .find(|name| !grant.workspaces.contains(name))
                 .map_or_else(
@@ -365,7 +372,7 @@ async fn authorize_selection(
             }
             require_platform_admin(&state.admin_role, principal)
         }
-        Selection::Named(names) | Selection::Set(names) => {
+        Selection::Named(names) => {
             for name in names {
                 authorize(state, principal, name).await?;
             }
@@ -415,7 +422,7 @@ async fn selection_workspaces(
 ) -> Result<Vec<String>, Status> {
     match selection {
         Selection::All => active_workspaces(state).await,
-        Selection::Named(names) | Selection::Set(names) => {
+        Selection::Named(names) => {
             let mut active = Vec::new();
             for name in names {
                 match super::workspace::resolve_workspace(state.store.as_ref(), name).await {
@@ -871,6 +878,64 @@ mod tests {
     use crate::grpc::test_support::authed_request;
     use tokio_stream::StreamExt as _;
 
+    #[test]
+    fn watch_admission_supports_a_full_finite_grant_and_configured_budgets() {
+        use openshell_core::config::DiscoveryLimits;
+        let principal = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
+            certificate_sha256: "a".repeat(64),
+            expires_at_ms: i64::MAX,
+        });
+        for limit in [64, 3] {
+            let state = DiscoveryState::new(&DiscoveryLimits {
+                max_watches_per_principal: limit,
+                ..Default::default()
+            })
+            .unwrap();
+            let permits = (0..limit)
+                .map(|_| state.admit_caller(&principal, true).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                state.admit_caller(&principal, true).unwrap_err().code(),
+                tonic::Code::ResourceExhausted
+            );
+            assert!(state.admit_caller(&principal, false).is_ok());
+            drop(permits);
+            assert!(state.admit_caller(&principal, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn discovery_watch_limits_reject_invalid_capacity() {
+        use openshell_core::config::{DiscoveryLimits, GatewayAuthConfig};
+        let auth: GatewayAuthConfig = serde_json::from_value(serde_json::json!({
+            "discovery": {"max_watches_per_principal": 7}
+        }))
+        .unwrap();
+        assert_eq!(auth.discovery.max_watches, 128);
+        assert_eq!(
+            DiscoveryState::new(&auth.discovery)
+                .unwrap()
+                .caller_limit(true),
+            7
+        );
+        for invalid in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+            assert!(
+                DiscoveryState::new(&DiscoveryLimits {
+                    max_watches: invalid,
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                DiscoveryState::new(&DiscoveryLimits {
+                    max_watches_per_principal: invalid,
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+    }
+
     fn request() -> GetServiceRouteSnapshotRequest {
         GetServiceRouteSnapshotRequest {
             workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
@@ -1119,7 +1184,10 @@ mod tests {
         .unwrap()
         .into_inner();
         let first = stream.next().await.unwrap().unwrap().snapshot.unwrap();
-        assert_eq!(state.discovery_watches.available_permits(), 31);
+        assert_eq!(
+            state.discovery_watches.available_permits(),
+            state.config.auth.discovery.max_watches - 1
+        );
         report.lease_sequence = 2;
         accept(&state, &owner, &report, current_time_ms() + 14_000)
             .await
@@ -1152,7 +1220,9 @@ mod tests {
         assert!(withdrawn.routes.is_empty());
         drop(stream);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while state.discovery_watches.available_permits() != 32 {
+            while state.discovery_watches.available_permits()
+                != state.config.auth.discovery.max_watches
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -1247,7 +1317,7 @@ mod tests {
         let _all = state
             .discovery_watches
             .clone()
-            .acquire_many_owned(32)
+            .acquire_many_owned(u32::try_from(state.config.auth.discovery.max_watches).unwrap())
             .await
             .unwrap();
         let error = watch(
@@ -1297,7 +1367,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::PermissionDenied);
         assert!(stream.next().await.is_none());
-        assert_eq!(state.discovery_watches.available_permits(), 32);
+        assert_eq!(
+            state.discovery_watches.available_permits(),
+            state.config.auth.discovery.max_watches
+        );
     }
 
     #[tokio::test]
@@ -1322,7 +1395,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(state.discovery_watches.available_permits(), 32);
+        assert_eq!(
+            state.discovery_watches.available_permits(),
+            state.config.auth.discovery.max_watches
+        );
     }
 
     #[tokio::test]
@@ -1587,7 +1663,11 @@ mod tests {
 
     #[test]
     fn admission_bounds_each_principal_workspace_and_unary_pool_and_releases_capacity() {
-        let state = DiscoveryState::default();
+        let state = DiscoveryState::new(&openshell_core::config::DiscoveryLimits {
+            max_watches_per_principal: 4,
+            ..Default::default()
+        })
+        .unwrap();
         let a = vec!["a".into()];
         let b = vec!["b".into()];
         let mut watches = Vec::new();
@@ -1755,7 +1835,10 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::Unauthenticated);
             assert!(stream.next().await.is_none());
-            assert_eq!(state.discovery_watches.available_permits(), 32);
+            assert_eq!(
+                state.discovery_watches.available_permits(),
+                state.config.auth.discovery.max_watches
+            );
             assert!(
                 state
                     .discovery
@@ -1948,10 +2031,7 @@ mod tests {
                 .code(),
             tonic::Code::ResourceExhausted
         );
-        for scope in [
-            openshell_core::proto::all_workspaces_selector(),
-            openshell_core::proto::workspaces_selector(names),
-        ] {
+        for scope in [openshell_core::proto::all_workspaces_selector()] {
             get_snapshot(
                 &state,
                 reader_request(
@@ -2056,7 +2136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_capacity_rejects_before_finite_or_all_workspace_lookups() {
+    async fn exhausted_capacity_rejects_before_named_or_all_workspace_lookups() {
         for is_watch in [false, true] {
             for global in [false, true] {
                 for all in [false, true] {
@@ -2066,7 +2146,9 @@ mod tests {
                             state
                                 .discovery_watches
                                 .clone()
-                                .try_acquire_many_owned(32)
+                                .try_acquire_many_owned(
+                                    u32::try_from(state.config.auth.discovery.max_watches).unwrap(),
+                                )
                                 .unwrap()
                         } else {
                             state
@@ -2077,7 +2159,7 @@ mod tests {
                                 .unwrap()
                         }]]
                     } else {
-                        (0..WATCHES_PER_PRINCIPAL)
+                        (0..state.discovery.caller_limit(is_watch))
                             .map(|_| state.discovery.admit_caller(&principal, is_watch).unwrap())
                             .collect()
                     };
@@ -2088,9 +2170,7 @@ mod tests {
                         workspace_scope: Some(if all {
                             openshell_core::proto::all_workspaces_selector()
                         } else {
-                            openshell_core::proto::workspaces_selector(
-                                (0..64).map(|n| format!("team-{n}")).collect(),
-                            )
+                            openshell_core::proto::workspace_selector("default")
                         }),
                     };
                     let result = if is_watch {
@@ -2113,8 +2193,11 @@ mod tests {
                     assert_eq!(result.unwrap_err().code(), tonic::Code::ResourceExhausted);
                     drop(blockers);
                     assert_eq!(state.discovery.unary.available_permits(), MAX_UNARY);
-                    assert_eq!(state.discovery_watches.available_permits(), 32);
-                    let _callers = (0..WATCHES_PER_PRINCIPAL)
+                    assert_eq!(
+                        state.discovery_watches.available_permits(),
+                        state.config.auth.discovery.max_watches
+                    );
+                    let _callers = (0..state.discovery.caller_limit(is_watch))
                         .map(|_| state.discovery.admit_caller(&principal, is_watch).unwrap())
                         .collect::<Vec<_>>();
                 }
@@ -2188,12 +2271,18 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Unavailable);
             assert_eq!(error.message(), "service discovery preparation timed out");
             assert_eq!(state.discovery.unary.available_permits(), MAX_UNARY);
-            assert_eq!(state.discovery_watches.available_permits(), 32);
-            let _callers = (0..WATCHES_PER_PRINCIPAL)
+            assert_eq!(
+                state.discovery_watches.available_permits(),
+                state.config.auth.discovery.max_watches
+            );
+            let _callers = (0..state.discovery.caller_limit(is_watch))
+                .map(|_| state.discovery.admit_caller(&principal, is_watch).unwrap())
+                .collect::<Vec<_>>();
+            let _workspaces = (0..if is_watch { WATCHES_PER_WORKSPACE } else { 8 })
                 .map(|_| {
                     state
                         .discovery
-                        .admit(&principal, &["default".into()], is_watch)
+                        .admit_workspaces(&["default".into()], is_watch)
                         .unwrap()
                 })
                 .collect::<Vec<_>>();
@@ -2228,25 +2317,59 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
-        assert!(selection(Some(&openshell_core::proto::workspaces_selector(vec![]))).is_err());
-        assert!(
-            selection(Some(&openshell_core::proto::workspaces_selector(vec![
-                "default".into(),
-                "default".into()
-            ])))
-            .is_err()
-        );
-        let selected = GetServiceRouteSnapshotRequest {
-            workspace_scope: Some(openshell_core::proto::workspaces_selector(vec![
-                "default".into(),
-                "team-b".into(),
-            ])),
-        };
-        assert!(
-            get_snapshot(&state, reader_request(selected, &principal))
+        for workspace in ["default", "team-b"] {
+            let selected = GetServiceRouteSnapshotRequest {
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            };
+            assert!(
+                get_snapshot(&state, reader_request(selected, &principal))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finite_grant_supports_independent_workspace_watches_and_revocation() {
+        let (state, principal, dir) = reader_fixture(false).await;
+        let mut streams = Vec::new();
+        for workspace in ["default", "team-b"] {
+            let mut stream = watch(
+                &state,
+                reader_request(
+                    WatchServiceRoutesRequest {
+                        workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+                    },
+                    &principal,
+                ),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(stream.next().await.unwrap().is_ok());
+            streams.push(stream);
+        }
+        std::fs::write(
+            dir.path().join("grants.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "readers": [{"certificate_sha256": "a".repeat(64), "workspaces": ["team-b"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), streams[0].next())
                 .await
-                .is_ok()
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
         );
+        match tokio::time::timeout(Duration::from_millis(1500), streams[1].next()).await {
+            Ok(Some(Ok(_))) | Err(_) => {}
+            other => panic!("the still-granted workspace watch terminated: {other:?}"),
+        }
     }
 
     #[tokio::test]

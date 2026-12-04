@@ -117,15 +117,6 @@ pub fn workspace_selector(workspace: impl Into<String>) -> WorkspaceSelector {
     }
 }
 
-/// Build an explicit finite workspace scope for service-route discovery.
-pub fn workspaces_selector(workspaces: Vec<String>) -> WorkspaceSelector {
-    WorkspaceSelector {
-        selection: Some(workspace_selector::Selection::Workspaces(WorkspaceSet {
-            names: workspaces,
-        })),
-    }
-}
-
 /// Build a selector for every workspace supported by a cross-workspace request.
 pub fn all_workspaces_selector() -> WorkspaceSelector {
     WorkspaceSelector {

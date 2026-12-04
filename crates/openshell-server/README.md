@@ -535,15 +535,20 @@ name change changes configuration identity, withdrawing old discovery evidence
 until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
-Discovery accepts an explicit workspace, a `WorkspaceSelector.workspaces`
-variant containing 1–64 distinct `WorkspaceSet.names`, or the existing
-all-workspaces selector. The oneof enforces exclusivity; omission fails.
+Discovery accepts an explicit workspace or the existing all-workspaces selector;
+omission fails. Consumers of a finite grant open one watch per granted workspace
+and combine the resulting views, replacing only the updated workspace's routes.
 Workspace users retain role/scope/membership authorization for every requested
 workspace; all-workspaces access requires platform administration or a dedicated
 certificate grant. Discovery certificates carry `OU=discovery`, use the configured
 TLS client CA, and receive authority only through the operator-managed fingerprint
 mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
 principals. Certificate expiry and grant removal are rechecked on active watches.
+
+`gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
+bound concurrent watches per gateway process. Size these for the number of
+consumer replicas times their workspace subscriptions. Unary and per-workspace
+admission budgets remain independent.
 
 All-workspaces collection includes future active workspaces and omits terminating
 ones, without a fixed workspace-count ceiling. Active workspace metadata is

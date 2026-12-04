@@ -84,10 +84,6 @@ pub async fn authorize_list_workspace_selector(
                 .await
                 .map(AuthorizedWorkspaceScope::Workspace)
         }
-        WorkspaceSelection::Workspaces(_) => Err(openshell_core::rpc_error::invalid_argument(
-            "workspace_scope",
-            "finite workspace selection is not supported by this request",
-        )),
         WorkspaceSelection::AllWorkspaces(_) => {
             require_platform_admin(admin_role, principal)?;
             Ok(AuthorizedWorkspaceScope::AllWorkspaces)
@@ -101,10 +97,6 @@ pub async fn authorize_list_workspace_selector(
 pub fn selected_workspace_name(selector: Option<&WorkspaceSelector>) -> Result<&str, Status> {
     match selected_workspace(selector)? {
         WorkspaceSelection::Workspace(workspace) => Ok(workspace),
-        WorkspaceSelection::Workspaces(_) => Err(openshell_core::rpc_error::invalid_argument(
-            "workspace_scope",
-            "finite workspace selection is not supported by this request",
-        )),
         WorkspaceSelection::AllWorkspaces(_) => Err(openshell_core::rpc_error::invalid_argument(
             "workspace_scope",
             "all_workspaces is not supported by this request",
@@ -570,30 +562,6 @@ mod tests {
         assert_eq!(
             err.message(),
             "all_workspaces is not supported by this request"
-        );
-    }
-
-    #[tokio::test]
-    async fn finite_discovery_scope_is_rejected_by_other_workspace_apis() {
-        let store = test_store().await;
-        let selector = openshell_core::proto::workspaces_selector(vec!["default".into()]);
-        assert_eq!(
-            selected_workspace_name(Some(&selector)).unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-        let admin = user_principal("platform-admin", &["openshell-admin"]);
-        assert_eq!(
-            authorize_list_workspace_selector(
-                &store,
-                "openshell-admin",
-                &admin,
-                Some(&selector),
-                MinWorkspaceRole::User
-            )
-            .await
-            .unwrap_err()
-            .code(),
-            tonic::Code::InvalidArgument
         );
     }
 

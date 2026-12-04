@@ -2746,19 +2746,33 @@ Snapshot and watch requests reserve caller/global capacity before workspace
 lookups. Setup and each watch refresh have a ten-second deadline covering
 collection and final reauthorization.
 
-Finite selections use the `workspace_scope` oneof, for example:
+Select one workspace per snapshot or watch:
 
 ```json
-{"workspaceScope":{"workspaces":{"names":["team-a","team-b"]}}}
+{"workspaceScope":{"workspace":"team-a"}}
 ```
 
-Select one workspace with `workspaceScope.workspace`, or the whole platform with
-`workspaceScope.allWorkspaces`. A finite set accepts 1–64 distinct canonical names;
+For a finite grant, open one watch per granted workspace and combine the views.
+Each snapshot replaces only that workspace's routes. Keep each workspace's
+replacement and error state separate. Select the whole platform with `workspaceScope.allWorkspaces`;
 all-workspaces discovery has no fixed workspace-count ceiling. It includes future
 active workspaces and omits terminating ones, with a 4-MiB active-workspace metadata
 budget and the collection deadline. A finite grant cannot request whole-platform
 scope. Ordinary workspace users retain their membership checks.
 
-Finite and all-workspace requests use principal/global capacity independently of
+All-workspace requests use principal/global capacity independently of
 per-workspace tenant quotas. Installation-record limits apply per workspace;
 route and response-size limits also apply to the combined view.
+
+Watch admission limits apply per gateway process:
+
+```toml
+[openshell.gateway.auth.discovery]
+max_watches = 128
+max_watches_per_principal = 64
+```
+
+Both values must be positive. Size the budgets for the number of consumer
+replicas multiplied by their workspace subscriptions, allowing for reconnects.
+Identities sharing a certificate share the per-principal budget. Unary snapshot
+requests and per-workspace tenant quotas retain separate admission budgets.

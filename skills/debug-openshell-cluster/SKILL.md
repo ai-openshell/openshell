@@ -2040,9 +2040,12 @@ are validated at startup; reload failures produce rate-limited diagnostics.
 Verify the projected grant file on every replica;
 propagation precedes the gateway's one-second refresh and bounded collection
 rechecks. Do not replace a discovery identity with an operator certificate.
-Single, finite-set, and all-workspaces discovery require explicit selectors;
-finite sets use `workspace_scope.workspaces.names` (1–64 names). All-workspaces
-has no 64-row ceiling, and platform consumers do not take per-tenant permits.
+Discovery requests explicitly select one workspace or all workspaces. A finite
+grant authorizes separate watches for each listed workspace; consumers combine
+their views. Check `openshell.gateway.auth.discovery.max_watches` (128) and
+`max_watches_per_principal` (64) against the subscription and consumer-replica
+counts on each gateway. All-workspaces has no 64-row ceiling, and platform
+consumers do not take per-tenant permits.
 Workspace users retain membership checks and cannot request platform scope.
 
 ## Azure PostgreSQL workload identity
