@@ -318,6 +318,8 @@ use tracing_bus::TracingLogBus;
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
     pub config_file: Option<config_file::ConfigFile>,
+    /// Files merged into `config_file`, base first, then drop-in configs.
+    pub config_sources: Vec<PathBuf>,
     pub guest_tls: Option<compute::driver_config::GuestTlsPaths>,
     pub network_trust: Option<NetworkSupervisorTrustBundle>,
     pub compute_driver: ComputeDriverSelection,
@@ -423,6 +425,7 @@ pub struct ServerState {
     /// Optional selected-driver authenticator for the `IssueSandboxToken`
     /// bootstrap path.
     pub compute_driver_authenticator: Option<Arc<auth::compute_driver::ComputeDriverAuthenticator>>,
+    dedicated_warm_pool: Option<Arc<supervisor_pool::SupervisorPool>>,
 
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
@@ -713,6 +716,7 @@ impl ServerState {
             extension_jwt_issuer: None,
             sandbox_session_jwt_authority: None,
             compute_driver_authenticator: None,
+            dedicated_warm_pool: None,
             peer_authenticator: None,
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
@@ -808,6 +812,7 @@ pub(crate) async fn run_server(
     let ServerStartupConfig {
         config,
         config_file,
+        config_sources: _,
         guest_tls,
         network_trust,
         compute_driver,
@@ -1070,6 +1075,26 @@ pub(crate) async fn run_server(
         )
         .start(shutdown_rx.clone());
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+    }
+
+    if let Some(supervision) = state.compute.dedicated_warm_supervision() {
+        if config.tls.is_none() {
+            return Err(Error::config(
+                "dedicated warm pools require gateway TLS for supervisor registration",
+            ));
+        }
+        let authority = state.sandbox_session_jwt_authority.clone().ok_or_else(|| {
+            Error::config("dedicated warm pools require gateway JWT signing material")
+        })?;
+        let pool = supervisor_pool::SupervisorPool::new_dedicated(
+            state.store.clone(),
+            supervision.controller().clone(),
+            authority,
+            state.credentials.clone(),
+            state.replica_id.clone(),
+        );
+        pool.start(shutdown_rx.clone());
+        state.dedicated_warm_pool = Some(pool);
     }
 
     if state.sandbox_session_jwt_authority.is_some()
@@ -1800,8 +1825,9 @@ async fn terminate_signal() {
 }
 
 pub use compute::{
-    AcquiredRemoteDriverEndpoint, DriverWatchStream, ManagedDriverProcess, SharedComputeDriver,
-    SharedComputeDriverAppEndpoints, SharedComputeDriverConfigurationUpdates,
+    AcquiredRemoteDriverEndpoint, DriverProcessState, DriverWatchStream, GracefulStop,
+    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverAppEndpoints,
+    SharedComputeDriverConfigurationUpdates,
 };
 
 /// Driver instance returned by a compiled compute-driver factory.
@@ -1896,12 +1922,65 @@ pub trait ComputeDriverFactory: Send + Sync {
     }
 }
 
+/// A driver process that detection started and found available.
+///
+/// The same process serves once it is built, so detection never starts a
+/// driver it then has to stop. Dropping it without building stops it.
+pub struct DetectedDriver(Box<dyn std::any::Any + Send>);
+
+impl DetectedDriver {
+    /// Hand a started driver to the build step that will configure it.
+    pub fn new<T: Send + 'static>(driver: T) -> Self {
+        Self(Box::new(driver))
+    }
+}
+
+/// What a table-aware detection probe found.
+pub enum DriverDetection {
+    /// The driver can serve with this table. It may carry the running driver
+    /// process, which the factory's build step takes with
+    /// [`ComputeDriverBuildContext::take_detected_driver`].
+    Available(Option<DetectedDriver>),
+    /// The driver's backend is not reachable with this table.
+    Unavailable(String),
+    /// The driver rejected this table.
+    InvalidConfig(String),
+    /// Starting the driver failed for another reason, such as a crash or a
+    /// timeout. Unlike an unreachable backend, this stops startup instead of
+    /// falling through to another driver.
+    Failed(String),
+}
+
+/// What a table-aware detection probe receives.
+pub struct DriverDetectionContext<'a> {
+    /// The driver's merged `[openshell.drivers.<name>]` table.
+    pub table: &'a toml::map::Map<String, toml::Value>,
+    /// `driver_dir` from `[openshell.gateway]`.
+    pub driver_dir: Option<&'a Path>,
+    pub gateway_log_level: &'a str,
+}
+
+/// A table-aware detection probe.
+pub type DriverDetectFn = fn(&DriverDetectionContext<'_>) -> DriverDetection;
+
+/// The driver a registration's detection started, shared by its clones.
+type DetectedSlot = Arc<Mutex<Option<DetectedDriver>>>;
+
+#[derive(Clone, Copy)]
+enum DetectionProbe {
+    /// A cheap probe of the environment.
+    Environment(fn() -> bool),
+    /// A probe that needs the operator's table and may start the driver.
+    Table(DriverDetectFn),
+}
+
 /// One named compiled-driver registration.
 #[derive(Clone)]
 pub struct ComputeDriverRegistration {
     name: String,
     detection_priority: u16,
-    detect: Option<fn() -> bool>,
+    detect: Option<DetectionProbe>,
+    detected: DetectedSlot,
     factory: Arc<dyn ComputeDriverFactory>,
     telemetry_category: TelemetryComputeDriver,
     in_process_tracing: Option<openshell_otel::ComputeDriverTracing>,
@@ -1931,11 +2010,21 @@ impl ComputeDriverRegistration {
         Ok(Self {
             name,
             detection_priority,
-            detect,
+            detect: detect.map(DetectionProbe::Environment),
+            detected: DetectedSlot::default(),
             factory: Arc::new(factory),
             telemetry_category: TelemetryComputeDriver::custom(),
             in_process_tracing: None,
         })
+    }
+
+    /// Detect this driver with its own table instead of an environment
+    /// probe. The probe's result decides whether the driver is auto-selected;
+    /// an invalid table is logged and the next candidate is tried.
+    #[must_use]
+    pub fn with_table_detection(mut self, probe: DriverDetectFn) -> Self {
+        self.detect = Some(DetectionProbe::Table(probe));
+        self
     }
 
     /// Assign a bounded telemetry category chosen by the binary composition
@@ -1971,9 +2060,23 @@ pub struct ComputeDriverRegistry {
     drivers: BTreeMap<String, ComputeDriverRegistration>,
 }
 
+/// A candidate that auto-detection passed over.
+#[derive(Clone, Debug)]
+pub(crate) struct SkippedDriver {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    /// The candidate's table is invalid, which an operator probably wants to
+    /// hear about.
+    pub(crate) invalid_config: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ComputeDriverDetection {
     available: Vec<String>,
+    /// Why each candidate that was probed and not selected was passed over.
+    skipped: Vec<SkippedDriver>,
+    /// A candidate whose start failed outright, as `(driver, reason)`.
+    failure: Option<(String, String)>,
 }
 
 impl ComputeDriverDetection {
@@ -1989,6 +2092,15 @@ pub(crate) enum ComputeDriverSelection {
 }
 
 impl ComputeDriverSelection {
+    /// The candidates auto-detection passed over before it chose a driver. A
+    /// configured driver passes over none.
+    pub(crate) fn skipped(&self) -> &[SkippedDriver] {
+        match self {
+            Self::Configured { .. } => &[],
+            Self::AutoDetected(detection) => &detection.skipped,
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Configured { name } => name,
@@ -2053,7 +2165,11 @@ impl ComputeDriverRegistry {
             .and_then(ComputeDriverRegistration::in_process_tracing)
     }
 
-    fn detect(&self) -> ComputeDriverDetection {
+    fn detect(
+        &self,
+        file: Option<&config_file::ConfigFile>,
+        gateway_log_level: &str,
+    ) -> ComputeDriverDetection {
         let mut candidates = self
             .drivers
             .values()
@@ -2064,23 +2180,147 @@ impl ComputeDriverRegistry {
                 .cmp(&right.detection_priority)
                 .then_with(|| left.name.cmp(&right.name))
         });
-        let available = candidates
-            .into_iter()
-            .filter(|registration| registration.detect.is_some_and(|detect| detect()))
-            .map(|registration| registration.name.clone())
-            .collect();
-        ComputeDriverDetection { available }
+        let mut available = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failure = None;
+        for registration in candidates {
+            match registration.detect {
+                Some(DetectionProbe::Environment(detect)) => {
+                    if detect() {
+                        available.push(registration.name.clone());
+                    } else {
+                        skipped.push(SkippedDriver {
+                            name: registration.name.clone(),
+                            reason: "not detected".to_string(),
+                            invalid_config: false,
+                        });
+                    }
+                }
+                Some(DetectionProbe::Table(probe)) => {
+                    // A probe may start the driver, so run it only while no
+                    // earlier candidate has been found.
+                    if !available.is_empty() {
+                        continue;
+                    }
+                    // Normalize legacy keys in a copy for this candidate alone, so
+                    // the driver sees the same table it would after selection
+                    // and no other candidate's trust configuration changes.
+                    let mut candidate = file.cloned();
+                    if let Some(candidate) = candidate.as_mut()
+                        && let Err(error) = config_file::normalize_legacy_podman_ca_bundle(
+                            candidate,
+                            &registration.name,
+                        )
+                    {
+                        skipped.push(SkippedDriver {
+                            name: registration.name.clone(),
+                            reason: error.to_string(),
+                            invalid_config: true,
+                        });
+                        continue;
+                    }
+                    let file = candidate.as_ref();
+                    let table = file
+                        .map(|file| {
+                            config_file::driver_table(
+                                &registration.name,
+                                &file.openshell.gateway,
+                                file.openshell.drivers.get(&registration.name),
+                            )
+                        })
+                        .and_then(|value| match value {
+                            toml::Value::Table(table) => Some(table),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let context = DriverDetectionContext {
+                        table: &table,
+                        driver_dir: file
+                            .and_then(|file| file.openshell.gateway.driver_dir.as_deref()),
+                        gateway_log_level,
+                    };
+                    match probe(&context) {
+                        DriverDetection::Available(driver) => {
+                            // Replacing an earlier detection stops that driver.
+                            *registration
+                                .detected
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
+                            available.push(registration.name.clone());
+                        }
+                        DriverDetection::Unavailable(reason) => {
+                            skipped.push(SkippedDriver {
+                                name: registration.name.clone(),
+                                reason,
+                                invalid_config: false,
+                            });
+                        }
+                        DriverDetection::Failed(reason) => {
+                            failure = Some((registration.name.clone(), reason));
+                            break;
+                        }
+                        DriverDetection::InvalidConfig(reason) => {
+                            skipped.push(SkippedDriver {
+                                name: registration.name.clone(),
+                                reason,
+                                invalid_config: true,
+                            });
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        ComputeDriverDetection {
+            available,
+            skipped,
+            failure,
+        }
     }
 
     pub(crate) fn select(&self, configured_driver: Option<&str>) -> Result<ComputeDriverSelection> {
+        self.select_with_file(configured_driver, None, "info")
+    }
+
+    /// Select the configured driver, or auto-detect one using the tables in
+    /// `file`.
+    pub(crate) fn select_with_file(
+        &self,
+        configured_driver: Option<&str>,
+        file: Option<&config_file::ConfigFile>,
+        gateway_log_level: &str,
+    ) -> Result<ComputeDriverSelection> {
         match configured_driver {
             None => {
-                let detection = self.detect();
+                let detection = self.detect(file, gateway_log_level);
+                if let Some((name, reason)) = &detection.failure {
+                    return Err(Error::execution(format!(
+                        "compute driver '{name}' failed while auto-detection started it: {reason}"
+                    )));
+                }
                 if detection.selected().is_none() {
-                    return Err(Error::config(
+                    let reasons = detection
+                        .skipped
+                        .iter()
+                        .map(|skipped| {
+                            let invalid = if skipped.invalid_config {
+                                "invalid configuration: "
+                            } else {
+                                ""
+                            };
+                            format!("{}: {invalid}{}", skipped.name, skipped.reason)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let detail = if reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({reasons})")
+                    };
+                    return Err(Error::config(format!(
                         "no compute driver configured and auto-detection found no suitable installed \
-                        driver; set --compute-driver <name> or OPENSHELL_COMPUTE_DRIVER=<name>",
-                    ));
+                        driver{detail}; set --compute-driver <name> or OPENSHELL_COMPUTE_DRIVER=<name>"
+                    )));
                 }
                 Ok(ComputeDriverSelection::AutoDetected(detection))
             }
@@ -2146,6 +2386,21 @@ impl ComputeDriverConfigContext<'_> {
         self.driver_startup.gateway_tls_enabled
     }
 
+    /// `driver_dir` from `[openshell.gateway]`: where launched compute-driver
+    /// binaries are searched for first.
+    #[must_use]
+    pub fn driver_dir(&self) -> Option<&Path> {
+        self.driver_startup
+            .file
+            .and_then(|file| file.openshell.gateway.driver_dir.as_deref())
+    }
+
+    /// The selected driver's merged TOML table, undecoded. A launched driver
+    /// parses and validates it itself.
+    pub fn driver_table(&self) -> Result<toml::map::Map<String, toml::Value>> {
+        compute::driver_config::driver_table_from_context(self.driver_startup, self.driver_name)
+    }
+
     /// Deserialize the selected driver's merged TOML table.
     pub fn driver_config<T>(&self) -> Result<T>
     where
@@ -2159,19 +2414,68 @@ pub struct ComputeDriverBuildContext<'a> {
     config: ComputeDriverConfigContext<'a>,
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
+    dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
+    /// Pool size limits from `[openshell.gateway.supervisor_pool]`, defaults
+    /// filled in.
+    supervisor_pool_limits: openshell_supervisor_control::PoolLimits,
+    /// The driver this driver's detection started, if it did.
+    detected: DetectedSlot,
+    /// The gateway's budget for preparing images
+    /// (`image_preparation_timeout_seconds`).
+    image_preparation_timeout: Duration,
+    gateway_launch_signing_enabled: bool,
 }
 
 impl ComputeDriverBuildContext<'_> {
+    /// The gateway's budget for preparing images, which includes the images
+    /// a driver pulls while it is constructed.
+    #[must_use]
+    pub fn image_preparation_timeout(&self) -> Duration {
+        self.image_preparation_timeout
+    }
+
+    /// Take the driver process that auto-detection started and kept running
+    /// for this driver, if its type is `T`. Detection happens once, so a
+    /// second call returns `None`.
+    pub fn take_detected_driver<T: 'static>(&self) -> Option<T> {
+        let mut slot = self
+            .detected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detected = slot.take()?;
+        match detected.0.downcast::<T>() {
+            Ok(driver) => Some(*driver),
+            Err(other) => {
+                *slot = Some(DetectedDriver(other));
+                None
+            }
+        }
+    }
+
     /// Register an optional in-process application endpoint resolver during build.
     /// Existing factories need not provide this extension.
     pub fn register_app_endpoints(&self, resolver: SharedComputeDriverAppEndpoints) -> Result<()> {
         self.app_endpoint_resolver
             .set(resolver)
             .map_err(|_| Error::config("application endpoint resolver already registered"))
+    }
+
+    /// Whether this gateway can mint authenticated runtime launch material.
+    #[must_use]
+    pub fn gateway_launch_signing_enabled(&self) -> bool {
+        self.gateway_launch_signing_enabled
+    }
+
+    /// Gateway-owned preparation and claims for dedicated warm capacity.
+    /// This does not enable the shared supervisor stream or mint host tokens.
+    pub fn dedicated_warm_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
+        self.dedicated_warm_supervision
+            .get_or_init(openshell_supervisor_control::SharedSupervision::new)
+            .clone()
     }
 
     /// The gateway's coordination of the shared supervisor pool, for an
@@ -2188,6 +2492,7 @@ impl ComputeDriverBuildContext<'_> {
                 if let Some(recovery_timeout_secs) = self.supervisor_recovery_timeout_secs {
                     supervision.set_recovery_timeout_secs(recovery_timeout_secs);
                 }
+                supervision.set_pool_limits(self.supervisor_pool_limits);
                 supervision
             })
             .clone()
@@ -2325,9 +2630,15 @@ async fn build_compute_runtime(
     let supervisor_pool = driver_startup
         .file
         .and_then(|file| file.openshell.gateway.supervisor_pool);
+    let supervisor_pool_limits = supervisor_pool
+        .map(|pool| pool.limits())
+        .transpose()
+        .map_err(|error| Error::config(format!("openshell.gateway.supervisor_pool: {error}")))?
+        .unwrap_or_default();
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
+            let dedicated_warm_supervision = OnceLock::new();
             let app_endpoint_resolver = OnceLock::new();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
@@ -2339,9 +2650,16 @@ async fn build_compute_runtime(
                 },
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
+                dedicated_warm_supervision: &dedicated_warm_supervision,
                 app_endpoint_resolver: &app_endpoint_resolver,
+                gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
+                supervisor_pool_limits,
+                detected: registration.detected.clone(),
+                image_preparation_timeout: Duration::from_secs(u64::from(
+                    config.image_preparation_timeout_seconds,
+                )),
             };
             let (instance, image_updates) = registration
                 .factory
@@ -2368,6 +2686,7 @@ async fn build_compute_runtime(
                 .map_err(|error| {
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
+                .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates)
                 .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
@@ -3005,12 +3324,14 @@ mod tests {
     fn shared_supervision_is_always_a_pool_tuned_by_its_table() {
         let endpoint_overrides = std::collections::BTreeMap::new();
         let (_shutdown, shutdown_rx) = watch::channel(false);
-        for (configured, offered) in [
+        let tuned = openshell_supervisor_control::PoolLimits::new(64, 8).unwrap();
+        for (configured, offered, limits) in [
             (
                 None,
                 openshell_supervisor_control::POOL_RECOVERY_TIMEOUT_SECS,
+                openshell_supervisor_control::PoolLimits::default(),
             ),
-            (Some(75), 75),
+            (Some(75), 75, tuned),
         ] {
             let shared = std::sync::OnceLock::new();
             let context = super::ComputeDriverBuildContext {
@@ -3031,16 +3352,24 @@ mod tests {
                 },
                 shutdown_rx: shutdown_rx.clone(),
                 shared_supervision: &shared,
+                detected: crate::DetectedSlot::default(),
+                image_preparation_timeout: Duration::from_mins(30),
+                dedicated_warm_supervision: &std::sync::OnceLock::new(),
                 app_endpoint_resolver: &std::sync::OnceLock::new(),
                 supervisor_recovery_timeout_secs: configured,
+                supervisor_pool_limits: limits,
+                gateway_launch_signing_enabled: false,
             };
+            assert!(!context.gateway_launch_signing_enabled());
             // The driver asks for shared supervision as before; it is the
-            // pool, with the configured recovery deadline or the default.
+            // pool, with the configured recovery deadline and limits or the
+            // defaults.
             let supervision = context.shared_supervision();
             assert_eq!(
                 supervision.controller().pool_recovery_timeout_secs(),
                 offered
             );
+            assert_eq!(supervision.controller().pool_limits(), limits);
             assert_eq!(
                 context
                     .shared_supervision()
@@ -3187,11 +3516,22 @@ mod tests {
 
     async fn start_plaintext_gateway_listener()
     -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        start_plaintext_gateway_listener_with_service_routing(true).await
+    }
+
+    async fn start_plaintext_gateway_listener_with_service_routing(
+        enabled: bool,
+    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind test listener");
         let listen_addr = listener.local_addr().expect("failed to read local addr");
-        let state = test_state(listen_addr, false).await;
+        let mut state = test_state(listen_addr, false).await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .service_routing
+            .enabled = enabled;
         let service = MultiplexService::new(state);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(serve_gateway_listener(
@@ -3205,6 +3545,21 @@ mod tests {
             shutdown_rx,
         ));
         (listen_addr, shutdown_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn gateway_routing_opt_out_keeps_control_plane_available() {
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with_service_routing(false).await;
+        let mut client = OpenShellClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        client.health(HealthRequest {}).await.unwrap();
+        let response = send_plain_http(addr, format!(
+            "GET /app HTTP/1.1\r\nHost: default--demo--web.openshell.localhost:{}\r\nConnection: close\r\n\r\n", addr.port()
+        )).await;
+        assert!(response.starts_with("HTTP/1.1 404"));
+        stop_listener(shutdown, handle).await;
     }
 
     #[tokio::test]
@@ -3870,6 +4225,139 @@ mod tests {
         assert_eq!(registration.name, "detected");
     }
 
+    mod table_detection {
+        use super::*;
+        use crate::{DriverDetectFn, DriverDetection, DriverDetectionContext};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LATER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+        fn invalid(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::InvalidConfig("unknown key".to_string())
+        }
+
+        fn unavailable(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Unavailable("no socket".to_string())
+        }
+
+        fn available(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Available(None)
+        }
+
+        fn failed(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Failed("crashed".to_string())
+        }
+
+        fn rejects_the_legacy_ca_alias(context: &DriverDetectionContext<'_>) -> DriverDetection {
+            if context.table.contains_key("additional_ca_bundle") {
+                DriverDetection::InvalidConfig("unknown key additional_ca_bundle".to_string())
+            } else {
+                DriverDetection::Available(None)
+            }
+        }
+
+        fn counted(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            LATER_PROBES.fetch_add(1, Ordering::SeqCst);
+            DriverDetection::Available(None)
+        }
+
+        fn registry(
+            candidates: &[(&str, u16, DriverDetectFn)],
+        ) -> super::super::ComputeDriverRegistry {
+            let mut registry = super::super::ComputeDriverRegistry::new();
+            for (name, priority, probe) in candidates {
+                registry
+                    .install(
+                        super::super::ComputeDriverRegistration::new(
+                            *name,
+                            *priority,
+                            None,
+                            TestComputeDriverFactory,
+                        )
+                        .unwrap()
+                        .with_table_detection(*probe),
+                    )
+                    .unwrap();
+            }
+            registry
+        }
+
+        #[test]
+        fn an_invalid_table_or_unavailable_backend_falls_through_to_the_next_candidate() {
+            let registry = registry(&[
+                ("broken", 100, invalid),
+                ("absent", 150, unavailable),
+                ("working", 200, available),
+            ]);
+            let selection = registry.select(None).unwrap();
+            assert_eq!(selection.name(), "working");
+
+            // What was passed over stays available for logging once tracing
+            // is installed.
+            let skipped = selection.skipped();
+            assert_eq!(skipped.len(), 2);
+            assert!(skipped[0].name == "broken" && skipped[0].invalid_config);
+            assert!(skipped[1].name == "absent" && !skipped[1].invalid_config);
+        }
+
+        #[test]
+        fn candidates_after_the_first_available_one_are_not_started() {
+            LATER_PROBES.store(0, Ordering::SeqCst);
+            let registry = registry(&[("first", 100, available), ("later", 200, counted)]);
+            assert_eq!(registry.select(None).unwrap().name(), "first");
+            assert_eq!(LATER_PROBES.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn the_error_lists_every_candidates_reason() {
+            let registry = registry(&[("broken", 100, invalid), ("absent", 200, unavailable)]);
+            let error = registry.select(None).unwrap_err().to_string();
+            assert!(
+                error.contains("broken: invalid configuration: unknown key"),
+                "{error}"
+            );
+            assert!(error.contains("absent: no socket"), "{error}");
+        }
+
+        #[test]
+        fn a_crash_stops_startup_instead_of_falling_through() {
+            let registry = registry(&[("crashy", 100, failed), ("working", 200, available)]);
+            let error = registry.select(None).unwrap_err().to_string();
+            assert!(
+                error.contains("crashy") && error.contains("crashed"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn a_legacy_key_is_normalized_in_a_copy_before_the_driver_sees_the_table() {
+            let file: crate::config_file::ConfigFile = toml::from_str(
+                "[openshell]\nversion = 2\n[openshell.drivers.podman]\nadditional_ca_bundle = \"/etc/ca.pem\"\n",
+            )
+            .unwrap();
+            let registry = registry(&[("podman", 100, rejects_the_legacy_ca_alias)]);
+
+            let selection = registry
+                .select_with_file(None, Some(&file), "info")
+                .expect("the alias is moved out of the table the driver receives");
+
+            assert_eq!(selection.name(), "podman");
+            // The caller's configuration is untouched.
+            assert!(
+                file.openshell.drivers["podman"]
+                    .as_table()
+                    .unwrap()
+                    .contains_key("additional_ca_bundle")
+            );
+        }
+
+        #[test]
+        fn a_named_driver_is_never_probed() {
+            let registry = registry(&[("broken", 100, invalid)]);
+            assert_eq!(registry.select(Some("broken")).unwrap().name(), "broken");
+        }
+    }
+
     #[test]
     fn registry_detection_reports_available_drivers_in_priority_order() {
         DETECTION_PROBE_ORDER.lock().unwrap().clear();
@@ -3908,7 +4396,7 @@ mod tests {
             )
             .unwrap();
 
-        let detection = registry.detect();
+        let detection = registry.detect(None, "info");
         assert_eq!(detection.selected(), Some("second"));
         assert_eq!(
             detection
@@ -4184,7 +4672,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_store_serves_probes_while_the_database_is_unreachable() {
-        let url = crate::persistence::PostgresStore::refusing_url_for_tests().await;
+        let (_listener, url) =
+            crate::persistence::PostgresStore::unresponsive_url_for_tests().await;
         let health_address = reserved_loopback_address().await;
         let mut health = super::HealthListener::new(Some(health_address));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
