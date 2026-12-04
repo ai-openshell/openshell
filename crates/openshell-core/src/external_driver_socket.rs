@@ -132,9 +132,12 @@ fn bind(path: &Path, permissions: ParentPermissions) -> Result<UnixListener, Str
         .parent()
         .ok_or_else(|| format!("driver socket path '{}' has no parent", path.display()))?;
     let expected_uid = rustix::process::geteuid().as_raw();
-    std::fs::DirBuilder::new()
+    let mut builder = std::fs::DirBuilder::new();
+    if matches!(permissions, ParentPermissions::Preserve) {
+        builder.mode(0o700);
+    }
+    builder
         .recursive(true)
-        .mode(0o700)
         .create(parent)
         .map_err(|err| format!("create socket directory {}: {err}", parent.display()))?;
     let parent_metadata = std::fs::symlink_metadata(parent)
