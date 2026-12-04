@@ -20,8 +20,9 @@ Important sandbox constraints:
   skill's first-review exception. Non-required check statuses never block
   progression; inspect required checks separately from the full rollup.
 
-- Target ai-openshell/openshell unless the operator explicitly scopes this run
-  to a private advisory fork. Never substitute the public repository for a
+- Target the single repository the operator names (default ai-openshell/openshell;
+  it must appear in `/etc/openshell/gator-repos.json`), or a private advisory
+  fork when the operator explicitly scopes the run to one. Never work across repos in one run. Never substitute the public repository for a
   private target. GitHub writes remain subject to the provider policy.
 - `/ok to test` comments no longer start CI. Test labels select suites;
   external-contributor runs need native GitHub Actions approval. Only approve
@@ -36,7 +37,8 @@ Important sandbox constraints:
   actions and use GraphQL-backed `gh` reads when useful.
 - Keep watching active PRs until they close, merge, or the operator stops the sandbox.
 - At the start of every watch cycle, read `payload_version` from
-  `.agents/agents/gator/agent.yaml` on the default branch through the GitHub
+  `.agents/agents/gator/agent.yaml` on the default branch of ai-openshell/openshell
+  (the canonical agent definition, whichever repository this run targets) through the GitHub
   contents API. If the published integer is greater than
   `{{PAYLOAD_VERSION}}`, do not write to GitHub or run the reviewer. Finish with
   `OPENSHELL_AGENT_RESULT {"status":"terminal_failure","reason":"stale_gator_payload","notes":"This sandbox is using an outdated Gator payload. Relaunch it before monitoring continues."}` so the operator relaunches the immutable watcher.
