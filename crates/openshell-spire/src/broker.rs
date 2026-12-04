@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! SPIFFE Broker API JWT profile with attested Kubernetes object references.
+//! SPIFFE Broker API JWT profile with attested Kubernetes objects or node-local processes.
 
 use crate::{configuration_failure, identity_rejected};
 use hyper_util::rt::TokioIo;
@@ -9,7 +9,7 @@ use openshell_core::config::SpiffeBrokerConfig;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage, WORKLOAD_IDENTITY_CALL_TIMEOUT,
 };
-use openshell_spiffe::SandboxJwtSvid;
+use openshell_spiffe::{SandboxJwtSvid, SandboxWorkloadReference};
 use prost::Message;
 use rustls::{
     RootCertStore,
@@ -34,6 +34,11 @@ struct AnyReference {
 struct WorkloadReference {
     #[prost(message, optional, tag = "1")]
     reference: Option<AnyReference>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct WorkloadPidReference {
+    #[prost(int32, tag = "1")]
+    pid: i32,
 }
 #[derive(Clone, PartialEq, Message)]
 struct ObjectType {
@@ -155,7 +160,35 @@ fn request<T>(message: T) -> Request<T> {
 
 /// The reference is derived only from the driver's immutable identity retained
 /// by the gateway, not mutable workload labels or caller-provided selectors.
-fn reference(runtime: &str) -> Result<WorkloadReference, TokenGrantFailure> {
+fn reference(
+    workload: SandboxWorkloadReference<'_>,
+    endpoint: &str,
+) -> Result<WorkloadReference, TokenGrantFailure> {
+    let reference = match workload {
+        SandboxWorkloadReference::Kubernetes(runtime) => kubernetes_reference(runtime)?,
+        SandboxWorkloadReference::LocalProcess(pid) => {
+            // A numeric PID identifies a workload only on the agent's own node.
+            if !endpoint
+                .strip_prefix("unix:")
+                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+            {
+                return Err(configuration_failure());
+            }
+            AnyReference {
+                type_url: "type.googleapis.com/spiffe.broker.WorkloadPIDReference".into(),
+                value: WorkloadPidReference {
+                    pid: i32::try_from(pid.get()).map_err(|_| configuration_failure())?,
+                }
+                .encode_to_vec(),
+            }
+        }
+    };
+    Ok(WorkloadReference {
+        reference: Some(reference),
+    })
+}
+
+fn kubernetes_reference(runtime: &str) -> Result<AnyReference, TokenGrantFailure> {
     let parts: Vec<_> = runtime
         .strip_prefix("kubernetes://")
         .ok_or_else(configuration_failure)?
@@ -167,21 +200,19 @@ fn reference(runtime: &str) -> Result<WorkloadReference, TokenGrantFailure> {
     if namespace.is_empty() || component.is_empty() || uid.parse::<uuid::Uuid>().is_err() {
         return Err(configuration_failure());
     }
-    Ok(WorkloadReference {
-        reference: Some(AnyReference {
-            type_url: "type.googleapis.com/spiffe.broker.KubernetesObjectReference".into(),
-            value: ObjectReference {
-                r#type: Some(ObjectType {
-                    plural: "sandboxes".into(),
-                    group: "agents.x-k8s.io".into(),
-                }),
-                // Kubernetes UIDs are cluster-unique. SPIRE resolves this UID itself;
-                // an object recreated with the same name cannot satisfy the reference.
-                key: None,
-                uid: (*uid).to_string(),
-            }
-            .encode_to_vec(),
-        }),
+    Ok(AnyReference {
+        type_url: "type.googleapis.com/spiffe.broker.KubernetesObjectReference".into(),
+        value: ObjectReference {
+            r#type: Some(ObjectType {
+                plural: "sandboxes".into(),
+                group: "agents.x-k8s.io".into(),
+            }),
+            // Kubernetes UIDs are cluster-unique. SPIRE resolves this UID itself;
+            // an object recreated with the same name cannot satisfy the reference.
+            key: None,
+            uid: (*uid).to_string(),
+        }
+        .encode_to_vec(),
     })
 }
 
@@ -238,6 +269,25 @@ async fn channel(
         .map_err(|_| configuration_failure())?;
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    #[cfg(target_os = "linux")]
+    if let Some(path) = endpoint.strip_prefix("unix:") {
+        let path = std::path::PathBuf::from(path);
+        let workload_api_socket = std::path::PathBuf::from(&config.workload_api_socket_path);
+        return Endpoint::from_static("http://broker.invalid")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let connector = connector.clone();
+                let path = path.clone();
+                let workload_api_socket = workload_api_socket.clone();
+                async move {
+                    let socket = tokio::net::UnixStream::connect(path).await?;
+                    let workload_api = tokio::net::UnixStream::connect(workload_api_socket).await?;
+                    verify_broker_peer(&socket, &workload_api)?;
+                    broker_tls(connector, socket).await
+                }
+            }))
+            .await
+            .map_err(|error| transport_failure(&error));
+    }
     let uri: http::Uri = endpoint.parse().map_err(|_| configuration_failure())?;
     let host = uri
         .host()
@@ -253,27 +303,66 @@ async fn channel(
                 let tcp =
                     openshell_core::net::connect_tcp_nodelay_best_effort((host.as_str(), port))
                         .await?;
-                let stream = connector
-                    .connect(
-                        ServerName::try_from("broker.invalid").expect("static name"),
-                        tcp,
-                    )
-                    .await?;
-                Ok::<_, std::io::Error>(TokioIo::new(stream))
+                broker_tls(connector, tcp).await
             }
         }))
         .await
         .map_err(|error| transport_failure(&error))
 }
 
+#[cfg(target_os = "linux")]
+fn verify_broker_peer(
+    broker: &tokio::net::UnixStream,
+    workload_api: &tokio::net::UnixStream,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    // SPIRE Agent creates both listeners. Bind the broker connection to the
+    // process behind the protected Workload API socket that supplies our trust
+    // bundles. A broker-only forwarding proxy has different peer credentials.
+    let pid = broker
+        .peer_cred()?
+        .pid()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(denied)?;
+    if workload_api.peer_cred()?.pid() != Some(pid) {
+        return Err(denied());
+    }
+    // A mounted agent socket in another PID namespace would give a numeric
+    // workload reference a different meaning.
+    let agent = std::fs::metadata(format!("/proc/{pid}/ns/pid"))?;
+    let gateway = std::fs::metadata("/proc/self/ns/pid")?;
+    if (agent.dev(), agent.ino()) != (gateway.dev(), gateway.ino()) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+// SPIRE uses the same mutually authenticated listener on TCP and Unix sockets.
+async fn broker_tls<S>(
+    connector: tokio_rustls::TlsConnector,
+    socket: S,
+) -> std::io::Result<TokioIo<tokio_rustls::client::TlsStream<S>>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let stream = connector
+        .connect(
+            ServerName::try_from("broker.invalid").expect("static name"),
+            socket,
+        )
+        .await?;
+    Ok(TokioIo::new(stream))
+}
+
 pub async fn fetch(
     config: &SpiffeBrokerConfig,
     endpoint: &str,
-    runtime: &str,
+    workload: SandboxWorkloadReference<'_>,
     expected: &str,
     audience: &str,
 ) -> Result<SandboxJwtSvid, TokenGrantFailure> {
-    let reference = reference(runtime)?;
+    let reference = reference(workload, endpoint)?;
     tokio::time::timeout(WORKLOAD_IDENTITY_CALL_TIMEOUT, async {
         let mut grpc = tonic::client::Grpc::new(channel(config, endpoint).await?);
         grpc.ready()
@@ -375,14 +464,75 @@ mod tests {
             "kubernetes://ns/not-a-uid/component",
             "kubernetes://ns/3d185166-01ad-4696-8d7c-ac315d4c01e3/",
         ] {
-            assert!(reference(runtime).is_err());
+            assert!(kubernetes_reference(runtime).is_err());
         }
-        let reference = reference("kubernetes://ns/3d185166-01ad-4696-8d7c-ac315d4c01e3/component")
-            .unwrap()
-            .reference
-            .unwrap();
+        let reference =
+            kubernetes_reference("kubernetes://ns/3d185166-01ad-4696-8d7c-ac315d4c01e3/component")
+                .unwrap();
         let object = ObjectReference::decode(reference.value.as_slice()).unwrap();
         assert_eq!(object.uid, "3d185166-01ad-4696-8d7c-ac315d4c01e3");
         assert!(object.key.is_none());
+    }
+    #[test]
+    fn process_references_use_the_broker_pid_field_only_over_a_local_socket() {
+        let workload =
+            SandboxWorkloadReference::LocalProcess(std::num::NonZeroU32::new(412).unwrap());
+        assert!(reference(workload, "https://127.0.0.1").is_err());
+        assert!(reference(workload, "unix:relative").is_err());
+        let encoded = reference(workload, "unix:/run/spire/broker.sock")
+            .unwrap()
+            .reference
+            .unwrap();
+        assert_eq!(
+            encoded.type_url,
+            "type.googleapis.com/spiffe.broker.WorkloadPIDReference"
+        );
+        assert_eq!(
+            WorkloadPidReference::decode(encoded.value.as_slice())
+                .unwrap()
+                .pid,
+            412
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_broker_and_workload_api_must_have_the_same_peer() {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+        use std::process::Stdio;
+
+        const RELAY_ADDRESS: &str = "OPENSHELL_TEST_BROKER_RELAY_ADDRESS";
+        if let Ok(name) = std::env::var(RELAY_ADDRESS) {
+            let address = SocketAddr::from_abstract_name(name).unwrap();
+            let mut socket = UnixStream::connect_addr(&address).unwrap();
+            // Keep the relay alive until the parent has read its peer credentials.
+            assert_eq!(std::io::Read::read(&mut socket, &mut [0]).unwrap(), 0);
+            return;
+        }
+
+        let (broker, workload_api) = tokio::net::UnixStream::pair().unwrap();
+        verify_broker_peer(&broker, &workload_api).unwrap();
+        let name = format!("openshell-broker-test-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = UnixListener::bind_addr(&address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let mut relay = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("local_broker_and_workload_api_must_have_the_same_peer")
+            .env(RELAY_ADDRESS, name)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            verify_broker_peer(&socket, &workload_api)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        drop(socket);
+        assert!(relay.wait().await.unwrap().success());
     }
 }
