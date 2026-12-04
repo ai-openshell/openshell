@@ -287,6 +287,20 @@ let
         values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
         tls = true;
       })
+      # Warm pools, with dedicated and with shared supervisors.
+      (k3sInstaller {
+        name = "k3s-warm-pool";
+        values = [ (chartValues "values-warm-pool.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-warm-pool-shared-supervisor";
+        values = [
+          (chartValues "values-supervisor.yaml")
+          (chartValues "values-warm-pool.yaml")
+        ];
+        tls = true;
+      })
       (k3sInstaller {
         name = "k3s-workspace-managed";
         fixtures = [ "regcred" ];

@@ -530,6 +530,16 @@ pub async fn try_call_host(sandbox: &Sandbox, port: u16) -> Result<String> {
 /// the styling the gateway's console format puts between field names, `=`,
 /// and values.
 pub async fn gateway_log_lines(cluster: &Cluster, route: &str) -> Result<Vec<String>> {
+    Ok(gateway_logs(cluster)
+        .await?
+        .into_iter()
+        .filter(|line| line.contains(route))
+        .collect())
+}
+
+/// Every gateway log line, from every gateway Pod, without the console
+/// format's styling.
+pub async fn gateway_logs(cluster: &Cluster) -> Result<Vec<String>> {
     let pods = cluster
         .api::<Pod>()
         .list(&ListParams::default().labels(GATEWAY_SELECTOR))
@@ -558,11 +568,7 @@ pub async fn gateway_log_lines(cluster: &Cluster, route: &str) -> Result<Vec<Str
             },
         )
         .await?;
-        lines.extend(
-            logs.lines()
-                .map(strip_ansi)
-                .filter(|line| line.contains(route)),
-        );
+        lines.extend(logs.lines().map(strip_ansi));
     }
     Ok(lines)
 }

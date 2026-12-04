@@ -1980,6 +1980,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-warm-pool"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
