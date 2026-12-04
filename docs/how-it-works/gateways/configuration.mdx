@@ -2425,9 +2425,9 @@ compute_driver = "kyma"
 socket_path = "/run/openshell/kyma-compute-driver.sock"
 ```
 
-When you start the Podman or Kubernetes driver as a standalone service, choose a
-socket path in a directory dedicated to that driver. For example, pass
-`--bind-socket "$XDG_RUNTIME_DIR/openshell-podman/driver.sock"` for Podman, or set
+When you start the Kubernetes driver as a standalone service, choose a socket path
+in a directory dedicated to the driver. For example, pass
+`--bind-socket "$XDG_RUNTIME_DIR/openshell-kubernetes/driver.sock"` or set
 `OPENSHELL_COMPUTE_DRIVER_SOCKET` to the same path. The driver sets the socket mode to `0600`. It creates missing directories
 with mode `0700`, subject to the process umask. It preserves the permissions of an existing parent directory, which must be
 owned by the driver user and must not allow group or other writes. For example, an owned

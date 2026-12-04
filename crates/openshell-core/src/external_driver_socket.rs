@@ -110,8 +110,24 @@ pub mod standalone {
     }
 }
 
-/// Prepare and bind a private Unix socket owned by the current effective UID.
+/// Bind a private Unix socket and set its dedicated parent directory to mode `0700`.
 pub fn bind_private(path: &Path) -> Result<UnixListener, String> {
+    bind(path, ParentPermissions::SetPrivate)
+}
+
+/// Bind a `0600` Unix socket without changing permissions on an existing directory.
+/// The parent must be owned by this user and must not be writable by its group or others.
+pub fn bind_in_owned_directory(path: &Path) -> Result<UnixListener, String> {
+    bind(path, ParentPermissions::Preserve)
+}
+
+#[derive(Clone, Copy)]
+enum ParentPermissions {
+    SetPrivate,
+    Preserve,
+}
+
+fn bind(path: &Path, permissions: ParentPermissions) -> Result<UnixListener, String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("driver socket path '{}' has no parent", path.display()))?;
@@ -137,11 +153,18 @@ pub fn bind_private(path: &Path) -> Result<UnixListener, String> {
             expected_uid
         ));
     }
-    if parent_metadata.mode() & 0o022 != 0 {
-        return Err(format!(
-            "driver socket parent '{}' is writable by its group or others; choose a dedicated directory",
-            parent.display()
-        ));
+    match permissions {
+        ParentPermissions::SetPrivate => {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| format!("chmod socket directory {}: {err}", parent.display()))?;
+        }
+        ParentPermissions::Preserve if parent_metadata.mode() & 0o022 != 0 => {
+            return Err(format!(
+                "driver socket parent '{}' is writable by its group or others; choose a dedicated directory",
+                parent.display()
+            ));
+        }
+        ParentPermissions::Preserve => {}
     }
 
     match std::fs::symlink_metadata(path) {
@@ -265,26 +288,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_private_preserves_existing_directory_permissions() {
+    async fn bind_preserves_existing_directory_permissions() {
         let dir = private_tempdir();
         let socket = dir.path().join("driver.sock");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let _listener = bind_private(&socket).unwrap();
+        let _listener = bind_in_owned_directory(&socket).unwrap();
 
         assert_eq!(std::fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o755);
         assert_eq!(std::fs::metadata(socket).unwrap().mode() & 0o777, 0o600);
     }
 
     #[tokio::test]
-    async fn bind_private_refuses_shared_writable_parents_before_replacing_a_socket() {
+    async fn bind_refuses_shared_writable_parents_before_replacing_a_socket() {
         let dir = private_tempdir();
         let socket = dir.path().join("driver.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let original_inode = std::fs::metadata(&socket).unwrap().ino();
         for mode in [0o770, 0o707, 0o1777] {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-            let err = bind_private(&socket).unwrap_err();
+            let err = bind_in_owned_directory(&socket).unwrap_err();
             assert!(err.contains("writable by its group or others"));
             assert_eq!(std::fs::metadata(dir.path()).unwrap().mode() & 0o7777, mode);
             assert_eq!(std::fs::metadata(&socket).unwrap().ino(), original_inode);
@@ -292,12 +315,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_private_creates_private_socket_and_cleanup_removes_it() {
+    async fn bind_creates_private_socket_and_cleanup_removes_it() {
         let temp_dir = private_tempdir();
         let socket_dir = temp_dir.path().join("driver");
         let socket_path = socket_dir.join("compute.sock");
 
-        let listener = bind_private(&socket_path).expect("bind private socket");
+        let listener = bind_in_owned_directory(&socket_path).expect("bind private socket");
 
         let directory_mode = std::fs::metadata(&socket_dir)
             .expect("stat socket directory")

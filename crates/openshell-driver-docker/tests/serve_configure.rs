@@ -90,7 +90,7 @@ async fn serve() -> Serving {
     let dir = tempfile::tempdir().unwrap();
     let docker = dir.path().join("docker.sock");
     fake_docker(&docker);
-    let socket = dir.path().join("private/driver.sock");
+    let socket = dir.path().join("driver.sock");
     let table = format!("socket_path = \"{}\"\n", docker.display());
     let mut child = command(
         &[
@@ -250,7 +250,7 @@ fn docker_host_finds_the_socket_when_the_table_sets_none() {
     let dir = tempfile::tempdir().unwrap();
     let docker = dir.path().join("docker.sock");
     fake_docker(&docker);
-    let socket = dir.path().join("private/driver.sock");
+    let socket = dir.path().join("driver.sock");
     let mut child = command(
         &[
             "serve",

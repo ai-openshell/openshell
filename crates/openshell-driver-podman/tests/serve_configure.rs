@@ -88,7 +88,7 @@ async fn serve() -> Serving {
     let dir = tempfile::tempdir().unwrap();
     let podman = dir.path().join("podman.sock");
     fake_podman(&podman);
-    let socket = dir.path().join("private/driver.sock");
+    let socket = dir.path().join("driver.sock");
     let table = format!("socket_path = \"{}\"\n", podman.display());
     let mut child = command(
         &[
@@ -236,7 +236,7 @@ fn the_podman_socket_variable_is_honoured_before_the_table() {
     let dir = tempfile::tempdir().unwrap();
     let podman = dir.path().join("podman.sock");
     fake_podman(&podman);
-    let socket = dir.path().join("private/driver.sock");
+    let socket = dir.path().join("driver.sock");
     let mut child = command(
         &[
             "serve",

@@ -30,9 +30,7 @@ async fn run_with_unreachable_podman_socket() -> (String, i32, Duration, PathBuf
 
     let start = Instant::now();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell-driver-podman"));
-    cmd.arg("--bind-socket")
-        .arg(tmpdir.path().join("compute-driver.sock"))
-        .arg("--podman-socket")
+    cmd.arg("--podman-socket")
         .arg(&missing_socket)
         .current_dir(tmpdir.path())
         .kill_on_drop(true)

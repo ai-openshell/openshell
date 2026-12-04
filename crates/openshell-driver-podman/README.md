@@ -165,16 +165,6 @@ When `[openshell.gateway.otlp.agent]` is enabled, the driver sets
 agent trace relay. On Podman Machine it rewrites a loopback agent endpoint to
 the desktop host, as it does for the supervisor's trace endpoint.
 
-## Standalone mode
-
-When you start `openshell-driver-podman` directly, use a directory dedicated to the driver,
-for example `--bind-socket "$XDG_RUNTIME_DIR/openshell-podman/driver.sock"`.
-The socket uses mode `0600`. The driver creates missing directories with mode `0700`,
-subject to the process umask.
-An existing parent directory must be owned by the driver user and must not allow group or other writes.
-If you used the default TCP listener for
-local development, pass `--allow-unauthenticated-tcp --bind-address 127.0.0.1:50061`.
-
 ## Launched mode
 
 ```text

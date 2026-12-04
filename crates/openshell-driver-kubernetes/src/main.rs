@@ -359,8 +359,9 @@ async fn main() -> Result<()> {
         .add_service(app_endpoints_service);
     match transport {
         ListenMode::Unix(socket_path) => {
-            let listener = openshell_core::external_driver_socket::bind_private(&socket_path)
-                .map_err(|err| miette::miette!("{err}"))?;
+            let listener =
+                openshell_core::external_driver_socket::bind_in_owned_directory(&socket_path)
+                    .map_err(|err| miette::miette!("{err}"))?;
             let _cleanup =
                 openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
             info!(socket = %socket_path.display(), "Starting Kubernetes compute driver");
