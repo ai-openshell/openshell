@@ -40,9 +40,9 @@ fn decision(logs: &Logs) -> Option<Decision> {
     })
 }
 
-/// The supervisor reads its routing tables and honors the requested mode:
-/// `auto` turns IPv6 answers on exactly when the namespace is IPv6-only. It
-/// also reports the NAT64 prefixes it classifies for SSRF checks.
+/// The supervisor reads its routing tables, and the default `auto` mode turns
+/// IPv6 answers on exactly when the namespace is IPv6-only. It also reports
+/// the NAT64 prefixes it classifies for SSRF checks.
 #[testkit::test]
 async fn supervisor_reports_ipv6_egress_decision(cx: &mut Context) -> testkit::Result {
     let sandbox = cx
@@ -62,16 +62,11 @@ async fn supervisor_reports_ipv6_egress_decision(cx: &mut Context) -> testkit::R
         decision.route_state != "route_table_unavailable",
         "the supervisor couldn't read its routing tables:\n{logs}"
     );
-    let expected = match decision.requested.as_str() {
-        "auto" => decision.route_state == "ipv6_only",
-        "enabled" => true,
-        "disabled" => false,
-        other => {
-            return Err(testkit::Error::msg(format!(
-                "unexpected requested mode {other}:\n{logs}"
-            )));
-        }
-    };
+    testkit::ensure!(
+        decision.requested == "auto",
+        "the supervisor should run the default auto mode: {decision:?}\n{logs}"
+    );
+    let expected = decision.route_state == "ipv6_only";
     testkit::ensure!(
         decision.enabled == expected,
         "IPv6 egress should be {} for {decision:?}:\n{logs}",
