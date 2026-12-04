@@ -52,7 +52,7 @@ async fn crypto_use_without_a_context_returns_errors() {
         ))
     ));
     assert!(matches!(
-        target.log_exporter_with_headers(None),
+        target.log_exporter(),
         Err(openshell_otel::SetupError::Crypto(
             CryptoError::MissingContext
         ))
