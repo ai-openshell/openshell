@@ -1978,6 +1978,7 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "host-server-support",
  "k8s-openapi",
  "kube",
@@ -1986,6 +1987,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

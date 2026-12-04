@@ -86,6 +86,15 @@ let
       sha256 = "8612ab52ca1383b61dbf54c0a40691aaeba2bb9f4e542134c9ad06fce15a907c";
     }}";
     openbao_fixture_values = "../support/kube/fixtures/openbao-values.yaml";
+    spire_chart = "${pkgs.fetchurl {
+      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-0.30.3/spire-0.30.3.tgz";
+      sha256 = "9e52f523dfb755b0d64b245be04d4085b0cff893aa939270a89b78e56ac62f6f";
+    }}";
+    spire_crds_chart = "${pkgs.fetchurl {
+      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-crds-0.6.1/spire-crds-0.6.1.tgz";
+      sha256 = "ce982e63fc375e392b014fc99e621a55442ab886052413e9bb052f72d66580a8";
+    }}";
+    spire_fixture_values = "../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml";
     postgres_fixture = "../support/kube/fixtures/postgres.yaml";
   };
   # The setup of an environment built on `parent`: its playbooks and inputs,
@@ -300,6 +309,28 @@ let
           (chartValues "values-warm-pool.yaml")
         ];
         tls = true;
+      })
+      # SPIRE serving the SPIFFE Broker API to a gateway with two shared
+      # supervisors, through a Service in front of every agent or, for
+      # node-local, through the agent on the gateway's node.
+      (k3sInstaller {
+        name = "k3s-spire";
+        fixtures = [ "spire" ];
+        values = [ (chartValues "values-supervisor-spiffe.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-spire-node-local";
+        fixtures = [
+          "postgres"
+          "spire"
+        ];
+        values = [
+          (chartValues "values-supervisor-spiffe-node-local.yaml")
+          "ansible/playbooks/files/k3s-values-spire-node-local.yaml"
+        ];
+        tls = true;
+        inputs.spire_node_local = "true";
       })
       (k3sInstaller {
         name = "k3s-workspace-managed";

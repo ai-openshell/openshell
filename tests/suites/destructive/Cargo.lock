@@ -1935,6 +1935,7 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "host-server-support",
  "k8s-openapi",
  "kube",
@@ -1943,6 +1944,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1973,6 +1975,26 @@ name = "kubernetes-shared-supervisor-scaling"
 version = "0.0.0"
 dependencies = [
  "futures",
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "kubernetes-spire"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "kubernetes-spire-node-local"
+version = "0.0.0"
+dependencies = [
  "kube-support",
  "openshell-testkit",
  "serde_json",

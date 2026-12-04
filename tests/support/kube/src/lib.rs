@@ -34,6 +34,7 @@ use kube::{Api, Client, Config};
 use testkit::{Error, Result};
 
 pub mod shared_supervisor;
+pub mod spire;
 mod workload;
 
 pub use workload::{GATEWAY_REPLICAS_ENV, ROLLOUT_TIMEOUT, gateway_replicas};
