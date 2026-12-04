@@ -34,9 +34,16 @@ const VAULT_TOKEN_ENV: &str = "OPENSHELL_TEST_VAULT_TOKEN";
 const CREDENTIAL_KEY: &str = "E2E_BACKEND_API_KEY";
 /// The label the `kubernetes-secrets` driver puts on the Secrets it manages.
 const MANAGED_SECRETS: &str = "app.kubernetes.io/managed-by=openshell";
-/// The KV v2 metadata path the `vault` driver keeps provider credentials
-/// under, with its default mount.
-const VAULT_CREDENTIALS: &str = "secret/metadata/openshell/provider-credentials";
+/// The KV v2 mount the `vault` driver uses by default.
+const VAULT_MOUNT: &str = "secret";
+/// Where under the mount the `vault` driver keeps provider credentials.
+const VAULT_CREDENTIALS: &str = "openshell/provider-credentials";
+
+/// The KV v2 API path of `section`, `data` or `metadata`, for `path` under
+/// [`VAULT_MOUNT`].
+fn kv_path(section: &str, path: &str) -> String {
+    format!("{VAULT_MOUNT}/{section}/{path}")
+}
 
 /// Where the gateway's credential driver keeps credentials.
 enum Backend {
@@ -76,7 +83,10 @@ impl Backend {
             }
             Self::Vault(openbao) => {
                 let Some(listed) = openbao
-                    .get(&format!("{VAULT_CREDENTIALS}?list=true"))
+                    .get(&format!(
+                        "{}?list=true",
+                        kv_path("metadata", VAULT_CREDENTIALS)
+                    ))
                     .await?
                 else {
                     return Ok(false);
@@ -86,9 +96,10 @@ impl Backend {
                         "OpenBao listed {VAULT_CREDENTIALS} without keys: {listed}"
                     ))
                 })?;
-                let data = VAULT_CREDENTIALS.replacen("/metadata/", "/data/", 1);
                 for key in keys.iter().filter_map(Value::as_str) {
-                    if let Some(entry) = openbao.get(&format!("{data}/{key}")).await?
+                    if let Some(entry) = openbao
+                        .get(&kv_path("data", &format!("{VAULT_CREDENTIALS}/{key}")))
+                        .await?
                         && entry["data"]["data"]["value"].as_str() == Some(value)
                     {
                         return Ok(true);
