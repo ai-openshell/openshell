@@ -17,6 +17,7 @@
 //! can run it instead: the bundle then holds that program alone, built once
 //! elsewhere for the guest target, and the runner builds nothing.
 
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,16 +37,23 @@ pub const READY_BINARY: &str = "testkit-ready";
 /// instead of holding the lane until the job times out.
 const SLOW_PERIOD_SECS: u64 = 30;
 const SLOW_TERMINATE_AFTER: u64 = 4;
+/// The slow period when a row sets its own per-test timeout in minutes.
+const MINUTE_SECS: u64 = 60;
 /// How long a terminated test has between SIGTERM and SIGKILL.
 const GRACE_PERIOD_SECS: u64 = 10;
 
-/// The nextest configuration written into a nextest bundle.
-fn nextest_config() -> String {
+/// The nextest configuration written into a nextest bundle. Each test is
+/// terminated after `timeout_minutes`, or after two minutes without one.
+fn nextest_config(timeout_minutes: Option<NonZeroU64>) -> String {
+    let (period, terminate_after) = timeout_minutes
+        .map_or((SLOW_PERIOD_SECS, SLOW_TERMINATE_AFTER), |minutes| {
+            (MINUTE_SECS, minutes.get())
+        });
     format!(
         r#"# Written by the OpenShell test runner.
 [profile.openshell]
 fail-fast = false
-slow-timeout = {{ period = "{SLOW_PERIOD_SECS}s", terminate-after = {SLOW_TERMINATE_AFTER}, grace-period = "{GRACE_PERIOD_SECS}s" }}
+slow-timeout = {{ period = "{period}s", terminate-after = {terminate_after}, grace-period = "{GRACE_PERIOD_SECS}s" }}
 
 [profile.openshell.junit]
 path = "junit.xml"
@@ -90,6 +98,18 @@ impl Bundle {
 
     pub const fn kind(&self) -> Kind {
         self.1
+    }
+
+    /// Terminate each test of a nextest bundle after `minutes` instead of
+    /// two minutes. The bundle is the runner's own copy, so this changes only
+    /// this run.
+    pub fn set_test_timeout(&self, minutes: NonZeroU64) -> Result<()> {
+        ensure!(
+            self.1 == Kind::Nextest,
+            "a per-test timeout applies to nextest bundles, not to a prebuilt program"
+        );
+        std::fs::write(self.path().join(CONFIG), nextest_config(Some(minutes)))
+            .context("write the bundle's nextest config")
     }
 }
 
@@ -219,7 +239,7 @@ pub fn build(root: &Path, family: &str, packages: &[String], out: &Path) -> Resu
     run(&mut command).with_context(|| format!("build the {} test archive", workspace.display()))?;
 
     copy_manifests(&workspace, out)?;
-    std::fs::write(out.join(CONFIG), nextest_config())?;
+    std::fs::write(out.join(CONFIG), nextest_config(None))?;
     std::fs::copy(&ready, out.join(READY_BINARY))
         .with_context(|| format!("copy {}", ready.display()))?;
     let manifest = Manifest {
@@ -360,10 +380,40 @@ mod tests {
 
     #[test]
     fn nextest_profile_stops_a_hung_test_after_two_minutes() {
-        let config = nextest_config();
+        let config = nextest_config(None);
         assert!(config.contains(
             r#"slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }"#
         ));
+    }
+
+    #[test]
+    fn test_timeout_replaces_the_bundle_slow_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), "features", &[]);
+        let bundle = prebuilt(dir.path(), "features", &[]).unwrap();
+        bundle
+            .set_test_timeout(NonZeroU64::new(20).unwrap())
+            .unwrap();
+        let config = std::fs::read_to_string(bundle.path().join(CONFIG)).unwrap();
+        assert!(config.contains(
+            r#"slow-timeout = { period = "60s", terminate-after = 20, grace-period = "10s" }"#
+        ));
+        assert!(config.contains(&format!("[profile.{PROFILE}.junit]\n")));
+        // The prebuilt bundle itself is unchanged.
+        assert_eq!(
+            std::fs::read(dir.path().join(CONFIG)).unwrap(),
+            CONFIG.as_bytes()
+        );
+
+        let program_dir = tempfile::tempdir().unwrap();
+        let path = program_dir.path().join("openshell-conformance");
+        std::fs::write(&path, b"binary").unwrap();
+        assert!(
+            program(&path)
+                .unwrap()
+                .set_test_timeout(NonZeroU64::MIN)
+                .is_err()
+        );
     }
 
     #[test]

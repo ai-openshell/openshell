@@ -8,7 +8,7 @@
 //! provides the guest cross-compilation toolchain, QEMU, Ansible, and the
 //! tmachine configuration.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -88,6 +88,16 @@ struct RunArgs {
     /// Maximum number of tests nextest runs at once [default: 1].
     #[arg(long, value_name = "N")]
     test_threads: Option<NonZeroUsize>,
+    /// Terminate each test after this many minutes instead of two. It applies
+    /// to every test in the run, so put slow tests in rows of their own. It
+    /// must be shorter than the whole run's limit.
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        conflicts_with = "program",
+        value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT_MINUTES)
+    )]
+    test_timeout_minutes: Option<u64>,
     /// The gateway name the installer registers with the CLI. The packaged
     /// installers register `openshell`.
     #[arg(long, default_value = "openshell")]
@@ -175,6 +185,9 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         .await
         .context("build task panicked")??
     };
+    if let Some(minutes) = args.test_timeout_minutes.and_then(NonZeroU64::new) {
+        bundle.set_test_timeout(minutes)?;
+    }
 
     let tmachine = load_tmachine(&root)?;
     let status = execute::run(
@@ -283,6 +296,30 @@ mod tests {
             };
             assert_eq!(run.test_threads.map(NonZeroUsize::get), Some(4));
         }
+    }
+
+    #[test]
+    fn test_timeout_is_minutes_below_the_run_limit_for_nextest_bundles() {
+        let args = [
+            "runner",
+            "run",
+            "--environment",
+            "ubuntu-k3s",
+            "--installer",
+            "k3s-ha",
+            "--family",
+            "drivers/kubernetes",
+            "--test-timeout-minutes",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra));
+        let Command::Run(run) = parse(&["20", "--bundle", "b"]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.test_timeout_minutes, Some(20));
+        for bad in ["0", "45", "1.5", "20m"] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["20", "--program", "p"]).is_err());
     }
 
     #[test]
