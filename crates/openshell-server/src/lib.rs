@@ -664,7 +664,7 @@ impl ServerState {
         credentials: credentials::CredentialRuntime,
     ) -> Result<Self> {
         let sandbox_identity =
-            spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
+            spiffe_broker::sandbox_identity_provider(&config, &compute).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
         let compute = compute.with_sandbox_updates(config.enable_sandbox_updates);
         compute.configure_ssh_identities(credentials.clone());
