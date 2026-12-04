@@ -163,7 +163,10 @@ def main():
         ):
             echo(first)
             echo(second)
-            print("READY: application streams established before gateway outage", flush=True)
+            print(
+                "READY: application streams established before gateway outage",
+                flush=True,
+            )
             deadline = time.monotonic() + 90
             iteration = 0
             while time.monotonic() < deadline:
@@ -171,10 +174,16 @@ def main():
                 echo(second)
                 if iteration % 5 == 0:
                     status, body = request(ip, port, hostname)
-                    assert status == 200 and body["boot"] == baseline["boot"] and body["pid"] == baseline["pid"]
+                    assert (
+                        status == 200
+                        and body["boot"] == baseline["boot"]
+                        and body["pid"] == baseline["pid"]
+                    )
                 iteration += 1
                 time.sleep(1)
-            print("PASS existing streams and fresh HTTP requests survive gateway outage")
+            print(
+                "PASS existing streams and fresh HTTP requests survive gateway outage"
+            )
     elif mode in ("withdraw", "takeover"):
         with (
             websocket(ip, port, hostname) as affected,
@@ -185,9 +194,7 @@ def main():
             time.sleep(35)
             echo(affected)
             echo(unaffected)
-            print(
-                "READY: quiet WebSockets remain active before withdrawal", flush=True
-            )
+            print("READY: quiet WebSockets remain active before withdrawal", flush=True)
             closed(affected)
             echo(unaffected)
             print("PASS affected streams closed; unrelated stream survived")
