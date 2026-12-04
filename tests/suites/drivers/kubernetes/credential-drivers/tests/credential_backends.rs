@@ -15,7 +15,7 @@
 
 use k8s_openapi::api::core::v1::Secret;
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi};
-use testkit::{Context, Error, ResultExt as _};
+use testkit::{Context, Credential, Error, Profile, ResultExt as _};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -27,7 +27,7 @@ const DRIVER_ENV: &str = "OPENSHELL_TEST_CREDENTIAL_DRIVER";
 const VAULT_NAMESPACE_ENV: &str = "OPENSHELL_TEST_VAULT_NAMESPACE";
 const VAULT_POD_ENV: &str = "OPENSHELL_TEST_VAULT_POD";
 const VAULT_TOKEN_ENV: &str = "OPENSHELL_TEST_VAULT_TOKEN";
-const CREDENTIAL_KEY: &str = "OPENAI_API_KEY";
+const CREDENTIAL_KEY: &str = "E2E_BACKEND_API_KEY";
 
 /// Where the provider's ordinary credential is stored. Its storage object
 /// is the provider itself, so both drivers name it from these fields.
@@ -164,7 +164,14 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
     let provider = cx.name("cred");
     let value = format!("example-e2e-{}", cx.run_id());
 
-    cx.create_provider(&provider, "openai", &[(CREDENTIAL_KEY, &value)])
+    let profile = Profile::new(&provider)
+        .credential(
+            Credential::new("api_key")
+                .env_var(CREDENTIAL_KEY)
+                .required(),
+        )
+        .to_yaml()?;
+    cx.install_provider(&provider, &profile, &[(CREDENTIAL_KEY, &value)])
         .await?;
     let shown = cx.cli(["provider", "get", &provider]).await?.success()?;
     testkit::ensure!(

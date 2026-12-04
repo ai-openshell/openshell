@@ -156,7 +156,7 @@ async fn sandbox_runs_in_labelled_namespace(cx: &mut Context) -> testkit::Result
         .exec(["echo", "operator-ok"])
         .await?
         .success()?
-        .expect_stdout("operator-ok")?;
+        .expect_stdout("operator-ok\n")?;
 
     let name = sandbox.name();
     let objects = cluster.sandbox_object_names_in(&namespace).await?;
