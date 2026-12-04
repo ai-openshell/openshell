@@ -13,7 +13,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube_support::kube::api::ListParams;
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi};
-use testkit::sdk::{DeleteOptions, ListOptions, SandboxSpec};
+use testkit::sdk::SandboxPhase;
 use testkit::{Context, Error, Poll, ResultExt as _, Workspace};
 
 fn main() -> std::process::ExitCode {
@@ -28,8 +28,8 @@ const COMPONENT: &str = "openshell.ai/component";
 const CLIENT_TLS_SECRET: &str = "openshell-client-tls";
 const SSH_NETWORK_POLICY: &str = "openshell-sandbox-ssh";
 const SANDBOX_SERVICE_ACCOUNT: &str = "openshell-sandbox";
-/// How long the gateway may take to remove a sandbox, or Kubernetes a
-/// namespace. Well under the runner's kill.
+/// How long Kubernetes may take to remove a namespace. Well under the
+/// runner's kill.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -61,51 +61,20 @@ async fn managed_workspace(
     Ok((workspace, namespace))
 }
 
-/// Create sandbox `name` in `workspace` with the CLI, attached to a main
-/// that prints `marker`, and fail unless the CLI streamed it.
-async fn run_sandbox(workspace: &Workspace, name: &str, marker: &str) -> testkit::Result {
-    workspace.track_sandbox(name);
-    let output = workspace
-        .cli()
-        .run([
-            "sandbox", "create", "--name", name, "--no-tty", "--", "echo", marker,
-        ])
+/// Fail unless the gateway lists `own` and not `other` in `workspace`.
+async fn expect_lists_only(workspace: &Workspace, own: &str, other: &str) -> testkit::Result {
+    let listed: Vec<String> = workspace
+        .sandboxes()
         .await?
-        .success()?;
-    testkit::ensure!(
-        output.output().contains(marker),
-        "`{}` did not stream {marker:?}: {}",
-        output.command,
-        output.output()
-    );
-    Ok(())
-}
-
-/// Delete sandbox `name` through the gateway and wait until it is gone.
-async fn delete_sandbox(workspace: &Workspace, name: &str) -> testkit::Result {
-    let client = workspace.client();
-    let what = format!("sandbox {name} in workspace {}", workspace.name());
-    client
-        .delete_sandbox(name, DeleteOptions::default())
-        .await
-        .context(format!("delete {what}"))?;
-    client
-        .wait_deleted(name, REMOVE_TIMEOUT, None)
-        .await
-        .context(format!("wait for {what} to be deleted"))?;
-    Ok(())
-}
-
-/// The sandboxes the gateway lists in `workspace`.
-async fn listed_sandboxes(workspace: &Workspace) -> testkit::Result<Vec<String>> {
-    Ok(workspace
-        .client()
-        .list_all_sandboxes(ListOptions::default())
-        .await
-        .context(format!("list sandboxes in workspace {}", workspace.name()))?
         .into_iter()
         .map(|sandbox| sandbox.name)
-        .collect())
+        .collect();
+    testkit::ensure!(
+        listed.iter().any(|name| name == own) && !listed.iter().any(|name| name == other),
+        "workspace {} should list {own} and not {other}: {listed:?}",
+        workspace.name()
+    );
+    Ok(())
 }
 
 /// Fail unless `namespace` exists and is not being deleted.
@@ -140,14 +109,6 @@ async fn wait_namespace_gone(cluster: &Cluster, namespace: &str) -> testkit::Res
     .await
 }
 
-/// Delete `workspace` with the CLI.
-async fn delete_workspace(cx: &Context, workspace: &Workspace) -> testkit::Result {
-    cx.cli(["workspace", "delete", workspace.name()])
-        .await?
-        .success()?;
-    Ok(())
-}
-
 /// A workspace's first sandbox creates its namespace, labelled for this
 /// gateway, with the sandbox ServiceAccount, a generation copy of the
 /// image-pull Secret (never the configured Secret itself), and an SSH
@@ -159,8 +120,7 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
     let cluster = Cluster::from_env().await?;
     let regcred = image_pull_secret()?;
     let (workspace, namespace) = managed_workspace(cx, &cluster, "mgd").await?;
-    let sandbox = cx.name("mgdsb");
-    run_sandbox(&workspace, &sandbox, "managed-ok").await?;
+    let sandbox = workspace.sandbox("sb").create_ready().await?;
 
     let found = expect_namespace(&cluster, &namespace).await?;
     let labels = found.metadata.labels.unwrap_or_default();
@@ -260,28 +220,21 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
         "SSH ingress peer must select gateway pods: {spec}"
     );
 
+    let name = sandbox.name();
     let objects = cluster.sandbox_object_names_in(&namespace).await?;
     testkit::ensure!(
-        objects.contains(&sandbox),
-        "no Sandbox object {sandbox} in {namespace}: {objects:?}"
+        objects.iter().any(|object| object == name),
+        "no Sandbox object {name} in {namespace}: {objects:?}"
     );
 
-    let listed = listed_sandboxes(&workspace).await?;
+    sandbox.expect_listed(SandboxPhase::Ready).await?;
+    let got = sandbox.get().await?;
     testkit::ensure!(
-        listed.contains(&sandbox),
-        "the gateway does not list {sandbox}: {listed:?}"
-    );
-    let got = workspace
-        .client()
-        .get_sandbox(&sandbox)
-        .await
-        .context(format!("get sandbox {sandbox}"))?;
-    testkit::ensure!(
-        got.name == sandbox,
-        "sandbox get returned {}; expected {sandbox}",
+        got.name == name,
+        "sandbox get returned {}; expected {name}",
         got.name
     );
-    delete_sandbox(&workspace, &sandbox).await
+    sandbox.delete().await
 }
 
 /// Two workspaces get separate namespaces, each holding only its own
@@ -293,28 +246,24 @@ async fn managed_isolates_workspaces_into_separate_namespaces(cx: &mut Context) 
     let cluster = Cluster::from_env().await?;
     let (ws_a, ns_a) = managed_workspace(cx, &cluster, "isoa").await?;
     let (ws_b, ns_b) = managed_workspace(cx, &cluster, "isob").await?;
-    let (sb_a, sb_b) = (cx.name("sba"), cx.name("sbb"));
-    tokio::try_join!(
-        run_sandbox(&ws_a, &sb_a, "a"),
-        run_sandbox(&ws_b, &sb_b, "b"),
+    let (sb_a, sb_b) = tokio::try_join!(
+        ws_a.sandbox("sba").create_ready(),
+        ws_b.sandbox("sbb").create_ready(),
     )?;
+    let (sb_a, sb_b) = (sb_a.name(), sb_b.name());
 
     testkit::ensure!(ns_a != ns_b, "both workspaces map to namespace {ns_a}");
     for (workspace, namespace, own, other) in
-        [(&ws_a, &ns_a, &sb_a, &sb_b), (&ws_b, &ns_b, &sb_b, &sb_a)]
+        [(&ws_a, &ns_a, sb_a, sb_b), (&ws_b, &ns_b, sb_b, sb_a)]
     {
         expect_namespace(&cluster, namespace).await?;
         let objects = cluster.sandbox_object_names_in(namespace).await?;
         testkit::ensure!(
-            objects.contains(own) && !objects.contains(other),
+            objects.iter().any(|object| object == own)
+                && !objects.iter().any(|object| object == other),
             "{namespace} should hold the Sandbox object for {own} and not {other}: {objects:?}"
         );
-        let listed = listed_sandboxes(workspace).await?;
-        testkit::ensure!(
-            listed.contains(own) && !listed.contains(other),
-            "workspace {} should list {own} and not {other}: {listed:?}",
-            workspace.name()
-        );
+        expect_lists_only(workspace, own, other).await?;
     }
     Ok(())
 }
@@ -355,7 +304,7 @@ async fn managed_supervisor_reads_client_tls_from_its_bootstrap_secret(
         .ok_or_else(|| Error::msg(format!("Secret {CLIENT_TLS_SECRET} has no ca.crt")))?;
 
     let (workspace, namespace) = managed_workspace(cx, &cluster, "mtls").await?;
-    run_sandbox(&workspace, &cx.name("tlssb"), "tls-ok").await?;
+    workspace.sandbox("tlssb").create_ready().await?;
 
     let secrets = cluster.api_in::<Secret>(&namespace);
     let copied = secrets
@@ -451,24 +400,13 @@ async fn managed_rejects_namespace_owned_by_different_gateway(cx: &mut Context) 
         )
         .await?;
     let workspace = cx.workspace("own").await?;
-    let sandbox = cx.name("ownsb");
-    workspace.track_sandbox(&sandbox);
 
-    let created = workspace
-        .client()
-        .create_sandbox(SandboxSpec {
-            name: Some(sandbox.clone()),
-            command: vec!["echo".to_string(), "nope".to_string()],
-            ..SandboxSpec::default()
-        })
-        .await;
-    match created {
+    match workspace.sandbox("ownsb").create().await {
         Ok(created) => Err(Error::msg(format!(
             "sandbox {} was created in namespace {namespace}, owned by another gateway",
-            created.name
+            created.name()
         ))),
         Err(error) => {
-            let error = Error::from(error);
             testkit::ensure!(
                 error.to_string().contains("not owned by this gateway"),
                 "sandbox create failed for another reason than namespace ownership: {error}"
@@ -486,29 +424,25 @@ async fn managed_full_lifecycle_with_multiple_sandboxes(cx: &mut Context) -> tes
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
     let (workspace, namespace) = managed_workspace(cx, &cluster, "lc").await?;
-    let (first, second) = (cx.name("lca"), cx.name("lcb"));
-    tokio::try_join!(
-        run_sandbox(&workspace, &first, "a"),
-        run_sandbox(&workspace, &second, "b"),
+    let (first, second) = tokio::try_join!(
+        workspace.sandbox("lca").create_ready(),
+        workspace.sandbox("lcb").create_ready(),
     )?;
     expect_namespace(&cluster, &namespace).await?;
 
-    delete_sandbox(&workspace, &first).await?;
+    first.delete().await?;
+    let remaining = second.name();
     expect_namespace(&cluster, &namespace)
         .await
-        .context(format!("{second} remains in the workspace"))?;
+        .context(format!("{remaining} remains in the workspace"))?;
     let objects = cluster.sandbox_object_names_in(&namespace).await?;
     testkit::ensure!(
-        objects.contains(&second),
-        "the Sandbox object for {second} should remain in {namespace}: {objects:?}"
+        objects.iter().any(|object| object == remaining),
+        "the Sandbox object for {remaining} should remain in {namespace}: {objects:?}"
     );
-    let listed = listed_sandboxes(&workspace).await?;
-    testkit::ensure!(
-        listed.contains(&second),
-        "the gateway should still list {second}: {listed:?}"
-    );
+    expect_lists_only(&workspace, remaining, first.name()).await?;
 
-    delete_sandbox(&workspace, &second).await?;
-    delete_workspace(cx, &workspace).await?;
+    second.delete().await?;
+    workspace.delete().await?;
     wait_namespace_gone(&cluster, &namespace).await
 }
