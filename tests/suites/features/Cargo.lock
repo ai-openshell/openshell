@@ -8,7 +8,6 @@ version = "0.0.0"
 dependencies = [
  "host-server-support",
  "openshell-testkit",
- "serde_json",
 ]
 
 [[package]]

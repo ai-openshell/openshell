@@ -11,7 +11,7 @@
 //! the gateway's staged CA or remove it and restart the gateway were dropped
 //! (#5917). The driver suites check how the CA reaches the supervisor.
 
-use host_server_support::{HttpRecorder, TEST_HOST, TestCa};
+use host_server_support::{HttpRecorder, TEST_HOST, TestCa, allow_host};
 use testkit::policy::{self, Access, Endpoint as _};
 use testkit::{Context, PYTHON_BINARIES, ResultExt as _};
 
@@ -29,50 +29,40 @@ const BODY: &str = r#"{"additional_ca":"trusted"}"#;
 /// across drivers.
 const HOST_RANGES: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
 
-/// With the workload's default trust, prints one JSON object with:
-///
-/// - `matching`: the body of `https://<argv[1]>:<argv[3]>/`, or the error.
-/// - `mismatch`: the error from a TLS handshake with the same server that
-///   presents `argv[2]` as the server name, or `null` if it succeeded.
-/// - `public`: the status of `https://<argv[4]>/`, or the error.
-///
+/// Prints the body of `argv[1]` fetched with the workload's default trust.
 /// A failed request is retried, since a policy reload while the sandbox
 /// starts can deny it once.
-const CLIENT: &str = r#"
-import json, socket, ssl, sys, time, urllib.request
+const FETCH: &str = r#"
+import sys, time, urllib.request
 
-host, mismatch_host, port, public_host = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+for attempt in range(6):
+    if attempt:
+        time.sleep(1)
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=30) as response:
+            sys.stdout.write(response.read().decode())
+        break
+    except Exception as error:
+        failure = f"{type(error).__name__}: {error}"
+else:
+    sys.exit(failure)
+"#;
 
-def retry(attempt):
-    result = None
-    for n in range(6):
-        if n:
-            time.sleep(1)
-        try:
-            return attempt()
-        except Exception as error:
-            result = {"error": f"{type(error).__name__}: {error}"}
-    return result
+/// Connects to `argv[1]:argv[2]` and starts a TLS handshake with the
+/// workload's default trust, presenting `argv[3]` as the server name. Prints
+/// why certificate verification rejected it, and fails if it didn't.
+const HANDSHAKE: &str = r#"
+import socket, ssl, sys
 
-def matching():
-    with urllib.request.urlopen(f"https://{host}:{port}/", timeout=30) as response:
-        return {"body": response.read().decode()}
-
-def mismatch():
-    address = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)[0][4]
-    with socket.create_connection(address, timeout=15) as sock:
-        try:
-            ssl.create_default_context().wrap_socket(sock, server_hostname=mismatch_host).close()
-        except ssl.SSLCertVerificationError as error:
-            return {"rejected": str(error)}
-    return {"rejected": None}
-
-def public():
-    with urllib.request.urlopen(f"https://{public_host}/", timeout=30) as response:
-        return {"status": response.status}
-
-results = {"matching": retry(matching), "mismatch": mismatch(), "public": retry(public)}
-print(json.dumps(results))
+host, port, server_name = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+address = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)[0][4]
+with socket.create_connection(address, timeout=15) as sock:
+    try:
+        ssl.create_default_context().wrap_socket(sock, server_hostname=server_name).close()
+    except ssl.SSLCertVerificationError as error:
+        print(error.verify_message)
+        sys.exit(0)
+sys.exit(f"the handshake as {server_name} succeeded")
 "#;
 
 /// The workload trusts a server whose certificate the additional CA signed,
@@ -86,48 +76,55 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
     let server = HttpRecorder::start_tls(&identity, BODY).await?;
 
     let mut policy = policy::base();
-    for host in [TEST_HOST, MISMATCH_HOST] {
-        let endpoint = policy::allow(
-            &mut policy,
-            "additional_ca",
-            host,
-            server.port,
-            PYTHON_BINARIES,
-        );
-        endpoint.rest(Access::Full).enforce().path("/**");
-        endpoint.allowed_ips = HOST_RANGES.iter().map(ToString::to_string).collect();
-    }
+    allow_host(&mut policy, "additional_ca", server.port)
+        .rest(Access::Full)
+        .enforce()
+        .path("/**");
+    let mismatch = policy::allow(
+        &mut policy,
+        "additional_ca_mismatch",
+        MISMATCH_HOST,
+        server.port,
+        PYTHON_BINARIES,
+    );
+    mismatch.rest(Access::Full).enforce().path("/**");
+    mismatch.allowed_ips = HOST_RANGES.iter().map(ToString::to_string).collect();
     policy::allow(&mut policy, "public", PUBLIC_HOST, 443, PYTHON_BINARIES)
         .rest(Access::Full)
         .enforce()
         .path("/**");
-
     let sandbox = cx.python_sandbox("aca", policy).create_ready().await?;
     let port = server.port.to_string();
-    let results = sandbox
-        .run_python(CLIENT, &[TEST_HOST, MISMATCH_HOST, &port, PUBLIC_HOST])
-        .await?
-        .last_json()
-        .context("run the TLS client")?;
 
-    testkit::ensure!(
-        results["matching"]["body"] == BODY,
-        "the workload should trust {TEST_HOST}, whose certificate the additional CA signed: {}",
-        results["matching"]
-    );
-    let rejected = results["mismatch"]["rejected"].as_str().unwrap_or_default();
+    sandbox
+        .run_python(FETCH, &[&format!("https://{TEST_HOST}:{port}/")])
+        .await?
+        .expect_stdout(BODY)
+        .context(format!(
+            "the workload should trust {TEST_HOST}, whose certificate the additional CA signed"
+        ))?;
+
+    let rejected = sandbox
+        .run_python(HANDSHAKE, &[TEST_HOST, &port, MISMATCH_HOST])
+        .await
+        .context(format!(
+            "a handshake with {TEST_HOST}'s server as {MISMATCH_HOST} should fail verification"
+        ))?
+        .stdout
+        .to_lowercase();
     testkit::ensure!(
         ["mismatch", "doesn't match"]
             .iter()
-            .any(|reason| rejected.to_lowercase().contains(reason)),
+            .any(|reason| rejected.contains(reason)),
         "a handshake with {TEST_HOST}'s server as {MISMATCH_HOST} should fail the hostname \
-         check: {}",
-        results["mismatch"]
+         check, not: {rejected}"
     );
-    testkit::ensure!(
-        results["public"]["status"] == 200,
-        "the workload should still trust {PUBLIC_HOST} through the system roots: {}",
-        results["public"]
-    );
+
+    sandbox
+        .run_python(FETCH, &[&format!("https://{PUBLIC_HOST}/")])
+        .await
+        .context(format!(
+            "the workload should still trust {PUBLIC_HOST} through the system roots"
+        ))?;
     Ok(())
 }
