@@ -5558,6 +5558,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "nix 0.29.0",
+ "openshell-crypto",
  "openshell-prover",
  "serde",
  "serde_json",
