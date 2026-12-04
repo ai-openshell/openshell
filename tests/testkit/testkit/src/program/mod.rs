@@ -29,8 +29,7 @@
 //!
 //! `OPENSHELL_TEST_UNSUPPORTED` lists tests an environment does not support
 //! yet (see `unsupported.rs`). They are reported as ignored under every
-//! interface, and a forced run of one fails. A test that libtest runs, outside
-//! a program, passes without running and prints the issue.
+//! interface, and a forced run of one fails.
 
 #[cfg(unix)]
 mod capture;
@@ -44,7 +43,6 @@ mod supervisor;
 mod unsupported;
 
 pub(crate) use unsupported::Unsupported;
-pub use unsupported::libtest_issue;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

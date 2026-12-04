@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use testkit::sdk::SandboxPhase;
 use testkit::{Context, Poll, ResultExt as _};
 
+use crate::probe::Probe;
 use crate::scenario::{create_and_run, name};
 
 /// The time `seed` ran, in seconds since the epoch on the sandbox's clock,
@@ -104,15 +105,7 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         stopped.name()
     );
 
-    // The VM driver reports its driver name as `openshell-driver-vm`, so
-    // `compute_driver` doesn't recognize it.
-    let vm = cx
-        .gateway_info()
-        .await?
-        .compute_drivers
-        .iter()
-        .any(|driver| driver.name == "vm");
-    if vm {
+    if cx.compute_driver().await? == "vm" {
         let state = vm_support::StateDir::from_env()?;
         let expiry = vm_support::token_expiry(&state.sandbox_token(running.name())?)?;
         let now = SystemTime::now()
@@ -139,71 +132,4 @@ async fn host_key(cx: &Context, sandbox: &str) -> testkit::Result<String> {
         .ok_or_else(|| {
             testkit::Error::msg(format!("sandbox {sandbox} has no host key fingerprint"))
         })
-}
-
-/// What `verify`'s probe printed, with times in seconds since the epoch.
-#[derive(Debug, PartialEq)]
-struct Probe {
-    seeded: u64,
-    fingerprint: String,
-    /// When the sandbox's first process started.
-    started: u64,
-}
-
-impl Probe {
-    fn parse(output: &str) -> testkit::Result<Self> {
-        let mut lines = output.lines();
-        let mut next = |what: &str| {
-            lines
-                .next()
-                .ok_or_else(|| testkit::Error::msg(format!("no {what} line")))
-        };
-        let seeded = number(next("seed time")?)?;
-        let fingerprint = next("fingerprint")?.to_string();
-        let boot = number(
-            next("btime")?
-                .strip_prefix("btime ")
-                .ok_or_else(|| testkit::Error::msg("the btime line has no btime prefix"))?,
-        )?;
-        let ticks_per_second = number(next("clock tick")?)?;
-        testkit::ensure!(ticks_per_second > 0, "the clock tick rate is 0");
-        // The command name in field 2 may hold spaces, so count fields after
-        // its closing parenthesis. The start time is field 22.
-        let stat = next("stat")?;
-        let start_ticks = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-            .ok_or_else(|| testkit::Error::msg(format!("no start time in {stat:?}")))?;
-        let started = boot + number(start_ticks)? / ticks_per_second;
-        Ok(Self {
-            seeded,
-            fingerprint,
-            started,
-        })
-    }
-}
-
-fn number(text: &str) -> testkit::Result<u64> {
-    text.trim()
-        .parse()
-        .map_err(|err| testkit::Error::msg(format!("{text:?} is not a number: {err}")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_when_the_first_process_started() {
-        let output = "1700000000\nSHA256:abc\nbtime 1699990000\n100\n\
-                      1 (openshell sandbox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 1500000 0 0\n";
-        assert_eq!(
-            Probe::parse(output).unwrap(),
-            Probe {
-                seeded: 1_700_000_000,
-                fingerprint: "SHA256:abc".to_string(),
-                started: 1_700_005_000,
-            }
-        );
-    }
 }
