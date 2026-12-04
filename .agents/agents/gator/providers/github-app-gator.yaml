@@ -50,20 +50,35 @@ endpoints:
             q:
               any:
                 - "*repo:ai-openshell/openshell*"
+                - "*repo:ai-openshell/desktop*"
       - allow: { method: GET, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}" }
+      - allow: { method: GET, path: "/repos/ai-openshell/desktop" }
       - allow: { method: GET, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
+      - allow: { method: GET, path: "/repos/ai-openshell/desktop/**" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/comments" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/issues/*/comments" }
       - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/comments/*" }
+      - allow: { method: PATCH, path: "/repos/ai-openshell/desktop/issues/comments/*" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/issues/*/labels" }
       - allow: { method: PUT, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels" }
+      - allow: { method: PUT, path: "/repos/ai-openshell/desktop/issues/*/labels" }
       - allow: { method: DELETE, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels/*" }
+      - allow: { method: DELETE, path: "/repos/ai-openshell/desktop/issues/*/labels/*" }
       - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*" }
+      - allow: { method: PATCH, path: "/repos/ai-openshell/desktop/issues/*" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/labels" }
       - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels/*" }
+      - allow: { method: PATCH, path: "/repos/ai-openshell/desktop/labels/*" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/pulls/*/comments" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/pulls/*/comments" }
       - allow: { method: POST, path: "/repos/ai-openshell/openshell/pulls/*/reviews" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/pulls/*/reviews" }
       - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/statuses/*" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/statuses/*" }
       - allow: { method: POST, path: "/repos/ai-openshell/openshell/actions/runs/*/approve" }
+      - allow: { method: POST, path: "/repos/ai-openshell/desktop/actions/runs/*/approve" }
   - host: api.github.com
     port: 443
     path: /graphql
@@ -82,16 +97,22 @@ endpoints:
     enforcement: enforce
     rules:
       - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}" }
+      - allow: { method: GET, path: "/ai-openshell/desktop" }
       - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
+      - allow: { method: GET, path: "/ai-openshell/desktop/**" }
       - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}.git/**" }
+      - allow: { method: GET, path: "/ai-openshell/desktop.git/**" }
       - allow: { method: POST, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**/git-upload-pack" }
+      - allow: { method: POST, path: "/ai-openshell/desktop/**/git-upload-pack" }
       - allow: { method: POST, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}.git/**/git-upload-pack" }
+      - allow: { method: POST, path: "/ai-openshell/desktop.git/**/git-upload-pack" }
   - host: codeload.github.com
     port: 443
     protocol: rest
     enforcement: enforce
     rules:
       - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
+      - allow: { method: GET, path: "/ai-openshell/desktop/**" }
   - host: results-receiver.actions.githubusercontent.com
     port: 443
     protocol: rest

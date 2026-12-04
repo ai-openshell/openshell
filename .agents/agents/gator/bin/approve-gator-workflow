@@ -8,9 +8,16 @@ if [[ $# != 3 || "$1" != --operator-authorized || ! "$2" =~ ^[0-9]+$ || ! "$3" =
     echo 'Usage: approve-gator-workflow --operator-authorized PR_NUMBER RUN_ID' >&2
     exit 2
 fi
-repo=ai-openshell/openshell
+repo="${OPENSHELL_GATOR_REPO:-ai-openshell/openshell}"
 pr="$2" run="$3"
 deny() { echo "Workflow not approved: $*" >&2; exit 1; }
+repos_file="${OPENSHELL_GATOR_REPOS_FILE:-/etc/openshell/gator-repos.json}"
+# Only workflows listed for the repo in repos.json may be approved; an
+# unregistered repo or an empty list denies every run.
+allowed_workflows="$(jq -c --arg repo "${repo,,}" '
+    (.repos | with_entries(.key |= ascii_downcase))[$repo].workflow_approval // []
+' "$repos_file")" || deny 'cannot read repos.json'
+[[ "$allowed_workflows" != '[]' ]] || deny "workflow approval is not enabled for $repo in repos.json"
 # A user identity must have write access. A GitHub App installation token has
 # no user; GitHub enforces the installation's actions permission instead.
 if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ]]; then
@@ -25,17 +32,11 @@ jq -e --arg repo "$repo" '.state == "open" and .draft == false and (.base.repo.f
 check_run() {
     local metadata
     metadata="$(gh api "repos/$repo/actions/runs/$run")"
-    jq -e --arg repo "$repo" --arg head "$head" --argjson pr "$pr" '
+    jq -e --arg repo "$repo" --arg head "$head" --argjson pr "$pr" --argjson allowed "$allowed_workflows" '
       (.repository.full_name | ascii_downcase) == ($repo | ascii_downcase) and .event == "pull_request" and
       .head_sha == $head and .conclusion == "action_required" and
       any(.pull_requests[]; .number == $pr) and
-      (.path == ".github/workflows/branch-checks.yml" or
-       .path == ".github/workflows/branch-e2e.yml" or
-       .path == ".github/workflows/helm-lint.yml" or
-       .path == ".github/workflows/trivy-changes.yml" or
-       .path == ".github/workflows/dependency-review.yml" or
-       .path == ".github/workflows/workflow-security.yml" or
-       .path == ".github/workflows/windows-msvc.yml")
+      (.path as $path | $allowed | index($path) != null)
     ' <<< "$metadata" >/dev/null || deny 'run is not a recognized pending PR-head workflow'
 }
 check_run

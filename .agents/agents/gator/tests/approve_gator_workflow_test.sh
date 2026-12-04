@@ -23,6 +23,7 @@ esac
 SH
 chmod +x "$tmp/gh"
 export PATH="$tmp:$PATH"
+export OPENSHELL_GATOR_REPOS_FILE="$dir/../repos.json"
 check() { bash "$dir/approve-gator-workflow" "$@"; }
 reject() {
     : > "$CALLS"
@@ -39,6 +40,10 @@ PR_REPO=other/openshell reject --operator-authorized 42 123
 RUN_REPO=other/openshell reject --operator-authorized 42 123
 RUN_HEAD=stale reject --operator-authorized 42 123
 CURRENT_HEAD=changed reject --operator-authorized 42 123
+# Registered repos with no approvable workflows, and unregistered repos, fail closed.
+for denied in ai-openshell/desktop ai-openshell/unregistered; do
+    OPENSHELL_GATOR_REPO=$denied PR_REPO=$denied RUN_REPO=$denied reject --operator-authorized 42 123
+done
 RUN_PR=43 reject --operator-authorized 42 123
 EVENT=push reject --operator-authorized 42 123
 CONCLUSION=success reject --operator-authorized 42 123
