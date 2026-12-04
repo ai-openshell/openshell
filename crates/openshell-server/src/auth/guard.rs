@@ -33,13 +33,11 @@ pub fn ensure_sandbox_scope(principal: &Principal, claimed_sandbox_id: &str) -> 
         Principal::Discovery(_)
         | Principal::Peer(_)
         | Principal::Supervisor(_)
-        | Principal::SupervisorRegistration(_) => {
-            Err(deny(
-                principal,
-                AuthzDenial::MethodNotPermitted,
-                "gateway peer and supervisor principals may not call sandbox-scoped methods",
-            ))
-        }
+        | Principal::SupervisorRegistration(_) => Err(deny(
+            principal,
+            AuthzDenial::MethodNotPermitted,
+            "gateway peer and supervisor principals may not call sandbox-scoped methods",
+        )),
         Principal::Sandbox(p) => {
             if p.sandbox_id == claimed_sandbox_id {
                 Ok(())

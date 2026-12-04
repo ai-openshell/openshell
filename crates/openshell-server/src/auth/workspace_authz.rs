@@ -218,13 +218,11 @@ pub async fn authorize_workspace(
         Principal::Discovery(_)
         | Principal::Peer(_)
         | Principal::Supervisor(_)
-        | Principal::SupervisorRegistration(_) => {
-            Err(deny(
-                principal,
-                AuthzDenial::MethodNotPermitted,
-                "gateway peer and supervisor principals cannot perform workspace operations",
-            ))
-        }
+        | Principal::SupervisorRegistration(_) => Err(deny(
+            principal,
+            AuthzDenial::MethodNotPermitted,
+            "gateway peer and supervisor principals cannot perform workspace operations",
+        )),
         Principal::Anonymous => Err(Status::unauthenticated("authentication required")),
     }
 }

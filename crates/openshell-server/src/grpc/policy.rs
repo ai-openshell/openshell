@@ -2797,11 +2797,9 @@ async fn resolve_sandbox_by_name_for_principal(
         Principal::Discovery(_)
         | Principal::Peer(_)
         | Principal::Supervisor(_)
-        | Principal::SupervisorRegistration(_) => {
-            Err(Status::permission_denied(
-                "gateway peer and supervisor principals may not resolve sandbox configuration",
-            ))
-        }
+        | Principal::SupervisorRegistration(_) => Err(Status::permission_denied(
+            "gateway peer and supervisor principals may not resolve sandbox configuration",
+        )),
         Principal::Anonymous => Err(Status::unauthenticated(
             "sandbox-scoped methods require an authenticated caller",
         )),

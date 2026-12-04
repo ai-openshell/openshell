@@ -68,11 +68,9 @@ fn membership_filter_subject<'a>(
         Principal::Discovery(_)
         | Principal::Peer(_)
         | Principal::Supervisor(_)
-        | Principal::SupervisorRegistration(_) => {
-            Err(Status::permission_denied(
-                "gateway peer and supervisor principals cannot list workspaces",
-            ))
-        }
+        | Principal::SupervisorRegistration(_) => Err(Status::permission_denied(
+            "gateway peer and supervisor principals cannot list workspaces",
+        )),
         Principal::Anonymous => Err(Status::unauthenticated("authentication required")),
     }
 }
