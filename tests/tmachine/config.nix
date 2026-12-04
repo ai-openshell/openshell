@@ -267,6 +267,7 @@ let
         fixtures = [ "postgres" ];
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
+        testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
       })
       (k3sInstaller {
         name = "k3s-workspace-managed";
