@@ -70,6 +70,10 @@ nix run .#openshell-test-runner -- run \
 nix run .#openshell-test-runner -- run \
   --environment fedora-podman-rootful-userns-default --installer rpm \
   --family drivers/podman
+
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful-additional-ca --installer deb \
+  --family drivers/docker
 ```
 
 Results and logs go to `artifacts/test-results/` by default. See

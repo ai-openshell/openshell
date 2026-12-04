@@ -41,18 +41,20 @@ async fn supervisor_gets_additional_ca_beside_gateway_ca(cx: &mut Context) -> te
 
     let mounts = inspect_json(&engine, &supervisor, "{{json .Mounts}}").await?;
     let mounts = mounts.as_array().cloned().unwrap_or_default();
-    let read_only_at = |path: &str| {
-        mounts
+    // Exactly one mount at the path, and it is read-only.
+    let one_read_only_at = |path: &str| {
+        let at: Vec<_> = mounts
             .iter()
-            .filter(|mount| mount["Destination"] == path && mount["RW"] == false)
-            .count()
+            .filter(|mount| mount["Destination"] == path)
+            .collect();
+        matches!(at.as_slice(), [mount] if mount["RW"] == false)
     };
     testkit::ensure!(
-        read_only_at(ADDITIONAL_CA_PATH) == 1,
+        one_read_only_at(ADDITIONAL_CA_PATH),
         "the supervisor should have one read-only mount at {ADDITIONAL_CA_PATH}: {mounts:#?}"
     );
     testkit::ensure!(
-        read_only_at(SUPERVISOR_STATE_PATH) == 1,
+        one_read_only_at(SUPERVISOR_STATE_PATH),
         "the supervisor should have its state volume read-only at {SUPERVISOR_STATE_PATH}: \
          {mounts:#?}"
     );
