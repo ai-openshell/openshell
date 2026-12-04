@@ -186,15 +186,18 @@ impl RouteRegistry {
 
         let to_revoke: Vec<Box<dyn EnvoyNetworkFilterScheduler>> = {
             let mut state = self.state.lock().expect("registry lock");
-            let mut next: BTreeMap<String, Route> = state
+            let (retained_count, mut metadata_bytes) = state
                 .routes
-                .iter()
-                .filter(|(_, route)| !cfg.allows_workspace(&route.workspace))
-                .map(|(hostname, route)| (hostname.clone(), route.clone()))
-                .collect();
-            let mut metadata_bytes = next.values().fold(snapshot.revision.len(), |total, route| {
-                total.saturating_add(route.metadata_bytes)
-            });
+                .values()
+                .filter(|route| !cfg.allows_workspace(&route.workspace))
+                .fold(
+                    (0usize, snapshot.revision.len()),
+                    |(count, bytes), route| (count + 1, bytes.saturating_add(route.metadata_bytes)),
+                );
+            if metadata_bytes > MAX_METADATA_BYTES {
+                return Err("combined snapshot metadata limit exceeded");
+            }
+            let mut next = BTreeMap::new();
 
             for route in snapshot.routes {
                 let route_bytes = route
@@ -210,6 +213,10 @@ impl RouteRegistry {
                     || !cfg.allows_workspace(&route.workspace)
                     || !valid_hostname(&route.hostname)
                     || route.installation_version.is_empty()
+                    || state
+                        .routes
+                        .get(&route.hostname)
+                        .is_some_and(|previous| !cfg.allows_workspace(&previous.workspace))
                 {
                     return Err("invalid discovered route identity");
                 }
@@ -268,12 +275,15 @@ impl RouteRegistry {
                 {
                     return Err("duplicate discovered hostname");
                 }
-                if next.len() > self.max_routes {
+                if retained_count + next.len() > self.max_routes {
                     return Err("combined snapshot route limit exceeded");
                 }
             }
 
-            state.routes = next;
+            state
+                .routes
+                .retain(|_, route| !cfg.allows_workspace(&route.workspace));
+            state.routes.extend(next);
             state.ready_scopes.insert(cfg.scope_key().to_string());
             state.seen_scopes.insert(cfg.scope_key().to_string());
             collect_revoked(&mut state, now, self.retain_stale_routes)
