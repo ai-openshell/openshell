@@ -14,6 +14,7 @@ pub mod authenticator;
 pub mod authz;
 pub mod compute_driver;
 pub mod descriptor_authz;
+pub mod discovery;
 pub mod edge;
 pub mod extension_mint_limit;
 pub mod guard;
@@ -27,6 +28,8 @@ pub mod principal;
 pub mod sandbox_jwt;
 pub mod sandbox_methods;
 pub mod sandbox_session;
+pub mod service_access;
+pub mod service_session;
 pub mod supervisor_token;
 pub mod workspace_authz;
 
