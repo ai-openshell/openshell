@@ -3514,7 +3514,7 @@ impl ComputeDriver for DockerComputeDriver {
                 CdiGpuDefaultSelector::peek_device_ids,
             )
             .await?;
-        Ok(Response::new(ValidateSandboxCreateResponse {}))
+        Ok(Response::new(ValidateSandboxCreateResponse::default()))
     }
 
     async fn get_sandbox(
