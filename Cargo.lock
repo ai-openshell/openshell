@@ -5404,7 +5404,9 @@ dependencies = [
  "hyper-util",
  "openshell-crypto",
  "openshell-otel",
+ "opentelemetry",
  "opentelemetry-proto",
+ "opentelemetry_sdk",
  "prost",
  "rcgen",
  "rustls",
@@ -5905,14 +5907,12 @@ dependencies = [
  "openshell-otel-test-support",
  "openshell-supervisor-middleware-builtins",
  "opentelemetry",
- "opentelemetry_sdk",
  "prost",
  "prost-types",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
