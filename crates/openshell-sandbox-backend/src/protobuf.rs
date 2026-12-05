@@ -460,6 +460,7 @@ impl WireMessage for w::ProcessEventWire {
                 w::ProcessEventKindWire::Exited(status) => E::Exited(status.to_proto()?),
             }),
             time: Some(timestamp(u64::try_from(self.time_ms).map_err(invalid)?)?),
+            cmd_line: self.cmd_line.clone(),
         })
     }
     fn from_proto(v: Self::Proto) -> Result<Self, FrameError> {
@@ -475,6 +476,7 @@ impl WireMessage for w::ProcessEventWire {
                 }
             },
             time_ms: i64::try_from(millis(required(v.time)?)?).map_err(invalid)?,
+            cmd_line: v.cmd_line,
         })
     }
 }
@@ -1066,6 +1068,7 @@ mod tests {
                         executable: "/usr/bin/sh".to_string(),
                         kind: w::ProcessEventKindWire::Launched,
                         time_ms: 1_793_750_400_200,
+                        cmd_line: "/usr/bin/sh -c true".to_string(),
                     },
                     w::ProcessEventWire {
                         sequence: 5,
@@ -1073,6 +1076,7 @@ mod tests {
                         executable: "/usr/bin/sh".to_string(),
                         kind: w::ProcessEventKindWire::Exited(w::ExitStatusWire::Signaled(9)),
                         time_ms: 1_793_750_401_000,
+                        cmd_line: String::new(),
                     },
                 ],
                 lost: 3,

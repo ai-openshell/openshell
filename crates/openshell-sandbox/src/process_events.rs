@@ -35,9 +35,10 @@ pub struct Launched {
     executable: String,
 }
 
-/// Record the launch of a process the runtime just spawned from `program`.
-/// `None` when procfs no longer reports it.
-pub fn record_launch(pid: u32, program: &str) -> Option<Launched> {
+/// Record the launch of a process the runtime just spawned from `program`,
+/// with its redacted `cmd_line` (empty when not recorded). `None` when procfs
+/// no longer reports it.
+pub fn record_launch(pid: u32, program: &str, cmd_line: &str) -> Option<Launched> {
     let Some(process) = openshell_binary_identity::observe_process(pid) else {
         tracing::warn!(
             pid,
@@ -48,7 +49,12 @@ pub fn record_launch(pid: u32, program: &str) -> Option<Launched> {
     // A process that already exited has no readable executable link.
     let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
         .map_or_else(|_| program.to_string(), |path| path.display().to_string());
-    log().record(process, &executable, ProcessEventKindWire::Launched);
+    log().record(
+        process,
+        &executable,
+        cmd_line,
+        ProcessEventKindWire::Launched,
+    );
     Some(Launched {
         process,
         executable,
@@ -65,6 +71,7 @@ impl Launched {
         log().record(
             self.process,
             &self.executable,
+            "",
             ProcessEventKindWire::Exited(status),
         );
     }
@@ -98,7 +105,13 @@ impl ProcessEventLog {
         }
     }
 
-    pub fn record(&self, process: ProcessInstance, executable: &str, kind: ProcessEventKindWire) {
+    pub fn record(
+        &self,
+        process: ProcessInstance,
+        executable: &str,
+        cmd_line: &str,
+        kind: ProcessEventKindWire,
+    ) {
         let time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -110,6 +123,7 @@ impl ProcessEventLog {
             executable: executable.to_string(),
             kind,
             time_ms,
+            cmd_line: cmd_line.to_string(),
         };
         // An event the protocol cannot carry would fail every read after it.
         if let Err(error) = event.to_proto() {
@@ -190,7 +204,7 @@ impl ProcessEventLog {
 
 /// An upper bound on one event's encoded size.
 fn encoded_size(event: &ProcessEventWire) -> usize {
-    event.executable.len() + 128
+    event.executable.len() + event.cmd_line.len() + 128
 }
 
 #[cfg(test)]
@@ -210,13 +224,14 @@ mod tests {
     #[test]
     fn read_returns_events_after_the_cursor_in_order() {
         let log = ProcessEventLog::new(8);
-        log.record(process(10), "/bin/sh", ProcessEventKindWire::Launched);
+        log.record(process(10), "/bin/sh", "", ProcessEventKindWire::Launched);
         log.record(
             process(10),
             "/bin/sh",
+            "",
             ProcessEventKindWire::Exited(ExitStatusWire::Exited(3)),
         );
-        log.record(process(11), "/bin/true", ProcessEventKindWire::Launched);
+        log.record(process(11), "/bin/true", "", ProcessEventKindWire::Launched);
 
         let (events, lost) = log.read(Some(1), MAX_READ, Duration::ZERO);
         assert_eq!(lost, 0);
@@ -242,7 +257,12 @@ mod tests {
     fn evicted_events_after_the_cursor_are_counted_as_lost() {
         let log = ProcessEventLog::new(2);
         for pid in 1..=5 {
-            log.record(process(pid), "/bin/true", ProcessEventKindWire::Launched);
+            log.record(
+                process(pid),
+                "/bin/true",
+                "",
+                ProcessEventKindWire::Launched,
+            );
         }
 
         let (events, lost) = log.read(Some(1), MAX_READ, Duration::ZERO);
@@ -263,7 +283,7 @@ mod tests {
         let log = ProcessEventLog::new(MAX_READ);
         let path = format!("/{}", "a".repeat(4095));
         for pid in 1..=u32::try_from(MAX_READ).unwrap() {
-            log.record(process(pid), &path, ProcessEventKindWire::Launched);
+            log.record(process(pid), &path, "", ProcessEventKindWire::Launched);
         }
 
         let (events, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
@@ -287,7 +307,7 @@ mod tests {
     fn an_event_records_when_it_happened() {
         let log = ProcessEventLog::new(8);
         let before = now_ms();
-        log.record(process(7), "/bin/sh", ProcessEventKindWire::Launched);
+        log.record(process(7), "/bin/sh", "", ProcessEventKindWire::Launched);
         let (events, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
         assert!(events[0].time_ms >= before);
         assert!(events[0].time_ms <= now_ms());
@@ -311,7 +331,12 @@ mod tests {
     fn a_read_without_a_cursor_resumes_after_the_last_acknowledged_sequence() {
         let log = ProcessEventLog::new(8);
         for pid in 1..=5 {
-            log.record(process(pid), "/bin/true", ProcessEventKindWire::Launched);
+            log.record(
+                process(pid),
+                "/bin/true",
+                "",
+                ProcessEventKindWire::Launched,
+            );
         }
         let (events, _) = log.read(None, MAX_READ, Duration::ZERO);
         assert_eq!(sequences(&events), [1, 2, 3, 4, 5]);
@@ -323,7 +348,7 @@ mod tests {
 
         log.read(Some(1), MAX_READ, Duration::ZERO);
         log.read(Some(99), MAX_READ, Duration::ZERO);
-        log.record(process(6), "/bin/true", ProcessEventKindWire::Launched);
+        log.record(process(6), "/bin/true", "", ProcessEventKindWire::Launched);
         let (events, _) = log.read(None, MAX_READ, Duration::ZERO);
         assert_eq!(sequences(&events), [6]);
     }
@@ -348,8 +373,8 @@ mod tests {
         let log = ProcessEventLog::new(8);
         let mut unencodable = process(9);
         unencodable.start_time_ms = -1;
-        log.record(unencodable, "/bin/sh", ProcessEventKindWire::Launched);
-        log.record(process(10), "/bin/sh", ProcessEventKindWire::Launched);
+        log.record(unencodable, "/bin/sh", "", ProcessEventKindWire::Launched);
+        log.record(process(10), "/bin/sh", "", ProcessEventKindWire::Launched);
 
         let (events, lost) = log.read(Some(0), MAX_READ, Duration::ZERO);
         assert_eq!(lost, 0);
@@ -369,7 +394,7 @@ mod tests {
         let writer = log.clone();
         let recorder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            writer.record(process(7), "/bin/sh", ProcessEventKindWire::Launched);
+            writer.record(process(7), "/bin/sh", "", ProcessEventKindWire::Launched);
         });
         let (events, _) = log.read(Some(0), MAX_READ, Duration::from_secs(10));
         recorder.join().unwrap();
