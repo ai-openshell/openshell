@@ -696,6 +696,16 @@ To bypass the check for a porting or removal pull request, a maintainer applies
 the `tmp:migrate` label; the check re-runs and passes. Run it
 locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
 
+The `merge_group` run does not inspect files; it passes because the check ran on
+the pull request. A pull request that passed before a path was added to a freeze
+therefore keeps that result, and updating its branch does not replace it. When a
+change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
+request that touches them out of the merge queue until the new list is on
+`main`. Then trigger a fresh run on that pull request by applying and removing
+any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
+check fails on the frozen files, or passes only with `tmp:migrate`, before
+queueing it.
+
 ## Commit signing
 
 Org members and collaborators sign their commits cryptographically.
