@@ -1269,6 +1269,7 @@ pub fn restrictive_default_policy() -> SandboxPolicy {
                 "/lib".into(),
                 "/proc".into(),
                 "/dev/urandom".into(),
+                "/dev/zero".into(),
                 "/etc".into(),
                 "/var/log".into(),
             ],
@@ -3749,6 +3750,16 @@ network_policies:
         assert!(
             fs.read_only.iter().any(|p| p == "/usr"),
             "read_only should contain /usr"
+        );
+        for device in ["/dev/urandom", "/dev/zero"] {
+            assert!(
+                fs.read_only.iter().any(|p| p == device),
+                "read_only should contain {device}"
+            );
+        }
+        assert!(
+            fs.read_write.iter().any(|p| p == "/dev/null"),
+            "read_write should contain /dev/null"
         );
         assert!(
             !fs.read_write.iter().any(|p| p == "/sandbox"),
