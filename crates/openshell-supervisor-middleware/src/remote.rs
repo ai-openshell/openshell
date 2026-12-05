@@ -18,82 +18,20 @@ use openshell_extension_core::{
     BearerTokenInterceptor, BearerTokenSlot, ExtensionChannelConfig, ExtensionServerTrust,
     connect_channel,
 };
-use openshell_otel::{TraceContextInterceptor, TracedGrpcStream, record_grpc_status};
-use std::future::Future;
-use std::pin::Pin;
+use openshell_otel::{client_rpc_span, trace_client_stream, trace_client_unary};
 use std::sync::Arc;
-use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
-use tonic::{Request, Response, Status, Streaming};
-use tracing::{Instrument as _, Span};
+use tonic::{Request, Response, Status};
 
 use crate::MIDDLEWARE_GRPC_MESSAGE_BYTES;
 
-type ExtensionChannel = InterceptedService<Channel, MiddlewareInterceptor>;
+type ExtensionChannel = InterceptedService<Channel, BearerTokenInterceptor>;
 
 const HTTP_REQUEST_RPC: &str = "openshell.middleware.v1.SupervisorMiddleware/EvaluateHttpRequest";
 const HTTP_REQUEST_HOOK_RPC: &str = "openshell.middleware.v1.HttpHooks/EvaluateHttpRequestHook";
 const HTTP_RESPONSE_HOOK_RPC: &str = "openshell.middleware.v1.HttpHooks/EvaluateHttpResponseHook";
 const HTTP_RESPONSE_PRE_RETURN_RPC: &str = "openshell.middleware.v1.HttpResponsePreReturn/Evaluate";
-
-/// Adds the service bearer token and the supervisor's active trace context.
-#[derive(Clone)]
-struct MiddlewareInterceptor {
-    bearer: BearerTokenInterceptor,
-}
-
-impl Interceptor for MiddlewareInterceptor {
-    fn call(&mut self, request: Request<()>) -> std::result::Result<Request<()>, Status> {
-        TraceContextInterceptor.call(self.bearer.call(request)?)
-    }
-}
-
-/// Opens the client span for one HTTP middleware RPC. The interceptor reads
-/// the current span, so the call must run inside it.
-fn rpc_span(operation: &'static str) -> Span {
-    tracing::info_span!(
-        "middleware_rpc",
-        otel.name = operation,
-        otel.kind = "client",
-        otel.status_code = tracing::field::Empty,
-        rpc.system.name = "grpc",
-        rpc.method = operation,
-        rpc.response.status_code = tracing::field::Empty,
-        error.type = tracing::field::Empty,
-    )
-}
-
-async fn traced_unary<T>(
-    operation: &'static str,
-    call: impl Future<Output = std::result::Result<Response<T>, Status>>,
-) -> std::result::Result<Response<T>, Status> {
-    let span = rpc_span(operation);
-    let result = call.instrument(span.clone()).await;
-    record_grpc_status(
-        &span,
-        result.as_ref().err().map_or(tonic::Code::Ok, Status::code),
-    );
-    result
-}
-
-/// Keeps the span open until the response stream ends, fails, or is dropped.
-async fn traced_stream<T: Send + 'static>(
-    operation: &'static str,
-    call: impl Future<Output = std::result::Result<Response<Streaming<T>>, Status>>,
-) -> std::result::Result<
-    Pin<Box<dyn futures::Stream<Item = std::result::Result<T, Status>> + Send>>,
-    Status,
-> {
-    let span = rpc_span(operation);
-    match call.instrument(span.clone()).await {
-        Ok(response) => Ok(Box::pin(TracedGrpcStream::new(response.into_inner(), span))),
-        Err(status) => {
-            record_grpc_status(&span, status.code());
-            Err(status)
-        }
-    }
-}
 
 /// Adapts the borrowed runtime request contract to the owned protobuf service
 /// contract only when dispatch crosses a gRPC-shaped boundary.
@@ -234,9 +172,9 @@ impl RemoteMiddlewareService {
                     "middleware registration '{registration_name}' could not connect to {grpc_endpoint}"
                 )
             })?;
-        let bearer =
+        let interceptor =
             bearer.map_or_else(BearerTokenInterceptor::disabled, |slot| slot.interceptor());
-        let channel = InterceptedService::new(channel, MiddlewareInterceptor { bearer });
+        let channel = InterceptedService::new(channel, interceptor);
 
         Ok(Self {
             client: SupervisorMiddlewareClient::new(channel.clone())
@@ -277,7 +215,10 @@ impl SupervisorMiddlewareEndpoint for RemoteMiddlewareService {
         let mut client = self.client.clone();
         // Legacy HTTP hooks stay callable until their removal in 0.2.0.
         #[allow(deprecated)]
-        traced_unary(HTTP_REQUEST_RPC, client.evaluate_http_request(request)).await
+        trace_client_unary(client_rpc_span(HTTP_REQUEST_RPC), request, |request| {
+            client.evaluate_http_request(request)
+        })
+        .await
     }
 
     async fn open_websocket_session(
@@ -301,11 +242,10 @@ impl SupervisorMiddlewareEndpoint for RemoteMiddlewareService {
         let mut client = self.response_client.clone();
         // Legacy HTTP hooks stay callable until their removal in 0.2.0.
         #[allow(deprecated)]
-        traced_stream(
-            HTTP_RESPONSE_PRE_RETURN_RPC,
-            client.evaluate(Request::new(tokio_stream::wrappers::ReceiverStream::new(
-                receiver,
-            ))),
+        trace_client_stream(
+            client_rpc_span(HTTP_RESPONSE_PRE_RETURN_RPC),
+            Request::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            |request| client.evaluate(request),
         )
         .await
     }
@@ -315,11 +255,10 @@ impl SupervisorMiddlewareEndpoint for RemoteMiddlewareService {
         receiver: tokio::sync::mpsc::Receiver<HttpRequestHookEvent>,
     ) -> std::result::Result<HttpRequestHookResultStream, Status> {
         let mut client = self.http_hooks_client.clone();
-        traced_stream(
-            HTTP_REQUEST_HOOK_RPC,
-            client.evaluate_http_request_hook(Request::new(
-                tokio_stream::wrappers::ReceiverStream::new(receiver),
-            )),
+        trace_client_stream(
+            client_rpc_span(HTTP_REQUEST_HOOK_RPC),
+            Request::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            |request| client.evaluate_http_request_hook(request),
         )
         .await
     }
@@ -329,11 +268,10 @@ impl SupervisorMiddlewareEndpoint for RemoteMiddlewareService {
         receiver: tokio::sync::mpsc::Receiver<HttpResponseHookEvent>,
     ) -> std::result::Result<HttpResponseHookResultStream, Status> {
         let mut client = self.http_hooks_client.clone();
-        traced_stream(
-            HTTP_RESPONSE_HOOK_RPC,
-            client.evaluate_http_response_hook(Request::new(
-                tokio_stream::wrappers::ReceiverStream::new(receiver),
-            )),
+        trace_client_stream(
+            client_rpc_span(HTTP_RESPONSE_HOOK_RPC),
+            Request::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            |request| client.evaluate_http_response_hook(request),
         )
         .await
     }
@@ -354,12 +292,12 @@ mod tests {
     };
     use openshell_extension_core::call_with_retries;
     use std::collections::HashMap;
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use openshell_otel_test_support::{SpanCapture, span_attribute as attribute};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Server;
-    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing::Instrument as _;
 
     use super::*;
 
@@ -381,7 +319,7 @@ mod tests {
 
         async fn evaluate_http_request_hook(
             &self,
-            request: Request<Streaming<HttpRequestHookEvent>>,
+            request: Request<tonic::Streaming<HttpRequestHookEvent>>,
         ) -> std::result::Result<Response<Self::EvaluateHttpRequestHookStream>, Status> {
             let event = request
                 .into_inner()
@@ -406,7 +344,7 @@ mod tests {
 
         async fn evaluate_http_response_hook(
             &self,
-            request: Request<Streaming<HttpResponseHookEvent>>,
+            request: Request<tonic::Streaming<HttpResponseHookEvent>>,
         ) -> std::result::Result<Response<Self::EvaluateHttpResponseHookStream>, Status> {
             let event = request
                 .into_inner()
@@ -596,7 +534,7 @@ mod tests {
 
         async fn evaluate_web_socket_session(
             &self,
-            _request: Request<Streaming<WebSocketSessionEvent>>,
+            _request: Request<tonic::Streaming<WebSocketSessionEvent>>,
         ) -> std::result::Result<Response<Self::EvaluateWebSocketSessionStream>, Status> {
             Err(Status::unimplemented("not used"))
         }
@@ -793,48 +731,6 @@ mod tests {
         server.abort();
     }
 
-    struct SpanCapture {
-        exporter: InMemorySpanExporter,
-        provider: SdkTracerProvider,
-        _subscriber: tracing::subscriber::DefaultGuard,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
-    }
-
-    impl SpanCapture {
-        async fn start() -> Self {
-            let lock = openshell_otel_test_support::tracing_test_lock().await;
-            let exporter = InMemorySpanExporter::default();
-            let provider = SdkTracerProvider::builder()
-                .with_simple_exporter(exporter.clone())
-                .build();
-            let subscriber = tracing_subscriber::registry()
-                .with(openshell_otel::layer(&provider, "middleware-test"));
-            Self {
-                exporter,
-                provider,
-                _subscriber: tracing::subscriber::set_default(subscriber),
-                _lock: lock,
-            }
-        }
-
-        fn finished(&self, name: &str) -> Vec<SpanData> {
-            self.provider.force_flush().expect("flush spans");
-            self.exporter
-                .get_finished_spans()
-                .expect("finished spans")
-                .into_iter()
-                .filter(|span| span.name == name)
-                .collect()
-        }
-    }
-
-    fn attribute(span: &SpanData, key: &str) -> Option<String> {
-        span.attributes
-            .iter()
-            .find(|attribute| attribute.key.as_str() == key)
-            .map(|attribute| attribute.value.to_string())
-    }
-
     async fn serve_http_request_middleware(
         fail: Option<tonic::Code>,
         traceparents: mpsc::UnboundedSender<Option<String>>,
@@ -941,6 +837,24 @@ mod tests {
                 .iter()
                 .all(|attribute| !attribute.value.to_string().contains("refused"))
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpcs_without_a_client_span_send_no_trace_context() {
+        let _capture = SpanCapture::start().await;
+        let (traceparents, mut received) = mpsc::unbounded_channel();
+        let (client, server) = serve_http_request_middleware(None, traceparents).await;
+
+        let (_sender, events) = mpsc::channel(1);
+        client
+            .open_websocket_session(events)
+            .instrument(tracing::info_span!("preflight"))
+            .await
+            .err()
+            .expect("the test service refuses WebSocket sessions");
+
+        assert_eq!(received.recv().await, Some(None));
         server.abort();
     }
 

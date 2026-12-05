@@ -27,8 +27,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 openshell-otel-test-support = { path = "../openshell-otel-test-support" }
 opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tracing-subscriber = { workspace = true }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
