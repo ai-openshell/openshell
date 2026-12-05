@@ -165,6 +165,15 @@ impl fmt::Debug for SandboxJwtSvid {
     }
 }
 
+/// Workload named by a trusted compute driver for a brokered grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxWorkloadReference<'a> {
+    /// Immutable Kubernetes Sandbox reference persisted by the gateway.
+    Kubernetes(&'a str),
+    /// Workload process visible to the SPIRE agent on the gateway host.
+    LocalProcess(std::num::NonZeroU32),
+}
+
 /// Source of verified sandbox JWT-SVIDs for the gateway's provider broker.
 ///
 /// The gateway authorizes the sandbox session and the provider credential
@@ -177,9 +186,8 @@ pub trait SandboxIdentityProvider: fmt::Debug + Send + Sync {
 
     /// Obtain a JWT-SVID for `audience` whose identity is exactly the stable
     /// SPIFFE ID of `sandbox_id` under `gateway_id`.
-    /// `runtime_identity` is the compute driver's immutable runtime reference
-    /// persisted by the gateway. It must never come from a workload request;
-    /// adapters use it to bind issuance to the attested backing object.
+    /// The gateway derives the reference from the authenticated compute driver
+    /// and holds a local process live check across issuance and exchange.
     ///
     /// # Errors
     ///
@@ -190,7 +198,7 @@ pub trait SandboxIdentityProvider: fmt::Debug + Send + Sync {
         gateway_id: &str,
         sandbox_id: &str,
         audience: &str,
-        runtime_identity: &str,
+        workload: SandboxWorkloadReference<'_>,
     ) -> Result<SandboxJwtSvid, Self::Error>;
 }
 

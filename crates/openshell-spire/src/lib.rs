@@ -9,7 +9,9 @@ use openshell_core::config::SpiffeBrokerConfig;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
-use openshell_spiffe::{SandboxIdentityProvider, SandboxJwtSvid, SandboxSpiffeIdPrefix};
+use openshell_spiffe::{
+    SandboxIdentityProvider, SandboxJwtSvid, SandboxSpiffeIdPrefix, SandboxWorkloadReference,
+};
 
 /// SPIRE Broker API adapter. Each acquisition gets current Workload API
 /// credentials and verifies an exact sandbox identity and audience.
@@ -44,20 +46,13 @@ impl SandboxIdentityProvider for SpireSandboxIdentity {
         gateway_id: &str,
         sandbox_id: &str,
         audience: &str,
-        runtime_identity: &str,
+        workload: SandboxWorkloadReference<'_>,
     ) -> Result<SandboxJwtSvid, TokenGrantFailure> {
         let expected = self
             .prefix
             .sandbox_spiffe_id(gateway_id, sandbox_id)
             .map_err(|_| configuration_failure())?;
-        broker::fetch(
-            &self.config,
-            &self.endpoint,
-            runtime_identity,
-            &expected,
-            audience,
-        )
-        .await
+        broker::fetch(&self.config, &self.endpoint, workload, &expected, audience).await
     }
 }
 
