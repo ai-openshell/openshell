@@ -3415,6 +3415,98 @@ async fn raw_discovery_shares_transport_and_refreshes_the_live_auth_slot() {
 }
 
 #[tokio::test]
+async fn watch_sandbox_status_exposes_provisioning_failure() {
+    use proto::sandbox_stream_event::Payload;
+
+    let timestamp = openshell_core::time::timestamp_from_millis(1_234).unwrap();
+    let snapshot =
+        |phase: proto::SandboxPhase, resource_version, failed: bool| proto::SandboxStreamEvent {
+            payload: Some(Payload::Sandbox(proto::Sandbox {
+                metadata: Some(proto::datamodel::v1::ObjectMeta {
+                    name: "worker".into(),
+                    workspace: "production".into(),
+                    resource_version,
+                    ..Default::default()
+                }),
+                status: Some(proto::SandboxStatus {
+                    phase: phase.into(),
+                    provisioning: failed.then(|| proto::SandboxProvisioning {
+                        attempt_id: "attempt-1".into(),
+                        timeout_time: Some(timestamp.clone()),
+                        ..Default::default()
+                    }),
+                    conditions: if failed {
+                        vec![proto::SandboxCondition {
+                            r#type: "Ready".into(),
+                            status: "False".into(),
+                            reason: "ImagePreparationTimedOut".into(),
+                            message: "Sandbox preparation timed out".into(),
+                            transition_time: Some(timestamp.clone()),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+    let state = Arc::new(MockState {
+        watch_script: vec![WatchDial {
+            events: vec![
+                snapshot(proto::SandboxPhase::Provisioning, 1, false),
+                snapshot(proto::SandboxPhase::Error, 2, true),
+            ],
+            end: DialEnd::Err(tonic::Code::Unavailable),
+        }],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let workspace = client.workspace("production");
+    let stream = workspace.watch_sandbox_status("worker");
+    tokio::pin!(stream);
+
+    let initial = stream.next().await.unwrap().unwrap();
+    assert_eq!(initial.phase, SandboxPhase::Provisioning);
+    assert!(initial.conditions.is_empty());
+    assert!(initial.provisioning.is_none());
+
+    let failed = stream.next().await.unwrap().unwrap();
+    assert_eq!(failed.phase, SandboxPhase::Error);
+    assert_eq!(failed.resource_version, 2);
+    let condition = &failed.conditions[0];
+    assert_eq!(condition.kind, "Ready");
+    assert_eq!(condition.status, "False");
+    assert_eq!(condition.reason, "ImagePreparationTimedOut");
+    assert_eq!(condition.message, "Sandbox preparation timed out");
+    assert_eq!(condition.transition_at_ms, Some(1_234));
+    let provisioning = failed.provisioning.unwrap();
+    assert_eq!(provisioning.attempt_id, "attempt-1");
+    assert_eq!(provisioning.timed_out_at_ms, Some(1_234));
+    assert!(provisioning.deadline_ms.is_none());
+
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(
+        error.grpc_status().unwrap().code(),
+        tonic::Code::Unavailable
+    );
+    assert!(stream.next().await.is_none());
+
+    let requests = state.last_watch_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].sandbox, "worker");
+    assert_eq!(
+        selected_workspace(&requests[0].workspace_scope),
+        Some("production")
+    );
+    assert!(requests[0].follow_status);
+    assert!(!requests[0].follow_logs);
+    assert!(!requests[0].follow_events);
+}
+
+#[tokio::test]
 async fn watch_logs_forwards_logs_and_warnings() {
     let state = Arc::new(MockState {
         phase_sequence: vec![proto::SandboxPhase::Ready],
