@@ -35,8 +35,10 @@ use testkit::{Error, Result};
 
 pub mod shared_supervisor;
 pub mod spire;
+mod steps;
 mod workload;
 
+pub use steps::Steps;
 pub use workload::{GATEWAY_REPLICAS_ENV, ROLLOUT_TIMEOUT, gateway_replicas};
 
 pub use k8s_openapi;

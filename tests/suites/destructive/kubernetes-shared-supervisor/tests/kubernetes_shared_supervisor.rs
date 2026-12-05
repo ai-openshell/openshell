@@ -33,7 +33,7 @@ use kube_support::shared_supervisor::{
     gateway_log_lines, generation, is_takeover, kill_abruptly, main_process, owner_of, policy,
     supervisor_pods, try_call_host, wait_for_owner, wait_until_attached,
 };
-use kube_support::{Cluster, KubeResultExt as _, gateway_replicas};
+use kube_support::{Cluster, KubeResultExt as _, Steps, gateway_replicas};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions as _, Row as _};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
@@ -146,7 +146,9 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
         members.len() >= 2,
         "the supervisor pool needs at least two running members: {members:?}"
     );
+    let mut steps = Steps::start();
     wait_until_attached(&cluster, &members).await?;
+    steps.done("supervisors attach");
     let endpoint = HostEndpoint::start().await?;
     let policy = policy(endpoint.port);
 
@@ -177,11 +179,11 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
             PLACEMENT_ATTEMPTS + 1
         ))
     })?;
-    eprintln!(
+    steps.done(&format!(
         "{} on {first_owner}, {} on {second_owner}",
         first.name(),
         second.name()
-    );
+    ));
     let reply = try_call_host(&first, endpoint.port).await?;
     testkit::ensure!(
         reply == "HA_OK",
@@ -198,7 +200,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     let victim_logs = FollowedLogs::start(&cluster, &first_owner, &first_generation.route).await?;
     let killed_at = tokio::time::Instant::now();
     let killed = kill_abruptly(&cluster, &first_owner).await?;
-    eprintln!("supervisor {first_owner} killed: {killed}");
+    steps.done(&format!("supervisor {first_owner} killed: {killed}"));
 
     // The sandbox on the surviving member keeps answering, and counting,
     // while the other is recovered.
@@ -230,6 +232,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
         },
     )
     .await?;
+    steps.done(&format!("another member admits {}", first.name()));
     // The cause is the member's failure, not a leave: the lost supervisor
     // logged nothing about leaving before it died, a gateway took the route
     // over from it, and the move waited for its record to expire.
@@ -274,6 +277,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
         },
     )
     .await?;
+    steps.done(&format!("{} recovered", first.name()));
 
     // Same Pod, same generation, same process: the workload was adopted, not
     // restarted, and keeps counting on from the state that lives only in its
@@ -584,6 +588,7 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
     require_gateway_replicas(&cluster).await?;
+    let mut steps = Steps::start();
     // A supervisor that restarts picks the first gateway along the ring
     // below its even share, so restarting each in turn spreads them.
     let members = supervisor_pods(&cluster).await?;
@@ -603,17 +608,25 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
             },
         )
         .await?;
+        steps.done(&format!(
+            "delete supervisor {pod} and wait for its replacement"
+        ));
         wait_until_attached(&cluster, &replaced).await?;
+        steps.done("replacement supervisors attach");
     }
     cluster
         .wait_for_rollout(&supervisor_deployment(&cluster))
         .await?;
     assert_spread(&cluster, "supervisor restarts").await?;
+    steps.done("supervisors spread after their restarts");
 
     // A stopping gateway hands its supervisors to the others the same way.
     cluster.restart_deployment(cluster.release()).await?;
     cluster.wait_for_rollout(cluster.release()).await?;
-    assert_spread(&cluster, "gateway rolling restart").await
+    steps.done("gateway rolling restart");
+    assert_spread(&cluster, "gateway rolling restart").await?;
+    steps.done("supervisors spread after the gateway restart");
+    Ok(())
 }
 
 /// Each pool sandbox's session runs on the gateway replica serving its
@@ -624,7 +637,9 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
     require_gateway_replicas(&cluster).await?;
+    let mut steps = Steps::start();
     wait_until_attached(&cluster, &supervisor_pods(&cluster).await?).await?;
+    steps.done("supervisors attach");
 
     let mut sandboxes = Vec::new();
     for index in 0..SANDBOXES {
@@ -639,27 +654,36 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     for sandbox in &sandboxes {
         routes.push(generation(&cluster, sandbox.name()).await?.route);
     }
+    steps.done("sandboxes ready");
     let branches = assert_tree(&cluster, "start", &routes, &[]).await?;
     assert_exec("start", &sandboxes).await?;
+    steps.done("sessions checked at start");
 
     let force = DeleteParams::default().grace_period(0);
     let crashed = vec![branches[0].supervisor_gateway.clone()];
     delete_pod(&cluster, &crashed[0], &force).await?;
     cluster.wait_for_rollout(cluster.release()).await?;
+    steps.done("gateway crash and rollout");
     assert_tree(&cluster, "gateway crash", &routes, &crashed).await?;
     assert_exec("gateway crash", &sandboxes).await?;
+    steps.done("sessions checked after the gateway crash");
 
     let restarted = gateway_pods(&cluster).await?;
     cluster.restart_deployment(cluster.release()).await?;
     cluster.wait_for_rollout(cluster.release()).await?;
+    steps.done("gateway rolling restart");
     let branches = assert_tree(&cluster, "gateway rolling restart", &routes, &restarted).await?;
     assert_exec("gateway rolling restart", &sandboxes).await?;
+    steps.done("sessions checked after the gateway rolling restart");
 
     let crashed = vec![branches[0].member.clone()];
     delete_pod(&cluster, &crashed[0], &force).await?;
     cluster
         .wait_for_rollout(&supervisor_deployment(&cluster))
         .await?;
+    steps.done("supervisor crash and rollout");
     assert_tree(&cluster, "supervisor crash", &routes, &crashed).await?;
-    assert_exec("supervisor crash", &sandboxes).await
+    assert_exec("supervisor crash", &sandboxes).await?;
+    steps.done("sessions checked after the supervisor crash");
+    Ok(())
 }

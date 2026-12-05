@@ -18,7 +18,7 @@ use std::time::Duration;
 use kube_support::k8s_openapi::api::core::v1::{Pod, Secret};
 use kube_support::kube::api::{DynamicObject, ListParams, LogParams};
 use kube_support::shared_supervisor::gateway_logs;
-use kube_support::{Cluster, KubeResultExt as _};
+use kube_support::{Cluster, KubeResultExt as _, Steps};
 use testkit::{Context, Error, Poll, Result, Sandbox, poll_until, with_deadline};
 
 fn main() -> std::process::ExitCode {
@@ -208,6 +208,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
 ) -> Result {
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
+    let mut steps = Steps::start();
     let template = cx.name("warm");
     let cli = cx.cli_handle();
     let cleanup_template = template.clone();
@@ -234,6 +235,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
     .success()?;
 
     let spare = ready_spare(&cluster, None).await?;
+    steps.done("template created and its first spare ready");
     let workspace_namespace = spare
         .metadata
         .namespace
@@ -311,6 +313,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             },
         )
         .await?;
+        steps.done("the dedicated supervisor's registration is pending");
         tokio::time::sleep(Duration::from_secs(35)).await;
         Some((name, secret.metadata.resource_version))
     } else {
@@ -318,6 +321,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
     };
 
     restart_gateway(cx, &cluster).await?;
+    steps.done("gateway restart with an unclaimed spare");
     // Diagnose any lost spare before a cold fallback hides the recovery
     // failure.
     let recovered = cluster
@@ -336,8 +340,19 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             .is_some_and(|state| state.running.is_some());
         if !running {
             let logs = pod_logs(&cluster, &workspace_namespace, &supervisor).await?;
+            let gateway = gateway_logs(&cluster)
+                .await?
+                .into_iter()
+                .filter(|line| {
+                    line.contains(&session)
+                        || line.contains(uid.as_str())
+                        || line.contains("WARN")
+                        || line.contains("ERROR")
+                })
+                .collect::<Vec<_>>();
             return Err(Error::msg(format!(
-                "prepared supervisor ended during gateway restart: {logs}"
+                "prepared supervisor ended during gateway restart: {logs}\ngateway logs about it:\n{}",
+                gateway.join("\n")
             )));
         }
     }
@@ -351,6 +366,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         .args(["--template", template.as_str()])
         .create_ready()
         .await?;
+    steps.done("sandbox claimed the spare");
     let claimed = generation(&cluster, sandbox.name()).await?;
     testkit::ensure!(
         claimed.runtime == session,
@@ -440,7 +456,9 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         "exec into the claimed sandbox: {output:?}"
     );
 
+    steps.done("claim checked");
     let replacement = ready_spare(&cluster, Some(&session)).await?;
+    steps.done("pool refilled");
     testkit::ensure!(
         replacement.metadata.uid != spare.metadata.uid,
         "the pool must refill with a new spare, not {:?}",
@@ -464,6 +482,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         },
     )
     .await?;
+    steps.done("gateway restart with a claimed sandbox");
 
     cx.cli(["sandbox", "stop", sandbox.name()])
         .await?
@@ -478,6 +497,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         .await?
         .success()?;
     sandbox.wait_ready().await?;
+    steps.done("sandbox stopped and started");
     let restarted = generation(&cluster, sandbox.name()).await?;
     testkit::ensure!(
         restarted.runtime != claimed.runtime
@@ -516,5 +536,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             })
         },
     )
-    .await
+    .await?;
+    steps.done("template deleted and the pool drained");
+    Ok(())
 }

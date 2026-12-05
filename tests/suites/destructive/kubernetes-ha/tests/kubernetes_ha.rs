@@ -17,7 +17,7 @@ use kube_support::KubeResultExt as _;
 use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::Pod;
 use kube_support::kube::api::{DeleteParams, ListParams, Patch, PatchParams};
-use kube_support::{Cluster, gateway_replicas};
+use kube_support::{Cluster, Steps, gateway_replicas};
 use sha2::{Digest, Sha256};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 use tokio::net::{TcpListener, TcpStream};
@@ -42,6 +42,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
     testkit::require_disposable_gateway()?;
     let replicas = gateway_replicas()?;
     let cluster = Cluster::from_env().await?;
+    let mut steps = Steps::start();
 
     let mut pods = wait_for_gateway_pods(&cluster, replicas)
         .await
@@ -50,6 +51,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
     let sandbox = create_sandbox_through_configured_gateway(cx, "init", "initial").await?;
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "initial").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-initial").await?;
+    steps.done("initial sandbox checked through every replica");
 
     let restore = cluster.clone();
     cx.on_cleanup(
@@ -59,15 +61,18 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
 
     scale_gateway(&cluster, replicas + 1).await?;
     pods = wait_for_gateway_pods(&cluster, replicas + 1).await?;
+    steps.done("gateway scaled up");
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-up").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-scale-up").await?;
     create_sandbox_through_configured_gateway(cx, "up", "scale-up")
         .await?
         .delete()
         .await?;
+    steps.done("checked after scaling up");
 
     scale_gateway(&cluster, replicas).await?;
     pods = wait_for_gateway_pods(&cluster, replicas).await?;
+    steps.done("gateway scaled down");
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-down").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-scale-down").await?;
     create_sandbox_through_configured_gateway(cx, "down", "scale-down")
@@ -80,6 +85,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
         pods = wait_for_gateway_pods(&cluster, replicas)
             .await
             .context(format!("gateway Pods recover after deleting {}", pod.name))?;
+        steps.done(&format!("gateway Pod {} deleted and replaced", pod.name));
         assert_exec_through_all_pods(cx, &pods, sandbox.name(), &format!("delete-{}", pod.name))
             .await
             .context(format!("after deleting {}", pod.name))?;
@@ -99,6 +105,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
         .context(format!("after deleting {}", pod.name))?
         .delete()
         .await?;
+        steps.done(&format!("checked after deleting {}", pod.name));
     }
     Ok(())
 }
