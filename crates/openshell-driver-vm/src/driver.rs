@@ -1572,14 +1572,17 @@ impl VmDriver {
             resource_capabilities: Some(ResourceCapabilities {
                 cpu: Some(CpuResourceCapabilities {
                     limit_supported: false,
+                    ..Default::default()
                 }),
                 memory: Some(MemoryResourceCapabilities {
                     limit_supported: false,
+                    ..Default::default()
                 }),
                 gpu: Some(GpuResourceCapabilities {
                     default_selection_supported: self.config.gpu_enabled,
                     count_selection_supported: self.config.gpu_enabled,
                 }),
+                ..Default::default()
             }),
             rootfs_tar_staging_dir: self
                 .config
@@ -9585,6 +9588,7 @@ mod tests {
     fn gpu_resources(count: Option<u32>) -> ResourceRequirements {
         ResourceRequirements {
             gpu: Some(GpuResourceRequirements { count }),
+            ..Default::default()
         }
     }
 
