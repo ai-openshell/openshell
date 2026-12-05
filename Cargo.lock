@@ -4948,6 +4948,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "openshell-driver-cri"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "futures",
+ "hyper-util",
+ "nix 0.29.0",
+ "openshell-core",
+ "openshell-crypto",
+ "openshell-driver-sdk",
+ "openshell-isolation-interface",
+ "openshell-otel",
+ "openshell-otel-test-support",
+ "openshell-sandbox-backend",
+ "opentelemetry",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "url",
+]
+
+[[package]]
 name = "openshell-driver-db-credstore"
 version = "0.0.0"
 dependencies = [
