@@ -13,6 +13,7 @@ struct Fixture {
     root: tempfile::TempDir,
     tools: PathBuf,
     config: PathBuf,
+    gateway: PathBuf,
 }
 
 impl Fixture {
@@ -25,6 +26,7 @@ impl Fixture {
             root,
             tools,
             config,
+            gateway: PathBuf::from(env!("CARGO_BIN_EXE_openshell-gateway")),
         };
         fixture.write_config(Some("vm"));
         // The driver's own `preflight` validates its table; it contacts no
@@ -70,7 +72,7 @@ impl Fixture {
     }
 
     fn command(&self, replay: &[&str]) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell-gateway"));
+        let mut command = tokio::process::Command::new(&self.gateway);
         command
             .env_clear()
             .env("HOME", self.root.path())
@@ -298,4 +300,99 @@ async fn unrelated_driver_does_not_require_vm_tools() {
     let output = fixture.run(&["--compute-driver", "docker"]).await;
     assert!(output.status.success(), "{}", combined(&output));
     assert!(!combined(&output).contains("VM host tool"));
+}
+
+impl Fixture {
+    /// A shared config with Docker and Podman tables and no VM table.
+    fn write_docker_podman_config(&self, driver: Option<&str>) {
+        let selector =
+            driver.map_or_else(String::new, |name| format!("compute_driver = {name:?}\n"));
+        let driver_dir = toml::Value::try_from(&self.tools).expect("serialize driver directory");
+        fs::write(&self.config, format!(
+            "[openshell]\nversion = 2\n[openshell.gateway]\ndisable_tls = true\ndriver_dir = {driver_dir}\n{selector}[openshell.drivers.docker]\n[openshell.drivers.podman]\n"
+        )).expect("gateway configuration");
+    }
+
+    /// Run a private copy of the gateway so a driver binary built beside the
+    /// real one in a workspace build is not found as its sibling.
+    fn isolate_gateway(&mut self) {
+        let dir = self.root.path().join("gateway-bin");
+        fs::create_dir(&dir).expect("gateway directory");
+        let copy = dir.join("openshell-gateway");
+        fs::copy(&self.gateway, &copy).expect("copy gateway");
+        self.gateway = copy;
+    }
+
+    fn driver_script(&self, name: &str, accept_table: bool) {
+        let verdict = if accept_table {
+            "test \"$1\" = preflight"
+        } else {
+            "echo 'unknown field' >&2\nexit 3"
+        };
+        self.tool(
+            &format!("openshell-driver-{name}"),
+            &format!("while read -r _; do :; done\n{verdict}"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninstalled_auto_detect_driver_is_skipped_without_selection() {
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
+    fixture.write_docker_podman_config(None);
+    fixture.driver_script("docker", true);
+    let output = fixture.run(&[]).await;
+    assert!(output.status.success(), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("skipping the podman compute driver"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no configured auto-detect"), "{stderr}");
+}
+
+#[tokio::test]
+async fn preflight_notes_when_no_configured_auto_detect_driver_is_installed() {
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
+    fixture.write_docker_podman_config(None);
+    let output = fixture.run(&[]).await;
+    // Startup may still detect a driver that has no table, so this passes.
+    assert!(output.status.success(), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no configured auto-detect compute driver is installed"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn explicitly_selected_uninstalled_driver_fails() {
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
+    fixture.write_docker_podman_config(Some("podman"));
+    fixture.driver_script("docker", true);
+    let output = fixture.run(&[]).await;
+    // A config-file failure carries no detail, so show the binary is the cause:
+    // the same selection passes once the binary is installed.
+    assert!(!output.status.success(), "{}", combined(&output));
+    fixture.driver_script("podman", true);
+    let output = fixture.run(&[]).await;
+    assert!(output.status.success(), "{}", combined(&output));
+}
+
+#[tokio::test]
+async fn installed_auto_detect_driver_with_invalid_table_still_fails() {
+    let fixture = Fixture::new();
+    fixture.write_docker_podman_config(None);
+    fixture.driver_script("docker", true);
+    fixture.driver_script("podman", false);
+    let output = fixture.run(&[]).await;
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(
+        combined(&output).contains("unknown field"),
+        "{}",
+        combined(&output)
+    );
 }

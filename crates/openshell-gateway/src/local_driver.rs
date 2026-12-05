@@ -80,13 +80,19 @@ impl LocalDriver {
         Ok(LaunchPlan { driver_dir, table })
     }
 
-    fn binary(self, plan: &LaunchPlan) -> Result<PathBuf> {
+    fn binary(self, plan: &LaunchPlan) -> std::result::Result<PathBuf, launcher::BinaryNotFound> {
         let binary = self.binary_name();
         launcher::resolve_binary(
             &binary,
             &launcher::driver_search_dirs(plan.driver_dir.as_deref()),
             "set driver_dir in [openshell.gateway], install it in a conventional libexec path such as ~/.local/libexec/openshell, /usr/libexec/openshell, or /usr/local/libexec{,/openshell}, or place it next to the gateway binary",
         )
+    }
+
+    /// Whether the driver binary can be found for this plan.
+    #[must_use]
+    pub fn is_installed(self, plan: &LaunchPlan) -> bool {
+        self.binary(plan).is_ok()
     }
 
     /// Validate the table with the driver's own `preflight`, which contacts no

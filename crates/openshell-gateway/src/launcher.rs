@@ -106,8 +106,35 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// The driver binary is not installed in any searched location.
+///
+/// Distinct from an invalid driver table so callers can treat an uninstalled
+/// auto-detect candidate as absent while still failing on a genuine mistake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryNotFound {
+    message: String,
+}
+
+impl std::fmt::Display for BinaryNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BinaryNotFound {}
+
+impl From<BinaryNotFound> for Error {
+    fn from(error: BinaryNotFound) -> Self {
+        Self::config(error.message)
+    }
+}
+
 /// Search `dirs` for `bin_name`, then next to the gateway executable.
-pub fn resolve_binary(bin_name: &str, dirs: &[PathBuf], hint: &str) -> Result<PathBuf> {
+pub fn resolve_binary(
+    bin_name: &str,
+    dirs: &[PathBuf],
+    hint: &str,
+) -> std::result::Result<PathBuf, BinaryNotFound> {
     let mut searched = Vec::new();
     let sibling = std::env::current_exe()
         .ok()
@@ -125,9 +152,11 @@ pub fn resolve_binary(bin_name: &str, dirs: &[PathBuf], hint: &str) -> Result<Pa
         .map(|path| format!("'{}'", path.display()))
         .collect::<Vec<_>>()
         .join(", ");
-    Err(Error::config(format!(
-        "compute driver binary {bin_name} not found (searched {searched}); {hint}"
-    )))
+    Err(BinaryNotFound {
+        message: format!(
+            "compute driver binary {bin_name} not found (searched {searched}); {hint}"
+        ),
+    })
 }
 
 /// A launch's private directory.
