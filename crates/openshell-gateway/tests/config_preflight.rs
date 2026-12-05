@@ -349,6 +349,22 @@ async fn uninstalled_auto_detect_driver_is_skipped_without_selection() {
         stderr.contains("skipping the podman compute driver"),
         "{stderr}"
     );
+    assert!(!stderr.contains("no configured auto-detect"), "{stderr}");
+}
+
+#[tokio::test]
+async fn preflight_notes_when_no_configured_auto_detect_driver_is_installed() {
+    let mut fixture = Fixture::new();
+    fixture.isolate_gateway();
+    fixture.write_docker_podman_config(None);
+    let output = fixture.run(&[]).await;
+    // Startup may still detect a driver that has no table, so this passes.
+    assert!(output.status.success(), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no configured auto-detect compute driver is installed"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]

@@ -549,12 +549,6 @@ impl openshell_server::ComputeDriverFactory for VmFactory {
         vm::validate(&vm_launch_plan(context)?)
     }
 
-    fn is_installed(&self, context: openshell_server::ComputeDriverConfigContext<'_>) -> bool {
-        // A table that does not parse is not "uninstalled": report installed
-        // so validation surfaces the error.
-        vm_launch_plan(context).map_or(true, |plan| vm::is_installed(&plan))
-    }
-
     async fn build(
         &self,
         context: openshell_server::ComputeDriverBuildContext<'_>,

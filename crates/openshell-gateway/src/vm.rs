@@ -103,12 +103,6 @@ pub fn resolve_compute_driver_bin(
     )
 }
 
-/// Whether the `openshell-driver-vm` binary can be found for this plan.
-#[must_use]
-pub fn is_installed(plan: &VmLaunchPlan) -> bool {
-    resolve_compute_driver_bin(plan.driver_dir.as_deref()).is_ok()
-}
-
 /// Validate the table with the driver's own `preflight`, which contacts no
 /// backend and creates no state.
 pub fn validate(plan: &VmLaunchPlan) -> Result<()> {
