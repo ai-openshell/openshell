@@ -250,7 +250,7 @@ pub fn normalize_compute_driver_name(value: &str) -> Result<String, String> {
     Ok(value.to_ascii_lowercase())
 }
 
-/// Gateway-owned SPIFFE Broker API issuance for Kubernetes sandbox identities.
+/// Gateway-owned SPIFFE Broker API issuance for attested sandbox workloads.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpiffeBrokerConfig {
@@ -291,33 +291,53 @@ impl SpiffeBrokerConfig {
         // Validate the mode independently of the startup environment. The
         // adapter requires and resolves the actual node IP before serving.
         let endpoint = self.endpoint_for_node(Some("127.0.0.1"))?;
-        let endpoint = url::Url::parse(&endpoint)
-            .map_err(|_| "spiffe_broker.endpoint must be an HTTPS endpoint")?;
-        let socket = std::path::Path::new(&self.workload_api_socket_path);
-        let valid_socket = socket.is_absolute()
-            && !self.workload_api_socket_path.ends_with('/')
-            && socket.file_name().is_some()
-            && socket
-                .parent()
-                .is_some_and(|parent| parent != std::path::Path::new("/"))
-            && self.workload_api_socket_path.trim() == self.workload_api_socket_path
-            && !self
-                .workload_api_socket_path
-                .split('/')
-                .any(|segment| matches!(segment, "." | ".."));
-        if endpoint.scheme() != "https"
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.path() != "/"
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !valid_socket
-        {
-            return Err(
-                "spiffe_broker requires an HTTPS endpoint and absolute Workload API socket path"
-                    .into(),
-            );
+        let valid_socket = |value: &str| {
+            let path = std::path::Path::new(value);
+            path.is_absolute()
+                && !value.ends_with('/')
+                && path.file_name().is_some()
+                && path
+                    .parent()
+                    .is_some_and(|p| p != std::path::Path::new("/"))
+                && value.trim() == value
+                && !value.contains(char::is_control)
+                && !value
+                    .split('/')
+                    .any(|segment| matches!(segment, "." | ".."))
+        };
+        if !valid_socket(&self.workload_api_socket_path) {
+            return Err("spiffe_broker requires an absolute Workload API socket path".into());
+        }
+        if let Some(path) = endpoint.strip_prefix("unix:") {
+            if self.server_spiffe_id.is_none() || self.server_spiffe_id_prefix.is_some() {
+                return Err(
+                    "a Unix broker endpoint requires the exact SPIFFE ID of the local agent".into(),
+                );
+            }
+            // A process reference is meaningful only to the broker on the engine host.
+            // Pass the same literal filesystem path to the connector without URL decoding.
+            if !valid_socket(path)
+                || path.starts_with("//")
+                || std::path::Path::new(path)
+                    == std::path::Path::new(&self.workload_api_socket_path)
+            {
+                return Err(
+                    "spiffe_broker requires a distinct absolute Unix broker socket path".into(),
+                );
+            }
+        } else {
+            let endpoint = url::Url::parse(&endpoint)
+                .map_err(|_| "spiffe_broker.endpoint must be HTTPS or unix:/absolute/path")?;
+            if endpoint.scheme() != "https"
+                || endpoint.host_str().is_none()
+                || !endpoint.username().is_empty()
+                || endpoint.password().is_some()
+                || endpoint.path() != "/"
+                || endpoint.query().is_some()
+                || endpoint.fragment().is_some()
+            {
+                return Err("spiffe_broker.endpoint must be HTTPS or unix:/absolute/path".into());
+            }
         }
         match (&self.server_spiffe_id, &self.server_spiffe_id_prefix) {
             (Some(id), None) => {
@@ -2467,6 +2487,22 @@ mod tests {
             workload_api_socket_path: "/spiffe-workload-api/spire-agent.sock".into(),
         };
         config.validate("gw").unwrap();
+        let mut unix = config.clone();
+        unix.endpoint = "unix:/run/spire/broker/api.sock".into();
+        unix.validate("gw").unwrap();
+        let mut prefix = unix.clone();
+        prefix.server_spiffe_id = None;
+        prefix.server_spiffe_id_prefix = Some("spiffe://example.org/spire/agent".into());
+        assert!(prefix.validate("gw").is_err());
+        for endpoint in [
+            "unix:relative.sock",
+            "unix://remote/path",
+            "unix:/run/spire/../api.sock",
+            "unix:/spiffe-workload-api/spire-agent.sock",
+        ] {
+            unix.endpoint = endpoint.into();
+            assert!(unix.validate("gw").is_err(), "{endpoint}");
+        }
         let mut local = config.clone();
         local.endpoint.clear();
         local.node_local_port = std::num::NonZeroU16::new(8443);
