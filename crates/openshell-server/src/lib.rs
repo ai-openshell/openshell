@@ -1200,6 +1200,7 @@ pub(crate) async fn run_server(
     }
 
     let state = Arc::new(state);
+    state.compute.configure_launch_policy(&state);
 
     // Install the recorder before the endpoint-status startup reconciliation so
     // the lock waits and timeouts recorded there are exported. Its listener
@@ -1836,7 +1837,7 @@ async fn terminate_signal() {
 pub use compute::{
     AcquiredRemoteDriverEndpoint, DriverProcessState, DriverWatchStream, GracefulStop,
     ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverAppEndpoints,
-    SharedComputeDriverConfigurationUpdates,
+    SharedComputeDriverConfigurationUpdates, SharedComputeDriverProxyFilesystem,
 };
 
 /// Driver instance returned by a compiled compute-driver factory.
@@ -2425,6 +2426,7 @@ pub struct ComputeDriverBuildContext<'a> {
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
+    proxy_filesystem: &'a OnceLock<SharedComputeDriverProxyFilesystem>,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2471,6 +2473,17 @@ impl ComputeDriverBuildContext<'_> {
         self.app_endpoint_resolver
             .set(resolver)
             .map_err(|_| Error::config("application endpoint resolver already registered"))
+    }
+
+    /// Register the service that declares proxy paths for each isolation backend
+    /// supported by this in-process driver.
+    pub fn register_proxy_filesystem(
+        &self,
+        service: SharedComputeDriverProxyFilesystem,
+    ) -> Result<()> {
+        self.proxy_filesystem
+            .set(service)
+            .map_err(|_| Error::config("proxy filesystem service already registered"))
     }
 
     /// Whether this gateway can mint authenticated runtime launch material.
@@ -2649,6 +2662,7 @@ async fn build_compute_runtime(
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
             let app_endpoint_resolver = OnceLock::new();
+            let proxy_filesystem = OnceLock::new();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2661,6 +2675,7 @@ async fn build_compute_runtime(
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
                 app_endpoint_resolver: &app_endpoint_resolver,
+                proxy_filesystem: &proxy_filesystem,
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2696,6 +2711,11 @@ async fn build_compute_runtime(
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                .with_isolation_backend(isolation_backend)
+                .map_err(Error::config)?
+                .with_proxy_filesystem_baseline(proxy_filesystem.into_inner())
+                .await
+                .map_err(|error| Error::config(error.to_string()))?
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates)
                 .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
@@ -2708,6 +2728,7 @@ async fn build_compute_runtime(
                     endpoint.name = registration.name;
                     ComputeRuntime::new_remote_driver(
                         endpoint,
+                        isolation_backend,
                         store,
                         sandbox_index,
                         sandbox_watch_bus,
@@ -2734,6 +2755,7 @@ async fn build_compute_runtime(
                 .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?;
             ComputeRuntime::new_remote_driver(
                 endpoint,
+                isolation_backend,
                 store,
                 sandbox_index,
                 sandbox_watch_bus,
@@ -2746,8 +2768,7 @@ async fn build_compute_runtime(
     };
 
     let runtime = runtime
-        .with_isolation_backend(isolation_backend)
-        .and_then(|runtime| runtime.with_admission_policy(admission))
+        .with_admission_policy(admission)
         .and_then(|runtime| {
             runtime.with_image_preparation_timeout(config.image_preparation_timeout_seconds)
         })
@@ -3365,6 +3386,7 @@ mod tests {
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
                 app_endpoint_resolver: &std::sync::OnceLock::new(),
+                proxy_filesystem: &std::sync::OnceLock::new(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,
