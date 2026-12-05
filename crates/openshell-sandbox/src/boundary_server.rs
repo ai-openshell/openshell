@@ -267,6 +267,17 @@ mod linux {
             std::thread::sleep(Duration::from_millis(10));
             return;
         }
+        wait_for_wake(wake, readable, timeout);
+    }
+
+    /// Block until `wake` or `readable` has input, or `timeout` elapses.
+    /// A wakeup is consumed: a forked child can write the pipe between fork
+    /// and exec without setting this process's termination flag.
+    fn wait_for_wake(
+        wake: std::os::fd::RawFd,
+        readable: Option<std::os::fd::RawFd>,
+        timeout: Duration,
+    ) {
         // poll(2) ignores entries with a negative descriptor.
         let mut fds = [wake, readable.unwrap_or(-1)].map(|fd| libc::pollfd {
             fd,
@@ -275,7 +286,13 @@ mod linux {
         });
         let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
         // SAFETY: `fds` holds two valid pollfds for the duration of the call.
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
+            let mut buf = [0u8; 64];
+            // SAFETY: `buf` is valid for `buf.len()` bytes and the descriptor
+            // is nonblocking, so the loop ends once it is empty.
+            while unsafe { libc::read(wake, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        }
     }
 
     pub fn run_boundary(
@@ -367,13 +384,7 @@ mod linux {
     }
 
     fn create_termination_wake_pipe() -> Result<(), String> {
-        let wake = BOUNDARY_TERMINATION_WAKE_READ.load(Ordering::Acquire);
-        if wake >= 0 {
-            // A stale wakeup would turn every idle wait into a busy loop.
-            let mut buf = [0u8; 64];
-            // SAFETY: `buf` is valid for `buf.len()` bytes and the pipe is
-            // nonblocking, so the loop ends once it is empty.
-            while unsafe { libc::read(wake, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        if BOUNDARY_TERMINATION_WAKE_READ.load(Ordering::Acquire) >= 0 {
             return Ok(());
         }
         let mut fds = [-1; 2];
@@ -5858,21 +5869,31 @@ mod linux {
         }
 
         #[test]
-        fn an_idle_listener_wait_wakes_for_a_pending_connection() {
-            create_termination_wake_pipe().unwrap();
+        fn an_idle_wait_wakes_for_a_connection_or_a_wakeup_and_consumes_the_wakeup() {
+            // A private wake descriptor: other tests write the process-wide pipe.
+            let (wake, mut waker) = std::os::unix::net::UnixStream::pair().unwrap();
+            wake.set_nonblocking(true).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("control.sock");
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
+            let idle_wait = |timeout| {
+                let started = std::time::Instant::now();
+                wait_for_wake(wake.as_raw_fd(), Some(listener.as_raw_fd()), timeout);
+                started.elapsed()
+            };
 
-            let started = std::time::Instant::now();
-            wait_for_termination_signal(Some(listener.as_raw_fd()), Duration::from_millis(50));
-            assert!(started.elapsed() >= Duration::from_millis(50));
+            assert!(idle_wait(Duration::from_millis(50)) >= Duration::from_millis(50));
+
+            waker.write_all(&[1; 3]).unwrap();
+            assert!(idle_wait(Duration::from_secs(30)) < Duration::from_secs(5));
+            assert!(
+                idle_wait(Duration::from_millis(50)) >= Duration::from_millis(50),
+                "a consumed wakeup must not wake the next wait"
+            );
 
             let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
-            let started = std::time::Instant::now();
-            wait_for_termination_signal(Some(listener.as_raw_fd()), Duration::from_secs(30));
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(idle_wait(Duration::from_secs(30)) < Duration::from_secs(5));
         }
 
         #[test]
