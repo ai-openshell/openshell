@@ -158,7 +158,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     let mut extras = Vec::new();
     let mut placed = None;
     for attempt in 0..PLACEMENT_ATTEMPTS {
-        let candidate = create(cx, &format!("candidate-{attempt}"), policy.clone()).await?;
+        let candidate = create(cx, &format!("c{attempt}"), policy.clone()).await?;
         let candidate_generation = generation(&cluster, candidate.name()).await?;
         let candidate_owner = wait_for_owner(&cluster, &candidate_generation.route).await?;
         if candidate_owner == first_owner {
@@ -629,7 +629,7 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     let mut sandboxes = Vec::new();
     for index in 0..SANDBOXES {
         sandboxes.push(
-            cx.sandbox(&format!("session-{index}"))
+            cx.sandbox(&format!("s{index}"))
                 .command(["sleep", "infinity"])
                 .create_ready()
                 .await?,

@@ -47,7 +47,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
         .await
         .context(format!("the gateway starts with {replicas} ready replicas"))?;
 
-    let sandbox = create_sandbox_through_configured_gateway(cx, "initial").await?;
+    let sandbox = create_sandbox_through_configured_gateway(cx, "init", "initial").await?;
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "initial").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-initial").await?;
 
@@ -61,7 +61,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
     pods = wait_for_gateway_pods(&cluster, replicas + 1).await?;
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-up").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-scale-up").await?;
-    create_sandbox_through_configured_gateway(cx, "scale-up")
+    create_sandbox_through_configured_gateway(cx, "up", "scale-up")
         .await?
         .delete()
         .await?;
@@ -70,7 +70,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
     pods = wait_for_gateway_pods(&cluster, replicas).await?;
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-down").await?;
     exec_through_configured_gateway(cx, sandbox.name(), "ha-rebalance-client-scale-down").await?;
-    create_sandbox_through_configured_gateway(cx, "scale-down")
+    create_sandbox_through_configured_gateway(cx, "down", "scale-down")
         .await?
         .delete()
         .await?;
@@ -90,11 +90,15 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
         )
         .await
         .context(format!("after deleting {}", pod.name))?;
-        create_sandbox_through_configured_gateway(cx, &format!("delete-{index}"))
-            .await
-            .context(format!("after deleting {}", pod.name))?
-            .delete()
-            .await?;
+        create_sandbox_through_configured_gateway(
+            cx,
+            &format!("del{index}"),
+            &format!("delete-{index}"),
+        )
+        .await
+        .context(format!("after deleting {}", pod.name))?
+        .delete()
+        .await?;
     }
     Ok(())
 }
@@ -442,11 +446,15 @@ async fn exec_through_configured_gateway(cx: &Context, sandbox: &str, marker: &s
     Ok(())
 }
 
-/// Create a sandbox with the CLI through the configured gateway, wait until
-/// it is Ready, and exec in it.
-async fn create_sandbox_through_configured_gateway(cx: &Context, phase: &str) -> Result<Sandbox> {
+/// Create a sandbox named `cx.name(suffix)` with the CLI through the
+/// configured gateway, wait until it is Ready, and exec in it.
+async fn create_sandbox_through_configured_gateway(
+    cx: &Context,
+    suffix: &str,
+    phase: &str,
+) -> Result<Sandbox> {
     let sandbox = cx
-        .cli_sandbox(&format!("ha-{phase}"))
+        .cli_sandbox(suffix)
         .create_ready()
         .await
         .context(format!(
