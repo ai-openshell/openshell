@@ -868,6 +868,9 @@ pub enum Request {
         /// `None` resumes after the last sequence a reader acknowledged.
         after_sequence: Option<u64>,
         wait: bool,
+        /// Whether the runtime records each exec in the workload from now on.
+        /// `None` keeps its current choice.
+        executions: Option<bool>,
     },
 }
 
@@ -985,10 +988,12 @@ impl fmt::Debug for Request {
             Self::ReadProcessEvents {
                 after_sequence,
                 wait,
+                executions,
             } => formatter
                 .debug_struct("ReadProcessEvents")
                 .field("after_sequence", after_sequence)
                 .field("wait", wait)
+                .field("executions", executions)
                 .finish(),
         }
     }
@@ -1074,11 +1079,25 @@ pub struct ProcessEventWire {
     pub time_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessEventKindWire {
     Launched,
     Exited(ExitStatusWire),
+    /// The process replaced `previous_executable` with the event's
+    /// executable. `parent_executable` is its parent's at the time.
+    Executed {
+        previous_executable: String,
+        parent_executable: String,
+    },
+    /// Exec events not recorded because they exceeded the runtime's rate. The
+    /// event's process is the runtime.
+    Suppressed {
+        count: u64,
+    },
+    /// A process whose exec the runtime recorded exited, with its status when
+    /// the runtime could read it.
+    Ended(Option<ExitStatusWire>),
 }
 
 /// Sandbox-monotonic timing carried across the boundary protocol.

@@ -3572,7 +3572,11 @@ mod linux {
                 Request::ReadProcessEvents {
                     after_sequence,
                     wait,
+                    executions,
                 } => {
+                    if let Some(executions) = executions {
+                        crate::process_events::set_record_executions(executions);
+                    }
                     let (events, lost) = crate::process_events::log().read(
                         after_sequence,
                         crate::process_events::MAX_READ,
@@ -9641,6 +9645,7 @@ mod linux {
             let read_events = Request::ReadProcessEvents {
                 after_sequence: None,
                 wait: true,
+                executions: None,
             };
             assert!(
                 boundary
