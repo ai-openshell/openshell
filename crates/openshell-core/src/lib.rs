@@ -75,6 +75,7 @@ pub mod token_endpoint;
 pub mod token_grant_failure;
 pub mod transport_errors;
 pub mod upload;
+pub mod workload_reference;
 
 pub use config::{
     AppArmorProfile, Config, ExtensionBindingPolicy, GatewayAuditConfig, GatewayAuthConfig,
