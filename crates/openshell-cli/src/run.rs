@@ -1124,6 +1124,11 @@ async fn sandbox_create_boxed(
     let effective_server = server.to_string();
     let effective_tls = tls.clone();
 
+    // Before anything is staged or created for a child.
+    if let Some(parent) = parent {
+        ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
+    }
+
     // Provider profiles are import-only, so the catalog lives on the gateway.
     // Its only consumer is the credential warning, which is advisory: an
     // unreachable catalog degrades the warning to its generic form rather than
@@ -3504,6 +3509,9 @@ pub async fn sandbox_list(
     let response = response.into_inner();
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
+    if let Some(parent) = parent {
+        ensure_parent_filter_was_applied(parent, &sandboxes)?;
+    }
 
     if crate::output::print_paginated_output_collection(
         output,
@@ -3794,6 +3802,65 @@ fn parent_column_label(
         Ok(_) | Err(Code::NotFound) => format!("deleted ({})", parent.id),
         Err(_) => parent.name.clone(),
     }
+}
+
+/// Check a list by parent against a gateway that predates child sandboxes.
+/// Such a gateway ignores the filter and returns the workspace's sandboxes,
+/// none of which is a child of `parent`.
+fn ensure_parent_filter_was_applied(parent: &str, sandboxes: &[Sandbox]) -> Result<()> {
+    let children_only = sandboxes.iter().all(|sandbox| {
+        sandbox
+            .parent
+            .as_ref()
+            .is_some_and(|link| link.name == parent)
+    });
+    if children_only {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "this gateway does not support child sandboxes: it ignored `--parent`. Upgrade the gateway, then try again"
+    ))
+}
+
+/// Check that the gateway knows about parents before a create names one. A
+/// gateway that predates child sandboxes ignores the field and would create
+/// an independent sandbox under the ordinary rules, so nothing is sent to it.
+async fn ensure_gateway_supports_parent(
+    client: &mut GrpcClient,
+    parent: &str,
+    workspace: &str,
+) -> Result<()> {
+    let children = client
+        .list_sandboxes(ListSandboxesRequest {
+            page_size: 1,
+            parent: parent.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandboxes;
+    ensure_parent_filter_was_applied(parent, &children)?;
+    if children.is_empty() {
+        // An old gateway with an empty workspace also returns nothing. The
+        // parent has to exist either way, and on an old gateway it then
+        // shows up in the list above.
+        client
+            .get_sandbox(GetSandboxRequest {
+                name: parent.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+            .map_err(|status| {
+                if status.code() == Code::NotFound {
+                    miette::miette!("parent sandbox '{parent}' not found")
+                } else {
+                    miette::miette!("failed to look up parent sandbox '{parent}': {status}")
+                }
+            })?;
+    }
+    Ok(())
 }
 
 /// PARENT column labels by parent id. A parent listed in the same response

@@ -14,6 +14,9 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Largest message the bridge forwards: the gateway's own limit for `/mcp`.
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
 /// What the gateway answered to one forwarded message.
 pub struct Sent {
     pub status: u16,
@@ -40,6 +43,20 @@ where
         raw.clear();
         if input.read_until(b'\n', &mut raw).await? == 0 {
             break;
+        }
+        // Forget the calls that have answered, so a bridge that runs for
+        // days does not keep one entry per call.
+        while calls.try_join_next().is_some() {}
+        if raw.len() > MAX_MESSAGE_BYTES {
+            let mut output = output.lock().await;
+            let reply = rpc_error(
+                &Value::Null,
+                -32600,
+                "message is larger than the 2 MiB the gateway accepts",
+            );
+            let _ = output.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = output.flush().await;
+            continue;
         }
         // A line that is not UTF-8 cannot be JSON: answer it as a parse
         // error, as for any other bad line, and keep reading.
@@ -88,12 +105,20 @@ where
         Ok(Sent { status, body }) => {
             let text = String::from_utf8_lossy(&body);
             let hint = match status {
-                401 => "; run `openshell gateway login`",
+                401 => "run `openshell gateway login`",
+                // The gateway routes `/mcp` only with child sandboxes on.
+                404 => {
+                    "this gateway does not serve /mcp: set `experimental_enable_child_sandboxes = true` in its configuration, or upgrade it"
+                }
                 _ => "",
             };
+            let detail = [text.trim(), hint]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
             error(format!(
-                "the gateway refused the call (HTTP {status}): {}{hint}",
-                text.trim()
+                "the gateway refused the call (HTTP {status}): {detail}"
             ))
         }
         Err(message) => error(message),
@@ -143,11 +168,21 @@ pub async fn send_with(
     let reply = client
         .post_mcp(body, workspace)
         .await
-        .map_err(|error| format!("gateway unreachable: {error}"))?;
+        .map_err(|error| send_failure(&error))?;
     Ok(Sent {
         status: reply.status.as_u16(),
         body: reply.body,
     })
+}
+
+/// Why a message did not reach the gateway. A login that could not be
+/// refreshed is not a network problem, so it gets its own advice.
+fn send_failure(error: &openshell_sdk::SdkError) -> String {
+    if matches!(error, openshell_sdk::SdkError::Auth { .. }) {
+        format!("the gateway login could not be used: {error}; run `openshell gateway login`")
+    } else {
+        format!("gateway unreachable: {error}")
+    }
 }
 
 /// Refreshes the gateway's stored OIDC login, as the CLI does at start-up,
@@ -230,8 +265,51 @@ mod tests {
                 status: 401,
                 body: Vec::new(),
             }),
+            "unrouted" => Ok(Sent {
+                status: 404,
+                body: Vec::new(),
+            }),
             _ => Err("gateway unreachable: connection refused".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_the_endpoint_says_how_to_turn_it_on() {
+        let lines = bridge_lines(r#"{"jsonrpc":"2.0","id":1,"method":"unrouted"}"#, gateway).await;
+        let reply: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            reply["error"]["message"],
+            "the gateway refused the call (HTTP 404): this gateway does not serve /mcp: set `experimental_enable_child_sandboxes = true` in its configuration, or upgrade it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_gateway_limit_is_answered_without_being_sent() {
+        let big = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":"{}"}}"#,
+            "x".repeat(MAX_MESSAGE_BYTES)
+        );
+        let input = format!("{big}\n{}", r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+        let lines = bridge_lines(&input, gateway).await;
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let refused: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(refused["error"]["code"], -32600);
+        let next: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(next["id"], 2);
+        assert_eq!(next["result"], json!({}));
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_used_is_not_reported_as_unreachable() {
+        let expired = send_failure(&openshell_sdk::SdkError::auth("refresh token expired"));
+        assert!(expired.contains("openshell gateway login"), "{expired}");
+        assert!(!expired.contains("unreachable"), "{expired}");
+
+        let down = send_failure(&openshell_sdk::SdkError::Connect {
+            message: "connection refused".to_string(),
+        });
+        assert!(down.starts_with("gateway unreachable: "), "{down}");
     }
 
     #[tokio::test]

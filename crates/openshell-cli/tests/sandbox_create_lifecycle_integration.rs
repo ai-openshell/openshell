@@ -123,6 +123,9 @@ struct SandboxState {
     provider_create_requests: Arc<AtomicUsize>,
     list_requests: Arc<Mutex<Vec<ListSandboxesRequest>>>,
     list_response: Arc<Mutex<Vec<Sandbox>>>,
+    /// Answer a list as a gateway older than child sandboxes does: ignore
+    /// the `parent` filter and return every sandbox.
+    ignore_parent_filter: Arc<AtomicBool>,
     template_create_requests: Arc<Mutex<Vec<CreateSandboxTemplateRequest>>>,
     template_get_requests: Arc<Mutex<Vec<GetSandboxTemplateRequest>>>,
     template_list_requests: Arc<Mutex<Vec<ListSandboxTemplatesRequest>>>,
@@ -369,6 +372,7 @@ impl OpenShell for TestOpenShell {
             .iter()
             .filter(|sandbox| {
                 request.parent.is_empty()
+                    || self.state.ignore_parent_filter.load(Ordering::SeqCst)
                     || sandbox
                         .parent
                         .as_ref()
@@ -1991,6 +1995,82 @@ async fn child_create_sends_provider_names_without_creating_providers() {
         assert!(spec.policy.is_none());
     })
     .await;
+}
+
+#[tokio::test]
+async fn child_create_sends_nothing_to_a_gateway_that_ignores_the_parent() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    // A gateway older than child sandboxes: it would create an independent
+    // sandbox and ignores the `parent` list filter.
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    *state.list_response.lock().await = vec![root("lead")];
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("worker"),
+                    parent: Some("lead"),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a child create must not reach a gateway without child sandboxes");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("this gateway does not support child sandboxes"),
+                "{error}"
+            );
+            assert!(create_requests(&server).await.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn child_create_names_a_missing_parent_before_sending() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    // No sandbox is a child of `lead`, and `lead` itself does not exist.
+    server
+        .openshell
+        .state
+        .get_sandbox_script
+        .lock()
+        .await
+        .push_back(GetSandboxOutcome::Missing);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("worker"),
+                    parent: Some("lead"),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a child of a missing parent must not be created");
+
+            assert_eq!(error.to_string(), "parent sandbox 'lead' not found");
+            assert!(create_requests(&server).await.is_empty());
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -6429,4 +6509,37 @@ async fn sandbox_list_sends_the_parent_filter_and_labels_children() {
     let requests = server.openshell.state.list_requests.lock().await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].parent, "lead");
+}
+
+#[tokio::test]
+async fn sandbox_list_by_parent_reports_a_gateway_that_ignores_the_filter() {
+    let server = run_server().await;
+    // A gateway older than child sandboxes returns the whole workspace.
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    *state.list_response.lock().await = vec![root("lead"), root("other")];
+    let tls = test_tls(&server);
+
+    let error = run::sandbox_list(
+        &server.endpoint,
+        100,
+        "",
+        false,
+        false,
+        None,
+        Some("lead"),
+        "table",
+        "default",
+        false,
+        &tls,
+    )
+    .await
+    .expect_err("an unfiltered list must not be shown as lead's children");
+
+    assert!(
+        error
+            .to_string()
+            .contains("this gateway does not support child sandboxes"),
+        "{error}"
+    );
 }
