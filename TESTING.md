@@ -815,6 +815,41 @@ service hosts. CI runs it on Docker rootful and Podman rootful and rootless. The
 Helm chart turns gateway service routing off, so the K3s installers have no
 service URLs.
 
+The `child-sandboxes` feature suite (`tests/suites/features/child-sandboxes`)
+checks child sandboxes and the MCP tools that manage them: the CLI creates,
+lists and deletes children, a child follows its parent's policy and providers,
+an agent in a sandbox calls `http://openshell.local/mcp`, and a host client
+calls `openshell mcp serve`. It runs in the `<base>-child-sandboxes`
+environments, which set `experimental_enable_child_sandboxes = true` and make
+the gateway write its OCSF events as JSONL to the directory in
+`OPENSHELL_TEST_GATEWAY_OCSF_DIR`, where the suite reads the audit event of an
+MCP tool call. Only the gateway's user can read that log, so the suite needs
+an environment whose gateway runs as the test user. CI runs it on Docker,
+the only driver child sandboxes have been exercised on so far.
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful-child-sandboxes --installer deb \
+  --family features --package child-sandboxes
+```
+
+To run it against a local Docker gateway, turn the setting on with a drop-in
+config and the JSONL log with the gateway's environment:
+
+```shell
+dir="$(mktemp -d)"
+mkdir "$dir/gateway.d" "$dir/ocsf"
+printf '[openshell]\nversion = 2\n\n[openshell.gateway]\nexperimental_enable_child_sandboxes = true\n' \
+  > "$dir/gateway.d/child-sandboxes.toml"
+mise run e2e:python-image:build
+OPENSHELL_GATEWAY_CONFIG_DIR="$dir/gateway.d" \
+  OPENSHELL_OCSF_JSON=1 OPENSHELL_OCSF_LOG_DIR="$dir/ocsf" \
+  OPENSHELL_TEST_GATEWAY_OCSF_DIR="$dir/ocsf" \
+  e2e/with-docker-gateway.sh cargo test --locked \
+  --manifest-path tests/suites/features/Cargo.toml -p child-sandboxes \
+  -- --test-threads 1 --nocapture
+```
+
 Run the VM-backed Rust CLI e2e suite:
 
 ```shell

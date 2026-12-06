@@ -27,8 +27,6 @@ e2e = []
 e2e-host-gateway = ["e2e"]
 e2e-local-container-driver = ["e2e"]
 e2e-additional-ca = ["e2e", "e2e-host-gateway"]
-# Selects tests that need child sandboxes and /mcp enabled on the gateway.
-e2e-child-sandboxes = ["e2e", "e2e-host-gateway"]
 e2e-docker = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-gpu = ["e2e"]
 e2e-docker-gpu = ["e2e-docker", "e2e-gpu"]
@@ -71,11 +69,6 @@ required-features = ["e2e-vm"]
 name = "vm_bind_mount"
 path = "tests/vm_bind_mount.rs"
 required-features = ["e2e-vm"]
-
-[[test]]
-name = "child_sandboxes"
-path = "tests/child_sandboxes.rs"
-required-features = ["e2e-child-sandboxes"]
 
 [[test]]
 name = "additional_ca"
