@@ -1373,48 +1373,53 @@ async fn handle_create_sandbox_inner(
         .await?
         .ensure_active()?;
 
-    let (mut spec, created_from_workload_template) = if workload_template_name.is_empty() {
-        let spec = match &caller {
-            Some(caller) => spec_copied_from_caller(
-                caller,
-                request.spec.map(|spec| spec.providers).unwrap_or_default(),
-            ),
-            None => request
-                .spec
-                .ok_or_else(|| Status::invalid_argument("spec is required"))?,
-        };
-        (spec, None)
-    } else {
-        let governance_spec = request.spec.unwrap_or_default();
-        let template = state
-            .store
-            .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
-            .await
-            .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?;
-        let template = match (template, &caller) {
-            (Some(template), Some(_)) => {
-                check_agent_usable_template(&template)?;
-                template
+    let (mut spec, created_from_workload_template, workload_template_id) =
+        if workload_template_name.is_empty() {
+            let spec = match &caller {
+                Some(caller) => spec_copied_from_caller(
+                    caller,
+                    request.spec.map(|spec| spec.providers).unwrap_or_default(),
+                ),
+                None => request
+                    .spec
+                    .ok_or_else(|| Status::invalid_argument("spec is required"))?,
+            };
+            (spec, None, None)
+        } else {
+            let governance_spec = request.spec.unwrap_or_default();
+            let template = state
+                .store
+                .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
+                .await
+                .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?;
+            let template = match (template, &caller) {
+                (Some(template), Some(_)) => {
+                    check_agent_usable_template(&template)?;
+                    template
+                }
+                (Some(template), None) => template,
+                (None, Some(_)) => return Err(template_not_available(&workload_template_name)),
+                (None, None) => return Err(Status::not_found("sandbox template not found")),
+            };
+            let provenance = SandboxWorkloadTemplateProvenance {
+                name: template.object_name().to_string(),
+                resource_version: template.get_resource_version().to_string(),
+            };
+            let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
+            if let Some(caller) = &caller {
+                copy_isolation_from_caller(caller, resolved.template.get_or_insert_default());
             }
-            (Some(template), None) => template,
-            (None, Some(_)) => return Err(template_not_available(&workload_template_name)),
-            (None, None) => return Err(Status::not_found("sandbox template not found")),
+            resolved.policy = governance_spec.policy;
+            resolved.providers = governance_spec.providers;
+            resolved.command = governance_spec.command;
+            resolved.tty = governance_spec.tty;
+            resolved.restart_policy = governance_spec.restart_policy;
+            (
+                resolved,
+                Some(provenance),
+                Some(template.object_id().to_string()),
+            )
         };
-        let provenance = SandboxWorkloadTemplateProvenance {
-            name: template.object_name().to_string(),
-            resource_version: template.get_resource_version().to_string(),
-        };
-        let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
-        if let Some(caller) = &caller {
-            copy_isolation_from_caller(caller, resolved.template.get_or_insert_default());
-        }
-        resolved.policy = governance_spec.policy;
-        resolved.providers = governance_spec.providers;
-        resolved.command = governance_spec.command;
-        resolved.tty = governance_spec.tty;
-        resolved.restart_policy = governance_spec.restart_policy;
-        (resolved, Some(provenance))
-    };
 
     // Attachment identity belongs to the gateway. Accepting an epoch from a
     // create request or workload template could revive stale installation proof.
@@ -1558,6 +1563,18 @@ async fn handle_create_sandbox_inner(
             |root| root.created_on_behalf_of.clone(),
         ),
     };
+    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
+    if let Some(template_id) = workload_template_id {
+        sandbox
+            .metadata
+            .as_mut()
+            .expect("metadata")
+            .annotations
+            .insert(
+                crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION.into(),
+                template_id,
+            );
+    }
     sandbox.set_phase(SandboxPhase::Provisioning as i32);
     sandbox
         .status
@@ -1592,8 +1609,6 @@ async fn handle_create_sandbox_inner(
     .map_err(Status::internal)?;
     crate::compute::apply_configuration_readiness(&mut sandbox);
 
-    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
-    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     super::policy::validate_candidate_provider_attachments(
         state,
         sandbox.object_workspace(),
@@ -1800,7 +1815,7 @@ fn validate_template_create_governance_spec(spec: &SandboxSpec) -> Result<(), St
     Ok(())
 }
 
-fn sandbox_spec_from_stored_workload_template(
+pub fn sandbox_spec_from_stored_workload_template(
     template: &SandboxWorkloadTemplate,
 ) -> Result<SandboxSpec, Status> {
     sandbox_spec_from_workload_template(template, tonic::Code::Internal)
@@ -12987,6 +13002,48 @@ mod tests {
             .unwrap();
         assert!(process.run_as_user.is_empty());
         assert_eq!(process.run_as_group, "1234");
+    }
+
+    #[tokio::test]
+    async fn template_annotation_does_not_consume_user_annotation_allowance() {
+        let state = test_server_state().await;
+        handle_create_sandbox_template(
+            &state,
+            authed_request(CreateSandboxTemplateRequest {
+                template: Some(test_workload_template("annotation-template")),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for count in [128, 129] {
+            let result = handle_create_sandbox(
+                &state,
+                authed_request(CreateSandboxRequest {
+                    name: format!("annotations-{count}"),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    workload_template: "annotation-template".into(),
+                    annotations: (0..count)
+                        .map(|index| (format!("user-{index}"), "value".into()))
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            if count == 128 {
+                let sandbox = result.unwrap().into_inner().sandbox.unwrap();
+                assert!(
+                    sandbox
+                        .metadata
+                        .unwrap()
+                        .annotations
+                        .contains_key(crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION)
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+        }
     }
 
     #[test]

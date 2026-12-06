@@ -9,6 +9,7 @@
 //! evaluated against OPA policy, and either forwarded or denied.
 
 pub(crate) mod correlation;
+pub(crate) mod credential_preparation;
 pub mod graphql;
 pub(crate) mod http;
 pub mod jsonrpc;
@@ -52,6 +53,17 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use crate::policy_types::EndpointConfig;
 use crate::policy_types::PolicyGenerationGuard;
+
+/// Records the policies that decided a request.
+pub(crate) fn with_request_decision<'a, C>(
+    builder: openshell_ocsf::HttpActivityBuilder<'a, C>,
+    decision: &L7Decision,
+    engine_type: &str,
+) -> openshell_ocsf::HttpActivityBuilder<'a, C> {
+    builder
+        .firewall_rule(decision.rule_name(), engine_type)
+        .unmapped("matched_policies", decision.matched_policies.clone())
+}
 
 pub(crate) fn build_credential_endpoint_mismatch_finding(
     policy_name: &str,
