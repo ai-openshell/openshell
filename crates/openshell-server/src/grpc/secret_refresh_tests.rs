@@ -9,7 +9,7 @@ use std::sync::Arc;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::{
     ConfigureProviderRefreshRequest, CreateSecretRequest, DeleteSecretRequest,
-    GetProviderRefreshStatusRequest, ImportProviderProfilesRequest,
+    GetProviderRefreshStatusRequest, GetSecretRequest, ImportProviderProfilesRequest,
     InlineProviderRefreshSecretsRequest, Provider, ProviderCredentialRefresh,
     ProviderCredentialRefreshMaterial, ProviderCredentialRefreshStatus,
     ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCategory,
@@ -27,7 +27,9 @@ use super::provider::{
     handle_import_provider_profiles, handle_inline_provider_refresh_secrets,
     handle_rotate_provider_credential,
 };
-use super::secret::{handle_create_secret, handle_delete_secret, handle_update_secret};
+use super::secret::{
+    handle_create_secret, handle_delete_secret, handle_get_secret, handle_update_secret,
+};
 use super::test_support::{authed_request, test_server_state};
 use crate::ServerState;
 
@@ -250,13 +252,50 @@ async fn mount_token(server: &MockServer, client_secret: &str, access_token: &st
 }
 
 #[tokio::test]
+async fn creating_a_literal_caret_grant_requires_an_explicit_new_destination() {
+    let state = enabled_state().await;
+    let encoded = "https://login.example/a%5Eb";
+    let error = handle_create_secret(
+        &state,
+        authed_request(CreateSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+            value: "dummy-secret".to_string(),
+            refresh_use: Some(SecretRefreshUse {
+                allowed_endpoints: vec!["https://login.example/a^b".to_owned(), encoded.to_owned()],
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("literal") && error.message().contains("caret"));
+
+    create_secret(&state, "dummy-secret", encoded).await;
+    let secret = handle_get_secret(
+        &state,
+        authed_request(GetSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .secret
+    .unwrap();
+    assert_eq!(secret.refresh_use.unwrap().allowed_endpoints, [encoded]);
+}
+
+#[tokio::test]
 async fn refresh_uses_the_current_secret_value_and_survives_inlining() {
     let server = MockServer::start().await;
     let token_url = format!("{}/token", server.uri());
     mount_token(&server, "first-secret", "token-1").await;
     mount_token(&server, "second-secret", "token-2").await;
 
-    let state = enabled_state().await;
+    let mut state = enabled_state().await;
     import_profile(
         &state,
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials,
@@ -284,6 +323,13 @@ async fn refresh_uses_the_current_secret_value_and_survives_inlining() {
     assert!(!stored.secret_material_handles.contains_key("client_secret"));
     assert!(!stored.material.contains_key("client_secret"));
 
+    // A source with no usable snapshot must not block exact-key grant management.
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Arc::get_mut(&mut state).unwrap().provider_profile_sources =
+        crate::provider_profile_sources::ProviderProfileSources::from_test_snapshot_sequence(
+            vec![("offline".into(), vec![])],
+            fetches.clone(),
+        );
     rotate(&state).await.expect("mint with the first value");
 
     // Rotating the shared secret reaches the provider's next mint.
@@ -361,6 +407,18 @@ async fn refresh_uses_the_current_secret_value_and_survives_inlining() {
     .unwrap()
     .into_inner();
     assert!(status.credentials[0].material_secrets.is_empty());
+    super::provider::handle_delete_provider_refresh(
+        &state,
+        authed_request(openshell_core::proto::DeleteProviderRefreshRequest {
+            workspace_scope: Some(default_workspace()),
+            provider: PROVIDER.into(),
+            credential_key: KEY.into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

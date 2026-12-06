@@ -11,13 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
-use http::{Request, Response, StatusCode, header};
+use http::{Method, Request, Response, StatusCode, Version, header};
+use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::rt::Executor as _;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use miette::{IntoDiagnostic, Result};
 use openshell_core::grpc_client::SettingsPollResult;
-use openshell_core::proto::SandboxServiceRoute;
-use openshell_isolation_interface::contract::LoopbackTarget;
+use openshell_core::proto::{SandboxServiceRoute, ServiceBackendHttpVersion};
+use openshell_isolation_interface::contract::{BoundaryDuplexStream, LoopbackTarget};
 use openshell_ocsf::{
     ActionId, ActivityId, AppLifecycleBuilder, ConfigStateChangeBuilder, DispositionId,
     HttpActivityBuilder, HttpResponse, NetworkActivityBuilder, SeverityId, StatusId, ocsf_emit,
@@ -25,7 +27,7 @@ use openshell_ocsf::{
 use openshell_sandbox_backend::BoundaryLoopbackConnector;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::sync::Mutex;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -33,6 +35,8 @@ use tokio_rustls::TlsAcceptor;
 const FRESHNESS: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INSTANCE_CONNECTIONS: usize = 64;
+const MAX_HTTP2_STREAMS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallRejection {
@@ -134,7 +138,7 @@ impl Config {
             .with_no_client_auth()
             .with_single_cert(certificates, key)
             .into_diagnostic()?;
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let socket = std::net::TcpListener::bind(self.address).into_diagnostic()?;
         socket.set_nonblocking(true).into_diagnostic()?;
         let listener = tokio::net::TcpListener::from_std(socket).into_diagnostic()?;
@@ -305,6 +309,7 @@ impl Routes {
                 || route.target_port == 0
                 || route.target_port > 65535
                 || !matches!(route.authorization_mode, 0..=2)
+                || ServiceBackendHttpVersion::try_from(route.backend_http_version).is_err()
                 || (!route.name.is_empty()
                     && (!openshell_core::app_listener::valid_dns_label(&route.name)
                         || route.name.contains("--")))
@@ -484,7 +489,11 @@ impl Routes {
                 expiry
             };
             tokio::select! {
-                () = tokio::time::sleep_until(expiry) => return,
+                () = tokio::time::sleep_until(expiry) => {
+                    // A renewal and the old timer can both become ready before
+                    // this task is polled. Check the current lease before closing.
+                    if !self.valid(route, token) { return; }
+                },
                 result = receiver.changed() => if result.is_err() { return; },
             }
         }
@@ -508,7 +517,7 @@ pub struct Router {
 
 struct Accepted {
     tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 struct Registration {
@@ -741,8 +750,9 @@ impl BoundListener {
 }
 
 struct Permits {
-    _host: tokio::sync::OwnedSemaphorePermit,
-    _instance: tokio::sync::OwnedSemaphorePermit,
+    _host: OwnedSemaphorePermit,
+    _instance: OwnedSemaphorePermit,
+    relays: Arc<Semaphore>,
 }
 
 impl InstanceListener {
@@ -753,7 +763,9 @@ impl InstanceListener {
         let retained_routes = self.routes.clone();
         let task = tokio::spawn(async move {
             let routes = self.routes.clone();
-            let permits = Arc::new(Semaphore::new(64));
+            let permits = Arc::new(Semaphore::new(MAX_INSTANCE_CONNECTIONS));
+            // Multiplexed requests share the previous per-instance relay budget.
+            let relays = Arc::new(Semaphore::new(MAX_INSTANCE_CONNECTIONS));
             let mut connections = JoinSet::new();
             ocsf_emit!(
                 AppLifecycleBuilder::new(crate::ocsf_ctx())
@@ -776,17 +788,40 @@ impl InstanceListener {
                         };
                         let routes = routes.clone();
                         let connector = connector.clone();
+                        let relays = relays.clone();
                         connections.spawn(async move {
                             let connection_routes = routes.clone();
                             let connection_route = route.clone();
-                            let permit = Arc::new(Permits { _host: host_permit, _instance: instance_permit });
-                            let service = hyper::service::service_fn(move |req| {
+                            let permit = Arc::new(Permits { _host: host_permit, _instance: instance_permit, relays });
+                            let service = move |req| {
                                 proxy(req, sni.clone(), route.clone(), routes.clone(), connector.clone(), permit.clone(), token)
-                            });
-                            let connection = hyper::server::conn::http1::Builder::new()
-                                .timer(TokioTimer::new()).header_read_timeout(HANDSHAKE_TIMEOUT)
-                                .max_buf_size(65536).max_headers(64)
-                                .serve_connection(TokioIo::new(tls), service).with_upgrades();
+                            };
+                            let connection = async {
+                                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                                    let first_request = Arc::new(Notify::new());
+                                    let started = first_request.clone();
+                                    let service = hyper::service::service_fn(move |req| {
+                                        started.notify_one();
+                                        service(req)
+                                    });
+                                    let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                        .max_concurrent_streams(MAX_HTTP2_STREAMS)
+                                        .max_header_list_size(65536)
+                                        .serve_connection(TokioIo::new(tls), service);
+                                    tokio::pin!(connection);
+                                    tokio::select! {
+                                        result = &mut connection => return result,
+                                        () = first_request.notified() => {},
+                                        () = tokio::time::sleep(HANDSHAKE_TIMEOUT) => return Ok(()),
+                                    }
+                                    connection.await
+                                } else {
+                                    hyper::server::conn::http1::Builder::new()
+                                        .timer(TokioTimer::new()).header_read_timeout(HANDSHAKE_TIMEOUT)
+                                        .max_buf_size(65536).max_headers(64)
+                                        .serve_connection(TokioIo::new(tls), hyper::service::service_fn(service)).with_upgrades().await
+                                }
+                            };
                             tokio::select! {
                                 _ = connection => {},
                                 () = connection_routes.revoked(&connection_route, token) => {},
@@ -854,37 +889,41 @@ fn emit_denial(message: &str) {
     );
 }
 
-fn authority_matches<B>(req: &Request<B>, sni: &str) -> bool {
+fn request_authority<B>(req: &Request<B>, sni: &str) -> Option<header::HeaderValue> {
     let mut values = req.headers().get_all(header::HOST).iter();
-    let Some(value) = values.next() else {
-        return false;
+    let host = values
+        .next()
+        .map(header::HeaderValue::to_str)
+        .transpose()
+        .ok()?;
+    let uri_authority = req.uri().authority().map(http::uri::Authority::as_str);
+    let value = if req.version() == Version::HTTP_2 {
+        uri_authority?
+    } else {
+        host?
     };
-    if values.next().is_some() {
-        return false;
+    if values.next().is_some()
+        || host.is_some_and(|host| !host.eq_ignore_ascii_case(value))
+        || uri_authority.is_some_and(|uri| !uri.eq_ignore_ascii_case(value))
+        || value.contains('@')
+    {
+        return None;
     }
-    let Ok(value) = value.to_str() else {
-        return false;
-    };
-    if value.contains('@') {
-        return false;
+    let authority = value.parse::<http::uri::Authority>().ok()?;
+    if !authority.host().eq_ignore_ascii_case(sni)
+        || (authority.port().is_some() && authority.port_u16().is_none())
+    {
+        return None;
     }
-    let Ok(authority) = value.parse::<http::uri::Authority>() else {
-        return false;
-    };
-    if authority.port().is_some() && authority.port_u16().is_none() {
-        return false;
-    }
-    authority.host().eq_ignore_ascii_case(sni)
-        && req
-            .uri()
-            .authority()
-            .is_none_or(|uri| uri.as_str().eq_ignore_ascii_case(value))
+    value.parse().ok()
 }
 
 fn gateway_header(name: &str) -> bool {
     matches!(
         name,
         "proxy-authorization"
+            | "x-openshell-authorization"
+            | "x-openshell-auth-source"
             | "cf-access-jwt-assertion"
             | "cf-access-authenticated-user-email"
             | "x-openshell-principal"
@@ -978,6 +1017,9 @@ fn sanitize_headers(headers: &mut http::HeaderMap, passthrough: bool, websocket:
             cookie.split_once('=').is_some_and(|(name, _)| {
                 !name.trim().eq_ignore_ascii_case("CF_Authorization")
                     && !name.trim().eq_ignore_ascii_case("cf-authorization")
+                    && !openshell_core::app_listener::is_gateway_service_auth_cookie(
+                        name.trim().as_bytes(),
+                    )
             })
         })
         .map(str::trim)
@@ -992,6 +1034,26 @@ fn sanitize_headers(headers: &mut http::HeaderMap, passthrough: bool, websocket:
     true
 }
 
+fn strip_gateway_response_cookies(headers: &mut http::HeaderMap) {
+    let cookies: Vec<_> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter(|value| {
+            let name = value
+                .as_bytes()
+                .split(|byte| *byte == b'=')
+                .next()
+                .unwrap_or_default();
+            !openshell_core::app_listener::is_gateway_service_auth_cookie(name.trim_ascii())
+        })
+        .cloned()
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    for cookie in cookies {
+        headers.append(header::SET_COOKIE, cookie);
+    }
+}
+
 async fn proxy(
     mut req: Request<Incoming>,
     sni: String,
@@ -1004,20 +1066,34 @@ async fn proxy(
     if !routes.valid(&route, token) {
         return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
     }
-    if !authority_matches(&req, &sni) {
+    let Some(authority) = request_authority(&req, &sni) else {
         return Ok(error(StatusCode::MISDIRECTED_REQUEST));
+    };
+    let downstream_http2 = req.version() == Version::HTTP_2;
+    let backend_http2 = route.backend_http_version == ServiceBackendHttpVersion::Http2 as i32;
+    if backend_http2 && !downstream_http2 {
+        return Ok(error(StatusCode::HTTP_VERSION_NOT_SUPPORTED));
     }
-    // Keep the public authority after validating it against SNI. The dial target
-    // is loopback, but rewriting Host would break application same-origin checks.
-    let authority = req.headers()[header::HOST].clone();
-    let websocket = req
+    if downstream_http2 && req.method() == Method::CONNECT {
+        return Ok(error(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    let websocket = !downstream_http2
+        && req
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let te_trailers = req
         .headers()
-        .get(header::UPGRADE)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        .get(header::TE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"trailers"));
     if !sanitize_headers(req.headers_mut(), route.authorization_mode == 2, websocket) {
         return Ok(error(StatusCode::BAD_REQUEST));
     }
-    let downstream = websocket.then(|| hyper::upgrade::on(&mut req));
+    // Preserve the validated public authority for application same-origin checks.
+    req.headers_mut().insert(header::HOST, authority);
+    let Ok(relay_permit) = permit.relays.clone().try_acquire_owned() else {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE));
+    };
     let target = LoopbackTarget::new(
         "127.0.0.1".parse().expect("loopback"),
         u16::try_from(route.target_port).expect("validated route port"),
@@ -1027,34 +1103,48 @@ async fn proxy(
     else {
         return Ok(error(StatusCode::BAD_GATEWAY));
     };
+    let (active, receiver) = watch::channel(());
+    let executor = RelayExecutor {
+        active: receiver,
+        permit: Arc::new(relay_permit),
+    };
+    if backend_http2 {
+        if te_trailers {
+            req.headers_mut()
+                .insert(header::TE, header::HeaderValue::from_static("trailers"));
+        }
+        return Ok(proxy_http2(req, stream, executor, active).await);
+    }
+    let downstream = websocket.then(|| hyper::upgrade::on(&mut req));
     let Ok((mut sender, connection)) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     else {
         return Ok(error(StatusCode::BAD_GATEWAY));
     };
-    let upstream_task = tokio::spawn(async move {
-        let _ = connection.with_upgrades().await;
-    });
+    executor.execute(connection.with_upgrades());
     let (mut parts, body) = req.into_parts();
+    if downstream_http2 {
+        parts.version = Version::HTTP_11;
+    }
     parts.uri = parts
         .uri
         .path_and_query()
         .map_or("/", |path| path.as_str())
         .parse()
         .expect("valid path");
-    parts.headers.insert(header::HOST, authority);
     let response = sender.send_request(Request::from_parts(parts, body)).await;
     let Ok(mut response) = response else {
-        upstream_task.abort();
         return Ok(error(StatusCode::BAD_GATEWAY));
     };
     let upgraded = response.status() == StatusCode::SWITCHING_PROTOCOLS && websocket;
     strip_hop_headers(response.headers_mut(), upgraded);
+    strip_gateway_response_cookies(response.headers_mut());
     if upgraded {
         let upstream = hyper::upgrade::on(&mut response);
         let downstream = downstream.expect("websocket upgrade");
         tokio::spawn(async move {
-            let _permit = permit;
+            let _connection_permits = permit;
+            let _relay = (active, executor);
             tokio::select! {
                 () = async {
                     if let (Ok(upstream), Ok(downstream)) = tokio::join!(upstream, downstream) {
@@ -1063,17 +1153,77 @@ async fn proxy(
                 } => {},
                 () = routes.revoked(&route, token) => {},
             }
-            upstream_task.abort();
         });
         let (parts, _) = response.into_parts();
         return Ok(Response::from_parts(parts, Body::empty()));
     }
-    let (parts, body) = response.into_parts();
-    Ok(Response::from_parts(parts, Body::new(body)))
+    Ok(response.map(|body| relay_body(body, active)))
+}
+
+#[derive(Clone)]
+struct RelayExecutor {
+    active: watch::Receiver<()>,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl<F> hyper::rt::Executor<F> for RelayExecutor
+where
+    F: Future + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        let mut active = self.active.clone();
+        let permit = self.permit.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                _ = future => {},
+                _ = active.changed() => {},
+            }
+        });
+    }
+}
+
+fn relay_body(body: Incoming, active: watch::Sender<()>) -> Body {
+    Body::new(body.map_frame(move |frame| {
+        // Dropping the downstream body releases this request's loopback connection.
+        let _active = &active;
+        frame
+    }))
+}
+
+async fn proxy_http2(
+    req: Request<Incoming>,
+    stream: BoundaryDuplexStream,
+    executor: RelayExecutor,
+    active: watch::Sender<()>,
+) -> Response<Body> {
+    let handshake = hyper::client::conn::http2::handshake(executor.clone(), TokioIo::new(stream));
+    let Ok(Ok((mut sender, connection))) = tokio::time::timeout(CONNECT_TIMEOUT, handshake).await
+    else {
+        return error(StatusCode::BAD_GATEWAY);
+    };
+    executor.execute(connection);
+    let req = req.map(|body| {
+        body.map_frame(|mut frame| {
+            if let Some(trailers) = frame.trailers_mut() {
+                // Credentials are allowed only in the initial request headers.
+                sanitize_headers(trailers, false, false);
+            }
+            frame
+        })
+    });
+    let Ok(mut response) = sender.send_request(req).await else {
+        return error(StatusCode::BAD_GATEWAY);
+    };
+    strip_hop_headers(response.headers_mut(), false);
+    strip_gateway_response_cookies(response.headers_mut());
+    response.map(|body| relay_body(body, active))
 }
 
 #[cfg(test)]
 mod tests {
+    mod http2;
+
     use super::*;
     use futures::{SinkExt as _, StreamExt as _};
     use openshell_isolation_interface::contract::{BackendError, BoundaryDuplexStream};
@@ -1094,6 +1244,7 @@ mod tests {
             authorization_mode: 1,
             resource_version: 1,
             application_hostname: String::new(),
+            backend_http_version: 0,
         };
         let mut config = installed(vec![route.clone()]);
         config.config_revision = 42;
@@ -1120,6 +1271,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn queued_authority_renewal_preserves_stream_until_current_expiry() {
+        // Exercise selection with both the old timer and renewal notification
+        // ready, without letting the stream task observe the renewal early.
+        for _ in 0..64 {
+            let routes = Routes {
+                requires_authority: true,
+                ..Default::default()
+            };
+            routes.serving.store(true, Ordering::Release);
+            let route = SandboxServiceRoute {
+                endpoint_id: "endpoint".into(),
+                name: "web".into(),
+                target_port: 8080,
+                authorization_mode: 1,
+                resource_version: 1,
+                application_hostname: String::new(),
+                backend_http_version: 0,
+            };
+            routes.install(&installed(vec![route.clone()]));
+            let source = routes.installation_source();
+            source(Duration::from_secs(15));
+            let (_, token) = routes
+                .resolve(HOST, "default--sandbox-a", "svc.openshell.internal")
+                .unwrap();
+            let revoked = routes.revoked(&route, token);
+            tokio::pin!(revoked);
+            assert!(futures::poll!(&mut revoked).is_pending());
+            tokio::time::advance(Duration::from_secs(10)).await;
+            source(Duration::from_secs(15));
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert!(routes.valid(&route, token));
+            assert!(futures::poll!(&mut revoked).is_pending());
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(!routes.valid(&route, token));
+            assert!(futures::poll!(&mut revoked).is_ready());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shared_authority_expires_despite_config_renewal_and_fences_old_streams() {
         let routes = Routes {
             requires_authority: true,
@@ -1133,6 +1323,7 @@ mod tests {
             authorization_mode: 1,
             resource_version: 1,
             application_hostname: String::new(),
+            backend_http_version: 0,
         };
         routes.install(&installed(vec![route.clone()]));
         assert!(
@@ -1402,6 +1593,15 @@ mod tests {
                                 .header("connection", "upgrade")
                                 .header("upgrade", "websocket")
                                 .header("sec-websocket-accept", accept)
+                                .header(
+                                    header::SET_COOKIE,
+                                    "__Host-openshell-service-login=untrusted; Secure; Path=/",
+                                )
+                                .header(
+                                    header::SET_COOKIE,
+                                    "__Host-openshell-service-session=untrusted; Secure; Path=/",
+                                )
+                                .header(header::SET_COOKIE, "app=session; HttpOnly")
                                 .header("x-test-upstream-host", req.headers()[header::HOST].clone())
                                 .header(
                                     "x-test-upstream-origin",
@@ -1420,9 +1620,24 @@ mod tests {
                             .header("x-upstream-only", "private")
                             .header("keep-alive", "timeout=1")
                             .header(header::CONTENT_TYPE, "text/plain")
+                            .header(
+                                header::SET_COOKIE,
+                                "__Host-openshell-service-login=untrusted; Secure; Path=/",
+                            )
+                            .header(
+                                header::SET_COOKIE,
+                                "__Host-openshell-service-session=untrusted; Secure; Path=/",
+                            )
                             .header(header::SET_COOKIE, "app=session; HttpOnly")
                             .body(Body::from("upstream closed"))
                             .unwrap());
+                    }
+                    if req.uri().path() == "/stream" {
+                        return Ok(Response::new(Body::from_stream(
+                            futures::stream::pending::<
+                                Result<hyper::body::Bytes, std::convert::Infallible>,
+                            >(),
+                        )));
                     }
                     let body = format!(
                         "{} {} {} {}",
@@ -1437,7 +1652,20 @@ mod tests {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("absent")
                     );
-                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(body)))
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header(
+                                header::SET_COOKIE,
+                                "__Host-openshell-service-login=untrusted; Secure; Path=/",
+                            )
+                            .header(
+                                header::SET_COOKIE,
+                                "__Host-openshell-service-session=untrusted; Secure; Path=/",
+                            )
+                            .header(header::SET_COOKIE, "app=session; HttpOnly")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(server), service)
@@ -1449,7 +1677,7 @@ mod tests {
     }
 
     struct Fixture {
-        _directory: tempfile::TempDir,
+        directory: tempfile::TempDir,
         handle: Handle,
         address: SocketAddr,
         tls: Arc<rustls::ClientConfig>,
@@ -1495,6 +1723,7 @@ mod tests {
             authorization_mode: 1,
             resource_version: 1,
             application_hostname: String::new(),
+            backend_http_version: 0,
         };
         routes.install(&installed(vec![route.clone()]));
         let connector = Arc::new(Connector {
@@ -1502,7 +1731,7 @@ mod tests {
         });
         let handle = instance.start(rpc_test::loopback(connector.clone()));
         Fixture {
-            _directory: directory,
+            directory,
             handle,
             address,
             tls,
@@ -1857,6 +2086,7 @@ mod tests {
             authorization_mode: 1,
             resource_version: 1,
             application_hostname: String::new(),
+            backend_http_version: 0,
         };
         routes.install(&installed(vec![route.clone()]));
         for _ in 0..10 {
@@ -1879,6 +2109,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn response_cookies_reserve_only_gateway_auth_names() {
+        let mut headers = http::HeaderMap::new();
+        for value in [
+            b"__Host-openshell-service-session=blocked".as_slice(),
+            b" __HOST-openshell-service-login =blocked",
+            b"__Host-openshell-service-login=\xff",
+            b"app=session; HttpOnly",
+            b"__Host-openshell-app=allowed",
+            b"opaque=\xff",
+        ] {
+            headers.append(
+                header::SET_COOKIE,
+                http::HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        strip_gateway_response_cookies(&mut headers);
+        let cookies: Vec<_> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(http::HeaderValue::as_bytes)
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                b"app=session; HttpOnly".as_slice(),
+                b"__Host-openshell-app=allowed",
+                b"opaque=\xff"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn tls_routes_only_matching_sni_and_authority() {
         let f = fixture();
@@ -1894,6 +2156,11 @@ mod tests {
             response.contains(&format!("/hello?x=1 {HOST}:18443 stripped")),
             "{response}"
         );
+        assert!(
+            !response.contains("__Host-openshell-service-"),
+            "{response}"
+        );
+        assert!(response.contains("app=session; HttpOnly"), "{response}");
         let mismatch = request(
             &f,
             HOST,
@@ -1958,14 +2225,40 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            "app=session; CF_Authorization=secret".parse().unwrap(),
+            "app=session; __Host-openshell-app=retained; CF_Authorization=secret; __Host-openshell-service-session=secret; __Host-openshell-service-login=secret".parse().unwrap(),
         );
         headers.insert("x-forwarded-client-cert", "secret".parse().unwrap());
+        headers.insert(
+            "x-openshell-authorization",
+            "Bearer secret".parse().unwrap(),
+        );
+        headers.insert("x-openshell-auth-source", "forged".parse().unwrap());
         headers.insert(header::CONNECTION, "x-internal".parse().unwrap());
         headers.insert("x-internal", "secret".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer application-token".parse().unwrap(),
+        );
+        let mut passthrough = headers.clone();
+        assert!(sanitize_headers(&mut passthrough, true, false));
+        assert_eq!(
+            passthrough[header::AUTHORIZATION],
+            "Bearer application-token"
+        );
+        assert_eq!(
+            passthrough[header::COOKIE],
+            "app=session; __Host-openshell-app=retained"
+        );
+        assert!(!passthrough.contains_key("x-openshell-authorization"));
         assert!(sanitize_headers(&mut headers, false, false));
-        assert_eq!(headers[header::COOKIE], "app=session");
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert_eq!(
+            headers[header::COOKIE],
+            "app=session; __Host-openshell-app=retained"
+        );
         assert!(!headers.contains_key("x-forwarded-client-cert"));
+        assert!(!headers.contains_key("x-openshell-authorization"));
+        assert!(!headers.contains_key("x-openshell-auth-source"));
         assert!(!headers.contains_key("x-internal"));
     }
     #[tokio::test]
@@ -2004,6 +2297,12 @@ mod tests {
                 format!("https://{hostname}").parse().unwrap(),
             );
             let (mut ws, response) = tokio_tungstenite::client_async(request, tls).await.unwrap();
+            let cookies: Vec<_> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .collect();
+            assert_eq!(cookies, vec!["app=session; HttpOnly"]);
             assert_eq!(response.headers()["x-test-upstream-host"], hostname);
             assert_eq!(
                 response.headers()["x-test-upstream-origin"],

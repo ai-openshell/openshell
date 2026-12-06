@@ -37,6 +37,11 @@ class SigningTests(unittest.TestCase):
         self.assertIn("not cryptographically signed", found[0])
         self.assertIn("unsigned", found[0])
 
+    def test_maintain_is_covered(self):
+        self.assertEqual(len(policy.find_problems(
+            {}, [commit(verified=False)], permissions({"alice": "maintain"})
+        )), 1)
+
     def test_admin_is_covered(self):
         found = policy.find_problems(
             {}, [commit(verified=False)], permissions({"alice": "admin"})

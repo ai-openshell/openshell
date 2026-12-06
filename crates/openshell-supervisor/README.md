@@ -126,6 +126,8 @@ in the shared supervisor bootstrap metadata.
 
 ## Console logging
 
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
+
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
 Console JSON is installed independently of optional file appenders and uses an INFO filter independent of the diagnostic filter. Its runtime enabled flag and target schema version are shared with the existing JSONL file layer. The supervisor retains the writer guards until shutdown. The gateway log push layer continues to emit shorthand only.
@@ -259,8 +261,9 @@ control listener: it dials the gateway and receives its assignments from it.
   deferred, reported as starting, and retried at the heartbeat cadence. The
   host follows the gateway's heartbeat interval, offers each instance's
   runtime the recovery deadline of the latest snapshot
-  (`recovery_timeout_secs`) when it attaches, feeds the route directory to the
-  runtime router for redirects, and on SIGTERM announces that it is
+  (`recovery_timeout_secs`) when it attaches, redirects a runtime that reaches
+  it for a route it does not own to the owner the gateway names
+  (`RouteLookup`), and on SIGTERM announces that it is
   leaving, waits up to 40 seconds for the gateway to move its instances, and
   relinquishes what remains.
 
@@ -312,7 +315,8 @@ supervisor to reload application certificates.
 This path uses application or trusted-edge authentication independently from
 gateway authentication. It validates Host against SNI, preserves public
 Host/Origin and application cookies, strips gateway/edge identity material, and
-retains service-specific bearer passthrough. Hop-by-hop headers are removed from
+retains service-specific bearer passthrough. Reserved gateway authentication cookies
+are removed from both requests and responses. Hop-by-hop headers are removed from
 requests and responses, preserving successful WebSocket upgrades. An application
 closing its upstream HTTP connection does not close the client connection.
 It has no discovery API or public

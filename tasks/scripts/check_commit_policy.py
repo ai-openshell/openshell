@@ -28,7 +28,7 @@ AGENT = re.compile(
 )
 CO_AUTHOR = re.compile(r"^[ \t]*co-authored-by:(.*)$", re.IGNORECASE | re.MULTILINE)
 GENERATED = re.compile(r"^.*\bgenerated (?:with|by)\b.*$", re.IGNORECASE | re.MULTILINE)
-SIGNING_PERMISSIONS = {"write", "admin"}
+SIGNING_PERMISSIONS = {"write", "maintain", "admin"}
 
 
 def attribution_problems(text: str) -> list[str]:

@@ -8,6 +8,7 @@
 //! provides the guest cross-compilation toolchain, QEMU, Ansible, and the
 //! tmachine configuration.
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -84,6 +85,19 @@ struct RunArgs {
     /// the guest's architecture (a `*-unknown-linux-musl` build).
     #[arg(long, value_name = "PATH", conflicts_with = "packages")]
     program: Option<PathBuf>,
+    /// Maximum number of tests nextest runs at once [default: 1].
+    #[arg(long, value_name = "N")]
+    test_threads: Option<NonZeroUsize>,
+    /// Terminate each test after this many seconds instead of two minutes. It
+    /// applies to every test in the run, so put slow tests in rows of their
+    /// own. It must be shorter than the whole run's limit.
+    #[arg(
+        long,
+        value_name = "SECS",
+        conflicts_with = "program",
+        value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT.as_secs())
+    )]
+    test_timeout: Option<u64>,
     /// The gateway name the installer registers with the CLI. The packaged
     /// installers register `openshell`.
     #[arg(long, default_value = "openshell")]
@@ -181,6 +195,8 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
             gateway: &args.gateway,
             bundle: &bundle,
             filters: &filters,
+            test_threads: args.test_threads,
+            test_timeout: args.test_timeout.and_then(NonZeroU64::new),
             results: &results,
             keep: args.keep,
             disruption,
@@ -256,6 +272,54 @@ fn repo_root() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_threads_accepts_a_positive_count_for_programs_and_bundles() {
+        let args = [
+            "runner",
+            "run",
+            "--environment",
+            "ubuntu-k3s",
+            "--installer",
+            "k3s",
+            "--family",
+            "conformance",
+            "--test-threads",
+        ];
+        assert!(Cli::try_parse_from(args.into_iter().chain(["0", "--program", "p"])).is_err());
+        for source in ["--program", "--bundle"] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(["4", source, "p"])).unwrap();
+            let Command::Run(run) = cli.command else {
+                panic!("not run")
+            };
+            assert_eq!(run.test_threads.map(NonZeroUsize::get), Some(4));
+        }
+    }
+
+    #[test]
+    fn test_timeout_is_seconds_below_the_run_limit_for_nextest_bundles() {
+        let args = [
+            "runner",
+            "run",
+            "--environment",
+            "ubuntu-k3s",
+            "--installer",
+            "k3s-ha",
+            "--family",
+            "drivers/kubernetes",
+            "--test-timeout",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra));
+        let Command::Run(run) = parse(&["1200", "--bundle", "b"]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.test_timeout, Some(1200));
+        assert!(parse(&["2699"]).is_ok());
+        for bad in ["0", "2700", "1.5", "20m"] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["1200", "--program", "p"]).is_err());
+    }
 
     #[test]
     fn family_is_a_path_under_tests_suites() {
