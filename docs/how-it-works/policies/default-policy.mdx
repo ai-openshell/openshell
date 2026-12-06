@@ -35,9 +35,23 @@ grants read-only access to these paths:
 - `/dev/urandom`
 - `/etc`
 - `/var/log`
+- `/sys/fs/cgroup`
 
 It grants read-write access to `/tmp` and `/dev/null`. Landlock user-policy
 compatibility is `best_effort`.
+
+Read-only `/sys/fs/cgroup` lets cgroup-aware runtimes (such as Rust/Tokio, Go,
+JVM, and Node.js) read container CPU and memory limits instead of falling back
+to the host CPU count or host memory. `/sys/fs/cgroup` is part of the
+restrictive default only, not the [baseline paths](#baseline-filesystem-paths)
+added at runtime. If you supply an explicit `filesystem_policy`, include
+`/sys/fs/cgroup` in `read_only` when workloads need to read container limits.
+
+Seeing only the container's own cgroup hierarchy requires both a private cgroup
+namespace (`cgroupns=private`) and a container-scoped `cgroupfs` mount. If your
+sandboxes share the host cgroup namespace with a broad host mount, omit
+`/sys/fs/cgroup` (and parent paths such as `/sys`) from an explicit policy to
+keep sibling cgroups hidden.
 
 ## Default Network Access
 
