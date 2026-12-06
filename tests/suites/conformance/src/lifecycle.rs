@@ -9,8 +9,9 @@
 
 use std::time::Duration;
 
-use testkit::sdk::{SandboxPhase, SandboxRestartPolicy};
-use testkit::{Context, Poll, ResultExt as _, Sandbox, poll_until, with_deadline};
+use testkit::sdk::raw::proto::{DeleteSandboxRequest, workspace_selector};
+use testkit::sdk::{SandboxPhase, SandboxRestartPolicy, SdkError};
+use testkit::{Context, GrpcCode, Poll, ResultExt as _, Sandbox, poll_until, with_deadline};
 
 /// A long-running sandbox becomes ready, runs a command with exec, and is gone
 /// from get and list after delete.
@@ -30,6 +31,74 @@ async fn long_running_exec_delete(cx: &mut Context) -> testkit::Result {
 
     sandbox.delete().await?;
     sandbox.expect_absent().await
+}
+
+/// A conditional delete must not remove a sandbox that replaced the observed one.
+#[testkit::test]
+async fn conditional_delete_preserves_same_name_replacement(cx: &mut Context) -> testkit::Result {
+    let original = cx
+        .sandbox("cd")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    original.delete().await?;
+    let replacement = cx
+        .sandbox("cd")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    testkit::ensure!(replacement.id() != original.id(), "sandbox IDs were reused");
+
+    let mut grpc = cx
+        .cli_handle()
+        .gateway()
+        .connect()
+        .await?
+        .raw_grpc_fresh()
+        .await?;
+    let workspace = cx.client().workspace_name();
+
+    for allow_missing in [false, true] {
+        let status = grpc
+            .delete_sandbox(DeleteSandboxRequest {
+                name: original.name().to_owned(),
+                request_id: String::new(),
+                workspace_scope: Some(workspace_selector(workspace)),
+                allow_missing,
+                expected_sandbox_id: Some(original.id().to_owned()),
+            })
+            .await
+            .expect_err("conditional delete of the original ID must fail");
+        let code = status.code();
+        let error = SdkError::from_status(status);
+        testkit::ensure!(
+            code == GrpcCode::Aborted
+                && error.error_details().is_some_and(|details| details
+                    .error_info()
+                    .is_some_and(|info| info.reason == "SANDBOX_IDENTITY_MISMATCH")),
+            "unexpected conditional deletion error: {error}"
+        );
+    }
+    testkit::ensure!(
+        replacement.get().await?.id == replacement.id(),
+        "conditional deletion removed the replacement"
+    );
+
+    let result = grpc
+        .delete_sandbox(DeleteSandboxRequest {
+            name: replacement.name().to_owned(),
+            request_id: String::new(),
+            workspace_scope: Some(workspace_selector(workspace)),
+            allow_missing: false,
+            expected_sandbox_id: Some(replacement.id().to_owned()),
+        })
+        .await?
+        .into_inner();
+    testkit::ensure!(
+        result.sandbox_id == replacement.id(),
+        "conditional deletion did not return the replacement ID"
+    );
+    replacement.wait_absent(Duration::from_mins(2)).await
 }
 
 /// Longer than the supervisor's 30s startup recovery deadline.

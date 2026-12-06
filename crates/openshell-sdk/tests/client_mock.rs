@@ -2425,7 +2425,7 @@ async fn delete_sandbox_returns_server_ack() {
     let client = connect(&endpoint).await;
 
     let deleted = client
-        .delete_sandbox("doomed", openshell_sdk::DeleteOptions::default())
+        .delete_sandbox("doomed", Default::default())
         .await
         .unwrap();
     assert_eq!(deleted.outcome, openshell_sdk::DeletionOutcome::Completed);
@@ -3146,7 +3146,7 @@ async fn workspace_scoped_delete_passes_workspace() {
 
     let ws = client.workspace("staging");
     let deleted = ws
-        .delete_sandbox("doomed", openshell_sdk::DeleteOptions::default())
+        .delete_sandbox("doomed", Default::default())
         .await
         .unwrap();
     assert_eq!(deleted.outcome, openshell_sdk::DeletionOutcome::Completed);

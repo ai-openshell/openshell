@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use openshell_bootstrap::GatewayMetadataSource;
 use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::proto::open_shell_client::OpenShellClient;
-use openshell_core::proto::setting_value;
+use openshell_core::proto::{DeleteSandboxRequest, setting_value, workspace_selector};
 use openshell_core::settings::{self, SettingValueKind};
 use openshell_providers::{
     DiscoveredProvider, ProviderTypeProfile, RealDiscoveryContext, discover_from_profile,
@@ -691,9 +691,9 @@ pub struct App {
     pub sandbox_count: usize,
 
     // Sandbox detail / actions
-    pub confirm_delete: bool,
+    pub(super) sandbox_delete_confirmation: Option<DeleteSandboxRequest>,
     pub pending_log_fetch: bool,
-    pub pending_sandbox_delete: bool,
+    pub(super) pending_sandbox_delete: Option<DeleteSandboxRequest>,
     pub pending_sandbox_detail: bool,
     pub pending_shell_connect: bool,
 
@@ -1058,9 +1058,9 @@ impl App {
             sandbox_policy_versions: Vec::new(),
             sandbox_selected: 0,
             sandbox_count: 0,
-            confirm_delete: false,
+            sandbox_delete_confirmation: None,
             pending_log_fetch: false,
-            pending_sandbox_delete: false,
+            pending_sandbox_delete: None,
             pending_sandbox_detail: false,
             pending_shell_connect: false,
             sandbox_policy_tab: SandboxPolicyTab::Policy,
@@ -1689,7 +1689,6 @@ impl App {
             KeyCode::Enter if self.sandbox_count > 0 => {
                 self.screen = Screen::Sandbox;
                 self.focus = Focus::SandboxPolicy;
-                self.confirm_delete = false;
                 self.pending_sandbox_detail = true;
             }
             KeyCode::Esc => {
@@ -1700,14 +1699,13 @@ impl App {
     }
 
     fn handle_policy_key(&mut self, key: KeyEvent) {
-        if self.confirm_delete {
+        if self.sandbox_delete_confirmation.is_some() {
             match key.code {
                 KeyCode::Char('y') => {
-                    self.confirm_delete = false;
-                    self.pending_sandbox_delete = true;
+                    self.pending_sandbox_delete = self.sandbox_delete_confirmation.take();
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
-                    self.confirm_delete = false;
+                    self.sandbox_delete_confirmation = None;
                 }
                 _ => {}
             }
@@ -1746,7 +1744,10 @@ impl App {
                 self.pending_shell_connect = true;
             }
             KeyCode::Char('d') => {
-                self.confirm_delete = true;
+                self.sandbox_delete_confirmation = self.selected_sandbox_delete_request();
+                if self.sandbox_delete_confirmation.is_none() {
+                    self.status_text = "Missing sandbox ID; cannot delete".into();
+                }
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.scroll_policy(1);
@@ -3266,6 +3267,23 @@ impl App {
     // Helpers
     // ------------------------------------------------------------------
 
+    /// Capture the selected row's identity before asking for confirmation.
+    fn selected_sandbox_delete_request(&self) -> Option<DeleteSandboxRequest> {
+        let name = self.selected_sandbox_name()?;
+        let expected_sandbox_id = self
+            .sandbox_ids
+            .get(self.sandbox_selected)
+            .filter(|id| !id.is_empty())
+            .cloned()?;
+        Some(DeleteSandboxRequest {
+            workspace_scope: Some(workspace_selector(self.selected_sandbox_workspace())),
+            request_id: String::new(),
+            allow_missing: true,
+            expected_sandbox_id: Some(expected_sandbox_id),
+            name: name.to_owned(),
+        })
+    }
+
     /// Get the name of the currently selected sandbox.
     pub fn selected_sandbox_name(&self) -> Option<&str> {
         self.sandbox_names
@@ -3580,7 +3598,8 @@ impl App {
         self.log_autoscroll = true;
         self.log_detail_index = None;
         self.log_selection_anchor = None;
-        self.confirm_delete = false;
+        self.sandbox_delete_confirmation = None;
+        self.pending_sandbox_delete = None;
         self.sandbox_policy = None;
         self.sandbox_providers_list.clear();
         self.policy_lines.clear();
@@ -3659,6 +3678,61 @@ mod tests {
             "default".to_string(),
             crate::theme::Theme::dark(),
         )
+    }
+
+    #[tokio::test]
+    async fn sandbox_delete_cancellation_discards_the_target() {
+        for cancel in [KeyCode::Esc, KeyCode::Char('n')] {
+            let mut app = test_app();
+            app.screen = Screen::Sandbox;
+            app.focus = Focus::SandboxPolicy;
+            app.sandbox_names = vec!["alpha".into()];
+            app.sandbox_ids = vec!["sandbox-a".into()];
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(cancel, KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+            assert!(app.pending_sandbox_delete.is_none());
+            assert_eq!(app.screen, Screen::Sandbox);
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_delete_reset_discards_confirmation_and_queued_request() {
+        for confirmed in [false, true] {
+            let mut app = test_app();
+            app.screen = Screen::Sandbox;
+            app.focus = Focus::SandboxPolicy;
+            app.sandbox_names = vec!["alpha".into()];
+            app.sandbox_ids = vec!["sandbox-a".into()];
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+            if confirmed {
+                app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+            }
+            app.reset_sandbox_state();
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+            assert!(app.pending_sandbox_delete.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_delete_requires_an_id() {
+        for ids in [vec![], vec![String::new()]] {
+            let mut app = test_app();
+            app.screen = Screen::Sandbox;
+            app.focus = Focus::SandboxPolicy;
+            app.sandbox_names = vec!["alpha".into()];
+            app.sandbox_ids = ids;
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+            assert!(app.pending_sandbox_delete.is_none());
+            assert!(app.status_text.contains("Missing sandbox ID"));
+        }
     }
 
     #[tokio::test]

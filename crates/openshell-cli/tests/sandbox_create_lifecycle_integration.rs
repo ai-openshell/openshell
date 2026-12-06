@@ -68,6 +68,11 @@ struct SandboxState {
     reject_cedar_policy: Arc<AtomicBool>,
     health_requests: Arc<AtomicUsize>,
     deleted_names: Arc<Mutex<Vec<Vec<String>>>>,
+    deleted_expected_ids: Arc<Mutex<Vec<Option<String>>>>,
+    /// Make conditional `DeleteSandbox` calls report a same-name replacement.
+    delete_identity_mismatch: Arc<AtomicBool>,
+    /// Sandboxes returned by `ListSandboxes`.
+    listed_sandboxes: Arc<Mutex<Vec<Sandbox>>>,
     create_requests: Arc<Mutex<Vec<CreateSandboxRequest>>>,
     policy_update_requests: Arc<AtomicUsize>,
     /// The policy `GetSandboxConfig` returns.
@@ -357,7 +362,10 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        Ok(Response::new(ListSandboxesResponse::default()))
+        Ok(Response::new(ListSandboxesResponse {
+            sandboxes: self.state.listed_sandboxes.lock().await.clone(),
+            ..Default::default()
+        }))
     }
 
     async fn create_sandbox_template(
@@ -487,6 +495,19 @@ impl OpenShell for TestOpenShell {
             .lock()
             .await
             .push(vec![request.name.clone()]);
+        self.state
+            .deleted_expected_ids
+            .lock()
+            .await
+            .push(request.expected_sandbox_id.clone());
+        if request.expected_sandbox_id.is_some()
+            && self.state.delete_identity_mismatch.load(Ordering::SeqCst)
+        {
+            return Err(openshell_core::rpc_error::aborted(
+                "SANDBOX_IDENTITY_MISMATCH",
+                "sandbox identity does not match expected_sandbox_id",
+            ));
+        }
         let delete_failure = self.state.fail_delete_sandbox_message.lock().await.take();
         if let Some(message) = delete_failure {
             return Err(Status::internal(message));
@@ -1587,6 +1608,7 @@ async fn sandbox_delete_continues_after_entry_failure() {
         &server.endpoint,
         &["failing-sandbox".to_string(), "later-sandbox".to_string()],
         false,
+        None,
         "default",
         &tls,
         "openshell",
@@ -1605,6 +1627,204 @@ async fn sandbox_delete_continues_after_entry_failure() {
             vec!["failing-sandbox".to_string()],
             vec!["later-sandbox".to_string()]
         ]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_forwards_expected_id_for_one_name() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+
+    run::sandbox_delete(
+        &server.endpoint,
+        &["observed".to_string()],
+        false,
+        Some("sandbox-observed"),
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect("conditional delete should succeed");
+
+    let err = run::sandbox_delete(
+        &server.endpoint,
+        &["first".to_string(), "second".to_string()],
+        false,
+        Some("sandbox-observed"),
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect_err("an expected ID cannot apply to several names");
+    assert!(err.to_string().contains("exactly one sandbox name"));
+
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["observed".to_string()]]
+    );
+    assert_eq!(
+        *server.openshell.state.deleted_expected_ids.lock().await,
+        vec![Some("sandbox-observed".to_string())]
+    );
+}
+
+fn listed_sandbox(id: &str, name: &str) -> Sandbox {
+    Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: id.to_string(),
+            name: name.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn sandbox_delete_by_id_deletes_the_named_sandbox_with_that_id() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    *server.openshell.state.listed_sandboxes.lock().await = vec![
+        listed_sandbox("sandbox-other", "other"),
+        listed_sandbox("sandbox-target", "target"),
+    ];
+
+    run::sandbox_delete_by_id(
+        &server.endpoint,
+        "sandbox-target",
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect("delete by ID should succeed");
+
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["target".to_string()]]
+    );
+    assert_eq!(
+        *server.openshell.state.deleted_expected_ids.lock().await,
+        vec![Some("sandbox-target".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_preserves_replacement_forward_after_success() {
+    use openshell_core::forward::{read_forward_pid, write_forward_pid};
+
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let config_dir = helpers::tempdir().unwrap();
+    Environment::new()
+        .set("XDG_CONFIG_HOME", config_dir.path())
+        .run_async(async {
+            // A completed receipt can refer to the original sandbox even
+            // after a replacement has opened a forward under the same name.
+            for (port, id) in [(31001, "original"), (31002, "replacement"), (31003, "")] {
+                write_forward_pid(
+                    "default",
+                    "reused",
+                    port,
+                    std::process::id(),
+                    id,
+                    "127.0.0.1",
+                )
+                .unwrap();
+            }
+
+            run::sandbox_delete(
+                &server.endpoint,
+                &["reused".to_string()],
+                false,
+                Some("original"),
+                "default",
+                &tls,
+                "openshell",
+            )
+            .await
+            .expect("the original sandbox deletion completed");
+
+            assert!(read_forward_pid("default", "reused", 31001).is_none());
+            assert_eq!(
+                read_forward_pid("default", "reused", 31002)
+                    .and_then(|record| record.sandbox_id)
+                    .as_deref(),
+                Some("replacement")
+            );
+            assert!(read_forward_pid("default", "reused", 31003).is_some());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_delete_by_id_treats_missing_or_replaced_as_deleted() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+
+    // No sandbox has the ID: nothing is sent.
+    run::sandbox_delete_by_id(
+        &server.endpoint,
+        "sandbox-gone",
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect("a missing ID is already deleted");
+    assert!(deleted_names(&server).await.is_empty());
+
+    // The sandbox is replaced between lookup and delete.
+    *server.openshell.state.listed_sandboxes.lock().await =
+        vec![listed_sandbox("sandbox-target", "target")];
+    server
+        .openshell
+        .state
+        .delete_identity_mismatch
+        .store(true, Ordering::SeqCst);
+    run::sandbox_delete_by_id(
+        &server.endpoint,
+        "sandbox-target",
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect("a replaced sandbox's ID is already deleted");
+    assert_eq!(
+        *server.openshell.state.deleted_expected_ids.lock().await,
+        vec![Some("sandbox-target".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_with_stale_expected_id_fails() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    server
+        .openshell
+        .state
+        .delete_identity_mismatch
+        .store(true, Ordering::SeqCst);
+
+    let err = run::sandbox_delete(
+        &server.endpoint,
+        &["replaced".to_string()],
+        false,
+        Some("sandbox-original"),
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect_err("a stale expected ID must not report success");
+
+    assert!(
+        err.to_string()
+            .contains("failed to delete 1 sandbox: replaced"),
+        "unexpected error: {err}"
     );
 }
 
@@ -2912,10 +3132,54 @@ async fn sandbox_create_deletes_shell_sessions_with_no_keep() {
                 deleted_names(&server).await,
                 vec![vec!["ephemeral-shell".to_string()]]
             );
+            // Cleanup deletes only the sandbox this command created.
+            assert_eq!(
+                *server.openshell.state.deleted_expected_ids.lock().await,
+                vec![Some("id-ephemeral-shell".to_string())]
+            );
             assert_eq!(
                 load_last_sandbox("openshell", "default"),
                 None,
                 "no-keep shell sessions should not be persisted as last-used"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_no_keep_cleanup_treats_replacement_as_gone() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            server
+                .openshell
+                .state
+                .delete_identity_mismatch
+                .store(true, Ordering::SeqCst);
+
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("replaced-shell"),
+                    keep: false,
+                    tty_override: Some(true),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a replaced ephemeral sandbox needs no further cleanup");
+
+            assert_eq!(
+                *server.openshell.state.deleted_expected_ids.lock().await,
+                vec![Some("id-replaced-shell".to_string())]
             );
         })
         .await;
@@ -3396,8 +3660,13 @@ async fn sandbox_forward_background_tracks_owned_child_when_pid_discovery_fails(
                     .expect("owned background forward should write a PID file");
 
             assert!(
-                openshell_core::forward::stop_forward("default", "owned-forward", forward_port)
-                    .expect("tracked fake forward should stop"),
+                openshell_core::forward::stop_forward(
+                    "default",
+                    "owned-forward",
+                    forward_port,
+                    None
+                )
+                .expect("tracked fake forward should stop"),
                 "tracked fake forward should be recognized as alive and stopped",
             );
             assert!(
