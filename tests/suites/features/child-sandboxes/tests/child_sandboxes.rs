@@ -502,7 +502,7 @@ fn audit_events(dir: &str) -> Result<Vec<Value>> {
 /// Another sandbox, and the agent's own, read as missing. The gateway records
 /// an audit event for a command the agent ran.
 #[testkit::test]
-async fn an_agent_in_a_root_manages_its_children_through_mcp(cx: &mut Context) -> Result {
+async fn an_agent_in_a_sandbox_manages_its_children_through_mcp(cx: &mut Context) -> Result {
     let audit_dir = testkit::required_env(AUDIT_DIR_ENV, AUDIT_DIR_NEEDS)?;
     ensure_workspace_member(cx).await?;
     // The other root starts while the agent's root does.
