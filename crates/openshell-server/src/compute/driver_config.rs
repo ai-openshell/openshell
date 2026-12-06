@@ -308,6 +308,50 @@ mod tests {
     }
 
     #[test]
+    fn common_admission_parses_workspace_scoped_image_rules() {
+        let file: config_file::ConfigFile = toml::from_str(
+            r#"
+                [[openshell.drivers.kubernetes.resource_admission.image_mounts]]
+                workspace = "team-a"
+                registry = "Registry.Example.COM:05000"
+                repository = "team/harness"
+                digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+                [[openshell.drivers.kubernetes.resource_admission.image_mounts]]
+                workspace = "team-a"
+                registry = "registry.example.com"
+                repository = "team/shared-tools"
+            "#,
+        )
+        .unwrap();
+        let policy = admission_config_from_context(test_context(Some(&file)), "kubernetes")
+            .expect("parse the operator-owned image rules");
+        assert_eq!(policy.resource_admission.image_mounts.len(), 2);
+        assert_eq!(
+            policy.resource_admission.image_mounts[0].digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(policy.resource_admission.image_mounts[1].digest, None);
+
+        // The Helm TOML serializer emits arrays of inline tables.
+        let helm_file: config_file::ConfigFile = toml::from_str(
+            r#"
+                [openshell.drivers.kubernetes.resource_admission]
+                image_mounts = [{ workspace = "team-a", registry = "registry.example.com", repository = "team/harness", digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            admission_config_from_context(test_context(Some(&helm_file)), "kubernetes")
+                .unwrap()
+                .resource_admission
+                .image_mounts
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn gateway_guest_tls_resolves_explicit_ca() {
         let dir = tempfile::tempdir().expect("temp dir");
         let ca = dir.path().join("ca.pem");

@@ -214,6 +214,12 @@ mod tests {
                 .check(&id, "/openshell.v1.OpenShell/ListSandboxes")
                 .is_ok()
         );
+        assert!(
+            policy
+                .check(&id, "/openshell.v1.OpenShell/GetSandboxCapabilities")
+                .is_ok(),
+            "ordinary workspace users can preflight sandbox feature support"
+        );
     }
 
     #[test]
