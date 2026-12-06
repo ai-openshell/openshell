@@ -3,15 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Sandbox Runtimes"
 sidebar-title: "Runtimes"
-description: "Configure the Docker, Podman, MicroVM, or Kubernetes runtime that runs OpenShell sandboxes."
-keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Docker, Podman, MicroVM, Kubernetes, MXC, Reference"
+description: "Configure the Docker, Podman, CRI, MicroVM, or Kubernetes runtime that runs OpenShell sandboxes."
+keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Docker, Podman, CRI, containerd, CRI-O, MicroVM, Kubernetes, MXC, Reference"
 position: 4
 ---
 
 Each gateway runs agent workloads on one compute runtime, selected by its compute driver. Pick the runtime that matches the isolation boundary and infrastructure you need. The CLI workflow stays the same across runtimes: you create, connect to, stop, start, and delete sandboxes through the gateway.
 
-The gateway owns main-process restart policy. Docker, Podman, Kubernetes, and
-MicroVM native restart mechanisms remain disabled. When policy selects a
+The gateway owns main-process restart policy. Docker, Podman, CRI, Kubernetes,
+and MicroVM native restart mechanisms remain disabled. When policy selects a
 replacement, the gateway stops and starts the compute resource while retaining
 the sandbox record and driver-supported persistent storage.
 
@@ -19,6 +19,7 @@ the sandbox record and driver-supported persistent storage.
 |---|---|---|
 | [Docker](#docker-driver) | `docker` | Local development and single-machine gateways. |
 | [Podman](#podman-driver) | `podman` | Rootless Linux workstations without a Docker daemon. |
+| [CRI](#cri-driver) | `cri` | A containerd or CRI-O node without a Kubernetes control plane. |
 | [MicroVM](#microvm-driver) | `vm` | Workloads need a VM boundary instead of a container boundary. |
 | [Kubernetes](#kubernetes-driver) | `kubernetes` | Shared clusters, remote compute, and GPU scheduling. |
 | [Windows MXC](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md) | `mxc` | Native Windows workloads on x64 or ARM64. |
@@ -37,11 +38,11 @@ compute_driver = "docker"
 
 Every gateway TOML file must start with the `[openshell]` table and `version = 2`, or `openshell-gateway config preflight` rejects it with `missing_version`. The remaining examples on this page show only the tables they change.
 
-When `compute_driver` is unset, the gateway auto-detects Kubernetes, then Podman, then Docker. The VM driver is never auto-detected.
+When `compute_driver` is unset, the gateway auto-detects Kubernetes, then Podman, then Docker. The VM and CRI drivers are never auto-detected.
 
 Configure driver-specific values, such as images, endpoints, and sizing, under `[openshell.drivers.<name>]`. See the [Gateway Configuration File](/how-it-works/gateways/configuration) reference for every option.
 
-Docker, Podman, and Kubernetes also accept process overrides for the trusted
+Docker, Podman, CRI, and Kubernetes also accept process overrides for the trusted
 sandbox-runtime and supervisor images through
 `OPENSHELL_SANDBOX_RUNTIME_IMAGE` and `OPENSHELL_SUPERVISOR_IMAGE`. The
 environment overrides values in the selected driver's TOML table, and the
@@ -68,7 +69,7 @@ For direct shared-supervisor or network-proxy launches, disable the inherited
 check with `docker run --no-healthcheck` and monitor readiness externally.
 The shell-free image has no TCP or proxy health-probe command.
 
-For TLS-enabled Docker, Podman, and MicroVM gateways, set `guest_tls_ca` in
+For TLS-enabled Docker, Podman, CRI, and MicroVM gateways, set `guest_tls_ca` in
 `[openshell.gateway]` or use the package-managed local CA. Remove the retired
 `guest_tls_cert` and `guest_tls_key` fields. Supervisors receive only the
 CA and authenticate gateway RPCs with sandbox bearer tokens. Kubernetes
@@ -96,6 +97,7 @@ Use `--cpu`, `--memory`, and `--gpu` on `openshell sandbox create` to request re
 | Driver | CPU and memory | GPU |
 |---|---|---|
 | Docker, Podman | Runtime limits | NVIDIA CDI devices |
+| CRI | Runtime limits | Not supported |
 | Kubernetes | Container requests and limits | `nvidia.com/gpu` resource limit |
 | MicroVM | Ignored; use `vcpus` and `mem_mib` | One GPU through `gpu_device_ids` |
 
@@ -230,6 +232,31 @@ To trust a private CA for direct, policy-inspected HTTPS egress without a corpor
 Podman supports the same `volume`, `tmpfs`, and `bind` mounts as [Docker](#docker-mounts), using the `podman` key in driver config, and the same bind-mount warning applies. Podman `volume` mounts do not support `subpath`.
 
 Podman also supports `image` mounts, which mount a container image read-only at `target`. Image mounts require disabling resource admission.
+
+## CRI Driver
+
+The CRI driver runs sandboxes directly on containerd or CRI-O through the Kubernetes Container Runtime Interface, with no API server, scheduler, or kubelet in the path. It uses the runtime stack a Kubernetes node already runs, and `runtime_handler` selects a CRI RuntimeClass handler such as `runc` or `crun` for both pods of each sandbox.
+
+```toml
+[openshell.gateway]
+compute_driver = "cri"
+
+[openshell.drivers.cri]
+socket_path     = "unix:///run/containerd/containerd.sock"
+runtime_handler = "crun"
+```
+
+The gateway and driver must run as root on the node. The runtime needs cgroup v2, CRI image volumes (containerd 2.1 or later, CRI-O 1.31 or later), and a CNI configuration that contains only an isolated network with no route off the host. See [CRI configuration](/how-it-works/gateways/configuration#cri) for the network definition and every option.
+
+Each sandbox has a workload pod on the isolated network and a host-network supervisor pod, with the same capability-free model as Docker. The driver schedules nothing across nodes and accepts no volumes, mounts, GPUs, or other `driver_config`. The default `/sandbox` workspace survives stop and start; other writable-layer changes do not.
+
+### CRI Runtime Notes
+
+These notes cover the tested runtimes, SELinux behavior, and unsupported handlers:
+
+- Tested runtimes are containerd 2.4 and CRI-O 1.37, each with the `runc` and `crun` handlers. Select one with `runtime_handler`, for example `runtime_handler = "crun"`.
+- On hosts with SELinux enforcing, the driver sets a per-sandbox MCS level and relabels its host mounts. containerd applies the level only when its CRI plugin has `enable_selinux = true`. CRI-O labels the workload container but does not apply the label to host-network pods, so the host-network supervisor runs without the sandbox label on CRI-O.
+- The gVisor (`runsc`) and Kata Containers handlers are not supported. gVisor does not support SELinux labels, and in testing the sandbox exits before the supervisor is ready. Kata does not accept the `dummy` interface that the isolated CNI network uses.
 
 ## MicroVM Driver
 
@@ -384,6 +411,7 @@ On Docker and Podman, set `process.run_as_user` and `process.run_as_group` in th
 | Driver | Default identity |
 |---|---|
 | Docker, Podman | The image's `USER`, otherwise `1000`. |
+| CRI | A numeric image `USER`, otherwise `1000`. Selectors must be numeric or `sandbox` (`1000:1000`). |
 | Kubernetes | OpenShift SCC namespace annotations, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
 | MicroVM | The image's `sandbox` account, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
 
