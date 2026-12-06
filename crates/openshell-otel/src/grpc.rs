@@ -3,6 +3,8 @@
 
 //! Shared gRPC tracing adapters.
 
+use std::future::Future;
+
 use futures::Stream;
 use http::Request;
 use opentelemetry::propagation::TextMapPropagator as _;
@@ -10,8 +12,10 @@ use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tower_http::classify::GrpcFailureClass;
 use tower_http::trace::{GrpcMakeClassifier, MakeSpan, OnEos, OnFailure, OnResponse, TraceLayer};
-use tracing::Span;
+use tracing::{Instrument as _, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+use crate::driver::BoxGrpcStream;
 
 /// Keeps a gRPC server span alive for a response stream and records its outcome.
 pub struct TracedGrpcStream<S> {
@@ -60,6 +64,92 @@ where
         }
         result
     }
+}
+
+/// Opens a client span for one outbound gRPC call named `operation`.
+///
+/// The span declares the status fields [`record_grpc_status`] fills in.
+#[must_use]
+pub fn client_rpc_span(operation: &'static str) -> Span {
+    tracing::info_span!(
+        "grpc_client_rpc",
+        otel.name = operation,
+        otel.kind = "client",
+        otel.status_code = tracing::field::Empty,
+        rpc.system.name = "grpc",
+        rpc.method = operation,
+        rpc.response.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Runs a unary call inside `span` and records its gRPC status.
+///
+/// The span's trace context is written into the request metadata, so the
+/// callee's server span is a child of `span`. Use a span from
+/// [`client_rpc_span`], or one with the same declared fields.
+pub async fn trace_client_unary<Req, Res, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<tonic::Response<Res>, tonic::Status>
+where
+    Fut: Future<Output = Result<tonic::Response<Res>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    let result = call(request).instrument(span.clone()).await;
+    record_result(&span, &result);
+    result
+}
+
+/// Starts a streaming call inside `span` and keeps the span open until the
+/// response stream ends, fails, or is dropped.
+///
+/// Propagates trace context like [`trace_client_unary`].
+pub async fn trace_client_stream<Req, Res, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<BoxGrpcStream<Res>, tonic::Status>
+where
+    Res: Send + 'static,
+    Fut: Future<Output = Result<tonic::Response<tonic::Streaming<Res>>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    let result = call(request)
+        .instrument(span.clone())
+        .await
+        .map(tonic::Response::into_inner);
+    trace_stream_start(span, result)
+}
+
+/// Wraps a started response stream so `span` records its outcome, or records
+/// the failure to start it.
+pub fn trace_stream_start<S, T>(
+    span: Span,
+    result: Result<S, tonic::Status>,
+) -> Result<BoxGrpcStream<T>, tonic::Status>
+where
+    S: Stream<Item = Result<T, tonic::Status>> + Unpin + Send + 'static,
+    T: 'static,
+{
+    match result {
+        Ok(stream) => Ok(Box::pin(TracedGrpcStream::new(stream, span))),
+        Err(status) => {
+            record_grpc_status(&span, status.code());
+            Err(status)
+        }
+    }
+}
+
+/// Records the gRPC status of a finished unary call on `span`.
+pub fn record_result<T>(span: &Span, result: &Result<T, tonic::Status>) {
+    record_grpc_status(
+        span,
+        result
+            .as_ref()
+            .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+    );
 }
 
 pub const COMPUTE_DRIVER_RPC_SERVICE: &str = "openshell.compute.v1.ComputeDriver";

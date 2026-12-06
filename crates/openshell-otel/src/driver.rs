@@ -156,7 +156,7 @@ impl InProcessRpcTracer {
             return future.await;
         };
         let result = future.instrument(span.clone()).await;
-        record_result(&span, &result);
+        crate::grpc::record_result(&span, &result);
         result
     }
 
@@ -171,26 +171,12 @@ impl InProcessRpcTracer {
         let Some(span) = self.span(rpc) else {
             return future.await;
         };
-        match future.instrument(span.clone()).await {
-            Ok(stream) => Ok(Box::pin(crate::TracedGrpcStream::new(stream, span))),
-            Err(status) => {
-                crate::record_grpc_status(&span, status.code());
-                Err(status)
-            }
-        }
+        let result = future.instrument(span.clone()).await;
+        crate::grpc::trace_stream_start(span, result)
     }
 }
 
 pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
-
-fn record_result<T>(span: &tracing::Span, result: &Result<T, tonic::Status>) {
-    crate::record_grpc_status(
-        span,
-        result
-            .as_ref()
-            .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
-    );
-}
 
 /// Owns and shuts down a standalone compute driver's tracer provider.
 pub struct DriverTracingHandle {

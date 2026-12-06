@@ -61,8 +61,9 @@ pub use driver::{
 #[cfg(feature = "export")]
 pub use grpc::{
     COMPUTE_DRIVER_RPC_SERVICE, ComputeDriverRpc, ComputeDriverRpcSpan, RecordGrpcFailure,
-    RecordGrpcStatus, TracedGrpcStream, compute_driver_rpc_layer, compute_driver_rpc_operation,
-    grpc_status_code_name, record_grpc_status, rpc,
+    RecordGrpcStatus, TracedGrpcStream, client_rpc_span, compute_driver_rpc_layer,
+    compute_driver_rpc_operation, grpc_status_code_name, record_grpc_status, rpc,
+    trace_client_stream, trace_client_unary,
 };
 #[cfg(feature = "export")]
 pub use headers::{encode_otlp_headers, merge_otlp_headers, parse_otlp_headers};
