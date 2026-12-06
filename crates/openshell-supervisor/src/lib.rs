@@ -1525,18 +1525,34 @@ pub async fn run_sandbox_instance(
     // confirmation resumes a frozen workload, whose network opens then wait
     // for this supervisor's mediation rather than for nothing. Mediation
     // accepts start once the boundary is confirmed.
+    // The startup configuration already says whether this sandbox may have
+    // children, so the door follows it before the workload's first request:
+    // before a takeover's confirmation resumes a frozen workload, too.
+    let startup_config_revision = match &loaded_policy_origin {
+        LoadedPolicyOrigin::Gateway {
+            revision: Some(revision),
+            ..
+        } => Some(revision.config_revision),
+        _ => None,
+    };
+    let open_mcp_door = |networking: &openshell_supervisor_network::run::Networking| {
+        config_runtime::set_mcp_door(
+            &networking.policy_local_ctx,
+            initial_child_sandboxes_enabled,
+            "startup configuration",
+            startup_config_revision,
+        );
+    };
     let (remote_ready, networking) = if takeover_attach {
         let networking = start_networking.await?;
+        open_mcp_door(&networking);
         (confirm.await?, networking)
     } else {
         let ready = confirm.await?;
-        (ready, start_networking.await?)
+        let networking = start_networking.await?;
+        open_mcp_door(&networking);
+        (ready, networking)
     };
-    // The startup configuration already says whether the gateway has child
-    // sandboxes on, so the door follows it before the workload's first request.
-    networking
-        .policy_local_ctx
-        .set_child_sandboxes_enabled(initial_child_sandboxes_enabled);
     let mut networking = Some(networking);
     if takeover_attach {
         info!(

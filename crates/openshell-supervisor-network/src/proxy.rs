@@ -3043,7 +3043,7 @@ async fn handle_mediated_connection(
     if crate::gateway_mcp_door::is_door_host(&host_lc)
         && crate::gateway_mcp_door::open(policy_local_ctx.as_ref()).is_some()
     {
-        return crate::gateway_mcp_door::refuse_connect(&mut client).await;
+        return crate::gateway_mcp_door::refuse_not_plain_http(&mut client, method).await;
     }
     let workload_addr = socket_addrs.map_or_else(
         || SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -5901,7 +5901,7 @@ async fn handle_forward_proxy_inner(
         && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
     {
         if scheme != "http" || port != 80 {
-            return crate::gateway_mcp_door::refuse_connect(client).await;
+            return crate::gateway_mcp_door::refuse_not_plain_http(client, method).await;
         }
         return crate::gateway_mcp_door::handle(ctx, method, &path, &buf[..used], client).await;
     }
@@ -10454,6 +10454,27 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
         assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
         assert!(!off.contains("no gateway connection"), "{off}");
+    }
+
+    /// The door reads a body by its declared length. A chunked body would
+    /// reach the gateway empty, so the door refuses it on both request paths.
+    #[tokio::test]
+    async fn the_gateway_door_refuses_a_chunked_body_on_both_request_paths() {
+        let proxied = proxied_request(
+            Some(door_context(true)),
+            b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 411 "), "{proxied}");
+        assert_complete_body(&proxied);
+
+        let staged = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 411 "), "{staged}");
     }
 
     #[tokio::test]

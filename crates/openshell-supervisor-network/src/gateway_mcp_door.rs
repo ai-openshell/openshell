@@ -13,7 +13,10 @@ use crate::policy_local::PolicyLocalContext;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use miette::{IntoDiagnostic, Result};
-use openshell_ocsf::{ActivityId, HttpActivityBuilder, HttpRequest, SeverityId, StatusId};
+use openshell_ocsf::{
+    ActionId, ActivityId, DispositionId, Endpoint, HttpActivityBuilder, HttpRequest, SeverityId,
+    StatusId,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 
@@ -28,8 +31,11 @@ const GATEWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 /// Door requests one sandbox may have open at once, so a workload cannot
 /// flood the gateway through its supervisor.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
-/// Request headers copied from the workload. Identity headers are never copied.
-const FORWARDED_HEADERS: [&str; 3] = ["content-type", "accept", "mcp-protocol-version"];
+/// Request headers copied from the workload. Identity headers are never
+/// copied, and neither is `Content-Type`: the gateway routes on it, so the
+/// door always sends JSON.
+const FORWARDED_HEADERS: [&str; 2] = ["accept", "mcp-protocol-version"];
+const JSON: &str = "application/json";
 
 /// Whether `host` (a Host header or proxy target, with optional `:80`) names the door.
 pub fn is_door_host(host: &str) -> bool {
@@ -79,6 +85,38 @@ where
     if method != "POST" {
         return refuse(client, method, 405, "openshell.local/mcp accepts POST only").await;
     }
+    // The door reads a body by its declared length. A chunked body, or one
+    // with no length, would reach the gateway empty and come back as a parse
+    // error, so it is refused here.
+    if header_values(initial_request, "transfer-encoding")
+        .next()
+        .is_some()
+        || header_values(initial_request, "content-length")
+            .next()
+            .is_none()
+    {
+        return refuse(
+            client,
+            method,
+            411,
+            "send the request body with a Content-Length; chunked bodies are not supported",
+        )
+        .await;
+    }
+    if let Some(content_type) = header_values(initial_request, "content-type").next()
+        && !content_type
+            .split(';')
+            .next()
+            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(JSON))
+    {
+        return refuse(
+            client,
+            method,
+            415,
+            "openshell.local/mcp accepts application/json only",
+        )
+        .await;
+    }
     if crate::policy_local::declared_body_len(initial_request).unwrap_or(0) > MAX_REQUEST_BYTES {
         return refuse(
             client,
@@ -110,7 +148,10 @@ where
         .await;
     };
 
-    let mut request = http::Request::builder().method("POST").uri(DOOR_PATH);
+    let mut request = http::Request::builder()
+        .method("POST")
+        .uri(DOOR_PATH)
+        .header(http::header::CONTENT_TYPE, JSON);
     for name in FORWARDED_HEADERS {
         if let Some(value) = header_values(initial_request, name).next() {
             request = request.header(name, value);
@@ -124,13 +165,25 @@ where
 
     match tokio::time::timeout(GATEWAY_TIMEOUT, forward(door, gateway, request)).await {
         Ok(Ok((status, content_type, reply))) => {
-            emit_door_event(
-                method,
-                status,
-                SeverityId::Informational,
-                StatusId::Success,
-                "forwarded to the gateway",
-            );
+            // The request reached the gateway either way; an error status is
+            // the gateway's refusal, not the door's.
+            if status < 400 {
+                emit_door_event(
+                    method,
+                    status,
+                    SeverityId::Informational,
+                    StatusId::Success,
+                    "forwarded to the gateway",
+                );
+            } else {
+                emit_door_event(
+                    method,
+                    status,
+                    SeverityId::Low,
+                    StatusId::Failure,
+                    "the gateway refused the request",
+                );
+            }
             respond(client, status, &content_type, &reply).await
         }
         Ok(Err(Forward::TooLarge)) => {
@@ -177,19 +230,19 @@ enum Forward {
 pub struct DoorSwitch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl DoorSwitch {
-    pub(crate) fn is_on(&self) -> bool {
+    pub fn is_on(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set the switch and return what it was.
-    pub(crate) fn set(&self, on: bool) -> bool {
+    pub fn set(&self, on: bool) -> bool {
         self.0.swap(on, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 /// The sandbox's gateway context while its door is served, and `None` while
 /// the door is off or the sandbox has no gateway context.
-pub(crate) fn open(
+pub fn open(
     ctx: Option<&std::sync::Arc<PolicyLocalContext>>,
 ) -> Option<&std::sync::Arc<PolicyLocalContext>> {
     ctx.filter(|ctx| ctx.mcp_door_switch().is_on())
@@ -296,11 +349,15 @@ async fn forward(
     Ok((status, content_type, reply))
 }
 
-/// Refuse a CONNECT to the door, which only speaks plain HTTP.
-pub async fn refuse_connect<S: AsyncWrite + Unpin>(client: &mut S) -> Result<()> {
+/// Refuse a request to the door that is not plain HTTP on port 80: a CONNECT,
+/// or a request for another scheme or port.
+pub async fn refuse_not_plain_http<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    method: &str,
+) -> Result<()> {
     refuse(
         client,
-        "CONNECT",
+        method,
         400,
         "openshell.local is plain HTTP on port 80",
     )
@@ -308,7 +365,7 @@ pub async fn refuse_connect<S: AsyncWrite + Unpin>(client: &mut S) -> Result<()>
 }
 
 /// Answer with `status` and a plain-text `message`, logged as a refusal.
-pub(crate) async fn refuse<S: AsyncWrite + Unpin>(
+pub async fn refuse<S: AsyncWrite + Unpin>(
     client: &mut S,
     method: &str,
     status: u16,
@@ -386,6 +443,17 @@ fn build_door_event(
         .http_response(openshell_ocsf::HttpResponse {
             code: response_code,
         })
+        .dst_endpoint(Endpoint::from_domain(DOOR_HOST, 80))
+        .action(if status == StatusId::Success {
+            ActionId::Allowed
+        } else {
+            ActionId::Denied
+        })
+        .disposition(if status == StatusId::Success {
+            DispositionId::Allowed
+        } else {
+            DispositionId::Blocked
+        })
         .severity(severity)
         .status(status)
         .message(format!("openshell.local: {message}"))
@@ -461,7 +529,22 @@ mod tests {
     #[tokio::test]
     async fn the_door_refuses_what_it_does_not_serve() {
         let ctx = context(None);
-        let cases: [(&[u8], &str); 5] = [
+        let cases: [(&[u8], &str); 9] = [
+            // A body the door cannot read by length would arrive empty.
+            (
+                b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                "411",
+            ),
+            (b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\n\r\n", "411"),
+            // The gateway routes on the content type, so only JSON passes.
+            (
+                b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Type: application/grpc\r\nContent-Length: 2\r\n\r\n{}",
+                "415",
+            ),
+            (
+                b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}",
+                "415",
+            ),
             (b"POST /other HTTP/1.1\r\nHost: openshell.local\r\n\r\n", "404"),
             (b"GET /mcp HTTP/1.1\r\nHost: openshell.local\r\n\r\n", "405"),
             (
@@ -552,6 +635,22 @@ mod tests {
         assert_eq!(headers["content-type"], "application/json");
         assert!(headers.get("cookie").is_none());
         assert!(headers.get("mcp-session-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_door_always_sends_json_to_the_gateway() {
+        for content_type in ["", "Content-Type: Application/JSON; charset=utf-8\r\n"] {
+            let (gateway, seen) = fake_gateway(b"{}".to_vec()).await;
+            let ctx = context(Some(gateway));
+            let request = format!(
+                "POST /mcp HTTP/1.1\r\nHost: openshell.local\r\n{content_type}Content-Length: 2\r\n\r\n{{}}"
+            );
+            let response = door(&ctx, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let (headers, forwarded) = seen.lock().unwrap().take().expect("gateway saw it");
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(forwarded, b"{}".as_slice());
+        }
     }
 
     #[tokio::test]
