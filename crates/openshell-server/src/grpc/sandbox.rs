@@ -744,7 +744,7 @@ async fn sandbox_caller_create(
         .ok_or_else(|| Status::not_found("sandbox not found"))?;
     if caller.parent.is_some() {
         return Err(Status::failed_precondition(
-            "only root sandboxes can create child sandboxes",
+            "a child sandbox cannot create child sandboxes",
         ));
     }
     refuse_caller_with_driver_config(&caller)?;
@@ -1164,8 +1164,48 @@ pub async fn sync_all_children(state: &Arc<ServerState>) -> Result<(), Status> {
     Ok(())
 }
 
+/// Detach `provider` from each of `children`, which the caller found under
+/// the workspace lock while detaching it from their parent `parent_id`.
+async fn detach_from_children(
+    state: &Arc<ServerState>,
+    parent_id: &str,
+    children: &[String],
+    provider: &str,
+) -> Result<(), Status> {
+    // A delete takes no mutation lock, so a child can start or finish being
+    // deleted meanwhile. Either way it needs no change, and its record must
+    // not be rewritten under its delete.
+    let gone =
+        |child: Option<Sandbox>| child.is_none_or(|child| crate::compute::is_being_deleted(&child));
+    for child_id in children {
+        let read_child = || async {
+            state
+                .store
+                .get_message::<Sandbox>(child_id)
+                .await
+                .map_err(|e| Status::internal(format!("fetch child sandbox failed: {e}")))
+        };
+        if gone(read_child().await?) {
+            continue;
+        }
+        if let Err(error) = detach_provider_locked(state, child_id, 0, provider).await {
+            if gone(read_child().await?) {
+                continue;
+            }
+            return Err(error);
+        }
+        info!(
+            parent_id,
+            child_id,
+            provider_name = provider,
+            "detached a provider its parent is losing from child sandbox"
+        );
+    }
+    Ok(())
+}
+
 /// The ids of `parent_id`'s children whose records name `provider`, found by
-/// scanning the workspace.
+/// scanning the workspace. A child that is being deleted is left alone.
 async fn children_with_provider(
     state: &ServerState,
     workspace: &str,
@@ -1183,6 +1223,7 @@ async fn children_with_provider(
                 .parent
                 .as_ref()
                 .is_some_and(|parent| parent.id == parent_id)
+                && !crate::compute::is_being_deleted(sandbox)
                 && sandbox
                     .spec
                     .as_ref()
@@ -2790,6 +2831,11 @@ pub(super) async fn handle_detach_sandbox_provider(
     // revocation holds even if the parent gets the provider back later. Giving
     // a child a provider takes its parent's lock, held here, so no child can
     // gain it meanwhile.
+    //
+    // With child sandboxes off this does no child work, by design: a child
+    // left from when the setting was on keeps the name in its record, is
+    // served the provider only while its parent has it, and drops it at its
+    // next periodic configuration check.
     let has_children = state.config.enable_child_sandboxes && sandbox.parent.is_none();
     let mut holders = if has_children {
         children_with_provider(state, &workspace, &sandbox_id, &request.provider).await?
@@ -2798,8 +2844,11 @@ pub(super) async fn handle_detach_sandbox_provider(
     };
     if !holders.is_empty() {
         // Changing the children needs more than the parent's lock. The
-        // workspace lock excludes every sandbox writer in the workspace, so
-        // the parent and its children change as one.
+        // workspace lock excludes every guarded sandbox mutation in the
+        // workspace (create, provider attach and detach, policy and settings
+        // writes), so the parent's and the children's provider lists change
+        // as one. Lifecycle paths such as delete take only a local lock and
+        // are handled below.
         drop(mutation_guard);
         let workspace_key = if workspace.is_empty() {
             super::workspace::DEFAULT_WORKSPACE_NAME
@@ -2835,8 +2884,11 @@ pub(super) async fn handle_detach_sandbox_provider(
     .await?;
 
     // Children first: once the parent's record changes, no child names the
-    // provider. A request with a stale version changes nothing: the parent's
-    // own detach below refuses it.
+    // provider. A request whose version is already stale changes nothing:
+    // the parent's own detach below refuses it. A status write that lands on
+    // the parent between this check and that detach can still abort the call
+    // after the children changed; the caller retries, and until then the
+    // children have lost the provider while the parent still has it.
     let version_is_current = request.expected_resource_version == 0
         || state
             .store
@@ -2847,15 +2899,14 @@ pub(super) async fn handle_detach_sandbox_provider(
                 current.get_resource_version() == request.expected_resource_version
             });
     if version_is_current {
-        for child_id in &holders {
-            detach_provider_locked(state, child_id, 0, &request.provider).await?;
-            info!(
-                parent_id = %sandbox_id,
-                child_id,
-                provider_name = %request.provider,
-                "detached a provider its parent is losing from child sandbox"
-            );
-        }
+        // Boxed: this path would otherwise make every detach's future large.
+        Box::pin(detach_from_children(
+            state,
+            &sandbox_id,
+            &holders,
+            &request.provider,
+        ))
+        .await?;
     }
 
     let (sandbox, detached, receipt) = detach_provider_locked(
@@ -10396,7 +10447,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
             err.message(),
-            "only root sandboxes can create child sandboxes"
+            "a child sandbox cannot create child sandboxes"
         );
     }
 
@@ -10885,6 +10936,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_gateway_routes_mcp_only_with_child_sandboxes_on() {
+        use tower::ServiceExt;
+
+        for (state, routed) in [
+            (test_server_state().await, false),
+            (child_sandboxes_state().await, true),
+        ] {
+            let response = crate::http::http_router(state)
+                .oneshot(
+                    http::Request::post("/mcp")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status() != http::StatusCode::NOT_FOUND,
+                routed,
+                "{}",
+                response.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_create_refuses_an_empty_providers_list_from_a_user_naming_a_parent() {
+        let state = member_checked_state().await;
+        put_parent_record(&state, "lead", &["github"], None, false).await;
+        put_member(&state, "alice").await;
+        let create = |arguments| {
+            call_mcp_as(
+                &state,
+                mcp_user("alice", &["openshell-user"]),
+                None,
+                None,
+                "create_sandbox",
+                arguments,
+            )
+        };
+
+        let child =
+            create(serde_json::json!({"name": "w1", "parent": "lead", "providers": []})).await;
+        assert_eq!(child["isError"], true, "{child}");
+        assert_eq!(child["structuredContent"]["error"], "invalid_argument");
+
+        // Without a parent an empty list means no providers, as in the CLI.
+        let root =
+            create(serde_json::json!({"name": "r1", "image": "alpine:3", "providers": []})).await;
+        assert_eq!(root["isError"], false, "{root}");
+    }
+
+    #[tokio::test]
     async fn mcp_create_reports_a_failed_child() {
         let state = child_sandboxes_state().await;
         let lead_id = member_root(&state, "lead", &[]).await;
@@ -11225,6 +11329,25 @@ mod tests {
         assert!(delivered_variables(&state, &worker).await.is_empty());
         sync_all_children(&state).await.unwrap();
         assert!(sandbox_spec(&state, &worker_id).await.providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_detach_from_a_parent_leaves_a_child_that_is_being_deleted_alone() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let mut worker = sandbox_record(&state, &worker_id).await;
+        worker.set_phase(SandboxPhase::Deleting as i32);
+        state.store.put_message(&worker).await.unwrap();
+        let before = sandbox_record(&state, &worker_id).await;
+
+        detach_from_lead(&state, "work-github").await;
+
+        // Its record is not rewritten under its delete.
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(after.get_resource_version(), before.get_resource_version());
+        assert_eq!(after.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        // And it is served nothing its parent lost.
+        assert!(delivered_variables(&state, &after).await.is_empty());
     }
 
     #[tokio::test]

@@ -549,7 +549,8 @@ caller reaches six methods (create, list, list templates, exec, delete, logs),
 only on requests that carry the in-process `McpOrigin` marker, and only for its
 own children. A sandbox may create children only while the user it was created
 on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member. Each tool
-call emits one API Activity event; an exec's arguments are recorded only with
+call the endpoint runs emits one API Activity event, besides any record of the
+RPC it invokes; an exec's arguments are recorded only with
 `capture_exec_command`.
 
 ## Application URL publication

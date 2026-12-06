@@ -27,6 +27,8 @@ If you roll back to a gateway version without child sandboxes, or run gateway re
 
 ## Limits
 
+Child sandboxes have these limits for now:
+
 - **One level.** A sandbox that has a parent cannot have children of its own.
 - **Children per parent.** `experimental_max_concurrent_children` in the gateway configuration limits how many children one parent has at once. A child counts until its delete finishes.
 - **Kept parents only.** A sandbox created with `--no-keep` cannot be a parent, because the gateway deletes it when its command finishes.
@@ -57,7 +59,7 @@ You cannot give a child a policy of its own or change its policy. `sandbox creat
 
 The parent's policy names the parent's filesystem paths, program paths and process user. A child that runs a different image, from `--from` or a template, needs the same user and folder layout as its parent's image. Paths the child's image lacks are skipped, which only removes access, so a child with a different layout can fail to start or find its programs denied. Read the child's startup errors and denials with `openshell logs` or the MCP `logs` tool.
 
-A child that cannot load a policy version blocks its network traffic until it gets one it can load, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration) says for other sandboxes.
+A child that cannot load a policy version blocks its network traffic until it gets one it can load, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration#full-example) says for other sandboxes.
 
 The parent and its children can run different policy versions for a while: until a copy is delivered, or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children keep that access meanwhile. This is tracked in [#6091](https://github.com/ai-openshell/openshell/issues/6091).
 
@@ -94,13 +96,13 @@ The gateway serves MCP tools at `/mcp` that create and manage sandboxes. Each to
 | `delete` | Delete a sandbox. |
 | `logs` | Read a sandbox's own log lines, such as startup errors and policy denials. |
 
-Each tool call is recorded as one audit event. The event includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
+The gateway records each tool call it runs as an [MCP tool call record](/observability/ocsf-json-export#mcp-tool-call-records). The record includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
 
 ### From Inside a Sandbox
 
 An agent in a sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. A sandbox acts only on its own children:
 
-- `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the parent's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The MCP tool list names the templates the sandbox may use, with their images, so the agent does not need to be told them. Either way, the child gets the parent's runtime class and user namespace setting.
+- `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the parent's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The MCP tool list names the templates the sandbox may use, with their images, so the agent does not need to be told them. Either way, the child runs with the parent's runtime class when the parent has one, and with user namespaces when the parent uses them.
 - Without `providers`, the child gets all of the parent's. An empty `providers` list is refused: a child cannot be created with none.
 - A sandbox created with driver configuration cannot create children through MCP.
 - `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found.

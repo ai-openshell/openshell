@@ -1030,7 +1030,7 @@ fn rate_limit_exceeded() -> tonic::Status {
         tonic::Code::ResourceExhausted,
         "gRPC rate limit exceeded",
         openshell_core::rpc_error::ErrorDetails::with_error_info(
-            "RATE_LIMITED",
+            openshell_core::rpc_error::RATE_LIMITED,
             openshell_core::rpc_error::ERROR_DOMAIN,
             std::collections::HashMap::new(),
         ),
@@ -2790,7 +2790,10 @@ mod tests {
         let info = details.error_info().expect("error info");
         assert_eq!(
             (info.reason.as_str(), info.domain.as_str()),
-            ("RATE_LIMITED", openshell_core::rpc_error::ERROR_DOMAIN)
+            (
+                openshell_core::rpc_error::RATE_LIMITED,
+                openshell_core::rpc_error::ERROR_DOMAIN
+            )
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }

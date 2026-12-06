@@ -1211,12 +1211,12 @@ message Sandbox {
   // Read-only provenance for sandboxes created from a reusable workload template.
   SandboxWorkloadTemplateProvenance created_from_workload_template = 20;
   // EXPERIMENTAL: Read-only parent of a child sandbox, set by the gateway at
-  // creation. Absent on root sandboxes. Never changes. This API and its
+  // creation. Absent on a sandbox with no parent. Never changes. This API and its
   // behavior may change or be removed.
   SandboxParent parent = 21;
   // EXPERIMENTAL: Read-only user this sandbox was created on behalf of,
   // directly or through a sandbox acting for them. Set once by the gateway at
-  // creation; a child created over MCP copies its root's value. Absent on
+  // creation; a child created over MCP copies its parent's value. Absent on
   // sandboxes created before this field existed and on sandboxes no user
   // created. This API and its behavior may change or be removed.
   UserRef created_on_behalf_of = 22;
@@ -1514,9 +1514,10 @@ message CreateSandboxRequest {
   // registered after the sandbox has been persisted and route only while the
   // sandbox is ready.
   repeated SandboxServiceExposure service_exposures = 9;
-  // EXPERIMENTAL: Optional name of a root sandbox in the same workspace to
-  // create this sandbox under. Empty creates a root sandbox. This API and its
-  // behavior may change or be removed.
+  // EXPERIMENTAL: Optional name of a sandbox in the same workspace to create
+  // this sandbox under, as its child. The parent cannot itself be a child.
+  // Empty creates a sandbox with no parent. This API and its behavior may
+  // change or be removed.
   string parent = 10;
 }
 
@@ -1656,8 +1657,8 @@ message ListSandboxesRequest {
   string page_token = 2;
   // Optional label selector for filtering (format: "key1=value1,key2=value2").
   string label_selector = 3;
-  // EXPERIMENTAL: Optional name of a root sandbox; lists only its children.
-  // Needs a named workspace scope. A child of a deleted root of the same name
+  // EXPERIMENTAL: Optional name of a parent sandbox; lists only its children.
+  // Needs a named workspace scope. A child of a deleted parent of the same name
   // is not listed. Refused with FAILED_PRECONDITION while the gateway has
   // child sandboxes off, and with NOT_FOUND when no sandbox has that name.
   // This API and its behavior may change or be removed.

@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! `openshell mcp serve`: a local MCP server over stdio that forwards each
@@ -48,14 +47,25 @@ where
         // days does not keep one entry per call.
         while calls.try_join_next().is_some() {}
         if raw.len() > MAX_MESSAGE_BYTES {
-            let mut output = output.lock().await;
-            let reply = rpc_error(
-                &Value::Null,
-                -32600,
-                "message is larger than the 2 MiB the gateway accepts",
+            // Answer with the request's own id, so the client can match the
+            // refusal. A notification has none and gets no reply.
+            let reply = serde_json::from_slice::<Value>(&raw).map_or_else(
+                |_| Some(rpc_error(&Value::Null, -32700, "parse error")),
+                |message| {
+                    message.get("id").map(|id| {
+                        rpc_error(
+                            id,
+                            -32600,
+                            "message is larger than the 2 MiB the gateway accepts",
+                        )
+                    })
+                },
             );
-            let _ = output.write_all(format!("{reply}\n").as_bytes()).await;
-            let _ = output.flush().await;
+            if let Some(reply) = reply {
+                let mut output = output.lock().await;
+                let _ = output.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = output.flush().await;
+            }
             continue;
         }
         // A line that is not UTF-8 cannot be JSON: answer it as a parse
@@ -289,11 +299,20 @@ mod tests {
             r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":"{}"}}"#,
             "x".repeat(MAX_MESSAGE_BYTES)
         );
-        let input = format!("{big}\n{}", r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+        // An oversized notification gets no reply, as any notification.
+        let big_notification = format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":"{}"}}"#,
+            "x".repeat(MAX_MESSAGE_BYTES)
+        );
+        let input = format!(
+            "{big}\n{big_notification}\n{}",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#
+        );
         let lines = bridge_lines(&input, gateway).await;
 
         assert_eq!(lines.len(), 2, "{lines:?}");
         let refused: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(refused["id"], 1);
         assert_eq!(refused["error"]["code"], -32600);
         let next: Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(next["id"], 2);

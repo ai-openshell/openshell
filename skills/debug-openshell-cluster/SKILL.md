@@ -726,7 +726,8 @@ attaching a provider to it also takes its parent's key; deleting a sandbox
 that has no parent takes that sandbox's mutation lock, an advisory lock on
 PostgreSQL, where other deletes take only the process-local lock; and
 detaching a provider from a parent whose children use it takes the workspace
-key exclusively for that step. With the setting off, none of this applies. The
+key exclusively for that step. With the setting off, only attaching a
+provider to a child left from when it was on still takes its parent's key. The
 gateway serves `/mcp`, and sandboxes serve `http://openshell.local/mcp`, only
 with the setting on: an HTTP 404 from `/mcp` or from `openshell mcp serve`
 means it is off or the gateway predates it.

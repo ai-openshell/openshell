@@ -1,7 +1,6 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! MCP endpoint for agents in root sandboxes (RFC 0021).
+//! MCP endpoint for agents in sandboxes and for users (RFC 0021).
 //!
 //! `POST /mcp` carries one JSON-RPC message and gets one JSON reply; there are
 //! no MCP sessions. Each tool is a thin wrapper over an existing RPC, sent
@@ -319,9 +318,8 @@ async fn handle(
     }
 }
 
-/// The `exec` tool's text. The gateway has no background jobs: the text
-/// tells the caller to detach long work in the sandbox and check on it with
-/// later `exec` calls.
+/// The `exec` tool's text. It tells the caller to detach long work in the
+/// sandbox and check on it with later `exec` calls.
 const EXEC_DESCRIPTION: &str = concat!(
     "Run a command in a sandbox (from a sandbox: one of its children) and return its output. exec ",
     "waits at most 45 seconds (timeout_s); if it times out, the command may still be running. For ",
@@ -340,7 +338,7 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "create_sandbox",
-        description: "Create a sandbox. Called from a sandbox, it creates a child of that sandbox; called by a user, a root, or a child of `parent`. A child never contacts its parent on its own: results come only from exec. Delete a child when its work is done.",
+        description: "Create a sandbox. Called from a sandbox, it creates a child of that sandbox; called by a user, a sandbox with no parent, or a child of `parent`. A child never contacts its parent on its own: results come only from exec. Delete a child when its work is done.",
     },
     Tool {
         name: "list",
@@ -415,7 +413,7 @@ fn tool_definitions(templates: &[SandboxWorkloadTemplate], user: bool) -> Vec<Va
                         "providers": {"type": "array", "items": {"type": "string"}, "description": "Providers to attach; for a child, a subset of its parent's, all of them when omitted. An empty list is refused for a child."},
                     });
                     if user {
-                        properties["parent"] = json!({"type": "string", "description": "Root sandbox to create a child of; a root when omitted."});
+                        properties["parent"] = json!({"type": "string", "description": "Sandbox to create a child of; the new sandbox has no parent when omitted."});
                         properties["image"] = json!({"type": "string", "description": "Container image; the gateway default when omitted."});
                     } else {
                         properties["template"] = template;
@@ -458,7 +456,7 @@ fn tool_definitions(templates: &[SandboxWorkloadTemplate], user: bool) -> Vec<Va
                 }),
                 "list" if user => json!({
                     "type": "object",
-                    "properties": {"parent": {"type": "string", "description": "List only this root's children."}},
+                    "properties": {"parent": {"type": "string", "description": "List only this sandbox's children."}},
                     "additionalProperties": false,
                 }),
                 "list" => json!({
@@ -488,7 +486,7 @@ fn output_schema(tool: &str) -> Value {
             "name": {"type": "string"},
             "state": {"type": "string", "description": "Lifecycle phase, such as provisioning, ready or error."},
             "created_at": {"type": ["string", "null"]},
-            "parent": {"type": "string", "description": "The parent's name; absent on a root."},
+            "parent": {"type": "string", "description": "The parent's name; absent on a sandbox with no parent."},
         },
         "required": ["id", "name", "state"],
     });
@@ -1590,7 +1588,9 @@ impl ToolError {
         use tonic::Code;
         let (code, retryable) = match status.code() {
             Code::Unauthenticated => return Self::Unauthenticated,
-            Code::InvalidArgument => ("invalid_argument", false),
+            // A request larger than the gRPC stack decodes, such as an exec
+            // with a large stdin: the caller's to fix, not an internal error.
+            Code::InvalidArgument | Code::OutOfRange => ("invalid_argument", false),
             Code::NotFound => ("not_found", false),
             Code::AlreadyExists => ("already_exists", false),
             Code::FailedPrecondition => ("failed_precondition", false),
@@ -1619,7 +1619,8 @@ fn is_rate_limit(status: &tonic::Status) -> bool {
     openshell_core::rpc_error::decode_details(status)
         .and_then(|details| details.error_info().cloned())
         .is_some_and(|info| {
-            info.reason == "RATE_LIMITED" && info.domain == openshell_core::rpc_error::ERROR_DOMAIN
+            info.reason == openshell_core::rpc_error::RATE_LIMITED
+                && info.domain == openshell_core::rpc_error::ERROR_DOMAIN
         })
 }
 
@@ -2160,7 +2161,7 @@ mod tests {
             tonic::Code::ResourceExhausted,
             "gRPC rate limit exceeded",
             ErrorDetails::with_error_info(
-                "RATE_LIMITED",
+                openshell_core::rpc_error::RATE_LIMITED,
                 ERROR_DOMAIN,
                 std::collections::HashMap::new(),
             ),
@@ -2168,6 +2169,20 @@ mod tests {
         assert_eq!(
             (rate_limited.code, rate_limited.retryable),
             ("rate_limited", true)
+        );
+        // A request larger than the gRPC stack decodes is the caller's to
+        // fix, and is told so instead of "internal error".
+        let too_large = refusal(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 1500000 bytes, the limit is: 1048576 bytes",
+        ));
+        assert_eq!(
+            (too_large.code, too_large.retryable),
+            ("invalid_argument", false)
+        );
+        assert!(
+            too_large.message.contains("too large"),
+            "{}",
+            too_large.message
         );
         assert_eq!(rate_limited.message, "gRPC rate limit exceeded");
         for message in [

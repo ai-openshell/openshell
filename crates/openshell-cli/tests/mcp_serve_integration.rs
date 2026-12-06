@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! `openshell mcp serve` writes nothing but JSON-RPC messages to stdout, even
