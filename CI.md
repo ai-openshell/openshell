@@ -220,8 +220,10 @@ images. Release Dev, Release, and Pre-release use the same package installers.
 The feature suites (`tests/suites/features`) and the Docker and Podman driver
 suites (`tests/suites/drivers/{docker,podman}`) run the same way, on the package
 installers; the Podman driver suite's environments merge their Podman settings
-into the packaged gateway's configuration (see `TESTING.md`). The `e2e-podman`
-lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
+into the packaged gateway's configuration (see `TESTING.md`). The Kubernetes
+driver suite (`tests/suites/drivers/kubernetes`) runs each package on the k3s
+installers that configure the chart the way it needs, such as
+`k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`). The `e2e-podman` lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
 only in `Branch E2E Checks`. The manual Integration Tests workflow runs the
 remaining tmachine testsuites, such as `e2e-podman`, and downloads the packages
 selected by its matrix.
