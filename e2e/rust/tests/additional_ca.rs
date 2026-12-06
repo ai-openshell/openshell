@@ -26,6 +26,7 @@ const LIFECYCLE_READY_MARKER: &str = "additional-ca-lifecycle-ready";
 const LIFECYCLE_DURABLE_MARKER: &str = "additional-ca-lifecycle-durable";
 const LIFECYCLE_DURABLE_PATH: &str = "/sandbox/additional-ca-lifecycle-marker";
 const ADDITIONAL_CA_VOLUME: &str = "openshell-additional-ca";
+const MANAGED_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 
 struct PortForwardGuard {
     child: Child,
@@ -51,7 +52,7 @@ fn driver() -> Result<&'static str, String> {
 
 const MISMATCH_HOST: &str = "mismatch.openshell.internal";
 
-fn write_policy(port: u16) -> Result<NamedTempFile, String> {
+fn write_policy(port: u16, untrusted_port: u16) -> Result<NamedTempFile, String> {
     let mut file = NamedTempFile::new().map_err(|error| format!("create policy: {error}"))?;
     let policy = format!(
         r#"version: 1
@@ -74,6 +75,13 @@ network_policies:
     endpoints:
       - host: host.openshell.internal
         port: {port}
+        path: /**
+        protocol: rest
+        access: full
+        enforcement: enforce
+        allowed_ips: ["10.0.0.0/8", "172.0.0.0/8", "192.168.0.0/16", "fc00::/7"]
+      - host: host.openshell.internal
+        port: {untrusted_port}
         path: /**
         protocol: rest
         access: full
@@ -361,7 +369,7 @@ fn inspect_kubernetes_pod() -> Result<String, String> {
     let managed_name = volume["configMap"]["name"]
         .as_str()
         .ok_or("managed destination CA ConfigMap name missing")?;
-    if !managed_name.starts_with("openshell-additional-ca-")
+    if !managed_name.starts_with(MANAGED_CONFIG_MAP_PREFIX)
         || volume["configMap"]["items"].as_array().is_none_or(|items| {
             items != &vec![serde_json::json!({"key": "ca.crt", "path": "ca.crt"})]
         })
@@ -446,6 +454,74 @@ fn inspect_kubernetes_pod() -> Result<String, String> {
         return Err("managed ConfigMap generation does not match its CA data".to_string());
     }
     Ok(format!("{namespace}/{managed_name}/{supervisor_name}"))
+}
+
+fn kubernetes_shared_supervisor() -> bool {
+    std::env::var("OPENSHELL_E2E_KUBE_SUPERVISOR_TOPOLOGY").as_deref() == Ok("gateway")
+}
+
+/// Shared supervisors receive the bundle in each generation's launch
+/// material, so no managed `ConfigMap` or CA volume may appear in the sandbox
+/// namespace or on the shared supervisor Pods.
+fn inspect_kubernetes_shared_delivery() -> Result<(), String> {
+    let namespace = std::env::var("OPENSHELL_E2E_SANDBOX_NAMESPACE")
+        .map_err(|error| format!("sandbox namespace missing: {error}"))?;
+    let release_namespace = std::env::var("OPENSHELL_E2E_ADDITIONAL_CA_HELM_NAMESPACE")
+        .map_err(|error| format!("Helm namespace missing: {error}"))?;
+
+    let config_maps = kubectl_json(&["-n", &namespace, "get", "configmaps", "-o", "json"])?;
+    let managed = config_maps["items"]
+        .as_array()
+        .ok_or("Kubernetes ConfigMap list missing items")?
+        .iter()
+        .filter_map(|config_map| config_map["metadata"]["name"].as_str())
+        .filter(|name| name.starts_with(MANAGED_CONFIG_MAP_PREFIX))
+        .collect::<Vec<_>>();
+    if !managed.is_empty() {
+        return Err(format!(
+            "shared supervisor topology created destination CA ConfigMaps: {managed:?}"
+        ));
+    }
+
+    let workloads = kubectl_json(&["-n", &namespace, "get", "pods", "-o", "json"])?;
+    let supervisors = kubectl_json(&[
+        "-n",
+        &release_namespace,
+        "get",
+        "pods",
+        "-l",
+        "app.kubernetes.io/component=supervisor",
+        "-o",
+        "json",
+    ])?;
+    let supervisor_pods = supervisors["items"]
+        .as_array()
+        .ok_or("shared supervisor Pod list missing items")?;
+    if supervisor_pods.is_empty() {
+        return Err("no shared supervisor Pods found".to_string());
+    }
+    for pod in workloads["items"]
+        .as_array()
+        .ok_or("Kubernetes Pod list missing items")?
+        .iter()
+        .chain(supervisor_pods)
+    {
+        let carries_ca = pod["spec"]["volumes"].as_array().is_some_and(|volumes| {
+            volumes.iter().any(|volume| {
+                volume["name"] == ADDITIONAL_CA_VOLUME
+                    || volume["configMap"]["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with(MANAGED_CONFIG_MAP_PREFIX))
+            })
+        });
+        if carries_ca {
+            return Err(format!(
+                "Pod {} mounts destination CA material under the shared supervisor topology",
+                pod["metadata"]["name"]
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "e2e-vm")]
@@ -972,7 +1048,7 @@ fn python_binary_for_driver(driver: &str) -> &'static str {
     }
 }
 
-fn hostname_validation_script(matching_host: &str, port: u16) -> String {
+fn hostname_validation_script(matching_host: &str, port: u16, untrusted_port: u16) -> String {
     format!(
         r#"
 import json
@@ -983,6 +1059,7 @@ import time
 import urllib.request
 
 port = {port}
+untrusted_port = {untrusted_port}
 matching_host = {matching_host:?}
 mismatch_host = {MISMATCH_HOST:?}
 
@@ -1014,7 +1091,22 @@ finally:
     sock.close()
 print("hostname-mismatch-rejected", flush=True)
 
-# 3. Public roots must keep validating alongside the destination CA.
+# 3. The destination CA adds trust only for its own issuer: the same
+# policy-permitted hostname, signed by another CA, must not validate. The
+# proxy drops the connection once upstream verification fails, so any
+# failure that never returns the fixture body counts.
+try:
+    with urllib.request.urlopen(
+        "https://" + matching_host + ":%d/" % untrusted_port, timeout=30
+    ) as response:
+        body = response.read()
+except Exception:
+    pass
+else:
+    sys.exit("an endpoint signed by an untrusted CA was accepted: %r" % (body,))
+print("untrusted-issuer-rejected", flush=True)
+
+# 4. Public roots must keep validating alongside the destination CA.
 with urllib.request.urlopen("https://example.com/", timeout=30) as response:
     response.read()
 print("public-root-trusted", flush=True)
@@ -1033,10 +1125,14 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
         .expect("wrapper must export OPENSHELL_E2E_ADDITIONAL_CA_PORT")
         .parse::<u16>()
         .expect("additional CA fixture port must be numeric");
-    let policy = write_policy(port).expect("write additional CA e2e policy");
+    let untrusted_port = std::env::var("OPENSHELL_E2E_ADDITIONAL_CA_UNTRUSTED_PORT")
+        .expect("wrapper must export OPENSHELL_E2E_ADDITIONAL_CA_UNTRUSTED_PORT")
+        .parse::<u16>()
+        .expect("untrusted CA fixture port must be numeric");
+    let policy = write_policy(port, untrusted_port).expect("write additional CA e2e policy");
     let policy_path = policy.path().to_str().expect("policy path must be UTF-8");
     let matching_url = format!("https://host.openshell.internal:{port}/");
-    let script = hostname_validation_script("host.openshell.internal", port);
+    let script = hostname_validation_script("host.openshell.internal", port, untrusted_port);
 
     let mut sandbox = SandboxGuard::create_keep_with_args(
         &["--policy", policy_path],
@@ -1047,11 +1143,17 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
     .expect("create sandbox using configured destination CA");
     assert!(sandbox.create_output.contains("matching-host-trusted"));
     assert!(sandbox.create_output.contains("hostname-mismatch-rejected"));
+    assert!(sandbox.create_output.contains("untrusted-issuer-rejected"));
     assert!(sandbox.create_output.contains("public-root-trusted"));
     // Reaching the workload command and then using sandbox exec below requires
     // the supervisor's independently configured gateway callback mTLS path.
 
-    let kubernetes_identity = if driver == "kubernetes" {
+    let shared = driver == "kubernetes" && kubernetes_shared_supervisor();
+    let kubernetes_identity = if shared {
+        inspect_kubernetes_shared_delivery()
+            .expect("shared supervisors receive the CA without ConfigMaps or mounts");
+        None
+    } else if driver == "kubernetes" {
         Some(inspect_kubernetes_pod().expect("inspect Kubernetes ConfigMap and pod placement"))
     } else if driver == "vm" {
         #[cfg(feature = "e2e-vm")]
@@ -1076,10 +1178,44 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
         }
     };
 
-    replace_staged_material(driver, kubernetes_identity.as_deref())
+    // Shared supervisors keep no staged copy in the cluster to tamper with.
+    if !shared {
+        assert_staged_material_tampering_fails_closed(
+            driver,
+            &mut sandbox,
+            kubernetes_identity.as_deref(),
+            policy_path,
+            &matching_url,
+            script.as_str(),
+        )
+        .await;
+    }
+
+    // Remove the sandbox whose startup trust and staged material were mutated
+    // before restoring delivery. For Kubernetes, remove the deliberately
+    // replaced immutable map so the driver's ensure path can recreate the
+    // exact gateway startup snapshot for the next sandbox.
+    sandbox.cleanup().await;
+    if !shared {
+        restore_staged_material(driver, kubernetes_identity.as_deref())
+            .expect("restore destination trust after invalid-material check");
+    }
+
+    assert_configuration_removal_applies_on_restart(driver, policy_path, &matching_url).await;
+}
+
+async fn assert_staged_material_tampering_fails_closed(
+    driver: &str,
+    sandbox: &mut SandboxGuard,
+    kubernetes_identity: Option<&str>,
+    policy_path: &str,
+    matching_url: &str,
+    script: &str,
+) {
+    replace_staged_material(driver, kubernetes_identity)
         .expect("replace staged destination trust with invalid material");
     if driver == "kubernetes" || driver == "vm" {
-        let fetch_argv = python_fetch_argv(driver, &matching_url);
+        let fetch_argv = python_fetch_argv(driver, matching_url);
         let fetch_argv = fetch_argv.iter().map(String::as_str).collect::<Vec<_>>();
         let output = sandbox
             .exec(&fetch_argv)
@@ -1098,7 +1234,7 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
     } else if driver == "vm" {
         let mut retained_snapshot_sandbox = SandboxGuard::create_keep_with_args(
             &["--policy", policy_path],
-            &[python_binary_for_driver(driver), "-c", script.as_str()],
+            &[python_binary_for_driver(driver), "-c", script],
             READY_MARKER,
         )
         .await
@@ -1112,15 +1248,13 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
     } else {
         assert_invalid_staged_material_fails_closed(policy_path).await;
     }
+}
 
-    // Remove the sandbox whose startup trust and staged material were mutated
-    // before restoring delivery. For Kubernetes, remove the deliberately
-    // replaced immutable map so the driver's ensure path can recreate the
-    // exact gateway startup snapshot for the next sandbox.
-    sandbox.cleanup().await;
-    restore_staged_material(driver, kubernetes_identity.as_deref())
-        .expect("restore destination trust after invalid-material check");
-
+async fn assert_configuration_removal_applies_on_restart(
+    driver: &str,
+    policy_path: &str,
+    matching_url: &str,
+) {
     // Use a neutral, long-running main process so stop/start is the only
     // lifecycle transition. The exec calls below prove both destination trust
     // and gateway-authenticated control traffic independently of that process.
@@ -1132,7 +1266,7 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
     )
     .await
     .expect("create lifecycle sandbox using restored destination CA");
-    let lifecycle_fetch_argv = python_fetch_argv(driver, &matching_url);
+    let lifecycle_fetch_argv = python_fetch_argv(driver, matching_url);
     let lifecycle_fetch_argv = lifecycle_fetch_argv
         .iter()
         .map(String::as_str)
