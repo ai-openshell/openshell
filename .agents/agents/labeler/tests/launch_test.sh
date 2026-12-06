@@ -53,3 +53,10 @@ unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
 if bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1; then exit 1; fi
 [[ ! -s "$TEST_CALLS" ]]
 echo 'ok - labeler launch accepts either credential, omits empty optional credentials, and forwards runtime assignment'
+# A model edit is a launch input even when the tooling image is reused.
+cp -R "$ROOT_DIR/.agents/agents/labeler" "$tmp/agent"
+yq -i '.classifier.model = "claude-sonnet-4-20250514"' "$tmp/agent/agent.yaml"
+export ANTHROPIC_API_KEY=fixture-key
+bash "$ROOT_DIR/scripts/agents/run.sh" --agent "$tmp/agent" --gateway override --image "$image" '[]' > "$tmp/output" 2>&1 || { cat "$tmp/output"; exit 1; }
+uv run --no-project python -c 'import json, sys; from pathlib import Path; line=next(line for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith("OPENSHELL_AGENT_CLASSIFIER_CONFIG=")); assert json.loads(line.split("=",1)[1])["model"] == "claude-sonnet-4-20250514"' "$TEST_LAUNCH"
+echo 'ok - manifest classifier settings reach a prebuilt sandbox at runtime'

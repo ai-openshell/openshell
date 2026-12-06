@@ -57,6 +57,7 @@ def manifest_config(path, override, *options):
     sandbox = manifest.get("sandbox", {})
     for name, value in {
         "AGENT_ID": manifest["id"],
+        "CLASSIFIER_CONFIG_JSON": json.dumps(manifest.get("classifier", {})),
         "AGENT_PAYLOAD_VERSION": manifest.get("payload_version", 1),
         "AGENT_DISPLAY_NAME": manifest.get("display_name", manifest["id"]),
         "HARNESS": harness,
@@ -105,6 +106,11 @@ def manifest_config(path, override, *options):
         emit(f"SETTING_{index}_VALUE", setting["value"])
     providers = []
     for provider in manifest.get("providers", []):
+        if provider.get("classifier_harness") not in (
+            None,
+            manifest.get("classifier", {}).get("harness"),
+        ):
+            continue
         when = provider.get("option", {})
         for name, value in when.items():
             if name not in declared:

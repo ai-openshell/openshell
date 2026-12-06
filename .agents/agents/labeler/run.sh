@@ -16,10 +16,8 @@ while [[ $# -gt 0 && "$1" != -- ]]; do
     shift
 done
 [[ $# -eq 0 ]] || shift
-# Validate credentials before importing profiles or building an image.
-[[ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] || {
-    echo 'Set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN' >&2; exit 2;
-}
+# Validate the selected classifier before image or provider writes.
+uv run --no-project python "$AGENT_DIR/bin/classifier.py"
 export OPENSHELL_WORKSPACE="${OPENSHELL_WORKSPACE:-factory}"
 task="$(uv run --no-project python -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$item" "$@")"
 exec bash "$ROOT_DIR/scripts/agents/run.sh" --agent "$AGENT_DIR" "${launcher[@]}" "$task"

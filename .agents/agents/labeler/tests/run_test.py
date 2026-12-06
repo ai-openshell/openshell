@@ -26,7 +26,7 @@ class RunnerTests(unittest.TestCase):
 
     def classify(self, request, **_options):
         self.requests.append(request)
-        evidence = json.loads(request["input"])
+        evidence = request["evidence"]
         result = {
             key: evidence["manifest"][key]
             for key in ("schema_version", "repository", "number", "kind", "snapshot_id")
@@ -59,7 +59,7 @@ class RunnerTests(unittest.TestCase):
             "api": self.api,
             "trusted_actors": {"maintainer"},
             "executor": "maintainer",
-            "config": AgentConfig(),
+            "config": AgentConfig("claude-code", "claude-sonnet-4-5-20250929"),
             "classifier": self.classify,
         }
         return runner.run(REPO, 3, self.directory, **(defaults | options))
@@ -103,7 +103,7 @@ class RunnerTests(unittest.TestCase):
         report = self.run_item()
         self.assertEqual(report["status"], "applied", report)
         self.assertEqual(len(self.requests), 2)
-        self.assertEqual(len(json.loads(self.requests[1]["input"])["packets"]), 2)
+        self.assertEqual(len(self.requests[1]["evidence"]["packets"]), 2)
 
     def test_repeated_expansion_and_round_limit(self):
         self.proposals = [{"expand_evidence": ["comments"]}] * 3

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 id: labeler
-payload_version: 1
+payload_version: 2
 display_name: Labeler
 sandbox:
   name_prefix: lbl
@@ -10,6 +10,9 @@ harness:
   default: labeler
   supported:
     labeler: {}
+classifier:
+  harness: claude-code
+  model: claude-sonnet-4-5-20250929
 runtime:
   mode: once
 profile_paths: [providers]
@@ -23,6 +26,7 @@ providers:
           kind: host_command
           command: gh auth token
   - id: claude
+    classifier_harness: claude-code
     name: claude-labeler
     profile: claude-labeler
     credentials:

@@ -250,8 +250,13 @@ combination is available before launch. See the [labeler](../../.agents/agents/l
 
 The `labeler` harness adapter runs deterministic Python orchestration once. Its
 JSON assignment carries runner arguments; the classifier inside that runner
-uses headless Claude Code. The standard supervisor records its result marker.
+uses a manifest-selected classifier adapter. The standard supervisor records its result marker.
 
 The host launcher requires `yq` v4 and `uv`. `yq` converts YAML into JSON;
 `launcher.py` uses Python's standard library for validation, shell quoting,
 prompt rendering and image metadata. No Python YAML package is required.
+
+For deterministic agents with a classifier, the launcher forwards the manifest's
+`classifier` mapping as `OPENSHELL_AGENT_CLASSIFIER_CONFIG`. Providers with a
+`classifier_harness` selector are attached only for that classifier harness.
+This selection is independent of the outer runtime's `harness` configuration.

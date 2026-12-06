@@ -1,14 +1,14 @@
 # Labeler
 
-The labeler prepares one accepted issue or PR, classifies with tool-free headless
-Claude Code, expands evidence as needed, and applies labels in the same run.
+The labeler prepares one accepted issue or PR, classifies through a tool-free
+classifier adapter, expands evidence as needed, and applies labels in the same run.
 Deterministic code owns eligibility, validation, phased writes and checkpoints.
 It never provisions labels or posts comments.
 
 ## Run
 
-Use authenticated `gh`, `yq` v4, `uv` and OpenShell on the host. Set either
-`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`).
+Use authenticated `gh`, `yq` v4, `uv` and OpenShell on the host. Configure the
+credentials required by the [selected classifier adapter](bin/classifier_adapters/README.md).
 The launcher imports the profiles in `providers/` and creates the credential
 providers in the selected workspace. Credentials stay out of arguments and images.
 Provision the canonical taxonomy and approved `meta:labeler-checkpoint` label
@@ -33,14 +33,25 @@ writes; normal application verifies additions before attempting removals. Never
 blindly replay dry-run commands: run again to recheck current facts.
 `--force` bypasses unchanged detection only. Budget cents are divided across up
 to `--max-rounds` independent calls (default four), with one shared deadline.
-The default model is pinned to `claude-sonnet-4-5-20250929`.
+The manifest selects the classifier independently of the deterministic runtime:
 
-Claude receives only prepared evidence on stdin, trusted instructions through
-`--system-prompt`, no tools or MCP servers, and neither GitHub credentials nor
-checkout files. It runs in a fresh temporary directory with isolated settings.
-The parent kills its process group on completion, timeout or interruption.
-Invalid or incomplete output fails without writes; the shared validator remains
-the authority on classification semantics.
+```yaml
+classifier:
+  harness: claude-code
+  model: claude-sonnet-4-5-20250929
+```
+
+Change `classifier.model` in `agent.yaml` to use another model supported by the
+selected adapter. The launcher passes these settings into the sandbox at runtime,
+including when reusing a compatible image; a model-only change needs no rebuild.
+`run.py --model` overrides the manifest model for one run.
+
+The classifier receives trusted instructions, untrusted evidence, a result schema,
+a deadline and a cost limit. The runner only consumes a normalized proposal and
+execution reference. It never builds harness commands or parses harness output.
+Invalid or incomplete output fails without writes; shared validation owns label
+semantics. See the [adapter contract](bin/classifier_adapters/README.md) for adding
+a harness and its required packaging and provider configuration.
 
 ## Images and workflows
 
@@ -64,9 +75,9 @@ Deployment prerequisites:
   `5f1555c1-3466-4606-9d98-1e69423342ae`, or arrange a separate accepted service
   app. Confirm app-only tokens, without user/email claims, can access `factory`.
 - Set repository variables `TOOLS_OIDC_ISSUER` and `LABELER_CLI_VERSION` (a release
-  tag with the required launcher APIs). Configure one Claude credential secret.
+  tag with the required launcher APIs). Configure the selected adapter's credential secrets.
 - Grant the image publisher Quay robot access and let `tools` pull from Quay.
-- Create the Claude provider in `factory` through the launcher. The workspace
+- Create the selected classifier provider in `factory` through the launcher. The workspace
   must permit profile imports and provider creation.
 - Later, create a dedicated labeler GitHub App and installation, delivered by a
   gateway-managed `github_app_installation` provider. Keep it separate from Gator.

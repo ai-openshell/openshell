@@ -26,9 +26,9 @@ import reconciliation as helper
 from classifier import (
     DEFAULT_BUDGET_CENTS,
     DEFAULT_TIMEOUT_SECONDS,
-    AgentConfig,
+    classification_request,
     classify,
-    session_request,
+    load_config,
 )
 from events import item_number
 from evidence import expand_evidence
@@ -161,7 +161,7 @@ def run(
         packets = [read(snapshot["packet_path"])]
         stage = "classify"
         if config is None:
-            config = AgentConfig()
+            config = load_config()
         if config.budget_cents < max_rounds:
             raise ValueError("Budget cents must cover at least one cent per round")
         # Bound the sum of all independent session ceilings by the invocation budget.
@@ -170,7 +170,7 @@ def run(
         deadline = clock() + timeout
         seen_expansions = set()
         for round_number in range(max_rounds):
-            request = session_request(
+            request = classification_request(
                 session_config,
                 trusted_instructions,
                 evidence_payload(snapshot, packets),
@@ -293,7 +293,7 @@ def main(argv=None, *, api=None):
         help="Human override of unchanged detection only",
     )
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--model", default=AgentConfig().model)
+    parser.add_argument("--model", help="Override the manifest classifier model")
     parser.add_argument(
         "--budget-cents",
         type=int,
@@ -312,7 +312,10 @@ def main(argv=None, *, api=None):
     api = api if api is not None else GitHubClient()
     try:
         number = item_number(args.item, args.repo)
-        config = AgentConfig(model=args.model, budget_cents=args.budget_cents)
+        config = load_config()
+        config = replace(
+            config, model=args.model or config.model, budget_cents=args.budget_cents
+        )
         report = run(
             args.repo,
             number,
