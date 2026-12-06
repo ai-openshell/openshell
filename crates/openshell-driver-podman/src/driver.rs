@@ -736,14 +736,17 @@ impl PodmanComputeDriver {
             resource_capabilities: Some(ResourceCapabilities {
                 cpu: Some(CpuResourceCapabilities {
                     limit_supported: true,
+                    ..Default::default()
                 }),
                 memory: Some(MemoryResourceCapabilities {
                     limit_supported: true,
+                    ..Default::default()
                 }),
                 gpu: Some(GpuResourceCapabilities {
                     default_selection_supported: true,
                     count_selection_supported: true,
                 }),
+                ..Default::default()
             }),
             rootfs_tar_staging_dir: String::new(),
             rootfs_tar_max_bytes: 0,
@@ -2781,6 +2784,7 @@ mod tests {
     fn gpu_resources(count: Option<u32>) -> ResourceRequirements {
         ResourceRequirements {
             gpu: Some(GpuResourceRequirements { count }),
+            ..Default::default()
         }
     }
 
