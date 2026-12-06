@@ -203,6 +203,8 @@ As an example, the Merge Conflict Resolver acts only on merge-ready PRs. It reso
 
 All work in the factory is either waiting for a human or an agent to drive the next action to move it forward, and it's marked accordingly as either `ready-for-human` or `ready-for-agent`.
 
+`ready-for-agent` identifies accepted work whose next action can be driven by an agent, including an outside contributor’s agent. It does not grant a claim or override repository contribution rules. Before starting implementation, an agent must acquire an expiring claim on the issue and check existing assignees and open PRs from all contributors. An existing claim or overlapping implementation prevents a second run.
+
 The labels are chosen to follow the triage labels in [Matt Pocock's skills](https://github.com/mattpocock/skills) as they're both popular and unambiguously named.
 
 ### Agents
@@ -220,7 +222,7 @@ Every agent declares:
 | Purpose | The one job it does |
 | Trigger | GitHub event, another agent, schedule, and/or manual invocation |
 | Preconditions | What must hold before it does any work |
-| End conditions and limits | When it stops, including iteration caps |
+| End conditions and limits | When it stops, including iteration caps, a run deadline, and an expiring work lease |
 | Outputs | A defined result, plus provenance metadata on anything it writes |
 | Metrics | What it emits so maintainers can observe and tune the fleet |
 
@@ -231,6 +233,8 @@ A deterministic precheck wraps every agent and answers three questions:
 1. Should this agent run?
 2. Does it have what it needs to run?
 3. Is another run already doing this work?
+
+The precheck acquires the work lease atomically before starting a run. A live run renews it; a replacement waits for expiry and verifies that the previous run has stopped before taking over. Every run writes a final result marker. A missing marker at the deadline signals an interrupted run; recovery inspects its saved tree and outputs before retrying.
 
 A skipped run starts no model session.
 
@@ -262,6 +266,8 @@ An agent joins the factory in steps:
 4. Build evals that judge its output.
 5. Tune model, effort, and prompts against the evals.
 6. Measure its value against its cost for as long as it runs.
+
+Maintainer overrides and review corrections become regression eval cases and, where applicable, updates to the agent’s instructions or saved procedures. Deterministic contribution rules belong in the precheck or a hook so enforcement does not depend on model context.
 
 The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
 
@@ -364,7 +370,7 @@ The project builds the factory incrementally, starting from agents that already 
 5. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
 6. **Orchestration.** Land the agent orchestration RFC and decide who provides the orchestration layer.
 7. **Telemetry.** Define the metrics in the catalog and file OpenShell issues for the emission it needs. Start collecting flow metrics for existing agents, and add fleet metrics as OpenShell emits them.
-8. **Widen.** Onboard further repositories, then extensions.
+8. **Widen.** Onboard further repositories, then extensions. Each repository supplies its own contribution policy, including issue acceptance, commit trailers, and disclosure rules. The precheck reads a machine-readable policy checked against that repository’s contributor instructions before allowing writes.
 
 ## Risks
 
@@ -375,7 +381,7 @@ The project builds the factory incrementally, starting from agents that already 
 - **Component dependency.** Adopting components the project does not control ties factory progress to other projects' roadmaps.
   - *Mitigation:* a contract that keeps agents portable, and adopting only what is needed.
 - **Review load.** A factory that produces changes faster than maintainers review them moves the bottleneck instead of removing it.
-  - *Mitigation:* throttled triggers, progressive review before asking a human, and small changes.
+  - *Mitigation:* throttled triggers, progressive review before asking a human, and small changes. Prechecks enforce per-repository caps on open PRs awaiting review and per-agent caps on work in flight alongside token budgets.
 - **Fragmentation.** Many small agents are harder to reason about than a few large ones.
   - *Mitigation:* evals decide agent scope, and the catalog stays in one place.
 - **Scoring error.** A wrong risk score sends work to the wrong lane.

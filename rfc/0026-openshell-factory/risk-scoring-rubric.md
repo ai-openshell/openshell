@@ -13,13 +13,12 @@ An assessor rates each input as low, medium, or high.
 | Size of change | Up to 200 lines added and up to 10 files touched | More than that, up to 1,000 lines added and 30 files touched | More than 1,000 lines added, or more than 30 files touched |
 | Architecture | The change follows existing structure and patterns | The change adds a module or a new pattern inside one crate | The change adds new architecture: a crate, a service or process, a boundary between components, or a pattern that replaces an existing one |
 | Coupling | Little other code depends on the touched code | Several crates or many callers depend on it | Most of the workspace depends on it |
-| Widening | The change stays inside the scope the issue states | The change touches adjacent functionality | The change expands the range of affected functionality |
-| Contracts and boundaries | No public contract, security boundary, or dependency changes | An additive change to a public contract, or a dependency update | A breaking change to a public contract, any change to a security boundary, or a new dependency |
-| Testing | Reliable tests exercise the changed code | Tests exercise part of the changed code, or some of them are flaky or skipped | No tests exercise the changed code |
+| Contracts and boundaries | No public contract or security boundary changes; a compatible dependency update with passing relevant tests | An additive change to a public contract, or a dependency update with compatibility uncertainty | A breaking change to a public contract, any change to a security boundary, or a new dependency |
+| Testing | Mature, reliable tests exercise the changed behavior and run on the PR | Coverage relies on new or changed tests, exercises only part of the behavior, or includes flaky or skipped tests | No tests exercise the changed behavior before merge, including when relevant jobs run only on main |
 
 Public contracts are proto, CLI, config, and policy schema. Security boundaries include crypto and sandbox policy.
 
-The testing input rates how much of the changed code the tests exercise and how reliable those tests are. The project measures neither test coverage nor test reliability today, so the assessor judges both from the change and the test history.
+The testing input rates how much of the changed behavior the tests exercise, how independent the evidence is from tests written or rewritten with the implementation, and whether the relevant checks actually run on the PR. A green PR does not establish coverage when the proving job runs only after merge. The project measures neither test coverage nor test reliability today, so the assessor judges both from the change and the test history.
 
 Size of change counts the lines added and the files touched, leaving out tests, lockfiles, and generated files. A script computes both from the diff. A change rates low only when both counts are within the low limit. Size is rated on a PR only: an issue has no size, so this input never raises an issue's tier. The thresholds are a starting point taken from the sizes of changes merged to main, where about half fall within the low limit and about one in five exceeds the high one.
 

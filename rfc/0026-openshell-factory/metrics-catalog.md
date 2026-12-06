@@ -22,4 +22,4 @@ Companion to [RFC 0026 Metrics and Telemetry](README.md#metrics-and-telemetry).
 
 - What counts as an incident. Working definition: a merged change causes harm that reaches users, or blocks the main branch or a release pipeline until it is reverted or fixed. A revert during a period the project declares in advance as unstable, such as a repository migration, is not an incident. Still open: who declares such a period, and who records an incident.
 - How a bug links to the change that caused it.
-- The fields of an agent's result.
+- The remaining fields of an agent’s result. Each result must list every required check as passed, failed, or not run, with its command and exit code (absent when not run). Missing tools or a file inspection cannot be reported as a successful compile or test.
