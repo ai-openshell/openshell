@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Print a JSON profile of an issue's author: identity, affiliation, and
 # contribution counts in the repo, excluding the issue itself. Read-only.
 # Usage: bash submitter.sh <issue-number> [owner/repo]
 set -euo pipefail
 
 num="${1#\#}"
-repo="${2:-NVIDIA/OpenShell}"
+repo="${2:-ai-openshell/openshell}"
 org="${repo%%/*}"
 
 issue=$(gh api "repos/$repo/issues/$num" \

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Print JSON of an issue author's open issues (each with the open PRs that
 # close it) and their open PRs that close none of those issues. Read-only.
 # Usage: bash open-work.sh <issue-number> [owner/repo]
 set -euo pipefail
 
 num="${1#\#}"
-repo="${2:-NVIDIA/OpenShell}"
+repo="${2:-ai-openshell/openshell}"
 
 login=$(gh api "repos/$repo/issues/$num" --jq .user.login)
 

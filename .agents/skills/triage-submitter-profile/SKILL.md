@@ -32,14 +32,14 @@ It prints JSON with the author's profile, their NVIDIA org membership (private m
 Fill this from the JSON:
 
 ```markdown
-**Submitter of [#N](https://github.com/NVIDIA/OpenShell/issues/N):** <name or "no name listed"> ([GitHub profile](<profile_url>), `@<login>`)
+**Submitter of [#N](https://github.com/ai-openshell/openshell/issues/N):** <name or "no name listed"> ([GitHub profile](<profile_url>), `@<login>`)
 - **Affiliation:** <company or "none listed">; NVIDIA org member: <yes/no>; repo association: <author_association>
 - **PRs:** <merged> merged, <closed_unmerged> closed unmerged, <open> open
 - **Other issues:** <completed> completed, <not_planned> not planned, <duplicate> duplicate, <open> open
 ```
 
 - Affiliation comes only from the profile `company` field and org membership. Put a company that starts with `@` in backticks (`` `@Docker` ``) so it does not mention the organization.
-- If N is a pull request (`gh api repos/NVIDIA/OpenShell/issues/N --jq '.pull_request != null'` prints `true`), the header reads `**Submitter of PR [#N](…):**` and the rest of the profile is the same.
+- If N is a pull request (`gh api repos/ai-openshell/openshell/issues/N --jq '.pull_request != null'` prints `true`), the header reads `**Submitter of PR [#N](…):**` and the rest of the profile is the same.
 - If the author is an app or bot (`user.type` is `Bot`, or the login ends in `[bot]`), say so on the header line, for example `` (`@linear[bot]`, GitHub app) ``. Mark any field the script could not fetch as "unavailable".
 - Refer to the submitter by name, by `` `@login` ``, or as they/them. Never infer pronouns from a name.
 - Stop after the profile. Do not add triage advice, ownership guesses, or a disposition.
@@ -57,11 +57,11 @@ Render the JSON as one line per open issue, with issue N first because the scrip
 ```markdown
 Open issues from `@login` ([GitHub profile](https://github.com/login)), each with its open PR:
 
-- [#3960](https://github.com/NVIDIA/OpenShell/issues/3960)/PR [#3962](https://github.com/NVIDIA/OpenShell/issues/3962): <summary>
-- [#3961](https://github.com/NVIDIA/OpenShell/issues/3961)/PR [#3975](https://github.com/NVIDIA/OpenShell/issues/3975) (draft): <summary>
-- [#3882](https://github.com/NVIDIA/OpenShell/issues/3882)/PR [#3901](https://github.com/NVIDIA/OpenShell/issues/3901) by `@ericcurtin`: <summary>
-- [#3877](https://github.com/NVIDIA/OpenShell/issues/3877)/no PR: <summary>
-- PR [#2184](https://github.com/NVIDIA/OpenShell/issues/2184), no linked issue: <summary>
+- [#3960](https://github.com/ai-openshell/openshell/issues/3960)/PR [#3962](https://github.com/ai-openshell/openshell/issues/3962): <summary>
+- [#3961](https://github.com/ai-openshell/openshell/issues/3961)/PR [#3975](https://github.com/ai-openshell/openshell/issues/3975) (draft): <summary>
+- [#3882](https://github.com/ai-openshell/openshell/issues/3882)/PR [#3901](https://github.com/ai-openshell/openshell/issues/3901) by `@ericcurtin`: <summary>
+- [#3877](https://github.com/ai-openshell/openshell/issues/3877)/no PR: <summary>
+- PR [#2184](https://github.com/ai-openshell/openshell/issues/2184), no linked issue: <summary>
 
 <one sentence naming each issue whose state label is not `state:triage-needed`, with its label or "no state label"; omit it when every issue has `state:triage-needed`>
 ```
@@ -74,7 +74,7 @@ Open issues from `@login` ([GitHub profile](https://github.com/login)), each wit
 Write every issue or PR number as a markdown link whose text is `#N`:
 
 ```markdown
-[#3955](https://github.com/NVIDIA/OpenShell/issues/3955)
+[#3955](https://github.com/ai-openshell/openshell/issues/3955)
 ```
 
 - Use `/issues/N` for PRs too. GitHub redirects it to `/pull/N`, so you don't need to look up which it is.
@@ -86,7 +86,7 @@ Write every issue or PR number as a markdown link whose text is `#N`:
 
 | Mistake | Fix |
 |---|---|
-| Bare `#3967` | `[#3967](https://github.com/NVIDIA/OpenShell/issues/3967)` |
+| Bare `#3967` | `[#3967](https://github.com/ai-openshell/openshell/issues/3967)` |
 | `Maya Wang (@mayawang)` | ``Maya Wang ([GitHub profile](https://github.com/mayawang), `@mayawang`)`` |
 | "she" or "he" guessed from a name | Use the name, `` `@login` ``, or they/them |
 | Counting the profiled issue as one of their open issues | Use the script's counts; they already exclude it |

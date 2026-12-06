@@ -13,7 +13,7 @@ mod registry_cache_tests;
 use crate::gpu::{GpuInventory, allocate_vsock_cid};
 
 use crate::isolation::VmBoundarySpec;
-use crate::layer_applier::apply_layer_dir_to_rootfs;
+use crate::layer_applier::BootstrapExtractionBudget;
 use crate::lifecycle::{
     BackendFeature, GuestInitDropin, LaunchAbortReason, LaunchPlan, LifecycleExtensionRegistry,
     RestoreContext, extension_state_dir,
@@ -27,11 +27,12 @@ use crate::rootfs::{
     validate_host_supervisor, write_rootfs_image_file,
 };
 use crate::runtime::VmBackend;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bollard::Docker;
 use bollard::errors::Error as BollardError;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder};
-use flate2::read::{GzDecoder, MultiGzDecoder};
+use flate2::read::MultiGzDecoder;
 use futures::{Stream, StreamExt, TryStreamExt};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
@@ -63,13 +64,14 @@ use openshell_core::proto::compute::v1::{
     GpuResourceCapabilities, ListSandboxesRequest, ListSandboxesResponse,
     MemoryResourceCapabilities, ResolvedWorkloadIdentity, ResourceCapabilities,
     StartSandboxRequest, StartSandboxResponse, StopSandboxRequest, StopSandboxResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
-    WatchSandboxesEvent, WatchSandboxesPlatformEvent, WatchSandboxesRequest,
-    WatchSandboxesSandboxEvent, WorkloadIdentityRequest, compute_driver_server::ComputeDriver,
-    watch_sandboxes_event,
+    SuspendSandboxRequest, SuspendSandboxResponse, ValidateSandboxCreateRequest,
+    ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent, WatchSandboxesEvent,
+    WatchSandboxesPlatformEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
+    WorkloadIdentityRequest, compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
-use openshell_core::proto_struct::{
-    deserialize_optional_non_empty_string_list, struct_to_json_value,
+use openshell_core::proto_struct::{deserialize_optional_non_empty_string_list, from_struct};
+use openshell_core::{
+    NetworkSupervisorTrustBundle, network_trust::MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES,
 };
 use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
@@ -86,11 +88,9 @@ use std::fs;
 use std::future::Future;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -114,6 +114,7 @@ const WATCH_BUFFER: usize = 256;
 const DEFAULT_VCPUS: u8 = 2;
 const DEFAULT_MEM_MIB: u32 = 2048;
 const DEFAULT_OVERLAY_DISK_MIB: u64 = 4096;
+const DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const DEFAULT_REGISTRY_LAYER_DOWNLOAD_CONCURRENCY: usize = 4;
 const MAX_REGISTRY_LAYER_DOWNLOAD_CONCURRENCY: usize = 16;
 const REGISTRY_REQUEST_MAX_ATTEMPTS: usize = 4;
@@ -190,8 +191,7 @@ impl VmSandboxDriverConfig {
             return Ok(Self::default());
         };
 
-        serde_json::from_value(struct_to_json_value(config))
-            .map_err(|err| format!("invalid vm driver_config: {err}"))
+        from_struct(config).map_err(|err| format!("invalid vm driver_config: {err}"))
     }
 }
 
@@ -213,6 +213,15 @@ const GUEST_BOUNDARY_CONFIG_ENV: &str = "OPENSHELL_VM_SANDBOX_BOOTSTRAP";
 const HOST_AUTH_BUNDLE_FILE: &str = "supervisor-auth.json";
 const HOST_RUNTIME_DESCRIPTOR_FILE: &str = "runtime-descriptor.json";
 const HOST_BOUNDARY_GENERATION_FILE: &str = "boundary-generation";
+/// Per-sandbox host-only copy of the gateway-normalized destination trust.
+///
+/// This file is deliberately outside the VM disks. The host supervisor is the
+/// only process which receives its path; the guest runs `openshell-sandbox`
+/// and must never receive this material through its overlay, rootfs, argv, or
+/// environment.
+const HOST_ADDITIONAL_CA_FILE: &str = "additional-ca.crt";
+const HOST_ADDITIONAL_CA_TEMP_PREFIX: &str = ".additional-ca.";
+const HOST_ADDITIONAL_CA_TEMP_SUFFIX: &str = ".tmp";
 /// The backend this driver admits. VM-specific placement remains inside the
 /// opaque runtime descriptor.
 const DRIVER_ADMITTED_BACKEND: &str = openshell_sandbox_backend::BACKEND_NAME;
@@ -254,9 +263,10 @@ const IMAGE_PREP_INIT_MODE: &str = "image-prep";
 const IMAGE_PREP_CONSOLE_LOG: &str = "image-prep-console.log";
 /// Directory the guest image-prep init writes at the root of the prepared disk
 /// once preparation succeeds (`image_root` in `openshell-vm-sandbox-init.sh`).
-const PREPARED_IMAGE_ROOTFS_DIR: &str = "/image-rootfs";
+pub(crate) const PREPARED_IMAGE_ROOTFS_DIR: &str = "/image-rootfs";
 static IMAGE_CACHE_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 static OWNER_STATE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NETWORK_TRUST_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct VmDriverTlsPaths {
@@ -290,6 +300,41 @@ enum GuestImagePayloadSource {
     LocalDocker { rootfs_archive: PathBuf },
 }
 
+/// Driver-owned immutable copy of gateway-normalized destination trust.
+///
+/// This is public only because [`VmDriverConfig`] is public. Its contents are
+/// intentionally not constructible outside this module, and
+/// [`VmDriver::new`] rejects a value supplied by a caller. The VM driver alone
+/// creates it after reading and verifying the gateway artifact once.
+#[derive(Clone)]
+pub struct VmNetworkSupervisorTrustSnapshot {
+    bundle: NetworkSupervisorTrustBundle,
+}
+
+impl VmNetworkSupervisorTrustSnapshot {
+    fn normalized_pem(&self) -> &[u8] {
+        self.bundle.normalized_pem()
+    }
+
+    fn digest(&self) -> &str {
+        self.bundle.digest()
+    }
+
+    fn certificate_count(&self) -> usize {
+        self.bundle.certificate_count()
+    }
+}
+
+/// Redact PEM bytes and their original gateway artifact path from diagnostics.
+impl std::fmt::Debug for VmNetworkSupervisorTrustSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmNetworkSupervisorTrustSnapshot")
+            .field("certificate_count", &self.certificate_count())
+            .field("digest", &self.digest())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
@@ -301,20 +346,19 @@ pub struct VmDriverConfig {
     #[serde(default)]
     pub resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig,
     pub grpc_endpoint: String,
-    /// OTLP/gRPC collector endpoint passed to supervisors. The gateway
-    /// supplies its own export endpoint; driver TOML cannot set it.
+    /// OTLP exports passed to supervisors. The gateway supplies them from
+    /// `[otlp]`; driver TOML cannot set them.
     #[serde(skip)]
-    pub supervisor_otlp_endpoint: Option<String>,
-    /// OCSF event export passed to supervisors. The gateway supplies its own
-    /// export; driver TOML cannot set it.
-    #[serde(skip)]
-    pub supervisor_ocsf_export: Option<openshell_core::sandbox_env::OcsfOtlpExport>,
+    pub supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp,
     /// Gateway name passed to supervisors for their telemetry.
     pub supervisor_gateway_name: Option<String>,
     pub state_dir: PathBuf,
     pub launcher_bin: Option<PathBuf>,
     pub default_image: String,
     pub bootstrap_image: String,
+    /// Per-image byte limit for host extraction of registry bootstrap layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_extraction_max_bytes: Option<std::num::NonZeroU64>,
     pub log_level: String,
     pub krun_log_level: u32,
     pub vcpus: u8,
@@ -323,9 +367,27 @@ pub struct VmDriverConfig {
     pub guest_tls_ca: Option<PathBuf>,
     pub guest_tls_cert: Option<PathBuf>,
     pub guest_tls_key: Option<PathBuf>,
-    /// Corporate forward proxy settings delivered to the guest init script.
+    /// Gateway-owned, normalized destination-trust artifact path received on
+    /// the private gateway-to-driver argv. It is consumed exactly once during
+    /// driver initialization and then cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_ca_bundle: Option<PathBuf>,
+    /// SHA-256 generation expected for `additional_ca_bundle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_ca_digest: Option<String>,
+    /// Number of canonical certificate blocks expected in the artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_ca_certificate_count: Option<usize>,
+    /// Internal immutable trust state. Callers must leave this unset; it is
+    /// deliberately excluded from all serialized configuration input/output.
+    #[serde(skip)]
+    pub additional_ca_snapshot: Option<VmNetworkSupervisorTrustSnapshot>,
+    /// Corporate forward proxy settings delivered to the host supervisor.
     #[serde(flatten)]
     pub upstream_proxy: UpstreamProxyConfig,
+    /// Policy DNS IPv6 egress mode and NAT64 prefixes for host control.
+    #[serde(flatten)]
+    pub ipv6_egress: openshell_core::SupervisorIpv6EgressConfig,
     /// Gateway-host PEM CA bundle staged into the guest overlay for the
     /// corporate proxy and TLS-intercepted server certificates.
     pub proxy_ca_bundle: Option<PathBuf>,
@@ -367,13 +429,16 @@ impl std::fmt::Debug for VmDriverConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmDriverConfig")
             .field("grpc_endpoint", &self.grpc_endpoint)
-            .field("supervisor_otlp_endpoint", &self.supervisor_otlp_endpoint)
-            .field("supervisor_ocsf_export", &self.supervisor_ocsf_export)
+            .field("supervisor_otlp", &self.supervisor_otlp)
             .field("supervisor_gateway_name", &self.supervisor_gateway_name)
             .field("state_dir", &self.state_dir)
             .field("launcher_bin", &self.launcher_bin)
             .field("default_image", &self.default_image)
             .field("bootstrap_image", &self.bootstrap_image)
+            .field(
+                "bootstrap_extraction_max_bytes",
+                &self.bootstrap_extraction_max_bytes,
+            )
             .field("log_level", &self.log_level)
             .field("krun_log_level", &self.krun_log_level)
             .field("vcpus", &self.vcpus)
@@ -382,6 +447,10 @@ impl std::fmt::Debug for VmDriverConfig {
             .field("guest_tls_ca", &self.guest_tls_ca)
             .field("guest_tls_cert", &self.guest_tls_cert)
             .field("guest_tls_key", &self.guest_tls_key)
+            .field(
+                "additional_ca_configured",
+                &(self.additional_ca_bundle.is_some() || self.additional_ca_snapshot.is_some()),
+            )
             .field("gpu_enabled", &self.gpu_enabled)
             .field("gpu_mem_mib", &self.gpu_mem_mib)
             .field("gpu_vcpus", &self.gpu_vcpus)
@@ -411,6 +480,7 @@ impl std::fmt::Debug for VmDriverConfig {
                 "proxy_ca_bundle_configured",
                 &self.proxy_ca_bundle.is_some(),
             )
+            .field("ipv6_egress", &self.ipv6_egress)
             .field(
                 "provider_spiffe_workload_api_tcp_endpoint_configured",
                 &self.provider_spiffe_workload_api_tcp_endpoint.is_some(),
@@ -434,8 +504,7 @@ impl Default for VmDriverConfig {
     fn default() -> Self {
         Self {
             grpc_endpoint: String::new(),
-            supervisor_otlp_endpoint: None,
-            supervisor_ocsf_export: None,
+            supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
             supervisor_gateway_name: None,
             allow_driver_config: false,
             resource_admission:
@@ -444,6 +513,7 @@ impl Default for VmDriverConfig {
             launcher_bin: None,
             default_image: String::new(),
             bootstrap_image: String::new(),
+            bootstrap_extraction_max_bytes: None,
             log_level: "info".to_string(),
             krun_log_level: 1,
             vcpus: DEFAULT_VCPUS,
@@ -452,7 +522,12 @@ impl Default for VmDriverConfig {
             guest_tls_ca: None,
             guest_tls_cert: None,
             guest_tls_key: None,
+            additional_ca_bundle: None,
+            additional_ca_digest: None,
+            additional_ca_certificate_count: None,
+            additional_ca_snapshot: None,
             upstream_proxy: UpstreamProxyConfig::default(),
+            ipv6_egress: openshell_core::SupervisorIpv6EgressConfig::default(),
             proxy_ca_bundle: None,
             provider_spiffe_workload_api_tcp_endpoint: None,
             provider_spiffe_allow_guest_tcp: false,
@@ -481,6 +556,7 @@ impl VmDriverConfig {
 
     pub fn validate_runtime_security_config(&self) -> Result<(), String> {
         self.upstream_proxy.validate()?;
+        self.ipv6_egress.validate()?;
         if let Some(path) = self.proxy_ca_bundle.as_ref() {
             if path.as_os_str().is_empty() {
                 return Err("proxy_ca_bundle must not be empty when set".to_string());
@@ -595,6 +671,353 @@ impl VmDriverConfig {
         }
 
         Ok(Some(VmDriverTlsPaths { ca }))
+    }
+}
+
+/// Consume the gateway's private launch metadata and retain only a
+/// driver-owned immutable trust snapshot.
+///
+/// The standalone VM driver cannot receive the bundle bytes over the gateway
+/// RPC, so the in-process gateway passes a path, digest, and count on its
+/// authenticated child-process argv. Treat those three values as one atomic
+/// contract: accepting a partial set would make it possible to read a mutable
+/// path without an authenticated generation or to silently lose a trust
+/// anchor. The source is read only here; launches use the resulting bytes and
+/// never re-open the gateway artifact.
+fn initialize_additional_ca_snapshot(config: &mut VmDriverConfig) -> Result<(), String> {
+    if config.additional_ca_snapshot.is_some() {
+        return Err(
+            "additional CA snapshot is driver-owned and must not be supplied by callers"
+                .to_string(),
+        );
+    }
+
+    let snapshot = match (
+        config.additional_ca_bundle.as_ref(),
+        config.additional_ca_digest.as_deref(),
+        config.additional_ca_certificate_count,
+    ) {
+        (None, None, None) => None,
+        (Some(path), Some(expected_digest), Some(expected_certificate_count)) => {
+            if path.as_os_str().is_empty() {
+                return Err("additional CA artifact path must not be empty".to_string());
+            }
+            if expected_certificate_count == 0 {
+                return Err("additional CA certificate count must be greater than zero".to_string());
+            }
+            let expected_digest = normalized_additional_ca_digest(expected_digest)?;
+            let pem = read_gateway_additional_ca_artifact(path)?;
+            // Deterministic destination-trust generation label, not an
+            // authenticity proof: the equality check below only detects
+            // staged-artifact drift; trust comes from the gateway's
+            // normalization and TLS verification. Classified as a non-security
+            // identity hash in openshell-crypto/README.md.
+            let actual_digest = format!("sha256:{:x}", Sha256::digest(&pem));
+            if actual_digest != expected_digest {
+                return Err(format!(
+                    "additional CA artifact '{}' does not match expected digest {}",
+                    path.display(),
+                    expected_digest
+                ));
+            }
+            let actual_certificate_count = normalized_additional_ca_certificate_count(&pem)
+                .map_err(|error| {
+                    format!(
+                        "additional CA artifact '{}' is not a normalized certificate bundle: {error}",
+                        path.display()
+                    )
+                })?;
+            if actual_certificate_count != expected_certificate_count {
+                return Err(format!(
+                    "additional CA artifact '{}' has certificate count {}, expected {}",
+                    path.display(),
+                    actual_certificate_count,
+                    expected_certificate_count
+                ));
+            }
+            Some(VmNetworkSupervisorTrustSnapshot {
+                // The bundle's artifact path records provenance only. Never
+                // call `verify_artifact` on this retained value: all later
+                // launches must use these captured immutable bytes rather
+                // than rereading the mutable gateway-host source path.
+                bundle: NetworkSupervisorTrustBundle::new(
+                    pem,
+                    actual_certificate_count,
+                    expected_digest,
+                    path.clone(),
+                ),
+            })
+        }
+        _ => {
+            return Err(
+                "additional CA artifact path, digest, and certificate count must be supplied together"
+                    .to_string(),
+            );
+        }
+    };
+
+    // Do not retain the mutable gateway artifact path or metadata after the
+    // authenticated, bounded startup read. In particular this makes a later
+    // sandbox launch incapable of accidentally rereading it.
+    config.additional_ca_bundle = None;
+    config.additional_ca_digest = None;
+    config.additional_ca_certificate_count = None;
+    config.additional_ca_snapshot = snapshot;
+    Ok(())
+}
+
+/// Require the generation form emitted by gateway normalization.
+fn normalized_additional_ca_digest(digest: &str) -> Result<String, String> {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err("additional CA digest must use the sha256: prefix".to_string());
+    };
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("additional CA digest must be a SHA-256 digest".to_string());
+    }
+    if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err("additional CA digest must use normalized lowercase hexadecimal".to_string());
+    }
+    Ok(format!("sha256:{hex}"))
+}
+
+/// Read a normalized gateway artifact once without following symlinks.
+fn read_gateway_additional_ca_artifact(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "inspect additional CA artifact '{}': {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "additional CA artifact '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    validate_gateway_additional_ca_artifact_metadata(path, &metadata)?;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // The pre-open metadata check gives portable diagnostics, while these
+        // flags ensure an attacker cannot replace it with a symlink, FIFO, or
+        // blocking special file before the actual one-time read.
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("open additional CA artifact '{}': {error}", path.display()))?;
+    let opened_metadata = file.metadata().map_err(|error| {
+        format!(
+            "inspect additional CA artifact '{}': {error}",
+            path.display()
+        )
+    })?;
+    if !opened_metadata.file_type().is_file() {
+        return Err(format!(
+            "additional CA artifact '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    validate_gateway_additional_ca_artifact_metadata(path, &opened_metadata)?;
+
+    let capacity = usize::try_from(opened_metadata.len()).map_err(|_| {
+        format!(
+            "additional CA artifact '{}' exceeds the {}-byte limit",
+            path.display(),
+            MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES
+        )
+    })?;
+    let mut pem = Vec::with_capacity(capacity);
+    Read::by_ref(&mut file)
+        .take((MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES + 1) as u64)
+        .read_to_end(&mut pem)
+        .map_err(|error| format!("read additional CA artifact '{}': {error}", path.display()))?;
+    if pem.len() > MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES {
+        return Err(format!(
+            "additional CA artifact '{}' exceeds the {}-byte limit",
+            path.display(),
+            MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES
+        ));
+    }
+    Ok(pem)
+}
+
+fn validate_gateway_additional_ca_artifact_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), String> {
+    if metadata.len() > MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES as u64 {
+        return Err(format!(
+            "additional CA artifact '{}' exceeds the {}-byte limit",
+            path.display(),
+            MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES
+        ));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o7777 != 0o444 {
+        return Err(format!(
+            "additional CA artifact '{}' does not have the required read-only permissions",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that the bytes are exactly the canonical PEM representation emitted
+/// by the gateway's destination-trust normalization boundary, and return its
+/// number of certificate blocks.
+fn normalized_additional_ca_certificate_count(pem: &[u8]) -> Result<usize, &'static str> {
+    let text = std::str::from_utf8(pem).map_err(|_| "bundle is not UTF-8 PEM text")?;
+    let mut remainder = text;
+    let mut normalized = Vec::with_capacity(pem.len());
+    let mut certificate_count = 0_usize;
+
+    while !remainder.is_empty() {
+        let Some(after_begin) = remainder.strip_prefix("-----BEGIN CERTIFICATE-----\n") else {
+            return Err("bundle contains material outside canonical certificate blocks");
+        };
+        remainder = after_begin;
+        let mut encoded = String::new();
+        loop {
+            let Some(newline) = remainder.find('\n') else {
+                return Err("certificate block is missing its terminating newline");
+            };
+            let line = &remainder[..newline];
+            remainder = &remainder[newline + 1..];
+            if line == "-----END CERTIFICATE-----" {
+                break;
+            }
+            if line.is_empty() || line.len() > 64 {
+                return Err("certificate block has a non-canonical base64 line");
+            }
+            encoded.push_str(line);
+        }
+        let decoded = BASE64_STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| "certificate block contains invalid base64")?;
+        if decoded.is_empty() {
+            return Err("certificate block is empty");
+        }
+        normalized.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+        let canonical = BASE64_STANDARD.encode(decoded);
+        for line in canonical.as_bytes().chunks(64) {
+            normalized.extend_from_slice(line);
+            normalized.push(b'\n');
+        }
+        normalized.extend_from_slice(b"-----END CERTIFICATE-----\n");
+        certificate_count += 1;
+    }
+
+    if certificate_count == 0 {
+        return Err("bundle contains no certificate blocks");
+    }
+    if normalized != pem {
+        return Err("bundle is not canonical normalized PEM");
+    }
+    Ok(certificate_count)
+}
+
+/// Write or remove the host-only per-sandbox trust artifact.
+///
+/// The snapshot has already authenticated the bytes against the gateway's
+/// generation. Do not replace this with a source-path copy: re-opening that
+/// path here would let a changed gateway artifact alter later sandbox
+/// launches. The temporary file is created with restrictive permissions and
+/// atomically published into the sandbox's private state directory.
+fn stage_additional_ca_snapshot(
+    state_dir: &Path,
+    snapshot: Option<&VmNetworkSupervisorTrustSnapshot>,
+) -> Result<Option<PathBuf>, String> {
+    let destination = state_dir.join(HOST_ADDITIONAL_CA_FILE);
+    let Some(snapshot) = snapshot else {
+        remove_additional_ca_material(state_dir, &destination)?;
+        return Ok(None);
+    };
+
+    let temporary = state_dir.join(format!(
+        "{HOST_ADDITIONAL_CA_TEMP_PREFIX}{}-{}{}",
+        std::process::id(),
+        NETWORK_TRUST_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        HOST_ADDITIONAL_CA_TEMP_SUFFIX,
+    ));
+    let result: Result<(), String> = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("create host additional CA temporary file: {error}"))?;
+        file.write_all(snapshot.normalized_pem())
+            .map_err(|error| format!("write host additional CA temporary file: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("sync host additional CA temporary file: {error}"))?;
+        #[cfg(unix)]
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("restrict host additional CA temporary file: {error}"))?;
+        fs::rename(&temporary, &destination)
+            .map_err(|error| format!("publish host additional CA file: {error}"))?;
+        fs::File::open(state_dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync host additional CA directory: {error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(Some(destination))
+}
+
+/// Remove both the published host artifact and interrupted-write remnants.
+fn remove_additional_ca_material(state_dir: &Path, destination: &Path) -> Result<(), String> {
+    remove_additional_ca_file(destination)?;
+    let entries = fs::read_dir(state_dir)
+        .map_err(|error| format!("read sandbox state while clearing additional CA: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("read sandbox state entry while clearing additional CA: {error}")
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(HOST_ADDITIONAL_CA_TEMP_PREFIX)
+            && name.ends_with(HOST_ADDITIONAL_CA_TEMP_SUFFIX)
+        {
+            remove_additional_ca_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_additional_ca_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "remove host additional CA file '{}': {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Render the host-supervisor-only arguments for a staged trust snapshot.
+///
+/// PEM bytes never appear in argv. The supervisor receives only the
+/// restrictive host file path and gateway-authenticated generation digest.
+fn additional_ca_supervisor_args(
+    snapshot: Option<&VmNetworkSupervisorTrustSnapshot>,
+    staged_path: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    match (snapshot, staged_path) {
+        (None, None) => Ok(Vec::new()),
+        (Some(_snapshot), Some(path)) => Ok(vec![
+            "--additional-ca-bundle".to_string(),
+            path.display().to_string(),
+        ]),
+        (Some(_), None) => Err("additional CA snapshot was not staged".to_string()),
+        (None, Some(_)) => Err("staged additional CA exists without a snapshot".to_string()),
     }
 }
 
@@ -766,6 +1189,7 @@ impl VmDriver {
         }
         validate_openshell_endpoint(&config.grpc_endpoint)?;
         let _ = config.tls_paths()?;
+        initialize_additional_ca_snapshot(&mut config)?;
         config.state_dir = absolute_state_dir(&config.state_dir)?;
 
         #[cfg(target_os = "linux")]
@@ -935,6 +1359,24 @@ impl VmDriver {
         Ok(destination)
     }
 
+    /// Stage the captured destination trust into this sandbox's host-only
+    /// state directory. This intentionally happens per launch so stopped
+    /// sandboxes do not carry a stale source generation into a later host
+    /// supervisor process.
+    async fn stage_additional_ca_for_sandbox(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<PathBuf>, Status> {
+        let state_dir = state_dir.to_path_buf();
+        let snapshot = self.config.additional_ca_snapshot.clone();
+        tokio::task::spawn_blocking(move || {
+            stage_additional_ca_snapshot(&state_dir, snapshot.as_ref())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("stage additional CA task panicked: {error}")))?
+        .map_err(|error| Status::internal(format!("stage host additional CA: {error}")))
+    }
+
     async fn spawn_host_supervisor(
         &self,
         sandbox: &Sandbox,
@@ -944,6 +1386,15 @@ impl VmDriver {
         auth_bundle: &openshell_core::jwt::SupervisorAuthBundle,
         sandbox_owner: SandboxOwnerIdentity,
     ) -> Result<(Child, Option<fs::File>), Status> {
+        // The destination CA is staged on the host before either resolving
+        // the supervisor binary or spawning it. It never crosses into a VM
+        // disk or a guest environment.
+        let staged_network_trust = self.stage_additional_ca_for_sandbox(state_dir).await?;
+        let network_trust_args = additional_ca_supervisor_args(
+            self.config.additional_ca_snapshot.as_ref(),
+            staged_network_trust.as_deref(),
+        )
+        .map_err(Status::internal)?;
         let supervisor_binary = self.host_supervisor_binary().await?;
         let (openshell_endpoint, gateway_tls_server_name) =
             host_control_openshell_endpoint(&self.config.grpc_endpoint)
@@ -1004,6 +1455,8 @@ impl VmDriver {
             .arg("--workdir")
             .arg("/sandbox")
             .args(upstream_proxy_args)
+            .args(network_trust_args)
+            .args(self.config.ipv6_egress.supervisor_args())
             .env(
                 openshell_core::sandbox_env::ADMITTED_ISOLATION_BACKEND,
                 DRIVER_ADMITTED_BACKEND,
@@ -1040,17 +1493,7 @@ impl VmDriver {
                 openshell_core::sandbox_env::TELEMETRY_ENABLED,
                 openshell_core::telemetry::enabled_env_value(),
             );
-        if let Some(endpoint) = &self.config.supervisor_otlp_endpoint {
-            command
-                .env(openshell_core::sandbox_env::OTLP_ENDPOINT, endpoint)
-                .envs(openshell_otel::current_trace_context_environment());
-        }
-        if let Some(export) = &self.config.supervisor_ocsf_export {
-            command.envs(export.environment());
-        }
-        if let Some(name) = &self.config.supervisor_gateway_name {
-            command.env(openshell_core::sandbox_env::GATEWAY_NAME, name);
-        }
+        command.envs(supervisor_otlp_environment(&self.config));
         if let Some(server_name) = gateway_tls_server_name {
             command.env(
                 openshell_core::sandbox_env::GATEWAY_TLS_SERVER_NAME,
@@ -4430,12 +4873,9 @@ impl VmDriver {
         tokio::fs::create_dir_all(image_cache_root_dir(&self.config.state_dir))
             .await
             .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
-        tokio::fs::create_dir_all(&cache_dir)
-            .await
-            .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
 
         if tokio::fs::metadata(&staging_dir).await.is_ok() {
-            tokio::fs::remove_dir_all(&staging_dir)
+            remove_bootstrap_staging(&staging_dir)
                 .await
                 .map_err(|err| {
                     Status::internal(format!(
@@ -4471,7 +4911,7 @@ impl VmDriver {
                 error = %err.message(),
                 "vm driver: pull_registry_image_rootfs failed"
             );
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            let _ = remove_bootstrap_staging(&staging_dir).await;
             return Err(err);
         }
         info!(
@@ -4518,7 +4958,7 @@ impl VmDriver {
                 error = %err,
                 "vm driver: rootfs preparation failed"
             );
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            let _ = remove_bootstrap_staging(&staging_dir).await;
             return Err(Status::failed_precondition(err));
         }
 
@@ -4546,14 +4986,20 @@ impl VmDriver {
                 error = %err,
                 "vm driver: rootfs image build failed"
             );
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            let _ = remove_bootstrap_staging(&staging_dir).await;
             return Err(Status::failed_precondition(err));
         }
 
-        self.publish_prepared_image(&prepared_image, &image_path)
-            .await?;
-        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-        Ok(())
+        let published = async {
+            tokio::fs::create_dir_all(&cache_dir)
+                .await
+                .map_err(|err| Status::internal(format!("create image cache dir failed: {err}")))?;
+            self.publish_prepared_image(&prepared_image, &image_path)
+                .await
+        }
+        .await;
+        let _ = remove_bootstrap_staging(&staging_dir).await;
+        published
     }
 
     /// Watch the launcher child process and surface errors as driver
@@ -4771,6 +5217,7 @@ pub async fn run_image_preparation_worker(request_path: &Path) -> Result<(), Str
     preparation::watch_parent(request.parent_pid)?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .with_ansi(openshell_core::color::stderr_ansi())
         .with_env_filter(request.config.log_level.clone())
         .try_init()
         .map_err(|error| format!("initialize image preparation logging: {error}"))?;
@@ -4866,6 +5313,9 @@ fn configure_main_exit_marker(command: &mut Command, state_dir: &Path) {
 }
 
 #[tonic::async_trait]
+impl openshell_core::compute::ComputeDriver for VmDriver {}
+
+#[tonic::async_trait]
 impl ComputeDriver for VmDriver {
     async fn authenticate_sandbox(
         &self,
@@ -4950,6 +5400,15 @@ impl ComputeDriver for VmDriver {
         Ok(Response::new(ListSandboxesResponse {
             sandboxes: self.current_snapshots().await,
         }))
+    }
+
+    async fn suspend_sandbox(
+        &self,
+        _request: Request<SuspendSandboxRequest>,
+    ) -> Result<Response<SuspendSandboxResponse>, Status> {
+        Err(Status::unimplemented(
+            "the VM compute driver does not support sandbox suspend",
+        ))
     }
 
     async fn stop_sandbox(
@@ -5424,7 +5883,7 @@ async fn connect_local_container_engine() -> Option<Docker> {
 }
 
 fn detect_podman_socket() -> Option<PathBuf> {
-    openshell_driver_podman::driver::detect_socket()
+    openshell_container_runtime::podman_socket::detect_socket()
 }
 
 fn is_openshell_local_build_image_ref(image_ref: &str) -> bool {
@@ -5802,8 +6261,12 @@ impl VmDriver {
             .map_err(|err| Status::internal(format!("create layer staging dir failed: {err}")))?;
 
         let total_layers = manifest.layers.len();
-        let total_bytes: i64 = manifest.layers.iter().map(|layer| layer.size.max(0)).sum();
-        let mut layers = futures::stream::iter(manifest.layers.iter().cloned().enumerate())
+        let total_bytes = manifest
+            .layers
+            .iter()
+            .map(|layer| layer.size.max(0))
+            .fold(0, i64::saturating_add);
+        let mut layers = futures::stream::iter(manifest.layers.into_iter().enumerate())
             .map(|(index, layer)| async move {
                 self.publish_registry_layer_progress(
                     sandbox_id,
@@ -5828,9 +6291,35 @@ impl VmDriver {
             .await?;
         layers.sort_by_key(|layer| layer.index);
 
-        for layer in &layers {
-            apply_registry_layer_blob(image_ref, rootfs, layer).await?;
-        }
+        // The blobs are verified. One writer owns the budget and each staged
+        // tree stays immutable while its files are copied into the rootfs.
+        let limit = self.config.bootstrap_extraction_max_bytes.map_or(
+            DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES,
+            std::num::NonZeroU64::get,
+        );
+        let layer_root = staging_dir.join("layers/root");
+        let rootfs = rootfs.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut budget = BootstrapExtractionBudget::new(limit);
+            for layer in layers {
+                extract_layer_blob_to_dir(
+                    &layer.blob_path,
+                    &layer.media_type,
+                    &layer_root,
+                    &mut budget,
+                )
+                .and_then(|()| budget.apply_layer(&layer_root, &rootfs))
+                .map_err(|err| format!("layer '{}': {err}", layer.digest))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|err| Status::internal(format!("bootstrap layer extraction panicked: {err}")))?
+        .map_err(|err| {
+            Status::failed_precondition(format!(
+                "failed to extract vm bootstrap image '{image_ref}': {err}"
+            ))
+        })?;
 
         remove_registry_layer_staging(staging_dir).await?;
 
@@ -5893,7 +6382,8 @@ impl VmDriver {
 struct DownloadedRegistryLayer {
     index: usize,
     digest: String,
-    layer_root: PathBuf,
+    blob_path: PathBuf,
+    media_type: String,
 }
 
 async fn download_registry_layer_blob(
@@ -5908,9 +6398,6 @@ async fn download_registry_layer_blob(
     let blob_path = staging_dir
         .join("layers")
         .join(format!("{index:02}-{digest_component}.blob"));
-    let layer_root = staging_dir
-        .join("layers")
-        .join(format!("{index:02}-{digest_component}.root"));
 
     let mut file = pull_registry_blob_file(
         "download image layer",
@@ -5947,56 +6434,27 @@ async fn download_registry_layer_blob(
         ))
     })?;
 
-    let blob_path_for_unpack = blob_path.clone();
-    let layer_root_for_unpack = layer_root.clone();
-    let media_type = layer.media_type.clone();
-    tokio::task::spawn_blocking(move || {
-        extract_layer_blob_to_dir(&blob_path_for_unpack, &media_type, &layer_root_for_unpack)
-    })
-    .await
-    .map_err(|err| Status::internal(format!("layer extraction panicked: {err}")))?
-    .map_err(|err| {
-        Status::failed_precondition(format!(
-            "failed to extract layer '{}' for vm sandbox image '{image_ref}': {err}",
-            layer.digest
-        ))
-    })?;
-
     Ok(DownloadedRegistryLayer {
         index,
         digest: layer.digest,
-        layer_root,
-    })
-}
-
-async fn apply_registry_layer_blob(
-    image_ref: &str,
-    rootfs: &Path,
-    layer: &DownloadedRegistryLayer,
-) -> Result<(), Status> {
-    let layer_root_for_unpack = layer.layer_root.clone();
-    let rootfs_for_unpack = rootfs.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        apply_layer_dir_to_rootfs(&layer_root_for_unpack, &rootfs_for_unpack)
-    })
-    .await
-    .map_err(|err| Status::internal(format!("layer application panicked: {err}")))?
-    .map_err(|err| {
-        Status::failed_precondition(format!(
-            "failed to apply layer '{}' for vm sandbox image '{image_ref}': {err}",
-            layer.digest
-        ))
+        blob_path,
+        media_type: layer.media_type,
     })
 }
 
 async fn remove_registry_layer_staging(staging_dir: &Path) -> Result<(), Status> {
     let layers_dir = staging_dir.join("layers");
-    tokio::fs::remove_dir_all(&layers_dir).await.map_err(|err| {
+    remove_bootstrap_staging(&layers_dir).await.map_err(|err| {
         Status::internal(format!(
             "remove registry layer staging dir '{}' failed: {err}",
             layers_dir.display()
         ))
     })
+}
+
+async fn remove_bootstrap_staging(dir: &Path) -> std::io::Result<()> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || preparation::remove_staging_tree(&dir)).await?
 }
 
 async fn download_registry_descriptor_blob_file(
@@ -6199,30 +6657,24 @@ fn extract_layer_blob_to_dir(
     blob_path: &Path,
     media_type: &str,
     dest: &Path,
+    budget: &mut BootstrapExtractionBudget,
 ) -> Result<(), String> {
     if dest.exists() {
-        fs::remove_dir_all(dest).map_err(|err| format!("remove {}: {err}", dest.display()))?;
+        preparation::remove_staging_tree(dest)
+            .map_err(|err| format!("remove {}: {err}", dest.display()))?;
     }
-    fs::create_dir_all(dest).map_err(|err| format!("create {}: {err}", dest.display()))?;
-
     let file =
         fs::File::open(blob_path).map_err(|err| format!("open {}: {err}", blob_path.display()))?;
     match layer_compression_from_media_type(media_type)? {
-        LayerCompression::None => extract_tar_reader_to_dir(file, dest),
-        LayerCompression::Gzip => extract_tar_reader_to_dir(GzDecoder::new(file), dest),
+        LayerCompression::None => budget.unpack_tar(file, dest),
+        LayerCompression::Gzip => budget.unpack_tar(MultiGzDecoder::new(file), dest),
         LayerCompression::Zstd => {
             let decoder = zstd::stream::read::Decoder::new(file)
                 .map_err(|err| format!("decompress {}: {err}", blob_path.display()))?;
-            extract_tar_reader_to_dir(decoder, dest)
+            budget.unpack_tar(decoder, dest)
         }
     }
-}
-
-fn extract_tar_reader_to_dir(reader: impl Read, dest: &Path) -> Result<(), String> {
-    let mut archive = tar::Archive::new(reader);
-    archive
-        .unpack(dest)
-        .map_err(|err| format!("extract layer into {}: {err}", dest.display()))
+    .map_err(|err| format!("extract layer into {}: {err}", dest.display()))
 }
 
 // `media_type` is an OCI media type string (e.g. `application/vnd.oci.image.layer.v1.tar+gzip`),
@@ -7632,6 +8084,20 @@ fn isolate_host_control_environment(command: &mut Command) {
     command.env_clear();
 }
 
+/// Environment that lets the supervisor export spans, joining the current
+/// trace, OCSF events, and relayed workload traces, identifying the gateway
+/// that launched it.
+fn supervisor_otlp_environment(config: &VmDriverConfig) -> Vec<(&'static str, String)> {
+    let mut environment = config.supervisor_otlp.environment();
+    if config.supervisor_otlp.traces.is_some() {
+        environment.extend(openshell_otel::current_trace_context_environment());
+    }
+    if let Some(name) = &config.supervisor_gateway_name {
+        environment.push((openshell_core::sandbox_env::GATEWAY_NAME, name.clone()));
+    }
+    environment
+}
+
 #[tracing::instrument(
     name = "vm.launch",
     skip(command),
@@ -7863,8 +8329,9 @@ mod tests {
         GpuResourceRequirements, ResourceRequirements,
     };
     use prost_types::{Struct, Value, value::Kind};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tonic::Code;
@@ -7983,6 +8450,283 @@ mod tests {
         let error = serde_json::from_value::<VmDriverConfig>(serialized)
             .expect_err("legacy openshell_endpoint must be rejected as unknown");
         assert!(error.to_string().contains("openshell_endpoint"));
+    }
+
+    fn normalized_test_network_ca_bundle(certificate_count: usize) -> Vec<u8> {
+        let mut pem = String::new();
+        for _ in 0..certificate_count {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let key = KeyPair::generate().unwrap();
+            pem.push_str(&params.self_signed(&key).unwrap().pem());
+        }
+        pem.into_bytes()
+    }
+
+    fn write_gateway_network_ca_artifact(path: &Path, pem: &[u8]) {
+        let _ = fs::remove_file(path);
+        fs::write(path, pem).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    fn network_ca_config(path: PathBuf, pem: &[u8], certificate_count: usize) -> VmDriverConfig {
+        VmDriverConfig {
+            grpc_endpoint: "http://127.0.0.1:8080".to_string(),
+            additional_ca_bundle: Some(path),
+            additional_ca_digest: Some(format!("sha256:{:x}", Sha256::digest(pem))),
+            additional_ca_certificate_count: Some(certificate_count),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn additional_ca_launch_options_are_all_or_none_and_snapshot_is_driver_owned() {
+        let path = PathBuf::from("/gateway/artifact/additional-ca.crt");
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for config in [
+            VmDriverConfig {
+                additional_ca_bundle: Some(path.clone()),
+                ..Default::default()
+            },
+            VmDriverConfig {
+                additional_ca_digest: Some(digest.clone()),
+                ..Default::default()
+            },
+            VmDriverConfig {
+                additional_ca_certificate_count: Some(1),
+                ..Default::default()
+            },
+            VmDriverConfig {
+                additional_ca_bundle: Some(path.clone()),
+                additional_ca_digest: Some(digest.clone()),
+                ..Default::default()
+            },
+            VmDriverConfig {
+                additional_ca_bundle: Some(path),
+                additional_ca_certificate_count: Some(1),
+                ..Default::default()
+            },
+            VmDriverConfig {
+                additional_ca_digest: Some(digest),
+                additional_ca_certificate_count: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let mut config = config;
+            let error = initialize_additional_ca_snapshot(&mut config)
+                .expect_err("partial private launch metadata must be rejected");
+            assert!(error.contains("must be supplied together"), "{error}");
+        }
+
+        let mut no_trust = VmDriverConfig::default();
+        initialize_additional_ca_snapshot(&mut no_trust)
+            .expect("all absent is the explicit no-trust state");
+        assert!(no_trust.additional_ca_snapshot.is_none());
+
+        let supplied_snapshot = VmNetworkSupervisorTrustSnapshot {
+            bundle: NetworkSupervisorTrustBundle::new(
+                b"-----BEGIN CERTIFICATE-----\nprivate-fixture-bytes\n-----END CERTIFICATE-----\n"
+                    .to_vec(),
+                1,
+                format!("sha256:{}", "b".repeat(64)),
+                PathBuf::from("/untrusted/caller-snapshot"),
+            ),
+        };
+        let mut caller_snapshot = VmDriverConfig {
+            additional_ca_snapshot: Some(supplied_snapshot.clone()),
+            ..Default::default()
+        };
+        let error = initialize_additional_ca_snapshot(&mut caller_snapshot)
+            .expect_err("callers must not preload driver-owned snapshot bytes");
+        assert!(error.contains("driver-owned"), "{error}");
+
+        let result = VmDriver::new(VmDriverConfig {
+            grpc_endpoint: "http://127.0.0.1:8080".to_string(),
+            bootstrap_image: "bootstrap:latest".to_string(),
+            additional_ca_snapshot: Some(supplied_snapshot),
+            ..Default::default()
+        });
+        let error = futures::executor::block_on(result)
+            .err()
+            .expect("driver initialization must reject caller-provided snapshot state");
+        assert!(error.contains("driver-owned"), "{error}");
+    }
+
+    #[test]
+    fn additional_ca_snapshot_verifies_normalized_digest_and_certificate_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let artifact = directory.path().join("gateway-additional-ca.crt");
+        let pem = normalized_test_network_ca_bundle(1);
+        write_gateway_network_ca_artifact(&artifact, &pem);
+
+        let mut accepted = network_ca_config(artifact.clone(), &pem, 1);
+        initialize_additional_ca_snapshot(&mut accepted)
+            .expect("gateway-normalized artifact should produce a snapshot");
+        let snapshot = accepted.additional_ca_snapshot.as_ref().expect("snapshot");
+        assert_eq!(snapshot.normalized_pem(), pem);
+        assert_eq!(snapshot.certificate_count(), 1);
+        assert!(accepted.additional_ca_bundle.is_none());
+        assert!(accepted.additional_ca_digest.is_none());
+        assert!(accepted.additional_ca_certificate_count.is_none());
+
+        let mut non_normalized_digest = network_ca_config(artifact.clone(), &pem, 1);
+        non_normalized_digest.additional_ca_digest = Some(format!("sha256:{}", "A".repeat(64)));
+        let error = initialize_additional_ca_snapshot(&mut non_normalized_digest)
+            .expect_err("digest must use normalized lowercase hexadecimal");
+        assert!(error.contains("normalized lowercase"), "{error}");
+
+        let tampered = b"private replacement CA bytes must not be disclosed\n";
+        fs::remove_file(&artifact).unwrap();
+        fs::write(&artifact, tampered).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut tampered_config = network_ca_config(artifact.clone(), &pem, 1);
+        let error = initialize_additional_ca_snapshot(&mut tampered_config)
+            .expect_err("a changed gateway artifact must fail closed");
+        assert!(error.contains("does not match expected digest"), "{error}");
+        assert!(!error.contains("private replacement"), "{error}");
+
+        write_gateway_network_ca_artifact(&artifact, &pem);
+        let mut wrong_count = network_ca_config(artifact, &pem, 2);
+        let error = initialize_additional_ca_snapshot(&mut wrong_count)
+            .expect_err("wrong certificate count must fail closed");
+        assert!(error.contains("certificate count 1, expected 2"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn additional_ca_snapshot_read_is_bounded_and_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let too_large = directory.path().join("too-large.crt");
+        let bytes = vec![b'x'; MAX_NETWORK_SUPERVISOR_TRUST_BUNDLE_BYTES + 1];
+        write_gateway_network_ca_artifact(&too_large, &bytes);
+        let mut oversized = network_ca_config(too_large, &bytes, 1);
+        let error = initialize_additional_ca_snapshot(&mut oversized)
+            .expect_err("oversized gateway artifact must be rejected before reading it");
+        assert!(error.contains("exceeds the"), "{error}");
+
+        let target = directory.path().join("target.crt");
+        let target_pem = normalized_test_network_ca_bundle(1);
+        write_gateway_network_ca_artifact(&target, &target_pem);
+        let link = directory.path().join("symlink.crt");
+        symlink(&target, &link).unwrap();
+        let mut symlinked = network_ca_config(link, &target_pem, 1);
+        let error = initialize_additional_ca_snapshot(&mut symlinked)
+            .expect_err("gateway artifact symlink must not be followed");
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn additional_ca_staging_uses_immutable_snapshot_and_host_supervisor_argv() {
+        let directory = tempfile::tempdir().unwrap();
+        let artifact = directory.path().join("gateway-additional-ca.crt");
+        let pem = normalized_test_network_ca_bundle(1);
+        write_gateway_network_ca_artifact(&artifact, &pem);
+        let mut config = network_ca_config(artifact.clone(), &pem, 1);
+        initialize_additional_ca_snapshot(&mut config).unwrap();
+        let snapshot = config.additional_ca_snapshot.as_ref().unwrap();
+
+        // Change the original path after initialization. Staging must copy the
+        // retained Arc-backed bytes rather than reread this mutable source.
+        fs::remove_file(&artifact).unwrap();
+        fs::write(
+            &artifact,
+            b"private source replacement must not reach a launch\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let state_dir = directory.path().join("sandbox-state");
+        fs::create_dir(&state_dir).unwrap();
+        let staged = stage_additional_ca_snapshot(&state_dir, Some(snapshot))
+            .expect("stage captured bytes")
+            .expect("configured snapshot stages a host file");
+        assert_eq!(fs::read(&staged).unwrap(), pem);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            !state_dir.join("overlay.ext4").exists(),
+            "destination trust must never be written to a guest overlay"
+        );
+
+        let args = additional_ca_supervisor_args(Some(snapshot), Some(&staged)).unwrap();
+        assert_eq!(
+            args,
+            ["--additional-ca-bundle", staged.to_string_lossy().as_ref(),]
+        );
+        let diagnostic = format!("{config:?} {snapshot:?} {args:?}");
+        assert!(
+            !diagnostic.contains("private source replacement"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("BEGIN CERTIFICATE"),
+            "PEM bytes must not appear in diagnostics or argv: {diagnostic}"
+        );
+
+        let guest_env = build_guest_environment(
+            &Sandbox {
+                id: "network-ca-sandbox".to_string(),
+                ..Default::default()
+            },
+            &config,
+        );
+        assert!(
+            !guest_env
+                .iter()
+                .any(|entry| entry.contains("additional-ca")
+                    || entry.contains("BEGIN CERTIFICATE")),
+            "destination trust must not enter guest launch environment: {guest_env:?}"
+        );
+    }
+
+    #[test]
+    fn additional_ca_staging_clears_stale_host_material_for_no_trust() {
+        let directory = tempfile::tempdir().unwrap();
+        let artifact = directory.path().join("gateway-additional-ca.crt");
+        let pem = normalized_test_network_ca_bundle(1);
+        write_gateway_network_ca_artifact(&artifact, &pem);
+        let mut config = network_ca_config(artifact, &pem, 1);
+        initialize_additional_ca_snapshot(&mut config).unwrap();
+        let snapshot = config.additional_ca_snapshot.as_ref().unwrap();
+        let state_dir = directory.path().join("sandbox-state");
+        fs::create_dir(&state_dir).unwrap();
+
+        let staged = stage_additional_ca_snapshot(&state_dir, Some(snapshot))
+            .unwrap()
+            .unwrap();
+        assert!(staged.is_file());
+        let stale_temporary = state_dir.join(format!(
+            "{HOST_ADDITIONAL_CA_TEMP_PREFIX}stale{HOST_ADDITIONAL_CA_TEMP_SUFFIX}"
+        ));
+        fs::write(&stale_temporary, b"stale trust bytes").unwrap();
+
+        assert_eq!(
+            stage_additional_ca_snapshot(&state_dir, None).unwrap(),
+            None
+        );
+        assert!(!staged.exists());
+        assert!(!stale_temporary.exists());
+        assert!(
+            additional_ca_supervisor_args(None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A subsequent configured generation recreates only the host file;
+        // no guest-overlay state participates in either transition.
+        let recreated = stage_additional_ca_snapshot(&state_dir, Some(snapshot))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(recreated).unwrap(), pem);
+        assert!(!state_dir.join("overlay.ext4").exists());
     }
 
     struct TestTracing {
@@ -9964,6 +10708,20 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_state_dirs_stay_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = unique_temp_dir();
+        let dir = base.join("sandboxes").join("sandbox-123");
+        create_private_dir_all(&dir).await.unwrap();
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[tokio::test]
     async fn sandbox_request_metadata_round_trips_for_start() {
         let base = unique_temp_dir();
@@ -10508,7 +11266,13 @@ mod tests {
                 sandbox_token: SecretJwt::parse(format!("sandbox-{label}")).expect("sandbox token"),
                 sandbox_expires_at: 1,
                 ssh_host_private_key: None,
+                traces_otlp_headers: None,
                 ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
             },
             gateway_id: "gateway-a".to_string(),
             verification_keys: vec![SessionVerificationKey {
@@ -11329,6 +12093,11 @@ mod tests {
         assert!(err.contains("unknown/unknown"));
     }
 
+    fn apply_layer_dir_to_rootfs(layer: &Path, rootfs: &Path) -> Result<(), String> {
+        BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES)
+            .apply_layer(layer, rootfs)
+    }
+
     #[test]
     fn apply_layer_dir_to_rootfs_honors_whiteouts() {
         let base = unique_temp_dir();
@@ -11538,10 +12307,14 @@ mod tests {
         let mut lower_tar = tar::Builder::new(Vec::new());
         append_test_tar_symlink(&mut lower_tar, "escape", &outside);
         let lower_tar = lower_tar.into_inner().expect("finish lower tar");
-        extract_tar_reader_to_dir(std::io::Cursor::new(lower_tar), &lower).unwrap();
+        BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES)
+            .unpack_tar(std::io::Cursor::new(lower_tar), &lower)
+            .unwrap();
 
         let upper_tar = tar_bytes_with_file("escape/payload", b"escaped");
-        extract_tar_reader_to_dir(std::io::Cursor::new(upper_tar), &upper).unwrap();
+        BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES)
+            .unpack_tar(std::io::Cursor::new(upper_tar), &upper)
+            .unwrap();
 
         apply_layer_dir_to_rootfs(&lower, &rootfs).unwrap();
         let error = apply_layer_dir_to_rootfs(&upper, &rootfs)
@@ -11573,12 +12346,16 @@ mod tests {
         append_test_tar_file(&mut lower_tar, "usr/bin/bash", b"bash");
         append_test_tar_symlink(&mut lower_tar, "bin", Path::new("usr/bin"));
         let lower_tar = lower_tar.into_inner().expect("finish lower tar");
-        extract_tar_reader_to_dir(std::io::Cursor::new(lower_tar), &lower).unwrap();
+        BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES)
+            .unpack_tar(std::io::Cursor::new(lower_tar), &lower)
+            .unwrap();
 
         // The tar contains no explicit `bin/` entry. Extraction necessarily
         // materializes it as an implicit parent for `bin/tool`.
         let upper_tar = tar_bytes_with_file("bin/tool", b"tool");
-        extract_tar_reader_to_dir(std::io::Cursor::new(upper_tar), &upper).unwrap();
+        BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES)
+            .unpack_tar(std::io::Cursor::new(upper_tar), &upper)
+            .unwrap();
 
         apply_layer_dir_to_rootfs(&lower, &rootfs).unwrap();
         apply_layer_dir_to_rootfs(&upper, &rootfs).unwrap();
@@ -11596,6 +12373,206 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn bootstrap_extraction_bounds_decoded_tar_through_eof_for_each_compression() {
+        let mut tar = tar_bytes_with_file("tool", b"contents");
+        tar.resize(8192, 0);
+        let tail = b"after the tar end marker";
+        let decoded_bytes = (tar.len() + tail.len()) as u64;
+        let gzip = [gzip_bytes(&tar), gzip_bytes(tail)].concat();
+        let zstd = [
+            zstd::encode_all(&tar[..], 0).unwrap(),
+            zstd::encode_all(&tail[..], 0).unwrap(),
+        ]
+        .concat();
+        for (media, bytes) in [
+            (
+                "application/vnd.oci.image.layer.v1.tar",
+                [&tar[..], tail].concat(),
+            ),
+            ("application/vnd.oci.image.layer.v1.tar+gzip", gzip),
+            ("application/vnd.oci.image.layer.v1.tar+zstd", zstd),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let blob = temp.path().join("blob");
+            fs::write(&blob, bytes).unwrap();
+            for limit in [decoded_bytes + 1, decoded_bytes, decoded_bytes - 1] {
+                let dest = temp.path().join(limit.to_string());
+                let result = extract_layer_blob_to_dir(
+                    &blob,
+                    media,
+                    &dest,
+                    &mut BootstrapExtractionBudget::new(limit),
+                );
+                if limit < decoded_bytes {
+                    assert!(result.unwrap_err().contains("decoded layer tars"));
+                } else {
+                    result.unwrap();
+                    assert_eq!(fs::read(dest.join("tool")).unwrap(), b"contents");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_extraction_counts_decoded_tar_across_layers() {
+        let mut tar = tar_bytes_with_file("tool", b"small");
+        tar.resize(8192, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let mut budget = BootstrapExtractionBudget::new(2 * tar.len() as u64 - 1);
+        budget
+            .unpack_tar(tar.as_slice(), &temp.path().join("lower"))
+            .unwrap();
+        let error = budget
+            .unpack_tar(tar.as_slice(), &temp.path().join("upper"))
+            .unwrap_err();
+        assert!(error.to_string().contains("decoded layer tars"), "{error}");
+    }
+
+    #[test]
+    fn bootstrap_extraction_global_pax_header_only_spends_decoded_bytes() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        let comment = b"13 comment=x\n";
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_mode(0o644);
+        header.set_size(comment.len() as u64);
+        builder
+            .append_data(&mut header, "pax", &comment[..])
+            .unwrap();
+        append_test_tar_file(&mut builder, "payload", &[1; 8192]);
+        let tar = builder.into_inner().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("layer");
+        let root = temp.path().join("root");
+        let mut budget = BootstrapExtractionBudget::new(2 * 8192);
+        budget.unpack_tar(&tar[..], &stage).unwrap();
+        budget.apply_layer(&stage, &root).unwrap();
+        assert_eq!(fs::read(root.join("payload")).unwrap(), [1; 8192]);
+        assert!(!root.join("pax").exists());
+    }
+
+    #[test]
+    fn bootstrap_extraction_bounds_path_entries_before_creating_parents() {
+        let tar = tar_bytes_with_file("a/b/c/empty", b"");
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("layer");
+        let root = temp.path().join("root");
+        let mut too_small = BootstrapExtractionBudget::new(4 * 4096 - 1);
+        let err = too_small.unpack_tar(&tar[..], &stage).unwrap_err();
+        assert!(err.to_string().contains("filesystem output"), "{err}");
+        assert!(!stage.join("a").exists());
+
+        let mut budget = BootstrapExtractionBudget::new(8 * 4096);
+        budget.unpack_tar(&tar[..], &stage).unwrap();
+        budget.apply_layer(&stage, &root).unwrap();
+        assert!(root.join("a/b/c/empty").is_file());
+    }
+
+    #[test]
+    fn bootstrap_extraction_checks_sparse_logical_size_before_creating_file() {
+        for logical_size in [1024 * 1024, u64::MAX] {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::GNUSparse);
+            header.set_size(1);
+            header.set_mode(0o644);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.set_real_size(logical_size);
+            gnu.sparse[0].set_offset(logical_size - 1);
+            gnu.sparse[0].set_length(1);
+            builder
+                .append_data(&mut header, "sparse", &b"x"[..])
+                .unwrap();
+            let tar = builder.into_inner().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let dest = temp.path();
+            let error = BootstrapExtractionBudget::new(1024 * 1024 - 1)
+                .unpack_tar(&tar[..], dest)
+                .unwrap_err();
+            assert!(error.to_string().contains("filesystem output"), "{error}");
+            assert!(!dest.join("sparse").exists());
+            if logical_size == 1024 * 1024 {
+                BootstrapExtractionBudget::new(logical_size)
+                    .unpack_tar(&tar[..], dest)
+                    .unwrap();
+                assert_eq!(
+                    fs::metadata(dest.join("sparse")).unwrap().len(),
+                    logical_size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_extraction_checks_pax_size_before_creating_file() {
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("size", &b"8192"[..])])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "file", &[7; 8192][..])
+            .unwrap();
+        let tar = builder.into_inner().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let error = BootstrapExtractionBudget::new(8191)
+            .unpack_tar(tar.as_slice(), temp.path())
+            .unwrap_err();
+        assert!(error.to_string().contains("filesystem output"), "{error}");
+        assert!(!temp.path().join("file").exists());
+    }
+
+    #[test]
+    fn bootstrap_extraction_reserves_each_hard_link_copy_before_replacement() {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_test_tar_file(&mut builder, "a", &[3; 4096]);
+        for name in ["b", "c"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            builder.append_link(&mut header, name, "a").unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("layer");
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("c"), b"old").unwrap();
+        // Three staged entries and three merged copies each consume one block.
+        let mut budget = BootstrapExtractionBudget::new(6 * 4096 - 1);
+        budget.unpack_tar(&tar[..], &staged).unwrap();
+        let error = budget.apply_layer(&staged, &root).unwrap_err();
+        assert!(error.contains("filesystem output"), "{error}");
+        assert_eq!(fs::read(root.join("b")).unwrap(), [3; 4096]);
+        assert_eq!(fs::read(root.join("c")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn extracts_zstd_compressed_oci_layer() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = tar_bytes_with_file("bin/tool", b"tool contents");
+        let compressed = zstd::encode_all(archive.as_slice(), 0).unwrap();
+        let blob = temp.path().join("layer.tar.zst");
+        let extracted = temp.path().join("extracted");
+        fs::write(&blob, compressed).unwrap();
+
+        extract_layer_blob_to_dir(
+            &blob,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            &extracted,
+            &mut BootstrapExtractionBudget::new(DEFAULT_BOOTSTRAP_EXTRACTION_MAX_BYTES),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(extracted.join("bin/tool")).unwrap(),
+            b"tool contents"
+        );
     }
 
     #[test]
@@ -11932,6 +12909,75 @@ mod tests {
         assert_eq!(
             absolute_state_dir(&absolute).expect("preserve absolute state dir"),
             absolute
+        );
+    }
+
+    #[test]
+    fn supervisor_otlp_environment_carries_only_configured_signals() {
+        use openshell_core::sandbox_env::{
+            GATEWAY_NAME, OTLP_AGENT_ENDPOINT, OTLP_AGENT_PROTOCOL, OTLP_ENDPOINT,
+            OTLP_OCSF_ENDPOINT, OTLP_OCSF_PROTOCOL, OTLP_PROTOCOL, OtlpExport, OtlpProtocol,
+        };
+        let export = |endpoint: &str, protocol| {
+            Some(OtlpExport {
+                endpoint: endpoint.to_string(),
+                protocol,
+            })
+        };
+
+        let mut config = VmDriverConfig::default();
+        assert!(supervisor_otlp_environment(&config).is_empty());
+
+        config.supervisor_otlp.traces = export("http://127.0.0.1:4317", OtlpProtocol::Grpc);
+        let environment = supervisor_otlp_environment(&config);
+        assert_eq!(
+            environment[0],
+            (OTLP_ENDPOINT, "http://127.0.0.1:4317".to_string())
+        );
+        assert!(environment.iter().all(|(name, _)| *name != OTLP_PROTOCOL));
+
+        config.supervisor_otlp.traces = export("http://127.0.0.1:4318", OtlpProtocol::HttpProtobuf);
+        assert_eq!(
+            supervisor_otlp_environment(&config)[1],
+            (OTLP_PROTOCOL, "http/protobuf".to_string())
+        );
+
+        config.supervisor_otlp.traces = None;
+        config.supervisor_otlp.ocsf = export("http://siem:4317", OtlpProtocol::Grpc);
+        assert_eq!(
+            supervisor_otlp_environment(&config),
+            [(OTLP_OCSF_ENDPOINT, "http://siem:4317".to_string()),]
+        );
+
+        config.supervisor_otlp.ocsf = export("http://siem:4318", OtlpProtocol::HttpProtobuf);
+        assert_eq!(
+            supervisor_otlp_environment(&config),
+            [
+                (OTLP_OCSF_ENDPOINT, "http://siem:4318".to_string()),
+                (OTLP_OCSF_PROTOCOL, "http/protobuf".to_string()),
+            ]
+        );
+
+        config.supervisor_otlp.ocsf = None;
+        config.supervisor_otlp.agent = export("http://agents:4317", OtlpProtocol::Grpc);
+        assert_eq!(
+            supervisor_otlp_environment(&config),
+            [(OTLP_AGENT_ENDPOINT, "http://agents:4317".to_string())]
+        );
+
+        config.supervisor_otlp.agent = export("http://agents:4318", OtlpProtocol::HttpProtobuf);
+        assert_eq!(
+            supervisor_otlp_environment(&config),
+            [
+                (OTLP_AGENT_ENDPOINT, "http://agents:4318".to_string()),
+                (OTLP_AGENT_PROTOCOL, "http/protobuf".to_string()),
+            ]
+        );
+
+        config.supervisor_gateway_name = Some("prod-west".to_string());
+        assert_eq!(
+            supervisor_otlp_environment(&config).last(),
+            Some(&(GATEWAY_NAME, "prod-west".to_string()))
         );
     }
 
@@ -12575,13 +13621,17 @@ while :; do sleep 0.05; done"#,
     const TEST_STAGING_LIMIT: u64 = 10 * 1024 * 1024;
 
     /// Build an uncompressed tar holding a single file.
-    fn tar_bytes_with_file(name: &str, contents: &[u8]) -> Vec<u8> {
+    pub(super) fn tar_bytes_with_file(name: &str, contents: &[u8]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         append_test_tar_file(&mut builder, name, contents);
         builder.into_inner().expect("finish tar")
     }
 
-    fn append_test_tar_file(builder: &mut tar::Builder<Vec<u8>>, name: &str, contents: &[u8]) {
+    pub(super) fn append_test_tar_file(
+        builder: &mut tar::Builder<Vec<u8>>,
+        name: &str,
+        contents: &[u8],
+    ) {
         let mut header = tar::Header::new_gnu();
         header.set_size(u64::try_from(contents.len()).expect("tar entry size fits u64"));
         header.set_mode(0o644);
@@ -12603,7 +13653,7 @@ while :; do sleep 0.05; done"#,
             .expect("append symlink entry");
     }
 
-    fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(bytes).expect("gzip payload");
         encoder.finish().expect("finish gzip")
@@ -13065,6 +14115,33 @@ while :; do sleep 0.05; done"#,
                 && rendered.contains("proxy_auth_file_configured: true"),
             "presence of each must still be visible for debugging: {rendered}"
         );
+    }
+
+    #[test]
+    fn ipv6_egress_settings_parse_validate_and_render_supervisor_args() {
+        let mut value = serde_json::to_value(proxy_config(None, None, None)).unwrap();
+        value["policy_dns_ipv6_egress"] = "enabled".into();
+        value["nat64_prefixes"] = serde_json::json!(["2001:db8:64::/96"]);
+        let config: VmDriverConfig =
+            serde_json::from_value(value).expect("VM driver config parses flattened keys");
+        config.validate_runtime_security_config().unwrap();
+        assert_eq!(
+            config.ipv6_egress.supervisor_args(),
+            [
+                "--policy-dns-ipv6-egress",
+                "enabled",
+                "--nat64-prefix",
+                "2001:db8:64::/96"
+            ]
+        );
+        let invalid = VmDriverConfig {
+            ipv6_egress: openshell_core::SupervisorIpv6EgressConfig {
+                nat64_prefixes: vec!["2001:db8::/33".to_string()],
+                ..Default::default()
+            },
+            ..proxy_config(None, None, None)
+        };
+        assert!(invalid.validate_runtime_security_config().is_err());
     }
 
     #[test]

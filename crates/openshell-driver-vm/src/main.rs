@@ -2,23 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::Parser;
-use futures::Stream;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
+use openshell_core::sandbox_env::SupervisorOtlpArgs;
 #[cfg(target_os = "macos")]
 use openshell_driver_vm::{VM_RUNTIME_DIR_ENV, configured_runtime_dir};
 use openshell_driver_vm::{
     VmBackend, VmDriver, VmDriverConfig, VmLaunchConfig, VmMount, VsockPortMap, procguard, run_vm,
 };
-use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use tokio::net::UnixListener;
 use tracing::info;
+
+mod listener;
+mod serve;
+use listener::{
+    AuthenticatedUnixIncoming, prepare_compute_driver_socket, restrict_socket_permissions,
+    shutdown_signal,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "openshell-driver-vm")]
@@ -97,20 +100,8 @@ struct Args {
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
 
-    #[arg(long, env = "OPENSHELL_OTLP_ENDPOINT")]
-    otlp_endpoint: Option<String>,
-
-    /// OTLP/gRPC collector endpoint for supervisor OCSF event export.
-    #[arg(long, env = "OPENSHELL_OTLP_OCSF_ENDPOINT")]
-    otlp_ocsf_endpoint: Option<String>,
-
-    /// OCSF schema version that supervisors downgrade exported events to.
-    #[arg(
-        long,
-        env = "OPENSHELL_OTLP_OCSF_SCHEMA_VERSION",
-        requires = "otlp_ocsf_endpoint"
-    )]
-    otlp_ocsf_schema_version: Option<String>,
+    #[command(flatten)]
+    otlp: SupervisorOtlpArgs,
 
     #[arg(long, env = "OPENSHELL_GATEWAY_NAME")]
     gateway_name: Option<String>,
@@ -123,6 +114,9 @@ struct Args {
 
     #[arg(long, env = "OPENSHELL_VM_BOOTSTRAP_IMAGE", default_value = "")]
     bootstrap_image: String,
+
+    #[arg(long, env = "OPENSHELL_VM_BOOTSTRAP_EXTRACTION_MAX_BYTES")]
+    bootstrap_extraction_max_bytes: Option<std::num::NonZeroU64>,
 
     #[arg(
         long,
@@ -141,6 +135,22 @@ struct Args {
     /// Deprecated; client private keys are rejected.
     #[arg(long = "guest-tls-key", env = "OPENSHELL_VM_TLS_KEY")]
     guest_tls_key: Option<PathBuf>,
+
+    /// Gateway-owned normalized destination trust artifact. This hidden option
+    /// is supplied only by the in-process gateway VM factory.
+    #[arg(long, hide = true)]
+    additional_ca_bundle: Option<PathBuf>,
+
+    /// Expected SHA-256 generation of the gateway-owned destination trust
+    /// artifact. Supplied with the path so the child can authenticate its
+    /// one-time startup read without receiving CA bytes on argv or in env.
+    #[arg(long, hide = true)]
+    additional_ca_digest: Option<String>,
+
+    /// Expected certificate count in the gateway-normalized destination trust
+    /// artifact.
+    #[arg(long, hide = true)]
+    additional_ca_certificate_count: Option<usize>,
 
     /// Corporate forward proxy for supervisor TLS egress.
     #[arg(long, env = "OPENSHELL_VM_UPSTREAM_PROXY")]
@@ -172,6 +182,19 @@ struct Args {
     /// server certificates re-signed by a TLS-intercepting proxy.
     #[arg(long, env = "OPENSHELL_VM_UPSTREAM_PROXY_CA_BUNDLE")]
     upstream_proxy_ca_bundle: Option<PathBuf>,
+
+    /// AAAA handling for the host supervisors' mediated policy DNS: `auto`,
+    /// `enabled` or `disabled`.
+    #[arg(long, env = "OPENSHELL_VM_POLICY_DNS_IPV6_EGRESS")]
+    policy_dns_ipv6_egress: Option<openshell_core::PolicyDnsIpv6Egress>,
+
+    /// NAT64 prefix (RFC 6052 CIDR) of the host network. Repeatable.
+    #[arg(
+        long = "nat64-prefix",
+        env = "OPENSHELL_VM_NAT64_PREFIXES",
+        value_delimiter = ','
+    )]
+    nat64_prefixes: Vec<String>,
 
     /// Guest-reachable SPIFFE Workload API endpoint (`tcp:IP:port`).
     #[arg(
@@ -272,6 +295,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(code) = serve::dispatch().await {
+        std::process::exit(code);
+    }
     let args = Args::parse();
     if let Some(request) = args.internal_prepare_image {
         openshell_driver_vm::driver::run_image_preparation_worker(&request)
@@ -291,12 +317,18 @@ async fn main() -> Result<()> {
     let _tracing = openshell_otel::install_driver_tracing(
         openshell_driver_vm::otel_tracing::TRACING,
         openshell_otel::DriverTracingConfig {
-            endpoint: args.otlp_endpoint.as_deref(),
+            endpoint: args.otlp.endpoint.as_deref(),
+            protocol: args.otlp.protocol.into(),
+            ca_file: args.otlp.ca_file.as_deref(),
+            cert_file: args.otlp.cert_file.as_deref(),
+            key_file: args.otlp.key_file.as_deref(),
             gateway_name: args.gateway_name.as_deref(),
             service_version: VERSION,
             log_level: &args.log_level,
+            ansi: openshell_core::color::stdout_ansi(),
         },
     );
+    args.otlp.warn_deprecated();
 
     let listen_mode = compute_driver_listen_mode(&args).map_err(|err| miette::miette!("{err}"))?;
 
@@ -312,24 +344,20 @@ async fn main() -> Result<()> {
         );
     }
 
+    let supervisor_otlp = args.otlp.supervisor_otlp();
     let driver = VmDriver::new(VmDriverConfig {
         allow_driver_config: args.admission_config_json.allow_driver_config,
         resource_admission: args.admission_config_json.resource_admission.clone(),
         grpc_endpoint: args
             .grpc_endpoint
             .ok_or_else(|| miette::miette!("OPENSHELL_GRPC_ENDPOINT is required"))?,
-        supervisor_otlp_endpoint: args.otlp_endpoint.clone(),
+        supervisor_otlp,
         supervisor_gateway_name: args.gateway_name.clone(),
-        supervisor_ocsf_export: args.otlp_ocsf_endpoint.clone().map(|endpoint| {
-            openshell_core::sandbox_env::OcsfOtlpExport {
-                endpoint,
-                schema_version: args.otlp_ocsf_schema_version.clone(),
-            }
-        }),
         state_dir: args.state_dir.clone(),
         launcher_bin: None,
         default_image: args.default_image.clone(),
         bootstrap_image: args.bootstrap_image.clone(),
+        bootstrap_extraction_max_bytes: args.bootstrap_extraction_max_bytes,
         log_level: args.log_level.clone(),
         krun_log_level: args.krun_log_level,
         vcpus: args.vcpus,
@@ -338,6 +366,10 @@ async fn main() -> Result<()> {
         guest_tls_ca: args.guest_tls_ca.clone(),
         guest_tls_cert: args.guest_tls_cert.clone(),
         guest_tls_key: args.guest_tls_key.clone(),
+        additional_ca_bundle: args.additional_ca_bundle.clone(),
+        additional_ca_digest: args.additional_ca_digest.clone(),
+        additional_ca_certificate_count: args.additional_ca_certificate_count,
+        additional_ca_snapshot: None,
         upstream_proxy: openshell_core::UpstreamProxyConfig {
             https_proxy: args.upstream_proxy.clone(),
             no_proxy: args.upstream_no_proxy.clone(),
@@ -346,6 +378,10 @@ async fn main() -> Result<()> {
             proxy_connect_by_hostname: args.upstream_proxy_connect_by_hostname.then_some(true),
         },
         proxy_ca_bundle: args.upstream_proxy_ca_bundle.clone(),
+        ipv6_egress: openshell_core::SupervisorIpv6EgressConfig {
+            policy_dns_ipv6_egress: args.policy_dns_ipv6_egress,
+            nat64_prefixes: args.nat64_prefixes.clone(),
+        },
         provider_spiffe_workload_api_tcp_endpoint: args
             .provider_spiffe_workload_api_tcp_endpoint
             .clone(),
@@ -399,20 +435,6 @@ async fn main() -> Result<()> {
     result
 }
 
-async fn shutdown_signal() {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            if let Err(error) = result {
-                tracing::warn!(%error, "failed to listen for Ctrl-C");
-            }
-        }
-        _ = terminate.recv() => {}
-    }
-    info!("Shutdown signal received; stopping vm compute driver");
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComputeDriverListenMode {
     Unix {
@@ -448,178 +470,6 @@ fn compute_driver_listen_mode(args: &Args) -> std::result::Result<ComputeDriverL
     };
 
     Ok(ComputeDriverListenMode::Tcp(bind_address))
-}
-
-fn prepare_compute_driver_socket(socket_path: &Path) -> std::result::Result<(), String> {
-    let Some(parent) = socket_path.parent() else {
-        return Err(format!(
-            "vm compute driver socket path '{}' has no parent directory",
-            socket_path.display()
-        ));
-    };
-    let expected_uid = current_euid();
-    prepare_private_socket_dir(parent, expected_uid)?;
-    remove_stale_socket(socket_path, expected_uid)
-}
-
-fn current_euid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
-fn prepare_private_socket_dir(
-    socket_dir: &Path,
-    expected_uid: u32,
-) -> std::result::Result<(), String> {
-    std::fs::create_dir_all(socket_dir)
-        .map_err(|err| format!("create socket dir {}: {err}", socket_dir.display()))?;
-    let metadata = std::fs::symlink_metadata(socket_dir)
-        .map_err(|err| format!("stat socket dir {}: {err}", socket_dir.display()))?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(format!(
-            "socket dir {} is a symlink; refusing to use it",
-            socket_dir.display()
-        ));
-    }
-    if !file_type.is_dir() {
-        return Err(format!(
-            "socket dir {} is not a directory",
-            socket_dir.display()
-        ));
-    }
-    if metadata.uid() != expected_uid {
-        return Err(format!(
-            "socket dir {} is owned by uid {} but current euid is {}",
-            socket_dir.display(),
-            metadata.uid(),
-            expected_uid
-        ));
-    }
-    std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("chmod socket dir {}: {err}", socket_dir.display()))
-}
-
-fn remove_stale_socket(socket_path: &Path, expected_uid: u32) -> std::result::Result<(), String> {
-    let metadata = match std::fs::symlink_metadata(socket_path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("stat socket {}: {err}", socket_path.display())),
-    };
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(format!(
-            "socket {} is a symlink; refusing to remove it",
-            socket_path.display()
-        ));
-    }
-    if metadata.uid() != expected_uid {
-        return Err(format!(
-            "socket {} is owned by uid {} but current euid is {}",
-            socket_path.display(),
-            metadata.uid(),
-            expected_uid
-        ));
-    }
-    if !file_type.is_socket() {
-        return Err(format!(
-            "socket path {} exists but is not a Unix socket",
-            socket_path.display()
-        ));
-    }
-    std::fs::remove_file(socket_path)
-        .map_err(|err| format!("remove stale socket {}: {err}", socket_path.display()))
-}
-
-fn restrict_socket_permissions(socket_path: &Path) -> std::result::Result<(), String> {
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|err| format!("chmod socket {}: {err}", socket_path.display()))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PeerCredentials {
-    uid: u32,
-    pid: Option<i32>,
-}
-
-fn peer_credentials(stream: &UnixStream) -> std::result::Result<PeerCredentials, String> {
-    let credentials = stream
-        .peer_cred()
-        .map_err(|err| format!("read peer credentials: {err}"))?;
-    Ok(PeerCredentials {
-        uid: credentials.uid(),
-        pid: credentials.pid(),
-    })
-}
-
-fn authorize_peer_credentials(
-    peer: PeerCredentials,
-    driver_uid: u32,
-    gateway_pid: Option<u32>,
-) -> std::result::Result<(), String> {
-    if peer.uid != driver_uid {
-        return Err(format!(
-            "peer uid {} does not match current euid {}",
-            peer.uid, driver_uid
-        ));
-    }
-    let Some(gateway_pid) = gateway_pid else {
-        return Ok(());
-    };
-    let Some(peer_process_id) = peer.pid.and_then(|pid| u32::try_from(pid).ok()) else {
-        return Err(format!(
-            "peer pid is unavailable; expected gateway pid {gateway_pid}"
-        ));
-    };
-    if peer_process_id != gateway_pid {
-        return Err(format!(
-            "peer pid {peer_process_id} does not match expected gateway pid {gateway_pid}"
-        ));
-    }
-    Ok(())
-}
-
-struct AuthenticatedUnixIncoming {
-    listener: UnixListener,
-    expected_uid: u32,
-    expected_peer_pid: Option<u32>,
-}
-
-impl AuthenticatedUnixIncoming {
-    fn new(listener: UnixListener, expected_peer_pid: Option<u32>) -> Self {
-        Self {
-            listener,
-            expected_uid: current_euid(),
-            expected_peer_pid,
-        }
-    }
-}
-
-impl Stream for AuthenticatedUnixIncoming {
-    type Item = io::Result<UnixStream>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match this.listener.poll_accept(cx) {
-                Poll::Ready(Ok((stream, _addr))) => {
-                    let authorized = peer_credentials(&stream).and_then(|peer| {
-                        authorize_peer_credentials(peer, this.expected_uid, this.expected_peer_pid)
-                    });
-                    match authorized {
-                        Ok(()) => return Poll::Ready(Some(Ok(stream))),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "rejected vm compute driver UDS client"
-                            );
-                        }
-                    }
-                }
-                Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(err))),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
 }
 
 fn build_vm_launch_config(args: &Args) -> std::result::Result<VmLaunchConfig, String> {
@@ -773,10 +623,7 @@ fn maybe_reexec_internal_vm_with_runtime_env() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Args, ComputeDriverListenMode, PeerCredentials, authorize_peer_credentials,
-        compute_driver_listen_mode, parse_vm_mount_arg,
-    };
+    use super::{Args, ComputeDriverListenMode, compute_driver_listen_mode, parse_vm_mount_arg};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -817,6 +664,29 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_egress_flags_parse_with_supervisor_names() {
+        let args = Args::parse_from([
+            "openshell-driver-vm",
+            "--policy-dns-ipv6-egress",
+            "enabled",
+            "--nat64-prefix",
+            "64:ff9b:1::/96",
+            "--nat64-prefix",
+            "2001:db8:64::/96",
+        ]);
+        assert_eq!(
+            args.policy_dns_ipv6_egress,
+            Some(openshell_core::PolicyDnsIpv6Egress::Enabled)
+        );
+        assert_eq!(args.nat64_prefixes, ["64:ff9b:1::/96", "2001:db8:64::/96"]);
+        assert!(
+            Args::parse_from(["openshell-driver-vm"])
+                .nat64_prefixes
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn corporate_proxy_settings_default_to_unset() {
         let args = Args::parse_from(["openshell-driver-vm"]);
         assert!(args.upstream_proxy.is_none());
@@ -828,71 +698,42 @@ mod tests {
     }
 
     #[test]
-    fn peer_authorization_accepts_matching_uid_and_pid() {
-        authorize_peer_credentials(
-            PeerCredentials {
-                uid: 1000,
-                pid: Some(42),
-            },
-            1000,
-            Some(42),
-        )
-        .unwrap();
-    }
+    fn internal_network_trust_options_have_no_environment_aliases() {
+        let args = Args::parse_from([
+            "openshell-driver-vm",
+            "--additional-ca-bundle",
+            "/var/lib/openshell/network/additional-ca.crt",
+            "--additional-ca-digest",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--additional-ca-certificate-count",
+            "2",
+        ]);
+        assert_eq!(
+            args.additional_ca_bundle.as_deref(),
+            Some(PathBuf::from("/var/lib/openshell/network/additional-ca.crt").as_path())
+        );
+        assert_eq!(
+            args.additional_ca_digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(args.additional_ca_certificate_count, Some(2));
 
-    #[test]
-    fn peer_authorization_rejects_wrong_pid() {
-        let err = authorize_peer_credentials(
-            PeerCredentials {
-                uid: 1000,
-                pid: Some(7),
+        temp_env::with_vars(
+            [
+                (
+                    "OPENSHELL_VM_ADDITIONAL_CA_BUNDLE",
+                    Some("/tmp/untrusted.crt"),
+                ),
+                ("OPENSHELL_VM_ADDITIONAL_CA_DIGEST", Some("sha256:bad")),
+                ("OPENSHELL_VM_ADDITIONAL_CA_CERTIFICATE_COUNT", Some("999")),
+            ],
+            || {
+                let args = Args::parse_from(["openshell-driver-vm"]);
+                assert!(args.additional_ca_bundle.is_none());
+                assert!(args.additional_ca_digest.is_none());
+                assert!(args.additional_ca_certificate_count.is_none());
             },
-            1000,
-            Some(42),
-        )
-        .expect_err("wrong pid should be rejected");
-        assert!(err.contains("does not match expected gateway pid"));
-    }
-
-    #[test]
-    fn peer_authorization_rejects_wrong_uid() {
-        let err = authorize_peer_credentials(
-            PeerCredentials {
-                uid: 1001,
-                pid: Some(42),
-            },
-            1000,
-            Some(42),
-        )
-        .expect_err("wrong uid should be rejected");
-        assert!(err.contains("does not match current euid"));
-    }
-
-    #[test]
-    fn peer_authorization_rejects_missing_pid_when_expected() {
-        let err = authorize_peer_credentials(
-            PeerCredentials {
-                uid: 1000,
-                pid: None,
-            },
-            1000,
-            Some(42),
-        )
-        .expect_err("missing pid should be rejected");
-        assert!(err.contains("peer pid is unavailable"));
-    }
-
-    #[test]
-    fn peer_authorization_accepts_matching_uid_without_expected_pid() {
-        authorize_peer_credentials(
-            PeerCredentials {
-                uid: 1000,
-                pid: None,
-            },
-            1000,
-            None,
-        )
-        .unwrap();
+        );
     }
 
     #[test]
