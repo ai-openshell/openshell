@@ -1874,6 +1874,17 @@ pub trait ComputeDriverFactory: Send + Sync {
         Ok(())
     }
 
+    /// Whether this driver's executable is installed on this host.
+    ///
+    /// Config preflight with no explicit `compute_driver` asks this of each
+    /// auto-detect candidate that has a driver table, and skips an
+    /// uninstalled one the way runtime detection does. An explicitly selected
+    /// driver is always validated. Must not start processes or open sockets.
+    /// A driver that cannot tell keeps the default and is always validated.
+    fn is_installed(&self, _context: ComputeDriverConfigContext<'_>) -> bool {
+        true
+    }
+
     /// Whether [`Self::validate_config`] fully validates this factory's
     /// configuration without runtime side effects.
     fn supports_config_preflight(&self) -> bool {
@@ -2829,6 +2840,33 @@ fn validate_compute_driver_config(
         }
     }
     Ok(driver)
+}
+
+/// Whether an auto-detect candidate's driver is installed. Candidates that do
+/// not resolve to a registered factory count as installed so that validation
+/// reports the real problem.
+fn auto_detect_candidate_installed(
+    registry: &ComputeDriverRegistry,
+    driver_name: &str,
+    gateway_name: &str,
+    gateway_bind_address: SocketAddr,
+    gateway_log_level: &str,
+    driver_startup: compute::driver_config::DriverStartupContext<'_>,
+) -> bool {
+    match resolve_configured_compute_driver(registry, driver_name, driver_startup) {
+        Ok(ConfiguredComputeDriver::Registered(registration)) => {
+            registration
+                .factory
+                .is_installed(ComputeDriverConfigContext {
+                    driver_name: &registration.name,
+                    gateway_name,
+                    gateway_bind_address,
+                    gateway_log_level,
+                    driver_startup,
+                })
+        }
+        _ => true,
+    }
 }
 
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \

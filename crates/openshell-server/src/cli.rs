@@ -1415,6 +1415,8 @@ fn run_effective_config_preflight(
             // side effects, so validate every configured table that could be
             // auto-selected. This fails closed without deserializing unrelated
             // opt-in or remote driver tables.
+            let mut validated = 0_usize;
+            let mut skipped = 0_usize;
             for driver_name in compute_drivers.auto_detectable_driver_names() {
                 if !semantic_file.openshell.drivers.contains_key(driver_name) {
                     continue;
@@ -1434,6 +1436,24 @@ fn run_effective_config_preflight(
                     ..driver_startup
                 };
                 validate_preflight_isolation_backend(&candidate_file, driver_name)?;
+                // Runtime detection skips a driver that is not installed, so
+                // a shared config naming one must not fail preflight. A
+                // present binary with an invalid table still fails below.
+                if !crate::auto_detect_candidate_installed(
+                    compute_drivers,
+                    driver_name,
+                    run.name.trim(),
+                    SocketAddr::new(run.bind_address, run.port),
+                    &run.log_level,
+                    candidate_startup,
+                ) {
+                    eprintln!(
+                        "note: skipping the {driver_name} compute driver in preflight: its driver binary is not installed"
+                    );
+                    skipped += 1;
+                    continue;
+                }
+                validated += 1;
                 crate::validate_compute_driver_config(
                     compute_drivers,
                     driver_name,
@@ -1443,6 +1463,13 @@ fn run_effective_config_preflight(
                     candidate_startup,
                     true,
                 )?;
+            }
+            if skipped > 0 && validated == 0 {
+                // Startup also detects candidates that have no table, so this
+                // is not an error, but the operator should know.
+                eprintln!(
+                    "note: no configured auto-detect compute driver is installed; startup auto-detects another driver or fails unless compute_driver is set"
+                );
             }
         }
         Ok(selected_driver)
