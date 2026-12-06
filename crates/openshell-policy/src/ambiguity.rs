@@ -58,9 +58,15 @@ struct EndpointRef<'a> {
 /// request-specific metadata) path selectors can match the same request.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
-    let endpoints = policy
-        .network_policies
-        .iter()
+    // `network_policies` is a `HashMap`, whose iteration order is randomized
+    // per instance. Sort by rule key so conflict pairs, their order, and which
+    // rule is reported first are stable across repeated checks of the same
+    // policy. Endpoint order within a rule is preserved by `enumerate`.
+    let mut rules = policy.network_policies.iter().collect::<Vec<_>>();
+    rules.sort_by(|left, right| left.0.cmp(right.0));
+
+    let endpoints = rules
+        .into_iter()
         .flat_map(|(key, rule)| {
             let policy_name = if rule.name.is_empty() {
                 key.as_str()
@@ -1071,5 +1077,115 @@ mod tests {
                 .iter()
                 .any(|conflict| conflict.contains("transparent_tcp_eligible"))
         );
+    }
+
+    #[test]
+    fn conflict_order_is_stable_regardless_of_policy_insertion_order() {
+        // Reproduction from the issue: two rules matching example.com:443, one
+        // with default TLS and one with `tls: skip`.
+        let alpha = endpoint("example.com", 443);
+        let mut zeta = endpoint("example.com", 443);
+        zeta.tls = NetworkTlsMode::Skip as i32;
+
+        let build = |insert_alpha_first: bool| {
+            let mut policy = SandboxPolicy::default();
+            let entries = [("alpha", alpha.clone()), ("zeta", zeta.clone())];
+            let ordered = if insert_alpha_first {
+                [entries[0].clone(), entries[1].clone()]
+            } else {
+                [entries[1].clone(), entries[0].clone()]
+            };
+            for (key, endpoint) in ordered {
+                policy.network_policies.insert(
+                    key.to_string(),
+                    NetworkPolicyRule {
+                        name: String::new(),
+                        endpoints: vec![endpoint],
+                        binaries: vec![],
+                    },
+                );
+            }
+            policy
+        };
+
+        let forward = find_endpoint_ambiguities(&build(true));
+        let reverse = find_endpoint_ambiguities(&build(false));
+
+        // Same policy, different construction order: identical diagnostics.
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.len(), 1);
+
+        let ambiguity = &forward[0];
+        // The lexicographically first rule key is always reported first, and
+        // the conflict reads in that same order.
+        assert_eq!(ambiguity.left_policy, "alpha");
+        assert_eq!(ambiguity.right_policy, "zeta");
+        assert_eq!(ambiguity.conflicts, vec!["tls=0 vs 1".to_string()]);
+        assert_eq!(
+            ambiguity.to_string(),
+            "network policies 'alpha' endpoint[0] (example.com:443) and 'zeta' endpoint[0] \
+             (example.com:443) overlap on port(s) 443 with conflicting metadata: tls=0 vs 1"
+        );
+    }
+
+    #[test]
+    fn multiple_conflicts_are_ordered_stably_regardless_of_policy_insertion_order() {
+        // Several independent conflicting pairs plus several fields conflicting
+        // within one pair; the full rendered output must not vary.
+        let conflicting = |host: &str| {
+            let mut left = endpoint(host, 443);
+            left.tls = NetworkTlsMode::Skip as i32;
+            left.protocol = "rest".to_string();
+            left.enforcement = NetworkEnforcementMode::Enforce as i32;
+            let mut right = endpoint(host, 443);
+            right.protocol = "graphql".to_string();
+            right.allow_encoded_slash = true;
+            (left, right)
+        };
+
+        let build = |keys: &[&str], reverse_insert: bool| {
+            let mut policy = SandboxPolicy::default();
+            let mut rules = keys
+                .iter()
+                .map(|key| {
+                    let (left, right) = conflicting(key);
+                    (
+                        format!("{key}-a"),
+                        NetworkPolicyRule {
+                            name: String::new(),
+                            endpoints: vec![left],
+                            binaries: vec![],
+                        },
+                        format!("{key}-b"),
+                        NetworkPolicyRule {
+                            name: String::new(),
+                            endpoints: vec![right],
+                            binaries: vec![],
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if reverse_insert {
+                rules.reverse();
+            }
+            for (key_a, rule_a, key_b, rule_b) in rules {
+                policy.network_policies.insert(key_a, rule_a);
+                policy.network_policies.insert(key_b, rule_b);
+            }
+            policy
+        };
+
+        let keys = ["api.example.com", "b.example.com", "a.example.com"];
+        let forward = find_endpoint_ambiguities(&build(&keys, false))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let reverse = find_endpoint_ambiguities(&build(&keys, true))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+
+        assert_eq!(forward, reverse);
+        assert!(forward.len() > 1);
     }
 }
