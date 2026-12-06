@@ -8,6 +8,7 @@ set -euo pipefail
 REAL_GH="${OPENSHELL_REAL_GH:-/usr/bin/gh}"
 GATOR_MARKER='> **gator-agent**'
 GATOR_APP_ID=363243726
+GATOR_REPOS_FILE="${OPENSHELL_GATOR_REPOS_FILE:-/etc/openshell/gator-repos.json}"
 GATOR_PAYLOAD_VERSION="${OPENSHELL_AGENT_PAYLOAD_VERSION:-5}"
 
 if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == app && "${1:-}" == pr && "${2:-}" == review ]]; then
@@ -320,37 +321,52 @@ guard_gator_approval_checks() {
         type == "array" and
         any(.[]; .type == "required_status_checks" and
             any(.parameters.required_status_checks[]?;
-                .context == "OpenShell / Maintainer Approval" and .integration_id == 15368))
-    ' <<< "$rules" >/dev/null; then
-        echo "openshell-agent: the base branch must require OpenShell / Maintainer Approval from GitHub Actions" >&2
+                .context == $check and .integration_id == $integration))
+    ' --arg check "$GATOR_REQUIRED_CHECK" --argjson integration "$GATOR_REQUIRED_CHECK_INTEGRATION" <<< "$rules" >/dev/null; then
+        echo "openshell-agent: the base branch must require $GATOR_REQUIRED_CHECK from GitHub Actions" >&2
         return 23
     fi
     required="$(jq -c '
         [ .[] | select(.type == "required_status_checks") |
           .parameters.required_status_checks[].context |
-          select(. != "OpenShell / Maintainer Approval") ] | unique
-    ' <<< "$rules")" || return 21
+          select(. != $check) ] | unique
+    ' --arg check "$GATOR_REQUIRED_CHECK" <<< "$rules")" || return 21
     [[ "$required" != "[]" ]] || return 0
     checks="$("$REAL_GH" pr checks "$number" --repo "$repo" --required --json name,bucket)" || return 21
-    if ! jq -e --argjson required "$required" '
+    if ! jq -e --argjson required "$required" --arg check "$GATOR_REQUIRED_CHECK" '
         . as $checks |
         all($required[]; . as $name | any($checks[]; .name == $name)) and
-        all($checks[] | select(.name != "OpenShell / Maintainer Approval"); .bucket | IN("pass", "skipping"))
+        all($checks[] | select(.name != $check); .bucket | IN("pass", "skipping"))
     ' <<< "$checks" >/dev/null; then
-        echo "openshell-agent: Gator approval requires passing required CI checks other than Maintainer Approval" >&2
+        echo "openshell-agent: Gator approval requires passing required CI checks other than $GATOR_REQUIRED_CHECK" >&2
         return 23
     fi
 }
 
+# Print the repo's approval config from repos.json, or fail when the repo is
+# unregistered or has approval disabled. Never fall back to a default.
+gator_approval_config() {
+    jq -ce --arg repo "${1,,}" '
+        (.repos | with_entries(.key |= ascii_downcase))[$repo].approval
+        | select(. != null and .enabled == true)
+    ' "$GATOR_REPOS_FILE"
+}
+
 guard_gator_approval() {
     local repo="$1" number="$2" body="$3" commit="$4"
-    local pull default_branch base_ref author maintainers maintainer_logins
+    local pull default_branch base_ref author maintainers maintainer_logins config roster
     if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
-        "${repo,,}" != ai-openshell/openshell ||
         "$body" != "$GATOR_MARKER"* ]]; then
-        echo "openshell-agent: Gator approval requires the App identity and a marked review in ai-openshell/openshell" >&2
+        echo "openshell-agent: Gator approval requires the App identity and a marked review" >&2
         return 23
     fi
+    if ! config="$(gator_approval_config "$repo")" || [[ -z "$config" ]]; then
+        echo "openshell-agent: Gator approval is not enabled for $repo in repos.json" >&2
+        return 23
+    fi
+    roster="$(jq -er '.maintainers_file' <<< "$config")" || return 21
+    GATOR_REQUIRED_CHECK="$(jq -er '.required_check' <<< "$config")" || return 21
+    GATOR_REQUIRED_CHECK_INTEGRATION="$(jq -er '.required_check_integration_id' <<< "$config")" || return 21
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
     if ! jq -e --arg commit "$commit" '
         ($commit | test("^[0-9a-f]{40}$")) and
@@ -363,7 +379,7 @@ guard_gator_approval() {
     default_branch="$(jq -er '.base.repo.default_branch' <<< "$pull")" || return 21
     base_ref="$(jq -er '.base.ref | strings | select(length > 0)' <<< "$pull")" || return 21
     maintainers="$("$REAL_GH" api -X GET -H 'Accept: application/vnd.github.raw' \
-        "repos/$repo/contents/MAINTAINERS.md" --raw-field "ref=$default_branch")" || return 21
+        "repos/$repo/contents/$roster" --raw-field "ref=$default_branch")" || return 21
     maintainer_logins="$(jq -nc --arg roster "$maintainers" '
         [$roster | scan("\\[@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\\]\\(https://github\\.com/")[] |
          ascii_downcase] | unique

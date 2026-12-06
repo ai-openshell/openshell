@@ -1,0 +1,27 @@
+{
+  "repos": {
+    "ai-openshell/openshell": {
+      "note": "Approval requires MAINTAINERS.md and the OpenShell / Maintainer Approval check required on the base branch.",
+      "approval": {
+        "enabled": true,
+        "maintainers_file": "MAINTAINERS.md",
+        "required_check": "OpenShell / Maintainer Approval",
+        "required_check_integration_id": 15368
+      },
+      "workflow_approval": [
+        ".github/workflows/branch-checks.yml",
+        ".github/workflows/branch-e2e.yml",
+        ".github/workflows/helm-lint.yml",
+        ".github/workflows/trivy-changes.yml",
+        ".github/workflows/dependency-review.yml",
+        ".github/workflows/workflow-security.yml",
+        ".github/workflows/windows-msvc.yml"
+      ]
+    },
+    "ai-openshell/desktop": {
+      "note": "Review only. Enable approval after the repo has a maintainer roster file and a required Maintainer Approval check from GitHub Actions, then fill in the approval fields.",
+      "approval": {"enabled": false},
+      "workflow_approval": []
+    }
+  }
+}
