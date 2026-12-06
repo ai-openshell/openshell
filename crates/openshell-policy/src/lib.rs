@@ -1271,6 +1271,7 @@ pub fn restrictive_default_policy() -> SandboxPolicy {
                 "/dev/urandom".into(),
                 "/etc".into(),
                 "/var/log".into(),
+                "/sys/fs/cgroup".into(),
             ],
             read_write: vec!["/tmp".into(), "/dev/null".into()],
         }),
@@ -3749,6 +3750,18 @@ network_policies:
         assert!(
             fs.read_only.iter().any(|p| p == "/usr"),
             "read_only should contain /usr"
+        );
+        assert!(
+            fs.read_only.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_only should contain /sys/fs/cgroup for container quota discovery"
+        );
+        assert!(
+            !fs.read_only.iter().any(|p| p == "/sys"),
+            "read_only must not expose the entire /sys tree"
+        );
+        assert!(
+            !fs.read_write.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_write must not contain /sys/fs/cgroup"
         );
         assert!(
             !fs.read_write.iter().any(|p| p == "/sandbox"),
