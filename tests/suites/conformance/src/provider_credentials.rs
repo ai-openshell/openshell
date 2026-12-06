@@ -106,6 +106,7 @@ async fn expect_placement(cx: &Context, suffix: &str, placement: &str) -> Result
         .credential(credential)
         .endpoint(TEST_HOST, server.port, |ep| {
             ep.rest(Access::Full).request_body_credential_rewrite(true);
+            ep.transport = proto::NetworkTransport::Plaintext as i32;
         })
         .binaries(PYTHON_BINARIES.iter().copied())
         .to_yaml()?;

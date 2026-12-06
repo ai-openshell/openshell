@@ -59,6 +59,11 @@ pub fn endpoint_policy_value(
             .map_or_else(|| format!("unknown({})", e.tls), str::to_owned)
             .into();
     }
+    if e.transport != 0 {
+        ep["transport"] = openshell_core::policy_l7::network_transport_to_str(e.transport)
+            .map_or_else(|| format!("unknown({})", e.transport), str::to_owned)
+            .into();
+    }
     if e.enforcement != 0 {
         ep["enforcement"] =
             openshell_core::policy_l7::network_enforcement_mode_to_str(e.enforcement)

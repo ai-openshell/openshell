@@ -7,6 +7,9 @@ use openshell_core::mcp::{
     DEFAULT_MCP_PROTOCOL_VERSION, McpProtocolVersion, ParseMcpVersionsError,
     canonicalize_mcp_versions, parse_mcp_versions,
 };
+use openshell_core::policy_l7::{
+    network_transport_from_str, network_transport_to_str, validate_endpoint_transport,
+};
 use openshell_core::proto::{
     GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkBinary,
     NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
@@ -339,6 +342,7 @@ pub struct EndpointProfile {
     pub port: u32,
     pub protocol: String,
     pub tls: String,
+    pub transport: String,
     pub access: String,
     pub enforcement: String,
     pub rules: Option<Vec<L7RuleProfile>>,
@@ -384,6 +388,8 @@ struct EndpointProfileSerde {
     protocol: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     tls: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    transport: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     access: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1657,6 +1663,7 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         port: endpoint.port,
         protocol: endpoint.protocol.clone(),
         tls: network_tls_mode_from_str(&endpoint.tls).map_or(-1, |value| value as i32),
+        transport: network_transport_from_str(&endpoint.transport).map_or(-1, |value| value as i32),
         enforcement: network_enforcement_mode_from_str(&endpoint.enforcement)
             .map_or(-1, |value| value as i32),
         access: network_access_preset_from_str(&endpoint.access).map_or(-1, |value| value as i32),
@@ -1709,6 +1716,8 @@ fn endpoint_from_proto(endpoint: &NetworkEndpoint) -> EndpointProfile {
         protocol: endpoint.protocol.clone(),
         tls: network_tls_mode_to_str(endpoint.tls)
             .map_or_else(|| format!("unknown({})", endpoint.tls), str::to_owned),
+        transport: network_transport_to_str(endpoint.transport)
+            .map_or_else(|| format!("unknown({})", endpoint.transport), str::to_owned),
         access: network_access_preset_to_str(endpoint.access)
             .map_or_else(|| format!("unknown({})", endpoint.access), str::to_owned),
         enforcement: network_enforcement_mode_to_str(endpoint.enforcement).map_or_else(
@@ -2819,6 +2828,18 @@ pub fn validate_catalog_profiles(
                 ));
             }
             collect_mcp_profile_diagnostics(source, profile_id, index, endpoint, &mut diagnostics);
+            if let Some(message) = validate_endpoint_transport(
+                network_transport_from_str(&endpoint.transport).map_or(-1, |value| value as i32),
+                &endpoint.protocol,
+                network_tls_mode_from_str(&endpoint.tls).map_or(-1, |value| value as i32),
+            ) {
+                diagnostics.push(ProfileValidationDiagnostic::error(
+                    source,
+                    profile_id,
+                    format!("endpoints[{index}].transport"),
+                    message,
+                ));
+            }
 
             if endpoint.rules.as_ref().is_some_and(Vec::is_empty) {
                 diagnostics.push(ProfileValidationDiagnostic::error(
@@ -7057,6 +7078,59 @@ credentials:
     }
 
     // -- L7 endpoint semantic validation (shared with runtime) ----------------
+
+    #[test]
+    fn profile_transport_round_trip_through_proto() {
+        use openshell_core::proto::NetworkTransport;
+
+        let source = r"
+id: restricted
+display_name: Restricted
+endpoints:
+  - host: api.example.com
+    port: 8443
+    protocol: rest
+    access: full
+    transport: tls
+";
+        let profile = parse_profile_yaml(source).expect("profile should parse");
+        let proto = profile.to_proto();
+        assert_eq!(proto.endpoints[0].transport, NetworkTransport::Tls as i32);
+        let exported = profile_to_yaml(&ProviderTypeProfile::from_proto(&proto))
+            .expect("profile should serialize");
+        let reparsed = parse_profile_yaml(&exported).expect("exported profile should parse");
+        assert_eq!(reparsed.endpoints[0].transport, "tls");
+
+        for entry in ["null", "[tls]"] {
+            assert!(
+                parse_profile_yaml(
+                    &source.replace("transport: tls", &format!("transport: {entry}"))
+                )
+                .is_err(),
+                "{entry}"
+            );
+        }
+        let invalid_value =
+            parse_profile_yaml(&source.replace("transport: tls", "transport: https"))
+                .expect("profile shape should parse");
+        let invalid_diagnostics =
+            validate_profile_set(&[("restricted.yaml".to_owned(), invalid_value)]);
+        assert!(
+            invalid_diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.field == "endpoints[0].transport")
+        );
+
+        let skipped_tls =
+            parse_profile_yaml(&source.replace("access: full", "access: full\n    tls: skip"))
+                .expect("profile shape should parse");
+        let diagnostics = validate_profile_set(&[("restricted.yaml".to_owned(), skipped_tls)]);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.field == "endpoints[0].transport")
+        );
+    }
 
     #[test]
     fn validate_rejects_unknown_security_sensitive_endpoint_values() {

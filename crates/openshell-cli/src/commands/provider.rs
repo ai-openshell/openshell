@@ -13,6 +13,9 @@ use crate::commands::common::{
 use crate::tls::{TlsOptions, grpc_client};
 use dialoguer::Confirm;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use openshell_core::policy_l7::{
+    AllowedTransports, effective_endpoint_ports, endpoint_allowed_transports,
+};
 use openshell_core::proto::ProviderProfileCategory;
 use openshell_core::proto::{
     AttachSandboxProviderRequest, ConfigureProviderRefreshRequest, CreateProviderRequest,
@@ -2650,6 +2653,7 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
         }
     }
 
+    let credentialed = ProviderTypeProfile::from_proto(profile).has_credentialed_endpoints();
     rendered.push_str("\nEndpoints (declared policy):\n");
     if profile.endpoints.is_empty() {
         rendered.push_str("  None declared.\n");
@@ -2698,6 +2702,25 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
             None => format!("unknown({})", endpoint.tls),
         };
         let _ = writeln!(rendered, "    TLS: {tls}");
+        // The gateway derives credential provenance when it attaches the profile.
+        let mut declared = endpoint.clone();
+        declared.provider_credentialed = credentialed;
+        let source = if endpoint.transport == 0 {
+            " (default)"
+        } else {
+            ""
+        };
+        for port in effective_endpoint_ports(endpoint) {
+            let Some(allowed) = endpoint_allowed_transports(&declared, port) else {
+                continue;
+            };
+            let label = match allowed {
+                AllowedTransports::Tls => "tls",
+                AllowedTransports::Plaintext => "plaintext",
+                AllowedTransports::Both => "tls, plaintext",
+            };
+            let _ = writeln!(rendered, "    Transport on {port}: {label}{source}");
+        }
         let _ = writeln!(
             rendered,
             "    Allow uninspected credentials: {}",
@@ -3165,6 +3188,27 @@ mod tests {
         assert!(!rendered.contains("read-only"));
         assert!(rendered.contains("Credentials:\n  None declared.\n"));
         assert!(rendered.contains("Binaries:\n  None declared.\n"));
+    }
+
+    #[test]
+    fn profile_description_shows_transports_for_each_port() {
+        use openshell_core::proto::{NetworkEndpoint, NetworkTransport};
+        let mut profile = ProviderProfile {
+            endpoints: vec![NetworkEndpoint {
+                host: "api.example.com".into(),
+                ports: vec![443, 8443],
+                protocol: "rest".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = format_provider_profile_details(&profile);
+        assert!(text.contains("Transport on 443: tls (default)"));
+        assert!(text.contains("Transport on 8443: tls, plaintext (default)"));
+        profile.endpoints[0].transport = NetworkTransport::Plaintext as i32;
+        let text = format_provider_profile_details(&profile);
+        assert!(text.contains("Transport on 443: plaintext\n"));
+        assert!(text.contains("Transport on 8443: plaintext\n"));
     }
 
     #[test]
