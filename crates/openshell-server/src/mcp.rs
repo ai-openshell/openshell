@@ -70,6 +70,9 @@ pub struct McpConnection {
     create_wait: CreateWait,
     /// Read only to record, in audit events, the user a sandbox caller acts for.
     store: Option<Arc<crate::persistence::Store>>,
+    /// Whether audit events record an exec's command arguments: the gateway's
+    /// `capture_exec_command` setting, as for a gRPC exec.
+    capture_exec_command: bool,
 }
 
 /// How long `create_sandbox` waits for a child to become ready, and how often
@@ -110,7 +113,16 @@ impl McpConnection {
             grpc: BoxCloneSyncService::new(grpc.map_err(Into::into)),
             create_wait: CreateWait::default(),
             store: None,
+            capture_exec_command: false,
         }
+    }
+
+    /// Record an exec's command arguments in audit events. They can hold
+    /// secrets, so this follows the operator's `capture_exec_command`.
+    #[must_use]
+    pub const fn with_exec_command_capture(mut self, capture: bool) -> Self {
+        self.capture_exec_command = capture;
+        self
     }
 
     /// Let audit events record the user each sandbox caller acts for.
@@ -270,7 +282,8 @@ async fn handle(
                 _ => unreachable!("tool names are checked against TOOLS above"),
             };
             let origin = RequestOrigin::new(connection.auth.connection_source(), &headers);
-            let mut details = tool_call_details(name, &arguments, &result);
+            let mut details =
+                audited_details(name, &arguments, &result, connection.capture_exec_command);
             if let Principal::Sandbox(sandbox) = &principal {
                 details.push((
                     "acting_for",
@@ -399,7 +412,7 @@ fn tool_definitions(templates: &[SandboxWorkloadTemplate], user: bool) -> Vec<Va
                     }
                     let mut properties = json!({
                         "name": {"type": "string", "description": "Name of the new sandbox."},
-                        "providers": {"type": "array", "items": {"type": "string"}, "description": "Providers to attach; for a child, a subset of its parent's, all of them when omitted."},
+                        "providers": {"type": "array", "items": {"type": "string"}, "description": "Providers to attach; for a child, a subset of its parent's, all of them when omitted. An empty list is refused for a child."},
                     });
                     if user {
                         properties["parent"] = json!({"type": "string", "description": "Root sandbox to create a child of; a root when omitted."});
@@ -677,7 +690,7 @@ async fn exec_in_child(call: &Call<'_>, arguments: &Value) -> Result<Value, Tool
     });
     if exit_code.is_none() {
         reply["message"] = json!(
-            "the command may still be running in the child; start long work detached as the exec description shows, or delete the child to stop everything"
+            "the command may still be running in the sandbox; start long work detached as the exec description shows, or delete the sandbox to stop everything"
         );
     }
     Ok(reply)
@@ -852,6 +865,22 @@ pub async fn acting_for(connection: &McpConnection, sandbox_id: &str) -> String 
     user.map(|user| user.subject)
         .filter(|subject| !subject.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// What the audit event records about a tool call. An exec's command
+/// arguments can hold secrets, so they are left out unless the operator
+/// captures them (`capture_exec_command`), whether the call ran or was refused.
+fn audited_details(
+    tool: &str,
+    arguments: &Value,
+    result: &Result<Value, ToolError>,
+    capture_exec_command: bool,
+) -> Vec<(&'static str, String)> {
+    let mut details = tool_call_details(tool, arguments, result);
+    if !capture_exec_command {
+        details.retain(|(key, _)| *key != "argv");
+    }
+    details
 }
 
 /// Every field the audit event records about a tool call beyond its caller
@@ -1154,6 +1183,14 @@ fn parse_create_args(arguments: &Value, user: bool) -> Result<CreateArgs, ToolEr
             .ok_or_else(|| ToolError::invalid("'providers' must be a list of names"))?,
         Some(_) => return Err(ToolError::invalid("'providers' must be a list of names")),
     };
+    // A child with no providers named gets all of its parent's. An explicit
+    // empty list reads as "none", so it is refused instead of widened.
+    let child = !user || !parent.is_empty();
+    if child && providers.is_empty() && args.contains_key("providers") {
+        return Err(ToolError::invalid(
+            "'providers' is empty: omit it to give the child all of its parent's providers; a child cannot be created with none",
+        ));
+    }
     Ok(CreateArgs {
         name: name.to_string(),
         parent,
@@ -1175,8 +1212,8 @@ fn cli_only(key: &str) -> ToolError {
 /// parent is at its child limit.
 async fn create_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolError> {
     let args = parse_create_args(arguments, call.is_user())?;
-    if find_child(call, &args.name).await?.is_some() {
-        return wait_until_ready(call, &args.name, true).await;
+    if let Some(existing) = find_child(call, &args.name).await? {
+        return wait_for_existing(call, &existing, &args.parent).await;
     }
     let template = (!args.image.is_empty()).then(|| openshell_core::proto::SandboxTemplate {
         image: args.image,
@@ -1184,7 +1221,7 @@ async fn create_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolE
     });
     let request = CreateSandboxRequest {
         name: args.name.clone(),
-        parent: args.parent,
+        parent: args.parent.clone(),
         workload_template: args.template,
         spec: Some(SandboxSpec {
             providers: args.providers,
@@ -1197,11 +1234,18 @@ async fn create_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolE
     let pending: futures::future::BoxFuture<'_, _> =
         Box::pin(client.create_sandbox(call.request(request)));
     match pending.await {
-        Ok(_) => wait_until_ready(call, &args.name, false).await,
+        Ok(created) => {
+            let id = created
+                .into_inner()
+                .sandbox
+                .map(|sandbox| sandbox.object_id().to_string())
+                .unwrap_or_default();
+            wait_until_ready(call, &args.name, &id, false).await
+        }
         // A create racing the lookup above.
         Err(status) if status.code() == tonic::Code::AlreadyExists => {
-            if find_child(call, &args.name).await?.is_some() {
-                wait_until_ready(call, &args.name, true).await
+            if let Some(existing) = find_child(call, &args.name).await? {
+                wait_for_existing(call, &existing, &args.parent).await
             } else {
                 Err(ToolError::Refused(Refusal {
                     code: "already_exists",
@@ -1218,21 +1262,65 @@ async fn create_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolE
     }
 }
 
-/// Poll the caller's children until `name` is ready or failed, for at most
-/// the create wait. Still provisioning at the end is not an error.
+/// Wait for a sandbox that already has the requested name, when it is the
+/// one the caller asked for: under the same parent, and not being deleted.
+async fn wait_for_existing(
+    call: &Call<'_>,
+    existing: &Sandbox,
+    requested_parent: &str,
+) -> Result<Value, ToolError> {
+    let name = existing.object_name();
+    let parent = existing
+        .parent
+        .as_ref()
+        .map_or("", |parent| parent.name.as_str());
+    // A sandbox caller sees only its own children, so only a user can name a
+    // sandbox that sits under a different parent than the one requested.
+    if call.is_user() && parent != requested_parent {
+        let place = if parent.is_empty() {
+            "with no parent".to_string()
+        } else {
+            format!("as a child of '{parent}'")
+        };
+        return Err(ToolError::Refused(Refusal {
+            code: "already_exists",
+            message: format!("a sandbox named '{name}' already exists {place}"),
+            retryable: false,
+            withheld: None,
+        }));
+    }
+    if existing.phase() == SandboxPhase::Deleting as i32 {
+        return Err(ToolError::Refused(Refusal {
+            code: "failed_precondition",
+            message: format!(
+                "sandbox '{name}' is still being deleted; call create_sandbox again once it is gone"
+            ),
+            retryable: true,
+            withheld: None,
+        }));
+    }
+    wait_until_ready(call, name, existing.object_id(), true).await
+}
+
+/// Poll the caller's children until the sandbox `id`, named `name`, is ready
+/// or failed, for at most the create wait. Still provisioning at the end is
+/// not an error. The wait follows the id: a name can be reused once its
+/// sandbox is deleted.
 async fn wait_until_ready(
     call: &Call<'_>,
     name: &str,
+    id: &str,
     already_existed: bool,
 ) -> Result<Value, ToolError> {
     let wait = call.connection.create_wait;
     let deadline = tokio::time::Instant::now() + wait.limit;
     let mut pause = wait.first_poll;
     loop {
-        let Some(child) = find_child(call, name).await? else {
+        let found = find_child(call, name).await?;
+        let Some(child) = found.filter(|child| child.object_id() == id) else {
             return Err(ToolError::Refused(Refusal {
                 code: "not_found",
-                message: format!("sandbox '{name}' not found"),
+                message: format!("sandbox '{name}' was deleted while this call waited for it"),
                 retryable: false,
                 withheld: None,
             }));
@@ -1241,6 +1329,23 @@ async fn wait_until_ready(
         reply["already_existed"] = json!(already_existed);
         match SandboxPhase::try_from(child.phase()).unwrap_or(SandboxPhase::Unknown) {
             SandboxPhase::Ready => return Ok(reply),
+            // These do not become ready on their own, so waiting is no use.
+            phase @ (SandboxPhase::Stopped
+            | SandboxPhase::Stopping
+            | SandboxPhase::Completed
+            | SandboxPhase::Suspending
+            | SandboxPhase::Suspended
+            | SandboxPhase::Deleting) => {
+                reply["ready"] = json!(false);
+                reply["message"] = json!(format!(
+                    "sandbox '{name}' is {}; it will not become ready on its own",
+                    phase
+                        .as_str_name()
+                        .trim_start_matches("SANDBOX_PHASE_")
+                        .to_ascii_lowercase()
+                ));
+                return Ok(reply);
+            }
             SandboxPhase::Error => {
                 return Err(ToolError::Refused(Refusal {
                     code: "failed_precondition",
@@ -1884,6 +1989,32 @@ mod tests {
             for value in fields.values() {
                 assert!(!value.contains("secret") && value != "out" && value != "x");
             }
+        }
+    }
+
+    #[test]
+    fn exec_arguments_are_recorded_only_when_the_operator_captures_them() {
+        let arguments =
+            json!({"name": "w1", "command": ["curl", "-H", "Authorization: Bearer s3cret"]});
+        let ran = Ok(json!({"exit_code": 0, "timed_out": false}));
+        let refused = Err(ToolError::from_status(tonic::Status::not_found("no w1")));
+        for result in [&ran, &refused] {
+            let off: std::collections::HashMap<_, _> =
+                audited_details("exec", &arguments, result, false)
+                    .into_iter()
+                    .collect();
+            assert_eq!(off["target"], "w1");
+            assert!(!off.contains_key("argv"), "{off:?}");
+            assert!(
+                off.values().all(|value| !value.contains("s3cret")),
+                "{off:?}"
+            );
+
+            let on: std::collections::HashMap<_, _> =
+                audited_details("exec", &arguments, result, true)
+                    .into_iter()
+                    .collect();
+            assert!(on["argv"].contains("s3cret"));
         }
     }
 

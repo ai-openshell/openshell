@@ -2871,8 +2871,18 @@ pub fn unadmitted_sandbox_config(
             .map_or_else(String::new, |admission| admission.instance_id.clone()),
         workspace: sandbox.object_workspace().to_string(),
         policy_validation_failure_mode: policy_failure_mode(state, sandbox).as_str().to_string(),
+        // Not part of the rejected configuration: a supervisor keeps serving
+        // `openshell.local/mcp` while its policy waits for a repair.
+        child_sandboxes_enabled: serves_mcp_door(state, sandbox),
         ..Default::default()
     }
+}
+
+/// Whether `sandbox`'s supervisor serves `openshell.local/mcp`: the gateway
+/// has child sandboxes on and the sandbox can have children. A child cannot,
+/// so it gets no door.
+fn serves_mcp_door(state: &ServerState, sandbox: &Sandbox) -> bool {
+    state.config.enable_child_sandboxes && sandbox.parent.is_none()
 }
 
 /// The failure mode a sandbox's supervisor applies when it rejects a policy.
@@ -3147,7 +3157,7 @@ async fn build_sandbox_config_snapshot_with_sources(
     // A gateway restart can turn child sandboxes on or off under a running
     // sandbox. Mark the on state in the delivery identity so the change
     // reaches its supervisor; with the feature off the revision is unchanged.
-    let child_sandboxes_enabled = state.config.enable_child_sandboxes;
+    let child_sandboxes_enabled = serves_mcp_door(state, sandbox);
     if child_sandboxes_enabled {
         let mut bytes = config_revision.to_le_bytes().to_vec();
         bytes.extend_from_slice(b"child_sandboxes_enabled");
@@ -14776,6 +14786,31 @@ mod tests {
         assert!(on.child_sandboxes_enabled);
         assert_ne!(on.config_revision, off.config_revision);
         assert!(sandbox_config_response(on).child_sandboxes_enabled);
+
+        // A rejected configuration still carries the gateway's setting.
+        let rejected = unadmitted_sandbox_config(
+            &state,
+            &sandbox,
+            &Status::failed_precondition("stored policy is invalid"),
+        );
+        assert!(!rejected.configuration_admitted);
+        assert!(rejected.child_sandboxes_enabled);
+
+        // A child cannot have children, so its supervisor gets no door, and
+        // its configuration is the one it would get with the setting off.
+        let mut child = sandbox.clone();
+        child.parent = Some(openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "sb-lead".to_string(),
+        });
+        assert!(
+            !unadmitted_sandbox_config(
+                &state,
+                &child,
+                &Status::failed_precondition("stored policy is invalid"),
+            )
+            .child_sandboxes_enabled
+        );
     }
 
     #[tokio::test]

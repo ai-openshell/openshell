@@ -500,8 +500,9 @@ impl ComputeRuntime {
     /// [`Self::lock_sandbox_local`]. One read before locking picks the lock;
     /// a sandbox's parent and workspace never change.
     ///
-    /// With child sandboxes off no sandbox has children, so every delete
-    /// takes the local lock and nothing is read.
+    /// With child sandboxes off the gateway does not check a delete for
+    /// children, so every delete takes the local lock and nothing is read.
+    /// Children left from when the setting was on do not hold their root.
     pub(super) async fn lock_sandbox_for_delete(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,

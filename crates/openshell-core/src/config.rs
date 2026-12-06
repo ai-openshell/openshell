@@ -491,8 +491,9 @@ pub struct Config {
     /// [`MUTATION_REPLAY_WINDOW_SECONDS_RANGE`].
     pub mutation_replay_window_seconds: u32,
 
-    /// Allow creating child sandboxes under a root sandbox. Disabled by
-    /// default; turning it off blocks only new children.
+    /// Allow child sandboxes under a root sandbox. Disabled by default.
+    /// While off the gateway serves no `/mcp`, creates no children and does
+    /// not sync or count the children it already has.
     pub enable_child_sandboxes: bool,
 
     /// Maximum number of children one parent may have at once. Must be

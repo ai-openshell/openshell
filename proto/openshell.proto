@@ -1658,7 +1658,9 @@ message ListSandboxesRequest {
   string label_selector = 3;
   // EXPERIMENTAL: Optional name of a root sandbox; lists only its children.
   // Needs a named workspace scope. A child of a deleted root of the same name
-  // is not listed. This API and its behavior may change or be removed.
+  // is not listed. Refused with FAILED_PRECONDITION while the gateway has
+  // child sandboxes off, and with NOT_FOUND when no sandbox has that name.
+  // This API and its behavior may change or be removed.
   string parent = 5;
 }
 

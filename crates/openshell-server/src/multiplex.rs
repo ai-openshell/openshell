@@ -407,7 +407,8 @@ impl MultiplexService {
                         Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
                     }),
             )
-            .with_store(self.state.store.clone());
+            .with_store(self.state.store.clone())
+            .with_exec_command_capture(self.state.config.audit.capture_exec_command);
             http_service = http_service.layer(axum::Extension(mcp_connection));
         }
 

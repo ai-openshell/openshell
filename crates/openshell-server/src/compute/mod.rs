@@ -4874,8 +4874,8 @@ impl ComputeRuntime {
                 failed += 1;
                 continue;
             }
-            // A child whose parent record is gone is never started again; the
-            // startup child sync stops it. Read by id; a store error only
+            // A child whose parent record is gone is not started again. One
+            // that is already running keeps running. Read by id; a store error only
             // skips the check, so a brief outage cannot strand every child.
             if let Some(parent) = sandbox.parent.as_ref() {
                 match self.store.get_message::<Sandbox>(&parent.id).await {
@@ -6940,13 +6940,7 @@ impl ComputeRuntime {
         if provisioning_deadline::timed_out(sandbox) {
             return;
         }
-        let ephemeral = sandbox.metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .annotations
-                .get("openshell.nvidia.com/retention")
-                .is_some_and(|value| value == "ephemeral")
-        });
-        if !ephemeral {
+        if !is_ephemeral(sandbox) {
             return;
         }
 
@@ -9000,6 +8994,17 @@ fn root_has_children(name: &str, children: ChildCount) -> Status {
 /// compute resources may still run, until the driver finishes.
 pub fn is_being_deleted(sandbox: &Sandbox) -> bool {
     sandbox.phase() == SandboxPhase::Deleting as i32
+}
+
+/// Whether the gateway deletes this sandbox once its main command finishes
+/// (`sandbox create --no-keep`).
+pub fn is_ephemeral(sandbox: &Sandbox) -> bool {
+    sandbox.metadata.as_ref().is_some_and(|metadata| {
+        metadata
+            .annotations
+            .get("openshell.nvidia.com/retention")
+            .is_some_and(|value| value == "ephemeral")
+    })
 }
 
 /// Count a parent's children by scanning its workspace.

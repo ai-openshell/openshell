@@ -763,8 +763,6 @@ pub fn deny(principal: &Principal, denial: AuthzDenial<'_>, message: impl Into<S
     Status::permission_denied(message)
 }
 
-/// Emit one API Activity event for an MCP tool call: allowed, or refused with
-/// the agent-facing error code.
 /// How an MCP tool call ended, for its audit event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpOutcome<'a> {
@@ -775,6 +773,8 @@ pub enum McpOutcome<'a> {
     Failed(&'a str),
 }
 
+/// Emit one API Activity event for an MCP tool call: allowed, refused with
+/// the agent-facing error code, or failed.
 pub fn emit_mcp_tool_call(
     origin: &RequestOrigin,
     principal: &Principal,

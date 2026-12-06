@@ -51,6 +51,8 @@ struct ConfigFingerprint {
     provider_env_revision: u64,
     provider_attachment_epoch: String,
     policy_hash: String,
+    /// Carried by rejected configurations too, whose revision is zero.
+    child_sandboxes_enabled: bool,
 }
 
 impl ConfigFingerprint {
@@ -66,6 +68,7 @@ impl ConfigFingerprint {
             provider_env_revision: snapshot.provider_env_revision,
             provider_attachment_epoch: snapshot.provider_attachment_epoch.clone(),
             policy_hash: snapshot.policy_hash.clone(),
+            child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
         }
     }
 }
