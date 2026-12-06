@@ -11,11 +11,11 @@ description: |
   policy-enforced egress routing, credential proxying, and privacy-aware
   profile-backed model-provider access.
 
-  The OpenShell snap ships a CLI (`openshell.os` with alias `os`, also available
-  as `openshell`), a terminal UI (`openshell.term`),
-  a standalone policy prover (`openshell.prover` with alias `openshell-prover`),
-  and a managed gateway daemon (`openshell.user-gateway`). The user gateway is
-  disabled by default so that one selected user can run it.
+  The OpenShell snap ships a CLI (`openshell` or `openshell.os` with alias
+  `os`), a terminal UI (`openshell.term`), a standalone policy prover
+  (`openshell.prover` with alias `openshell-prover`), and a managed gateway
+  daemon (`openshell.user-gateway`). The user gateway is disabled by default
+  so that one selected user can run it.
 
   **Setup instructions**
 
@@ -108,7 +108,7 @@ platforms:
 
 apps:
   # Runs the CLI directly until every Store installation has the `os` alias.
-  openshell:
+  openshell: &openshell-cli-app
     command: bin/os
     environment:
       XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
@@ -119,17 +119,9 @@ apps:
       - network
       - system-observe
   os:
-    command: bin/os
+    <<: *openshell-cli-app
     aliases:
       - os
-    environment:
-      XDG_CONFIG_HOME: "$SNAP_USER_COMMON/.config"
-      XDG_DATA_HOME: "$SNAP_USER_COMMON/.local/share"
-      XDG_STATE_HOME: "$SNAP_USER_COMMON/.local/state"
-    plugs:
-      - home
-      - network
-      - system-observe
   term:
     command: bin/os term
     desktop: meta/gui/term.desktop

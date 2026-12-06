@@ -85,8 +85,8 @@ overview lives in the repository `README.md`.
 Point the CLI at the gateway with one of:
 
 ```shell
-os --gateway vm-dev status
-os gateway select vm-dev    # then plain `openshell <command>`
+openshell --gateway vm-dev status
+openshell gateway select vm-dev    # then plain `openshell <command>`
 ```
 
 Override defaults via environment:
@@ -303,7 +303,7 @@ create TAP devices or install nftables/iptables rules.
   - `cargo install --locked cargo-zigbuild` and `brew install zig` (or distro equivalent). `vm:supervisor` cross-compiles the Linux guest `openshell-sandbox` and its matching `openshell-supervisor`.
 - [mise](https://mise.jdx.dev/) task runner
 - Docker or Podman socket on the local CLI/gateway host when building an image
-  before `os sandbox create --from <image>`; the VM driver exports the
+  before `openshell sandbox create --from <image>`; the VM driver exports the
   image via the local container engine.
   Docker is tried first; if unavailable, the driver falls back to the Podman
   socket. On Linux, enable the Podman API socket with
@@ -331,7 +331,7 @@ The RPM gateway package is configured for the Podman driver.
 
 On Apple Silicon macOS, `install.sh` stages the generated `openshell.rb`
 formula from the selected release in the `nvidia/openshell` Homebrew tap.
-Homebrew installs `os` (with an `openshell` link), `openshell-gateway`, and the self-contained
+Homebrew installs `openshell`, `openshell-gateway`, and the self-contained
 `openshell-driver-vm` with its embedded native supervisor. It ad-hoc signs the
 driver with the Hypervisor entitlement in `post_install` and owns the `brew
 services` gateway lifecycle. The service also leaves `OPENSHELL_DRIVERS` unset
