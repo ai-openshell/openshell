@@ -165,10 +165,7 @@ impl Extractor for TraceContextMapExtractor<'_> {
 }
 
 /// Writes `span`'s W3C trace context into outbound tonic metadata.
-pub fn inject_span_context(
-    span: &tracing::Span,
-    metadata: &mut tonic::metadata::MetadataMap,
-) {
+pub fn inject_span_context(span: &tracing::Span, metadata: &mut tonic::metadata::MetadataMap) {
     TraceContextPropagator::new()
         .inject_context(&span.context(), &mut MetadataMapInjector::new(metadata));
 }
