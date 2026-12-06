@@ -364,10 +364,11 @@ review_fixture() {
         --arg next "${APPROVAL_NEXT_STATE:-gator:watch-pipeline}" \
         --arg findings "${APPROVAL_FINDINGS:-}" \
         --arg decision "${APPROVAL_MAINTAINER_DECISION:-no}" \
+        --arg blocked "${APPROVAL_BLOCKED_REASON:-}" \
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
             id: 1, user:{id:$author}, state:$state, commit_id:$head,
-            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n\n</details>"
+            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n- Blocked reason: \($blocked)\n\n</details>"
         }]'
 }
 case "$*" in
@@ -426,6 +427,28 @@ approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+(
+    export APPROVAL_NEXT_STATE=gator:blocked
+    export APPROVAL_BLOCKED_REASON='`test_dispatch_required`'
+    export APPROVAL_FINDINGS=$'Blocking findings:\n- None.\n\nCarried findings:\n- None.'
+    approve app maint-one "$head77"
+    for condition in \
+        APPROVAL_CI_BUCKET=pending \
+        APPROVAL_CI_BUCKET=fail \
+        APPROVAL_CI_BUCKET=missing \
+        APPROVAL_BLOCKED_REASON=merge_conflicts \
+        APPROVAL_BLOCKED_REASON= \
+        APPROVAL_MAINTAINER_DECISION=yes \
+        'APPROVAL_FINDINGS=Blocking findings:
+- GATOR-aaaaaaaa-01: Still needs a fix'; do
+        # Assign only the named fixture variable for this invocation.
+        if (export "$condition"; approve app maint-one "$head77"); then
+            echo "FAIL: test-dispatch recovery approved with $condition" >&2
+            exit 1
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+)
 for case in "user maint-one $head77" "app contributor $head77" "app helper $head77" "app maint-one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; do
     # shellcheck disable=SC2086
     if approve $case; then echo "FAIL: approval allowed for: $case" >&2; exit 1; fi

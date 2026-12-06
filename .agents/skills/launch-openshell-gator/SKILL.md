@@ -413,6 +413,11 @@ For `review_thread_resolution_required`, GitHub will not let the current
 identity resolve a fixed or waived thread. A permitted user can resolve the
 thread in GitHub; Gator keeps watching without repeating the review on that head.
 
+For `test_dispatch_required`, Gator continues due code reviews while testing
+awaits human action. Required CI and applicable suites must pass before PR
+approval or all-clear. A watcher deferring new-head review solely for workflow
+approval needs an updated payload.
+
 ## Restarting A Gator
 
 Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.

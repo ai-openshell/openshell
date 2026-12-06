@@ -347,6 +347,7 @@ gator:follow-up-needed
 
 gator:blocked
   -> previous intended state blocker resolved
+  -> gator:in-review         new review work exists despite a CI dispatch blocker
   -> stay blocked            blocker still present
   -> nudge responsible party blocker unchanged after 48 business hours
 
@@ -470,7 +471,7 @@ Use 48 business hours as the default inactivity threshold for states that are wa
 State-specific monitoring:
 
 - `gator:follow-up-needed`: wait for submitter or maintainer clarification. If no substantive response arrives after 48 business hours, close as not planned or close the PR with a TTL-expired comment.
-- `gator:blocked`: re-check the blocker. If resolved, remove `gator:blocked` and continue to the previous intended state, even on the same head SHA. A public-comment guard must not prevent label or internal-state reconciliation. If still blocked after 48 business hours, nudge the responsible party.
+- `gator:blocked`: re-check the blocker and the review ledger. A CI dispatch or approval blocker does not prevent initial or follow-up code review: process new commits and trusted feedback through the normal review rules, using `gator:in-review` while review work remains. If review is complete but testing needs human action, return to `gator:blocked` with `test_dispatch_required`. If the blocker resolves, continue to the previous intended state, even on the same head SHA. A public-comment guard must not prevent label or internal-state reconciliation. If still blocked after 48 business hours, nudge the responsible party.
 - `gator:validated`: for an issue-only item with no associated PR, stop; the issue is ready for work. If an associated PR exists or appears during a later invocation, validate the PR and move it to `gator:in-review`. If new information changes the scope, re-run validation.
 - `gator:in-review`: watch for author commits, trusted author responses, trusted maintainer comments, and unresolved gator findings. Ignore unacknowledged third-party comments. If feedback is addressed, move to E2E/test-label decision and then `gator:watch-pipeline`. If feedback is unanswered after 48 business hours, nudge the PR author. Continue watching after either action.
 - `gator:watch-pipeline`: watch checks until green, failed, or blocked. Move to `gator:approval-needed` when required checks are green, no review feedback remains, and maintainer approval is missing. Move directly to `gator:merge-ready` when required checks are green, no review feedback remains, and maintainer approval is present. Continue watching after either state transition because maintainer feedback can arrive later.
@@ -495,7 +496,13 @@ Move to `gator:blocked` when any of these apply:
 - PR is draft and not ready for review
 - DCO is missing or failing
 - PR has merge conflicts or `mergeStateStatus` indicates dirty/blocked for conflict reasons
-- An outside contributor's required workflows or selected test suites await approval and the current user lacks maintainer authority or operator authorization
+
+CI readiness is separate from code-review eligibility. Missing, pending, failed,
+or approval-blocked required workflows do not defer initial or follow-up review.
+Inspect new commits and trusted feedback even when tests cannot start. This
+permits code inspection, not unauthorized execution of PR code or workflows.
+Keep draft, DCO, merge-conflict, issue-acceptance, review-budget, and same-head
+review rules unchanged.
 
 For blocked open PRs, post a concise gator comment that lists the blocker and the exact next human action. On later invocations, re-check the blocker and nudge the responsible party after 48 business hours if it remains unresolved.
 
@@ -785,9 +792,10 @@ state-specific TTL nudge is separately rate-limited and is not a disposition.
 A process-only `## Blocked` report with
 `Review mode: initial; reviewer deferred for process blockers` and no findings
 does not consume the code-review slot. Preserve that report in the ledger, but
-once every process blocker clears, run the first code review on the same head
+once review-blocking process gates clear, run the first code review on the same head
 and post its `PR Review Status`. This exception does not permit repeated blocker
 reports, CI updates, or another review after a real code-review disposition.
+Pending test dispatch or workflow approval need not clear for this first review.
 
 The `gh` write wrapper independently re-reads the current head, issue comments,
 and reviews immediately before a marked POST. It fails closed when any lookup
@@ -805,8 +813,8 @@ If the active identity already posted a marked code-review disposition for the c
 - Do post a state-specific TTL nudge when it is due under the watch rules, even on the same SHA. Use only the nudge templates below, name the responsible actor and outstanding action, and respect the 48-business-hour limit for the same state and actor. A nudge neither authorizes another reviewer run nor consumes, replaces, or alters the existing disposition.
 
 The deferred-process exception above also permits the first review after a
-same-head process report. Recheck draft status, mergeability, DCO, issue
-acceptance, and required workflow approval before proceeding. Mark process
+same-head process report. Recheck draft status, mergeability, DCO, and issue
+acceptance before proceeding; track workflow approval separately. Mark process
 reports with the review-mode field only when no code review ran and no findings
 are being carried. Do not reinterpret an actual review as a process-only report.
 
@@ -1020,7 +1028,7 @@ Add `test:e2e-kubernetes` for gateway high availability or Kubernetes Secrets an
 
 Apply `test:windows` whenever a PR affects Windows support. This includes Windows or MSVC CI and `mise` tasks, Windows lock-file platform entries, the MXC driver, and `cfg(windows)` implementations or tests in otherwise cross-platform crates. Apply it alongside any applicable E2E label; it is not a substitute for runtime coverage.
 
-Applying `test:e2e`, `test:e2e-kubernetes`, `test:e2e:continuity`, or `test:windows` starts the matching workflow. For a PR from an outside contributor, each run waits until a maintainer approves it in the Actions tab. If runs are awaiting approval and you lack maintainer authority, or the operator did not authorize approving them, move to `gator:blocked` with reason `test_dispatch_required` and state that a maintainer must approve the pending runs.
+Applying `test:e2e`, `test:e2e-kubernetes`, `test:e2e:continuity`, or `test:windows` starts the matching workflow. For a PR from an outside contributor, each run waits until a maintainer approves it in the Actions tab. If approval is required but unauthorized or refused by the guarded helper, record `test_dispatch_required` and the exact human action. Continue any due code review before returning a blocked result. Do not defer reviewing new commits until workflow approval clears.
 
 `/ok to test` comments and copy-pr mirror checks are obsolete. With explicit
 operator authorization, approve a pending run using:
@@ -1064,8 +1072,15 @@ required gates are:
 - `OpenShell / E2E` when `test:e2e` is applied
 - Both x64 and ARM64 `Windows MSVC / PR lint and test` checks when `test:windows` is applied
 
-Only required checks and selected test suites gate progression. Non-required
-checks, including advisory compatibility review, never block review, label
+Required checks and selected test suites gate approval and all-clear, not code
+review. Do not submit an App approval, move to `gator:approval-needed` or
+`gator:merge-ready`, or claim the PR is clear until required CI and applicable
+test suites have actually passed on the current head. A queued or running
+workflow, an approved workflow, or a green summary for skipped runtime suites
+does not satisfy this gate. If a head changes while CI is pending or blocked,
+review the new delta without waiting for tests, preserving the review budget.
+
+Non-required checks, including advisory compatibility review, never block review, label
 transitions, or handoff, whether pending, failed, or awaiting approval. They may
 inform review findings, but their check status is not itself a blocker. If
 requiredness cannot be determined, report the lookup failure rather than treating
@@ -1112,6 +1127,10 @@ required CI. On an unchanged head, Gator can reuse the original review if
 every listed blocker and carried finding has a matching thread resolved by a
 maintainer listed in `MAINTAINERS.md`. If any clearance is unverifiable, App
 approval remains blocked.
+If the exact-head review was clean but recorded `gator:blocked` solely for
+`test_dispatch_required`, reuse it once required CI and applicable suites pass.
+Record no blocking or carried findings and `Maintainer decision required: no`
+in such a review; do not classify unresolved findings as a CI-only blocker.
 If the required `OpenShell / Maintainer Approval` rule is missing,
 report it in the result sentinel and wait for human approval. A missing check
 run is expected before a review triggers it.

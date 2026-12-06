@@ -156,6 +156,10 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 
 ## GitHub workflow approval
 
+Gator reviews new commits while test dispatch or CI is blocked. Required CI and
+applicable test suites must pass on the current head before PR approval or
+all-clear; skipped suites do not count as passing coverage.
+
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
 approval. Merging, reruns, and dispatch require separate authorization.

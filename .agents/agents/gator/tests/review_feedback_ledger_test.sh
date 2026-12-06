@@ -485,7 +485,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 24
+   abort unless manifest.fetch("payload_version") == 25
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -504,6 +504,18 @@ rg -Fq 'gh pr checks <pr-number> --required' "$GATOR_DIR/skills/gator-gate/SKILL
 rg -Fq 'Non-required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'checks, including advisory compatibility review, never block review' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'or approval-blocked required workflows do not defer initial or follow-up review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Do not defer reviewing new commits until workflow approval clears.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Pending test dispatch or workflow approval need not clear for this first review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'test suites have actually passed on the current head.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'or a green summary for skipped runtime suites' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'not code review. Review new commits and trusted feedback while CI is pending' \
+    "$GATOR_DIR/prompts/gator.md"
 # Keep security routing consistent across the gate, top-level prompt, and
 # independent reviewer; PR-owned regressions must remain actionable reviews.
 rg -Fq 'PR in that PR' "$GATOR_DIR/skills/gator-gate/SKILL.md"

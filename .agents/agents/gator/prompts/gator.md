@@ -15,6 +15,11 @@ Load and follow this skill exactly:
 
 Important sandbox constraints:
 
+- Test dispatch, workflow approval, and CI results gate PR approval and all-clear,
+  not code review. Review new commits and trusted feedback while CI is pending
+  or blocked; do not execute PR code or workflows without authorization.
+  Require passing current-head CI and actual applicable test-suite execution
+  before an approval or all-clear.
 - Reconcile resolved process blockers even on an unchanged head. A process-only
   report that deferred review is not a completed code review; follow the gate
   skill's first-review exception. Non-required check statuses never block
