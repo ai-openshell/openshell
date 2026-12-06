@@ -345,7 +345,7 @@ async fn a_child_follows_its_parents_policy_on_the_network() {
 
 #[tokio::test]
 async fn a_child_loses_a_provider_its_parent_loses() {
-    let provider = format!("e2e-child-provider-{}", std::process::id());
+    let provider = format!("e2e-child-provider-{}", short_id());
     // Any provider type the gateway has a profile for will do.
     let (profiles, _) = cli(&["provider", "profile", "list"]).await;
     let (provider_type, key) = [
@@ -513,6 +513,12 @@ impl Drop for TemplateGuard {
 
 /// Create a template whose sandboxes get `E2E_TEMPLATE_MARK=<mark>`, labelled
 /// for agents when `agent_usable` is true.
+/// A per-process suffix of at most five digits. Sandbox and template names
+/// are limited to 19 characters, and a Linux process id can have seven digits.
+fn short_id() -> u32 {
+    std::process::id() % 100_000
+}
+
 async fn create_template(name: &str, mark: &str, agent_usable: bool) -> TemplateGuard {
     let env = format!("E2E_TEMPLATE_MARK={mark}");
     let mut args = vec!["sandbox", "template", "create", name, "--env", &env];
@@ -527,9 +533,9 @@ async fn create_template(name: &str, mark: &str, agent_usable: bool) -> Template
 #[tokio::test]
 async fn an_agent_creates_children_only_from_templates_marked_for_agents() {
     ensure_workspace_member().await;
-    let id = std::process::id();
-    let approved = format!("e2e-agent-tpl-{id}");
-    let unlabelled = format!("e2e-plain-tpl-{id}");
+    let id = short_id();
+    let approved = format!("e2e-agent-t-{id}");
+    let unlabelled = format!("e2e-plain-t-{id}");
     let mark = format!("from-template-{id}");
     // Declared before the sandboxes, so they are dropped after them.
     let _approved_guard = create_template(&approved, &mark, true).await;
@@ -573,7 +579,7 @@ async fn an_agent_creates_children_only_from_templates_marked_for_agents() {
 
     // An unlabelled template and a missing one get the same answer, so an
     // agent cannot learn which templates exist.
-    let missing = format!("e2e-missing-tpl-{id}");
+    let missing = format!("e2e-none-t-{id}");
     for template in [&unlabelled, &missing] {
         let refused = mcp(
             &root,
@@ -649,7 +655,7 @@ async fn a_host_client_uses_the_tools_through_mcp_serve() {
         .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
 
-    let name = format!("e2e-bridge-{}", std::process::id());
+    let name = format!("e2e-bridge-{}", short_id());
     let created = bridge.tool("create_sandbox", json!({"name": name})).await;
     let guard = SandboxGuard::manage_existing(name.clone());
     assert_eq!(created["isError"], false, "{created}");
