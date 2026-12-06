@@ -626,6 +626,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_oci_credential_signing_without_signing_service() {
+        let val = serde_json::from_str::<EndpointConfig>(
+            r#"{"protocol": "rest", "credential_signing": "oci", "host": "objectstorage.us-chicago-1.oraclecloud.com", "port": 443}"#,
+        )
+        .unwrap();
+        let config = parse_l7_config(&val).expect("oci signing parses without signing_service");
+        assert_eq!(config.credential_signing, CredentialSigning::Oci);
+        assert!(config.credential_signing.is_oci());
+        assert!(!config.credential_signing.is_sigv4());
+        assert!(config.credential_signing.signs_requests());
+        assert!(!CredentialSigning::None.signs_requests());
+    }
+
+    #[test]
     fn parse_l7_config_websocket_protocol() {
         let val = serde_json::from_str::<EndpointConfig>(
             r#"{"protocol": "websocket", "host": "gateway.example.com", "port": 443}"#,
