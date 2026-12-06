@@ -616,23 +616,6 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("area:old", report["observed_labels"])
         self.assertFalse(report["checkpoint_verified"])
 
-    def test_expected_preview_payload_mismatch_blocks_before_any_write(self):
-        snapshot = self.prepared()
-        confirmed = preview(snapshot, self.result(snapshot), api=self.api)
-        confirmed["mutation_requests"][0]["data"]["variables"]["op0"]["labels"][0][
-            "rationale"
-        ] = "different confirmed payload"
-        report = self.apply(snapshot, expected_preview=confirmed)
-        self.assertEqual(report["status"], "stale")
-        self.assertEqual(self.api.writes, [])
-
-    def test_exact_expected_preview_payload_can_be_applied(self):
-        snapshot = self.prepared()
-        confirmed = preview(snapshot, self.result(snapshot), api=self.api)
-        self.assertEqual(
-            self.apply(snapshot, expected_preview=confirmed)["status"], "applied"
-        )
-
     def test_partial_bookkeeping_leftover_recovers_with_explicit_cleanup_cycle(self):
         self.api.labels = ["state:accepted", "area:platform"]
         snapshot = self.prepared()
@@ -1010,30 +993,6 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(report["status"], "applied")
         self.assertNotIn("meta:labeler-checkpoint", self.api.labels)
         self.assertNotIn("meta:labeler-checkpoint", report["preserve"])
-
-    def test_assessment_confirmation_binds_executor_even_without_rationale(self):
-        snapshot = self.prepared(
-            assessment_only=True, assessment_labels={"state:needs-info"}
-        )
-        outcome = {
-            "authorized": True,
-            "reviewed_labels": ["state:needs-info"],
-            "desired_labels": ["state:needs-info"],
-        }
-        confirmed = preview(
-            snapshot, {}, api=self.api, assessment=outcome, executor="maintainer"
-        )
-        self.trusted.add("other")
-        self.api.actor = "other"
-        report = self.apply(
-            snapshot,
-            {},
-            assessment=outcome,
-            executor="other",
-            expected_preview=confirmed,
-        )
-        self.assertEqual(report["status"], "stale")
-        self.assertEqual(self.api.writes, [])
 
     def test_cli_human_summary_keeps_stdout_as_json(self):
         snapshot = self.prepared()

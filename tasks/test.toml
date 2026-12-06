@@ -127,9 +127,12 @@ run = "uv run --no-project python -m unittest discover -s tasks/scripts -p stale
 hide = true
 
 ["test:labeling-agent"]
-description = "Test the labeler offline"
+description = "Test labeler classification, reconciliation, and sandbox packaging offline"
 env.PYTHONPATH = ".agents/agents/labeler:.agents/agents/labeler/bin:tasks/scripts"
-run = "uv run --no-project python -m unittest discover -s .agents/agents/labeler/tests -p '*_test.py'"
+run = [
+  "uv run --no-project python -m unittest discover -s .agents/agents/labeler/tests -p '*_test.py'",
+  "bash .agents/agents/labeler/tests/launch_test.sh",
+]
 hide = true
 
 [e2e]

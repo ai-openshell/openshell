@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Set up labeler gateway
+description: Install a selected CLI release and authenticate to tools
+inputs:
+  version:
+    description: OpenShell release tag containing the agent launcher APIs
+    required: true
+  issuer:
+    description: Entra OIDC issuer configured on tools
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CLI_VERSION: ${{ inputs.version }}
+        OIDC_ISSUER: ${{ inputs.issuer }}
+      run: |
+        set -euo pipefail
+        : "${CLI_VERSION:?Set LABELER_CLI_VERSION}"
+        : "${OIDC_ISSUER:?Set TOOLS_OIDC_ISSUER}"
+        directory=$(mktemp -d)
+        gh release download "$CLI_VERSION" --repo ai-openshell/openshell \
+          --pattern openshell-x86_64-unknown-linux-musl.tar.gz --dir "$directory"
+        tar -xzf "$directory/openshell-x86_64-unknown-linux-musl.tar.gz" -C "$directory"
+        sudo install "$directory/openshell" /usr/local/bin/openshell
+        openshell gateway add https://tools.sh.nvidia.com --name tools \
+          --oidc-issuer "$OIDC_ISSUER" \
+          --oidc-client-id 5f1555c1-3466-4606-9d98-1e69423342ae
+        openshell gateway login tools

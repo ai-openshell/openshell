@@ -238,3 +238,16 @@ Run it through the generic launcher:
   --gateway docker-dev \
   "Run gator on PR 1536 and keep watching until it closes or merges."
 ```
+
+### Optional launch credentials
+
+Manifest credentials default to `required: true`. Set `required: false` on a
+credential to skip an empty host value, for example when a provider accepts
+either an API key or an OAuth token. Nonempty optional values are exported and
+passed just like required credentials. Provider profiles declare their own
+credential requirements; the agent wrapper must check that an acceptable
+combination is available before launch. See the [labeler](../../.agents/agents/labeler/README.md).
+
+The `labeler` harness adapter runs deterministic Python orchestration once. Its
+JSON assignment carries runner arguments; the classifier inside that runner
+uses headless Claude Code. The standard supervisor records its result marker.

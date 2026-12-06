@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["anthropic==2.10.0"]
+# dependencies = []
 # ///
 
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preview or explicitly apply one issue/PR classification through the shared helper."""
+"""Classify and reconcile one issue/PR through the shared helper."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
-import os
 import sys
 import time
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,7 +28,6 @@ from classifier import (
     DEFAULT_TIMEOUT_SECONDS,
     AgentConfig,
     classify,
-    create_client,
     session_request,
 )
 from events import item_number
@@ -94,6 +92,32 @@ def evidence_payload(snapshot, packets):
     return payload
 
 
+def mutation_commands(report):
+    """Render exact phased gh requests, including their stdin payloads."""
+    import shlex
+
+    return [
+        "printf '%s' "
+        + shlex.quote(json.dumps(request["data"]))
+        + " | "
+        + shlex.join(
+            [
+                "gh",
+                "api",
+                "--include",
+                "--method",
+                request["method"],
+                "-H",
+                "Accept: application/vnd.github+json",
+                request["path"],
+                "--input",
+                "-",
+            ]
+        )
+        for request in report.get("mutation_requests", [])
+    ]
+
+
 def run(
     repository,
     number,
@@ -103,50 +127,21 @@ def run(
     trusted_actors,
     executor=None,
     force=False,
-    apply_saved=False,
-    request_preview=False,
+    dry_run=False,
     config=None,
     timeout=DEFAULT_TIMEOUT_SECONDS,
     max_rounds=4,
-    client=None,
+    classifier=classify,
     clock=time.monotonic,
 ):
     """Delegate all eligibility, semantic validation, writes and checkpoints."""
     directory = Path(directory).absolute()
     executions = []
-    clients = ExitStack()
     stage = "prepare"
     report = helper._report({"repository": repository, "number": number}, "error")
     try:
         if not math.isfinite(timeout) or timeout <= 0 or not 1 <= max_rounds <= 8:
             raise ValueError("Positive finite timeout and 1..8 rounds are required")
-        if apply_saved and (force or request_preview):
-            raise ValueError("Saved application cannot use force or request preview")
-        if apply_saved:
-            stage = "apply"
-            snapshot = read(directory / "manifest.json")
-            if (
-                snapshot["repository"].casefold() != repository.casefold()
-                or snapshot["number"] != number
-            ):
-                raise ValueError("Saved snapshot does not match the requested item")
-            executions = read(directory / "executions.json")
-            result = read(directory / "result.json")
-            expected = read(directory / "preview.json")
-            report = helper.apply(
-                snapshot,
-                result,
-                api=api,
-                trusted_actors=trusted_actors,
-                executor=executor,
-                expected_preview=expected,
-            )
-            write(directory / "applied.json", report)
-            return report | {
-                "executions": executions,
-                "artifact_directory": str(directory),
-            }
-
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any(directory.iterdir()):
             raise ValueError("Use a new empty output directory for preparation")
@@ -166,7 +161,7 @@ def run(
         packets = [read(snapshot["packet_path"])]
         stage = "classify"
         if config is None:
-            raise ValueError("Configure agent ID, pinned version and environment ID")
+            config = AgentConfig()
         if config.budget_cents < max_rounds:
             raise ValueError("Budget cents must cover at least one cent per round")
         # Bound the sum of all independent session ceilings by the invocation budget.
@@ -180,40 +175,43 @@ def run(
                 trusted_instructions,
                 evidence_payload(snapshot, packets),
             )
-            if request_preview:
-                write(directory / "request.json", request)
-                report.update(
-                    status="ready",
-                    classifier_required=True,
-                    diagnostics=["Request saved; no CMA session or label writes"],
-                )
-                return report | {"artifact_directory": str(directory)}
             remaining = deadline - clock()
             if remaining <= 0:
                 raise ValueError("Runner exceeded the classification deadline")
-            if client is None:
-                client = clients.enter_context(
-                    create_client(os.environ.get("ANTHROPIC_API_KEY", ""))
-                )
-
-            def record_session(session_id, round_id=round_number + 1):
-                executions.append(
-                    {"session_id": session_id, "round": round_id, "status": "started"}
-                )
-                write(directory / "executions.json", executions)
-
-            completion = classify(
-                client, request, timeout=remaining, on_session=record_session
+            executions.append(
+                {
+                    "round": round_number + 1,
+                    "status": "started",
+                    "session_id": request["session_id"],
+                }
             )
-            executions[-1]["status"] = "completed"
+            write(directory / "executions.json", executions)
+            completion = classifier(request, timeout=remaining)
+            executions[-1].update(
+                status="completed", session_id=completion.get("session_id")
+            )
             write(directory / "executions.json", executions)
             proposal = completion["proposal"]
             write(directory / f"proposal-{round_number + 1}.json", proposal)
             if "expand_evidence" not in proposal:
                 write(directory / "result.json", proposal)
-                stage = "preview"
-                report = helper.preview(snapshot, proposal, api=api, executor=executor)
-                write(directory / "preview.json", report)
+                stage = "preview" if dry_run else "apply"
+                if dry_run:
+                    report = helper.preview(
+                        snapshot, proposal, api=api, executor=executor
+                    )
+                    report["commands"] = mutation_commands(report)
+                else:
+                    report = helper.apply(
+                        snapshot,
+                        proposal,
+                        api=api,
+                        trusted_actors=trusted_actors,
+                        executor=executor,
+                    )
+                write(
+                    directory / ("preview.json" if dry_run else "applied.json"), report
+                )
                 return report | {
                     "executions": executions,
                     "artifact_directory": str(directory),
@@ -277,8 +275,6 @@ def run(
             stage=stage, executions=executions, artifact_directory=str(directory)
         )
         return report
-    finally:
-        clients.close()
     raise RuntimeError("Unreachable classification loop")
 
 
@@ -287,7 +283,7 @@ def main(argv=None, *, api=None):
     parser.add_argument(
         "item", help="One issue/PR number or same-repository GitHub URL"
     )
-    parser.add_argument("--repo", default="NVIDIA/OpenShell")
+    parser.add_argument("--repo", default="ai-openshell/openshell")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--trusted-actor", action="append", required=True)
     parser.add_argument("--executor")
@@ -296,20 +292,8 @@ def main(argv=None, *, api=None):
         action="store_true",
         help="Human override of unchanged detection only",
     )
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument(
-        "--apply",
-        action="store_true",
-        help="Explicitly authorize the saved exact one-item preview",
-    )
-    modes.add_argument(
-        "--request-preview",
-        action="store_true",
-        help="Save CMA request without invoking the model",
-    )
-    parser.add_argument("--agent-id")
-    parser.add_argument("--agent-version", type=int)
-    parser.add_argument("--environment-id")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--model", default=AgentConfig().model)
     parser.add_argument(
         "--budget-cents",
         type=int,
@@ -328,16 +312,7 @@ def main(argv=None, *, api=None):
     api = api if api is not None else GitHubClient()
     try:
         number = item_number(args.item, args.repo)
-        config = (
-            AgentConfig(
-                args.agent_id,
-                args.agent_version,
-                args.environment_id,
-                args.budget_cents,
-            )
-            if args.agent_id and args.agent_version and args.environment_id
-            else None
-        )
+        config = AgentConfig(model=args.model, budget_cents=args.budget_cents)
         report = run(
             args.repo,
             number,
@@ -346,15 +321,28 @@ def main(argv=None, *, api=None):
             trusted_actors=set(args.trusted_actor),
             executor=args.executor,
             force=args.force,
-            apply_saved=args.apply,
-            request_preview=args.request_preview,
+            dry_run=args.dry_run,
             config=config,
             timeout=args.timeout,
             max_rounds=args.max_rounds,
         )
     except (ValueError, OSError) as exc:
         report = helper._failure(helper._report({}, "error"), exc, api)
+    for command in report.get("commands", []):
+        print(command)
     print(json.dumps(report, ensure_ascii=False))
+    runtime_status = (
+        "complete"
+        if report["status"]
+        in {"ready", "preview", "applied", "no-op", "unchanged", "skipped"}
+        else "blocked"
+        if report["status"] in {"held", "prerequisite", "stale"}
+        else "terminal_failure"
+    )
+    print(
+        "OPENSHELL_AGENT_RESULT "
+        + json.dumps({"status": runtime_status, "reason": report["status"]})
+    )
     if args.human:
         print(format_report(report), file=sys.stderr)
     status = report["status"]

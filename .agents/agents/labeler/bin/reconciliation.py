@@ -695,7 +695,6 @@ def apply(
     trusted_actors: set[str],
     bookkeeping_label: str | None = DEFAULT_BOOKKEEPING_LABEL,
     assessment: dict | None = None,
-    expected_preview: dict | None = None,
     executor: str | None = None,
 ) -> dict:
     """Recheck under a local lock, write once, then separately verify live facts."""
@@ -714,25 +713,6 @@ def apply(
             )
             if report["status"] != "preview":
                 return report
-            if expected_preview is not None:
-                if (
-                    not isinstance(expected_preview, dict)
-                    or expected_preview.get("status") != "preview"
-                ):
-                    return _report(
-                        snapshot,
-                        "held",
-                        "Expected preview must be the separately confirmed preview report",
-                    )
-                confirmed = ("mutation_requests", "ordered_writes", "executor")
-                if any(
-                    expected_preview.get(key) != report.get(key) for key in confirmed
-                ):
-                    return _report(
-                        snapshot,
-                        "stale",
-                        "The current exact mutation payload differs from the confirmed preview",
-                    )
             if report["executor"] not in actors:
                 return _report(
                     snapshot,
@@ -905,8 +885,6 @@ def main(argv=None, *, api=None):
             )
         if command in {"prepare", "apply"}:
             sub.add_argument("--trusted-actor", action="append", required=True)
-        if command == "apply":
-            sub.add_argument("--expected-preview", type=Path)
         if command == "prepare":
             sub.add_argument("--assessment-policy", type=Path)
     args = parser.parse_args(argv)
@@ -955,9 +933,6 @@ def main(argv=None, *, api=None):
                 options: dict = (
                     {
                         "trusted_actors": set(args.trusted_actor),
-                        "expected_preview": read(args.expected_preview)
-                        if args.expected_preview
-                        else None,
                     }
                     if args.command == "apply"
                     else {}

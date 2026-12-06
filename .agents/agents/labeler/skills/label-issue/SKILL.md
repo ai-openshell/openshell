@@ -11,12 +11,11 @@ Return the complete content-derived classification. Existing labels are reconcil
 
 ## Prepare and inspect
 
-For the managed end-to-end path, use
-`uv run --no-project .agents/agents/labeler/run.py <number-or-URL>`
-with the identity, CMA configuration and output directory in the
-[runner setup](../../README.md). Preview is the default; authorized `--apply`
-uses the saved exact preview without reclassification. `--request-preview`
-saves the model request without a session.
+For the sandboxed end-to-end path, use
+`.agents/agents/labeler/run.sh <number-or-URL>` with the identity and image
+configuration in the [runner setup](../../README.md). One run classifies and
+applies labels. Add `--dry-run` after the launcher/runner `--` separator to print
+exact planned commands without applying labels.
 
 Use the [commands and result contract](references/result-contract.md) to prepare evidence, preview labels and apply changes.
 

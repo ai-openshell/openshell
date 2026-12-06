@@ -317,6 +317,7 @@ providers.each_with_index do |provider, index|
     prefix = "PROVIDER_#{index}_CREDENTIAL_#{credential_index}"
     emit "#{prefix}_ENV", credential.fetch("env")
     emit "#{prefix}_EXPORT", credential.fetch("export", true)
+    emit "#{prefix}_REQUIRED", credential.fetch("required", true)
     emit "#{prefix}_KIND", source.fetch("kind", "value")
     emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
@@ -856,6 +857,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         prefix="PROVIDER_${provider_index}_CREDENTIAL_${credential_index}"
         env_var="${prefix}_ENV"
         export_var="${prefix}_EXPORT"
+        required_var="${prefix}_REQUIRED"
         kind_var="${prefix}_KIND"
         command_var="${prefix}_COMMAND"
         path_var="${prefix}_PATH"
@@ -864,7 +866,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         path_env_var="${prefix}_PATH_ENV"
         credential_env="${!env_var}"
         credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
-        [[ -n "$credential_value" ]] || fail "empty credential value: $provider_name/$credential_env"
+        if [[ -z "$credential_value" ]]; then
+            [[ "${!required_var}" == false ]] && continue
+            fail "empty credential value: $provider_name/$credential_env"
+        fi
         if [[ "${!export_var}" == "true" ]]; then
             export "$credential_env=$credential_value"
         fi
