@@ -4,11 +4,10 @@
 use clap::{ArgAction, Parser};
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use tracing::info;
 
 use openshell_core::VERSION;
+use openshell_core::external_driver_socket::standalone::{ListenMode, TransportArgs};
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_driver_kubernetes::{
@@ -37,16 +36,8 @@ struct Args {
     #[arg(long, env = "OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS",
         value_parser = clap::value_parser!(u64).range(1..=86_400))]
     sandbox_attach_request_timeout_seconds: Option<u64>,
-    /// Public compute-driver Unix socket used by an external gateway.
-    #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_SOCKET")]
-    bind_socket: Option<PathBuf>,
-
-    #[arg(
-        long,
-        env = "OPENSHELL_COMPUTE_DRIVER_BIND",
-        default_value = "127.0.0.1:50061"
-    )]
-    bind_address: SocketAddr,
+    #[command(flatten)]
+    transport: TransportArgs,
 
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
@@ -240,6 +231,7 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let transport = args.transport.listen_mode()?;
     let _tracing = openshell_otel::install_driver_tracing(
         openshell_driver_kubernetes::otel_tracing::TRACING,
         openshell_otel::DriverTracingConfig {
@@ -360,33 +352,34 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     };
-    if let Some(socket_path) = args.bind_socket {
-        let listener = openshell_core::external_driver_socket::bind_private(&socket_path)
-            .map_err(|err| miette::miette!("{err}"))?;
-        let _cleanup =
-            openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
-        info!(socket = %socket_path.display(), "Starting Kubernetes compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
-            .serve_with_incoming_shutdown(
-                openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
-                shutdown,
-            )
-            .await
-            .into_diagnostic()
-    } else {
-        info!(address = %args.bind_address, "Starting Kubernetes compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
-            .serve_with_shutdown(args.bind_address, shutdown)
-            .await
-            .into_diagnostic()
+    let server = tonic::transport::Server::builder()
+        .layer(openshell_otel::compute_driver_rpc_layer())
+        .add_service(service)
+        .add_service(configuration_updates_service)
+        .add_service(app_endpoints_service);
+    match transport {
+        ListenMode::Unix(socket_path) => {
+            let listener =
+                openshell_core::external_driver_socket::bind_in_owned_directory(&socket_path)
+                    .map_err(|err| miette::miette!("{err}"))?;
+            let _cleanup =
+                openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
+            info!(socket = %socket_path.display(), "Starting Kubernetes compute driver");
+            server
+                .serve_with_incoming_shutdown(
+                    openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
+                    shutdown,
+                )
+                .await
+                .into_diagnostic()
+        }
+        ListenMode::Tcp(address) => {
+            tracing::warn!(%address, "Starting Kubernetes compute driver with unauthenticated TCP");
+            server
+                .serve_with_shutdown(address, shutdown)
+                .await
+                .into_diagnostic()
+        }
     }
 }
 
