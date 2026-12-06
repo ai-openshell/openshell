@@ -483,6 +483,25 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption upgrade
 ```
 
+### Destructive suites (`tests/suites/destructive/`)
+
+A destructive test changes the gateway for every sandbox: it sets global
+settings, scales or restarts the gateway or supervisors, upgrades the Helm
+release, or reconfigures SPIRE. If the runner applies the change between test
+phases instead, the test is a continuity scenario.
+
+Each test calls `testkit::require_disposable_gateway()` first. It fails unless
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, which every tmachine environment sets, so
+a destructive test never runs against a shared gateway. Restore anything the
+test changes, even when it fails, with `cx.on_cleanup`. Each package gets its
+own CI row with `"test_threads":1`, so its tests never overlap:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-ha \
+  --family destructive --package kubernetes-ha --test-threads 1
+```
+
 ### E2E Python image (`e2e/workload/`)
 
 `mise run e2e:python-image:build` builds `openshell/e2e-python:dev` from
@@ -510,6 +529,7 @@ against published core gateways.
 | A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
 | Driver-specific behavior | `tests/suites/drivers/<driver>`; use the Podman suite as a model. |
 | State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
+| To change the gateway for every sandbox: global settings, scaling, restarts, upgrades | [Destructive suites](#destructive-suites-testssuitesdestructive) |
 
 If your test needs an environment or suite that doesn't exist yet, ask a
 maintainer where to add it.
@@ -687,7 +707,34 @@ builds in `branch-e2e.yml` and `rust-cache.yml`. The Docker and Podman driver
 suites (`tests/suites/drivers/{docker,podman}`) check what the driver does with
 a sandbox's containers when its workload stops or an ephemeral sandbox
 finishes. The Podman suite also compares OpenShell and direct Podman
-user-namespace mappings.
+user-namespace mappings. The Kubernetes driver suite
+(`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
+sandbox. Each of its packages needs one way of installing the chart: `runtime`
+runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
+`workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
+and `credential-drivers` on `k3s-credentials-secrets` and
+`k3s-credentials-vault`. Conformance also runs on `k3s-workspace-managed` and
+both credential installers, but not on `k3s-workspace-operator`, where a
+workspace needs a namespace an operator provisioned (#2971). Every k3s
+installer publishes the cluster's kubeconfig and the release namespace for
+`tests/support/kube`.
+
+A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
+playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
+depends on, such as PostgreSQL or OpenBao, then Helm values files applied in
+order, mTLS, and variables published to tests. Add a variant there rather than
+a new playbook. CI rebuilds installer layers on every run but caches the
+`ubuntu-k3s` setup layer, so `ansible/playbooks/k3s.yaml` stages the Agent
+Sandbox manifest, the fixture charts and the images they use. A fixture that
+deploys a new image adds its manifest or chart there, so installers need no
+network.
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-workspace-managed \
+  --family drivers/kubernetes --package workspace-managed
+```
+
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
 the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
 with every installer; CI runs it with `rpm`:
@@ -819,14 +866,6 @@ Run the VM-backed Rust CLI e2e suite:
 
 ```shell
 mise run e2e:vm
-```
-
-Run the targeted Kubernetes credential-driver e2e suite. This deploys an
-OpenBao fixture for the Vault-compatible driver path and validates Kubernetes
-Secrets and Vault storage backends one at a time:
-
-```shell
-mise run e2e:kubernetes:credential-drivers
 ```
 
 ### Kubernetes E2E (`e2e/rust/e2e-kubernetes.sh`)
@@ -980,14 +1019,9 @@ Available task variants:
 | `e2e:kubernetes` | Default Rust e2e against Helm-deployed gateway |
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
-| `e2e:kubernetes:credential-drivers` | Kubernetes Secrets and Vault credential storage |
-| `e2e:kubernetes:workspace-managed` | Managed workspace mode (auto-created namespaces) |
-| `e2e:kubernetes:workspace-operator` | Operator workspace mode (pre-provisioned namespaces) |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
 | `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
-| `e2e:kubernetes:shared-supervisor-ha` | Two-replica shared supervisor pool behind two gateway replicas on PostgreSQL: kills the member that owns a sandbox and checks the sandbox is adopted, not restarted; crashes and restarts gateways and checks each sandbox's session stays on its supervisor's gateway |
-| `e2e:kubernetes:shared-supervisor-scaling` | One-member shared supervisor pool: scales it to two members and back with `helm upgrade`, checking sandboxes stay running and the removed member hands its sandboxes off |
 | `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
 Kubernetes e2e environment variables:
@@ -1038,6 +1072,5 @@ The harness (`e2e/rust/src/harness/`) provides:
 | `OPENSHELL_GATEWAY` | Override active gateway name for E2E tests |
 | `OPENSHELL_GATEWAY_ENDPOINT` | Run E2E tests against an existing plaintext HTTP gateway endpoint |
 | `OPENSHELL_E2E_DRIVER` | Driver name exported by the e2e gateway wrapper (`docker`, `podman`, or `vm`) |
-| `OPENSHELL_E2E_CREDENTIAL_DRIVERS` | Enables the Kubernetes credential-driver fixture path in `e2e/with-kube-gateway.sh` |
 | `OPENSHELL_E2E_KUBE_CONTEXT` | kubectl context for Kubernetes e2e (skips ephemeral k3d) |
 | `OPENSHELL_E2E_KUBE_TEST` | Scope Kubernetes e2e to a single test by name |
