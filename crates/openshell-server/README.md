@@ -523,6 +523,35 @@ OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Goo
   mise run test:gateway-service-auth:browser
 ```
 
+## Child sandboxes and `/mcp`
+
+Experimental, behind `experimental_enable_child_sandboxes`. With the setting
+off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
+sync, refuses a list by parent, and takes no extra lock on a delete or a
+provider detach.
+
+A child records its parent's name and id, copies its parent's latest policy
+when it is created, and may use only providers its parent has. Creating a
+child, or attaching a provider to one, takes the parent's sandbox key with the
+child's (`MutationScope::ChildSandbox`), so the per-parent child limit holds
+across replicas. A parent's delete takes the same key and is refused while a
+child exists or is still being deleted. A parent's policy commit copies the new
+revision into every child; the same pass runs at startup and every 30 seconds.
+Detaching a provider from a parent removes it from its children in the same
+step, under the workspace key, so a later attach does not return it to them.
+Configuration, readiness and provider token requests all treat a child's
+provider as attached only while its parent has it.
+
+`/mcp` (`mcp.rs`) is plain HTTP JSON-RPC. Each tool call is rebuilt as a gRPC
+request and sent through the connection's own gRPC stack, so authentication,
+authorization, rate limits and interceptors apply as for any caller. A sandbox
+caller reaches six methods (create, list, list templates, exec, delete, logs),
+only on requests that carry the in-process `McpOrigin` marker, and only for its
+own children. A sandbox may create children only while the user it was created
+on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member. Each tool
+call emits one API Activity event; an exec's arguments are recorded only with
+`capture_exec_command`.
+
 ## Application URL publication
 
 See [Supervisor application listener](../../docs/how-it-works/gateways/configuration.mdx#supervisor-application-listener)
