@@ -1544,6 +1544,33 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         Ok(existing)
     }
 
+    pub async fn get_many(
+        &self,
+        object_type: &str,
+        ids: &[String],
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let mut records = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(EXISTING_IDS_BATCH_SIZE) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version FROM objects WHERE object_type = ",
+            );
+            query.push_bind(object_type).push(" AND id IN (");
+            let mut separated = query.separated(", ");
+            for id in ids {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+
+            let rows = query
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_db_error(&e))?;
+            records.extend(rows.into_iter().map(row_to_object_record));
+        }
+        Ok(records)
+    }
+
     pub async fn count_in_workspace(
         &self,
         object_type: &str,

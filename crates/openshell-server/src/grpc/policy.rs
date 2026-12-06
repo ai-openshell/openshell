@@ -80,6 +80,9 @@ use openshell_core::proto::{
     L7DenyRule, L7Rule, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, Provider, Sandbox,
     SandboxPolicy as ProtoSandboxPolicy, StaticCredentialEndpointBinding,
 };
+use openshell_core::proto::{
+    PeerGetSandboxLogsRequest, PeerPublishSandboxEventsRequest, PeerPublishSandboxEventsResponse,
+};
 use openshell_core::telemetry::{
     LifecycleOperation, LifecycleResource, PolicyDecisionOperation, TelemetryOutcome,
 };
@@ -5502,6 +5505,56 @@ pub(super) async fn handle_get_sandbox_logs(
     .await?;
     let sandbox_id = sandbox.object_id();
 
+    if let Some(endpoint) = crate::supervisor_session::log_home_peer(state, sandbox_id).await {
+        let request = PeerGetSandboxLogsRequest {
+            sandbox_id: sandbox_id.to_string(),
+            request: Some(req.clone()),
+        };
+        match crate::supervisor_session::forward_sandbox_logs_to_peer(state, &endpoint, request)
+            .await
+        {
+            Ok(response) => return Ok(Response::new(response)),
+            Err(status) => {
+                debug!(endpoint, error = %status, "log home unreachable; serving local sandbox logs");
+            }
+        }
+    }
+    sandbox_logs_here(state, sandbox_id, req).map(Response::new)
+}
+
+pub(super) fn handle_peer_get_sandbox_logs(
+    state: &Arc<ServerState>,
+    request: Request<PeerGetSandboxLogsRequest>,
+) -> Result<Response<GetSandboxLogsResponse>, Status> {
+    super::provider_readiness::ensure_peer_request(&request)?;
+    let PeerGetSandboxLogsRequest {
+        sandbox_id,
+        request,
+    } = request.into_inner();
+    let req = request.ok_or_else(|| Status::invalid_argument("request is required"))?;
+    sandbox_logs_here(state, &sandbox_id, req).map(Response::new)
+}
+
+pub(super) fn handle_peer_publish_sandbox_events(
+    state: &Arc<ServerState>,
+    request: Request<PeerPublishSandboxEventsRequest>,
+) -> Result<Response<PeerPublishSandboxEventsResponse>, Status> {
+    super::provider_readiness::ensure_peer_request(&request)?;
+    for routed in request.into_inner().events {
+        if let Some(event) = routed.event {
+            state
+                .tracing_log_bus
+                .publish_here(&routed.sandbox_id, event);
+        }
+    }
+    Ok(Response::new(PeerPublishSandboxEventsResponse {}))
+}
+
+fn sandbox_logs_here(
+    state: &ServerState,
+    sandbox_id: &str,
+    req: GetSandboxLogsRequest,
+) -> Result<GetSandboxLogsResponse, Status> {
     let lines = if req.lines == 0 { 2000 } else { req.lines };
     let tail = state.tracing_log_bus.tail(sandbox_id, lines as usize);
 
@@ -5540,7 +5593,7 @@ pub(super) async fn handle_get_sandbox_logs(
         })
         .collect();
 
-    Ok(Response::new(GetSandboxLogsResponse { logs, buffer_total }))
+    Ok(GetSandboxLogsResponse { logs, buffer_total })
 }
 
 /// How often an open push stream re-reads its sandbox record to detect that

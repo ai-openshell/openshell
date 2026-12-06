@@ -128,6 +128,9 @@ pub struct SessionRuntimeContext {
     pub instance_id: String,
     /// Publishes the currently accepted gateway session to sibling reporters.
     pub session_id_updates: Option<watch::Sender<Option<String>>>,
+    /// Publishes the endpoint of the gateway that accepted the latest session,
+    /// the sandbox's parent gateway.
+    pub accepted_gateway: Option<watch::Sender<Option<String>>>,
     /// Applies streamed configuration updates to the running supervisor.
     pub config_apply_tx: mpsc::Sender<ConfigApplyRequest>,
     /// Publishes whether the current session pushes configuration, so the
@@ -431,6 +434,7 @@ pub fn spawn_with_readiness(
         terminating,
         instance_id: runtime.instance_id,
         session_id_updates: runtime.session_id_updates,
+        accepted_gateway: runtime.accepted_gateway,
         config_apply_tx: runtime.config_apply_tx,
         config_push_updates: runtime.config_push_updates,
         gateway_home: runtime.gateway_home,
@@ -451,6 +455,7 @@ struct SessionConfig {
     instance_id: String,
     /// Publishes the currently accepted session to sibling control-plane reporters.
     session_id_updates: Option<watch::Sender<Option<String>>>,
+    accepted_gateway: Option<watch::Sender<Option<String>>>,
     config_apply_tx: mpsc::Sender<ConfigApplyRequest>,
     /// Publishes whether the current session pushes configuration. A
     /// reconnect to a gateway that does not push resumes polling.
@@ -790,6 +795,15 @@ async fn run_single_session(
         .map_or(5, |value| value.as_secs().max(5));
     if let Some(updates) = &config.session_id_updates {
         updates.send_replace(Some(accepted.session_id.clone()));
+    }
+    if let Some(updates) = &config.accepted_gateway {
+        updates.send_if_modified(|current| {
+            let changed = current.as_deref() != Some(target.url());
+            if changed {
+                *current = Some(target.url().to_string());
+            }
+            changed
+        });
     }
     let event = session_established_event(
         &openshell_ocsf::ctx::ctx(),
@@ -1565,6 +1579,7 @@ mod ocsf_event_tests {
                 terminating: Arc::new(AtomicBool::new(false)),
                 instance_id: "instance-1".into(),
                 session_id_updates: None,
+                accepted_gateway: None,
                 config_apply_tx: mpsc::channel(1).0,
                 config_push_updates: watch::channel(false).0,
                 gateway_home: None,
