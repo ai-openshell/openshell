@@ -7,26 +7,25 @@
 //! raw passthrough so inspection and rewriting cannot expose response payloads.
 
 use crate::l7::relay::{L7EvalContext, evaluate_l7_request};
-use crate::l7::{EnforcementMode, L7RequestInfo};
-use crate::opa::{PolicyGenerationGuard, TunnelPolicyEngine};
+use crate::l7::{EnforcementMode, L7Decision, L7RequestInfo};
+use crate::policy_engine::TunnelPolicyEngine;
+use crate::policy_types::PolicyGenerationGuard;
+use crate::telemetry::egress_emit;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_core::secrets::{SecretResolver, contains_reserved_credential_marker};
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, Endpoint, NetworkActivityBuilder, SeverityId, StatusId,
-    ocsf_emit,
 };
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_TEXT_MESSAGE_BYTES: usize = openshell_supervisor_middleware::MAX_MIDDLEWARE_PAYLOAD_BYTES;
-pub const MAX_CONCURRENT_WEBSOCKET_ASSEMBLIES: usize = 32;
-pub const MAX_QUEUED_WEBSOCKET_ASSEMBLIES: usize = MAX_CONCURRENT_WEBSOCKET_ASSEMBLIES * 2;
 const MAX_RAW_FRAME_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MESSAGE_FRAGMENTS: usize = 4096;
 const TEXT_MESSAGE_ASSEMBLY_IDLE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
@@ -39,61 +38,10 @@ const OPCODE_BINARY: u8 = 0x2;
 const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xA;
+const CREDENTIAL_PLACEMENT_MISMATCH: &str = "websocket credential placement mismatch";
 const CREDENTIAL_ENDPOINT_MISMATCH: &str = "websocket credential endpoint mismatch";
 
-#[derive(Clone, Debug)]
-pub struct WebSocketAssemblyBudget {
-    active: Arc<Semaphore>,
-    waiters: Arc<Semaphore>,
-}
-
-impl Default for WebSocketAssemblyBudget {
-    fn default() -> Self {
-        Self::new(
-            MAX_CONCURRENT_WEBSOCKET_ASSEMBLIES,
-            MAX_QUEUED_WEBSOCKET_ASSEMBLIES,
-        )
-    }
-}
-
-impl WebSocketAssemblyBudget {
-    pub fn new(active: usize, waiters: usize) -> Self {
-        Self {
-            active: Arc::new(Semaphore::new(active)),
-            waiters: Arc::new(Semaphore::new(waiters)),
-        }
-    }
-
-    pub async fn reserve(&self) -> Result<WebSocketAssemblyAdmissionOutcome> {
-        if let Ok(active) = Arc::clone(&self.active).try_acquire_owned() {
-            return Ok(WebSocketAssemblyAdmissionOutcome::Admitted(
-                WebSocketAssemblyAdmission { _active: active },
-            ));
-        }
-        let Ok(waiter) = Arc::clone(&self.waiters).try_acquire_owned() else {
-            return Ok(WebSocketAssemblyAdmissionOutcome::QueueExhausted);
-        };
-        let active = Arc::clone(&self.active)
-            .acquire_owned()
-            .await
-            .map_err(|_| miette!("websocket assembly admission semaphore closed"))?;
-        drop(waiter);
-        Ok(WebSocketAssemblyAdmissionOutcome::Admitted(
-            WebSocketAssemblyAdmission { _active: active },
-        ))
-    }
-}
-
-#[derive(Debug)]
-pub struct WebSocketAssemblyAdmission {
-    _active: OwnedSemaphorePermit,
-}
-
-#[derive(Debug)]
-pub enum WebSocketAssemblyAdmissionOutcome {
-    Admitted(WebSocketAssemblyAdmission),
-    QueueExhausted,
-}
+pub use openshell_policy_runtime_interface::l7::websocket::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WebSocketTerminationCause {
@@ -582,7 +530,27 @@ where
     }
     if let Err(termination) = &result {
         let error = termination.error.to_string();
-        if error.contains(CREDENTIAL_ENDPOINT_MISMATCH) {
+        if error.contains(CREDENTIAL_PLACEMENT_MISMATCH) {
+            egress_emit!(
+                NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                    .activity(ActivityId::Fail)
+                    .action(ActionId::Denied)
+                    .disposition(DispositionId::Blocked)
+                    .severity(SeverityId::High)
+                    .status(StatusId::Failure)
+                    .dst_endpoint(Endpoint::from_domain(host, port))
+                    .firewall_rule(options.policy_name, "credential-binding")
+                    .message("WebSocket credential use denied: unauthorized request location")
+                    .status_detail("credential_placement_mismatch")
+                    .build()
+            );
+            egress_emit!(crate::l7::build_credential_placement_mismatch_finding(
+                options.policy_name,
+                host,
+                Some("websocket"),
+            ));
+            let _ = write_policy_violation_close(&mut client_write).await;
+        } else if error.contains(CREDENTIAL_ENDPOINT_MISMATCH) {
             emit_credential_endpoint_mismatch(host, port, options.policy_name);
             let _ = write_policy_violation_close(&mut client_write).await;
         } else if error.contains("credential") {
@@ -609,7 +577,7 @@ where
 }
 
 async fn write_policy_violation_close<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
-    let reason = b"credential endpoint mismatch";
+    let reason = b"credential use denied";
     let mut frame = Vec::with_capacity(reason.len() + 4);
     frame.push(0x80 | OPCODE_CLOSE);
     frame.push(u8::try_from(reason.len() + 2).expect("close reason fits one-byte length"));
@@ -620,7 +588,7 @@ async fn write_policy_violation_close<W: AsyncWrite + Unpin>(writer: &mut W) -> 
 }
 
 fn emit_credential_endpoint_mismatch(host: &str, port: u16, policy_name: &str) {
-    ocsf_emit!(
+    egress_emit!(
         NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Fail)
             .action(ActionId::Denied)
@@ -635,7 +603,7 @@ fn emit_credential_endpoint_mismatch(host: &str, port: u16, policy_name: &str) {
             .status_detail("credential_endpoint_mismatch")
             .build()
     );
-    ocsf_emit!(crate::l7::build_credential_endpoint_mismatch_finding(
+    egress_emit!(crate::l7::build_credential_endpoint_mismatch_finding(
         policy_name,
         host,
         Some("websocket"),
@@ -1288,7 +1256,12 @@ where
         resolver
             .rewrite_websocket_text_placeholders(&mut text)
             .map_err(|error| {
-                if error.is_endpoint_mismatch() {
+                if error.is_placement_mismatch() {
+                    terminate(
+                        WebSocketTerminationCause::PolicyDenial,
+                        miette!(CREDENTIAL_PLACEMENT_MISMATCH),
+                    )
+                } else if error.is_endpoint_mismatch() {
                     terminate(
                         WebSocketTerminationCause::PolicyDenial,
                         miette!(CREDENTIAL_ENDPOINT_MISMATCH),
@@ -1386,7 +1359,7 @@ fn emit_uninspected_credential_denial(host: &str, port: u16, policy_name: &str, 
             "WebSocket credential traffic denied for {host}:{port}"
         ))
         .build();
-    ocsf_emit!(event);
+    egress_emit!(event);
     crate::l7::emit_uninspected_credential_finding(host, policy_name, surface);
 }
 
@@ -1408,8 +1381,9 @@ fn inspect_websocket_text_message(
         graphql: None,
         jsonrpc: None,
     };
-    let (allowed, reason) = evaluate_l7_request(inspector.engine, inspector.ctx, &request_info)
+    let l7_decision = evaluate_l7_request(inspector.engine, inspector.ctx, &request_info)
         .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?;
+    let allowed = l7_decision.allowed;
     let decision = match (allowed, inspector.enforcement) {
         (true, _) => "allow",
         (false, EnforcementMode::Audit) => "audit",
@@ -1419,9 +1393,10 @@ fn inspect_websocket_text_message(
         host,
         port,
         policy_name,
+        Some(&l7_decision),
         &request_info,
         decision,
-        &reason,
+        &l7_decision.reason,
         None,
     );
     if !allowed && inspector.enforcement == EnforcementMode::Enforce {
@@ -1453,6 +1428,7 @@ fn inspect_graphql_websocket_message(
                 host,
                 port,
                 policy_name,
+                None,
                 &request_info,
                 "allow",
                 &format!("GraphQL WebSocket control message {message_type}"),
@@ -1476,23 +1452,25 @@ fn inspect_graphql_websocket_message(
                 .as_deref()
                 .map(|error| format!("GraphQL WebSocket message rejected: {error}"));
             let force_deny = parse_error_reason.is_some();
-            let (allowed, reason) = if let Some(reason) = parse_error_reason {
-                (false, reason)
+            let l7_decision = if let Some(reason) = parse_error_reason {
+                L7Decision::deny(reason, Vec::new())
             } else {
                 evaluate_l7_request(inspector.engine, inspector.ctx, &request_info)
                     .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?
             };
+            let allowed = l7_decision.allowed;
             let decision = match (allowed, inspector.enforcement) {
                 (_, _) if force_deny => "deny",
                 (true, _) => "allow",
                 (false, EnforcementMode::Audit) => "audit",
                 (false, EnforcementMode::Enforce) => "deny",
             };
-            let reason = format!("graphql_ws_type={message_type} {reason}");
+            let reason = format!("graphql_ws_type={message_type} {}", l7_decision.reason);
             emit_websocket_l7_event(
                 host,
                 port,
                 policy_name,
+                Some(&l7_decision),
                 &request_info,
                 decision,
                 &reason,
@@ -2061,7 +2039,7 @@ fn emit_rewrite_event(host: &str, port: u16, policy_name: &str, replacements: us
         .firewall_rule(policy_name, "l7-websocket")
         .message(rewrite_event_message(host, port, replacements))
         .build();
-    ocsf_emit!(event);
+    egress_emit!(event);
 }
 
 fn rewrite_event_message(host: &str, port: u16, replacements: usize) -> String {
@@ -2070,19 +2048,21 @@ fn rewrite_event_message(host: &str, port: u16, replacements: usize) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_websocket_l7_event(
     host: &str,
     port: u16,
     policy_name: &str,
+    l7_decision: Option<&L7Decision>,
     request_info: &L7RequestInfo,
     decision: &str,
     reason: &str,
     graphql: Option<&crate::l7::graphql::GraphqlRequestInfo>,
 ) {
-    let policy_name = if policy_name.is_empty() {
-        "-"
-    } else {
-        policy_name
+    let policy_name = match l7_decision {
+        Some(l7_decision) => l7_decision.rule_name(),
+        None if policy_name.is_empty() => "-",
+        None => policy_name,
     };
     let (action_id, disposition_id, severity) = match decision {
         "deny" => (ActionId::Denied, DispositionId::Blocked, SeverityId::Medium),
@@ -2112,9 +2092,14 @@ fn emit_websocket_l7_event(
         .message(format!(
             "WEBSOCKET_L7_REQUEST {decision} {} {host}:{port}{}{} reason={reason}",
             request_info.action, request_info.target, summary
-        ))
-        .build();
-    ocsf_emit!(event);
+        ));
+    let event = match l7_decision {
+        Some(l7_decision) => event
+            .unmapped("matched_policies", l7_decision.matched_policies.clone())
+            .build(),
+        None => event.build(),
+    };
+    egress_emit!(event);
 }
 
 fn observe_termination(
@@ -2127,7 +2112,7 @@ fn observe_termination(
         emit_protocol_failure(host, port, policy_name, failure_class);
     }
     if termination.cause == WebSocketTerminationCause::CapacityExhausted {
-        ocsf_emit!(
+        egress_emit!(
             NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Open)
                 .action(ActionId::Denied)
@@ -2151,7 +2136,7 @@ fn emit_protocol_failure(
     policy_name: &str,
     failure_class: FrameFailureClass,
 ) {
-    ocsf_emit!(protocol_failure_event(
+    egress_emit!(protocol_failure_event(
         host,
         port,
         policy_name,
@@ -2191,7 +2176,8 @@ fn protocol_failure_message(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use crate::l7::relay::L7EvalContext;
-    use crate::opa::{NetworkInput, OpaEngine};
+    use crate::opa::OpaEngine;
+    use crate::policy_types::NetworkInput;
     use openshell_core::proto::middleware::v1::supervisor_middleware_server::{
         SupervisorMiddleware, SupervisorMiddlewareServer,
     };
@@ -2240,6 +2226,123 @@ network_policies:
     binaries:
       - { path: /usr/bin/node }
 "#;
+
+    #[tokio::test]
+    async fn websocket_records_name_the_policies_that_decided_each_message() {
+        const POLICY: &str = r#"
+network_policies:
+  ws_a:
+    name: ws_a
+    endpoints:
+      - host: realtime.graphql.test
+        port: 443
+        path: "/graphql"
+        protocol: websocket
+        enforcement: audit
+        rules:
+          - allow: { operation_type: query, fields: [viewer] }
+    binaries:
+      - { path: /usr/bin/node }
+  ws_b:
+    name: ws_b
+    endpoints:
+      - host: realtime.graphql.test
+        port: 443
+        path: "/graphql"
+        protocol: websocket
+        enforcement: audit
+        rules:
+          - allow: { operation_type: query, fields: [viewer] }
+          - allow: { operation_type: subscription, fields: [messageAdded] }
+        deny_rules:
+          - operation_type: mutation
+    binaries:
+      - { path: /usr/bin/node }
+"#;
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let engine = OpaEngine::from_strings(TEST_POLICY, POLICY).expect("policy loads");
+        let tunnel_engine = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .expect("tunnel engine");
+        let ctx = L7EvalContext {
+            host: "realtime.graphql.test".into(),
+            port: 443,
+            policy_name: "ws_a".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let inspector = InspectionOptions {
+            engine: &tunnel_engine,
+            ctx: &ctx,
+            enforcement: EnforcementMode::Audit,
+            target: "/graphql".to_string(),
+            query_params: HashMap::new(),
+            graphql_policy: true,
+        };
+        let subscribe = |query: &str| {
+            serde_json::json!({"id": "1", "type": "subscribe", "payload": {"query": query}})
+                .to_string()
+        };
+        let messages = [
+            subscribe("subscription { messageAdded }"),
+            subscribe("query { viewer }"),
+            subscribe("mutation { deleteRepository }"),
+            r#"{"type":"connection_init"}"#.to_string(),
+        ];
+
+        let capture = crate::test_support::request_tracing::RequestTracing::new(None);
+        tracing::subscriber::with_default(capture.subscriber(), || {
+            for message in &messages {
+                inspect_websocket_text_message(
+                    "realtime.graphql.test",
+                    443,
+                    "ws_a",
+                    &inspector,
+                    message,
+                )
+                .expect("audit mode forwards every message");
+            }
+        });
+        let records: Vec<_> = capture
+            .events
+            .json_events()
+            .into_iter()
+            .filter(|record| {
+                record["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("WEBSOCKET_L7_REQUEST "))
+            })
+            .map(|record| {
+                (
+                    record["message"]
+                        .as_str()
+                        .unwrap()
+                        .split(' ')
+                        .nth(1)
+                        .unwrap()
+                        .to_string(),
+                    record["firewall_rule"]["name"].clone(),
+                    record["unmapped"]["matched_policies"].clone(),
+                )
+            })
+            .collect();
+        capture.shutdown();
+
+        let json = serde_json::Value::from;
+        assert_eq!(
+            records,
+            [
+                ("audit".into(), json("-"), serde_json::json!([])),
+                (
+                    "allow".into(),
+                    json("-"),
+                    serde_json::json!(["ws_a", "ws_b"])
+                ),
+                ("audit".into(), json("ws_b"), serde_json::json!(["ws_b"])),
+                ("allow".into(), json("ws_a"), serde_json::Value::Null),
+            ]
+        );
+    }
 
     #[test]
     fn termination_causes_map_to_protocol_close_codes_and_session_reasons() {
@@ -2713,7 +2816,7 @@ network_policies:
             1,
             HashMap::from([("DISCORD_BOT_TOKEN".to_string(), "real-token".to_string())]),
             HashMap::new(),
-            HashMap::new(),
+            crate::test_support::header_placement_metadata(&["DISCORD_BOT_TOKEN"]),
             HashMap::from([(
                 "DISCORD_BOT_TOKEN".to_string(),
                 StaticCredentialBinding {
@@ -2815,7 +2918,7 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn guarded_websocket_uses_path_scoped_live_resolver() {
+    async fn guarded_websocket_rewrites_header_credentials_with_policy_opt_in() {
         let state = bound_websocket_provider_state();
         let placeholder = b"openshell:resolve:env:v1_DISCORD_BOT_TOKEN";
         let input = masked_frame(true, OPCODE_TEXT, placeholder);
@@ -2847,7 +2950,68 @@ network_policies:
         .await;
         assert!(
             result.is_ok(),
-            "path-scoped live resolver must satisfy the credential guard: {result:?}"
+            "explicit WebSocket rewriting must permit header credentials: {result:?}"
+        );
+
+        drop(relay_write);
+        let mut output = Vec::new();
+        upstream_read.read_to_end(&mut output).await.unwrap();
+        assert_eq!(decode_masked_text_frame(&output), "real-token");
+    }
+
+    #[tokio::test]
+    async fn authorization_fallback_preserves_explicit_websocket_rewriting() {
+        let state = ProviderCredentialState::from_bound_environment(
+            1,
+            HashMap::from([("DISCORD_BOT_TOKEN".to_string(), "real-token".to_string())]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::from([(
+                "DISCORD_BOT_TOKEN".to_string(),
+                StaticCredentialBinding {
+                    endpoints: vec![StaticCredentialEndpointBinding {
+                        host: "gateway.example.test".into(),
+                        port: 443,
+                        path: "/socket".into(),
+                    }],
+                    credential_identity: "provider:DISCORD_BOT_TOKEN".into(),
+                    workload_credential_handle: String::new(),
+                },
+            )]),
+            Vec::new(),
+        )
+        .expect("legacy websocket fixture");
+        let placeholder = b"openshell:resolve:env:v1_DISCORD_BOT_TOKEN";
+        let input = masked_frame(true, OPCODE_TEXT, placeholder);
+        let (mut client_write, mut relay_read) = tokio::io::duplex(4096);
+        let (mut relay_write, mut upstream_read) = tokio::io::duplex(4096);
+        client_write.write_all(&input).await.unwrap();
+        drop(client_write);
+
+        let mut options = RelayOptions {
+            policy_name: "test-policy",
+            assembly_budget: WebSocketAssemblyBudget::default(),
+            resolver: None,
+            generation_guard: None,
+            provider_credentials: Some(&state),
+            target: "/socket",
+            inspector: None,
+            compression: WebSocketCompression::None,
+            middleware_session: None,
+            middleware_context: None,
+            deny_uninspected_credentials: true,
+        };
+        let result = relay_client_to_server(
+            &mut relay_read,
+            &mut relay_write,
+            "gateway.example.test",
+            443,
+            &mut options,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "Authorization fallback must preserve explicit WebSocket rewriting: {result:?}"
         );
 
         drop(relay_write);
@@ -2914,7 +3078,7 @@ network_policies:
             result
                 .as_ref()
                 .is_err_and(|error| error.error.to_string().contains("generation changed")),
-            "revoked credential generation must fail before the frame write: {result:?}"
+            "revoked generation must fail before the frame write: {result:?}"
         );
 
         drop(relay_write);
@@ -3793,6 +3957,7 @@ network_policies:
                     sandbox_id: "sandbox".into(),
                     sandbox_name: "sandbox-name".into(),
                     workspace: "workspace".into(),
+                    originating_process: None,
                     scheme: scheme.into(),
                     host: "api.openai.com".into(),
                     port: if scheme == "wss" { 443 } else { 80 },
@@ -3866,6 +4031,7 @@ network_policies:
                     sandbox_id: "sandbox".into(),
                     sandbox_name: "sandbox-name".into(),
                     workspace: "team-a".into(),
+                    originating_process: None,
                     scheme: "wss".into(),
                     host: "api.openai.com".into(),
                     port: 443,
@@ -4824,6 +4990,7 @@ network_policies:
                     sandbox_id: "sandbox".into(),
                     sandbox_name: "sandbox-name".into(),
                     workspace: "workspace".into(),
+                    originating_process: None,
                     scheme: "wss".into(),
                     host: "api.openai.com".into(),
                     port: 443,
@@ -4975,6 +5142,7 @@ network_policies:
                     sandbox_id: "sandbox".into(),
                     sandbox_name: "sandbox-name".into(),
                     workspace: "workspace".into(),
+                    originating_process: None,
                     scheme: "wss".into(),
                     host: "api.openai.com".into(),
                     port: 443,
@@ -5097,6 +5265,7 @@ network_policies:
                     sandbox_id: "sandbox".into(),
                     sandbox_name: "sandbox-name".into(),
                     workspace: "workspace".into(),
+                    originating_process: None,
                     scheme: "wss".into(),
                     host: "api.openai.com".into(),
                     port: 443,

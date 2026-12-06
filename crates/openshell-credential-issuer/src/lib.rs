@@ -5,7 +5,9 @@
 //! in the gateway; existing driver contracts and durable identities are unchanged.
 
 mod embedded;
+pub use openshell_core::token_endpoint as endpoint;
 mod owner;
+pub mod refresh;
 mod refresh_material;
 
 pub use embedded::EmbeddedCredentialIssuer;
@@ -84,7 +86,7 @@ impl RefreshMaterialScope<'_> {
 
 /// Plain Rust projection of a pending deletion; no gateway-private protobufs
 /// cross the issuer boundary. Missing fields retain existing recovery errors.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RefreshMaterialDeletion {
     pub material_key: String,
     pub handle: Option<CredentialHandle>,
