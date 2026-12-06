@@ -1,39 +1,47 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Child Sandboxes"
 sidebar-title: "Child Sandboxes"
 slug: "how-it-works/sandboxes/child-sandboxes"
-description: "Create sandboxes under a root sandbox, and let agents create and run sub-agents in them through MCP tools."
+description: "Create sandboxes under a parent sandbox, and let agents create and run sub-agents in them through MCP tools."
 keywords: "OpenShell, Sandboxes, Child Sandboxes, Sub-agents, MCP"
 ---
 
-A child sandbox is an ordinary sandbox created under a root sandbox. It always runs under its parent's policy and can use only its parent's providers. Agents use child sandboxes to run sub-agents, each in its own sandbox, through a small set of MCP tools.
+A child sandbox is a sandbox created under another sandbox, its parent. Agents use child sandboxes to run sub-agents, each in its own sandbox, through a small set of MCP tools.
+
+A child sandbox is a sandbox that:
+
+- Uses its parent's policy.
+- Uses its parent's providers, all of them or a subset.
+- Lets its parent run commands in it and read their output.
+
+Apart from the rules on this page, a child behaves like any other sandbox, with the same lifecycle and commands.
 
 <Note>
-Child sandboxes are experimental. A gateway operator enables them, and the MCP tools, with `experimental_enable_child_sandboxes`. Refer to [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes).
+Child sandboxes are experimental and disabled by default. To enable them and the MCP tools, set `experimental_enable_child_sandboxes = true` in the gateway configuration. Refer to [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes).
 </Note>
 
 <Warning>
-Delete child sandboxes before you roll back to a gateway version without them or run gateway replicas of different versions. An older gateway drops a child's link to its parent, and the child becomes a root for good.
+If you roll back to a gateway version without child sandboxes, or run gateway replicas of different versions, children lose the link to their parent and become independent sandboxes for good. Delete child sandboxes first.
 </Warning>
 
-## Roots and Children
+## Limits
 
-A sandbox created without a parent is a root. A sandbox created with a parent is a child. Only a root can be a parent, so trees are one level deep: a child cannot have children of its own. Apart from the rules on this page, a child behaves like any other sandbox, with the same lifecycle and commands.
+- **One level.** A sandbox that has a parent cannot have children of its own.
+- **Children per parent.** `experimental_max_concurrent_children` in the gateway configuration limits how many children one parent has at once. A child counts until its delete finishes.
+- **Kept parents only.** A sandbox created with `--no-keep` cannot be a parent, because the gateway deletes it when its command finishes.
+- **CLI and MCP only.** The SDKs cannot create or list children yet. This is tracked in [#6247](https://github.com/ai-openshell/openshell/issues/6247).
 
 ## Create and List Children
 
-Create a child with `--parent` and the name of a root in the same workspace. Every other `sandbox create` option works as usual, except `--policy`.
+Create a child with `--parent` and the name of a sandbox in the same workspace. Every other `sandbox create` option works as usual, except `--policy`, and `--provider` only names providers the parent already has.
 
 ```shell
 openshell sandbox create --name lead --from codex-agent:local --provider openai --provider anthropic
 openshell sandbox create --name reviewer --parent lead --from claude-agent:local --provider anthropic
 ```
 
-The gateway refuses a child of a child with `only one level of child sandboxes is supported`. When a root already has as many children as the gateway's `experimental_max_concurrent_children` allows, it refuses with `sandbox 'lead' has reached its limit of 10 children`. Every child counts whatever its state, and keeps its slot until its delete finishes. While one is still being deleted, the refusal says so and you can retry shortly.
-
-`sandbox list` adds a `PARENT` column when the page holds a child. A root shows `-`, and a child whose parent no longer exists shows `deleted (<id>)`. List one root's children with `--parent`:
+`sandbox list` adds a `PARENT` column when the page holds a child. A sandbox without a parent shows `-`, and a child whose parent no longer exists shows `deleted (<id>)`. List one parent's children with `--parent`:
 
 ```shell
 openshell sandbox list --parent lead
@@ -43,67 +51,69 @@ openshell sandbox list --parent lead
 
 A child always uses its parent's policy. When it is created, the gateway copies the parent's latest policy into the child. When the parent's policy changes, the gateway copies the new version into each child at the same time and delivers it to the parent and the children as it delivers any policy update. It does not wait for the parent to load the policy first. A copy that fails is made again within about 30 seconds.
 
-While a global policy is set, every sandbox runs it, children included. A root created without `--policy` under a global policy has no policy of its own, so its children start without one too. After the global policy is deleted, the root and its children block all network traffic until the root gets its own policy, when it restarts or through `openshell policy set`. The gateway then copies that policy into the children.
+While a global policy is set, every sandbox runs it, children included.
 
-You cannot give a child a policy of its own or change its policy. `sandbox create --parent` refuses `--policy` with `child sandboxes use their parent's policy; omit --policy`, and ignores `OPENSHELL_SANDBOX_POLICY` with a note. Policy updates, approvals and proposals for a child are refused. To change what a child can do, change its parent's policy.
+You cannot give a child a policy of its own or change its policy. `sandbox create --parent` refuses `--policy` and ignores `OPENSHELL_SANDBOX_POLICY`. Policy updates, approvals and proposals for a child are refused. To change what a child can do, change its parent's policy.
 
 The parent's policy names the parent's filesystem paths, program paths and process user. A child that runs a different image, from `--from` or a template, needs the same user and folder layout as its parent's image. Paths the child's image lacks are skipped, which only removes access, so a child with a different layout can fail to start or find its programs denied. Read the child's startup errors and denials with `openshell logs` or the MCP `logs` tool.
 
-Each sandbox loads its policy on its own and handles a failure through the gateway's policy failure mode. A parent that rejects a policy does not affect its children.
+A child that cannot load a policy version blocks its network traffic until it gets one it can load, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration) says for other sandboxes.
 
-The parent and its children can run different policy versions for a while: until a copy is delivered, or, when the parent rejects a version its children loaded, until the parent loads a later one. If the parent rejects a version that grants more access, its children keep that access, even while the parent is blocked under `fail_closed`. This is tracked in [#6091](https://github.com/ai-openshell/openshell/issues/6091).
+The parent and its children can run different policy versions for a while: until a copy is delivered, or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children keep that access meanwhile. This is tracked in [#6091](https://github.com/ai-openshell/openshell/issues/6091).
 
 ## Providers
 
-A child can use only providers attached to its parent. Without `--provider`, a child gets all of its parent's providers. With `--provider`, it gets the ones you name, and naming one the parent does not have is refused with `provider 'github' is not attached to parent 'lead'`.
+A child can use only providers attached to its parent. Without `--provider`, a child gets all of its parent's providers. With `--provider`, it gets the ones you name, and naming one the parent does not have is refused.
 
-When a provider is detached from the parent, every child stops receiving it at its next configuration update, and the gateway detaches it from the child too. A provider later attached to the parent reaches only children created after that.
+When a provider is detached from the parent, the gateway detaches it from every child in the same step. Attaching the provider to the parent again does not give it back to those children. Children created after that get it, and you can attach it to an existing child with `openshell sandbox provider attach`.
 
 ## Delete a Parent
 
-The gateway refuses to delete a root that still has children:
-
-```shell
-openshell sandbox delete lead
-```
-
-```text
-sandbox 'lead' has 3 child sandboxes; delete them first
-```
-
-Delete the children, then the parent:
+The gateway refuses to delete a parent that still has children. Delete the children, then the parent:
 
 ```shell
 openshell sandbox delete reviewer coder helper
 openshell sandbox delete lead
 ```
 
-A child still counts until its delete finishes. Until then the gateway refuses the root with `sandbox 'lead' has 1 child sandbox still being deleted; try again once they are gone`, so run the delete again. `sandbox delete --all` deletes children first and waits up to two minutes for them before it deletes their root. If a child's delete is stuck, the root stays until the child is gone.
+A child counts until its delete finishes. If the gateway still refuses the parent because a child is being deleted, run the delete again. `sandbox delete --all` deletes children first and waits up to two minutes for them before it deletes their parents. If a child's delete is stuck, the parent stays until the child is gone.
 
-A child's results live only inside the child, so this keeps one command from deleting work nobody has collected. If a child's parent record is gone, for example after a failure, the child keeps its last policy and loses all its providers. Delete it.
+A child's results live only inside the child, so this keeps one command from deleting work nobody has collected.
+
+If a child's parent record is gone, for example after a failure, the child keeps its last policy and loses all its providers. The gateway does not start it again after a restart. Delete it.
 
 ## MCP Tools
 
-The gateway serves MCP tools at `/mcp` that create and manage sandboxes. Each tool call runs as the matching sandbox RPC, with the same authorization and gateway interceptors as a CLI call. The tools are experimental: their names, arguments and results may change between releases. `tools/list` describes each tool's arguments and results for the caller, a user or a sandbox.
+The gateway serves MCP tools at `/mcp` that create and manage sandboxes. Each tool call invokes the matching gateway RPC, so the gateway applies the same authorization and gateway interceptors as for any other call to that RPC. The tools are experimental: their names, arguments and results may change between releases. `tools/list` describes each tool's arguments and results for the caller, a user or a sandbox.
 
 | Tool | What it does |
 |---|---|
-| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is not ready by then, the tool returns its current state with `timed_out: true`, not an error; call it again with the same name to keep waiting. Calling it again returns the existing sandbox with `already_existed: true`. |
+| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is not ready by then, the tool returns its current state with `timed_out: true`, not an error; call it again with the same name to keep waiting. Calling it again returns the existing sandbox with `already_existed: true`. A name whose sandbox is still being deleted is refused; call again once it is gone. |
 | `list` | List sandboxes and their state. |
 | `exec` | Run a command and return its exit code and output. |
 | `delete` | Delete a sandbox. |
 | `logs` | Read a sandbox's own log lines, such as startup errors and policy denials. |
 
-### From Inside a Root Sandbox
+Each tool call is recorded as one audit event. The event includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
 
-An agent in a root sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. The supervisor serves this address only while the gateway has child sandboxes on. Otherwise `openshell.local` is a host like any other, and network policy applies to it. A sandbox acts only on its own children:
+### From Inside a Sandbox
 
-- `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the root's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The root's MCP tool list names the templates it may use, with their images, so the agent does not need to be told them. Either way, the child gets the root's runtime class and user namespace setting. Without `providers`, the child gets all of the root's.
-- A root created with driver configuration cannot create children through MCP.
-- `list`, `exec`, `delete` and `logs` act only on the root's children. Any other name reads as not found.
-- The root's network policy does not apply to `openshell.local/mcp`. Any process in the root can call it, even when the policy denies all other traffic or the root is blocked under `fail_closed`.
-- A sandbox can have 8 requests to `openshell.local/mcp` open at once. Another one gets `503` with `too many gateway requests at once; try again`.
-- The root can create children only while the user who created it is a member of the workspace with at least the user role. A platform admin who is not a member must be added with `openshell workspace member add`. A gateway with no admin role configured treats every authenticated user as an admin and skips this check. Every sandbox records the user it was created on behalf of: a child the root creates records the root's user, and a child you create with `--parent` records you.
+An agent in a sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. A sandbox acts only on its own children:
+
+- `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the parent's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The MCP tool list names the templates the sandbox may use, with their images, so the agent does not need to be told them. Either way, the child gets the parent's runtime class and user namespace setting.
+- Without `providers`, the child gets all of the parent's. An empty `providers` list is refused: a child cannot be created with none.
+- A sandbox created with driver configuration cannot create children through MCP.
+- `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found.
+- A sandbox can have 8 requests to `openshell.local/mcp` open at once. Another one is refused with `503`; try again.
+- Requests are JSON sent with a `Content-Length`. Chunked request bodies are refused.
+- The sandbox can create children only while the user it was created for is a member of the workspace with at least the user role. A platform admin who is not a member must be added with `openshell workspace member add`. A gateway with no admin role configured treats every authenticated user as an admin and skips this check.
+- Every sandbox records the user it was created on behalf of: a child an agent creates records its parent's user, and a child you create with `--parent` records you. A sandbox created before child sandboxes were available has no such record and cannot create children. Create a new one.
+
+The supervisor serves `openshell.local/mcp` only while the gateway has child sandboxes on, and never inside a child, which cannot have children. Where it is not served, `openshell.local` is a host like any other and network policy applies to it. When the gateway's setting changes, a running sandbox follows it with its next configuration update, and a process that already looked the name up can keep the old answer for up to 30 seconds.
+
+<Warning>
+Where it is served, the sandbox's network policy does not apply to `openshell.local/mcp`. Any process in the sandbox can call it, even when the policy denies all other traffic. The supervisor records an OCSF configuration change each time the address starts or stops being served.
+</Warning>
 
 ### From the Host
 
@@ -117,7 +127,7 @@ The tools act in the CLI's workspace. To use another workspace, add `"--workspac
 
 ### Run Long Work
 
-The gateway has no background jobs. An agent starts long work detached inside the sandbox and collects it with later `exec` calls. The `exec` tool's description gives the agent a short example. Weaker models may need the full steps below in their instructions.
+An agent starts long work detached inside the sandbox and collects it with later `exec` calls. The `exec` tool's description gives the agent a short example. Weaker models may need the full steps below in their instructions.
 
 - `exec` waits up to 30 seconds by default and 45 at most. A command that reaches its timeout is reported as timed out but can keep running in the sandbox. Deleting the sandbox stops it.
 - For longer work, such as running a harness, start the command in its own session with its output in files, and write its exit code to a file when it ends.

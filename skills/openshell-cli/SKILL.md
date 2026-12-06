@@ -437,8 +437,9 @@ the initial command stay on `sandbox create`.
 ### Create child sandboxes (experimental)
 
 Needs `experimental_enable_child_sandboxes` on the gateway. A child is created
-under a root, uses the root's policy, and can use only the root's providers;
-a child cannot have children.
+under a parent sandbox, uses the parent's policy, and can use only the
+parent's providers. A child cannot have children, and a sandbox created with
+`--no-keep` cannot be a parent.
 
 ```bash
 openshell sandbox create --name reviewer --parent lead --provider anthropic
@@ -448,7 +449,8 @@ openshell sandbox delete lead
 ```
 
 Do not pass `--policy` with `--parent`; change the parent's policy instead. A
-provider the parent lacks is refused. `sandbox list` shows a `PARENT` column
+provider the parent lacks is refused. If deleting the parent is refused
+because a child's delete is still finishing, run the delete again. `sandbox list` shows a `PARENT` column
 when the page holds a child.
 
 ### Serve the sandbox tools to an MCP client (experimental)

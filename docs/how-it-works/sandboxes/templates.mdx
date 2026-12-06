@@ -118,7 +118,7 @@ The `--template` flag cannot be combined with inline workload flags such as `--f
 
 ## Make a Template Available to Agents
 
-An agent in a root sandbox can create [child sandboxes](/how-it-works/sandboxes/child-sandboxes) from a template only when the template carries the `openshell.ai/agent-usable` label and has no driver configuration:
+An agent in a sandbox can create [child sandboxes](/how-it-works/sandboxes/child-sandboxes) from a template only when the template carries the `openshell.ai/agent-usable` label and has no driver configuration:
 
 ```shell
 openshell sandbox template create codex-agent \
