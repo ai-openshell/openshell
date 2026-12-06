@@ -239,11 +239,11 @@ assert_contains "$snapcraft" 'for bin in os openshell-prover openshell-gateway o
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/os"'
 # The CLI is `os`; the snap's `openshell` app runs it directly.
 if ! awk '
-  /^  openshell:$/ { app = "openshell"; next }
+  /^  openshell: &openshell-cli-app$/ { app = "openshell"; next }
   /^  os:$/ { app = "os"; next }
   /^  [[:alnum:]_-]+:$/ { app = ""; next }
   app == "openshell" && /^    command: bin\/os$/ { openshell_cmd = 1 }
-  app == "os" && /^    command: bin\/os$/ { os_cmd = 1 }
+  app == "os" && /^    <<: \*openshell-cli-app$/ { os_cmd = openshell_cmd }
   app == "os" && /^      - os$/ { os_alias = 1 }
   END { exit !(openshell_cmd && os_cmd && os_alias) }
 ' "$snapcraft"; then
