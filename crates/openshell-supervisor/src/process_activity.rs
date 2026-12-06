@@ -142,9 +142,12 @@ fn process_activity(event: &ProcessEventWire) -> OcsfEvent {
     } else {
         event.executable.as_str()
     };
-    let process = Process::new(name, i64::from(instance.pid))
+    let mut process = Process::new(name, i64::from(instance.pid))
         .with_parent(launcher())
         .with_instance(instance.parent_pid, instance.start_time_ms);
+    if !event.cmd_line.is_empty() {
+        process = process.with_cmd_line(&event.cmd_line);
+    }
     let kind = match event.kind {
         ProcessEventKindWire::Launched => "launch",
         ProcessEventKindWire::Exited(_) => "exit",
@@ -209,6 +212,7 @@ mod tests {
             executable: "/usr/bin/sh".to_string(),
             kind,
             time_ms: 1_793_750_400_200 + i64::try_from(sequence).unwrap(),
+            cmd_line: String::new(),
         }
     }
 
@@ -234,6 +238,7 @@ mod tests {
         assert_eq!(launch["process"]["parent_process"]["pid"], 1);
         assert_eq!(launch["actor"]["process"]["name"], "openshell-sandbox");
         assert_eq!(launch["actor"]["process"]["pid"], 1);
+        assert!(launch["process"].get("cmd_line").is_none());
 
         let exit = serde_json::to_value(&emitted[1]).unwrap();
         assert_eq!(exit["activity_name"], "Terminate");
@@ -254,6 +259,22 @@ mod tests {
         let clean = serde_json::to_value(process_activity(&clean)).unwrap();
         assert_eq!(clean["exit_code"], 0);
         assert_eq!(clean["status"], "Success");
+    }
+
+    #[test]
+    fn launch_carries_the_recorded_command_line() {
+        let mut launch = event(1, ProcessEventKindWire::Launched);
+        launch.cmd_line = "/usr/bin/sh -c true".to_string();
+        let launch = process_activity(&launch);
+        assert_eq!(
+            serde_json::to_value(&launch).unwrap()["process"]["cmd_line"],
+            "/usr/bin/sh -c true"
+        );
+        assert!(
+            launch
+                .format_shorthand()
+                .contains("PROC:LAUNCH [INFO] /usr/bin/sh(57) [cmd:/usr/bin/sh -c true]")
+        );
     }
 
     #[test]

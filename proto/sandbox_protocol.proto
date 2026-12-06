@@ -256,6 +256,8 @@ message ProcessEvent {
   }
   // When the runtime observed the launch or exit.
   google.protobuf.Timestamp time = 6;
+  // Redacted, bounded command line of a launch; empty when not recorded.
+  string cmd_line = 7;
 }
 message ProcessLaunched {}
 message LoopbackConnected {}

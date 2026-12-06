@@ -16,7 +16,7 @@ use openshell_core::policy::SandboxPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, LaunchTypeId, Process as OcsfProcess,
-    ProcessActivityBuilder, SeverityId, StatusId, ocsf_emit,
+    ProcessActivityBuilder, SeverityId, StatusId, ocsf_emit, sanitize_cmd_line_for_audit,
 };
 use openshell_sandbox_backend::boundary_protocol::ExitStatusWire;
 
@@ -24,6 +24,27 @@ use crate::process::{ProcessHandle, ProcessStatus, ResolvedWorkspace};
 
 fn ocsf_ctx() -> openshell_ocsf::ContextRef<'static> {
     openshell_ocsf::ctx::ctx()
+}
+
+/// The bounded, redacted command line recorded with a workload launch.
+fn launch_cmd_line(program: &str, args: &[String]) -> String {
+    sanitize_cmd_line_for_audit(std::iter::once(program).chain(args.iter().map(String::as_str)))
+}
+
+/// The Process Activity event for a launched workload. The arguments stay out
+/// of `message`.
+fn process_launch_event(executable: &str, cmd_line: &str, pid: u32) -> openshell_ocsf::OcsfEvent {
+    ProcessActivityBuilder::new(ocsf_ctx())
+        .activity(ActivityId::Open)
+        .action(ActionId::Allowed)
+        .disposition(DispositionId::Allowed)
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .launch_type(LaunchTypeId::Spawn)
+        .process(OcsfProcess::new(executable, i64::from(pid)).with_cmd_line(cmd_line))
+        .actor_process(crate::process::ocsf_launcher_process())
+        .message(format!("Process started: pid={pid}"))
+        .build()
 }
 
 /// Spawn the admitted workload without placing the gateway or policy authority
@@ -130,23 +151,12 @@ pub async fn spawn_workload(
         .register_process_group(handle.pid(), terminal.clone(), signal_lock.clone())
         .map_err(|error| miette::miette!(error.to_string()))?;
 
-    let recorded_launch = crate::process_events::record_launch(handle.pid(), program);
+    let cmd_line = launch_cmd_line(program, args);
+    let recorded_launch = crate::process_events::record_launch(handle.pid(), program, &cmd_line);
     let executable = recorded_launch
         .as_ref()
         .map_or(program, crate::process_events::Launched::executable);
-    ocsf_emit!(
-        ProcessActivityBuilder::new(ocsf_ctx())
-            .activity(ActivityId::Open)
-            .action(ActionId::Allowed)
-            .disposition(DispositionId::Allowed)
-            .severity(SeverityId::Informational)
-            .status(StatusId::Success)
-            .launch_type(LaunchTypeId::Spawn)
-            .process(OcsfProcess::new(executable, i64::from(handle.pid())))
-            .actor_process(crate::process::ocsf_launcher_process())
-            .message(format!("Process started: pid={}", handle.pid()))
-            .build()
-    );
+    ocsf_emit!(process_launch_event(executable, &cmd_line, handle.pid()));
 
     Ok(SpawnedAgent {
         handle,
@@ -274,5 +284,34 @@ impl AgentSignaler {
 
     pub fn hangup(&self) -> Result<()> {
         self.deliver(nix::sys::signal::Signal::SIGHUP)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{launch_cmd_line, process_launch_event};
+
+    #[test]
+    fn launch_event_carries_redacted_command_line() {
+        let args = [
+            "--name".to_string(),
+            "two words".to_string(),
+            "--token=s3cret".to_string(),
+        ];
+        let event = process_launch_event(
+            "/usr/bin/agent",
+            &launch_cmd_line("/usr/bin/agent", &args),
+            42,
+        );
+        let json = event.to_json().unwrap();
+
+        assert_eq!(json["process"]["name"], "/usr/bin/agent");
+        assert_eq!(json["process"]["pid"], 42);
+        assert_eq!(
+            json["process"]["cmd_line"],
+            r#"/usr/bin/agent --name "two words" --token=[REDACTED]"#
+        );
+        assert_eq!(json["message"], "Process started: pid=42");
+        assert!(!json.to_string().contains("s3cret"));
     }
 }

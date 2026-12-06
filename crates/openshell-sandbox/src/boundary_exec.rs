@@ -739,7 +739,7 @@ impl LocalExecProcess {
         let registration_terminal = terminal.clone();
         #[cfg(target_os = "linux")]
         let signal_lock_for_wait = signal_lock.clone();
-        let launched = crate::process_events::record_launch(pid, program);
+        let launched = crate::process_events::record_launch(pid, program, "");
         tokio::spawn(async move {
             let waited = tokio::task::spawn_blocking(move || {
                 let mut child = child;
