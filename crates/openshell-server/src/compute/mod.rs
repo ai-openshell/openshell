@@ -112,6 +112,12 @@ fn supports_suspend_resume(capabilities: &[String]) -> bool {
         .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME)
 }
 
+fn supports_privileged_capability(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_PRIVILEGED)
+}
+
 use provisioning_operation::ProvisioningOperationError;
 /// Driver-specific values that must be delivered atomically with sandbox
 /// creation without expanding the public compute-driver protobuf contract.
@@ -1856,6 +1862,13 @@ impl ComputeRuntime {
         self.driver_info.supports_sandbox_authentication
     }
 
+    #[must_use]
+    pub fn supports_privileged(&self) -> bool {
+        supports_privileged_capability(
+            &self.driver_info.negotiated_extension.supported_capabilities,
+        )
+    }
+
     pub(crate) async fn authenticate_sandbox(
         &self,
         credential: &str,
@@ -2130,6 +2143,13 @@ impl ComputeRuntime {
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
         )?;
+        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged) && !self.supports_privileged()
+        {
+            return Err(Status::failed_precondition(format!(
+                "privileged sandboxes are not supported by the '{}' compute driver",
+                self.driver_info.driver_name
+            )));
+        }
         let sandbox_id = sandbox.object_id().to_string();
         let mut sandbox = sandbox;
         let metadata = sandbox
@@ -7921,6 +7941,7 @@ pub fn driver_sandbox_spec_from_public(
         }),
         launch_authentication: Vec::new(),
         isolation_backend: None,
+        privileged: spec.privileged,
     })
 }
 

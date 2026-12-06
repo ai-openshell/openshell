@@ -981,6 +981,11 @@ fn validate_template_create_governance_spec(spec: &SandboxSpec) -> Result<(), St
             "spec.resource_requirements cannot be set when workload_template_name is set",
         ));
     }
+    if spec.privileged {
+        return Err(Status::invalid_argument(
+            "spec.privileged cannot be set when workload_template_name is set",
+        ));
+    }
     Ok(())
 }
 
@@ -9265,6 +9270,7 @@ mod tests {
                 "environment",
                 "template",
                 "resource_requirements",
+                "privileged",
             ],
             &["provider_attachment_epoch"],
         );

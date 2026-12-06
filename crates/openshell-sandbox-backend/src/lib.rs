@@ -15,6 +15,7 @@ pub mod boundary_protocol;
 pub mod delegated;
 pub mod isolation_protocol;
 pub mod mediation;
+pub mod privileged;
 pub mod protobuf;
 mod runtime;
 mod runtime_initiated;
@@ -44,6 +45,10 @@ pub const GPU_RESOURCE_CLAIM: &str = "openshell.gpu";
 /// addition to the image-derived workload identity.
 pub const ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM: &str =
     "openshell.identity.allow_extra_supplementary_groups";
+
+/// Resource claim carrying the JSON-encoded [`privileged::PrivilegedGuestProfile`]
+/// when a VM-backed compute driver admits privileged (true guest root) mode.
+pub const PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM: &str = "openshell.privileged.profile";
 
 /// Memory-backed parent used for supervisor CA material.
 pub const SUPERVISOR_CA_RUNTIME_ROOT: &str = "/run/openshell-supervisor-ca";
