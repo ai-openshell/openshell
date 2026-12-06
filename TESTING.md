@@ -840,7 +840,7 @@ driver profiles; the remaining Kubernetes tests stay enabled.
 Kubernetes e2e tests deploy an OpenShell gateway into a real Kubernetes cluster
 via Helm and run the Rust e2e suite against it. On vanilla Kubernetes the harness
 reaches the gateway through `kubectl port-forward`; on OpenShift it instead uses a
-passthrough Route secured with mandatory mTLS (see the OpenShift note below).
+passthrough Route with mTLS user authentication (see the OpenShift note below).
 
 Run with an ephemeral k3d cluster (macOS; created and torn down automatically):
 
@@ -862,8 +862,9 @@ OPENSHELL_E2E_KUBE_TEST=smoke mise run e2e:kubernetes
 
 **OpenShift**: when the target cluster exposes the `route.openshift.io` API
 group, the harness automatically applies SCC-compatible Helm overrides and
-drives the gateway through a passthrough Route with mandatory mTLS instead of
-port-forward. No extra flags are needed, but `oc` must be installed and
+drives the gateway through a passthrough Route with mTLS user authentication
+instead of port-forward. The harness requires an HTTP/2-enabled `curl` to check
+authentication. No extra flags are needed, but `oc` must be installed and
 authenticated against the target cluster; the harness exits early if `oc` is
 missing. DB scenarios grant `anyuid` to the PostgreSQL fixture and require
 permission to modify SCC bindings (`oc adm policy add-scc-to-user`). That grant
