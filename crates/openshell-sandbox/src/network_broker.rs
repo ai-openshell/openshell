@@ -325,14 +325,23 @@ impl NetworkBroker {
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
-                            tracing::warn!(
-                                tid = notification.tid,
-                                syscall = notification.syscall,
-                                %error,
-                                "sandbox network notification denied (tid={}, syscall={}): {error}",
-                                notification.tid,
-                                notification.syscall
-                            );
+                            if crate::linux::process_mediation_report::is_process_syscall(
+                                i64::from(notification.syscall),
+                            ) {
+                                crate::linux::process_mediation_report::report(
+                                    notification,
+                                    &error,
+                                );
+                            } else {
+                                tracing::warn!(
+                                    tid = notification.tid,
+                                    syscall = notification.syscall,
+                                    %error,
+                                    "sandbox network notification denied (tid={}, syscall={}): {error}",
+                                    notification.tid,
+                                    notification.syscall
+                                );
+                            }
                             let _ =
                                 listener.respond_errno(notification.id, error_to_errno(&error));
                         }
