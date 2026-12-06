@@ -16,6 +16,11 @@ openshell provider profile lint   -f providers/github.yaml
 openshell provider profile import -f providers/github.yaml --global
 ```
 
+For gateway-minted GitHub App installation tokens, start with `github-app.yaml`.
+Configure its `github-app-installation` refresh with explicit repository IDs and
+permissions, and supply the private key through secret refresh material. See the
+[provider documentation](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#github-app-installation-tokens).
+
 Or import the whole directory:
 
 ```shell
@@ -50,5 +55,5 @@ workload, and import your copy.
   credential is only sent to the endpoints its profile declares.
 - Run `openshell provider profile lint` before importing.
 
-See [Provider profiles](https://docs.nvidia.com/openshell/latest/providers/profiles.html) for the
+See [Provider profiles](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles) for the
 full schema.

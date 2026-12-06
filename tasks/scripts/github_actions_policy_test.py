@@ -718,3 +718,33 @@ def test_merge_group_fails_closed_on_truncated_candidate_tree() -> None:
         "pending",
         "failure",
     ]
+
+
+@pytest.mark.parametrize(
+    ("revision", "allowed"),
+    [
+        ("38de303aac69abb66f3e6255b7198bff35f323e3", False),
+        ("1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d", True),
+    ],
+)
+def test_release_tag_oras_incident(revision: str, allowed: bool) -> None:
+    # Issue #3624: Release Tag failed before creating any jobs.
+    approved = "oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d"
+    path = ".github/workflows/release-tag.yml"
+    base = "jobs:\n  release:\n    steps:\n"
+    head = base + f"      - uses: oras-project/setup-oras@{revision}\n"
+    references = policy.added_references(
+        policy.discover_references(base, path),
+        policy.discover_references(head, path),
+    )
+    assert len(references) == 1
+    reference = references[0]
+    assert reference.path == path
+    assert reference.line == 4
+    decision = policy.evaluate_reference(
+        reference,
+        selected_policy(sha_pinning_required=True, patterns_allowed=(approved,)),
+        repository_owner="ai-openshell",
+        is_verified_marketplace_action=lambda *_: False,
+    )
+    assert decision.allowed is allowed

@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::app::App;
 
-const BASE_CONTENT_ROWS: u16 = 6;
+const BASE_CONTENT_ROWS: u16 = 7;
 const BORDER_ROWS: u16 = 2;
 
 fn pending_draft_count(app: &App) -> usize {
@@ -70,7 +70,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let phase_style = match phase {
         "Ready" | "Completed" => t.status_ok,
-        "Provisioning" | "Stopping" | "Starting" => t.status_warn,
+        "Provisioning" | "Stopping" | "Starting" | "Suspending" => t.status_warn,
         "Error" => t.status_err,
         _ => t.muted,
     };
@@ -78,8 +78,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let status_indicator = match phase {
         "Ready" => "●",
         "Completed" => "✓",
-        "Provisioning" | "Stopping" | "Starting" => "◐",
-        "Error" | "Stopped" => "○",
+        "Provisioning" | "Stopping" | "Starting" | "Suspending" => "◐",
+        "Error" | "Stopped" | "Suspended" => "○",
         _ => "…",
     };
 
@@ -111,6 +111,32 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(created, t.text),
         Span::styled("   Age: ", t.muted),
         Span::styled(age, t.text),
+    ]);
+
+    let restart_policy = app
+        .sandbox_restart_policies
+        .get(idx)
+        .map_or("never", String::as_str);
+    let restart_count = app.sandbox_restart_counts.get(idx).copied().unwrap_or(0);
+    let exit_code = app
+        .sandbox_exit_codes
+        .get(idx)
+        .copied()
+        .flatten()
+        .map_or_else(|| "-".to_string(), |code| code.to_string());
+    let next_restart = app
+        .sandbox_next_restart_at
+        .get(idx)
+        .map_or("-", String::as_str);
+    let row_restart = Line::from(vec![
+        Span::styled("  Restart: ", t.muted),
+        Span::styled(restart_policy, t.text),
+        Span::styled("   Count: ", t.muted),
+        Span::styled(restart_count.to_string(), t.text),
+        Span::styled("   Exit: ", t.muted),
+        Span::styled(exit_code, t.text),
+        Span::styled("   Next: ", t.muted),
+        Span::styled(next_restart, t.text),
     ]);
 
     // Row 3: Labels
@@ -146,7 +172,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(providers_str, t.text),
     ]);
 
-    let mut lines = vec![row1, row2, row3, row4, row5];
+    let mut lines = vec![row1, row2, row_restart, row3, row4, row5];
     lines.extend(
         note_lines(app, area.width)
             .into_iter()

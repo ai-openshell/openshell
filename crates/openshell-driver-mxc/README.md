@@ -1,5 +1,15 @@
 # openshell-driver-mxc
 
+Native Windows implementation and releases are maintained on the
+[`windows` branch](https://github.com/ai-openshell/openshell/tree/windows).
+For current setup, capabilities, and limitations, use the
+[Windows driver README](https://github.com/ai-openshell/openshell/blob/windows/crates/openshell-driver-mxc/README.md)
+and [Windows guide](../../WINDOWS.md). The implementation notes below describe
+the older source snapshot on `main`, not the current Windows release branch.
+In particular, current Windows uses a separate host supervisor and Windows
+sandbox boundary; do not use this snapshot's relay, readiness, or configuration
+instructions to operate a `windows` build.
+
 OpenShell compute driver backed by **Microsoft MXC** (`wxc-exec`) on Windows.
 
 ## Design
@@ -7,7 +17,7 @@ OpenShell compute driver backed by **Microsoft MXC** (`wxc-exec`) on Windows.
 Caller driver config is disabled by default, so command-based MXC workflows
 need explicit administrator opt-in. Host filesystem grants have no trusted
 label resolver and are rejected while resource admission is enabled.
-See [resource admission configuration](../../docs/reference/gateway-config.mdx#external-resource-admission)
+See [resource admission configuration](../../docs/how-it-works/gateways/configuration.mdx#external-resource-admission)
 for the independent controls and the security consequences of opting out.
 
 This driver implements the gateway's ordinary in-process `ComputeDriver`

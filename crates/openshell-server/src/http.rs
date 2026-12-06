@@ -179,12 +179,14 @@ async fn render_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResp
 
 /// Create the HTTP router served on the multiplexed gateway port.
 pub fn http_router(state: Arc<crate::ServerState>) -> Router {
-    crate::ws_tunnel::router(state.clone())
-        .merge(crate::auth::router(state.clone()))
-        .layer(middleware::from_fn_with_state(
-            state,
-            sandbox_service_routing_first,
-        ))
+    let mut router = crate::auth::router(state.clone());
+    if state.config.enable_websocket_tunnel {
+        router = router.merge(crate::ws_tunnel::router(state.clone()));
+    }
+    router.layer(middleware::from_fn_with_state(
+        state,
+        sandbox_service_routing_first,
+    ))
 }
 
 /// Create the plaintext loopback-only router for browser service endpoints.
@@ -202,7 +204,11 @@ async fn sandbox_service_routing_first(
     req: Request,
     next: Next,
 ) -> impl IntoResponse {
-    if crate::service_routing::is_sandbox_service_request(&req, &state.config.service_routing) {
+    if !state.config.service_routing.enabled {
+        return next.run(req).await.into_response();
+    }
+    let host = crate::service_routing::service_request_host(&req);
+    if crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
         return crate::service_routing::proxy_sandbox_service_request(state, req)
             .await
             .into_response();
@@ -214,7 +220,11 @@ async fn sandbox_service_routing_only(
     State(state): State<Arc<crate::ServerState>>,
     req: Request,
 ) -> impl IntoResponse {
-    if !crate::service_routing::is_sandbox_service_request(&req, &state.config.service_routing) {
+    if !state.config.service_routing.enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let host = crate::service_routing::service_request_host(&req);
+    if !crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
         return StatusCode::NOT_FOUND.into_response();
     }
     if !browser_context_allows_plaintext_service_request(&req) {

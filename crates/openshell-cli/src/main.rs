@@ -3,12 +3,13 @@
 
 //! `OpenShell` CLI - command-line interface for `OpenShell`.
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
+#![forbid(unsafe_code)]
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::engine::ArgValueCompleter;
 use clap_complete::env::CompleteEnv;
 use miette::Result;
 use openshell_cli::color::{self, ColorChoice, Colorize};
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -19,7 +20,9 @@ use openshell_bootstrap::{
 use openshell_cli::completers;
 use openshell_cli::run;
 use openshell_cli::tls::TlsOptions;
-use openshell_core::proto::GpuResourceRequirements;
+use openshell_core::proto::{
+    GpuResourceRequirements, ServiceAuthorizationMode, ServiceBackendHttpVersion,
+};
 
 /// Resolved gateway context: name + gateway endpoint.
 struct GatewayContext {
@@ -44,19 +47,25 @@ impl From<GpuCliRequest> for GpuResourceRequirements {
     }
 }
 
-/// Resolve the gateway name to a [`GatewayContext`] with the gateway endpoint.
-///
-/// Resolution priority:
-/// 1. `--gateway-endpoint` flag (direct URL, preserving metadata when available)
-/// 2. `--gateway` flag (explicit name)
-/// 3. `OPENSHELL_GATEWAY` environment variable
-/// 4. Active gateway from `~/.config/openshell/active_gateway`
-///
-/// When `--gateway-endpoint` is provided, it is used directly as the endpoint.
-/// If stored metadata can still identify the gateway, the stored gateway name
-/// is preserved so auth and TLS materials continue to resolve correctly.
-fn normalize_gateway_endpoint(endpoint: &str) -> &str {
-    endpoint.trim_end_matches('/')
+fn normalize_gateway_endpoint(endpoint: &str) -> String {
+    let endpoint = if endpoint.contains(['?', '#']) {
+        endpoint
+    } else {
+        endpoint.trim_end_matches('/')
+    };
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_owned();
+    };
+    let (authority, route) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
+    let (userinfo, host_port) = authority.split_at(authority.rfind('@').map_or(0, |i| i + 1));
+    if host_port.starts_with('[') {
+        return endpoint.to_owned();
+    }
+    let (host, port) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
+    format!(
+        "{scheme}://{userinfo}{}{port}{route}",
+        host.to_ascii_lowercase()
+    )
 }
 
 fn find_gateway_by_endpoint(endpoint: &str) -> Option<String> {
@@ -75,18 +84,33 @@ fn find_gateway_by_endpoint(endpoint: &str) -> Option<String> {
     })
 }
 
+/// Resolve the gateway name to a [`GatewayContext`] with the gateway endpoint.
+///
+/// Resolution priority:
+/// 1. `--gateway-endpoint` flag (direct URL, preserving metadata when available)
+/// 2. `--gateway` flag (explicit name)
+/// 3. `OPENSHELL_GATEWAY` environment variable
+/// 4. Active gateway from `~/.config/openshell/active_gateway`
+///
+/// When `--gateway-endpoint` is provided, it is used directly as the endpoint.
+/// If stored metadata can still identify the gateway, the stored gateway name
+/// is preserved so auth and TLS materials continue to resolve correctly.
 fn resolve_gateway(
     gateway_flag: &Option<String>,
     gateway_endpoint: &Option<String>,
+    allow_endpoint_override: bool,
 ) -> Result<GatewayContext> {
     if let Some(endpoint) = gateway_endpoint {
-        // When a gateway name is explicitly provided (via flag or env var),
-        // trust it directly — don't require metadata to exist yet. This
-        // avoids a race condition where mTLS certs are stored under the
-        // real gateway name but the CLI falls back to using the raw
-        // endpoint URL (producing a mangled path like `https___...`).
         let name = gateway_flag
-            .clone()
+            .as_ref()
+            .filter(|name| {
+                allow_endpoint_override
+                    || get_gateway_metadata(name).is_some_and(|metadata| {
+                        normalize_gateway_endpoint(&metadata.gateway_endpoint)
+                            == normalize_gateway_endpoint(endpoint)
+                    })
+            })
+            .cloned()
             .or_else(|| find_gateway_by_endpoint(endpoint))
             .unwrap_or_else(|| endpoint.clone());
         return Ok(GatewayContext {
@@ -192,8 +216,9 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
                 // so the async refresh can run within the sync apply_auth call.
                 match tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(
-                        openshell_cli::oidc_auth::oidc_refresh_token(
+                        openshell_cli::oidc_auth::oidc_renew_token(
                             &bundle,
+                            meta.oidc_audience.as_deref(),
                             meta.oidc_scopes.as_deref(),
                             insecure,
                         ),
@@ -407,6 +432,15 @@ const WORKSPACE_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   $ openshell workspace delete staging
 ";
 
+const SECRET_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
+  $ openshell secret create acme-oauth-client --value-env CLIENT_SECRET \\
+      --allowed-endpoint https://login.example.com/oauth/token
+  $ openshell secret create signing-key --value-file ./signing-key.pem
+  $ openshell secret update acme-oauth-client --value-file ./client-secret
+  $ openshell secret list
+  $ openshell secret delete acme-oauth-client
+";
+
 const GATEWAY_EXAMPLES: &str = "\x1b[1mALIAS\x1b[0m
   gw
 
@@ -436,6 +470,7 @@ struct Cli {
     /// Gateway name to operate on (resolved from stored metadata).
     #[arg(
         long,
+        visible_alias = "gw",
         short = 'g',
         global = true,
         env = "OPENSHELL_GATEWAY",
@@ -466,6 +501,7 @@ struct Cli {
     /// Workspace scope for resource operations.
     #[arg(
         long,
+        visible_alias = "ws",
         global = true,
         env = "OPENSHELL_WORKSPACE",
         default_value = "default",
@@ -503,6 +539,8 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+// `Sandbox` embeds `SandboxCommands`, which is intentionally large.
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     // ===================================================================
     // SANDBOX COMMANDS
@@ -599,6 +637,13 @@ enum Commands {
         command: Option<WorkspaceCommands>,
     },
 
+    /// Manage workspace secrets used as shared credential minting material.
+    #[command(after_help = SECRET_EXAMPLES, help_template = SUBCOMMAND_HELP_TEMPLATE)]
+    Secret {
+        #[command(subcommand)]
+        command: Option<SecretCommands>,
+    },
+
     // ===================================================================
     // GATEWAY COMMANDS
     // ===================================================================
@@ -655,41 +700,30 @@ enum Commands {
         shell: CompletionShell,
     },
 
-    /// SSH proxy (used by `ProxyCommand`).
-    ///
-    /// Two mutually exclusive modes:
-    ///
-    /// **Token mode** (used internally by `sandbox connect`):
-    ///   `openshell ssh-proxy --gateway <url> --sandbox <name> --token <token>`
-    ///
-    /// **Name mode** (for use in `~/.ssh/config`):
-    ///   `openshell ssh-proxy --gateway <name> --name <sandbox-name>`
+    /// Mint an SSH session and relay SSH over the selected gateway.
     #[command(hide = true, help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     SshProxy {
-        /// Gateway URL (e.g., <https://gw.example.com:443/proxy/connect>).
-        /// Required in token mode. In name mode, can be a gateway name.
-        #[arg(long, short = 'g')]
-        gateway: Option<String>,
-
-        /// Sandbox name. Required in token mode.
-        #[arg(long)]
-        sandbox: Option<String>,
-
-        /// SSH session token. Required in token mode.
-        #[arg(long)]
-        token: Option<String>,
-
-        /// Gateway endpoint URL. Used in name mode. Deprecated: prefer --gateway.
+        /// Gateway endpoint override.
         #[arg(long)]
         server: Option<String>,
 
-        /// Gateway name. Used with --name to resolve gateway from metadata.
+        /// One-use local relay grant prepared by the parent.
+        #[arg(long, conflicts_with_all = ["server", "gateway_name"])]
+        handoff: Option<String>,
+
+        /// Registered gateway to use for credentials and endpoint discovery.
         #[arg(long)]
         gateway_name: Option<String>,
 
-        /// Sandbox name. Used in name mode.
-        #[arg(long)]
-        name: Option<String>,
+        /// Sandbox to connect to.
+        #[arg(long, alias = "sandbox")]
+        name: String,
+
+        /// Known-hosts file of a saved SSH profile, in which the verified host
+        /// key is pinned for `ssh`. Without it the host key is not verified,
+        /// and the connection is refused by default.
+        #[arg(long, conflicts_with = "handoff")]
+        known_hosts: Option<PathBuf>,
     },
 }
 
@@ -770,12 +804,47 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliServiceAuthorizationMode {
+    #[default]
+    Strip,
+    BearerPassthrough,
+}
+
+impl From<CliServiceAuthorizationMode> for ServiceAuthorizationMode {
+    fn from(value: CliServiceAuthorizationMode) -> Self {
+        match value {
+            CliServiceAuthorizationMode::Strip => Self::Strip,
+            CliServiceAuthorizationMode::BearerPassthrough => Self::BearerPassthrough,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliServiceBackendHttpVersion {
+    #[default]
+    #[value(name = "1.1")]
+    Http1,
+    #[value(name = "2")]
+    Http2,
+}
+
+impl From<CliServiceBackendHttpVersion> for ServiceBackendHttpVersion {
+    fn from(value: CliServiceBackendHttpVersion) -> Self {
+        match value {
+            CliServiceBackendHttpVersion::Http1 => Self::Http1,
+            CliServiceBackendHttpVersion::Http2 => Self::Http2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, ValueEnum)]
 enum CliProviderRefreshStrategy {
     Oauth2RefreshToken,
     Oauth2ClientCredentials,
     GoogleServiceAccountJwt,
     AwsStsAssumeRole,
+    GithubAppInstallation,
 }
 
 impl CliProviderRefreshStrategy {
@@ -785,6 +854,7 @@ impl CliProviderRefreshStrategy {
             Self::Oauth2ClientCredentials => "oauth2_client_credentials",
             Self::GoogleServiceAccountJwt => "google_service_account_jwt",
             Self::AwsStsAssumeRole => "aws_sts_assume_role",
+            Self::GithubAppInstallation => "github_app_installation",
         }
     }
 }
@@ -841,6 +911,10 @@ enum ProviderCommands {
         /// Provider type.
         #[arg(long = "type")]
         provider_type: String,
+
+        /// Labels to attach to the provider (KEY=VALUE, repeatable).
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
 
         /// Load provider credentials/config from existing local state.
         #[arg(long, conflicts_with_all = ["credentials", "from_gcloud_adc", "runtime_credentials", "from_oidc_token"])]
@@ -901,6 +975,10 @@ enum ProviderCommands {
         #[arg(long, default_value = "")]
         page_token: String,
 
+        /// Filter providers by labels (e.g. env=dev,team=ml).
+        #[arg(long)]
+        label_selector: Option<String>,
+
         /// Print only provider names, one per line.
         #[arg(long, conflicts_with = "output")]
         names: bool,
@@ -957,7 +1035,7 @@ enum ProviderCommands {
         #[arg(long = "config", value_name = "KEY=VALUE")]
         config: Vec<String>,
 
-        /// Credential expiry (`KEY=TIMESTAMP`). Accepts epoch milliseconds or RFC3339. A zero timestamp clears expiry.
+        /// Credential expiry (`KEY=TIMESTAMP`). Accepts epoch milliseconds, RFC3339, or ISO 8601 with a UTC offset. A zero timestamp clears expiry.
         #[arg(long = "credential-expires-at", value_name = "KEY=TIMESTAMP")]
         credential_expires_at: Vec<String>,
 
@@ -1016,7 +1094,12 @@ enum ProviderRefreshCommands {
         #[arg(long = "secret-material-key", value_name = "KEY")]
         secret_material_keys: Vec<String>,
 
-        /// Expiry for the current credential. Accepts epoch milliseconds or RFC3339.
+        /// Secret refresh material supplied by a workspace secret
+        /// (`KEY=SECRET`); `KEY` is auto-marked secret.
+        #[arg(long = "material-secret", value_name = "KEY=SECRET")]
+        material_secrets: Vec<String>,
+
+        /// Expiry for the current credential. Accepts epoch milliseconds, RFC3339, or ISO 8601 with a UTC offset.
         #[arg(
             long = "credential-expires-at",
             value_name = "TIMESTAMP",
@@ -1040,6 +1123,21 @@ enum ProviderRefreshCommands {
     /// Delete refresh metadata for a provider credential.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Delete {
+        /// Provider name.
+        #[arg(add = ArgValueCompleter::new(completers::complete_provider_names))]
+        name: String,
+
+        /// Injectable credential key, for example `MS_GRAPH_ACCESS_TOKEN`.
+        #[arg(long = "credential-key")]
+        credential_key: String,
+    },
+
+    /// Copy referenced workspace secrets into provider-owned refresh material.
+    ///
+    /// Keeps the current grant, including a rotated refresh token. Run it
+    /// before deleting a secret or rolling back workspace secrets.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    InlineSecrets {
         /// Provider name.
         #[arg(add = ArgValueCompleter::new(completers::complete_provider_names))]
         name: String,
@@ -1105,8 +1203,8 @@ enum ProfileCommands {
         global: bool,
     },
 
-    /// Import provider profiles from a file or directory.
-    #[command(group = clap::ArgGroup::new("source").required(true).args(["file", "from"]), help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    /// Import provider profiles from a file, directory, or HTTP URL.
+    #[command(group = clap::ArgGroup::new("source").required(true).args(["file", "from", "url"]), help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Import {
         /// Profile file to import.
         #[arg(short = 'f', long = "file", value_hint = ValueHint::FilePath)]
@@ -1115,6 +1213,10 @@ enum ProfileCommands {
         /// Directory containing profile files to import.
         #[arg(long = "from", value_hint = ValueHint::DirPath)]
         from: Option<PathBuf>,
+
+        /// HTTP or HTTPS URL of one YAML or JSON profile.
+        #[arg(long)]
+        url: Option<String>,
 
         /// Import as platform-scoped profiles (ignores --workspace).
         #[arg(long)]
@@ -1137,7 +1239,7 @@ enum ProfileCommands {
     },
 
     /// Validate provider profile files without registering them.
-    #[command(group = clap::ArgGroup::new("source").required(true).args(["file", "from"]), help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    #[command(group = clap::ArgGroup::new("source").required(true).args(["file", "from", "url"]), help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Lint {
         /// Profile file to lint.
         #[arg(short = 'f', long = "file", value_hint = ValueHint::FilePath)]
@@ -1146,6 +1248,10 @@ enum ProfileCommands {
         /// Directory containing profile files to lint.
         #[arg(long = "from", value_hint = ValueHint::DirPath)]
         from: Option<PathBuf>,
+
+        /// HTTP or HTTPS URL of one YAML or JSON profile.
+        #[arg(long)]
+        url: Option<String>,
 
         /// Lint against platform scope (ignores --workspace).
         #[arg(long)]
@@ -1209,11 +1315,17 @@ impl ProfileCommands {
                 )
                 .await?;
             }
-            Self::Import { file, from, global } => {
+            Self::Import {
+                file,
+                from,
+                url,
+                global,
+            } => {
                 run::provider_profile_import(
                     endpoint,
                     file.as_deref(),
                     from.as_deref(),
+                    url.as_deref(),
                     profile_workspace(global),
                     tls,
                 )
@@ -1223,11 +1335,17 @@ impl ProfileCommands {
                 run::provider_profile_update(endpoint, &id, &file, profile_workspace(global), tls)
                     .await?;
             }
-            Self::Lint { file, from, global } => {
+            Self::Lint {
+                file,
+                from,
+                url,
+                global,
+            } => {
                 run::provider_profile_lint(
                     endpoint,
                     file.as_deref(),
                     from.as_deref(),
+                    url.as_deref(),
                     profile_workspace(global),
                     tls,
                 )
@@ -1406,7 +1524,7 @@ enum SandboxCommands {
         name: Option<String>,
 
         /// Create the sandbox from a named sandbox template.
-        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs"])]
+        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from"])]
         template: Option<String>,
 
         /// Sandbox source: a rootfs tar archive (`.tar`, `.tar.gz`, or `.tgz`)
@@ -1423,8 +1541,14 @@ enum SandboxCommands {
         /// Format: `<LOCAL_PATH>[:<SANDBOX_PATH>]`.
         /// When `SANDBOX_PATH` is omitted, files are uploaded to the container's
         /// working directory.
-        /// `.gitignore` rules are applied by default; use `--no-git-ignore` to
-        /// upload everything.
+        /// Inside a Git work tree, `.gitignore` rules are applied by default.
+        /// Outside a Git work tree, uploads proceed unfiltered with a warning.
+        /// Filtering errors or empty selections stop the upload; use
+        /// `--no-git-ignore` to intentionally upload everything.
+        ///
+        /// Cannot be combined with a trailing command, because uploads finish
+        /// after the main process starts. Create the sandbox without a command,
+        /// then run the workload with `sandbox exec`.
         #[arg(
             long,
             value_hint = ValueHint::AnyPath,
@@ -1480,7 +1604,8 @@ enum SandboxCommands {
         #[arg(long = "provider")]
         providers: Vec<String>,
 
-        /// Path to a custom sandbox policy YAML file.
+        /// Path to a custom sandbox policy file: YAML, or Cedar with a `.cedar` extension
+        /// (Cedar requires a development build of the gateway).
         /// Overrides the built-in default and the `OPENSHELL_SANDBOX_POLICY` env var.
         #[arg(long, value_hint = ValueHint::FilePath)]
         policy: Option<String>,
@@ -1500,6 +1625,10 @@ enum SandboxCommands {
         )]
         expose: Option<u16>,
 
+        /// Handling for an incoming application Authorization header.
+        #[arg(long, value_enum, default_value_t, requires = "expose")]
+        expose_authorization_mode: CliServiceAuthorizationMode,
+
         /// Allocate a pseudo-terminal for the remote command.
         /// Defaults to auto-detection (on when stdin and stdout are terminals).
         /// Use --tty to force a PTY even when auto-detection fails, or
@@ -1514,6 +1643,32 @@ enum SandboxCommands {
         /// Start the canonical main process without attaching to it.
         #[arg(long, conflicts_with = "editor")]
         detach: bool,
+
+        /// Restart behavior after the canonical main process exits.
+        #[arg(
+            long,
+            value_parser = ["never", "on-failure", "always"],
+            default_value = "never"
+        )]
+        restart_policy: String,
+
+        /// Seconds to wait without provisioning progress before giving up
+        /// (default: 300, or `OPENSHELL_PROVISION_TIMEOUT`).
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<std::num::NonZeroU32>,
+
+        /// Seconds to keep retrying while the gateway mutation lock is busy
+        /// (default: 60, or `OPENSHELL_CREATE_RETRY_TIMEOUT`). The budget
+        /// bounds the waits between attempts; the attempt in flight when it
+        /// runs out can still wait the gateway's lock budget (10s) before the
+        /// final answer.
+        #[arg(long, value_name = "SECONDS", overrides_with = "no_create_retry")]
+        create_retry_timeout: Option<std::num::NonZeroU32>,
+
+        /// Fail immediately when the gateway mutation lock is busy instead of
+        /// retrying.
+        #[arg(long, overrides_with = "create_retry_timeout")]
+        no_create_retry: bool,
 
         /// Auto-create missing providers from local credentials.
         ///
@@ -1530,11 +1685,24 @@ enum SandboxCommands {
         #[arg(long = "label")]
         labels: Vec<String>,
 
+        /// Attach non-secret annotations to the sandbox (key=value format,
+        /// repeatable). Values may contain `/`, spaces, and `=`.
+        #[arg(long = "annotation", value_name = "KEY=VALUE")]
+        annotations: Vec<String>,
+
         /// Set a non-secret environment variable in the sandbox.
         /// Do not use this option for API keys, tokens, or other secrets; create
         /// a provider and attach it with `--provider` instead. Repeatable.
+        /// Each value is limited to 8 KiB and cannot contain a newline.
         #[arg(long = "env", value_name = "KEY=VALUE")]
         envs: Vec<String>,
+
+        /// Set a sandbox environment variable from the CLI process environment.
+        ///
+        /// Format: `KEY[=ENVVAR]`. When `ENVVAR` is omitted, `KEY` is used.
+        /// The value does not appear in the CLI process arguments. Repeatable.
+        #[arg(long = "env-from", value_name = "KEY[=ENVVAR]")]
+        env_from: Vec<String>,
 
         /// Suppress warnings when --env values look like credentials.
         #[arg(long = "no-credential-warnings")]
@@ -1557,6 +1725,7 @@ enum SandboxCommands {
         output: OutputFormat,
 
         /// Command to run after "--" (defaults to an interactive shell).
+        /// Each argument is limited to 32 KiB.
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -1568,7 +1737,7 @@ enum SandboxCommands {
         #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         name: Option<String>,
 
-        /// Print only the active policy YAML (same policy as the default view; stdout only).
+        /// Print only the active policy, as YAML or Cedar source (stdout only).
         #[arg(long, conflicts_with = "output")]
         policy_only: bool,
 
@@ -1637,6 +1806,25 @@ enum SandboxCommands {
         name: Option<String>,
     },
 
+    /// Suspend a ready sandbox and retain its memory state.
+    ///
+    /// Requires a compute driver and isolation backend that support
+    /// suspend and resume. Use `sandbox resume` to restore the sandbox.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Suspend {
+        /// Sandbox name (defaults to last-used sandbox).
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        name: Option<String>,
+    },
+
+    /// Resume a suspended sandbox from its retained memory state.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Resume {
+        /// Sandbox name (defaults to last-used sandbox).
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        name: Option<String>,
+    },
+
     /// Execute a command in a running sandbox.
     ///
     /// Runs a command inside an existing sandbox using the gRPC exec endpoint.
@@ -1646,13 +1834,18 @@ enum SandboxCommands {
     /// For interactive shell sessions, use `sandbox connect` instead.
     ///
     /// Examples:
+    ///   openshell sandbox exec my-sandbox -- ls -la /workspace
     ///   openshell sandbox exec --name my-sandbox -- ls -la /workspace
     ///   openshell sandbox exec -n my-sandbox --workdir /app -- python script.py
     ///   echo "hello" | openshell sandbox exec -n my-sandbox -- cat
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Exec {
         /// Sandbox name (defaults to last-used sandbox).
-        #[arg(long, short = 'n', add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        sandbox: Option<String>,
+
+        /// Sandbox name; same as the positional argument.
+        #[arg(long, short = 'n', conflicts_with = "sandbox", add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         name: Option<String>,
 
         /// Working directory inside the sandbox.
@@ -1689,15 +1882,15 @@ enum SandboxCommands {
         #[arg(long = "env", value_name = "KEY=VALUE")]
         envs: Vec<String>,
 
-        /// Command and arguments to execute.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        /// Command and arguments to execute, after `--`.
+        #[arg(required = true, last = true)]
         command: Vec<String>,
     },
 
     /// Connect to a sandbox.
     ///
     /// When no name is given, reconnects to the last-used sandbox.
-    /// Press Ctrl-P Ctrl-Q to disconnect without terminating the main process.
+    /// Press Ctrl-D or Ctrl-P Ctrl-Q to disconnect without terminating the main process.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Connect {
         /// Sandbox name (defaults to last-used sandbox).
@@ -1711,6 +1904,11 @@ enum SandboxCommands {
     },
 
     /// Upload local files to a sandbox.
+    ///
+    /// Inside a Git work tree, `.gitignore` rules are applied by default.
+    /// Outside a Git work tree, uploads proceed unfiltered with a warning.
+    /// Filtering errors or empty selections stop the upload; use
+    /// `--no-git-ignore` to intentionally upload everything.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Upload {
         /// Sandbox name.
@@ -1721,7 +1919,11 @@ enum SandboxCommands {
         #[arg(value_hint = ValueHint::AnyPath)]
         local_path: String,
 
-        /// Destination path in the sandbox (defaults to the container's working directory).
+        /// Destination path in the sandbox (defaults to its working directory).
+        ///
+        /// For a single-file upload, an existing directory or a
+        /// trailing slash places the file inside that directory. A missing
+        /// nested path without a trailing slash renames the file.
         dest: Option<String>,
 
         /// Disable `.gitignore` filtering (uploads everything).
@@ -1798,6 +2000,14 @@ enum SandboxProviderCommands {
         /// Sandbox name (defaults to last-used sandbox).
         #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         name: Option<String>,
+
+        /// Maximum number of attached providers to return in this page.
+        #[arg(long, default_value_t = 100)]
+        page_size: i32,
+
+        /// Opaque continuation token from a previous page.
+        #[arg(long, default_value = "")]
+        page_token: String,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
@@ -2037,6 +2247,13 @@ enum DraftCommands {
 
 #[derive(Subcommand, Debug)]
 enum PolicyCommands {
+    /// Validate an authored policy file offline, without a gateway.
+    #[command(help_template = LEAF_HELP_TEMPLATE)]
+    Lint {
+        /// Path to the authored policy YAML file.
+        #[arg(value_hint = ValueHint::FilePath)]
+        policy: String,
+    },
     /// Update policy on a live sandbox.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Set {
@@ -2044,7 +2261,8 @@ enum PolicyCommands {
         #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         name: Option<String>,
 
-        /// Path to the policy YAML file.
+        /// Path to the policy file: YAML, or Cedar with a `.cedar` extension.
+        /// Global policies must be YAML.
         #[arg(long, value_hint = ValueHint::FilePath)]
         policy: String,
 
@@ -2073,8 +2291,8 @@ enum PolicyCommands {
         name: Option<String>,
 
         /// Add or merge an endpoint: host:port[:access[:protocol[:enforcement[:options]]]].
-        /// Options include allowed-ip=..., credential rewrite flags, and
-        /// allow-uninspected-credentials.
+        /// Options include allowed-ip=..., allow-encoded-slash, credential
+        /// rewrite flags, and allow-uninspected-credentials.
         #[arg(long = "add-endpoint")]
         add_endpoints: Vec<String>,
 
@@ -2328,6 +2546,14 @@ enum ServiceCommands {
 
         /// Service name.
         service: Option<String>,
+
+        /// Handling for an incoming application Authorization header.
+        #[arg(long, value_enum, default_value_t)]
+        authorization_mode: CliServiceAuthorizationMode,
+
+        /// HTTP version on the sandbox loopback port. HTTP/2 requires the supervisor application listener.
+        #[arg(long, value_enum, default_value_t)]
+        backend_http_version: CliServiceBackendHttpVersion,
     },
 
     /// List exposed sandbox service endpoints.
@@ -2389,6 +2615,10 @@ enum WorkspaceCommands {
         /// Labels to attach to the workspace (KEY=VALUE).
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
     },
 
     /// Fetch a workspace by name.
@@ -2397,6 +2627,10 @@ enum WorkspaceCommands {
         /// Workspace name.
         #[arg(add = ArgValueCompleter::new(completers::complete_workspace_names))]
         name: String,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
     },
 
     /// List workspaces.
@@ -2430,6 +2664,109 @@ enum WorkspaceCommands {
     /// Manage workspace members.
     #[command(subcommand, help_template = SUBCOMMAND_HELP_TEMPLATE)]
     Member(WorkspaceMemberCommands),
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretCommands {
+    /// Create a workspace secret.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Create {
+        /// Secret name (DNS-1123 label).
+        name: String,
+
+        /// Read the value from this local environment variable.
+        #[arg(long = "value-env", value_name = "ENVVAR")]
+        value_env: Option<String>,
+
+        /// Read the value from this file, stored exactly as read, including any
+        /// trailing newline. Write it with `printf '%s'` to avoid one.
+        #[arg(long = "value-file", value_name = "PATH")]
+        value_file: Option<PathBuf>,
+
+        /// Token endpoint provider refresh may send the value to. Repeatable;
+        /// cannot be changed after creation. Omit for a reveal-only secret.
+        #[arg(long = "allowed-endpoint", value_name = "URL")]
+        allowed_endpoints: Vec<String>,
+
+        /// Human-readable description.
+        #[arg(long, default_value = "")]
+        description: String,
+
+        /// Labels to attach to the secret (KEY=VALUE).
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// Replace a workspace secret's value, description, or labels.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Update {
+        /// Secret name.
+        name: String,
+
+        /// Read the new value from this local environment variable.
+        #[arg(long = "value-env", value_name = "ENVVAR")]
+        value_env: Option<String>,
+
+        /// Read the new value from this file, stored exactly as read, including
+        /// any trailing newline. Write it with `printf '%s'` to avoid one.
+        #[arg(long = "value-file", value_name = "PATH")]
+        value_file: Option<PathBuf>,
+
+        /// New description.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Replace all labels (KEY=VALUE). Repeatable.
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Option<Vec<String>>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// Show workspace secret metadata. The value is never shown.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Get {
+        /// Secret name.
+        name: String,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// List workspace secrets.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    List {
+        /// Maximum number of secrets to return in this page.
+        #[arg(long, default_value_t = 100)]
+        page_size: i32,
+
+        /// Opaque continuation token from a previous page.
+        #[arg(long, default_value = "")]
+        page_token: String,
+
+        /// Filter by label selector (e.g. "team=platform").
+        #[arg(long)]
+        label_selector: Option<String>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// Delete workspace secrets. Fails while a provider refresh references one.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Delete {
+        /// Secret name(s) to delete.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2513,7 +2850,25 @@ fn run_main() -> Result<()> {
 async fn run_async() -> Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
 
-    let cli = Cli::parse();
+    let (cli, explicit_gateway, explicit_endpoint) = {
+        let mut args = Cli::command().get_matches();
+        let explicit_gateway =
+            args.value_source("gateway") == Some(clap::parser::ValueSource::CommandLine);
+        let explicit_endpoint =
+            args.value_source("gateway_endpoint") == Some(clap::parser::ValueSource::CommandLine);
+        (
+            Cli::from_arg_matches_mut(&mut args).unwrap_or_else(|err| err.exit()),
+            explicit_gateway,
+            explicit_endpoint,
+        )
+    };
+    let current_gateway = || {
+        resolve_gateway(
+            &cli.gateway,
+            &cli.gateway_endpoint,
+            explicit_gateway == explicit_endpoint,
+        )
+    };
 
     // Resolve colorization before anything is printed, so no command can emit
     // escape sequences into a pipe.
@@ -2541,22 +2896,12 @@ async fn run_async() -> Result<()> {
         )
         .init();
 
-    // Propagate verbosity to the OpenSSH LogLevel used by SSH subprocesses.
-    // Only set the env var when it hasn't been explicitly overridden by the
-    // user, so `OPENSHELL_SSH_LOG_LEVEL=DEBUG openshell ...` still wins.
-    if std::env::var("OPENSHELL_SSH_LOG_LEVEL").is_err() {
-        let ssh_log_level = match cli.verbose {
-            0 => "ERROR",
-            1 => "INFO",
-            _ => "DEBUG",
-        };
-        // SAFETY: Called early in main() before spawning async tasks that
-        // read the environment, so no concurrent readers exist.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("OPENSHELL_SSH_LOG_LEVEL", ssh_log_level);
-        }
-    }
+    // SSH commands read an explicit environment override themselves.
+    openshell_cli::ssh::set_default_ssh_log_level(match cli.verbose {
+        0 => "ERROR",
+        1 => "INFO",
+        _ => "DEBUG",
+    });
 
     match cli.command {
         // -----------------------------------------------------------
@@ -2628,7 +2973,7 @@ async fn run_async() -> Result<()> {
                 run::gateway_select(name.as_deref(), &cli.gateway)?;
             }
             GatewayCommands::Info { output } => {
-                if let Ok(ctx) = resolve_gateway(&cli.gateway, &cli.gateway_endpoint) {
+                if let Ok(ctx) = current_gateway() {
                     let mut tls = tls.with_gateway_name(&ctx.name);
                     apply_auth(&mut tls, &ctx.name)?;
                     run::gateway_info(&ctx.name, &ctx.endpoint, &tls, output.as_str()).await?;
@@ -2663,7 +3008,12 @@ async fn run_async() -> Result<()> {
         // Top-level status
         // -----------------------------------------------------------
         Some(Commands::Status { output }) => {
-            if let Ok(ctx) = resolve_gateway(&cli.gateway, &cli.gateway_endpoint) {
+            // A gateway named on the command line must be registered.
+            let resolved = match current_gateway() {
+                Err(err) if cli.gateway.is_some() => return Err(err),
+                resolved => resolved,
+            };
+            if let Ok(ctx) = resolved {
                 let mut tls = tls.with_gateway_name(&ctx.name);
                 let auth_error = apply_auth_with_status(&mut tls, &ctx.name);
                 run::gateway_status(
@@ -2696,7 +3046,7 @@ async fn run_async() -> Result<()> {
         // Top-level current identity
         // -----------------------------------------------------------
         Some(Commands::Whoami { output }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             run::whoami(&ctx.endpoint, &tls, output.as_str()).await?;
@@ -2812,7 +3162,7 @@ async fn run_async() -> Result<()> {
                 target_host,
                 local,
             } => {
-                let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                let ctx = current_gateway()?;
                 let mut tls = tls.with_gateway_name(&ctx.name);
                 apply_auth(&mut tls, &ctx.name)?;
                 let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
@@ -2834,7 +3184,7 @@ async fn run_async() -> Result<()> {
                 background,
             } => {
                 let spec = openshell_core::forward::ForwardSpec::parse(&port)?;
-                let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                let ctx = current_gateway()?;
                 let mut tls = tls.with_gateway_name(&ctx.name);
                 apply_auth(&mut tls, &ctx.name)?;
                 let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
@@ -2865,7 +3215,7 @@ async fn run_async() -> Result<()> {
         Some(Commands::Service {
             command: Some(command),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             match command {
@@ -2873,6 +3223,8 @@ async fn run_async() -> Result<()> {
                     sandbox,
                     service,
                     target_port,
+                    authorization_mode,
+                    backend_http_version,
                 } => {
                     let service = service.unwrap_or_default();
                     run::service_expose(
@@ -2880,6 +3232,8 @@ async fn run_async() -> Result<()> {
                         &sandbox,
                         &service,
                         target_port,
+                        authorization_mode.into(),
+                        backend_http_version.into(),
                         &cli.workspace,
                         &tls,
                     )
@@ -2927,7 +3281,7 @@ async fn run_async() -> Result<()> {
             source,
             level,
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
@@ -2949,12 +3303,16 @@ async fn run_async() -> Result<()> {
         // Top-level policy (was `sandbox policy`)
         // -----------------------------------------------------------
         Some(Commands::Policy {
+            command: Some(PolicyCommands::Lint { policy }),
+        }) => run::sandbox_policy_lint(&policy)?,
+        Some(Commands::Policy {
             command: Some(policy_cmd),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             match policy_cmd {
+                PolicyCommands::Lint { .. } => unreachable!("offline lint is dispatched above"),
                 PolicyCommands::Set {
                     name,
                     policy,
@@ -3112,7 +3470,7 @@ async fn run_async() -> Result<()> {
         Some(Commands::Settings {
             command: Some(settings_cmd),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
 
@@ -3191,7 +3549,7 @@ async fn run_async() -> Result<()> {
         Some(Commands::Rule {
             command: Some(draft_cmd),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             match draft_cmd {
@@ -3283,13 +3641,20 @@ async fn run_async() -> Result<()> {
                     policy,
                     forward,
                     expose,
+                    expose_authorization_mode,
                     tty,
                     no_tty,
                     detach,
+                    restart_policy,
+                    timeout,
+                    create_retry_timeout,
+                    no_create_retry,
                     auto_providers,
                     no_auto_providers,
                     labels,
+                    annotations,
                     envs,
+                    env_from,
                     no_credential_warnings,
                     approval_mode,
                     output,
@@ -3313,21 +3678,26 @@ async fn run_async() -> Result<()> {
                         None // prompt or auto-detect
                     };
 
-                    // Parse --label flags into a HashMap<String, String>.
-                    let mut labels_map = HashMap::new();
-                    for label_str in &labels {
-                        let parts: Vec<&str> = label_str.splitn(2, '=').collect();
-                        if parts.len() != 2 {
-                            return Err(miette::miette!(
-                                "invalid label format '{}', expected key=value",
-                                label_str
-                            ));
-                        }
-                        labels_map.insert(parts[0].to_string(), parts[1].to_string());
-                    }
+                    // Resolve --create-retry-timeout / --no-create-retry.
+                    // A zero budget disables retries; the environment and the
+                    // 60s default are applied in `run::sandbox_create`.
+                    let create_retry_timeout_secs = if no_create_retry {
+                        Some(0)
+                    } else {
+                        create_retry_timeout.map(std::num::NonZeroU32::get)
+                    };
+
+                    // Parse --label and --annotation flags into maps.
+                    let labels_map = run::parse_key_value_pairs(&labels, "--label")?;
+                    let annotations_map = run::parse_key_value_pairs(&annotations, "--annotation")?;
 
                     // Parse --env flags into a HashMap<String, String>.
-                    let env_map = run::parse_env_pairs(&envs)?;
+                    let mut env_map = run::parse_env_pairs(&envs)?;
+                    for (key, value) in run::parse_env_from_pairs(&env_from)? {
+                        if env_map.insert(key.clone(), value).is_some() {
+                            return Err(miette::miette!("duplicate environment key '{key}'"));
+                        }
+                    }
 
                     // Parse --upload specs into [(local_path, sandbox_path, git_ignore)].
                     let upload_specs: Vec<(String, Option<String>, bool)> = upload
@@ -3337,14 +3707,6 @@ async fn run_async() -> Result<()> {
                             (local, remote, !no_git_ignore)
                         })
                         .collect();
-
-                    // Validate all local paths before creating the sandbox so failures are
-                    // fast and have no side effects.
-                    for (local, _, _) in &upload_specs {
-                        if std::fs::symlink_metadata(local).is_err() {
-                            return Err(miette::miette!("local path does not exist: {}", local));
-                        }
-                    }
 
                     let editor = editor.map(Into::into);
                     let forward = forward
@@ -3357,7 +3719,7 @@ async fn run_async() -> Result<()> {
                         || expose.is_some();
                     let gpu_requirements: Option<GpuResourceRequirements> = gpu.map(Into::into);
 
-                    let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                    let ctx = current_gateway()?;
                     let endpoint = &ctx.endpoint;
                     let mut tls = tls.with_gateway_name(&ctx.name);
                     apply_auth(&mut tls, &ctx.name)?;
@@ -3379,15 +3741,20 @@ async fn run_async() -> Result<()> {
                             policy: policy.as_deref(),
                             forward,
                             expose,
+                            expose_authorization_mode: expose_authorization_mode.into(),
                             command: &command,
                             tty_override,
                             auto_providers_override,
                             labels: labels_map,
+                            annotations: annotations_map,
                             environment: env_map,
                             approval_mode: &approval_mode,
                             output: output.as_str(),
                             detach,
                             suppress_credential_warnings: no_credential_warnings,
+                            restart_policy: &restart_policy,
+                            provision_timeout_secs: timeout.map(std::num::NonZeroU32::get),
+                            create_retry_timeout_secs,
                         },
                         &cli.workspace,
                         &tls,
@@ -3403,7 +3770,7 @@ async fn run_async() -> Result<()> {
                     dest,
                     no_git_ignore,
                 } => {
-                    let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                    let ctx = current_gateway()?;
                     let mut tls = tls.with_gateway_name(&ctx.name);
                     apply_auth(&mut tls, &ctx.name)?;
                     let local = std::path::Path::new(&local_path);
@@ -3423,7 +3790,7 @@ async fn run_async() -> Result<()> {
                     sandbox_path,
                     dest,
                 } => {
-                    let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                    let ctx = current_gateway()?;
                     let mut tls = tls.with_gateway_name(&ctx.name);
                     apply_auth(&mut tls, &ctx.name)?;
                     let local_dest = dest.as_deref().unwrap_or(".");
@@ -3440,7 +3807,7 @@ async fn run_async() -> Result<()> {
                     eprintln!("{} Download complete", "✓".green().bold());
                 }
                 other => {
-                    let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+                    let ctx = current_gateway()?;
                     let endpoint = &ctx.endpoint;
                     let mut tls = tls.with_gateway_name(&ctx.name);
                     apply_auth(&mut tls, &ctx.name)?;
@@ -3508,6 +3875,14 @@ async fn run_async() -> Result<()> {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
                             run::sandbox_start(endpoint, &name, &cli.workspace, &tls).await?;
                         }
+                        SandboxCommands::Suspend { name } => {
+                            let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
+                            run::sandbox_suspend(endpoint, &name, &cli.workspace, &tls).await?;
+                        }
+                        SandboxCommands::Resume { name } => {
+                            let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
+                            run::sandbox_resume(endpoint, &name, &cli.workspace, &tls).await?;
+                        }
                         SandboxCommands::Connect { name, editor } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
                             if let Some(editor) = editor.map(Into::into) {
@@ -3531,6 +3906,7 @@ async fn run_async() -> Result<()> {
                             let _ = save_last_sandbox(&ctx.name, &cli.workspace, &name);
                         }
                         SandboxCommands::Exec {
+                            sandbox,
                             name,
                             workdir,
                             timeout,
@@ -3540,7 +3916,8 @@ async fn run_async() -> Result<()> {
                             command,
                             no_login_shell,
                         } => {
-                            let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
+                            let name =
+                                resolve_sandbox_name(name.or(sandbox), &ctx.name, &cli.workspace)?;
                             // Resolve --tty / --no-tty into an Option<bool> override.
                             let tty_override = if no_tty {
                                 Some(false)
@@ -3570,14 +3947,21 @@ async fn run_async() -> Result<()> {
                         }
                         SandboxCommands::SshConfig { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
-                            run::print_ssh_config(&ctx.name, &name, &cli.workspace);
+                            run::print_ssh_config(&ctx.name, &name, &cli.workspace)?;
                         }
                         SandboxCommands::Provider(command) => match command {
-                            SandboxProviderCommands::List { name, output } => {
+                            SandboxProviderCommands::List {
+                                name,
+                                page_size,
+                                page_token,
+                                output,
+                            } => {
                                 let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
                                 run::sandbox_provider_list(
                                     endpoint,
                                     &name,
+                                    page_size,
+                                    &page_token,
                                     output.as_str(),
                                     &cli.workspace,
                                     &tls,
@@ -3726,17 +4110,21 @@ async fn run_async() -> Result<()> {
         Some(Commands::Workspace {
             command: Some(command),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let endpoint = &ctx.endpoint;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
 
             match command {
-                WorkspaceCommands::Create { name, labels } => {
-                    run::workspace_create(endpoint, &name, &labels, &tls).await?;
+                WorkspaceCommands::Create {
+                    name,
+                    labels,
+                    output,
+                } => {
+                    run::workspace_create(endpoint, &name, &labels, output.as_str(), &tls).await?;
                 }
-                WorkspaceCommands::Get { name } => {
-                    run::workspace_get(endpoint, &name, &tls).await?;
+                WorkspaceCommands::Get { name, output } => {
+                    run::workspace_get(endpoint, &name, output.as_str(), &tls).await?;
                 }
                 WorkspaceCommands::List {
                     page_size,
@@ -3792,7 +4180,7 @@ async fn run_async() -> Result<()> {
         Some(Commands::Provider {
             command: Some(command),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let endpoint = &ctx.endpoint;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
@@ -3801,6 +4189,7 @@ async fn run_async() -> Result<()> {
                 ProviderCommands::Create {
                     name,
                     provider_type,
+                    labels,
                     from_existing,
                     credentials,
                     from_gcloud_adc,
@@ -3825,6 +4214,7 @@ async fn run_async() -> Result<()> {
                         server: endpoint,
                         name: &name,
                         provider_type: provider_type.as_str(),
+                        labels: &labels,
                         credentials: &credentials,
                         credential_source,
                         config: &config,
@@ -3855,6 +4245,7 @@ async fn run_async() -> Result<()> {
                         material,
                         secret_material_env,
                         secret_material_keys,
+                        material_secrets,
                         credential_expires_at,
                     } => {
                         run::provider_refresh_config(
@@ -3866,6 +4257,7 @@ async fn run_async() -> Result<()> {
                                 material: &material,
                                 secret_material_env: &secret_material_env,
                                 secret_material_keys: &secret_material_keys,
+                                material_secrets: &material_secrets,
                                 credential_expires_at_ms: credential_expires_at,
                             },
                             &cli.workspace,
@@ -3899,6 +4291,19 @@ async fn run_async() -> Result<()> {
                         )
                         .await?;
                     }
+                    ProviderRefreshCommands::InlineSecrets {
+                        name,
+                        credential_key,
+                    } => {
+                        run::provider_refresh_inline_secrets(
+                            endpoint,
+                            &name,
+                            &credential_key,
+                            &cli.workspace,
+                            &tls,
+                        )
+                        .await?;
+                    }
                 },
                 ProviderCommands::ListProfiles { output, global } => {
                     // Normalize the legacy list command before execution so output,
@@ -3920,6 +4325,7 @@ async fn run_async() -> Result<()> {
                 ProviderCommands::List {
                     page_size,
                     page_token,
+                    label_selector,
                     names,
                     output,
                     all_workspaces,
@@ -3928,6 +4334,7 @@ async fn run_async() -> Result<()> {
                         endpoint,
                         page_size,
                         &page_token,
+                        label_selector.as_deref().unwrap_or_default(),
                         names,
                         output.as_str(),
                         &cli.workspace,
@@ -3967,14 +4374,14 @@ async fn run_async() -> Result<()> {
         Some(Commands::Profile {
             command: Some(command),
         }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let endpoint = &ctx.endpoint;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             command.run(endpoint, &cli.workspace, &tls).await?;
         }
         Some(Commands::Term { theme }) => {
-            let ctx = resolve_gateway(&cli.gateway, &cli.gateway_endpoint)?;
+            let ctx = current_gateway()?;
             let mut tls = tls.with_gateway_name(&ctx.name);
             apply_auth(&mut tls, &ctx.name)?;
             let channel = openshell_cli::tls::build_channel(&ctx.endpoint, &tls).await?;
@@ -3982,13 +4389,14 @@ async fn run_async() -> Result<()> {
                 tls.oidc_token.as_deref(),
                 tls.edge_token.as_deref(),
             )?;
-            openshell_tui::run(
+            openshell_tui::run_with_gateway_insecure(
                 channel,
                 interceptor,
                 &ctx.name,
                 &ctx.endpoint,
                 &cli.workspace,
                 theme,
+                tls.gateway_insecure,
             )
             .await?;
         }
@@ -4005,53 +4413,39 @@ async fn run_async() -> Result<()> {
                 .map_err(|e| miette::miette!("failed to write completions: {e}"))?;
         }
         Some(Commands::SshProxy {
-            gateway,
-            sandbox,
-            token,
             server,
             gateway_name,
             name,
+            handoff,
+            known_hosts,
         }) => {
-            match (gateway, sandbox, token, server, gateway_name, name) {
-                // Token mode (existing behavior): pre-created session credentials.
-                (Some(gw), Some(sandbox), Some(tok), _, gateway_name_opt, _) => {
-                    let mut effective_tls = match gateway_name_opt {
-                        Some(ref g) => tls.with_gateway_name(g),
-                        None => tls,
-                    };
-                    if let Some(ref g) = gateway_name_opt {
-                        apply_auth(&mut effective_tls, g)?;
-                    }
-                    run::sandbox_ssh_proxy(&gw, &sandbox, &cli.workspace, &tok, &effective_tls)
-                        .await?;
-                }
-                // Name mode with --gateway-name: resolve endpoint from metadata.
-                (_, _, _, server_override, Some(g), Some(n)) => {
-                    let endpoint = if let Some(srv) = server_override {
-                        srv
-                    } else {
-                        let meta = load_gateway_metadata(&g).map_err(|_| {
-                            miette::miette!(
-                                "Unknown gateway '{g}'.\n\
-                                  Register it first: openshell gateway add <endpoint> --name {g}\n\
-                                  Or list available gateways: openshell gateway select"
-                            )
-                        })?;
-                        meta.gateway_endpoint
-                    };
-                    let mut tls = tls.with_gateway_name(&g);
-                    apply_auth(&mut tls, &g)?;
-                    run::sandbox_ssh_proxy_by_name(&endpoint, &n, &tls, &cli.workspace).await?;
-                }
-                // Legacy name mode with --server only (no --gateway-name).
-                (_, _, _, Some(srv), None, Some(n)) => {
-                    run::sandbox_ssh_proxy_by_name(&srv, &n, &tls, &cli.workspace).await?;
-                }
-                _ => {
-                    return Err(miette::miette!(
-                        "provide either --gateway/--sandbox/--token or --gateway-name/--name (or --server/--name)"
-                    ));
-                }
+            if let Some(handle) = handoff {
+                let (grant, peer) = openshell_core::ssh_handoff::receive(&handle).await?;
+                let mut tls = tls.with_gateway_name(&grant.gateway_name);
+                apply_auth(&mut tls, &grant.gateway_name)?;
+                openshell_cli::ssh::relay_prepared_ssh(grant, peer, &name, &cli.workspace, &tls)
+                    .await?;
+            } else {
+                // A saved profile resolves its own endpoint. A local --server
+                // can explicitly pair an endpoint with the chosen profile.
+                let use_global_endpoint =
+                    gateway_name.is_none() && (!explicit_gateway || explicit_endpoint);
+                let endpoint =
+                    server.or_else(|| cli.gateway_endpoint.filter(|_| use_global_endpoint));
+                let allow_endpoint_override = gateway_name.is_some() || explicit_gateway;
+                let profile = gateway_name.or(cli.gateway);
+                let ctx = resolve_gateway(&profile, &endpoint, allow_endpoint_override)?;
+                let mut tls = tls.with_gateway_name(&ctx.name);
+                apply_auth(&mut tls, &ctx.name)?;
+                run::sandbox_ssh_proxy_by_name(
+                    &ctx.endpoint,
+                    &ctx.name,
+                    &name,
+                    &tls,
+                    &cli.workspace,
+                    known_hosts,
+                )
+                .await?;
             }
         }
 
@@ -4088,6 +4482,98 @@ async fn run_async() -> Result<()> {
             Cli::command()
                 .find_subcommand_mut("settings")
                 .expect("settings subcommand exists")
+                .print_help()
+                .expect("Failed to print help");
+        }
+        Some(Commands::Secret {
+            command: Some(command),
+        }) => {
+            let ctx = current_gateway()?;
+            let endpoint = &ctx.endpoint;
+            let mut tls = tls.with_gateway_name(&ctx.name);
+            apply_auth(&mut tls, &ctx.name)?;
+            match command {
+                SecretCommands::Create {
+                    name,
+                    value_env,
+                    value_file,
+                    allowed_endpoints,
+                    description,
+                    labels,
+                    output,
+                } => {
+                    run::secret_create(
+                        endpoint,
+                        run::SecretCreateInput {
+                            name: &name,
+                            description: &description,
+                            value: run::SecretValueSource {
+                                env: value_env.as_deref(),
+                                file: value_file.as_deref(),
+                            },
+                            allowed_endpoints: &allowed_endpoints,
+                            labels: &labels,
+                        },
+                        output.as_str(),
+                        &cli.workspace,
+                        &tls,
+                    )
+                    .await?;
+                }
+                SecretCommands::Update {
+                    name,
+                    value_env,
+                    value_file,
+                    description,
+                    labels,
+                    output,
+                } => {
+                    run::secret_update(
+                        endpoint,
+                        run::SecretUpdateInput {
+                            name: &name,
+                            value: run::SecretValueSource {
+                                env: value_env.as_deref(),
+                                file: value_file.as_deref(),
+                            },
+                            description: description.as_deref(),
+                            labels: labels.as_deref(),
+                        },
+                        output.as_str(),
+                        &cli.workspace,
+                        &tls,
+                    )
+                    .await?;
+                }
+                SecretCommands::Get { name, output } => {
+                    run::secret_get(endpoint, &name, output.as_str(), &cli.workspace, &tls).await?;
+                }
+                SecretCommands::List {
+                    page_size,
+                    page_token,
+                    label_selector,
+                    output,
+                } => {
+                    run::secret_list(
+                        endpoint,
+                        page_size,
+                        &page_token,
+                        label_selector.as_deref().unwrap_or(""),
+                        output.as_str(),
+                        &cli.workspace,
+                        &tls,
+                    )
+                    .await?;
+                }
+                SecretCommands::Delete { names } => {
+                    run::secret_delete(endpoint, &names, &cli.workspace, &tls).await?;
+                }
+            }
+        }
+        Some(Commands::Secret { command: None }) => {
+            Cli::command()
+                .find_subcommand_mut("secret")
+                .expect("secret subcommand exists")
                 .print_help()
                 .expect("Failed to print help");
         }
@@ -4159,6 +4645,35 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::fs;
+
+    #[test]
+    fn gateway_and_workspace_flag_aliases_parse() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+            "sandbox",
+            "list",
+        ])
+        .expect("aliases should parse before the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+        ])
+        .expect("aliases should parse after the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+    }
 
     #[test]
     fn policy_update_parses_explicit_l7_scope_and_endpoint_path() {
@@ -4252,29 +4767,10 @@ mod tests {
         ));
     }
 
-    // Tests below mutate the process-global XDG_CONFIG_HOME env var.
-    // A static mutex serialises them so concurrent threads don't clobber
-    // each other's environment.
-    static XDG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Helper: hold `XDG_LOCK`, set `XDG_CONFIG_HOME` to a tempdir, run `f`,
-    /// then restore the original value.
-    #[allow(unsafe_code)]
-    fn with_tmp_xdg<F: FnOnce()>(tmp: &std::path::Path, f: F) {
-        let _guard = XDG_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let orig = std::env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", tmp);
-        }
-        f();
-        unsafe {
-            match orig {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
+    fn with_tmp_xdg(tmp: &std::path::Path, f: impl FnOnce()) {
+        test_environment::Environment::new()
+            .set("XDG_CONFIG_HOME", tmp)
+            .run(f);
     }
 
     fn edge_metadata(name: &str, endpoint: &str) -> GatewayMetadata {
@@ -4361,6 +4857,89 @@ mod tests {
 
         assert_eq!(name, "work-sandbox");
         assert_eq!(provider, "work-github");
+    }
+
+    #[test]
+    fn exec_grammar_requires_separator_before_remote_command() {
+        use clap::error::ErrorKind;
+
+        // Returns (target, command, tty) or the clap error kind.
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["openshell", "sandbox", "exec"];
+            argv.extend(args);
+            let cli = Cli::try_parse_from(argv).map_err(|e| e.kind())?;
+            let Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Exec {
+                        sandbox,
+                        name,
+                        command,
+                        tty,
+                        ..
+                    }),
+            }) = cli.command
+            else {
+                panic!("expected sandbox exec command");
+            };
+            Ok::<_, ErrorKind>((name.or(sandbox), command, tty))
+        };
+        let check = |args: &[&str], target: Option<&str>, command: &[&str], tty: bool| {
+            let got = parse(args).unwrap_or_else(|kind| panic!("{args:?} failed: {kind:?}"));
+            let command = command.iter().map(ToString::to_string).collect();
+            assert_eq!(got, (target.map(str::to_string), command, tty), "{args:?}");
+        };
+
+        check(
+            &["a", "--", "echo", "hi"],
+            Some("a"),
+            &["echo", "hi"],
+            false,
+        );
+        check(&["-n", "a", "--", "echo"], Some("a"), &["echo"], false);
+        check(&["--name", "a", "--", "echo"], Some("a"), &["echo"], false);
+        check(&["--", "echo", "hi"], None, &["echo", "hi"], false);
+        // Flags on either side of the positional target.
+        check(&["--tty", "a", "--", "echo"], Some("a"), &["echo"], true);
+        check(&["a", "--tty", "--", "echo"], Some("a"), &["echo"], true);
+        check(
+            &["-n", "a", "--tty", "--", "echo"],
+            Some("a"),
+            &["echo"],
+            true,
+        );
+        // Hyphenated remote args are opaque.
+        check(&["a", "--", "ls", "-la"], Some("a"), &["ls", "-la"], false);
+        check(&["a", "--", "--tty"], Some("a"), &["--tty"], false);
+        check(&["--", "-n", "x"], None, &["-n", "x"], false);
+        // An inner delimiter belongs to the remote command.
+        let git = ["git", "log", "--", "path"];
+        check(
+            &["a", "--", "git", "log", "--", "path"],
+            Some("a"),
+            &git,
+            false,
+        );
+        check(&["--", "git", "log", "--", "path"], None, &git, false);
+
+        let err: &[(&[&str], ErrorKind)] = &[
+            // Target given twice.
+            (&["-n", "a", "b", "--", "echo"], ErrorKind::ArgumentConflict),
+            (&["b", "-n", "a", "--", "echo"], ErrorKind::ArgumentConflict),
+            // Missing `--`.
+            (&["a", "echo", "hi"], ErrorKind::UnknownArgument),
+            (&["a", "--tty", "echo"], ErrorKind::UnknownArgument),
+            (&["-n", "a", "echo", "hi"], ErrorKind::UnknownArgument),
+            (&["git", "log"], ErrorKind::UnknownArgument),
+            (&["a"], ErrorKind::MissingRequiredArgument),
+            (&[], ErrorKind::MissingRequiredArgument),
+            // Missing remote command.
+            (&["a", "--"], ErrorKind::MissingRequiredArgument),
+            (&["-n", "a", "--"], ErrorKind::MissingRequiredArgument),
+            (&["--"], ErrorKind::MissingRequiredArgument),
+        ];
+        for (args, kind) in err {
+            assert_eq!(parse(args).map(|_| ()), Err(*kind), "{args:?}");
+        }
     }
 
     #[test]
@@ -4716,6 +5295,35 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_upload_conflicts_with_command_and_help_says_so() {
+        let err = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--upload",
+            ".",
+            "--",
+            "true",
+        ])
+        .expect_err("--upload with a trailing command should be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let cmd = Cli::command();
+        let create = cmd
+            .find_subcommand("sandbox")
+            .and_then(|c| c.find_subcommand("create"))
+            .expect("missing sandbox create subcommand");
+        let help = create
+            .get_arguments()
+            .find(|a| a.get_id() == "upload")
+            .and_then(|a| a.get_long_help())
+            .expect("--upload has long help")
+            .to_string();
+        assert!(help.contains("Cannot be combined with a trailing command"));
+        assert!(help.contains("sandbox exec"));
+    }
+
+    #[test]
     fn sandbox_create_no_git_ignore_requires_upload() {
         let result = Cli::try_parse_from(["openshell", "sandbox", "create", "--no-git-ignore"]);
         assert!(
@@ -4765,10 +5373,35 @@ mod tests {
             )
             .unwrap();
 
-            let ctx = resolve_gateway(&None, &Some("https://gw.example.com/".to_string())).unwrap();
+            let ctx = resolve_gateway(&None, &Some("https://GW.example.com/".to_string()), false)
+                .unwrap();
             assert_eq!(ctx.name, "edge-gateway");
-            assert_eq!(ctx.endpoint, "https://gw.example.com/");
+            assert_eq!(ctx.endpoint, "https://GW.example.com/");
         });
+    }
+
+    #[test]
+    fn endpoint_matching_preserves_userinfo_port_and_route() {
+        let endpoint = "https://User:Password@GW.example:8443/Tenant?k=Token/#Section";
+        let normalized = normalize_gateway_endpoint(endpoint);
+        assert_eq!(normalized, endpoint.replace("GW", "gw"));
+        for (from, to) in [
+            ("User", "user"),
+            ("Password", "password"),
+            ("8443", "443"),
+            ("Tenant", "tenant"),
+            ("Token", "token"),
+            ("Section", "section"),
+        ] {
+            assert_ne!(
+                normalized,
+                normalize_gateway_endpoint(&endpoint.replace(from, to))
+            );
+        }
+        assert_ne!(
+            normalize_gateway_endpoint("https://gw/?key=token/"),
+            normalize_gateway_endpoint("https://gw/?key=token")
+        );
     }
 
     #[test]
@@ -4784,6 +5417,7 @@ mod tests {
             let ctx = resolve_gateway(
                 &Some("named-gateway".to_string()),
                 &Some("https://override.example.com".to_string()),
+                true,
             )
             .unwrap();
 
@@ -4850,48 +5484,52 @@ mod tests {
         });
     }
 
-    /// Verify the flag names the TUI uses to build its `ProxyCommand` are
-    /// accepted by the `SshProxy` subcommand and land in the right fields.
-    /// This catches drift when CLI flags are renamed or restructured.
     #[test]
-    fn ssh_proxy_token_mode_flags_match_tui_proxy_command() {
-        // This is the exact flag pattern constructed by the TUI in lib.rs
-        // (handle_shell_connect, handle_exec, handle_port_forward).
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "ssh-proxy",
-            "--gateway",
-            "https://gw.example.com:8080/proxy/connect",
-            "--sandbox",
-            "my-box",
-            "--workspace",
-            "team-a",
-            "--token",
-            "tok-abc",
-            "--gateway-name",
-            "my-gateway",
-        ])
-        .expect("TUI proxy command flags must be accepted by the CLI");
-        assert_eq!(cli.workspace, "team-a");
+    fn ssh_proxy_rejects_tokens_in_arguments() {
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "ssh-proxy",
+                "--gateway",
+                "gw",
+                "--sandbox",
+                "demo",
+                "--token",
+                "test-token",
+            ])
+            .is_err()
+        );
+    }
 
-        match cli.command {
-            Some(Commands::SshProxy {
-                gateway,
-                sandbox,
-                token,
+    #[test]
+    fn ssh_proxy_accepts_generated_and_saved_commands() {
+        for name_flag in ["--sandbox", "--name"] {
+            let cli = Cli::try_parse_from([
+                "openshell",
+                "ssh-proxy",
+                "--gateway-name",
+                "my-gateway",
+                name_flag,
+                "my-box",
+                "--workspace",
+                "team-a",
+                "--known-hosts",
+                "/home/u/.config/openshell/known_hosts/my-gateway/openshell-my-box.team-a",
+            ])
+            .unwrap();
+            assert_eq!(cli.workspace, "team-a");
+            let Some(Commands::SshProxy {
                 gateway_name,
+                name,
+                known_hosts,
                 ..
-            }) => {
-                assert_eq!(
-                    gateway.as_deref(),
-                    Some("https://gw.example.com:8080/proxy/connect"),
-                    "gateway URL must land in SshProxy.gateway, not the global flag"
-                );
-                assert_eq!(sandbox.as_deref(), Some("my-box"));
-                assert_eq!(token.as_deref(), Some("tok-abc"));
-                assert_eq!(gateway_name.as_deref(), Some("my-gateway"));
-            }
-            other => panic!("expected SshProxy, got: {other:?}"),
+            }) = cli.command
+            else {
+                panic!("expected ssh-proxy")
+            };
+            assert_eq!(gateway_name.as_deref(), Some("my-gateway"));
+            assert_eq!(name, "my-box");
+            assert!(known_hosts.is_some());
         }
     }
 
@@ -5007,7 +5645,7 @@ mod tests {
     #[test]
     fn profile_import_and_lint_require_exactly_one_source() {
         for verb in ["import", "lint"] {
-            for source in ["-f", "--from"] {
+            for source in ["-f", "--from", "--url"] {
                 let cli = Cli::try_parse_from([
                     "openshell",
                     "profile",
@@ -5017,19 +5655,30 @@ mod tests {
                     "--global",
                 ])
                 .expect("profile source should parse");
-                let (file, from, global) = match cli.command {
+                let (file, from, url, global) = match cli.command {
                     Some(Commands::Profile {
                         command:
                             Some(
-                                ProfileCommands::Import { file, from, global }
-                                | ProfileCommands::Lint { file, from, global },
+                                ProfileCommands::Import {
+                                    file,
+                                    from,
+                                    url,
+                                    global,
+                                }
+                                | ProfileCommands::Lint {
+                                    file,
+                                    from,
+                                    url,
+                                    global,
+                                },
                             ),
-                    }) => (file, from, global),
+                    }) => (file, from, url, global),
                     other => panic!("unexpected profile command: {other:?}"),
                 };
                 assert!(global);
                 assert_eq!(file.is_some(), source == "-f");
                 assert_eq!(from.is_some(), source == "--from");
+                assert_eq!(url.is_some(), source == "--url");
             }
             assert!(Cli::try_parse_from(["openshell", "profile", verb]).is_err());
             assert!(
@@ -5336,6 +5985,38 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_suspend_and_resume_accept_optional_names() {
+        let suspend = Cli::try_parse_from(["openshell", "sandbox", "suspend", "demo"])
+            .expect("suspend command should parse");
+        assert!(matches!(
+            suspend.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Suspend { name: Some(ref name) }),
+            }) if name == "demo"
+        ));
+
+        let resume = Cli::try_parse_from(["openshell", "sandbox", "resume"])
+            .expect("resume command should parse");
+        assert!(matches!(
+            resume.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Resume { name: None }),
+            })
+        ));
+
+        let named = Cli::try_parse_from(["openshell", "sandbox", "resume", "demo"])
+            .expect("named resume should parse");
+        assert!(matches!(
+            named.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Resume {
+                    name: Some(ref name),
+                }),
+            }) if name == "demo"
+        ));
+    }
+
+    #[test]
     fn sandbox_list_accepts_output_json() {
         let cli = Cli::try_parse_from(["openshell", "sandbox", "list", "-o", "json"])
             .expect("sandbox list -o json should parse");
@@ -5504,6 +6185,75 @@ mod tests {
     }
 
     #[test]
+    fn provider_create_accepts_labels_with_each_credential_source() {
+        for source in [
+            vec![],
+            vec!["--from-existing"],
+            vec!["--credential", "GITHUB_TOKEN=token"],
+            vec!["--from-gcloud-adc"],
+            vec!["--from-oidc-token"],
+            vec!["--runtime-credentials"],
+        ] {
+            let mut args = vec![
+                "openshell",
+                "provider",
+                "create",
+                "--name",
+                "labeled",
+                "--type",
+                "github",
+                "--label",
+                "env=dev",
+                "--label",
+                "team=ml",
+            ];
+            args.extend(source);
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Some(Commands::Provider {
+                    command: Some(ProviderCommands::Create { labels, .. }),
+                }) => assert_eq!(labels, ["env=dev", "team=ml"]),
+                other => panic!("expected provider create, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn provider_list_accepts_label_selector_in_all_output_modes() {
+        for output in [
+            vec![],
+            vec!["--names"],
+            vec!["-o", "json"],
+            vec!["-o", "yaml"],
+        ] {
+            let mut args = vec![
+                "openshell",
+                "provider",
+                "list",
+                "--all-workspaces",
+                "--label-selector",
+                "env=dev,team=ml",
+            ];
+            args.extend(output);
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Some(Commands::Provider {
+                    command:
+                        Some(ProviderCommands::List {
+                            label_selector,
+                            all_workspaces,
+                            ..
+                        }),
+                }) => {
+                    assert_eq!(label_selector.as_deref(), Some("env=dev,team=ml"));
+                    assert!(all_workspaces);
+                }
+                other => panic!("expected provider list, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn provider_create_accepts_no_credential_source() {
         let cli = Cli::try_parse_from([
             "openshell",
@@ -5608,6 +6358,39 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--credential"));
         assert!(msg.contains("--from-gcloud-adc"));
+    }
+
+    #[test]
+    fn github_app_refresh_command_parses() {
+        let config = Cli::try_parse_from([
+            "openshell",
+            "provider",
+            "refresh",
+            "configure",
+            "repo-reader",
+            "--credential-key",
+            "GITHUB_TOKEN",
+            "--strategy",
+            "github-app-installation",
+            "--material",
+            "repository_ids=[42]",
+            "--material",
+            "permissions={\"contents\":\"read\"}",
+            "--secret-material-env",
+            "private_key=GITHUB_APP_PRIVATE_KEY",
+        ])
+        .expect("GitHub App refresh configuration should parse");
+        assert!(matches!(
+            config.command,
+            Some(Commands::Provider {
+                command: Some(ProviderCommands::Refresh(
+                    ProviderRefreshCommands::Configure {
+                        strategy: CliProviderRefreshStrategy::GithubAppInstallation,
+                        ..
+                    }
+                ))
+            })
+        ));
     }
 
     #[test]
@@ -5960,6 +6743,145 @@ mod tests {
                 panic!("expected SandboxCommands::Create");
             }
         }
+    }
+
+    #[test]
+    fn sandbox_create_annotation_is_repeatable() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--annotation",
+            "policy-source-file=/home/you/my policy.yaml",
+            "--annotation",
+            "owner=platform",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { annotations, .. }),
+                ..
+            }) => assert_eq!(
+                annotations,
+                vec![
+                    "policy-source-file=/home/you/my policy.yaml".to_string(),
+                    "owner=platform".to_string(),
+                ]
+            ),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_create_restart_policy_defaults_to_never() {
+        let cli = Cli::try_parse_from(["openshell", "sandbox", "create"]).unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { restart_policy, .. }),
+                ..
+            }) => assert_eq!(restart_policy, "never"),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_create_restart_policy_accepts_on_failure() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--restart-policy",
+            "on-failure",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { restart_policy, .. }),
+                ..
+            }) => assert_eq!(restart_policy, "on-failure"),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_create_timeout_parses() {
+        let cli =
+            Cli::try_parse_from(["openshell", "sandbox", "create", "--timeout", "900"]).unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { timeout, .. }),
+                ..
+            }) => assert_eq!(timeout, std::num::NonZeroU32::new(900)),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["openshell", "sandbox", "create", "--timeout", "0"]).is_err());
+    }
+
+    fn create_retry_flags(args: &[&str]) -> (Option<std::num::NonZeroU32>, bool) {
+        let cli = Cli::try_parse_from(
+            ["openshell", "sandbox", "create"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Create {
+                        create_retry_timeout,
+                        no_create_retry,
+                        ..
+                    }),
+                ..
+            }) => (create_retry_timeout, no_create_retry),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_create_retry_flags_parse() {
+        assert_eq!(
+            create_retry_flags(&["--create-retry-timeout", "30"]),
+            (std::num::NonZeroU32::new(30), false)
+        );
+        assert_eq!(create_retry_flags(&["--no-create-retry"]), (None, true));
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "sandbox",
+                "create",
+                "--create-retry-timeout",
+                "0"
+            ])
+            .is_err(),
+            "a zero retry budget must be rejected; --no-create-retry disables retries"
+        );
+    }
+
+    #[test]
+    fn sandbox_create_retry_flags_use_the_last_one_given() {
+        assert_eq!(
+            create_retry_flags(&["--no-create-retry", "--create-retry-timeout", "30"]),
+            (std::num::NonZeroU32::new(30), false)
+        );
+        assert_eq!(
+            create_retry_flags(&["--create-retry-timeout", "30", "--no-create-retry"]),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn sandbox_create_restart_policy_rejects_unknown_value() {
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "sandbox",
+                "create",
+                "--restart-policy",
+                "unless-stopped",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -6350,6 +7272,35 @@ mod tests {
     }
 
     #[test]
+    fn workspace_create_and_get_accept_output_format() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "workspace",
+            "create",
+            "--name",
+            "team-ml",
+            "--output",
+            "json",
+        ])
+        .expect("workspace create --output should parse");
+        match cli.command {
+            Some(Commands::Workspace {
+                command: Some(WorkspaceCommands::Create { output, .. }),
+            }) => assert_eq!(output.as_str(), "json"),
+            other => panic!("expected workspace create, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["openshell", "workspace", "get", "team-ml", "-o", "yaml"])
+            .expect("workspace get -o should parse");
+        match cli.command {
+            Some(Commands::Workspace {
+                command: Some(WorkspaceCommands::Get { output, .. }),
+            }) => assert_eq!(output.as_str(), "yaml"),
+            other => panic!("expected workspace get, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn sandbox_template_list_names_conflicts_with_output() {
         let result = Cli::try_parse_from([
             "openshell",
@@ -6525,9 +7476,19 @@ mod tests {
 
         match cli.command {
             Some(Commands::Sandbox {
-                command: Some(SandboxCommands::Create { expose, detach, .. }),
+                command:
+                    Some(SandboxCommands::Create {
+                        expose,
+                        expose_authorization_mode,
+                        detach,
+                        ..
+                    }),
             }) => {
                 assert_eq!(expose, Some(4500));
+                assert_eq!(
+                    expose_authorization_mode,
+                    CliServiceAuthorizationMode::Strip
+                );
                 assert!(detach);
             }
             other => panic!("expected SandboxCommands::Create, got: {other:?}"),
@@ -6556,6 +7517,44 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_parses_bearer_passthrough_and_requires_expose() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--expose",
+            "4500",
+            "--expose-authorization-mode",
+            "bearer-passthrough",
+        ])
+        .expect("create-time authorization mode should parse with --expose");
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Create {
+                        expose_authorization_mode,
+                        ..
+                    }),
+            }) => assert_eq!(
+                expose_authorization_mode,
+                CliServiceAuthorizationMode::BearerPassthrough
+            ),
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "sandbox",
+                "create",
+                "--expose-authorization-mode",
+                "bearer-passthrough",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn service_expose_accepts_positional_target_port_and_service() {
         let cli = Cli::try_parse_from([
             "openshell",
@@ -6574,11 +7573,15 @@ mod tests {
                         sandbox,
                         target_port,
                         service,
+                        authorization_mode,
+                        backend_http_version,
                     }),
             }) => {
                 assert_eq!(sandbox, "my-sandbox");
                 assert_eq!(target_port, 8080);
                 assert_eq!(service.as_deref(), Some("api"));
+                assert_eq!(authorization_mode, CliServiceAuthorizationMode::Strip);
+                assert_eq!(backend_http_version, CliServiceBackendHttpVersion::Http1);
             }
             other => panic!("expected service expose command, got: {other:?}"),
         }
@@ -6596,11 +7599,48 @@ mod tests {
                         sandbox,
                         target_port,
                         service,
+                        authorization_mode,
+                        ..
                     }),
             }) => {
                 assert_eq!(sandbox, "my-sandbox");
                 assert_eq!(target_port, 8080);
                 assert_eq!(service, None);
+                assert_eq!(authorization_mode, CliServiceAuthorizationMode::Strip);
+            }
+            other => panic!("expected service expose command, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_expose_parses_bearer_passthrough_and_http2_backend() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "service",
+            "expose",
+            "my-sandbox",
+            "4500",
+            "--authorization-mode",
+            "bearer-passthrough",
+            "--backend-http-version",
+            "2",
+        ])
+        .expect("service authorization mode and backend HTTP version should parse");
+
+        match cli.command {
+            Some(Commands::Service {
+                command:
+                    Some(ServiceCommands::Expose {
+                        authorization_mode,
+                        backend_http_version,
+                        ..
+                    }),
+            }) => {
+                assert_eq!(
+                    authorization_mode,
+                    CliServiceAuthorizationMode::BearerPassthrough
+                );
+                assert_eq!(backend_http_version, CliServiceBackendHttpVersion::Http2);
             }
             other => panic!("expected service expose command, got: {other:?}"),
         }
@@ -6618,6 +7658,7 @@ mod tests {
                         sandbox,
                         target_port,
                         service,
+                        ..
                     }),
             }) => {
                 assert_eq!(sandbox, "my-sandbox");
@@ -6751,3 +7792,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/environment.rs"]
+mod test_environment;

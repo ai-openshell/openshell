@@ -14,19 +14,21 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::timeout;
 
-use super::binary::openshell_cmd;
+use super::binary::{openshell_bin, openshell_cmd};
 use super::output::{extract_field, strip_ansi};
 
 /// Tool-capable workload image used by the E2E harness.
 ///
 /// Product defaults remain on the minimal NVIDIA Ubuntu image. Tests that
 /// explicitly pass `--from` or `--template` retain their requested workload.
-/// Docker setup builds this Noble-based fixture before running the tests.
-#[cfg(feature = "e2e-docker")]
+/// Docker and Podman setup build this Noble-based fixture before running the
+/// tests.
+#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
 pub const E2E_WORKLOAD_IMAGE: &str = "openshell/e2e-python:dev";
 
-/// Preserve the existing pullable fixture for non-Docker E2E lanes.
-#[cfg(not(feature = "e2e-docker"))]
+/// Preserve the existing pullable fixture for E2E lanes that cannot build the
+/// local container-engine fixture.
+#[cfg(not(any(feature = "e2e-docker", feature = "e2e-podman")))]
 pub const E2E_WORKLOAD_IMAGE: &str = "ghcr.io/astral-sh/uv:0.12.17-python3.12-trixie-slim@sha256:9a59bb7206905ccaae4f7dab222fbac47c125a21e5fc16f43f427cd6c940ade3";
 
 /// Extract the sandbox name from CLI create output.
@@ -41,7 +43,7 @@ fn extract_sandbox_name(output: &str) -> Option<String> {
 /// In VM mode, the overlayfs snapshotter re-extracts image layers from the
 /// content store on every boot, so 600s accommodates cold image preparation,
 /// workspace initialization, and sandbox startup.
-const SANDBOX_READY_TIMEOUT: Duration = Duration::from_secs(600);
+const SANDBOX_READY_TIMEOUT: Duration = Duration::from_mins(10);
 
 static NEXT_SANDBOX_NAME: AtomicU64 = AtomicU64::new(1);
 
@@ -65,13 +67,18 @@ fn add_test_image_if_missing(command: &mut tokio::process::Command, args: &[&str
     }
 }
 
+/// Generate a sandbox name that is unique within and across test processes.
+pub fn unique_sandbox_name() -> String {
+    format!(
+        "e2e-{}-{}",
+        std::process::id(),
+        NEXT_SANDBOX_NAME.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 fn add_unique_name_if_missing(command: &mut tokio::process::Command, args: &[&str]) {
     if !has_explicit_sandbox_name(args) {
-        command.arg("--name").arg(format!(
-            "e2e-{}-{}",
-            std::process::id(),
-            NEXT_SANDBOX_NAME.fetch_add(1, Ordering::Relaxed)
-        ));
+        command.arg("--name").arg(unique_sandbox_name());
     }
 }
 
@@ -122,18 +129,6 @@ impl SandboxGuard {
     /// Returns an error if the CLI exits with a non-zero status or the sandbox
     /// name cannot be parsed from the output.
     pub async fn create(args: &[&str]) -> Result<Self, String> {
-        Self::create_inner(args, true).await
-    }
-
-    /// Create a sandbox using the gateway's configured default image.
-    ///
-    /// Most E2E tests use [`Self::create`], which supplies the tool-capable E2E
-    /// image. This variant is reserved for coverage of the product default.
-    pub async fn create_with_gateway_default(args: &[&str]) -> Result<Self, String> {
-        Self::create_inner(args, false).await
-    }
-
-    async fn create_inner(args: &[&str], use_test_image: bool) -> Result<Self, String> {
         let separator = args.iter().position(|arg| *arg == "--");
         let (create_args, command) = separator.map_or((args, &[][..]), |index| {
             (&args[..index], &args[index + 1..])
@@ -149,9 +144,7 @@ impl SandboxGuard {
         let mut cmd = openshell_cmd();
         cmd.arg("sandbox").arg("create").arg("--detach");
         add_unique_name_if_missing(&mut cmd, create_args);
-        if use_test_image {
-            add_test_image_if_missing(&mut cmd, create_args);
-        }
+        add_test_image_if_missing(&mut cmd, create_args);
         for arg in create_args {
             cmd.arg(arg);
         }
@@ -225,10 +218,20 @@ impl SandboxGuard {
     /// Unlike [`SandboxGuard::create_keep`], this does not open an attachment,
     /// which lets tests control competing and reconnecting clients directly.
     pub async fn create_detached_main(command: &[&str]) -> Result<Self, String> {
+        Self::create_detached_main_with_args(&[], command).await
+    }
+
+    /// Like [`SandboxGuard::create_detached_main`], but forwards extra flags
+    /// to `sandbox create` before the `-- <command>` separator.
+    pub async fn create_detached_main_with_args(
+        create_args: &[&str],
+        command: &[&str],
+    ) -> Result<Self, String> {
         let mut cmd = openshell_cmd();
         cmd.arg("sandbox").arg("create").arg("--detach");
-        add_unique_name_if_missing(&mut cmd, &[]);
-        add_test_image_if_missing(&mut cmd, &[]);
+        add_unique_name_if_missing(&mut cmd, create_args);
+        add_test_image_if_missing(&mut cmd, create_args);
+        cmd.args(create_args);
         cmd.arg("--")
             .args(command)
             .stdout(Stdio::piped())
@@ -383,87 +386,6 @@ impl SandboxGuard {
         })
     }
 
-    /// Create a detached scratch sandbox with pre-loaded files, then exec a
-    /// command in it.
-    ///
-    /// Equivalent to:
-    /// ```text
-    /// openshell sandbox create --detach --upload <local>:<dest> [extra_args...]
-    /// openshell sandbox exec <name> -- <command>
-    /// ```
-    ///
-    /// The `--no-git-ignore` flag is passed to avoid needing a git repository.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the CLI exits with a non-zero status or the sandbox
-    /// name cannot be parsed.
-    pub async fn create_with_upload(
-        upload_local: &str,
-        upload_dest: &str,
-        command: &[&str],
-    ) -> Result<Self, String> {
-        Self::create_with_uploads(&[(upload_local, upload_dest)], command).await
-    }
-
-    /// Create a sandbox with multiple `--upload` specs.
-    ///
-    /// Each element of `uploads` is a `(local_path, sandbox_dest)` pair.
-    /// `--no-git-ignore` is applied to all uploads.
-    pub async fn create_with_uploads(
-        uploads: &[(&str, &str)],
-        command: &[&str],
-    ) -> Result<Self, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("sandbox").arg("create").arg("--detach");
-        add_unique_name_if_missing(&mut cmd, &[]);
-        add_test_image_if_missing(&mut cmd, &[]);
-        for (local, dest) in uploads {
-            cmd.arg("--upload").arg(format!("{local}:{dest}"));
-        }
-        cmd.arg("--no-git-ignore");
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let output = timeout(SANDBOX_READY_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| {
-                format!("sandbox create --upload timed out after {SANDBOX_READY_TIMEOUT:?}")
-            })?
-            .map_err(|e| format!("failed to spawn openshell: {e}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        let combined = format!("{stdout}{stderr}");
-
-        if !output.status.success() {
-            return Err(format!(
-                "sandbox create --upload failed (exit {:?}):\n{combined}",
-                output.status.code()
-            ));
-        }
-
-        let name = extract_sandbox_name(&combined).ok_or_else(|| {
-            format!("could not parse sandbox name from create output:\n{combined}")
-        })?;
-
-        let mut guard = Self {
-            name,
-            create_output: combined,
-            child: None,
-            cleaned_up: false,
-        };
-
-        match guard.exec(command).await {
-            Ok(exec_output) => guard.create_output.push_str(&exec_output),
-            Err(err) => {
-                guard.cleanup().await;
-                return Err(err);
-            }
-        }
-
-        Ok(guard)
-    }
-
     /// Upload local files to the sandbox via `openshell sandbox upload`.
     ///
     /// # Arguments
@@ -481,39 +403,6 @@ impl SandboxGuard {
             .arg(&self.name)
             .arg(local_path)
             .arg(dest)
-            .arg("--no-git-ignore");
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let output = cmd
-            .output()
-            .await
-            .map_err(|e| format!("failed to spawn openshell upload: {e}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        let combined = format!("{stdout}{stderr}");
-
-        if !output.status.success() {
-            return Err(format!(
-                "sandbox upload failed (exit {:?}):\n{combined}",
-                output.status.code()
-            ));
-        }
-
-        Ok(combined)
-    }
-
-    /// Upload local files to the sandbox's discovered working directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the upload command fails.
-    pub async fn upload_to_workdir(&self, local_path: &str) -> Result<String, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("sandbox")
-            .arg("upload")
-            .arg(&self.name)
-            .arg(local_path)
             .arg("--no-git-ignore");
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -611,7 +500,14 @@ impl SandboxGuard {
         for arg in argv {
             cmd.arg(arg);
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Never share the test runner's stdin: parallel test processes share
+        // its open file description, and the command needs no input. A caller
+        // that bounds the exec with a timeout drops this future; the CLI then
+        // goes with it instead of lingering.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let output = cmd
             .output()
@@ -670,26 +566,6 @@ impl SandboxGuard {
         Ok(combined)
     }
 
-    /// Spawn `openshell forward start` as a background process.
-    ///
-    /// Returns the child process handle. The caller is responsible for killing
-    /// it (or it will be killed on drop since `kill_on_drop(true)` is set).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned.
-    pub fn spawn_forward(&self, port: u16) -> Result<tokio::process::Child, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("forward")
-            .arg("start")
-            .arg(port.to_string())
-            .arg(&self.name);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn port forward: {e}"))
-    }
-
     /// Delete the sandbox explicitly.
     ///
     /// Also kills the background child process if one exists. This is called
@@ -715,33 +591,67 @@ impl SandboxGuard {
     }
 }
 
+impl SandboxGuard {
+    /// Delete the sandbox and report whether that worked. On failure the
+    /// guard still deletes it when dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the CLI's output when the delete fails.
+    pub async fn delete(&mut self) -> Result<(), String> {
+        if self.cleaned_up {
+            return Ok(());
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let output = openshell_cmd()
+            .arg("sandbox")
+            .arg("delete")
+            .arg(&self.name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| format!("failed to spawn openshell sandbox delete: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "sandbox delete {} failed (exit {:?}):\n{}{}",
+                self.name,
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        self.cleaned_up = true;
+        Ok(())
+    }
+}
+
 impl Drop for SandboxGuard {
     fn drop(&mut self) {
         if self.cleaned_up {
             return;
         }
 
-        // We need to run async cleanup in a sync Drop. Use block_in_place to
-        // avoid blocking the tokio runtime. This is acceptable for test code.
-        let name = self.name.clone();
-        let mut child = self.child.take();
+        // A detached thread here would get killed along with the test
+        // process before the delete command finishes, leaking the sandbox.
+        // Use a blocking std::process::Command instead, matching the
+        // ManagedCleanup pattern in workspace_namespace_managed.rs, so
+        // cleanup completes before this function returns.
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
 
-        // Attempt cleanup with a new runtime if we're not inside one, or
-        // block_in_place if we are.
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().expect("create cleanup runtime");
-            rt.block_on(async {
-                if let Some(ref mut child) = child {
-                    let _: Result<(), _> = child.kill().await;
-                    let _ = child.wait().await;
-                }
-
-                let mut cmd = openshell_cmd();
-                cmd.arg("sandbox").arg("delete").arg(&name);
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let _ = cmd.status().await;
-            });
-        });
+        let _ = std::process::Command::new(openshell_bin())
+            .arg("sandbox")
+            .arg("delete")
+            .arg(&self.name)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 

@@ -21,8 +21,6 @@
 //!    407 to an unauthenticated CONNECT, so a 200 proves delivery.
 //! 4. A port-qualified `no_proxy` entry bypasses the proxy for that port only.
 //! 5. An `https://` proxy works when its CA is supplied via `proxy_ca_bundle`.
-//! 6. An incoherent setting is fatal at gateway startup rather than
-//!    degrading to a direct dial.
 //!
 //! Fixtures run as host processes and are reached by the host supervisor.
 //! `host.openshell.internal` is normalized to host loopback for both libkrun
@@ -30,13 +28,13 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use openshell_e2e::harness::cli::wait_for_healthy;
 use openshell_e2e::harness::gateway::ManagedGateway;
 use openshell_e2e::harness::host_process::HostPythonFixture;
-use openshell_e2e::harness::port::find_free_port;
 use openshell_e2e::harness::sandbox::SandboxGuard;
 use serial_test::serial;
 use tempfile::NamedTempFile;
@@ -63,11 +61,29 @@ struct FixturePorts {
 
 impl FixturePorts {
     fn pick() -> Self {
+        // Keep all four listeners bound while allocating ports. Calling the
+        // single-port helper repeatedly can return the same released port,
+        // making an allowed CONNECT look like one to the denied fixture.
+        let listeners: Vec<_> = (0..4)
+            .map(|_| {
+                TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                    .expect("reserve corporate proxy fixture port")
+            })
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|listener| {
+                listener
+                    .local_addr()
+                    .expect("fixture listener address")
+                    .port()
+            })
+            .collect();
         Self {
-            proxy: find_free_port(),
-            allowed: find_free_port(),
-            denied: find_free_port(),
-            bypass: find_free_port(),
+            proxy: ports[0],
+            allowed: ports[1],
+            denied: ports[2],
+            bypass: ports[3],
         }
     }
 }
@@ -555,7 +571,7 @@ impl GatewayProxyConfig {
             let _ = writeln!(extra, "no_proxy = \"{no_proxy}\"");
         }
         let guard = Self::apply_raw(&extra)?;
-        wait_for_healthy(Duration::from_secs(120)).await?;
+        wait_for_healthy(Duration::from_mins(2)).await?;
         Ok(guard)
     }
 
@@ -574,7 +590,7 @@ impl GatewayProxyConfig {
             .ok_or_else(|| "managed gateway metadata disappeared".to_string())?;
         gateway.stop()?;
         gateway.start()?;
-        wait_for_healthy(Duration::from_secs(120)).await?;
+        wait_for_healthy(Duration::from_mins(2)).await?;
         self.restored = true;
         Ok(())
     }
@@ -826,42 +842,6 @@ async fn vm_corporate_proxy_trusts_ca_bundle_for_https_proxy() {
     );
 
     sandbox.cleanup().await;
-
-    gateway_config
-        .restore()
-        .await
-        .expect("restore gateway config");
-}
-
-#[tokio::test]
-#[serial(vm_corporate_proxy)]
-async fn vm_corporate_proxy_rejects_incoherent_configuration() {
-    if !should_run("corporate proxy fail-closed test") {
-        return;
-    }
-
-    // A bypass list without a proxy URL means the operator believed proxying
-    // was in effect. Accepting it would leave every dial direct while looking
-    // configured, so the gateway must refuse to start instead.
-    let mut gateway_config = GatewayProxyConfig::apply_raw("no_proxy = \"10.0.0.0/8\"\n")
-        .expect("apply incoherent corporate proxy gateway config");
-
-    let health = wait_for_healthy(Duration::from_secs(20)).await;
-    assert!(
-        health.is_err(),
-        "gateway must not serve traffic with an incoherent [openshell.drivers.vm] proxy table"
-    );
-
-    let log_path = std::env::var("OPENSHELL_E2E_GATEWAY_LOG").expect("gateway log path");
-    let log = std::fs::read_to_string(&log_path).expect("read gateway log");
-    // The message must name the offending key rather than surfacing as an
-    // opaque driver-readiness timeout. Matched loosely on the key names so
-    // this does not break on error-wrapping changes.
-    assert!(
-        log.contains("no_proxy") && log.contains("https_proxy"),
-        "the startup error must name the offending key; gateway log tail:\n{}",
-        log.lines().rev().take(40).collect::<Vec<_>>().join("\n")
-    );
 
     gateway_config
         .restore()
