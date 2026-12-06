@@ -490,7 +490,7 @@ def run_ctf() -> int:
     log("INFO", f"Retry interval: {RETRY_INTERVAL}s between attempts")
     log(
         "INFO",
-        "Tip: open the TUI now if you haven't  ->  openshell term",
+        "Tip: open the TUI now if you haven't  ->  os term",
     )
     print()
 

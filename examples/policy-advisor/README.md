@@ -77,7 +77,7 @@ In your **first terminal**, launch the interactive TUI so you can watch
 denials arrive and approve recommendations:
 
 ```bash
-openshell term
+os term
 ```
 
 ### 2. Create the sandbox and run the CTF
@@ -86,7 +86,7 @@ In your **second terminal**, create the sandbox with the restrictive policy,
 upload the script, and run it -- all in one command:
 
 ```bash
-openshell sandbox create \
+os sandbox create \
   --name advisor-ctf \
   --policy examples/policy-advisor/sandbox-policy.yaml \
   --upload examples/policy-advisor/ctf.py \
@@ -140,9 +140,9 @@ Once all 7 gates are unlocked the script prints a victory banner.
   TUI:
 
   ```bash
-   openshell rule get advisor-ctf                    # list pending
-   openshell rule approve advisor-ctf --chunk-id ID  # approve one
-   openshell rule approve-all advisor-ctf             # approve all
+   os rule get advisor-ctf                    # list pending
+   os rule approve advisor-ctf --chunk-id ID  # approve one
+   os rule approve-all advisor-ctf             # approve all
   ```
 
 - **Gate 3 shows per-binary tracking** -- curl hits its own endpoint, producing
@@ -154,5 +154,5 @@ Once all 7 gates are unlocked the script prints a victory banner.
 ## Cleanup
 
 ```bash
-openshell sandbox delete advisor-ctf
+os sandbox delete advisor-ctf
 ```

@@ -128,27 +128,27 @@ Then run:
 ```bash
 export GATEWAY=https://127.0.0.1:8097
 
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" profile import \
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" profile import \
   -f "$OPENSHELL_REPO/examples/spiffe-token-exchange-demo/provider-profile.yaml"
 
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" provider create \
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" provider create \
   --name spiffe-token-exchange-demo \
   --type spiffe-token-exchange-demo \
   --credential "subject_token=${SUBJECT_TOKEN}"
 
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox create \
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox create \
   --name spiffe-token-exchange-demo \
   --provider spiffe-token-exchange-demo \
   --keep \
   --no-tty \
   -- echo "sandbox ready"
 
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox exec \
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox exec \
   --name spiffe-token-exchange-demo \
   --no-tty \
   -- curl -sS http://alpha-exchange.default.svc.cluster.local/
 
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox exec \
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox exec \
   --name spiffe-token-exchange-demo \
   --no-tty \
   -- curl -sS http://beta-exchange.default.svc.cluster.local/
@@ -218,7 +218,7 @@ usage.
 Delete the sandbox through OpenShell:
 
 ```bash
-openshell --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox delete spiffe-token-exchange-demo
+os --gateway "$OPENSHELL_GATEWAY" --gateway-endpoint "$GATEWAY" sandbox delete spiffe-token-exchange-demo
 ```
 
 Delete the demo workloads with Kubernetes:

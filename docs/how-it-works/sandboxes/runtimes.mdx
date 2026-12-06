@@ -91,7 +91,7 @@ The gateway does not start or supervise extension drivers. Restrict the socket s
 
 ## Size Sandboxes
 
-Use `--cpu`, `--memory`, and `--gpu` on `openshell sandbox create` to request resources. `--gpu` alone requests one GPU; `--gpu COUNT` requests more.
+Use `--cpu`, `--memory`, and `--gpu` on `os sandbox create` to request resources. `--gpu` alone requests one GPU; `--gpu COUNT` requests more.
 
 | Driver | CPU and memory | GPU |
 |---|---|---|
@@ -104,7 +104,7 @@ Use `--cpu`, `--memory`, and `--gpu` on `openshell sandbox create` to request re
 `--driver-config-json` passes driver-specific settings that have no dedicated flag. The value is a JSON object keyed by driver name, and the gateway forwards only the block for the active driver:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --from registry.example.com/team/claude-code:1.0 \
   --driver-config-json '{"kubernetes":{"pod":{"runtime_class_name":"kata-containers"}}}' \
   -- claude
@@ -176,7 +176,7 @@ Mount existing named volumes or `tmpfs` through driver config. Label volumes so 
 docker volume create --label openshell.ai/sandbox-attachable=true \
   --label openshell.ai/sandbox-attachable-workspace=default openshell-work
 
-openshell sandbox create \
+os sandbox create \
   --from registry.example.com/team/claude-code:1.0 \
   --driver-config-json '{"docker":{"mounts":[{"type":"volume","source":"openshell-work","target":"/sandbox/work","read_only":false}]}}' \
   -- claude
@@ -261,7 +261,7 @@ If the gateway is briefly unavailable while a VM starts, its supervisor retries 
 
 ### MicroVM Stop Durability
 
-When you run `openshell sandbox stop` while the main process is running, OpenShell terminates the workload and flushes the guest root filesystem before acknowledging termination. The guest waits up to three seconds for the flush. The host allows up to 22 seconds for supervisor shutdown, then up to five seconds to stop the VM.
+When you run `os sandbox stop` while the main process is running, OpenShell terminates the workload and flushes the guest root filesystem before acknowledging termination. The guest waits up to three seconds for the flush. The host allows up to 22 seconds for supervisor shutdown, then up to five seconds to stop the VM.
 
 Flush errors and timeouts produce warnings while shutdown continues. If a signal kills the supervisor, the driver warns that the guest flush was not confirmed and recent writes may be lost. A completed stop does not guarantee persistence after a failed or timed-out flush. This flush does not cover stops after the main process has already exited.
 
@@ -270,7 +270,7 @@ Flush errors and timeouts produce warnings while shutdown continues. If a signal
 The VM driver shares gateway-host directories into the guest with virtiofs. Each entry in `mounts` takes `source` (absolute host directory), `target`, optional `read_only` (default `true`), and optional `type`, which must be `bind` so Docker and Podman bind entries work unchanged:
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --driver-config-json '{"vm":{"mounts":[{"type":"bind","source":"/srv/datasets","target":"/sandbox/datasets"}]}}' \
   -- claude
 ```
@@ -347,7 +347,7 @@ Workspace storage settings cannot change after a sandbox is created. Delete and 
 Mount existing PersistentVolumeClaims into the agent container through driver config. Any mount under `/sandbox` replaces the default workspace PVC for that sandbox.
 
 ```shell
-openshell sandbox create \
+os sandbox create \
   --from registry.example.com/team/claude-code:1.0 \
   --driver-config-json '{
     "kubernetes": {
@@ -387,7 +387,7 @@ On Docker and Podman, set `process.run_as_user` and `process.run_as_group` in th
 | Kubernetes | OpenShift SCC namespace annotations, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
 | MicroVM | The image's `sandbox` account, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
 
-MicroVM persists the resolved UID:GID with the writable overlay and retains it across restarts, even if driver defaults change. Explicit policy selectors must match that identity. For example, `run_as_user: "10000"` fails when the overlay owner is `1000:1000`; OpenShell reports both values without changing file ownership. The symbolic selector `sandbox` refers to the guest account for that owner, and each omitted selector accepts its driver default. The `WorkloadIdentity` condition in `openshell sandbox get <name>` shows the resolved pair separately from workload readiness. Canonical and exec processes use this same pair; live policy updates cannot change it.
+MicroVM persists the resolved UID:GID with the writable overlay and retains it across restarts, even if driver defaults change. Explicit policy selectors must match that identity. For example, `run_as_user: "10000"` fails when the overlay owner is `1000:1000`; OpenShell reports both values without changing file ownership. The symbolic selector `sandbox` refers to the guest account for that owner, and each omitted selector accepts its driver default. The `WorkloadIdentity` condition in `os sandbox get <name>` shows the resolved pair separately from workload readiness. Canonical and exec processes use this same pair; live policy updates cannot change it.
 
 On Docker and Podman, the image's `WORKDIR` becomes the workspace. Images with no `WORKDIR`, `/`, or `/sandbox` use `/sandbox`. Any other `WORKDIR` must exist in the image and be writable by the sandbox user. Kubernetes and MicroVM always use `/sandbox`.
 

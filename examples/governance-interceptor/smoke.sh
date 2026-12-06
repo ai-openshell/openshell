@@ -429,7 +429,7 @@ configure_gateway() {
   CLI=(
     env
     -u OPENSHELL_SANDBOX_POLICY
-    "$ROOT/target/debug/openshell"
+    "$ROOT/target/debug/os"
     --gateway-endpoint "$GATEWAY_ENDPOINT"
   )
 
@@ -637,7 +637,7 @@ Gateway log:          $GATEWAY_LOG
 Interceptor log:      $INTERCEPTOR_LOG
 
 Example CLI:
-  env -u OPENSHELL_SANDBOX_POLICY "$ROOT/target/debug/openshell" --gateway-endpoint "$GATEWAY_ENDPOINT" sandbox list
+  env -u OPENSHELL_SANDBOX_POLICY "$ROOT/target/debug/os" --gateway-endpoint "$GATEWAY_ENDPOINT" sandbox list
 
 Press Ctrl-C to stop the gateway and interceptor.
 EOF
@@ -661,7 +661,7 @@ cd "$ROOT"
 
 run_setup_step "building gateway" cargo build --quiet -p openshell-gateway --bin openshell-gateway
 run_setup_step "building governance interceptor" cargo build --quiet --manifest-path "$EXAMPLE_DIR/Cargo.toml"
-run_setup_step "building CLI" cargo build --quiet -p openshell-cli --bin openshell
+run_setup_step "building CLI" cargo build --quiet -p openshell-cli --bin os
 
 generate_gateway_jwt_bundle
 cp "$EXAMPLE_DIR/policy.yaml" "$POLICY_FILE"

@@ -107,7 +107,7 @@ openshell_bin() {
 
   local target_dir
   target_dir="$(e2e_cargo_target_dir "${ROOT}")"
-  printf '%s\n' "${target_dir}/debug/openshell"
+  printf '%s\n' "${target_dir}/debug/os"
 }
 
 patch_conformance_clients() {

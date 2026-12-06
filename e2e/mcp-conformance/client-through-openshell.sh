@@ -29,7 +29,7 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 source "${ROOT}/e2e/support/gateway-common.sh"
 if [ -z "${OPENSHELL_BIN:-}" ]; then
   TARGET_DIR="$(e2e_cargo_target_dir "${ROOT}")"
-  OPENSHELL_BIN="${TARGET_DIR}/debug/openshell"
+  OPENSHELL_BIN="${TARGET_DIR}/debug/os"
 fi
 
 require_active_gateway() {
@@ -38,9 +38,9 @@ require_active_gateway() {
   if ! status_output="$("${OPENSHELL_BIN}" status 2>&1)"; then
     echo "ERROR: no reachable active OpenShell gateway for MCP conformance." >&2
     echo "       Run e2e/mcp-conformance.sh so it starts one shared Docker-backed gateway." >&2
-    echo "=== openshell status output ===" >&2
+    echo "=== os status output ===" >&2
     printf '%s\n' "${status_output}" >&2
-    echo "=== end openshell status output ===" >&2
+    echo "=== end os status output ===" >&2
     exit 2
   fi
 }

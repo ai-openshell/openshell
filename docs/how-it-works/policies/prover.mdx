@@ -120,7 +120,7 @@ To check the policy that a sandbox enforces, save its effective policy and use
 it as the candidate:
 
 ```shell
-openshell sandbox get my-sandbox --policy-only > candidate.yaml
+os sandbox get my-sandbox --policy-only > candidate.yaml
 openshell-prover check candidate.yaml --boundary boundary.yaml
 ```
 

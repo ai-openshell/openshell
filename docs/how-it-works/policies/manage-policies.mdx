@@ -11,11 +11,11 @@ position: 3
 This page shows how to use the OpenShell CLI to manage a sandbox's policy, from
 setting a policy when you create a sandbox to changing it while the sandbox
 runs, confirming that the change took effect, and rolling it back. Run
-`openshell policy --help` for every command and option.
+`os policy --help` for every command and option.
 
 ## Check a Policy File Offline
 
-Run `openshell policy lint policy.yaml` before applying an authored policy.
+Run `os policy lint policy.yaml` before applying an authored policy.
 It validates the file locally and exits nonzero for an invalid policy. No
 gateway or sandbox is required. Schema and conversion errors stop validation;
 after parsing, safety, credential-binding, ambiguity and built-in middleware
@@ -25,7 +25,7 @@ A successful lint uses this CLI version's validation rules. It does not check
 attached providers, registered external middleware, image identity, or driver
 requirements, and does not establish that the sandbox will start. To validate
 an exported policy for reuse, export the authored policy with
-`openshell policy get my-sandbox --base`; `--full` includes reserved provider
+`os policy get my-sandbox --base`; `--full` includes reserved provider
 entries.
 
 ## Create a Sandbox with a Policy
@@ -34,11 +34,11 @@ Pass a policy file when you create a sandbox. Filesystem, Landlock, and process
 settings take effect only when the sandbox starts, so set them here:
 
 ```shell
-openshell sandbox create --name my-sandbox --policy ./policy.yaml
+os sandbox create --name my-sandbox --policy ./policy.yaml
 ```
 
 The rest of this page refers to this sandbox as `my-sandbox`. If you omit the
-sandbox name from an `openshell policy` command, the CLI uses the sandbox you
+sandbox name from an `os policy` command, the CLI uses the sandbox you
 most recently created, connected to, or ran a command in, and prints its name.
 
 To use the same file for every sandbox you create, set
@@ -46,7 +46,7 @@ To use the same file for every sandbox you create, set
 
 ```shell
 export OPENSHELL_SANDBOX_POLICY="$PWD/policy.yaml"
-openshell sandbox create --name my-sandbox
+os sandbox create --name my-sandbox
 ```
 
 Without either, the sandbox uses a policy from its image or the restrictive
@@ -75,8 +75,8 @@ a global policy is active, both views show the global policy. `--base` shows the
 base policy, and `--full` shows the effective policy:
 
 ```shell
-openshell policy get my-sandbox --base
-openshell policy get my-sandbox --full
+os policy get my-sandbox --base
+os policy get my-sandbox --full
 ```
 
 Edit from the base policy, because provider rules belong to their providers, not
@@ -87,18 +87,18 @@ To save the effective policy as a YAML file, for example to review it or to
 check it with the [policy prover](/how-it-works/policies/prover):
 
 ```shell
-openshell sandbox get my-sandbox --policy-only > effective-policy.yaml
+os sandbox get my-sandbox --policy-only > effective-policy.yaml
 ```
 
 To see each revision of the policy and whether the sandbox loaded it:
 
 ```shell
-openshell policy list my-sandbox
+os policy list my-sandbox
 ```
 
 ## Add or Remove Network Access
 
-`openshell policy update` adds or removes network rules on a running sandbox. It
+`os policy update` adds or removes network rules on a running sandbox. It
 changes only the `network_policies` section, so you do not need a complete
 policy file.
 
@@ -106,7 +106,7 @@ For example, to let `curl` in the sandbox make read-only requests to the GitHub
 API:
 
 ```shell
-openshell policy update my-sandbox \
+os policy update my-sandbox \
   --rule-name github_readonly \
   --binary /usr/bin/curl \
   --add-endpoint api.github.com:443:read-only:rest:enforce \
@@ -126,7 +126,7 @@ The command fails if the list does not match the rule's binaries, so a new
 permission cannot reach a binary you did not name:
 
 ```shell
-openshell policy update my-sandbox \
+os policy update my-sandbox \
   --rule-name github_readonly \
   --binary /usr/bin/curl \
   --add-allow 'api.github.com:443:POST:/repos/*/*/issues' \
@@ -139,7 +139,7 @@ the rule's key under `network_policies`, which can differ from its `name` field.
 Use `--add-deny` the same way to block a request. To remove the rule:
 
 ```shell
-openshell policy update my-sandbox --remove-rule github_readonly --wait
+os policy update my-sandbox --remove-rule github_readonly --wait
 ```
 
 To preview a change without applying it, replace `--wait` with `--dry-run`. A
@@ -150,7 +150,7 @@ providers add keep the destination.
 
 ## Replace the Complete Policy
 
-`openshell policy set` replaces the whole policy. Use it for changes that
+`os policy set` replaces the whole policy. Use it for changes that
 `policy update` cannot make, such as middleware, GraphQL, MCP, or JSON-RPC
 rules, `tls: skip`, credential bindings, or request signing. The new file
 replaces every section, so start from the current base policy.
@@ -160,7 +160,7 @@ replaces every section, so start from the current base policy.
 Print the base policy:
 
 ```shell
-openshell policy get my-sandbox --base
+os policy get my-sandbox --base
 ```
 
 The command prints revision details followed by the policy. Save only the policy
@@ -171,7 +171,7 @@ sandbox started.
 Submit the edited file and wait for the result:
 
 ```shell
-openshell policy set my-sandbox --policy policy.yaml --wait
+os policy set my-sandbox --policy policy.yaml --wait
 ```
 
 </Tab>
@@ -180,14 +180,14 @@ Save the base policy as JSON:
 
 ```shell
 set -o pipefail
-openshell policy get my-sandbox --base --output json \
+os policy get my-sandbox --base --output json \
   | jq -e '.policy' > base-policy.json
 ```
 
 Edit `base-policy.json`, then submit it and wait for the result:
 
 ```shell
-openshell policy set my-sandbox --policy base-policy.json --wait
+os policy set my-sandbox --policy base-policy.json --wait
 ```
 
 </Tab>
@@ -197,14 +197,14 @@ The next section describes how each part of the new policy takes effect.
 
 ## How Changes Take Effect
 
-When you apply a change with `openshell policy update` or
-`openshell policy set`, the network sections of the policy take effect in the
+When you apply a change with `os policy update` or
+`os policy set`, the network sections of the policy take effect in the
 running sandbox. The startup sections do not:
 
 | Change | Effect on a running sandbox | Required action |
 |---|---|---|
 | Network rules | The sandbox loads the new rules. Open connections whose rules changed close; other connections stay open. | Apply the change, then retry the request. |
-| Middleware in `network_middlewares` | You can add, remove, or reconfigure built-in middleware and external services already registered with the gateway. | Apply the change with `openshell policy set`. |
+| Middleware in `network_middlewares` | You can add, remove, or reconfigure built-in middleware and external services already registered with the gateway. | Apply the change with `os policy set`. |
 | External middleware registration | Policy changes cannot register a service or change its gateway connection settings. | Update the gateway configuration and restart the gateway. |
 | Added filesystem paths | The saved policy can change, but the running workload keeps its existing filesystem permissions. | Recreate the sandbox. |
 | Removed filesystem paths, or changed `include_workdir`, Landlock, or process settings | OpenShell rejects the change after the workload starts. | Recreate the sandbox. |
@@ -275,12 +275,12 @@ you need before you delete it.
 Delete the sandbox and create a new one with the edited file:
 
 ```shell
-openshell sandbox delete my-sandbox
-openshell sandbox create --name my-sandbox --policy ./policy.yaml
+os sandbox delete my-sandbox
+os sandbox create --name my-sandbox --policy ./policy.yaml
 ```
 
 If the delete command reports that cleanup is pending, wait until
-`openshell sandbox get my-sandbox` no longer finds the sandbox before you create
+`os sandbox get my-sandbox` no longer finds the sandbox before you create
 the new one.
 
 ## Verify a Change
@@ -296,8 +296,8 @@ that the policy was unchanged, or that a newer change replaced yours before it
 loaded. Confirm the result:
 
 ```shell
-openshell policy list my-sandbox
-openshell policy get my-sandbox --full
+os policy list my-sandbox
+os policy get my-sandbox --full
 ```
 
 The latest revision should show `Loaded`, and the effective policy should
@@ -311,18 +311,18 @@ tool.
 ## Roll Back to an Earlier Revision
 
 To restore an earlier policy, find the revision in
-`openshell policy list my-sandbox` and print its base policy. For example, for
+`os policy list my-sandbox` and print its base policy. For example, for
 revision 2:
 
 ```shell
-openshell policy get my-sandbox --rev 2 --base
+os policy get my-sandbox --rev 2 --base
 ```
 
 Save the policy YAML from the output as `previous-base.yaml`, review it, and
 submit it as a new revision:
 
 ```shell
-openshell policy set my-sandbox --policy previous-base.yaml --wait
+os policy set my-sandbox --policy previous-base.yaml --wait
 ```
 
 Rolling back restores only the policy. It does not restore provider profiles,
@@ -338,10 +338,10 @@ role:
 
 | Task | Command |
 |---|---|
-| Inspect the current global policy. | `openshell policy get --global --full` |
-| Apply a reviewed complete policy. | `openshell policy set --global --policy ./global-policy.yaml` |
-| View global policy history. | `openshell policy list --global` |
-| Remove the global policy and restore normal policy selection. | `openshell policy delete --global` |
+| Inspect the current global policy. | `os policy get --global --full` |
+| Apply a reviewed complete policy. | `os policy set --global --policy ./global-policy.yaml` |
+| View global policy history. | `os policy list --global` |
+| Remove the global policy and restore normal policy selection. | `os policy delete --global` |
 
 The set and delete commands ask for confirmation, because each one changes the
 network access of every sandbox on the gateway. Running sandboxes load a new
@@ -361,7 +361,7 @@ and each denied request with its method, path, and reason. Check the sandbox log
 first:
 
 ```shell
-openshell logs my-sandbox --since 10m --source sandbox
+os logs my-sandbox --since 10m --source sandbox
 ```
 
 Do not filter this log with `--level warn`, which hides policy events. Compare
@@ -378,9 +378,9 @@ code in the response to find the cause:
 
 ### A Change Fails to Load
 
-`openshell policy list my-sandbox` shows a revision that the sandbox rejected as
+`os policy list my-sandbox` shows a revision that the sandbox rejected as
 `Failed`, with a shortened error. Run
-`openshell policy get my-sandbox --rev <N>` to see the full error. What happens
+`os policy get my-sandbox --rev <N>` to see the full error. What happens
 to network access depends on the failure mode described in [How Changes Take
 Effect](#how-changes-take-effect). With the default, `fail_closed`, the sandbox
 blocks network traffic until a valid policy loads. Fix the error and submit the
@@ -389,7 +389,7 @@ revision](#roll-back-to-an-earlier-revision).
 
 ### A New Sandbox Stays in Provisioning
 
-`openshell sandbox create` rejects an invalid policy file. If a new sandbox's
+`os sandbox create` rejects an invalid policy file. If a new sandbox's
 configuration fails when it starts, for example because its image policy is
 invalid or its providers conflict, the sandbox stays in `Provisioning` and its
 workload does not start. Its `ConfigurationReady` condition shows the reason
@@ -397,19 +397,19 @@ workload does not start. Its `ConfigurationReady` condition shows the reason
 check the sandbox log for the specific error:
 
 ```shell
-openshell sandbox get my-sandbox --output json
+os sandbox get my-sandbox --output json
 ```
 
 The same repair window applies when the gateway refuses an image-policy upload or a policy update that adds baseline filesystem paths with `FAILED_PRECONDITION` or `INVALID_ARGUMENT`. After the gateway acknowledges the rejection report, startup waits two seconds, reads a fresh configuration, and retries. If your repair reaches the gateway before that report, startup immediately reads the repaired configuration. The sandbox log records the gateway's reason; repeated refusals of the same write, status code, and configuration are logged once. Authentication and authorization failures still stop startup.
 
-You have the configured repair window (300 seconds by default) to fix the configuration after the supervisor starts admission. Image preparation has its own deadline and does not consume that repair time. Replace the policy with `openshell policy set`, or fix the provider configuration. Until the workload first starts, you can also change filesystem, Landlock, and process settings. Each effective change to the policy, providers, or settings restarts the repair window; writing an unchanged value does not.
+You have the configured repair window (300 seconds by default) to fix the configuration after the supervisor starts admission. Image preparation has its own deadline and does not consume that repair time. Replace the policy with `os policy set`, or fix the provider configuration. Until the workload first starts, you can also change filesystem, Landlock, and process settings. Each effective change to the policy, providers, or settings restarts the repair window; writing an unchanged value does not.
 
 If the time runs out, the sandbox moves to `Error` with the reason
 `ProvisioningTimedOut`. Fixing the configuration does not restart it. After you
 fix it, start the sandbox again. Admission gets a new repair window after preparation:
 
 ```shell
-openshell sandbox start my-sandbox
+os sandbox start my-sandbox
 ```
 
 ## Next Steps

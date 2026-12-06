@@ -168,7 +168,7 @@ pub async fn authorize_workspace(
                     },
                     format!(
                         "not a member of workspace '{workspace}'; ask a platform admin to run: \
-                         openshell workspace member add --workspace {workspace_arg} \
+                         os workspace member add --workspace {workspace_arg} \
                          --subject {subject_arg} --role user"
                     ),
                 ));
@@ -188,7 +188,7 @@ pub async fn authorize_workspace(
                     },
                     format!(
                         "workspace role '{role}' required in workspace '{workspace}'; ask a \
-                         platform admin to run: openshell workspace member add --workspace \
+                         platform admin to run: os workspace member add --workspace \
                          {workspace_arg} --subject {subject_arg} --role {role}"
                     ),
                 ));
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(
             err.message(),
             "workspace role 'admin' required in workspace 'default'; ask a platform admin to run: \
-             openshell workspace member add --workspace 'default' --subject 'user-c' --role admin"
+             os workspace member add --workspace 'default' --subject 'user-c' --role admin"
         );
     }
 
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(
             err.message(),
             "not a member of workspace 'default'; ask a platform admin to run: \
-             openshell workspace member add --workspace 'default' --subject 'stranger' --role user"
+             os workspace member add --workspace 'default' --subject 'stranger' --role user"
         );
     }
 

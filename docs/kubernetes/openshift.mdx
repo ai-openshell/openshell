@@ -83,8 +83,8 @@ Forward the gateway port for local evaluation:
 
 ```shell
 oc -n openshell port-forward svc/openshell 8080:8080
-openshell gateway add https://127.0.0.1:8080 --local --name openshift
-openshell status
+os gateway add https://127.0.0.1:8080 --local --name openshift
+os status
 ```
 
 ## Options for end-to-end TLS
@@ -194,11 +194,11 @@ If cert-manager takes longer than 120 seconds to issue certificates, increase th
 #### Register over HTTPS
 
 ```shell
-openshell gateway add https://gateway.example.com \
+os gateway add https://gateway.example.com \
   --name openshift \
   --oidc-issuer https://keycloak.example.com/realms/openshell \
   --oidc-client-id openshell-cli
-openshell status
+os status
 ```
 
 ### End-to-end TLS using pass-through Route (all OpenShift versions)
@@ -239,11 +239,11 @@ Register the gateway with the CLI over OIDC. Remote gateways authenticate CLI
 users via OIDC, not mTLS — see [Access Control](/kubernetes/access-control):
 
 ```shell
-openshell gateway add https://gateway.example.com \
+os gateway add https://gateway.example.com \
   --name openshift \
   --oidc-issuer https://keycloak.example.com/realms/openshell \
   --oidc-client-id openshell-cli
-openshell gateway login openshift
+os gateway login openshift
 ```
 
 ## Next Steps

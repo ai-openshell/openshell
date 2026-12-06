@@ -12,7 +12,7 @@ export NO_COLOR=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-OPENSHELL_BIN="${OPENSHELL_BIN:-${REPO_ROOT}/target/debug/openshell}"
+OPENSHELL_BIN="${OPENSHELL_BIN:-${REPO_ROOT}/target/debug/os}"
 RUN_ID="${RUN_ID:-$(date +%H%M%S)}"
 SANDBOX="${SANDBOX:-advisor-2821-${RUN_ID}}"
 FLUSH_WAIT="${FLUSH_WAIT:-45}"

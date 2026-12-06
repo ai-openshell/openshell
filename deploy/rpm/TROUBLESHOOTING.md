@@ -18,17 +18,17 @@ communicate with the gateway over gRPC and work identically regardless
 of deployment mode:
 
 ```
-openshell status
-openshell sandbox create|list|get|delete|connect|exec
-openshell logs <sandbox>
-openshell provider create|list|get|update|delete
-openshell policy get|set|update|list|prove
-openshell provider list
-openshell sandbox provider list <sandbox>
-openshell settings get|set
-openshell forward start|stop|list
-openshell term
-openshell gateway add|select|info|list|remove
+os status
+os sandbox create|list|get|delete|connect|exec
+os logs <sandbox>
+os provider create|list|get|update|delete
+os policy get|set|update|list|prove
+os provider list
+os sandbox provider list <sandbox>
+os settings get|set
+os forward start|stop|list
+os term
+os gateway add|select|info|list|remove
 ```
 
 ### Gateway lifecycle
@@ -44,7 +44,7 @@ systemd commands directly:
 | Check status | `systemctl --user status openshell-gateway` |
 | View logs | `journalctl --user -u openshell-gateway` |
 | Follow logs | `journalctl --user -u openshell-gateway -f` |
-| Remove CLI registration | `openshell gateway remove [name]` |
+| Remove CLI registration | `os gateway remove [name]` |
 
 ### Building from local Dockerfiles
 
@@ -52,7 +52,7 @@ Build the image with Podman, then reference it directly:
 
 ```shell
 podman build -t localhost/my-sandbox:latest ./my-dir
-openshell sandbox create --from localhost/my-sandbox:latest
+os sandbox create --from localhost/my-sandbox:latest
 ```
 
 ## Remote CLI access
@@ -74,8 +74,8 @@ ssh -L 17670:127.0.0.1:17670 user@gateway-host
 scp -r user@gateway-host:~/.config/openshell/gateways/openshell/mtls/ \
     ~/.config/openshell/gateways/openshell/mtls/
 
-openshell gateway add --local https://127.0.0.1:17670
-openshell status
+os gateway add --local https://127.0.0.1:17670
+os status
 ```
 
 ### Option 2: Externally-managed certificates
@@ -94,7 +94,7 @@ CLI:
 mkdir -p ~/.config/openshell/gateways/openshell/mtls/
 cp ca.crt tls.crt tls.key ~/.config/openshell/gateways/openshell/mtls/
 
-openshell gateway add --local https://<gateway-hostname>:17670
+os gateway add --local https://<gateway-hostname>:17670
 ```
 
 ### Firewall
@@ -120,7 +120,7 @@ The CLI cannot find a registered gateway. This happens when the
 gateway is running but has not been registered with the CLI.
 
 ```shell
-openshell gateway add --local https://127.0.0.1:17670
+os gateway add --local https://127.0.0.1:17670
 ```
 
 ### Gateway fails to start
@@ -284,7 +284,7 @@ Other breaking changes in this release:
   gateway at `https://127.0.0.1:8080`, re-register it:
 
   ```shell
-  openshell gateway add --local https://127.0.0.1:17670
+  os gateway add --local https://127.0.0.1:17670
   ```
 
 - **Default bind address changed from `0.0.0.0` to `127.0.0.1`.** If

@@ -37,7 +37,7 @@
 #       KUBECONFIG=kubeconfig kubectl -n openshell \
 #           port-forward svc/openshell 8090:8080 >/dev/null 2>&1 &
 #   - The agent-proposals feature flag enabled. Run once:
-#       openshell settings set --global \
+#       os settings set --global \
 #           --key agent_policy_proposals_enabled --value true --yes
 #
 # Runs in ~10s on a warm cluster (most of which is sandbox SSH bring-up).
@@ -49,8 +49,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RUNNER_SOURCE="${SCRIPT_DIR}/sandbox-runner.sh"
 
 if [[ -z "${OPENSHELL_BIN:-}" ]]; then
-    if [[ -x "${REPO_ROOT}/target/debug/openshell" ]]; then
-        OPENSHELL_BIN="${REPO_ROOT}/target/debug/openshell"
+    if [[ -x "${REPO_ROOT}/target/debug/os" ]]; then
+        OPENSHELL_BIN="${REPO_ROOT}/target/debug/os"
     else
         OPENSHELL_BIN="openshell"
     fi

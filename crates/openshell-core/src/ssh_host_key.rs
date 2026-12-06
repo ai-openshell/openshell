@@ -158,7 +158,7 @@ pub enum HostKeyError {
          gateway published: {expected}\n  \
          server presented:  {presented}\n\
          The SSH server reached through the gateway is not this sandbox's. The handshake was not forwarded.\n\
-         Do not connect. Compare the published value with `openshell --workspace {} sandbox get {} --output json`, then stop and start the sandbox.\n\
+         Do not connect. Compare the published value with `os --workspace {} sandbox get {} --output json`, then stop and start the sandbox.\n\
          If the mismatch persists, contact the gateway operator.",
         shell_escape(.workspace),
         shell_escape(.sandbox)

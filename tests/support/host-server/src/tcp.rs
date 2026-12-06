@@ -93,7 +93,7 @@ impl TcpServer {
 
 /// Connect to `port` on the test host's loopback, send `request`, and return
 /// what arrives until the other end closes. For a port the test reaches from
-/// the host, such as one `openshell forward` listens on.
+/// the host, such as one `os forward` listens on.
 pub async fn exchange(port: u16, request: &[u8]) -> Result<Vec<u8>> {
     #[allow(
         clippy::disallowed_methods,

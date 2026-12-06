@@ -13,7 +13,7 @@
       become: true
       ansible.builtin.copy:
         src: "{{ openshell_cli_binary }}"
-        dest: /usr/local/bin/openshell
+        dest: /usr/local/bin/os
         mode: "0755"
 
     - name: Install OpenShell gateway

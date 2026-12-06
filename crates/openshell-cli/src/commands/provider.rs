@@ -503,7 +503,7 @@ async fn auto_create_provider(
     if auto_providers_override.is_none() && !std::io::stdin().is_terminal() {
         return Err(miette::miette!(
             "missing required provider '{provider_type}'. Create it first with \
-             `openshell provider create --type {provider_type} --name {provider_type} --from-existing`, \
+             `os provider create --type {provider_type} --name {provider_type} --from-existing`, \
              pass --auto-providers to auto-create, or set it up manually from inside the sandbox"
         ));
     }
@@ -537,7 +537,7 @@ async fn auto_create_provider(
         None => {
             return Err(miette::miette!(
                 "no existing local credentials found for provider profile '{provider_type}'. \
-                 Create it first with `openshell provider create --type {provider_type} --name {provider_type} --credential <KEY>`"
+                 Create it first with `os provider create --type {provider_type} --name {provider_type} --credential <KEY>`"
             ));
         }
     };
@@ -697,7 +697,7 @@ fn read_gcloud_adc() -> Result<(String, String, String)> {
                 "Application Default Credentials are a service account key, not user credentials. \
                  To use a service account, create the provider with the service account JSON key \
                  and configure gateway-managed refresh for 'GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN'. \
-                 See: openshell provider create --help"
+                 See: os provider create --help"
             ));
         }
         Some("authorized_user") => {}
@@ -766,7 +766,7 @@ async fn rollback_provider_create_after_gcloud_adc_failure(
         Err(cleanup_err) => {
             eprintln!(
                 "{} Failed to clean up provider '{}' after {} failed: {}. \
-                 Run 'openshell provider delete {}' to remove it manually.",
+                 Run 'os provider delete {}' to remove it manually.",
                 "⚠".yellow(),
                 provider_name,
                 stage,
@@ -776,7 +776,7 @@ async fn rollback_provider_create_after_gcloud_adc_failure(
             Err(miette!(
                 "failed to {stage} credentials from gcloud ADC for provider '{provider_name}': {source}. \
                  Cleanup also failed, so the provider may still exist. \
-                 Run 'openshell provider delete {provider_name}' to remove it manually."
+                 Run 'os provider delete {provider_name}' to remove it manually."
             ))
         }
     }

@@ -203,7 +203,7 @@ gh pr create \
   --body "$(cat <<'EOF'
 ## Summary
 
-Add `--page-size` and `--page-token` flags to `openshell sandbox list` for continuation-token pagination.
+Add `--page-size` and `--page-token` flags to `os sandbox list` for continuation-token pagination.
 
 ## Related Issue
 

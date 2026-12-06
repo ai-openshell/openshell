@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `openshell secret`: workspace secrets used as shared minting material.
+//! `os secret`: workspace secrets used as shared minting material.
 //!
 //! Values are read from an environment variable or a file, never from a
 //! command-line argument, and the gateway never returns them to this CLI.
@@ -189,7 +189,7 @@ pub async fn secret_get(
     println!("  {} {}", "Value updated:".dimmed(), value_updated(&secret));
     if is_deleting(&secret) {
         println!(
-            "  {} deletion did not finish; rerun `openshell secret delete {}`",
+            "  {} deletion did not finish; rerun `os secret delete {}`",
             "Deleting:".dimmed(),
             secret_name(&secret)
         );

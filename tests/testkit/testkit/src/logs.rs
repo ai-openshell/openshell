@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A sandbox's supervisor logs, as `openshell logs --source sandbox` shows
+//! A sandbox's supervisor logs, as `os logs --source sandbox` shows
 //! them.
 
 use std::fmt;
@@ -13,7 +13,7 @@ use crate::context::Sandbox;
 use crate::error::{Result, ResultExt as _};
 use crate::poll::{Poll, poll_until};
 
-/// The most lines [`Sandbox::logs`] returns, as `openshell logs -n 500`.
+/// The most lines [`Sandbox::logs`] returns, as `os logs -n 500`.
 const LINES: u32 = 500;
 /// How long [`Sandbox::logs_until`] waits. The supervisor pushes its logs to
 /// the gateway in batches, so a line can appear a few seconds after the event.
@@ -35,7 +35,7 @@ impl Logs {
     }
 
     /// Whether a line contains `needle` in its level, target, message, or a
-    /// field name or value, as `openshell logs` prints the line.
+    /// field name or value, as `os logs` prints the line.
     pub fn contains(&self, needle: &str) -> bool {
         self.lines
             .iter()
@@ -43,7 +43,7 @@ impl Logs {
     }
 }
 
-/// One line per log line, as `openshell logs` prints them.
+/// One line per log line, as `os logs` prints them.
 impl fmt::Display for Logs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for line in &self.lines {
@@ -83,7 +83,7 @@ impl fmt::Display for Line<'_> {
 }
 
 impl Sandbox {
-    /// The last 500 lines the sandbox's supervisor logged, as `openshell logs
+    /// The last 500 lines the sandbox's supervisor logged, as `os logs
     /// <name> -n 500 --source sandbox` returns them.
     pub async fn logs(&self) -> Result<Logs> {
         let grpc = self.handles().grpc();

@@ -132,10 +132,10 @@ export OPENSHELL_BASE_URL=http://localhost:18080
 
 # Create the provider with the aws-s3 profile. All three credentials are
 # gateway-minted via STS, so no static credential is needed.
-openshell provider create --name s3-test --type aws-s3 --runtime-credentials
+os provider create --name s3-test --type aws-s3 --runtime-credentials
 
 # Configure STS refresh
-openshell provider refresh configure s3-test \
+os provider refresh configure s3-test \
   --credential-key AWS_ACCESS_KEY_ID \
   --strategy aws-sts-assume-role \
   --material role_arn="arn:aws:iam::${ACCOUNT}:role/openshell-sts-test-role" \
@@ -143,11 +143,11 @@ openshell provider refresh configure s3-test \
   --material aws_region="us-east-1"
 
 # Mint the first set of credentials
-openshell provider refresh rotate s3-test \
+os provider refresh rotate s3-test \
   --credential-key AWS_ACCESS_KEY_ID
 
 # Verify
-openshell provider refresh status s3-test
+os provider refresh status s3-test
 ```
 
 The status should show `refreshed` with an expiry ~1 hour from now.
@@ -161,9 +161,9 @@ egress. Attach the built-in `pypi` profile so `pip` can reach PyPI (or bake
 boto3 into a custom sandbox image):
 
 ```shell
-openshell provider create --name pypi --type pypi --runtime-credentials
+os provider create --name pypi --type pypi --runtime-credentials
 
-openshell sandbox create --name s3-smoke \
+os sandbox create --name s3-smoke \
   --provider s3-test \
   --provider pypi \
   -- bash -c '
@@ -203,7 +203,7 @@ All three operations should succeed. The download should print
 ### Using curl
 
 ```shell
-openshell sandbox create --name s3-curl \
+os sandbox create --name s3-curl \
   --provider s3-test \
   -- bash -c '
 BUCKET="'"${BUCKET}"'"
@@ -255,9 +255,9 @@ in the environment.
 
 ```shell
 # Delete the sandboxes and the pypi provider
-openshell sandbox delete s3-smoke
-openshell sandbox delete s3-curl
-openshell provider delete pypi
+os sandbox delete s3-smoke
+os sandbox delete s3-curl
+os provider delete pypi
 
 # Delete AWS resources
 aws s3 rb "s3://${BUCKET}" --force
@@ -272,5 +272,5 @@ aws iam delete-role --role-name openshell-sts-test-role
 | `STS AssumeRole failed: dispatch failure` | Gateway doesn't have AWS credentials | Export credentials before starting: `eval "$(aws configure export-credentials --format env)"` |
 | `Policy discovery sync failed: invalid wire type` | Supervisor image doesn't have updated proto | Rebuild: `CONTAINER_ENGINE=podman IMAGE_TAG=dev mise run build:docker:supervisor` |
 | `CONNECT ... not permitted by policy` | Binary not in profile's `binaries` list | Use curl (in the list) or add your binary path to the policy |
-| `403 AccessDenied` from S3 | IAM role missing permissions, or STS creds expired | Check `openshell provider refresh status`; re-rotate if expired |
+| `403 AccessDenied` from S3 | IAM role missing permissions, or STS creds expired | Check `os provider refresh status`; re-rotate if expired |
 | Supervisor uses wrong image | `mise run gateway` places `supervisor_image` in wrong TOML section | Use the hand-written config from step 3 instead of `mise run gateway` |

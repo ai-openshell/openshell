@@ -76,19 +76,19 @@ creating sandbox containers.
 Register the gateway with the CLI. If running on the same machine, use `--local`:
 
 ```shell
-openshell gateway add http://127.0.0.1:8080 --local --name local
+os gateway add http://127.0.0.1:8080 --local --name local
 ```
 
 If registering from a different machine on the same network, use the host IP and `--remote`:
 
 ```shell
-openshell gateway add http://HOST_IP:8080 --remote --name remote
+os gateway add http://HOST_IP:8080 --remote --name remote
 ```
 
 Confirm the CLI can reach the gateway:
 
 ```shell
-openshell status
+os status
 ```
 
 <Warning>
@@ -146,7 +146,7 @@ docker run -d \
 Register the gateway with mTLS:
 
 ```shell
-openshell gateway add https://127.0.0.1:8080 --local --name local
+os gateway add https://127.0.0.1:8080 --local --name local
 ```
 
 ## Docker Compose
@@ -170,14 +170,14 @@ The `init` service runs first and writes the sandbox JWT signing keys to `/var/l
 Register the gateway with the CLI. If registering from the same machine:
 
 ```shell
-openshell gateway add http://127.0.0.1:8080 --local --name local
+os gateway add http://127.0.0.1:8080 --local --name local
 ```
 
 If registering from a different machine on the same network, replace `HOST_IP` with the
 machine's LAN address:
 
 ```shell
-openshell gateway add http://HOST_IP:8080 --remote --name remote
+os gateway add http://HOST_IP:8080 --remote --name remote
 ```
 
 ### Enable mTLS
@@ -192,7 +192,7 @@ The `init` service already writes the server, client, and CA certificates to `/v
    docker compose -f deploy/docker/docker-compose.yml up -d
    ```
 
-Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If you registered the plaintext gateway as `local`, run `openshell gateway remove local` first.
+Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If you registered the plaintext gateway as `local`, run `os gateway remove local` first.
 
 ```shell
 mtls=~/.config/openshell/gateways/local/mtls
@@ -201,7 +201,7 @@ sudo cp /var/lib/openshell/tls/ca.crt \
   /var/lib/openshell/tls/client/tls.crt \
   /var/lib/openshell/tls/client/tls.key "$mtls"/
 sudo chown "$USER" "$mtls"/*
-openshell gateway add https://127.0.0.1:8080 --local --name local
+os gateway add https://127.0.0.1:8080 --local --name local
 ```
 
 ## Using Podman
@@ -264,11 +264,11 @@ The gateway takes a few seconds to start listening. Register it with the CLI and
 
 ```shell
 OPENSHELL_LOCAL_TLS_DIR="$data_dir/tls" \
-  openshell gateway add https://127.0.0.1:8080 --local --name local
-openshell status
+  os gateway add https://127.0.0.1:8080 --local --name local
+os status
 ```
 
-The CLI imports its client certificates from `OPENSHELL_LOCAL_TLS_DIR`. Without it, the CLI reads `~/.local/state/openshell/tls`, which can hold another gateway's certificates and fails with `BadSignature`. If a gateway named `local` is already registered, run `openshell gateway remove local` first.
+The CLI imports its client certificates from `OPENSHELL_LOCAL_TLS_DIR`. Without it, the CLI reads `~/.local/state/openshell/tls`, which can hold another gateway's certificates and fails with `BadSignature`. If a gateway named `local` is already registered, run `os gateway remove local` first.
 
 To publish a different host port, set `grpc_endpoint` to the host address under `[openshell.drivers.podman]` in a gateway TOML file. For example, with `-p 127.0.0.1:9090:8080`, the file needs only `version = 2` under `[openshell]` and `grpc_endpoint = "https://127.0.0.1:9090"`. Save it as `$data_dir/gateway.toml`, add `-e OPENSHELL_GATEWAY_CONFIG="$data_dir/gateway.toml"` to the gateway command, and register the gateway at `https://127.0.0.1:9090`. The [gateway configuration reference](/how-it-works/gateways/configuration#podman) lists the other Podman options.
 

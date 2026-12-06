@@ -21,8 +21,8 @@ SANDBOX_AGENT="${SCRIPT_DIR}/sandbox-agent.sh"
 
 OPENSHELL_BIN="${OPENSHELL_BIN:-}"
 if [[ -z "$OPENSHELL_BIN" ]]; then
-    if [[ -x "${REPO_ROOT}/target/debug/openshell" ]]; then
-        OPENSHELL_BIN="${REPO_ROOT}/target/debug/openshell"
+    if [[ -x "${REPO_ROOT}/target/debug/os" ]]; then
+        OPENSHELL_BIN="${REPO_ROOT}/target/debug/os"
     else
         OPENSHELL_BIN="openshell"
     fi
@@ -250,7 +250,7 @@ github_api_status() {
 
 check_gateway() {
     local raw version
-    # `openshell status` colorizes labels with ANSI even when piped, so strip
+    # `os status` colorizes labels with ANSI even when piped, so strip
     # escapes before parsing. Use NO_COLOR as a belt-and-suspenders hint for
     # libraries that respect it. Capture stderr explicitly so a connection
     # failure (gateway down, port-forward died after a redeploy) surfaces a
@@ -267,7 +267,7 @@ bleed into the demo):
     raw="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$raw")"
     version="$(awk -F': *' '/Version:/ { print $2; exit }' <<<"$raw")"
     [[ -n "$version" ]] \
-        || fail "active OpenShell gateway is not reachable; start one with: openshell gateway start"
+        || fail "active OpenShell gateway is not reachable; start one with: os gateway start"
     info "gateway:  connected · ${version}"
 }
 

@@ -78,13 +78,13 @@ jobs:
       - name: Configure package inputs
         run: |
           set -euo pipefail
-          chmod +x package-binaries/openshell{,-gateway,-prover,-driver-vm,-driver-podman,-driver-docker}
+          chmod +x package-binaries/{os,openshell-gateway,openshell-prover,openshell-driver-vm,openshell-driver-podman,openshell-driver-docker}
           ls -lah package-binaries
 
       - name: Build Debian package
         run: |
           set -euo pipefail
-          OPENSHELL_CLI_BINARY="${PWD}/package-binaries/openshell" \
+          OPENSHELL_CLI_BINARY="${PWD}/package-binaries/os" \
           OPENSHELL_GATEWAY_BINARY="${PWD}/package-binaries/openshell-gateway" \
           OPENSHELL_PROVER_BINARY="${PWD}/package-binaries/openshell-prover" \
           OPENSHELL_DRIVER_VM_BINARY="${PWD}/package-binaries/openshell-driver-vm" \

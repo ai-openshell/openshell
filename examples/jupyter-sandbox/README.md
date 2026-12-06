@@ -22,7 +22,7 @@ kernel, so no container build is needed.
 
 ```shell
 JUPYTER_TOKEN="$(openssl rand -hex 32)"
-openshell sandbox create \
+os sandbox create \
   --name jupyter-demo \
   --from quay.io/jupyter/base-notebook:2026-09-29 \
   --policy policy.yaml \
@@ -60,5 +60,5 @@ URL as a flag and authenticates its REST and WebSocket connections.
 When finished, delete the sandbox and its service:
 
 ```shell
-openshell sandbox delete jupyter-demo
+os sandbox delete jupyter-demo
 ```

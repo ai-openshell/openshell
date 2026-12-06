@@ -3498,10 +3498,7 @@ provider_profile_sources = [
         let error = load(tmp.path()).expect_err("the builtin source was removed");
         let message = error.to_string();
         assert!(message.contains("import-only"), "{message}");
-        assert!(
-            message.contains("openshell provider profile import"),
-            "{message}"
-        );
+        assert!(message.contains("os provider profile import"), "{message}");
     }
 
     #[test]

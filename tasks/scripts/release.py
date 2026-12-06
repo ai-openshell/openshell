@@ -365,7 +365,9 @@ class Openshell < Formula
   def install
     odie "OpenShell Homebrew formula currently supports macOS only" unless OS.mac?
 
-    bin.install "openshell"
+    bin.install "os"
+    # Deprecated command name for the renamed CLI.
+    bin.install_symlink "os" => "openshell"
 
     resource("openshell-gateway").stage do
       bin.install "openshell-gateway"
@@ -502,12 +504,13 @@ class Openshell < Formula
         brew services restart openshell
 
       Register it with the OpenShell CLI:
-        openshell gateway add https://localhost:{LOCAL_GATEWAY_PORT} --local --name openshell
+        os gateway add https://localhost:{LOCAL_GATEWAY_PORT} --local --name openshell
     EOS
   end
 
   test do
-    assert_match "openshell ", shell_output("#{{bin}}/openshell --version")
+    assert_match "os ", shell_output("#{{bin}}/os --version")
+    assert_match "os ", shell_output("#{{bin}}/openshell --version")
     assert_match "openshell-prover ", shell_output("#{{bin}}/openshell-prover --version")
   end
 end
