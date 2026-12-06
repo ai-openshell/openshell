@@ -193,6 +193,12 @@ replica, independent of which replica runs the compute driver's watch:
   owners, and only records of terms older than the listed owner, or of
   instances without one, are removed.
 
+  Cached launch material remains available across host-stream reconnects while
+  its generation is desired. A reconnect can acknowledge all cached assignments
+  immediately, without waiting for material-loading batches. Retaining material
+  grants no authority: snapshots and observations still require the current
+  owning process and term. Withdrawals and generation changes remove it.
+
 Owner records of withdrawn instances are removed once their generation ended,
 or two minutes after the withdrawal, after their owner was told to stop them.
 Pool members still authenticate with the one shared supervisor token, so a
@@ -404,31 +410,34 @@ acquisition, allowing rotation without restarting the gateway.
 
 ## Application route installation records
 
-Supervisor installation reports arrive only through the authenticated sandbox
-session. The gateway issues bounded, single-use lease challenges and validates
-reports under the sandbox mutation guard. Accepted records contain current
-service declarations, configuration/runtime identity, session fencing, a
-trusted driver-resolved app endpoint, and gateway lease expiry. The private
-`ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension RPC resolves this endpoint separately
-from `GetSandbox`: endpoint lookup failures do not affect ordinary sandbox
-observation. Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint
-withholds application publication. The gateway resolves the endpoint once before
-issuing each challenge and binds that result to the session and lease sequence.
-Acceptance rechecks durable ownership, shared member/readiness authority, runtime,
-and configuration without another driver lookup. The next challenge resolves
-afresh; the saved result never extends the original lease expiry.
-In-process factories opt in with
-`ComputeDriverBuildContext::register_app_endpoints`; baseline factories need no
-changes. Standalone drivers register the extension on their existing endpoint.
-The generic
-store key is prefixed `service-installation:`; records are ephemeral and do not
-change durable sandbox protobufs. Reads revalidate owner, configuration,
-generation, and expiry. Cleanup scans bounded pages and uses conditional deletes
-so concurrent renewals are preserved. Cursor progress survives partial sweep
-timeouts; bounded record attempts prevent a malformed or stalled record from
-starving later cleanup. Failed attempts are revisited on the next scan.
-Discovery consumers must not treat these
-records as application health or external ingress readiness.
+Supervisors send complete installed-route snapshots on their authenticated sandbox
+session when the attachment/configuration changes and after reconnecting. They
+retry an unacknowledged report; acknowledged installations need no periodic
+renewal. The gateway checks declarations, configuration-instance and runtime
+identity, current session ownership, and the trusted driver-resolved app endpoint
+under the sandbox mutation guard before acknowledging durable acceptance.
+
+The private `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension
+resolves application endpoints separately from ordinary `GetSandbox` observation.
+Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint prevents a new
+installation. In-process factories register the extension with
+`ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
+it on their existing endpoint. Supervisors cannot supply backend addresses.
+
+Records use the generic `service-installation:` key without changing sandbox
+protobufs. Their lifetime follows the sandbox attachment and ownership generation,
+not a serving deadline. A lost control session or stale heartbeat does not revoke
+an acknowledged attachment. Explicit stop/deletion, an ownership transition or a
+replacement runtime does. Shared publication requires a matching desired
+assignment, ownership epoch, and acknowledged ready report. New admission still
+requires live member authority. Conditional, bounded cleanup removes obsolete
+records without deleting a newer installation.
+
+Cleanup retains installation evidence during reversible stop, suspend, and delete
+transitions. Those routes remain unpublished until rollback restores the attachment;
+a completed transition makes the evidence eligible for collection.
+
+These records establish neither application health nor external ingress readiness.
 
 ## Workspace service discovery
 
@@ -442,37 +451,41 @@ user access. Omitted selectors and sandbox principals are rejected. Dedicated
 reader grants and cross-workspace scopes are described below.
 
 Each successful response replaces the complete view. Consumers preserve the
-returned hostname as TLS SNI and HTTP authority when dialing the supervisor
-endpoint, remove absent routes, and expire cached entries at `expires_at` even
-when discovery is unavailable. An error is not an empty replacement. The opaque
-snapshot revision includes lease renewals; `installation_version` remains stable
-across those renewals and changes when installation identity changes. These
-records establish neither application health nor ingress readiness.
+returned hostname as TLS SNI and HTTP authority, and remove absent routes.
+`expires_at` is a consumer refresh hint, not serving permission. Consumers choose
+how long to retain a cached view during discovery errors; an error is not an
+empty replacement. Snapshot revisions include freshness hints. Installation
+versions change on attachment/backend/declaration replacement and remain stable
+across control-session reconnects and unrelated configuration edits.
 
-Collection shares the provider catalog, global settings and bounded service
-declarations within one scan, and checks their versions before publication.
-Large or unsuitable declaration batches retain the per-sandbox lookup. Sandbox
-policy, provider records, settings and live ownership remain individually checked.
-Before publication, discovery reads the latest accepted receipts: unchanged
-serving identities can use renewed deadlines after configuration revalidation;
-replacement or withdrawn installations are omitted. Lease renewals do not
-invalidate the whole view, and reads never manufacture or extend a lease.
-This is not a cross-resource transaction. Reads are bounded
-to 1,000 records, 4,096 routes, 4 MiB, and ten seconds. A per-workspace cache shares
-one collection for a one-second refresh interval, retains at most 16 workspaces,
-and never returns expired routes. At most four collections and 16 unary snapshot
-requests run concurrently per gateway. Collections wait for a free slot within
-the ten-second timeout. Unary admission permits four requests per
-principal and eight per workspace. Overflow returns `RESOURCE_EXHAUSTED`; storage
-failure, configuration changes during collection or timeout return `UNAVAILABLE`;
-malformed records return `INTERNAL`.
+A per-workspace materialized index compares batched durable version headers and
+fetches changed declaration/attachment records across replicas. Publication joins
+the installed allowlist with current declarations and authoritative attachment
+identity. Editing or deleting one service does not withdraw unrelated services.
+Each workspace caches only the global owners, assignments, and reports referenced
+by its installations; empty workspaces do not hydrate fleet-wide authority state.
+This path does not rebuild policy, provider or settings configuration. Authority
+records omit duplicate workload configuration. Storage/synchronization errors
+remain errors rather than empty replacements.
+
+The index retains at most 16 workspaces and allows four concurrent refreshes.
+Unused workers stop polling after five seconds and restart on demand. Initial
+hydration survives an individual caller's timeout, avoiding repeated cold scans.
+Requests wait at most ten seconds for a fresh frame and return `UNAVAILABLE`
+until one is ready; a frame older than one refresh interval is not served.
+Installation payloads per workspace and combined snapshots remain bounded to
+4 MiB each, without a fixed installation or route count ceiling.
+At most 16 unary requests run concurrently, with four per principal and eight
+per explicitly selected workspace. Overflow returns `RESOURCE_EXHAUSTED`;
+storage failure, concurrent configuration invalidation, or index readiness
+failure returns `UNAVAILABLE`; malformed installation records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
 Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
 16-watch per-workspace limits apply only to explicit single-workspace requests;
 finite and all-workspace consumers use caller/global limits independently.
-Cache reuse adds at most one refresh interval to collection freshness; consumers
-must independently honor the advertised lease expiry.
+Cache reuse adds one refresh interval to synchronization latency. Consumer refresh
+hints do not expire supervisor routes.
 Reconnect and relist on stream termination; revisions are opaque
 equality tokens, not resumable cursors or an ordering across gateway replicas.
 
@@ -553,11 +566,11 @@ admission budgets remain independent.
 All-workspaces collection includes future active workspaces and omits terminating
 ones, without a fixed workspace-count ceiling. Active workspace metadata is
 bounded to 4 MiB within the collection deadline. Selected-workspace collection
-does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+does not scan unrelated workspaces. Combined snapshots retain the 4-MiB output bound
 and ten-second deadline covering setup, collection, and final reauthorization.
 Caller/global capacity is reserved before workspace lookups. Watches retain
 caller capacity, with tenant-local permits only for single-workspace requests.
-Each refresh has the same ten-second deadline. Each workspace scan retains its existing
-1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
+Each refresh has the same ten-second deadline. Each workspace scan retains its
+4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.

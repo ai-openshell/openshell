@@ -666,6 +666,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com".into()),
+            ..Default::default()
         };
         seed_sandbox(&state, "limited").await;
         state
@@ -794,6 +795,7 @@ mod tests {
                     port: 9443,
                     base_url: application_enabled
                         .then(|| "https://services.example.com:10443".into()),
+                    ..Default::default()
                 };
                 seed_sandbox(&state, "demo").await;
                 for name in ["", "web"] {
@@ -875,6 +877,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
         };
 
         let response = handle_expose_service(&state, authed_request(request.clone()))
@@ -926,6 +929,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
         };
         let response = service_endpoint_response(
             &state,
@@ -968,6 +972,7 @@ mod tests {
             base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
+            ..Default::default()
         };
         seed_sandbox(&state, "first").await;
         seed_sandbox(&state, "second").await;
