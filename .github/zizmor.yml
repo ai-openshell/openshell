@@ -12,3 +12,4 @@ rules:
       - release-canary.yml:3
       - required-ci-gates.yml:7
       - review-readiness.yml:6
+      - workflow-policy.yml:3

@@ -19,6 +19,7 @@ depends = [
   "test:packaging-assets",
   "test:qualification-summary",
   "test:codex-security-release-range",
+  "test:github-actions-policy",
   "test:codex-security-diagnostics",
   "test:docs-website",
   "test:docs-nav",
@@ -28,6 +29,11 @@ depends = [
   "test:stale-closure",
   "test:labeling-agent",
 ]
+
+["test:github-actions-policy"]
+description = "Test GitHub Actions policy compatibility checks"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/github_actions_policy_test.py"
+hide = true
 
 ["test:gator"]
 description = "Test the Gator guarded tools and shared sandbox runtime"
