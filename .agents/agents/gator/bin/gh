@@ -346,6 +346,40 @@ guard_gator_approval_checks() {
     fi
 }
 
+guard_gator_selected_suites() {
+    local repo="$1" commit="$2" pull="$3"
+    local selected pages
+    selected="$(jq -ce '
+        [.labels[]?.name] as $labels |
+        [
+            (if any($labels[]; . == "test:e2e" or . == "test:e2e:continuity")
+             then "Core E2E result" else empty end),
+            (if $labels | index("test:e2e-kubernetes")
+             then "Kubernetes HA E2E result", "Kubernetes Credential Drivers E2E result" else empty end),
+            (if $labels | index("test:e2e:continuity")
+             then "continuity-integration / E2E suites result" else empty end),
+            (if $labels | index("test:windows")
+             then "PR lint and test (x64)", "PR lint and test (arm64)" else empty end)
+        ]
+    ' <<< "$pull")" || return 21
+    [[ "$selected" != "[]" ]] || return 0
+
+    # Suite result jobs enforce their applicable upstream jobs. Unlike the
+    # synthetic E2E status, a skipped result is not evidence of test execution.
+    pages="$("$REAL_GH" api "repos/$repo/commits/$commit/check-runs?per_page=100" --paginate --slurp)" || return 21
+    if ! jq -e --arg head "$commit" --argjson selected "$selected" '
+        [ .[].check_runs[] |
+          select(.app.id == 15368 and .head_sha == $head) ]
+        | group_by(.name) | map(max_by(.id)) as $checks
+        | all($selected[]; . as $name |
+            any($checks[]; .name == $name and
+                .status == "completed" and .conclusion == "success"))
+    ' <<< "$pages" >/dev/null; then
+        echo "openshell-agent: Gator approval requires successful current-head results for every selected test suite" >&2
+        return 23
+    fi
+}
+
 guard_gator_approval() {
     local repo="$1" number="$2" body="$3" commit="$4"
     local pull default_branch base_ref author maintainers maintainer_logins
@@ -377,11 +411,15 @@ guard_gator_approval() {
         return 23
     fi
     guard_gator_approval_checks "$repo" "$number" "$base_ref" || return $?
+    guard_gator_selected_suites "$repo" "$commit" "$pull" || return $?
     guard_gator_approval_review "$repo" "$number" "$commit" "$maintainer_logins" || return $?
 
+    local test_labels
+    test_labels="$(jq -c '[.labels[]?.name | select(startswith("test:"))] | sort' <<< "$pull")" || return 21
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
-    if ! jq -e --arg commit "$commit" --arg base "$base_ref" '
-        .state == "open" and .draft == false and .head.sha == $commit and .base.ref == $base
+    if ! jq -e --arg commit "$commit" --arg base "$base_ref" --argjson labels "$test_labels" '
+        .state == "open" and .draft == false and .head.sha == $commit and .base.ref == $base and
+        ([.labels[]?.name | select(startswith("test:"))] | sort) == $labels
     ' <<< "$pull" >/dev/null; then
         echo "openshell-agent: the PR changed during Gator approval checks" >&2
         return 23

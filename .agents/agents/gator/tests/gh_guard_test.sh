@@ -373,9 +373,35 @@ review_fixture() {
 }
 case "$*" in
     'api repos/ai-openshell/openshell/pulls/77')
+        labels="${APPROVAL_LABELS:-[]}"
+        if [[ "${APPROVAL_LABEL_RACE:-false}" == true ]] &&
+            [[ "$(grep -Fxc 'api repos/ai-openshell/openshell/pulls/77' "$APPROVAL_LOG")" -gt 1 ]]; then
+            labels='["test:e2e-kubernetes"]'
+        fi
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
-            --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" \
-            '{state:"open",draft:$draft,user:{login:$author},head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
+            --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" --argjson labels "$labels" \
+            '{state:"open",draft:$draft,user:{login:$author},labels:($labels | map({name:.})),head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
+    *'/commits/'*'/check-runs?per_page=100 --paginate --slurp')
+        [[ "${APPROVAL_SUITE_LOOKUP_FAIL:-false}" != true ]] || exit 1
+        jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" \
+            --arg conclusion "${APPROVAL_SUITE_CONCLUSION:-success}" \
+            --arg status "${APPROVAL_SUITE_STATUS:-completed}" \
+            --arg omit "${APPROVAL_SUITE_OMIT:-}" \
+            --argjson app "${APPROVAL_SUITE_APP:-15368}" \
+            --argjson duplicate "${APPROVAL_SUITE_NEW_FAILURE:-false}" '
+            [
+                "Core E2E result",
+                "Kubernetes HA E2E result",
+                "Kubernetes Credential Drivers E2E result",
+                "continuity-integration / E2E suites result",
+                "PR lint and test (x64)",
+                "PR lint and test (arm64)"
+            ] | map(select(. != $omit) | {
+                id:1,name:.,head_sha:$head,app:{id:$app},status:$status,conclusion:$conclusion
+            }) |
+            if $duplicate then . + [.[0] + {id:2,conclusion:"failure"}] else . end |
+            # Split results across pages to exercise pagination.
+            [{check_runs:.[0:2]}, {check_runs:.[2:]}]' ;;
     *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
     'api repos/ai-openshell/openshell/rules/branches/main')
@@ -427,6 +453,47 @@ approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+(
+    export APPROVAL_NEXT_STATE=gator:blocked
+    export APPROVAL_BLOCKED_REASON=test_dispatch_required
+    export APPROVAL_LABELS='["test:e2e","test:e2e-kubernetes","test:e2e:continuity","test:windows"]'
+    approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
+    for condition in \
+        APPROVAL_SUITE_CONCLUSION=skipped \
+        APPROVAL_SUITE_CONCLUSION=failure \
+        APPROVAL_SUITE_CONCLUSION=cancelled \
+        APPROVAL_SUITE_STATUS=queued \
+        APPROVAL_SUITE_STATUS=in_progress \
+        APPROVAL_SUITE_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+        APPROVAL_SUITE_APP=42 \
+        APPROVAL_SUITE_LOOKUP_FAIL=true \
+        APPROVAL_SUITE_NEW_FAILURE=true \
+        'APPROVAL_SUITE_OMIT=Core E2E result' \
+        'APPROVAL_SUITE_OMIT=Kubernetes HA E2E result' \
+        'APPROVAL_SUITE_OMIT=Kubernetes Credential Drivers E2E result' \
+        'APPROVAL_SUITE_OMIT=continuity-integration / E2E suites result' \
+        'APPROVAL_SUITE_OMIT=PR lint and test (x64)' \
+        'APPROVAL_SUITE_OMIT=PR lint and test (arm64)'; do
+        if (export "$condition"; approve app maint-one "$head77"); then
+            echo "FAIL: selected suites approved with $condition" >&2
+            exit 1
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+    # Only selected results are required; unrelated suites may be skipped.
+    for labels in '["test:e2e"]' '["test:e2e-kubernetes"]' '["test:e2e:continuity"]' '["test:windows"]'; do
+        APPROVAL_LABELS="$labels" approve app maint-one "$head77"
+    done
+    APPROVAL_LABELS='["test:windows"]' APPROVAL_SUITE_OMIT='Kubernetes HA E2E result' \
+        approve app maint-one "$head77"
+    APPROVAL_LABELS='[]' APPROVAL_SUITE_CONCLUSION=skipped APPROVAL_CI_BUCKET=skipping \
+        approve app maint-one "$head77"
+    if APPROVAL_LABELS='[]' APPROVAL_LABEL_RACE=true approve app maint-one "$head77"; then
+        echo 'FAIL: approved after selected test labels changed' >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+)
 (
     export APPROVAL_NEXT_STATE=gator:blocked
     export APPROVAL_BLOCKED_REASON='`test_dispatch_required`'

@@ -1123,7 +1123,8 @@ confirm the PR is open and ready, has a current-head code-review disposition,
 has no unresolved feedback or requested changes, and has passed the checks
 in Step 10. The `gh` wrapper reads the base branch rules, verifies a clean
 App-authored disposition for the exact head and resolved feedback, and checks
-required CI. On an unchanged head, Gator can reuse the original review if
+required CI and successful GitHub Actions suite results selected by the PR's
+test labels on the reviewed head. On an unchanged head, Gator can reuse the original review if
 every listed blocker and carried finding has a matching thread resolved by a
 maintainer listed in `MAINTAINERS.md`. If any clearance is unverifiable, App
 approval remains blocked.
