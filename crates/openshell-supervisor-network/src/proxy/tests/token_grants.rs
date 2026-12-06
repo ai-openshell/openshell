@@ -63,13 +63,14 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
         assert!(
             crate::l7::relay::evaluate_l7_request(&engine, &ctx, &info)
                 .unwrap()
-                .0
+                .allowed
         );
         let raw = format!(
             "{method} http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nContent-Length: 0\r\n\r\n"
         ).into_bytes();
         let prepared = inject_token_grant_for_forward_request(
             method,
+            "/v1/projects",
             "/v1/projects",
             raw,
             &mut ctx,
@@ -121,6 +122,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nContent-Length: 0\r\n\r\n".to_vec();
     let prepared = inject_token_grant_for_forward_request(
         "POST",
+        "/v1/projects",
         "/v1/projects",
         raw,
         &mut ctx,
