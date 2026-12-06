@@ -22,6 +22,11 @@ cat > "$tmp/bin/gh" <<'STUB'
 [[ "$*" == 'auth token' ]] || exit 90
 printf 'fixture-token'
 STUB
+cat > "$tmp/bin/ruby" <<'STUB'
+#!/usr/bin/env bash
+echo 'Ruby must not be called by the launcher' >&2
+exit 95
+STUB
 chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH" TEST_CALLS="$tmp/calls" TEST_LAUNCH="$tmp/launch"
 image="quay.io/example/labeler@sha256:$(printf 'a%.0s' {1..64})"

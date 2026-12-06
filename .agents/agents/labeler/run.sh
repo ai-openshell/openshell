@@ -21,5 +21,5 @@ done
     echo 'Set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN' >&2; exit 2;
 }
 export OPENSHELL_WORKSPACE="${OPENSHELL_WORKSPACE:-factory}"
-task="$(ruby -rjson -e 'puts JSON.generate(ARGV)' -- "$item" "$@")"
+task="$(uv run --no-project python -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$item" "$@")"
 exec bash "$ROOT_DIR/scripts/agents/run.sh" --agent "$AGENT_DIR" "${launcher[@]}" "$task"

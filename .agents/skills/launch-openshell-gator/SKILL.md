@@ -54,7 +54,8 @@ Use the repository root as the working directory for all commands. A dirty workt
 command -v openshell
 command -v gh
 command -v jq
-command -v ruby
+command -v yq
+command -v uv
 ```
 
 The local `openshell` wrapper may recompile the CLI. If that fails, fix the local build or ask the operator before changing unrelated source.

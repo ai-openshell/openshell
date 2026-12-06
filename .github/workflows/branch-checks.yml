@@ -640,12 +640,7 @@ jobs:
         run: "mise run test:review-readiness ::: test:stale-closure"
 
       - name: Test labeling agent
-        run: |
-          if ! command -v ruby >/dev/null 2>&1; then
-            apt-get update
-            apt-get install -y --no-install-recommends ruby
-          fi
-          mise run test:labeling-agent
+        run: mise run test:labeling-agent
 
   python-sdk-freeze:
     # The Python SDK moved to ai-openshell/sdk-python (#5287). PRs must not add

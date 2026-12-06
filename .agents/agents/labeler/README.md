@@ -7,7 +7,7 @@ It never provisions labels or posts comments.
 
 ## Run
 
-Use authenticated `gh`, Ruby and OpenShell on the host. Set either
+Use authenticated `gh`, `yq` v4, `uv` and OpenShell on the host. Set either
 `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`).
 The launcher imports the profiles in `providers/` and creates the credential
 providers in the selected workspace. Credentials stay out of arguments and images.
