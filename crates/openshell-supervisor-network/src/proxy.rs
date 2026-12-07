@@ -2207,12 +2207,20 @@ fn transport_rejection(
 }
 
 fn emit_transport_denial(decision: &EgressDecision, workload: SocketAddr, detail: &str) {
+    egress_emit!(build_transport_denial_event(decision, workload, detail));
+}
+
+fn build_transport_denial_event(
+    decision: &EgressDecision,
+    workload: SocketAddr,
+    detail: &str,
+) -> openshell_ocsf::OcsfEvent {
     let policy_name = match &decision.action {
         NetworkAction::Allow { matched_policy } => matched_policy.as_deref().unwrap_or("-"),
         NetworkAction::Deny { .. } => "-",
     };
     let destination = &decision.intent.destination;
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
@@ -2221,14 +2229,13 @@ fn emit_transport_denial(decision: &EgressDecision, workload: SocketAddr, detail
         .dst_endpoint(Endpoint::from_domain(&destination.host, destination.port))
         .src_endpoint_addr(workload.ip(), workload.port())
         .actor_process(decision.actor_process())
-        .firewall_rule(policy_name, "transport")
+        .firewall_rule_value(decision.provenance().rule(policy_name))
         .message(format!(
             "Transport denied for {}:{}",
             destination.host, destination.port
         ))
         .status_detail(detail)
-        .build();
-    egress_emit!(event);
+        .build()
 }
 
 fn emit_connect_activity_if_l4_only(

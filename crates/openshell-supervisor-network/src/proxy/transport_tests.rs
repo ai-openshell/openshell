@@ -508,12 +508,21 @@ network_policies:
             cmdline_paths: Vec::new(),
             process: None,
         };
-        let rejected = reject_inspected_transparent_tcp(
-            &decision,
-            SocketAddr::from(([127, 0, 0, 1], 40_000)),
-            &None,
-        )
-        .expect("transport check");
+        let workload = SocketAddr::from(([127, 0, 0, 1], 40_000));
+        let rejected =
+            reject_inspected_transparent_tcp(&decision, workload, &None).expect("transport check");
+        if rejected {
+            let event = build_transport_denial_event(&decision, workload, "transport denied");
+            let json = serde_json::to_value(event).unwrap();
+            assert_eq!(
+                json["firewall_rule"],
+                serde_json::json!({
+                    "name": "api",
+                    "type": "opa",
+                    "version": authorization.generation.to_string(),
+                })
+            );
+        }
         assert_eq!(
             rejected, expected_rejected,
             "transparent TCP rejection mismatch for port {port} ({endpoint_yaml:?})"
