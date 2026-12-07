@@ -40,7 +40,8 @@ type GrpcStack = BoxCloneSyncService<
 const MCP_PATH: &str = "/mcp";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 /// Largest request body read, checked only after the caller is authenticated.
-const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// A tool call runs a gateway RPC, so it gets the gRPC message limit.
+const MAX_REQUEST_BYTES: usize = crate::multiplex::MAX_GRPC_DECODE_SIZE;
 
 /// Methods a sandbox caller may reach, and only with [`McpOrigin`].
 const SANDBOX_TOOL_METHODS: [&str; 6] = [
@@ -199,7 +200,7 @@ async fn handle(
     let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
-            "request body is larger than the 2 MiB /mcp accepts",
+            "request body is larger than the 1 MiB /mcp accepts",
         )
             .into_response();
     };

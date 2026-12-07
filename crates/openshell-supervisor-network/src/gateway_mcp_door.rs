@@ -21,8 +21,8 @@ use tower::ServiceExt;
 
 pub const DOOR_HOST: &str = "openshell.local";
 const DOOR_PATH: &str = "/mcp";
-/// Largest request body the door forwards.
-const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// Largest request body the door forwards: the gateway's own limit for `/mcp`.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest gateway reply the door holds in memory.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Covers the gateway's 45 second tool limit with margin.
@@ -121,7 +121,7 @@ where
             client,
             method,
             413,
-            "request body is larger than the 2 MiB openshell.local/mcp accepts",
+            "request body is larger than the 1 MiB openshell.local/mcp accepts",
         )
         .await;
     }

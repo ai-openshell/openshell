@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest message the bridge forwards: the gateway's own limit for `/mcp`.
-const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// What the gateway answered to one forwarded message.
 pub struct Sent {
@@ -56,7 +56,7 @@ where
                         rpc_error(
                             id,
                             -32600,
-                            "message is larger than the 2 MiB the gateway accepts",
+                            "message is larger than the 1 MiB the gateway accepts",
                         )
                     })
                 },

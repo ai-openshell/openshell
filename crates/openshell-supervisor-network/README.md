@@ -89,7 +89,7 @@ accepts a POST to `/mcp` on port 80 with a JSON body and a `Content-Length`,
 forwards the body to the gateway's `/mcp` over one reused gateway connection
 with the sandbox's own credential, and always sends `application/json`. Only
 `Accept` and `MCP-Protocol-Version` are copied from the workload. A sandbox
-has eight request slots; the request body is limited to 2 MiB and the reply
+has eight request slots; the request body is limited to 1 MiB and the reply
 to 4 MiB. Each request emits one HTTP Activity event.
 
 ## Static credential placement
