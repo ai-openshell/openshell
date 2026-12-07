@@ -64,6 +64,27 @@ fn cap_at(timeout: Duration, deadline: Option<Instant>) -> Duration {
     }
 }
 
+/// Extra time a client call gets beyond its capped timeout, so an SDK wait that
+/// honours the timeout reports its own error first.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Run `call`, giving up after `timeout` (capped to the test's time left)
+/// plus a short grace. This bounds a call that never answers, which the
+/// SDK's own timeouts, checked between requests, can't.
+pub(crate) async fn within<T>(
+    timeout: Duration,
+    what: impl std::fmt::Display,
+    call: impl Future<Output = crate::error::Result<T>>,
+) -> crate::error::Result<T> {
+    let limit = cap(timeout) + GRACE;
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::error::Error::msg(format!(
+            "{what}: timed out after {limit:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +110,19 @@ mod tests {
         assert_eq!(
             cap_at(Duration::from_secs(10), Some(deadline)),
             Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_never_answers_times_out_with_its_name() {
+        let error = within(Duration::from_millis(10), "wait for x", async {
+            std::future::pending::<crate::error::Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("wait for x: timed out"),
+            "{error}"
         );
     }
 
