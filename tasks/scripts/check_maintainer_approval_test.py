@@ -262,9 +262,9 @@ def test_app_approval_requires_complete_commit_history(tmp_path, pages) -> None:
 def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> None:
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load(
-        (root / ".github/workflows/maintainer-approval.yml").read_text()
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
     )
-    step = workflow["jobs"]["maintainer-approval"]["steps"][-1]
+    step = workflow["jobs"]["publish"]["steps"][-2]
     (tmp_path / "MAINTAINERS.md").write_text(TABLE)
     (tmp_path / "reviews-api.json").write_text(json.dumps([[gator_review()]]))
     (tmp_path / "commit-pages-api.json").write_text(
@@ -304,3 +304,149 @@ def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> Non
     else:
         assert result.returncode != 0
         assert "PR head changed" in result.stdout
+
+
+def test_approval_gate_uses_a_refreshable_status() -> None:
+    root = Path(__file__).resolve().parents[2]
+    trigger = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval.yml").read_text()
+    )
+    names = [job.get("name") for job in trigger["jobs"].values()]
+    assert "OpenShell / Maintainer Approval" not in names
+    publisher = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    assert publisher["permissions"]["statuses"] == "write"
+    assert (
+        "OpenShell / Maintainer Approval"
+        in publisher["jobs"]["publish"]["steps"][-1]["run"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("reviews", "pages", "expected"),
+    [
+        ([], [], "failure"),
+        ([review("elezar", "APPROVED") | {"commit_id": HEAD_SHA}], [], "success"),
+        ([review("elezar", "APPROVED") | {"commit_id": "b" * 40}], [], "failure"),
+        ([gator_review()], [commit_page(signed_commit())], "success"),
+    ],
+)
+def test_status_updates_after_approval(tmp_path, reviews, pages, expected) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    decision, publish = workflow["jobs"]["publish"]["steps"][-2:]
+    (tmp_path / "MAINTAINERS.md").write_text(TABLE)
+    (tmp_path / "reviews-api.json").write_text(json.dumps([reviews]))
+    (tmp_path / "commit-pages-api.json").write_text(json.dumps(pages))
+    (tmp_path / "pr.json").write_text(
+        json.dumps({"user": {"login": "pimlock"}, "head": {"sha": HEAD_SHA}})
+    )
+    (tmp_path / "tasks").symlink_to(root / "tasks", target_is_directory=True)
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "api --paginate --slurp repos/ai-openshell/openshell/pulls/42/reviews") cat reviews-api.json ;;\n'
+        '  "api repos/ai-openshell/openshell/pulls/42") cat pr.json ;;\n'
+        '  "api graphql --paginate --slurp "*) cat commit-pages-api.json ;;\n'
+        '  "api --method POST repos/ai-openshell/openshell/statuses/"*) printf "%s\\n" "$*" > status.txt ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "PR_NUMBER": "42",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "RUN_URL": "https://example.test/run",
+    }
+    result = subprocess.run(["bash", "-c", decision["run"]], cwd=tmp_path, env=env)
+    env["DECISION"] = "success" if result.returncode == 0 else "failure"
+    subprocess.run(["bash", "-c", publish["run"]], cwd=tmp_path, env=env, check=True)
+    status = (tmp_path / "status.txt").read_text()
+    assert f"state={expected}" in status
+    assert "context=OpenShell / Maintainer Approval" in status
+
+
+@pytest.mark.parametrize("head", [HEAD_SHA, "b" * 40])
+def test_resolve_fork_review_without_pr_payload(tmp_path, head) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    step = workflow["jobs"]["publish"]["steps"][1]
+    (tmp_path / "pulls.json").write_text(json.dumps([[{"number": 42, "head": {"sha": head}}]]))
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\ncat pulls.json\n")
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "TRIGGER_EVENT": "workflow_run",
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    assert ("pr_number=42" in output.read_text()) is (head == HEAD_SHA)
+
+
+def test_merge_group_publishes_passing_status(tmp_path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    step = workflow["jobs"]["publish"]["steps"][1]
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > status.txt\n')
+    gh.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "TRIGGER_EVENT": "merge_group",
+        "RUN_URL": "https://example.test/run",
+    }
+    subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    status = (tmp_path / "status.txt").read_text()
+    assert f"statuses/{HEAD_SHA}" in status
+    assert "state=success" in status
+    assert "context=OpenShell / Maintainer Approval" in status
+
+
+def test_schedule_recovers_review_without_workflow_notification(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    step = workflow["jobs"]["targets"]["steps"][0]
+    pr = {
+        "headRefOid": HEAD_SHA,
+        "updatedAt": "2026-12-07T16:12:50Z",
+        "reviews": {"nodes": [{"commit": {"oid": HEAD_SHA}}]},
+        "commits": {"nodes": [{"commit": {"oid": HEAD_SHA, "status": None}}]},
+    }
+    output = tmp_path / "output"
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "EVENT_NAME": "schedule",
+        "GITHUB_REPOSITORY": "ai-openshell/openshell",
+        "GITHUB_OUTPUT": str(output),
+    }
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\ncat pages.json\n")
+    gh.chmod(0o755)
+    for published, expected in [(None, [HEAD_SHA]), ("2026-12-07T16:13:00Z", [])]:
+        pr["commits"]["nodes"][0]["commit"]["status"] = {
+            "context": {"createdAt": published}
+        }
+        pages = [{"data": {"repository": {"pullRequests": {"nodes": [pr]}}}}]
+        (tmp_path / "pages.json").write_text(json.dumps(pages))
+        output.write_text("")
+        subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+        assert json.loads(output.read_text().removeprefix("heads=")) == expected
