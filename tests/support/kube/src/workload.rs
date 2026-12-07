@@ -156,6 +156,40 @@ impl Cluster {
             .await
     }
 
+    /// Each live gateway Pod's Prometheus metrics, read through the API
+    /// server's Pod proxy from its `metrics` container port.
+    pub async fn gateway_metrics(&self) -> Result<BTreeMap<String, String>> {
+        let mut metrics = BTreeMap::new();
+        for pod in self.gateway_pods().await? {
+            let name = pod.metadata.name.clone().unwrap_or_default();
+            let port = pod
+                .spec
+                .iter()
+                .flat_map(|spec| &spec.containers)
+                .filter(|container| container.name == GATEWAY_CONTAINER)
+                .flat_map(|container| container.ports.iter().flatten())
+                .find(|port| port.name.as_deref() == Some("metrics"))
+                .map(|port| port.container_port)
+                .ok_or_else(|| Error::msg(format!("gateway Pod {name} has no metrics port")))?;
+            let path = format!(
+                "/api/v1/namespaces/{}/pods/{name}:{port}/proxy/metrics",
+                self.namespace()
+            );
+            let request = http::Request::get(&path)
+                .body(Vec::new())
+                .map_err(|error| Error::msg(format!("build GET {path}: {error}")))?;
+            let text = with_deadline(&format!("GET {path}"), LOGS_TIMEOUT, async {
+                self.client()
+                    .request_text(request)
+                    .await
+                    .kube_context(format!("GET {path}"))
+            })
+            .await?;
+            metrics.insert(name, text);
+        }
+        Ok(metrics)
+    }
+
     /// Restart the gateway the way `kubectl rollout restart` does, by
     /// changing its Pod template, and wait for the rollout.
     pub async fn restart_gateway(&self) -> Result {

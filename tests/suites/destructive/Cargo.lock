@@ -1935,6 +1935,7 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
+ "http",
  "k8s-openapi",
  "kube",
  "openshell-crypto",

@@ -163,15 +163,48 @@ fn first_container_status(
         .and_then(|statuses| statuses.first())
 }
 
-/// Restart the gateway, wait until the CLI reaches it again, and give the
-/// supervisors' assignment streams and the five-second pool pass time to
-/// reconnect before a one-shot create, which otherwise may fall back to a
-/// cold start.
+/// The ready spares a gateway's last pool pass counted, from its metrics.
+fn ready_spares(metrics: &str) -> f64 {
+    metrics
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_warm_pool_spares{") && line.contains("state=\"ready\"")
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+/// Restart the gateway and wait until the CLI reaches it again.
 async fn restart_gateway(cx: &Context, cluster: &Cluster) -> Result {
     cluster.restart_gateway().await?;
-    wait_until_serving(cx).await?;
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    Ok(())
+    wait_until_serving(cx).await
+}
+
+/// Wait until every gateway replica's pool pass counts a ready spare: its
+/// supervisor has reconnected, so a one-shot create claims it instead of
+/// falling back to a cold start.
+async fn wait_until_claimable(cluster: &Cluster) -> Result {
+    poll_until(
+        "every gateway replica to count a ready spare",
+        Duration::from_mins(2),
+        Duration::from_secs(1),
+        async || {
+            let ready = cluster
+                .gateway_metrics()
+                .await?
+                .into_iter()
+                .map(|(pod, metrics)| (pod, ready_spares(&metrics)))
+                .collect::<Vec<_>>();
+            Ok(
+                if !ready.is_empty() && ready.iter().all(|(_, count)| *count >= 1.0) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending(format!("ready spares per gateway Pod: {ready:?}"))
+                },
+            )
+        },
+    )
+    .await
 }
 
 /// A warm spare survives a gateway restart and is claimed in place, the pool
@@ -336,6 +369,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         annotation(&recovered, "openshell.ai/warm-runtime-retiring").is_none(),
         "healthy spare retired after gateway restart: {recovered:?}"
     );
+    wait_until_claimable(&cluster).await?;
 
     let sandbox: Sandbox = cx
         .cli_sandbox("claim")
