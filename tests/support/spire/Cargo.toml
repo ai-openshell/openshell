@@ -15,8 +15,9 @@ base64 = "0.22"
 host-server-support = { path = "../host-server" }
 kube-support = { path = "../kube" }
 openshell-testkit = { path = "../../testkit/testkit" }
+sandbox-clients-support = { path = "../sandbox-clients" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shared-supervisor-support = { path = "../shared-supervisor" }
-tokio = { version = "1.43", features = ["time"] }
+toml = "0.8"
 url = "2"
