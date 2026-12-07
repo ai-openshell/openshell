@@ -1,0 +1,2 @@
+Method,Name,Error,Occurrences
+GET,sse,CatchResponseError('Incomplete response.'),35

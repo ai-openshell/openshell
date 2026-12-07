@@ -20,7 +20,18 @@ tests/testkit/         # Support library for SDK-driven E2E suites
 tests/suites/          # E2E suites, grouped by test family
 tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
 tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
+tests/performance/     # Opt-in deployment performance campaigns and retained evidence
 ```
+
+## Service-exposure performance
+
+The [service-exposure suite](tests/performance/service-exposure/README.md) runs
+distributed Locust workers in Kubernetes against shared-supervisor services.
+It includes provisioning, verified-TLS protocol checks, route publication
+observations, workload mixes, fleet/resource monitoring, and result analysis.
+Run `mise run perf:exposure:check` for its local loopback validation. Cluster
+campaigns require an explicitly selected deployment and sized infrastructure;
+they are separate from the default unit and E2E commands above.
 
 ## E2E suite quickstart
 

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+["perf:exposure:images"]
+description = "Build and push service-exposure workload and Locust images"
+run = "bash tests/performance/service-exposure/build-images.sh"
+
+["perf:exposure:check"]
+description = "Validate the service-exposure harness without contacting a cluster"
+run = "uv run --no-project --with locust==2.43.3 --with websocket-client==1.9.0 --with aiohttp==3.13.3 --with pyyaml==6.0.3 python tests/performance/service-exposure/selftest.py"

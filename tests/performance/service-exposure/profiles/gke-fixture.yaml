@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+ingressNodeSelector: {cloud.google.com/gke-nodepool: perf-ingress}
+sandboxNodeSelector: {cloud.google.com/gke-nodepool: perf-sandboxes}
+sandboxTolerations:
+  - {key: workload, operator: Equal, value: perf-sandboxes, effect: NoSchedule}
+database:
+  nodeSelector: {cloud.google.com/gke-nodepool: perf-control}

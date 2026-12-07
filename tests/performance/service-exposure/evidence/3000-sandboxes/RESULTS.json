@@ -1,0 +1,453 @@
+{
+  "at": 1796355606.1975832,
+  "run": "proxy-mixed-3000x10-20261204-021913",
+  "operations_including_ramp": 21838431,
+  "failures_including_ramp": 4314,
+  "error_percentage": 0.01975416640508652,
+  "errors": [
+    {
+      "Method": "GET",
+      "Name": "sse",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "406"
+    },
+    {
+      "Method": "GET",
+      "Name": "slow_reader",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "39"
+    },
+    {
+      "Method": "GET",
+      "Name": "artifact64k",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "577"
+    },
+    {
+      "Method": "GET",
+      "Name": "api",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "2036"
+    },
+    {
+      "Method": "GET",
+      "Name": "cancel_sse",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "39"
+    },
+    {
+      "Method": "GET",
+      "Name": "artifact1m",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "165"
+    },
+    {
+      "Method": "WS",
+      "Name": "websocket",
+      "Error": "WebSocketAddressException(gaierror(-3, 'Temporary failure in name resolution'))",
+      "Occurrences": "680"
+    },
+    {
+      "Method": "WS",
+      "Name": "websocket",
+      "Error": "RuntimeError('WEBSOCKET_SESSION_INTERRUPTED')",
+      "Occurrences": "1"
+    },
+    {
+      "Method": "POST",
+      "Name": "upload",
+      "Error": "CatchResponseError(\"transport gaierror(-3, 'Temporary failure in name resolution')\")",
+      "Occurrences": "371"
+    }
+  ],
+  "all_failures_are_dns": false,
+  "non_dns_failures": 1,
+  "steady_failures": 4279,
+  "full_population_seconds": 3987,
+  "continuous_full_population": true,
+  "steady_operations_per_second": 5218.59994983697,
+  "allocation_verified": true,
+  "locust_exit_code": 1,
+  "population_valid": true,
+  "duration_valid": true,
+  "missing_workers": 0,
+  "master_cpu_warnings": 0,
+  "worker_cpu_warnings": 0,
+  "credential_renewals": 3000,
+  "routing_qualified": false,
+  "routing_changes_during_load": [],
+  "persisted_installations": 3000,
+  "persisted_routes": 6000,
+  "missing_installations": 0,
+  "unexpected_installations": 0,
+  "all_installations_have_two_routes": true,
+  "final_sandboxes": 3000,
+  "final_phases": {
+    "SANDBOX_PHASE_READY": 3000
+  },
+  "final_discovery_routes": 6000,
+  "final_routes_by_supervisor": {
+    "10.40.12.24": 500,
+    "10.40.12.23": 500,
+    "10.40.15.21": 500,
+    "10.40.15.20": 500,
+    "10.40.64.3": 500,
+    "10.40.45.5": 500,
+    "10.40.60.4": 500,
+    "10.40.48.4": 500,
+    "10.40.93.3": 500,
+    "10.40.95.5": 500,
+    "10.40.96.4": 500,
+    "10.40.94.4": 500
+  },
+  "deployments": [
+    {
+      "namespace": "openshell",
+      "name": "openshell",
+      "desired": 2,
+      "ready": 2
+    },
+    {
+      "namespace": "openshell",
+      "name": "openshell-supervisor",
+      "desired": 12,
+      "ready": 12
+    },
+    {
+      "namespace": "openshell",
+      "name": "ingress-perf-proxy",
+      "desired": 8,
+      "ready": 8
+    },
+    {
+      "namespace": "envoy-gateway-system",
+      "name": "envoy-openshell-perf-applications-eeaa2c56",
+      "desired": 12,
+      "ready": 12
+    },
+    {
+      "namespace": "ingress-perf",
+      "name": "locust-worker",
+      "desired": 0,
+      "ready": 0
+    }
+  ],
+  "application_pod_restarts_or_replacements": [
+    {
+      "namespace": "openshell",
+      "pod": "openshell-6c544bc5f-m8gqv",
+      "before": {
+        "openshell-gateway": 0
+      },
+      "after": {
+        "openshell-gateway": 6
+      }
+    },
+    {
+      "namespace": "openshell",
+      "pod": "openshell-6c544bc5f-zwvpz",
+      "before": {
+        "openshell-gateway": 1
+      },
+      "after": {
+        "openshell-gateway": 7
+      }
+    }
+  ],
+  "control_plane_pod_stability_qualified": false,
+  "remaining_worker_pods": 0,
+  "complete_final_identity_metadata": true,
+  "workload_statistics": [
+    {
+      "Type": "GET",
+      "Name": "api",
+      "Request Count": "11588634",
+      "Failure Count": "2036",
+      "Median Response Time": "220.0",
+      "Average Response Time": "259.6464619520606",
+      "Min Response Time": "24.489379000442568",
+      "Max Response Time": "25201.103360013803",
+      "Average Content Size": "4197.950518326837",
+      "Requests/s": "2700.5194862975195",
+      "Failures/s": "0.4744526122838766",
+      "50%": "220",
+      "66%": "280",
+      "75%": "330",
+      "80%": "360",
+      "90%": "480",
+      "95%": "600",
+      "98%": "730",
+      "99%": "800",
+      "99.9%": "1000",
+      "99.99%": "10000",
+      "100%": "25000"
+    },
+    {
+      "Type": "GET",
+      "Name": "artifact1m",
+      "Request Count": "1091382",
+      "Failure Count": "165",
+      "Median Response Time": "260.0",
+      "Average Response Time": "297.03375709350024",
+      "Min Response Time": "14.377175000845455",
+      "Max Response Time": "20108.112814021297",
+      "Average Content Size": "1048417.4716020605",
+      "Requests/s": "254.32664091336042",
+      "Failures/s": "0.03845023626072674",
+      "50%": "260",
+      "66%": "330",
+      "75%": "390",
+      "80%": "430",
+      "90%": "560",
+      "95%": "680",
+      "98%": "810",
+      "99%": "900",
+      "99.9%": "1200",
+      "99.99%": "10000",
+      "100%": "20000"
+    },
+    {
+      "Type": "GET",
+      "Name": "artifact64k",
+      "Request Count": "3279840",
+      "Failure Count": "577",
+      "Median Response Time": "200.0",
+      "Average Response Time": "242.92143580546684",
+      "Min Response Time": "5.569819000811549",
+      "Max Response Time": "25134.001763002743",
+      "Average Content Size": "65524.47069613152",
+      "Requests/s": "764.3068054386787",
+      "Failures/s": "0.13445931104508682",
+      "50%": "200",
+      "66%": "260",
+      "75%": "310",
+      "80%": "340",
+      "90%": "470",
+      "95%": "600",
+      "98%": "720",
+      "99%": "800",
+      "99.9%": "1000",
+      "99.99%": "10000",
+      "100%": "25000"
+    },
+    {
+      "Type": "GET",
+      "Name": "cancel_sse",
+      "Request Count": "218476",
+      "Failure Count": "39",
+      "Median Response Time": "290.0",
+      "Average Response Time": "338.75297697179076",
+      "Min Response Time": "105.8825700001762",
+      "Max Response Time": "20059.605491002003",
+      "Average Content Size": "339.9998397993372",
+      "Requests/s": "50.91184131696082",
+      "Failures/s": "0.00908823766162632",
+      "50%": "290",
+      "66%": "350",
+      "75%": "390",
+      "80%": "430",
+      "90%": "570",
+      "95%": "690",
+      "98%": "810",
+      "99%": "890",
+      "99.9%": "1100",
+      "99.99%": "10000",
+      "100%": "20000"
+    },
+    {
+      "Type": "GET",
+      "Name": "slow_reader",
+      "Request Count": "218509",
+      "Failure Count": "39",
+      "Median Response Time": "620.0",
+      "Average Response Time": "667.0013111094656",
+      "Min Response Time": "416.9033380021574",
+      "Max Response Time": "20065.878063000127",
+      "Average Content Size": "1048388.8476904841",
+      "Requests/s": "50.919531364212965",
+      "Failures/s": "0.00908823766162632",
+      "50%": "620",
+      "66%": "690",
+      "75%": "740",
+      "80%": "770",
+      "90%": "900",
+      "95%": "1000",
+      "98%": "1200",
+      "99%": "1200",
+      "99.9%": "1500",
+      "99.99%": "10000",
+      "100%": "20000"
+    },
+    {
+      "Type": "GET",
+      "Name": "sse",
+      "Request Count": "2179133",
+      "Failure Count": "406",
+      "Median Response Time": "15000.0",
+      "Average Response Time": "15517.241790264623",
+      "Min Response Time": "10019.118205000268",
+      "Max Response Time": "30885.20031600001",
+      "Average Content Size": "34589.8384495118",
+      "Requests/s": "507.80714359724993",
+      "Failures/s": "0.09461088437487912",
+      "50%": "15000",
+      "66%": "16000",
+      "75%": "16000",
+      "80%": "16000",
+      "90%": "16000",
+      "95%": "16000",
+      "98%": "16000",
+      "99%": "16000",
+      "99.9%": "16000",
+      "99.99%": "21000",
+      "100%": "31000"
+    },
+    {
+      "Type": "POST",
+      "Name": "upload",
+      "Request Count": "2185875",
+      "Failure Count": "371",
+      "Median Response Time": "200.0",
+      "Average Response Time": "243.31648802269842",
+      "Min Response Time": "5.724835999899369",
+      "Max Response Time": "20246.08685800922",
+      "Average Content Size": "184.6564853891462",
+      "Requests/s": "509.3782435540367",
+      "Failures/s": "0.08645477365290678",
+      "50%": "200",
+      "66%": "260",
+      "75%": "310",
+      "80%": "350",
+      "90%": "470",
+      "95%": "600",
+      "98%": "720",
+      "99%": "800",
+      "99.9%": "1000",
+      "99.99%": "10000",
+      "100%": "20000"
+    },
+    {
+      "Type": "WS",
+      "Name": "websocket",
+      "Request Count": "1076582",
+      "Failure Count": "681",
+      "Median Response Time": "58000.0",
+      "Average Response Time": "58611.41160827213",
+      "Min Response Time": "10.718169010942802",
+      "Max Response Time": "119480.12492900033",
+      "Average Content Size": "70251.9435491212",
+      "Requests/s": "250.87777123664068",
+      "Failures/s": "0.15869461147609035",
+      "50%": "58000",
+      "66%": "66000",
+      "75%": "71000",
+      "80%": "74000",
+      "90%": "82000",
+      "95%": "88000",
+      "98%": "94000",
+      "99%": "97000",
+      "99.9%": "106000",
+      "99.99%": "112000",
+      "100%": "119000"
+    },
+    {
+      "Type": "",
+      "Name": "Aggregated",
+      "Request Count": "21838431",
+      "Failure Count": "4314",
+      "Median Response Time": "250.0",
+      "Average Response Time": "4661.305913149211",
+      "Min Response Time": "5.569819000811549",
+      "Max Response Time": "119480.12492900033",
+      "Average Content Size": "81890.0589473209",
+      "Requests/s": "5089.04746371866",
+      "Failures/s": "1.005298904416819",
+      "50%": "250",
+      "66%": "350",
+      "75%": "470",
+      "80%": "600",
+      "90%": "15000",
+      "95%": "16000",
+      "98%": "63000",
+      "99%": "74000",
+      "99.9%": "94000",
+      "99.99%": "104000",
+      "100%": "119000"
+    }
+  ],
+  "workload_timings": {
+    "profile": "mixed",
+    "workers_reporting": 351,
+    "scope": "Cumulative successful samples including ramp; latest periodic worker reports may omit final samples.",
+    "metrics": {
+      "sse/first_event": {
+        "samples": 2405273,
+        "p50_ms": 196,
+        "p95_ms": 588,
+        "p99_ms": 786
+      },
+      "success:GET:cancel_sse": {
+        "samples": 218437,
+        "p50_ms": 292,
+        "p95_ms": 693,
+        "p99_ms": 883
+      },
+      "success:GET:api": {
+        "samples": 11586598,
+        "p50_ms": 219,
+        "p95_ms": 603,
+        "p99_ms": 798
+      },
+      "success:GET:artifact64k": {
+        "samples": 3279263,
+        "p50_ms": 201,
+        "p95_ms": 596,
+        "p99_ms": 796
+      },
+      "websocket/connect": {
+        "samples": 1090901,
+        "p50_ms": 368,
+        "p95_ms": 745,
+        "p99_ms": 899
+      },
+      "websocket/message_rtt": {
+        "samples": 325027690,
+        "p50_ms": 132,
+        "p95_ms": 305,
+        "p99_ms": 379
+      },
+      "success:GET:artifact1m": {
+        "samples": 1091217,
+        "p50_ms": 256,
+        "p95_ms": 677,
+        "p99_ms": 902
+      },
+      "success:POST:upload": {
+        "samples": 2185504,
+        "p50_ms": 202,
+        "p95_ms": 596,
+        "p99_ms": 796
+      },
+      "success:GET:sse": {
+        "samples": 2178727,
+        "p50_ms": 15474,
+        "p95_ms": 15874,
+        "p99_ms": 16064
+      },
+      "success:GET:slow_reader": {
+        "samples": 218470,
+        "p50_ms": 625,
+        "p95_ms": 1023,
+        "p99_ms": 1235
+      },
+      "success:WS:websocket": {
+        "samples": 1075901,
+        "p50_ms": 57532,
+        "p95_ms": 88083,
+        "p99_ms": 97264
+      }
+    }
+  },
+  "telemetry_capture_errors": 0,
+  "monitor_error_count": 3
+}

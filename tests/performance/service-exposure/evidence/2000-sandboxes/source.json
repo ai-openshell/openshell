@@ -1,0 +1,24 @@
+{
+  "base_commit": "0122620f20db8934d91f1cb0fb2e300cb9b6ed71",
+  "patch_sha256": "b39896815b56aedc721b8bca56afa67a328000d068d9d062345b873950d13fe4",
+  "images": {
+    "sandbox": "us-central1-docker.pkg.dev/nv-openshelldev-20260515213431/openshell-app-listener-poc/sandbox@sha256:e3979be6a671581bb913d7f561f01a25833410484f5c793d90f0b02152cdc90f",
+    "supervisor": "us-central1-docker.pkg.dev/nv-openshelldev-20260515213431/openshell-app-listener-poc/supervisor@sha256:7bf6b352362d89e2af5d5813d9f706545ae7fcb3d81c414c291f103450558abc",
+    "gateway": "us-central1-docker.pkg.dev/nv-openshelldev-20260515213431/openshell-app-listener-poc/gateway:perf-20261203-installation-gc-fix-v1@sha256:0e42ae7634f4ba61b39c6bb1fd16e028bdb9049fc3b3831ebcd0283d8bd05f2a"
+  },
+  "token_ttl_during_test": 3600,
+  "experimental_auth_changes": false,
+  "fix": "Serialize installation cleanup with admission and recheck the scanned row identity after acquiring the sandbox mutation lock.",
+  "chart_changes": "Previous core supervisor.replicas 4 -> 8 retained. Local load-generator chart adds dnsConfig.options.ndots=1 to master and worker Pods and disables automatic stats reset so all ramp failures remain counted. No core chart, image, or sandbox changes.",
+  "sandboxes": 2000,
+  "services": 4000,
+  "users": 20000,
+  "supervisor_replicas": 8,
+  "load_generator_dns": {
+    "ndots": 1
+  },
+  "public_gateway_replicas": 8,
+  "measurement": "Cumulative operation counters include ramp; full-population duration is verified separately.",
+  "generator_user_classes": 1,
+  "generator_allocation": "Master-managed unique slots; exactly ten clients per sandbox verified at full population"
+}

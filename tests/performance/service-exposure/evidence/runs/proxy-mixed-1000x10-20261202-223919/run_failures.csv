@@ -1,0 +1,26 @@
+Method,Name,Error,Occurrences
+POST,upload,"CatchResponseError(""transport HTTPConnectionClosed('connection closed.')"")",15
+GET,cancel_sse,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",48
+GET,artifact1m,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",4
+GET,sse,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",21
+GET,artifact64k,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",20
+WS,websocket,"WebSocketAddressException(gaierror(-5, 'No address associated with hostname'))",17
+GET,cancel_sse,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",2
+GET,artifact64k,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",23
+GET,sse,CatchResponseError('Incomplete response.'),360
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",130
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",2289
+WS,websocket,"SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')",208
+GET,artifact1m,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",15
+GET,api,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",68
+POST,upload,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",14
+GET,artifact1m,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",208
+GET,sse,"CatchResponseError(""transport gaierror(-5, 'No address associated with hostname')"")",23
+GET,sse,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",389
+GET,artifact64k,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",625
+WS,websocket,WebSocketConnectionClosedException('Connection to remote host was lost.'),525
+WS,websocket,"WebSocketAddressException(gaierror(-3, 'Temporary failure in name resolution'))",39
+GET,slow_reader,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",40
+POST,upload,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')"")",427
+GET,artifact1m,CatchResponseError('Incomplete response.'),5
+POST,upload,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",24

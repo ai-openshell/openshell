@@ -1,0 +1,414 @@
+{
+  "runs": {
+    "rust": {
+      "run_id": "proxy-mixed-100x100-20261202-174056",
+      "requests": 2102238,
+      "failures": 1813,
+      "failure_percent": 0.08624142461510068,
+      "operations_per_second": 2329.9135146745257,
+      "failure_categories": {
+        "HTTP connection closed": 1,
+        "temporary DNS resolution": 1811,
+        "WebSocket session interrupted": 1
+      },
+      "operations": [
+        {
+          "operation": "api",
+          "protocol": "GET",
+          "requests": 1113804,
+          "failures": 850,
+          "requests_per_second": 1234.4306364448485,
+          "p50_ms": 92.0,
+          "p95_ms": 640.0,
+          "p99_ms": 5700.0,
+          "average_response_bytes": 4194.796294500648
+        },
+        {
+          "operation": "artifact1m",
+          "protocol": "GET",
+          "requests": 105759,
+          "failures": 89,
+          "requests_per_second": 117.21285763004148,
+          "p50_ms": 190.0,
+          "p95_ms": 970.0,
+          "p99_ms": 6000.0,
+          "average_response_bytes": 1047693.5856050076
+        },
+        {
+          "operation": "artifact64k",
+          "protocol": "GET",
+          "requests": 315996,
+          "failures": 256,
+          "requests_per_second": 350.2188386772056,
+          "p50_ms": 82.0,
+          "p95_ms": 630.0,
+          "p99_ms": 5700.0,
+          "average_response_bytes": 65482.90687223889
+        },
+        {
+          "operation": "cancel_sse",
+          "protocol": "GET",
+          "requests": 20854,
+          "failures": 14,
+          "requests_per_second": 23.112519341303198,
+          "p50_ms": 170.0,
+          "p95_ms": 730.0,
+          "p99_ms": 5900.0,
+          "average_response_bytes": 337.77308909561714
+        },
+        {
+          "operation": "slow_reader",
+          "protocol": "GET",
+          "requests": 21149,
+          "failures": 12,
+          "requests_per_second": 23.439468281827054,
+          "p50_ms": 510.0,
+          "p95_ms": 1100.0,
+          "p99_ms": 6100.0,
+          "average_response_bytes": 1047981.0351316847
+        },
+        {
+          "operation": "sse",
+          "protocol": "GET",
+          "requests": 209433,
+          "failures": 171,
+          "requests_per_second": 232.11490664654997,
+          "p50_ms": 15000.0,
+          "p95_ms": 18000.0,
+          "p99_ms": 26000.0,
+          "average_response_bytes": 34361.920900717654
+        },
+        {
+          "operation": "upload",
+          "protocol": "POST",
+          "requests": 209774,
+          "failures": 164,
+          "requests_per_second": 232.49283745576568,
+          "p50_ms": 80.0,
+          "p95_ms": 620.0,
+          "p99_ms": 5700.0,
+          "average_response_bytes": 183.85614995185296
+        },
+        {
+          "operation": "websocket",
+          "protocol": "WS",
+          "requests": 105469,
+          "failures": 257,
+          "requests_per_second": 116.89145019698414,
+          "p50_ms": 26000.0,
+          "p95_ms": 39000.0,
+          "p99_ms": 46000.0,
+          "average_response_bytes": 69919.20924631882
+        }
+      ],
+      "timings": {
+        "profile": "mixed",
+        "workers_reporting": 117,
+        "scope": "Cumulative successful samples including ramp; latest periodic worker reports may omit final samples.",
+        "metrics": {
+          "success:GET:api": {
+            "samples": 1254492,
+            "p50_ms": 89,
+            "p95_ms": 594,
+            "p99_ms": 5637
+          },
+          "sse/first_event": {
+            "samples": 259655,
+            "p50_ms": 67,
+            "p95_ms": 560,
+            "p99_ms": 5593
+          },
+          "success:GET:artifact64k": {
+            "samples": 355370,
+            "p50_ms": 77,
+            "p95_ms": 581,
+            "p99_ms": 5618
+          },
+          "websocket/connect": {
+            "samples": 118654,
+            "p50_ms": 241,
+            "p95_ms": 5421,
+            "p99_ms": 10338
+          },
+          "websocket/message_rtt": {
+            "samples": 35149536,
+            "p50_ms": 25,
+            "p95_ms": 99,
+            "p99_ms": 139
+          },
+          "success:POST:upload": {
+            "samples": 236613,
+            "p50_ms": 76,
+            "p95_ms": 570,
+            "p99_ms": 5596
+          },
+          "success:GET:sse": {
+            "samples": 232598,
+            "p50_ms": 15465,
+            "p95_ms": 20377,
+            "p99_ms": 25479
+          },
+          "success:GET:artifact1m": {
+            "samples": 118896,
+            "p50_ms": 177,
+            "p95_ms": 910,
+            "p99_ms": 5842
+          },
+          "success:WS:websocket": {
+            "samples": 115719,
+            "p50_ms": 25167,
+            "p95_ms": 39150,
+            "p99_ms": 45407
+          },
+          "success:GET:cancel_sse": {
+            "samples": 23492,
+            "p50_ms": 170,
+            "p95_ms": 675,
+            "p99_ms": 5738
+          },
+          "success:GET:slow_reader": {
+            "samples": 23738,
+            "p50_ms": 508,
+            "p95_ms": 1051,
+            "p99_ms": 6041
+          }
+        }
+      },
+      "proxy_resources": {
+        "openshell/ingress-perf-proxy-74975569fb-7j8t6": {
+          "samples": 62,
+          "average_cpu_cores": 4.051887096774193,
+          "peak_sampled_cpu_cores": 4.379,
+          "peak_sampled_memory_mib": 368.0
+        },
+        "openshell/ingress-perf-proxy-74975569fb-88pq7": {
+          "samples": 62,
+          "average_cpu_cores": 3.460225806451613,
+          "peak_sampled_cpu_cores": 3.558,
+          "peak_sampled_memory_mib": 368.0
+        }
+      },
+      "proxy_mean_cpu_cores_total": 7.512112903225805,
+      "peak_users": 10000,
+      "steady_seconds_observed": 898,
+      "missing_workers": 0,
+      "generator_cpu_warnings": 0,
+      "restarted_containers": [],
+      "counter_throttling": {
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-dxtpz/envoy": 0.0,
+        "openshell/ingress-perf-proxy-74975569fb-7j8t6/proxy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-jzfj4/envoy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-4pq4r/envoy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-zdplt/envoy": 0.0,
+        "openshell/ingress-perf-proxy-74975569fb-88pq7/proxy": 0.0
+      }
+    },
+    "envoy": {
+      "run_id": "proxy-mixed-100x100-20261202-180419",
+      "requests": 2091161,
+      "failures": 1609,
+      "failure_percent": 0.07694290396578743,
+      "operations_per_second": 2317.1268410095104,
+      "failure_categories": {
+        "temporary DNS resolution": 1608,
+        "WebSocket session interrupted": 1
+      },
+      "operations": [
+        {
+          "operation": "api",
+          "protocol": "GET",
+          "requests": 1107684,
+          "failures": 777,
+          "requests_per_second": 1227.3776757297876,
+          "p50_ms": 97.0,
+          "p95_ms": 620.0,
+          "p99_ms": 5600.0,
+          "average_response_bytes": 4195.055255831086
+        },
+        {
+          "operation": "artifact1m",
+          "protocol": "GET",
+          "requests": 104381,
+          "failures": 67,
+          "requests_per_second": 115.66016045221468,
+          "p50_ms": 200.0,
+          "p95_ms": 950.0,
+          "p99_ms": 5900.0,
+          "average_response_bytes": 1047902.9408034029
+        },
+        {
+          "operation": "artifact64k",
+          "protocol": "GET",
+          "requests": 314064,
+          "failures": 209,
+          "requests_per_second": 348.0010024071847,
+          "p50_ms": 87.0,
+          "p95_ms": 620.0,
+          "p99_ms": 5600.0,
+          "average_response_bytes": 65492.387793570735
+        },
+        {
+          "operation": "cancel_sse",
+          "protocol": "GET",
+          "requests": 20940,
+          "failures": 14,
+          "requests_per_second": 23.2027261653881,
+          "p50_ms": 180.0,
+          "p95_ms": 690.0,
+          "p99_ms": 5700.0,
+          "average_response_bytes": 337.7740210124164
+        },
+        {
+          "operation": "slow_reader",
+          "protocol": "GET",
+          "requests": 20867,
+          "failures": 18,
+          "requests_per_second": 23.12183796051354,
+          "p50_ms": 520.0,
+          "p95_ms": 1100.0,
+          "p99_ms": 6100.0,
+          "average_response_bytes": 1047671.4920208942
+        },
+        {
+          "operation": "sse",
+          "protocol": "GET",
+          "requests": 209040,
+          "failures": 135,
+          "requests_per_second": 231.6283609175133,
+          "p50_ms": 15000.0,
+          "p95_ms": 18000.0,
+          "p99_ms": 21000.0,
+          "average_response_bytes": 34367.79061423651
+        },
+        {
+          "operation": "upload",
+          "protocol": "POST",
+          "requests": 209388,
+          "failures": 150,
+          "requests_per_second": 232.01396496266875,
+          "p50_ms": 85.0,
+          "p95_ms": 610.0,
+          "p99_ms": 5600.0,
+          "average_response_bytes": 183.86818728866984
+        },
+        {
+          "operation": "websocket",
+          "protocol": "WS",
+          "requests": 104797,
+          "failures": 239,
+          "requests_per_second": 116.12111241423958,
+          "p50_ms": 27000.0,
+          "p95_ms": 40000.0,
+          "p99_ms": 44000.0,
+          "average_response_bytes": 69930.1527715488
+        }
+      ],
+      "timings": {
+        "profile": "mixed",
+        "workers_reporting": 117,
+        "scope": "Cumulative successful samples including ramp; latest periodic worker reports may omit final samples.",
+        "metrics": {
+          "success:GET:api": {
+            "samples": 1260299,
+            "p50_ms": 91,
+            "p95_ms": 564,
+            "p99_ms": 5559
+          },
+          "success:GET:artifact1m": {
+            "samples": 118599,
+            "p50_ms": 178,
+            "p95_ms": 885,
+            "p99_ms": 5737
+          },
+          "websocket/connect": {
+            "samples": 118900,
+            "p50_ms": 249,
+            "p95_ms": 5405,
+            "p99_ms": 10270
+          },
+          "websocket/message_rtt": {
+            "samples": 35232733,
+            "p50_ms": 27,
+            "p95_ms": 101,
+            "p99_ms": 141
+          },
+          "sse/first_event": {
+            "samples": 261825,
+            "p50_ms": 69,
+            "p95_ms": 539,
+            "p99_ms": 5523
+          },
+          "success:GET:artifact64k": {
+            "samples": 357097,
+            "p50_ms": 79,
+            "p95_ms": 559,
+            "p99_ms": 5541
+          },
+          "success:POST:upload": {
+            "samples": 238180,
+            "p50_ms": 78,
+            "p95_ms": 551,
+            "p99_ms": 5544
+          },
+          "success:GET:sse": {
+            "samples": 234286,
+            "p50_ms": 15442,
+            "p95_ms": 17556,
+            "p99_ms": 21068
+          },
+          "success:WS:websocket": {
+            "samples": 115904,
+            "p50_ms": 25332,
+            "p95_ms": 39714,
+            "p99_ms": 44156
+          },
+          "success:GET:slow_reader": {
+            "samples": 23719,
+            "p50_ms": 510,
+            "p95_ms": 1038,
+            "p99_ms": 5998
+          },
+          "success:GET:cancel_sse": {
+            "samples": 23977,
+            "p50_ms": 172,
+            "p95_ms": 642,
+            "p99_ms": 5648
+          }
+        }
+      },
+      "proxy_resources": {
+        "openshell/ingress-perf-proxy-5448c4c69f-fzsqh": {
+          "samples": 61,
+          "average_cpu_cores": 5.026065573770492,
+          "peak_sampled_cpu_cores": 5.229,
+          "peak_sampled_memory_mib": 370.0
+        },
+        "openshell/ingress-perf-proxy-5448c4c69f-gr2qj": {
+          "samples": 61,
+          "average_cpu_cores": 4.441573770491803,
+          "peak_sampled_cpu_cores": 4.572,
+          "peak_sampled_memory_mib": 356.0
+        }
+      },
+      "proxy_mean_cpu_cores_total": 9.467639344262295,
+      "peak_users": 10000,
+      "steady_seconds_observed": 898,
+      "missing_workers": 0,
+      "generator_cpu_warnings": 0,
+      "restarted_containers": [],
+      "counter_throttling": {
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-dxtpz/envoy": 0.0,
+        "openshell/ingress-perf-proxy-5448c4c69f-fzsqh/proxy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-jzfj4/envoy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-4pq4r/envoy": 0.0,
+        "envoy-gateway-system/envoy-openshell-perf-applications-eeaa2c56-7fc46b74cd-zdplt/envoy": 0.0,
+        "openshell/ingress-perf-proxy-5448c4c69f-gr2qj/proxy": 0.0
+      }
+    }
+  },
+  "prototype_source_commit": "dc8a34a4d8826125a07d3291ff9434ec99ca99d0",
+  "envoy_image": "us-central1-docker.pkg.dev/nv-openshelldev-20260515213431/openshell-app-listener-poc/envoy-sandbox-proxy@sha256:c3287b5b6a9772866506cda1e1185ae8b76400c18929162ba6098fa0d3ea72e3",
+  "locust_image": "us-central1-docker.pkg.dev/nv-openshelldev-20260515213431/openshell-app-listener-poc/locust@sha256:73302b6329bd13a4aa3571d59838bcc53bf8b3bf8af2d8d88662125473e0a5e1",
+  "foundation_pods_unchanged": true,
+  "foundation_pod_count": 113
+}

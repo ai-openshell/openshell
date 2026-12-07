@@ -1,0 +1,64 @@
+{
+  "at": 1796252921.416641,
+  "pod": "ingress-perf-proxy-5448c4c69f-skv54",
+  "created_at": "2026-12-02T23:07:37Z",
+  "ready_conditions": [
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-02T23:07:49Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "Ready"
+    }
+  ],
+  "connection_counters": [
+    {
+      "name": "cluster.supervisor_original_dst.upstream_cx_total",
+      "value": 13231
+    },
+    {
+      "name": "http.admin.downstream_cx_total",
+      "value": 1
+    },
+    {
+      "name": "listener.0.0.0.0_8443.downstream_cx_total",
+      "value": 13231
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_0.downstream_cx_total",
+      "value": 2278
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_1.downstream_cx_total",
+      "value": 2184
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_2.downstream_cx_total",
+      "value": 2146
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_3.downstream_cx_total",
+      "value": 2197
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_4.downstream_cx_total",
+      "value": 2208
+    },
+    {
+      "name": "listener.0.0.0.0_8443.worker_5.downstream_cx_total",
+      "value": 2218
+    },
+    {
+      "name": "listener.admin.downstream_cx_total",
+      "value": 1
+    },
+    {
+      "name": "listener.admin.main_thread.downstream_cx_total",
+      "value": 1
+    },
+    {
+      "name": "tcp.sandbox_passthrough.downstream_cx_total",
+      "value": 13232
+    }
+  ]
+}

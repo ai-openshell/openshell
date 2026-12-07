@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $old := lookup "v1" "Secret" .Release.Namespace "ingress-perf-db" -}}
+{{- $proxyAutoscaling := default dict .Values.proxyAutoscaling -}}
+{{- $password := randAlphaNum 32 -}}
+{{- if $old }}{{ $password = index $old.data "password" | b64dec }}{{ end -}}
+apiVersion: v1
+kind: Secret
+metadata: {name: ingress-perf-db}
+type: Opaque
+stringData:
+  password: {{ $password | quote }}
+  uri: {{ printf "postgres://openshell:%s@ingress-perf-db:5432/openshell" $password | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ingress-perf-db}
+spec:
+  selector: {app: ingress-perf-db}
+  ports: [{name: postgres, port: 5432}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: ingress-perf-db}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.database.storageClass | quote }}
+  resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ingress-perf-db}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: ingress-perf-db}}
+  template:
+    metadata: {labels: {app: ingress-perf-db}}
+    spec:
+      nodeSelector:
+        {{- toYaml .Values.database.nodeSelector | nindent 8 }}
+      containers:
+        - name: postgres
+          image: postgres:17.7
+          args: ["-c", "max_connections={{ .Values.database.maxConnections }}"]
+          env:
+            - {name: POSTGRES_DB, value: openshell}
+            - {name: POSTGRES_USER, value: openshell}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: ingress-perf-db, key: password}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          resources:
+            {{- toYaml .Values.database.resources | nindent 12 }}
+          readinessProbe:
+            exec: {command: [pg_isready, -U, openshell]}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: ingress-perf-db}}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: perf-applications}
+spec:
+  gatewayClassName: {{ .Values.gatewayClassName }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: ingress-perf
+  listeners:
+    - name: passthrough
+      protocol: TLS
+      port: 443
+      tls: {mode: Passthrough}
+      allowedRoutes: {namespaces: {from: Same}}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata: {name: ingress-perf}
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: {{ default 2 .Values.envoyReplicas }}
+        pod:
+          nodeSelector:
+            {{- toYaml .Values.ingressNodeSelector | nindent 12 }}
+          {{- with .Values.envoyPodAffinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        container:
+          resources:
+            {{- toYaml .Values.envoyResources | nindent 12 }}
+      envoyService:
+        type: LoadBalancer
+        externalTrafficPolicy: Local
+        loadBalancerSourceRanges:
+          {{- toYaml .Values.loadBalancerSourceRanges | nindent 10 }}
+        patch:
+          type: StrategicMerge
+          value:
+            metadata:
+              annotations:
+                networking.gke.io/load-balancer-ip-addresses: null
+            spec:
+              loadBalancerIP: null
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: ingress-perf-app-listener}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/component: supervisor}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Values.edgeNamespace }}}}
+        - podSelector: {matchLabels: {app: ingress-perf-proxy}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Values.loadNamespace }}}}
+      ports: [{protocol: TCP, port: 9443}]
+{{- if .Values.proxyEnabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ingress-perf-envoy-proxy}
+data:
+  envoy.yaml: |
+    {{- tpl (required "proxyEnvoyConfig is required for the Envoy proxy" .Values.proxyEnvoyConfig) . | nindent 4 }}
+{{- range $role := list "operator" "discovery" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: ingress-perf-{{ $role }}}
+spec:
+  secretName: ingress-perf-{{ $role }}
+  commonName: ingress-perf-{{ $role }}
+  subject: {organizationalUnits: [{{ $role }}]}
+  usages: [client auth, digital signature]
+  issuerRef: {name: {{ $.Values.gatewayIssuer }}, kind: Issuer}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ingress-perf-proxy}
+spec:
+  {{- if not $proxyAutoscaling.enabled }}
+  replicas: {{ .Values.proxyReplicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector: {matchLabels: {app: ingress-perf-proxy}}
+  template:
+    metadata:
+      labels: {app: ingress-perf-proxy}
+      annotations:
+        {{- if .Values.proxyRollout }}
+        openshell.ai/perf-rollout: {{ .Values.proxyRollout | quote }}
+        {{- end }}
+        checksum/envoy-config: {{ tpl .Values.proxyEnvoyConfig . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      nodeSelector:
+        {{- toYaml .Values.ingressNodeSelector | nindent 8 }}
+      {{- with .Values.proxyNodeNames }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                      {{- toYaml . | nindent 22 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: ingress-perf-proxy}}
+      containers:
+        - name: proxy
+          image: {{ .Values.proxyImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: RUST_LOG, value: {{ default "info" .Values.proxyLogLevel | quote }}}
+          args: ["-c", /etc/envoy/envoy.yaml, --disable-hot-restart, --concurrency, {{ .Values.proxyConcurrency | quote }}, --log-level, warn]
+          resources:
+            {{- toYaml .Values.proxyResources | nindent 12 }}
+          readinessProbe: {httpGet: {path: /ready, port: 18081}}
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
+          volumeMounts:
+            - {name: discovery, mountPath: /discovery, readOnly: true}
+            - {name: envoy-config, mountPath: /etc/envoy, readOnly: true}
+      volumes:
+        - {name: discovery, secret: {secretName: ingress-perf-discovery}}
+        - {name: envoy-config, configMap: {name: ingress-perf-envoy-proxy}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ingress-perf-proxy}
+spec:
+  selector: {app: ingress-perf-proxy}
+  ports: [{name: tls, port: 8443}]
+---
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata:
+  name: ingress-perf-proxy
+spec:
+  parentRefs: [{name: perf-applications, sectionName: passthrough}]
+  hostnames: [{{ printf "*.%s" .Values.applicationDomain | quote }}]
+  rules:
+    - backendRefs: [{name: ingress-perf-proxy, port: 8443}]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: ingress-perf-proxy
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: TLSRoute, name: ingress-perf-proxy}
+  circuitBreaker:
+    maxConnections: {{ .Values.proxyMaxConnections }}
+{{- end }}

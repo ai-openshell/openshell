@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+proxyReplicas: 4
+envoyReplicas: 8
+proxyAutoscaling: {enabled: false}

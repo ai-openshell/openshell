@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+replicaCount: 2
+resources:
+  requests: {cpu: "4", memory: 1Gi}
+  limits: {cpu: "6", memory: 4Gi}
+supervisor:
+  replicas: 8
+  pool: {maxInstancesPerMember: 384}
+  resources:
+    requests: {cpu: "6", memory: 2Gi}
+    limits: {cpu: "12", memory: 6Gi}
+gatewayConfig:
+  openshell.gateway:
+    database_max_connections: 48
+    database_lock_max_connections: 16

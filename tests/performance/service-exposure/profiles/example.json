@@ -1,0 +1,30 @@
+{
+  "context": "REPLACE_WITH_EXPLICIT_KUBE_CONTEXT",
+  "kubeconfig": "~/.kube/config",
+  "namespace": "openshell",
+  "load_namespace": "ingress-perf",
+  "edge_namespace": "envoy-gateway-system",
+  "gateway_service": "openshell",
+  "gateway_port": 8080,
+  "local_gateway_port": 28880,
+  "credential_directory": "/tmp/openshell-exposure-credentials",
+  "results_directory": "results/service-exposure",
+  "workspaces": [
+    "team-a",
+    "team-b"
+  ],
+  "sandbox_prefix": "perf",
+  "runtime_class_prefix": "ingress-perf-",
+  "application_domain": "services.example.com",
+  "load_node_selector": {
+    "cloud.google.com/gke-nodepool": "load-generators"
+  },
+  "load_tolerations": [
+    {
+      "key": "workload",
+      "operator": "Equal",
+      "value": "load-generator",
+      "effect": "NoSchedule"
+    }
+  ]
+}

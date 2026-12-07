@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test-only resources; install OpenShell itself from deploy/helm/openshell.
+database:
+  nodeSelector: {}
+  storageClass: standard-rwo
+  maxConnections: 200
+  resources:
+    requests: {cpu: "1", memory: 1Gi}
+    limits: {cpu: "2", memory: 2Gi}
+proxyEnabled: true
+proxyImage: REPLACE_WITH_ENVOY_PROXY_IMAGE_DIGEST
+proxyEnvoyConfig: ""
+proxyNodeNames: []
+proxyReplicas: 2
+proxyConcurrency: 6
+proxyAutoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUAverageValue: "4"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+    scaleDown: {selectPolicy: Disabled}
+proxyMaxConnections: 32768
+proxyRetainStaleRoutes: true
+proxyBlockDiscovery: false
+proxyRollout: ""
+ingressNodeSelector: {}
+sandboxNodeSelector: {}
+sandboxTolerations: []
+runtimeHandler: runc
+workspaces: [team-a, team-b]
+runtimeClassPrefix: ingress-perf-
+gatewayEndpoint: https://openshell.openshell.svc:8080
+gatewayIssuer: openshell-ca-issuer
+gatewayClassName: eg
+loadNamespace: ingress-perf
+edgeNamespace: envoy-gateway-system
+applicationDomain: services.example.com
+# Supply Pod/node egress and operator CIDRs; never open the test LB to the world.
+loadBalancerSourceRanges: [127.0.0.1/32]
+envoyReplicas: 2
+proxyResources:
+  requests: {cpu: "2", memory: 256Mi}
+  limits: {cpu: "6", memory: 1Gi}
+envoyResources:
+  requests: {cpu: "2", memory: 256Mi}
+  limits: {cpu: "4", memory: 1Gi}
+envoyPodAffinity: {}
+discoveryFingerprint: ""

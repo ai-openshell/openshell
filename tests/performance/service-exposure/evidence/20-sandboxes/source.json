@@ -1,0 +1,19 @@
+{
+  "head": "60a305fdaf3b2cf2c4335210bd79d8dd14f82bb0",
+  "sandboxes": 20,
+  "services": 40,
+  "clients": 200,
+  "shared_supervisors": 2,
+  "gateways": 2,
+  "envoy_proxies": 2,
+  "public_envoys": 2,
+  "normal_jwt_seconds": 3600,
+  "ingress": "public Gateway API TLSRoute -> Envoy discovery module -> supervisor TLS app listener",
+  "terraform_pool_counts": {
+    "perf-sandboxes": 2,
+    "perf-ingress": 2,
+    "perf-control": 2,
+    "load-generators": 1
+  },
+  "workload": "mixed API, 64KiB/1MiB downloads, uploads, SSE, WebSocket, slow readers and cancellations"
+}

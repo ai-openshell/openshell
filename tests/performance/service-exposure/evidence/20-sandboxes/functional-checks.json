@@ -1,0 +1,39 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "check": "named_workspace_discovery",
+      "workspace": "team-a",
+      "routes": 20
+    },
+    {
+      "check": "independent_workspace_watch",
+      "workspace": "team-a",
+      "snapshots": 2
+    },
+    {
+      "check": "named_workspace_discovery",
+      "workspace": "team-b",
+      "routes": 20
+    },
+    {
+      "check": "independent_workspace_watch",
+      "workspace": "team-b",
+      "snapshots": 2
+    },
+    {
+      "check": "discovery_identity_denied",
+      "method": "openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot",
+      "code": "PermissionDenied"
+    },
+    {
+      "check": "discovery_identity_denied",
+      "method": "openshell.v1.OpenShell/ListSandboxes",
+      "code": "PermissionDenied"
+    },
+    {
+      "withdrawn_route_rejected": true,
+      "other_workspace_serving": true
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "sandboxes": 100,
+  "clients": 100,
+  "workers": 8,
+  "worker_processes": 3,
+  "spawn_rate": 100,
+  "seconds": 300,
+  "mode": "embedded",
+  "run_id": "embedded-100x100-20261201-223816",
+  "started_at": 1796164696.180355,
+  "finished_at": 1796165058.91404,
+  "exit_code": 1,
+  "peak_users": 10000,
+  "missing_worker_events": 0,
+  "population_valid": true
+}

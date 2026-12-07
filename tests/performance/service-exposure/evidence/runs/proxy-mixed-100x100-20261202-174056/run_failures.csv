@@ -1,0 +1,11 @@
+Method,Name,Error,Occurrences
+POST,upload,"CatchResponseError(""transport HTTPConnectionClosed('connection closed.')"")",1
+GET,sse,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",171
+GET,slow_reader,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",12
+GET,artifact64k,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",256
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",850
+GET,cancel_sse,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",14
+GET,artifact1m,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",89
+WS,websocket,"WebSocketAddressException(gaierror(-3, 'Temporary failure in name resolution'))",256
+WS,websocket,RuntimeError('WEBSOCKET_SESSION_INTERRUPTED'),1
+POST,upload,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution')"")",163

@@ -1,0 +1,96 @@
+[
+  {
+    "run": "proxy-100x50-20261201-220557",
+    "mode": "proxy",
+    "users": 5000,
+    "ramp_per_second": 250,
+    "duration_seconds": 180,
+    "requests": 798400,
+    "failures": 2968,
+    "failure_percent": 0.3717434869739479,
+    "rps": 4426.639559349263,
+    "successful_rps": 4410.18381509557,
+    "median_ms": 9.0,
+    "average_ms": 51.52371463147803,
+    "p95_ms": 37.0,
+    "p99_ms": 1400.0,
+    "peak_users": 5000,
+    "missing_worker_events": 0,
+    "population_valid": true,
+    "failure_categories": {
+      "SSLEOFError": 2968
+    }
+  },
+  {
+    "run": "embedded-100x50-20261201-222923",
+    "mode": "embedded",
+    "users": 5000,
+    "ramp_per_second": 250,
+    "duration_seconds": 180,
+    "requests": 749802,
+    "failures": 102302,
+    "failure_percent": 13.643868647989736,
+    "rps": 4157.559297281369,
+    "successful_rps": 3590.307367798014,
+    "median_ms": 40.0,
+    "average_ms": 124.75838336393875,
+    "p95_ms": 420.0,
+    "p99_ms": 1600.0,
+    "peak_users": 5000,
+    "missing_worker_events": 0,
+    "population_valid": true,
+    "failure_categories": {
+      "HTTP 404": 63736,
+      "HTTP 503": 38566
+    }
+  },
+  {
+    "run": "proxy-100x100-20261201-225114",
+    "mode": "proxy",
+    "users": 10000,
+    "ramp_per_second": 100,
+    "duration_seconds": 300,
+    "requests": 1215686,
+    "failures": 7381,
+    "failure_percent": 0.607146911291238,
+    "rps": 4046.8932070423975,
+    "successful_rps": 4022.3226199325845,
+    "median_ms": 26.0,
+    "average_ms": 926.7449767849195,
+    "p95_ms": 5400.0,
+    "p99_ms": 25000.0,
+    "peak_users": 10000,
+    "missing_worker_events": 0,
+    "population_valid": true,
+    "failure_categories": {
+      "SSLEOFError": 7232,
+      "other": 136,
+      "handshake operation timed out": 7,
+      "timed out": 6
+    }
+  },
+  {
+    "run": "embedded-100x100-20261201-223816",
+    "mode": "embedded",
+    "users": 10000,
+    "ramp_per_second": 100,
+    "duration_seconds": 300,
+    "requests": 1187722,
+    "failures": 56506,
+    "failure_percent": 4.757510595913859,
+    "rps": 3975.827952230011,
+    "successful_rps": 3786.677516127363,
+    "median_ms": 670.0,
+    "average_ms": 1028.1583942422203,
+    "p95_ms": 3100.0,
+    "p99_ms": 9300.0,
+    "peak_users": 10000,
+    "missing_worker_events": 0,
+    "population_valid": true,
+    "failure_categories": {
+      "handshake operation timed out": 30130,
+      "timed out": 26341,
+      "other": 35
+    }
+  }
+]

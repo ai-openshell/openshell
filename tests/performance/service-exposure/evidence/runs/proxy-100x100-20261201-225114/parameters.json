@@ -1,0 +1,16 @@
+{
+  "sandboxes": 100,
+  "clients": 100,
+  "workers": 8,
+  "worker_processes": 3,
+  "spawn_rate": 100,
+  "seconds": 300,
+  "mode": "proxy",
+  "run_id": "proxy-100x100-20261201-225114",
+  "started_at": 1796165474.378787,
+  "finished_at": 1796165845.265206,
+  "exit_code": 1,
+  "peak_users": 10000,
+  "missing_worker_events": 0,
+  "population_valid": true
+}

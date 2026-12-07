@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+---
+image: REPLACE_WITH_LOCUST_IMAGE_DIGEST
+workers: 8
+workerProcesses: 1
+workerHeartbeatLiveness: 3
+workerTracebackSeconds: ''
+workerReplicas: null
+clientsPerSandbox: 1
+users: 1
+spawnRate: 10
+duration: 90s
+run: smoke
+routeManifest: "[]"
+gatewayIP: ''
+profile: baseline
+freshConnectionPercent: 5
+hostAliases: []
+streamSeconds: 1
+dnsConfig:
+  options:
+  - name: ndots
+    value: '1'
+nodeSelector: {}
+tolerations: []
+masterResources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: '1'
+    memory: 2Gi
+workerResources:
+  requests:
+    cpu: '3'
+    memory: 1Gi
+  limits:
+    cpu: '3'
+    memory: 4Gi

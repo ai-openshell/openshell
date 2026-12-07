@@ -1,0 +1,12 @@
+{
+  "sandboxes": 100,
+  "clients": 50,
+  "workers": 8,
+  "worker_processes": 3,
+  "seconds": 180,
+  "mode": "embedded",
+  "run_id": "embedded-100x50-20261201-222923",
+  "started_at": 1796164164.000464,
+  "finished_at": 1796164412.6018822,
+  "exit_code": 1
+}

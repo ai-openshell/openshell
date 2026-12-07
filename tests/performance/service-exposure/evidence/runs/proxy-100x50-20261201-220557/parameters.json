@@ -1,0 +1,12 @@
+{
+  "sandboxes": 100,
+  "clients": 50,
+  "workers": 8,
+  "worker_processes": 3,
+  "seconds": 180,
+  "mode": "proxy",
+  "run_id": "proxy-100x50-20261201-220557",
+  "started_at": 1796162757.1019719,
+  "finished_at": 1796163005.4513652,
+  "exit_code": 1
+}

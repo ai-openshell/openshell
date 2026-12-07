@@ -1,0 +1,29 @@
+{
+  "at": 1796419293.3055203,
+  "sandboxes": 20,
+  "clients_per_sandbox": 10,
+  "active_clients": 200,
+  "counts": {
+    "team-a/perf000": 10,
+    "team-b/perf001": 10,
+    "team-a/perf002": 10,
+    "team-b/perf003": 10,
+    "team-a/perf004": 10,
+    "team-b/perf005": 10,
+    "team-a/perf006": 10,
+    "team-b/perf007": 10,
+    "team-a/perf008": 10,
+    "team-b/perf009": 10,
+    "team-a/perf010": 10,
+    "team-b/perf011": 10,
+    "team-a/perf012": 10,
+    "team-b/perf013": 10,
+    "team-a/perf014": 10,
+    "team-b/perf015": 10,
+    "team-a/perf016": 10,
+    "team-b/perf017": 10,
+    "team-a/perf018": 10,
+    "team-b/perf019": 10
+  },
+  "balanced": true
+}

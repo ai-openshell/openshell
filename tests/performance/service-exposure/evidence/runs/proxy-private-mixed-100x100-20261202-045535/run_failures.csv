@@ -1,0 +1,2 @@
+Method,Name,Error,Occurrences
+WS,websocket,RuntimeError('WEBSOCKET_SESSION_INTERRUPTED'),1

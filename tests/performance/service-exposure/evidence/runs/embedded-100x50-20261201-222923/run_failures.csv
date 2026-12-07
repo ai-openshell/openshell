@@ -1,0 +1,5 @@
+Method,Name,Error,Occurrences
+GET,api,CatchResponseError('HTTP 404'),33082
+GET,web,CatchResponseError('HTTP 404'),30654
+GET,web,CatchResponseError('HTTP 503'),21225
+GET,api,CatchResponseError('HTTP 503'),17341

@@ -1,0 +1,573 @@
+{
+  "period": "2026-12-01 through 2026-12-04; run IDs use UTC",
+  "note": "Selected measurement evidence; original artifacts remain local. Parameters and source metadata use explicit allowlists. Monitor errors are summarized by count to omit credential-directory paths. Full histories, raw logs, Kubernetes Secrets and rendered Secret manifests are not copied.",
+  "artifacts": [
+    {
+      "path": "comparisons/ingress-comparison-summary.json",
+      "original_artifact": "results/ingress-performance/ingress-comparison-summary.json",
+      "original_sha256": "b7b725c616ac6db6c118017768b4f9bd1e53ec153cb977023466974a71643a16",
+      "captured_sha256": "b7b725c616ac6db6c118017768b4f9bd1e53ec153cb977023466974a71643a16",
+      "projection": false
+    },
+    {
+      "path": "comparisons/realistic-campaign-summary.json",
+      "original_artifact": "results/ingress-performance/realistic-campaign-summary.json",
+      "original_sha256": "96d10fd4b2d3fd97729eccc9a2ebf1b836ad0d4838cd83b5e386c0f4a03e7dc2",
+      "captured_sha256": "96d10fd4b2d3fd97729eccc9a2ebf1b836ad0d4838cd83b5e386c0f4a03e7dc2",
+      "projection": false
+    },
+    {
+      "path": "comparisons/envoy-proxy-comparison/results.json",
+      "original_artifact": "results/ingress-performance/envoy-proxy-comparison/results.json",
+      "original_sha256": "57f20fa1fcaf5a123f2956337efea42e91c9bd04f613f9b30fcba92accc519e9",
+      "captured_sha256": "57f20fa1fcaf5a123f2956337efea42e91c9bd04f613f9b30fcba92accc519e9",
+      "projection": false
+    },
+    {
+      "path": "comparisons/envoy-1000-hpa/registration-after-index-summary.json",
+      "original_artifact": "results/ingress-performance/envoy-1000-hpa/registration-after-index-summary.json",
+      "original_sha256": "98eb9504286150a463057cf5dd594a28a524762f64b30f084de51aea19f07726",
+      "captured_sha256": "98eb9504286150a463057cf5dd594a28a524762f64b30f084de51aea19f07726",
+      "projection": false
+    },
+    {
+      "path": "comparisons/envoy-1000-hpa/scaled-replica-traffic.json",
+      "original_artifact": "results/ingress-performance/envoy-1000-hpa/scaled-replica-traffic.json",
+      "original_sha256": "9b01af36d4c627f4f4de341a23abb9fe668a12014c5041310b3a7a249a5ac147",
+      "captured_sha256": "9b01af36d4c627f4f4de341a23abb9fe668a12014c5041310b3a7a249a5ac147",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-100x50-20261201-220557/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-100x50-20261201-220557/locust/run_stats.csv",
+      "original_sha256": "c316511fd642c5ae83b6536fe6851685e423b3ba0ca4878053953c13dc19f6d8",
+      "captured_sha256": "c316511fd642c5ae83b6536fe6851685e423b3ba0ca4878053953c13dc19f6d8",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-100x50-20261201-220557/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-100x50-20261201-220557/locust/run_failures.csv",
+      "original_sha256": "2e3d88287b9f96610639b2c03f8f69c992d8f8c9498df04110844f63ba1d22e2",
+      "captured_sha256": "2e3d88287b9f96610639b2c03f8f69c992d8f8c9498df04110844f63ba1d22e2",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-100x50-20261201-220557/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-100x50-20261201-220557/parameters.json",
+      "original_sha256": "2d444410c687242b902b41bf36d4bfc4b50abe88e400d56e9f8f28dea7f1c62b",
+      "captured_sha256": "705cc4ae48ef315ace0587afb21757c2d8d21d0cb0303bf1b57d9ea0689dc8fe",
+      "projection": true
+    },
+    {
+      "path": "runs/embedded-100x50-20261201-222923/run_stats.csv",
+      "original_artifact": "results/ingress-performance/embedded-100x50-20261201-222923/locust/run_stats.csv",
+      "original_sha256": "f70cf52504d7f6bad3b17c8b1f471aa009865fa61ee07464a1b1dd8178cf99bb",
+      "captured_sha256": "f70cf52504d7f6bad3b17c8b1f471aa009865fa61ee07464a1b1dd8178cf99bb",
+      "projection": false
+    },
+    {
+      "path": "runs/embedded-100x50-20261201-222923/run_failures.csv",
+      "original_artifact": "results/ingress-performance/embedded-100x50-20261201-222923/locust/run_failures.csv",
+      "original_sha256": "1e2e374080503cc3ffec5b3deff5d6a0b9d72cb9f04aae325d110250c2d2d7ed",
+      "captured_sha256": "1e2e374080503cc3ffec5b3deff5d6a0b9d72cb9f04aae325d110250c2d2d7ed",
+      "projection": false
+    },
+    {
+      "path": "runs/embedded-100x50-20261201-222923/parameters.json",
+      "original_artifact": "results/ingress-performance/embedded-100x50-20261201-222923/parameters.json",
+      "original_sha256": "03c0a0d50ba87fb0065c8882b356f254f7ddc25e6c079f98bf6ccd9e83541310",
+      "captured_sha256": "247b713a6944c8c88bfc13f68bfaec3efcbab837275c3d899da5aaab41f88bfd",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-100x100-20261201-225114/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-100x100-20261201-225114/locust/run_stats.csv",
+      "original_sha256": "17691b0fd702725d5743ea618b022821be6119cff1e89626b29bafbe31655cab",
+      "captured_sha256": "17691b0fd702725d5743ea618b022821be6119cff1e89626b29bafbe31655cab",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-100x100-20261201-225114/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-100x100-20261201-225114/locust/run_failures.csv",
+      "original_sha256": "33b37d40f3cf9047c3943e98669ab0dd2fb5df99b3844b9f3938ec789ccd0a26",
+      "captured_sha256": "33b37d40f3cf9047c3943e98669ab0dd2fb5df99b3844b9f3938ec789ccd0a26",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-100x100-20261201-225114/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-100x100-20261201-225114/parameters.json",
+      "original_sha256": "8b1a26eb3217e7746ebebb93df9265b8f0144eb7ffb6c9f860ddc211b6f287c4",
+      "captured_sha256": "b57cb60f3c0b9f0d0da97efe55a304193c4083a9602a9d4b888e0b69001d920c",
+      "projection": true
+    },
+    {
+      "path": "runs/embedded-100x100-20261201-223816/run_stats.csv",
+      "original_artifact": "results/ingress-performance/embedded-100x100-20261201-223816/locust/run_stats.csv",
+      "original_sha256": "e1a2f228320cb4c44d52a08f0df82151d8f7efb2e4b941d20ec37ae2dc7c9e34",
+      "captured_sha256": "e1a2f228320cb4c44d52a08f0df82151d8f7efb2e4b941d20ec37ae2dc7c9e34",
+      "projection": false
+    },
+    {
+      "path": "runs/embedded-100x100-20261201-223816/run_failures.csv",
+      "original_artifact": "results/ingress-performance/embedded-100x100-20261201-223816/locust/run_failures.csv",
+      "original_sha256": "2691f682411938f715e48e5a4d28984bd9ee3d620be66679984aac3262c8efb7",
+      "captured_sha256": "2691f682411938f715e48e5a4d28984bd9ee3d620be66679984aac3262c8efb7",
+      "projection": false
+    },
+    {
+      "path": "runs/embedded-100x100-20261201-223816/parameters.json",
+      "original_artifact": "results/ingress-performance/embedded-100x100-20261201-223816/parameters.json",
+      "original_sha256": "397f9f3b78177c2febe35e9a1029c125306c0e2a3b7858fc5b0f89b7d14c231e",
+      "captured_sha256": "46e3c83d782170ae8118e7920f88664ffac22851b9e440c940b58526faa039e8",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x10-20261202-023022/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x10-20261202-023022/locust/run_stats.csv",
+      "original_sha256": "e874e28cdbe6ac0065ca5241f33c00561ea492e2e4c9b836a68f200a85ecf2c0",
+      "captured_sha256": "e874e28cdbe6ac0065ca5241f33c00561ea492e2e4c9b836a68f200a85ecf2c0",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x10-20261202-023022/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x10-20261202-023022/locust/run_failures.csv",
+      "original_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "captured_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x10-20261202-023022/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x10-20261202-023022/parameters.json",
+      "original_sha256": "bb982551d4519772e085c1775836a364f8c501c77c19992ecba97cc17309b95b",
+      "captured_sha256": "edaf431e2989c1fdacd0c18da0a39136e0196cfa0571de41d692ee47be9ff0c5",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x50-20261202-024430/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x50-20261202-024430/locust/run_stats.csv",
+      "original_sha256": "8864626c762f00390bb3f6a18813d427a5d5cfaca4848b233c6510172649c235",
+      "captured_sha256": "8864626c762f00390bb3f6a18813d427a5d5cfaca4848b233c6510172649c235",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x50-20261202-024430/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x50-20261202-024430/locust/run_failures.csv",
+      "original_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "captured_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x50-20261202-024430/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x50-20261202-024430/parameters.json",
+      "original_sha256": "796aefddb54d04804cc6bd654df3786f0414b89ed99bd29bfcea67ed318bd353",
+      "captured_sha256": "9959e82076c5fdcba0d3fa3e01bc0c0343659b44341b71cd7c1bf5877480cb29",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-042351/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-042351/locust/run_stats.csv",
+      "original_sha256": "7d153e8e980a26e3dd40469e416572c0d16615838126fd0d1087803c9195c286",
+      "captured_sha256": "7d153e8e980a26e3dd40469e416572c0d16615838126fd0d1087803c9195c286",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-042351/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-042351/locust/run_failures.csv",
+      "original_sha256": "30ac622bb045c036365c7a292c7c0476d602824b6d3e6d4555281b4847588474",
+      "captured_sha256": "30ac622bb045c036365c7a292c7c0476d602824b6d3e6d4555281b4847588474",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-042351/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-042351/parameters.json",
+      "original_sha256": "71d8bc700ee78e1718877649111cc267aeceb6c4f199a35ed01b4622218a5df2",
+      "captured_sha256": "e5ef5163d64c66c249968d9282cff3df30f4ad0fcb839ed6667c15e4e3af1f3d",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-private-mixed-100x100-20261202-045535/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-private-mixed-100x100-20261202-045535/locust/run_stats.csv",
+      "original_sha256": "d67e998cb78418d5d551f715d63c13d6a2f2e49db6ffe2c81c0d2b6dc0b7f24d",
+      "captured_sha256": "d67e998cb78418d5d551f715d63c13d6a2f2e49db6ffe2c81c0d2b6dc0b7f24d",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-private-mixed-100x100-20261202-045535/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-private-mixed-100x100-20261202-045535/locust/run_failures.csv",
+      "original_sha256": "13e9d6155a0e0d55fb5bd72133f6c921611031dad2d84c3e3a543e58dc469338",
+      "captured_sha256": "13e9d6155a0e0d55fb5bd72133f6c921611031dad2d84c3e3a543e58dc469338",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-private-mixed-100x100-20261202-045535/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-private-mixed-100x100-20261202-045535/parameters.json",
+      "original_sha256": "fd26968ada550764b006719cec2f7f95fd5f568d6d19218c7d23bd98896e9f66",
+      "captured_sha256": "ddbe373844ae81f05ea50bc5b1331139978ca84435549751adb0152499f4e6ce",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-053947/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-053947/locust/run_stats.csv",
+      "original_sha256": "2ee6c4a1916a87f1f5374d0c7dbf97b097b6d99c14e0d6b2c9c6c0dbc9befe96",
+      "captured_sha256": "2ee6c4a1916a87f1f5374d0c7dbf97b097b6d99c14e0d6b2c9c6c0dbc9befe96",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-053947/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-053947/locust/run_failures.csv",
+      "original_sha256": "91e595b76fa2b5a46ea17870c34788d5fcecd49ee68acb897521cee4bc816e18",
+      "captured_sha256": "91e595b76fa2b5a46ea17870c34788d5fcecd49ee68acb897521cee4bc816e18",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-053947/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-053947/parameters.json",
+      "original_sha256": "8ea98b7395d79252cc569a62794bcd3ddbfdf180ca29478890a20f10d6cde576",
+      "captured_sha256": "81fcebc8dbdc62bcfbe8ee112becbde9e463d5575cde08d26264ccdb8f659706",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-174056/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-174056/locust/run_stats.csv",
+      "original_sha256": "c0690fa8b62236797ae1bedb342f8db12a4d24a702e91c6fe38839b9ddabca1c",
+      "captured_sha256": "c0690fa8b62236797ae1bedb342f8db12a4d24a702e91c6fe38839b9ddabca1c",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-174056/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-174056/locust/run_failures.csv",
+      "original_sha256": "3a37b4f94759de385ecfcb04cbd60cc7858cb2fb7f74a43763e88937121b59af",
+      "captured_sha256": "3a37b4f94759de385ecfcb04cbd60cc7858cb2fb7f74a43763e88937121b59af",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-174056/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-174056/parameters.json",
+      "original_sha256": "9d10a23ae50301d6f559992e9e0d2f6ea0b77126da55196e4d70e15aa5043c31",
+      "captured_sha256": "0548c38607bb71607d5254377d0bdece2b619099a5efb1fa27797e3df1672a64",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-180419/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-180419/locust/run_stats.csv",
+      "original_sha256": "5c98930441b3b61ea8774c1e31d9e23b10e904805df20d0238f1cd678f66f744",
+      "captured_sha256": "5c98930441b3b61ea8774c1e31d9e23b10e904805df20d0238f1cd678f66f744",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-180419/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-180419/locust/run_failures.csv",
+      "original_sha256": "e485999c7f5e53bab585b531ef92faad6e5a43ec9e855a5bda5ac4be1fc68ca9",
+      "captured_sha256": "e485999c7f5e53bab585b531ef92faad6e5a43ec9e855a5bda5ac4be1fc68ca9",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x100-20261202-180419/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x100-20261202-180419/parameters.json",
+      "original_sha256": "3bba4079d3911429bc511c625bd36bdf7f0a8f08e55b2b03df846ff097b68328",
+      "captured_sha256": "f2a5c67a9b121eccf1c207f9250260c1f4602d9c78a5fee7dc2e783228750eb8",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-223919/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-223919/locust/run_stats.csv",
+      "original_sha256": "545e6e3f5b19c4c9ec60997cbb61a63ab7af94280b51c991cb14ca7030cc3819",
+      "captured_sha256": "545e6e3f5b19c4c9ec60997cbb61a63ab7af94280b51c991cb14ca7030cc3819",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-223919/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-223919/locust/run_failures.csv",
+      "original_sha256": "3125add8627d6e421cdbebeceb1a7716c0242a7e71c65f4adcffd1d377ef028d",
+      "captured_sha256": "3125add8627d6e421cdbebeceb1a7716c0242a7e71c65f4adcffd1d377ef028d",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-223919/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-223919/parameters.json",
+      "original_sha256": "661288e55f97af30c89c864c92d05d23efe661a6e22292f872898cdf3c879909",
+      "captured_sha256": "b56847591f298b6b966088661a7774488909f3a68624f1b877da9ebdf06194bf",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-230301/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-230301/locust/run_stats.csv",
+      "original_sha256": "7870b9f83d646b07d2a530d9aea7bb357a6911db80880752ade25c7b93eb84d9",
+      "captured_sha256": "7870b9f83d646b07d2a530d9aea7bb357a6911db80880752ade25c7b93eb84d9",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-230301/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-230301/locust/run_failures.csv",
+      "original_sha256": "7f962c2879a51c4cc0c8b919af43ef7ef837ee960fccf5143c5bb6729f3ef81a",
+      "captured_sha256": "7f962c2879a51c4cc0c8b919af43ef7ef837ee960fccf5143c5bb6729f3ef81a",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-1000x10-20261202-230301/parameters.json",
+      "original_artifact": "results/ingress-performance/proxy-mixed-1000x10-20261202-230301/parameters.json",
+      "original_sha256": "1456f8574d27b1066baeddcbb87d7d1e46be1a7380fb7e8a4b65cb4c2655ab9d",
+      "captured_sha256": "a46b10bee4847362776e443ab866619f9f1b6686f490b72ffee84e0383dbf93e",
+      "projection": true
+    },
+    {
+      "path": "2000-sandboxes/RESULTS.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/RESULTS.json",
+      "original_sha256": "9bba21af67e7804e7ec0a5ba07cdf6eb72e0236a1dd46f5c96ee2c4df03183ab",
+      "captured_sha256": "6d9c41a453d0153870d93bcd2b3f83593a826eb257f63cf76b31167f563ca4c9",
+      "projection": true
+    },
+    {
+      "path": "2000-sandboxes/source.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/source.json",
+      "original_sha256": "615c5c998a9b58b959b9a5ffc19b40398d094ecc9846a2e899b2cb7c41419816",
+      "captured_sha256": "51f589bfac968c42ddf68e68ab7d8e6e3806591413da78e5e82c55215156ca37",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-2000x10-20261203-233120/run_stats.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/runs/proxy-mixed-2000x10-20261203-233120/locust/run_stats.csv",
+      "original_sha256": "ffd715afc045946dde3dbd2dca5dbda558092d218ac38f6537747473edf7d694",
+      "captured_sha256": "ffd715afc045946dde3dbd2dca5dbda558092d218ac38f6537747473edf7d694",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-2000x10-20261203-233120/run_failures.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/runs/proxy-mixed-2000x10-20261203-233120/locust/run_failures.csv",
+      "original_sha256": "d95766617d3ecdfce97de10ba6bc98964855785d71ada0c868f9de353b6aa068",
+      "captured_sha256": "d95766617d3ecdfce97de10ba6bc98964855785d71ada0c868f9de353b6aa068",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-2000x10-20261203-233120/allocation-full.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/runs/proxy-mixed-2000x10-20261203-233120/locust/allocation-full.json",
+      "original_sha256": "7ce612e06502f3a1a6b4613e435e0ab915ce46f66eb2ac0614c7e052a83b0087",
+      "captured_sha256": "7ce612e06502f3a1a6b4613e435e0ab915ce46f66eb2ac0614c7e052a83b0087",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-2000x10-20261203-233120/parameters.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/runs/proxy-mixed-2000x10-20261203-233120/parameters.json",
+      "original_sha256": "f630b6f7ec841e332a31af0c358f4ff8297f85b14256f417e842f622090b1eb0",
+      "captured_sha256": "053b86c641fd1d0a216cd0a5efeb2a57ae1e9ea7d47b2fc37a52034379dcffb5",
+      "projection": true
+    },
+    {
+      "path": "3000-sandboxes/RESULTS.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/RESULTS.json",
+      "original_sha256": "59a5cf3f2bb5f359ab1ac5e9abd139bf0e32902cad0c714592db0516e4a59621",
+      "captured_sha256": "9555de8deac88ed86dc43169fdbf1f8a9a1d38bf39753d3c45cbb62a54cfa687",
+      "projection": true
+    },
+    {
+      "path": "3000-sandboxes/source.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/source.json",
+      "original_sha256": "0ed60dee4ca79199f56735e8e9d18e4e1e6da7961599a810a8ae1269a05f8ac8",
+      "captured_sha256": "67fa343d0cfc9bad7043811967b938cc056362f05dbc68866a102e72023f5015",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-021913/run_stats.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/runs/proxy-mixed-3000x10-20261204-021913/locust/run_stats.csv",
+      "original_sha256": "681cbdcc9c85bd5f15db8f9b39cda7375c09ebac625e12322b2bb7e16f66b959",
+      "captured_sha256": "681cbdcc9c85bd5f15db8f9b39cda7375c09ebac625e12322b2bb7e16f66b959",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-021913/run_failures.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/runs/proxy-mixed-3000x10-20261204-021913/locust/run_failures.csv",
+      "original_sha256": "b271f78dcd52b5fe645a91111df54b0de9b152135a1d5927192c9e050234afe9",
+      "captured_sha256": "b271f78dcd52b5fe645a91111df54b0de9b152135a1d5927192c9e050234afe9",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-021913/allocation-full.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/runs/proxy-mixed-3000x10-20261204-021913/locust/allocation-full.json",
+      "original_sha256": "286b408d02aba123035a7a74a894e7994a274a5b07d282436ebe9d27f938f57e",
+      "captured_sha256": "286b408d02aba123035a7a74a894e7994a274a5b07d282436ebe9d27f938f57e",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-021913/parameters.json",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/runs/proxy-mixed-3000x10-20261204-021913/parameters.json",
+      "original_sha256": "3abdcfc2761286bef646becc93c0e81041b415711e0a2577e228b1f1ff772bdf",
+      "captured_sha256": "c339cc0771d7db16b093b2617e2abbb9a6ac05b62ca48f496b79ad68f03119a5",
+      "projection": true
+    },
+    {
+      "path": "3000-three-gateways/RESULTS.json",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/RESULTS.json",
+      "original_sha256": "0f2fcbfcfcd01c8783ed1deda80e20b0c00c7e7076fe618d05942a91c77ed822",
+      "captured_sha256": "d3e08006e82e23ee2c9e85fd77056062165a9290b102374a7dfb948033851950",
+      "projection": true
+    },
+    {
+      "path": "3000-three-gateways/source.json",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/source.json",
+      "original_sha256": "28db24a9aef585d2b2bf56a3a2f7092db2d36747db2e546bab4305544dc713f8",
+      "captured_sha256": "bfd8522299faddd95b2c117a6ed09f77a2981d96a75276a7ecd578bcd4dc51c7",
+      "projection": true
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-174607/run_stats.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/runs/proxy-mixed-3000x10-20261204-174607/locust/run_stats.csv",
+      "original_sha256": "49fcfacd04479ff16ea630e105dfdbf7181632c9834a54ec4c1804e05a28b426",
+      "captured_sha256": "49fcfacd04479ff16ea630e105dfdbf7181632c9834a54ec4c1804e05a28b426",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-174607/run_failures.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/runs/proxy-mixed-3000x10-20261204-174607/locust/run_failures.csv",
+      "original_sha256": "c9dc798696794a38e8a5e3897085a7fafd54d2163da48c3150f79486b6a5cb7b",
+      "captured_sha256": "c9dc798696794a38e8a5e3897085a7fafd54d2163da48c3150f79486b6a5cb7b",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-174607/allocation-full.json",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/runs/proxy-mixed-3000x10-20261204-174607/locust/allocation-full.json",
+      "original_sha256": "0f1613d6755adaee0ba599bb64f23e98fa03b582d08ac824984729c320c773da",
+      "captured_sha256": "0f1613d6755adaee0ba599bb64f23e98fa03b582d08ac824984729c320c773da",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-174607/parameters.json",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/runs/proxy-mixed-3000x10-20261204-174607/parameters.json",
+      "original_sha256": "7f26d1aec07dbb836dfcf4c955f0514041e6784e4e09a608f7db92e9202fca7d",
+      "captured_sha256": "5b524389e47f5cfbc348ddb24a4dadd37e06b7a590e4bf184f2d058e33c05062",
+      "projection": true
+    },
+    {
+      "path": "20-sandboxes/SUMMARY.json",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/SUMMARY.json",
+      "original_sha256": "1fddd3bc9c32cbf4d76c9130511f119f54254f0129a5ba2f0f80f161f7df1393",
+      "captured_sha256": "1fddd3bc9c32cbf4d76c9130511f119f54254f0129a5ba2f0f80f161f7df1393",
+      "projection": false
+    },
+    {
+      "path": "20-sandboxes/functional-checks.json",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/functional-checks.json",
+      "original_sha256": "cb61f99da8746d28f0df9cb768f9ef3c02de64095bb0d47111177314106c9b92",
+      "captured_sha256": "cb61f99da8746d28f0df9cb768f9ef3c02de64095bb0d47111177314106c9b92",
+      "projection": false
+    },
+    {
+      "path": "20-sandboxes/source.json",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/source-plan.json",
+      "original_sha256": "280df6d7d5ae5e004cc7edb3212a33d284140795ca7268bfa32e37be2d36b64d",
+      "captured_sha256": "280df6d7d5ae5e004cc7edb3212a33d284140795ca7268bfa32e37be2d36b64d",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-20x10-20261204-212028/run_stats.csv",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/proxy-mixed-20x10-20261204-212028/locust/run_stats.csv",
+      "original_sha256": "34a7c67333ac1772510e6a2c08e61122395490f6ce2de7dd2aa41c9a2316b5ff",
+      "captured_sha256": "34a7c67333ac1772510e6a2c08e61122395490f6ce2de7dd2aa41c9a2316b5ff",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-20x10-20261204-212028/run_failures.csv",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/proxy-mixed-20x10-20261204-212028/locust/run_failures.csv",
+      "original_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "captured_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-20x10-20261204-212028/allocation-full.json",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/proxy-mixed-20x10-20261204-212028/locust/allocation-full.json",
+      "original_sha256": "aa66bb0966f7d4ae0ad1fa4de1abc9a1b293ea3aa3d82dcb9d957fa3f173f3d9",
+      "captured_sha256": "aa66bb0966f7d4ae0ad1fa4de1abc9a1b293ea3aa3d82dcb9d957fa3f173f3d9",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-20x10-20261204-212028/parameters.json",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/proxy-mixed-20x10-20261204-212028/parameters.json",
+      "original_sha256": "e3b7505a51bda9397d9bfc407cc8ef25763e271a1fa890558a98128ad6fe64e1",
+      "captured_sha256": "457888e628fb91b5596bb5303239859b8bcf7dd38a65821b0472523fefb8ec1c",
+      "projection": true
+    },
+    {
+      "path": "20-sandboxes/registration.jsonl",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/registration.jsonl",
+      "original_sha256": "9cdccfff5ffa16713dbecd913e46509c992b60959f568f9c81c1e816e214b44e",
+      "captured_sha256": "9cdccfff5ffa16713dbecd913e46509c992b60959f568f9c81c1e816e214b44e",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-2000x10-20261203-233120/population-history.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-2000-allocated-soak-v1/runs/proxy-mixed-2000x10-20261203-233120/locust/run_stats_history.csv",
+      "original_sha256": "51eb59e32a272e16c5b814bb9581d1ef69a0deff76a9e7d6af89211b2403bd65",
+      "captured_sha256": "bf925ca503694a3c890f8e74f2f6f8336588181a5d518918b35e280e409fe18d",
+      "projection": "Aggregate-only history with selected population/throughput/cumulative-count columns"
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-021913/population-history.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261202/installation-gc-fix-3000-allocated-soak-v1/runs/proxy-mixed-3000x10-20261204-021913/locust/run_stats_history.csv",
+      "original_sha256": "b81d35d50010b7c1e3e746b0f8b26dd09da83aa2eccecfecfa2ed8186c389551",
+      "captured_sha256": "bfb1f062905747edb293769b9129d20ef7649c89dff4428abc1d301be9c51768",
+      "projection": "Aggregate-only history with selected population/throughput/cumulative-count columns"
+    },
+    {
+      "path": "runs/proxy-mixed-3000x10-20261204-174607/population-history.csv",
+      "original_artifact": "plans/attachment-routing-perf-20261204/three-gateways-3000-v1/runs/proxy-mixed-3000x10-20261204-174607/locust/run_stats_history.csv",
+      "original_sha256": "6df2f8b261372adba517b03664f249b584fcb72b586b101547b212cacc1206b2",
+      "captured_sha256": "eb67e96f74858ed3fb4d7323ba80028ef7725ac3242a7d4a9ce94f3a2f187e21",
+      "projection": "Aggregate-only history with selected population/throughput/cumulative-count columns"
+    },
+    {
+      "path": "runs/proxy-mixed-20x10-20261204-212028/population-history.csv",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/runs/proxy-mixed-20x10-20261204-212028/locust/run_stats_history.csv",
+      "original_sha256": "cb4b3757d5bb5577e8a4b9b951cbf185551c62708ce7e8b3cc07ab86e19adfbd",
+      "captured_sha256": "e75d01958782f87f7fb4d8470538ccc2380ca33ca540cf9e41ada889b4106411",
+      "projection": "Aggregate-only history with selected population/throughput/cumulative-count columns"
+    },
+    {
+      "path": "runs/proxy-mixed-discovery-isolation-100x10-20261202-044929/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-discovery-isolation-100x10-20261202-044929/locust/run_stats.csv",
+      "original_sha256": "e467c280abbd1260822557f58399da62683e771685cad03566d4fd81dd7293a4",
+      "captured_sha256": "e467c280abbd1260822557f58399da62683e771685cad03566d4fd81dd7293a4",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-discovery-isolation-100x10-20261202-044929/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-discovery-isolation-100x10-20261202-044929/locust/run_failures.csv",
+      "original_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "captured_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-proxy-rollout-100x10-20261202-050618/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-proxy-rollout-100x10-20261202-050618/locust/run_stats.csv",
+      "original_sha256": "705321a2c66c0d5a59fa2c1c85ebdb6e59357eec8c356c87e69a6a28ef0769af",
+      "captured_sha256": "705321a2c66c0d5a59fa2c1c85ebdb6e59357eec8c356c87e69a6a28ef0769af",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-proxy-rollout-100x10-20261202-050618/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-proxy-rollout-100x10-20261202-050618/locust/run_failures.csv",
+      "original_sha256": "8698901a9dbead205c7f283cff0dad37dd1eb43f1100d839b00bc9f391bca2c2",
+      "captured_sha256": "8698901a9dbead205c7f283cff0dad37dd1eb43f1100d839b00bc9f391bca2c2",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x10-20261202-051246/run_stats.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x10-20261202-051246/locust/run_stats.csv",
+      "original_sha256": "fca6940fa85215307d582a553973317a5adee3da6ed35ec918de28ada14a6599",
+      "captured_sha256": "fca6940fa85215307d582a553973317a5adee3da6ed35ec918de28ada14a6599",
+      "projection": false
+    },
+    {
+      "path": "runs/proxy-mixed-100x10-20261202-051246/run_failures.csv",
+      "original_artifact": "results/ingress-performance/proxy-mixed-100x10-20261202-051246/locust/run_failures.csv",
+      "original_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "captured_sha256": "ecadae309edce3f98facc62c31013d2720c05029732a1bb3d8f288639ffc3736",
+      "projection": false
+    },
+    {
+      "path": "comparisons/route-churn-under-load-proxy-mixed-100x10-20261202-051246.json",
+      "original_artifact": "results/ingress-performance/route-churn-under-load-proxy-mixed-100x10-20261202-051246.json",
+      "original_sha256": "54f207e6c432524d76c76acf1ea15b00a62dd0e8bc12de925f7d5b38f63546e1",
+      "captured_sha256": "54f207e6c432524d76c76acf1ea15b00a62dd0e8bc12de925f7d5b38f63546e1",
+      "projection": false
+    }
+  ]
+}

@@ -1,0 +1,140 @@
+{"sandbox": "perf001", "event": "create_ack", "at": 1796419056.7059278, "seconds": 0.9829168319702148}
+{"sandbox": "perf003", "event": "create_ack", "at": 1796419056.71877, "seconds": 0.9926700592041016}
+{"sandbox": "perf002", "event": "create_ack", "at": 1796419056.767426, "seconds": 1.0551300048828125}
+{"sandbox": "perf000", "event": "create_ack", "at": 1796419056.8642719, "seconds": 1.1523208618164062}
+{"sandbox": "perf001", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419069.951096, "seconds": 0.38418006896972656}
+{"sandbox": "perf001", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419070.336756, "seconds": 0.37749791145324707}
+{"sandbox": "perf000", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419072.243159, "seconds": 0.362760066986084}
+{"sandbox": "perf002", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419072.268925, "seconds": 0.34494495391845703}
+{"sandbox": "perf000", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419072.603295, "seconds": 0.3532600402832031}
+{"sandbox": "perf002", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419072.6189399, "seconds": 0.3477177619934082}
+{"sandbox": "perf003", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419072.930742, "seconds": 0.3558349609375}
+{"sandbox": "perf003", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419073.305599, "seconds": 0.36910390853881836}
+{"sandbox": "perf003", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419078.1177542, "seconds": 5.542846918106079}
+{"sandbox": "perf003", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419079.5470145, "probe_started_at": 1796419079.4525344, "attempts": 1, "event": "first_success", "at": 1796419079.571421, "seconds": 6.996513843536377}
+{"sandbox": "perf003", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419079.895283, "seconds": 6.95878791809082}
+{"sandbox": "perf003", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419080.715338, "probe_started_at": 1796419080.6417496, "attempts": 1, "event": "first_success", "at": 1796419080.738803, "seconds": 7.802308797836304}
+{"sandbox": "perf001", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419081.623339, "seconds": 12.056424140930176}
+{"sandbox": "perf004", "event": "create_ack", "at": 1796419081.9418309, "seconds": 0.8252427577972412}
+{"sandbox": "perf001", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419082.321821, "probe_started_at": 1796419082.2549899, "attempts": 1, "event": "first_success", "at": 1796419082.341952, "seconds": 12.775036096572876}
+{"sandbox": "perf001", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419082.348533, "seconds": 12.389276027679443}
+{"sandbox": "perf001", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419083.046386, "probe_started_at": 1796419082.9537897, "attempts": 1, "event": "first_success", "at": 1796419083.073153, "seconds": 13.113894939422607}
+{"sandbox": "perf002", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419083.581577, "seconds": 11.657597064971924}
+{"sandbox": "perf000", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419083.5816698, "seconds": 11.701270818710327}
+{"sandbox": "perf005", "event": "create_ack", "at": 1796419084.358591, "seconds": 0.9224388599395752}
+{"sandbox": "perf002", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419084.3525138, "probe_started_at": 1796419084.24743, "attempts": 1, "event": "first_success", "at": 1796419084.375972, "seconds": 12.451993227005005}
+{"sandbox": "perf002", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419084.377527, "seconds": 12.10630488395691}
+{"sandbox": "perf000", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419084.358109, "probe_started_at": 1796419084.2425056, "attempts": 1, "event": "first_success", "at": 1796419084.382488, "seconds": 12.502089023590088}
+{"sandbox": "perf000", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419084.385267, "seconds": 12.135231971740723}
+{"sandbox": "perf002", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419085.109686, "probe_started_at": 1796419085.0219054, "attempts": 1, "event": "first_success", "at": 1796419085.130997, "seconds": 12.859774827957153}
+{"sandbox": "perf000", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419085.1125875, "probe_started_at": 1796419085.0268352, "attempts": 1, "event": "first_success", "at": 1796419085.1362329, "seconds": 12.886197805404663}
+{"sandbox": "perf006", "event": "create_ack", "at": 1796419086.357018, "seconds": 0.8706150054931641}
+{"sandbox": "perf007", "event": "create_ack", "at": 1796419086.393737, "seconds": 0.9068970680236816}
+{"sandbox": "perf004", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419094.0552099, "seconds": 0.36710381507873535}
+{"sandbox": "perf004", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419094.4597912, "seconds": 0.39723992347717285}
+{"sandbox": "perf005", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419097.086865, "seconds": 0.3551509380340576}
+{"sandbox": "perf005", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419097.4692428, "seconds": 0.3721778392791748}
+{"sandbox": "perf006", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419100.3676832, "seconds": 0.3789031505584717}
+{"sandbox": "perf006", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419100.7339551, "seconds": 0.3653531074523926}
+{"sandbox": "perf007", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419102.361494, "seconds": 0.37572407722473145}
+{"sandbox": "perf007", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419102.7286222, "seconds": 0.36629724502563477}
+{"sandbox": "perf004", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419105.7094882, "seconds": 12.021382093429565}
+{"sandbox": "perf004", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419106.4831405, "probe_started_at": 1796419106.3694422, "attempts": 1, "event": "first_success", "at": 1796419106.5084958, "seconds": 12.820389747619629}
+{"sandbox": "perf004", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419106.510726, "seconds": 12.448173999786377}
+{"sandbox": "perf004", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419107.2753987, "probe_started_at": 1796419107.1854439, "attempts": 1, "event": "first_success", "at": 1796419107.2980852, "seconds": 13.235533237457275}
+{"sandbox": "perf008", "event": "create_ack", "at": 1796419108.6065438, "seconds": 0.9286739826202393}
+{"sandbox": "perf005", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419109.223371, "seconds": 12.491657018661499}
+{"sandbox": "perf005", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419109.9126859, "probe_started_at": 1796419109.8552701, "attempts": 1, "event": "first_success", "at": 1796419109.9355829, "seconds": 13.203870058059692}
+{"sandbox": "perf005", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419109.936237, "seconds": 12.839173078536987}
+{"sandbox": "perf005", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419110.6066716, "probe_started_at": 1796419110.531815, "attempts": 1, "event": "first_success", "at": 1796419110.6333098, "seconds": 13.536244869232178}
+{"sandbox": "perf009", "event": "create_ack", "at": 1796419111.898575, "seconds": 0.916846752166748}
+{"sandbox": "perf006", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419112.738039, "seconds": 12.749258995056152}
+{"sandbox": "perf006", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419113.4324713, "probe_started_at": 1796419113.3623571, "attempts": 1, "event": "first_success", "at": 1796419113.454928, "seconds": 13.466147899627686}
+{"sandbox": "perf006", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419113.456345, "seconds": 13.08774209022522}
+{"sandbox": "perf006", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419114.1777854, "probe_started_at": 1796419114.1175878, "attempts": 1, "event": "first_success", "at": 1796419114.199326, "seconds": 13.83072304725647}
+{"sandbox": "perf007", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419114.457501, "seconds": 12.471731901168823}
+{"sandbox": "perf007", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419115.1336212, "probe_started_at": 1796419115.065492, "attempts": 1, "event": "first_success", "at": 1796419115.156539, "seconds": 13.170768976211548}
+{"sandbox": "perf007", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419115.157878, "seconds": 12.795554161071777}
+{"sandbox": "perf010", "event": "create_ack", "at": 1796419115.4282858, "seconds": 0.9025728702545166}
+{"sandbox": "perf007", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419115.8476536, "probe_started_at": 1796419115.7932842, "attempts": 1, "event": "first_success", "at": 1796419115.875745, "seconds": 13.513420104980469}
+{"sandbox": "perf011", "event": "create_ack", "at": 1796419117.108119, "seconds": 0.8757131099700928}
+{"sandbox": "perf008", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419121.477464, "seconds": 0.4248170852661133}
+{"sandbox": "perf008", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419121.861912, "seconds": 0.3768272399902344}
+{"sandbox": "perf009", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419125.252584, "seconds": 0.3609600067138672}
+{"sandbox": "perf009", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419125.5985012, "seconds": 0.34441399574279785}
+{"sandbox": "perf008", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419126.114197, "seconds": 5.061550140380859}
+{"sandbox": "perf008", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419126.8032935, "probe_started_at": 1796419126.7270193, "attempts": 1, "event": "first_success", "at": 1796419126.824391, "seconds": 5.771744012832642}
+{"sandbox": "perf008", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419126.8252459, "seconds": 5.340161085128784}
+{"sandbox": "perf008", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419127.493722, "probe_started_at": 1796419127.438998, "attempts": 1, "event": "first_success", "at": 1796419127.5202932, "seconds": 6.035207271575928}
+{"sandbox": "perf010", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419128.242186, "seconds": 0.3348701000213623}
+{"sandbox": "perf010", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419128.58306, "seconds": 0.3405129909515381}
+{"sandbox": "perf012", "event": "create_ack", "at": 1796419128.7615519, "seconds": 0.8729848861694336}
+{"sandbox": "perf009", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419129.617936, "seconds": 4.726311922073364}
+{"sandbox": "perf009", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419130.3000174, "probe_started_at": 1796419130.2216282, "attempts": 1, "event": "first_success", "at": 1796419130.328962, "seconds": 5.43733811378479}
+{"sandbox": "perf009", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419130.330195, "seconds": 5.076107025146484}
+{"sandbox": "perf009", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419131.0416703, "probe_started_at": 1796419130.9574955, "attempts": 1, "event": "first_success", "at": 1796419131.0634508, "seconds": 5.809362888336182}
+{"sandbox": "perf011", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419131.491394, "seconds": 0.393906831741333}
+{"sandbox": "perf011", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419131.822668, "seconds": 0.33086681365966797}
+{"sandbox": "perf013", "event": "create_ack", "at": 1796419132.306251, "seconds": 0.8873851299285889}
+{"sandbox": "perf010", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419140.125212, "seconds": 12.217895984649658}
+{"sandbox": "perf010", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419140.8428514, "probe_started_at": 1796419140.7879527, "attempts": 1, "event": "first_success", "at": 1796419140.867199, "seconds": 12.959882974624634}
+{"sandbox": "perf010", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419140.869343, "seconds": 12.626796007156372}
+{"sandbox": "perf012", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419141.4900532, "seconds": 0.35289907455444336}
+{"sandbox": "perf010", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419141.5442197, "probe_started_at": 1796419141.4849446, "attempts": 1, "event": "first_success", "at": 1796419141.5641549, "seconds": 13.321607828140259}
+{"sandbox": "perf012", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419141.837358, "seconds": 0.345322847366333}
+{"sandbox": "perf014", "event": "create_ack", "at": 1796419142.7770529, "seconds": 0.8553557395935059}
+{"sandbox": "perf011", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419143.526297, "seconds": 12.428809881210327}
+{"sandbox": "perf011", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419144.1940224, "probe_started_at": 1796419144.1357942, "attempts": 1, "event": "first_success", "at": 1796419144.221601, "seconds": 13.12411379814148}
+{"sandbox": "perf011", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419144.223532, "seconds": 12.731729745864868}
+{"sandbox": "perf011", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419144.971155, "probe_started_at": 1796419144.8689432, "attempts": 1, "event": "first_success", "at": 1796419144.9953852, "seconds": 13.503582954406738}
+{"sandbox": "perf013", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419145.384537, "seconds": 0.35585808753967285}
+{"sandbox": "perf013", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419145.740662, "seconds": 0.35514283180236816}
+{"sandbox": "perf015", "event": "create_ack", "at": 1796419146.1918368, "seconds": 0.8413658142089844}
+{"sandbox": "perf012", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419154.013976, "seconds": 12.876821994781494}
+{"sandbox": "perf012", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419154.8727927, "probe_started_at": 1796419154.788642, "attempts": 1, "event": "first_success", "at": 1796419154.903263, "seconds": 13.766108989715576}
+{"sandbox": "perf012", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419154.905071, "seconds": 13.413035869598389}
+{"sandbox": "perf014", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419155.511213, "seconds": 0.35672593116760254}
+{"sandbox": "perf012", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419155.7286782, "probe_started_at": 1796419155.6234581, "attempts": 1, "event": "first_success", "at": 1796419155.752228, "seconds": 14.26019287109375}
+{"sandbox": "perf014", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419155.864502, "seconds": 0.3480679988861084}
+{"sandbox": "perf016", "event": "create_ack", "at": 1796419156.9464698, "seconds": 0.824138879776001}
+{"sandbox": "perf013", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419157.501269, "seconds": 12.472590208053589}
+{"sandbox": "perf013", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419158.2445042, "probe_started_at": 1796419158.1742096, "attempts": 1, "event": "first_success", "at": 1796419158.264163, "seconds": 13.23548412322998}
+{"sandbox": "perf013", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419158.265284, "seconds": 12.879763841629028}
+{"sandbox": "perf015", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419158.5568159, "seconds": 0.3741588592529297}
+{"sandbox": "perf015", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419158.9145951, "seconds": 0.3530890941619873}
+{"sandbox": "perf013", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419158.9268153, "probe_started_at": 1796419158.870167, "attempts": 1, "event": "first_success", "at": 1796419158.9490938, "seconds": 13.563573598861694}
+{"sandbox": "perf017", "event": "create_ack", "at": 1796419160.244402, "seconds": 0.9544887542724609}
+{"sandbox": "perf015", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419162.751819, "seconds": 4.5691609382629395}
+{"sandbox": "perf015", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419163.4223194, "probe_started_at": 1796419163.3639066, "attempts": 1, "event": "first_success", "at": 1796419163.4431748, "seconds": 5.260516881942749}
+{"sandbox": "perf015", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419163.446342, "seconds": 4.884835958480835}
+{"sandbox": "perf015", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419164.1009681, "probe_started_at": 1796419164.0216134, "attempts": 1, "event": "first_success", "at": 1796419164.125744, "seconds": 5.56423807144165}
+{"sandbox": "perf018", "event": "create_ack", "at": 1796419165.3338602, "seconds": 0.8591873645782471}
+{"sandbox": "perf014", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419166.168437, "seconds": 11.013949871063232}
+{"sandbox": "perf014", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419166.8301594, "probe_started_at": 1796419166.7656832, "attempts": 1, "event": "first_success", "at": 1796419166.855031, "seconds": 11.700543880462646}
+{"sandbox": "perf014", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419166.855671, "seconds": 11.339236974716187}
+{"sandbox": "perf014", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419167.622269, "probe_started_at": 1796419167.5514808, "attempts": 1, "event": "first_success", "at": 1796419167.644724, "seconds": 12.128289937973022}
+{"sandbox": "perf016", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419168.592494, "seconds": 0.33840107917785645}
+{"sandbox": "perf019", "event": "create_ack", "at": 1796419168.9131, "seconds": 0.9016530513763428}
+{"sandbox": "perf016", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419168.951092, "seconds": 0.3553438186645508}
+{"sandbox": "perf017", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419172.643167, "seconds": 0.3743271827697754}
+{"sandbox": "perf017", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419173.0142379, "seconds": 0.36370420455932617}
+{"sandbox": "perf018", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419176.652695, "seconds": 0.35518574714660645}
+{"sandbox": "perf018", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419177.068822, "seconds": 0.4105498790740967}
+{"sandbox": "perf016", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419180.128441, "seconds": 11.87434697151184}
+{"sandbox": "perf016", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419181.0347548, "probe_started_at": 1796419180.9451709, "attempts": 1, "event": "first_success", "at": 1796419181.067709, "seconds": 12.813614845275879}
+{"sandbox": "perf016", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419181.068625, "seconds": 12.472876787185669}
+{"sandbox": "perf016", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419181.7361684, "probe_started_at": 1796419181.6808693, "attempts": 1, "event": "first_success", "at": 1796419181.7626529, "seconds": 13.16690468788147}
+{"sandbox": "perf018", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419181.871684, "seconds": 5.574174880981445}
+{"sandbox": "perf018", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419182.5741563, "probe_started_at": 1796419182.5002048, "attempts": 1, "event": "first_success", "at": 1796419182.599607, "seconds": 6.302097797393799}
+{"sandbox": "perf018", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419182.601048, "seconds": 5.9427759647369385}
+{"sandbox": "perf019", "service": "web", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419182.689364, "seconds": 0.357759952545166}
+{"sandbox": "perf019", "service": "api", "fresh_sandbox": true, "event": "expose_ack", "at": 1796419183.0457752, "seconds": 0.349149227142334}
+{"sandbox": "perf018", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419183.3098998, "probe_started_at": 1796419183.2503731, "attempts": 1, "event": "first_success", "at": 1796419183.331944, "seconds": 6.673672914505005}
+{"sandbox": "perf017", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419183.628381, "seconds": 11.359541177749634}
+{"sandbox": "perf017", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419184.3803189, "probe_started_at": 1796419184.3003707, "attempts": 1, "event": "first_success", "at": 1796419184.40492, "seconds": 12.136080265045166}
+{"sandbox": "perf017", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419184.406045, "seconds": 11.755510091781616}
+{"sandbox": "perf017", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419185.0515056, "probe_started_at": 1796419184.9969912, "attempts": 1, "event": "first_success", "at": 1796419185.0700219, "seconds": 12.419486999511719}
+{"sandbox": "perf019", "service": "web", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419193.8978329, "seconds": 11.566228866577148}
+{"sandbox": "perf019", "service": "web", "fresh_sandbox": true, "first_success_at": 1796419194.6410153, "probe_started_at": 1796419194.5542521, "attempts": 1, "event": "first_success", "at": 1796419194.666212, "seconds": 12.33460807800293}
+{"sandbox": "perf019", "service": "api", "fresh_sandbox": true, "event": "discovery_visible", "at": 1796419194.666826, "seconds": 11.970200061798096}
+{"sandbox": "perf019", "service": "api", "fresh_sandbox": true, "first_success_at": 1796419195.3959525, "probe_started_at": 1796419195.345959, "attempts": 1, "event": "first_success", "at": 1796419195.419948, "seconds": 12.72332215309143}

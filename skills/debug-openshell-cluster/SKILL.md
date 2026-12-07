@@ -2087,3 +2087,10 @@ mounted Envoy bootstrap and keep application certificates on supervisors. Match
 the loaded dynamic module ABI to the pinned Envoy image. Discovery
 readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
+
+For service-exposure performance investigations, record OpenShell gateway,
+public application Envoy, discovery-proxy and shared-supervisor replica counts
+separately. Application traffic bypasses the OpenShell gateways on this path.
+Check generator placement, exact client population, worker heartbeats and DNS
+failures before attributing a load result to discovery or supervisor capacity;
+keep control-plane restarts separate from application request failures.

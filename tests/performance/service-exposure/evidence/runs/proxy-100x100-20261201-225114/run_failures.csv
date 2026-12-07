@@ -1,0 +1,309 @@
+Method,Name,Error,Occurrences
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf042/api)"")",86
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf065/api)"")",8
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf003/api)"")",15
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf080/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf016/api)"")",67
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf078/api)"")",74
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf017/web)"")",6
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf078/api)"")",1
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://cnhhwjgaos75uca5.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf026/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf034/web)"")",68
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf085/web)"")",14
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf033/api)"")",18
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf067/api)"")",28
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf055/api)"")",4
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf029/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf096/web)"")",73
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf013/api)"")",11
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf024/web)"")",46
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf090/web)"")",82
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf037/web)"")",6
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf053/api)"")",21
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://nb76xixycn33b76n.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf006/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf008/api)"")",57
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf024/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf024/api)"")",56
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf067/web)"")",22
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf080/api)"")",64
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf002/web)"")",22
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf042/web)"")",80
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf090/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf080/web)"")",64
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf056/api)"")",48
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf023/api)"")",3
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf069/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf082/api)"")",82
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf079/api)"")",11
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf022/api)"")",25
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf062/api)"")",63
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf088/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf090/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf036/api)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf060/web)"")",84
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf052/api)"")",47
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf029/web)"")",10
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf081/api)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf040/web)"")",64
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf035/api)"")",18
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf017/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf048/api)"")",64
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf071/web)"")",11
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf028/web)"")",68
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf075/web)"")",3
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf075/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf061/web)"")",16
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf064/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf099/api)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf000/web)"")",23
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf055/web)"")",4
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf045/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf015/web)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf030/web)"")",68
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf008/web)"")",63
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf099/api)"")",12
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf062/web)"")",2
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf019/api)"")",2
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf045/api)"")",5
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf058/api)"")",56
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf013/web)"")",21
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf059/web)"")",2
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf028/web)"")",2
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf027/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf053/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf009/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf069/api)"")",18
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf026/api)"")",81
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf044/api)"")",83
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf032/api)"")",65
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf005/api)"")",16
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf058/web)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf007/web)"")",14
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf057/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf051/api)"")",5
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf051/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf041/api)"")",9
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf004/web)"")",67
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf044/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf001/api)"")",11
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf008/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf098/api)"")",83
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf078/web)"")",67
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf029/api)"")",16
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf048/web)"")",67
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf010/web)"")",94
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf083/api)"")",16
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf033/web)"")",8
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf073/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf004/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf074/api)"")",19
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf063/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf015/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf069/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf028/api)"")",73
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf042/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf089/web)"")",17
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf012/web)"")",71
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf005/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf098/web)"")",74
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf077/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf018/api)"")",32
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf093/web)"")",18
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf043/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf038/api)"")",72
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf084/api)"")",34
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf043/api)"")",5
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf095/web)"")",22
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf060/api)"")",71
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf094/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf046/web)"")",41
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf068/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf006/api)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf017/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf026/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf015/api)"")",4
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf080/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf021/api)"")",17
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf078/web)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf069/web)"")",16
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf094/api)"")",88
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf050/api)"")",3
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf020/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf012/api)"")",61
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf054/web)"")",65
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf006/api)"")",70
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf050/api)"")",22
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf038/web)"")",75
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf054/api)"")",83
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf097/api)"")",17
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf006/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf086/api)"")",27
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://nwrnv3jwlxwudtvq.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf092/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf071/api)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf064/web)"")",61
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf032/web)"")",89
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf084/web)"")",24
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf013/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf019/api)"")",12
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf070/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf002/api)"")",26
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf076/api)"")",49
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf081/web)"")",1
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://olfcycufuhznx4bq.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf088/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf010/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf016/web)"")",74
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://p267yra6avjiyjap.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf092/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf093/api)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf022/web)"")",33
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf038/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf001/api)"")",1
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://mnosoak7eitzdut3.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf044/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf018/web)"")",27
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf058/web)"")",52
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf014/web)"")",2
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://fmcz3gh4tcgxoto6.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf028/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf006/web)"")",61
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf097/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf020/web)"")",94
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf039/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf066/web)"")",20
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf092/web)"")",74
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf073/web)"")",10
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf029/api)"")",1
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://7z5ufxjnaj246dtc.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf094/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf077/web)"")",8
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf094/web)"")",83
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf031/api)"")",5
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf056/web)"")",50
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf038/web)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf070/web)"")",91
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf016/web)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf041/web)"")",12
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf092/api)"")",74
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf010/api)"")",78
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://ivdvh4eyjvn57lyw.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf034/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf036/api)"")",48
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf083/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf075/api)"")",2
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf059/api)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf035/web)"")",11
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf072/api)"")",36
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf052/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf087/api)"")",3
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf093/api)"")",9
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf039/api)"")",6
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf034/api)"")",72
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf011/api)"")",16
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf036/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf030/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf054/web)"")",2
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf070/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf003/web)"")",6
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf026/web)"")",70
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf095/api)"")",18
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf081/api)"")",14
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf023/web)"")",10
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://52lp5yay4txs3cig.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf020/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf068/web)"")",71
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf019/web)"")",7
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf009/api)"")",11
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf033/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf097/api)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf003/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf047/api)"")",29
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf097/web)"")",17
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf079/web)"")",9
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf005/api)"")",3
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf043/web)"")",9
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf036/web)"")",64
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf044/web)"")",67
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf092/api)"")",4
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf057/web)"")",8
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf088/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf096/api)"")",76
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf087/web)"")",5
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf025/web)"")",5
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf065/web)"")",10
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf027/web)"")",8
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf057/api)"")",6
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf046/api)"")",66
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf083/web)"")",10
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf081/web)"")",10
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf063/api)"")",21
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf076/web)"")",43
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf000/api)"")",33
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf061/api)"")",8
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf037/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf012/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf011/web)"")",13
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf086/web)"")",16
+GET,api,"CatchResponseError(""transport RetriesExceeded('https://zzounfvkmby4v4rp.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf094/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf059/api)"")",4
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf066/api)"")",14
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf020/api)"")",89
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf045/web)"")",15
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf007/api)"")",15
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf089/api)"")",11
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf005/web)"")",17
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf071/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf087/web)"")",2
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf021/web)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf068/api)"")",80
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://lgthjjykshdktfms.app-listener-poc.sh.nvidia.com/', 0, original=timed out) (perf057/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf050/web)"")",35
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf070/api)"")",78
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf079/api)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf067/web)"")",2
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf088/web)"")",74
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf037/api)"")",9
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf030/api)"")",74
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf064/api)"")",46
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf047/api)"")",3
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf025/api)"")",13
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf090/api)"")",91
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf021/web)"")",9
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf073/api)"")",11
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf047/web)"")",23
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf053/web)"")",32
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf031/web)"")",6
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf077/api)"")",11
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf026/api)"")",3
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf011/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf089/api)"")",2
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf091/api)"")",7
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf085/api)"")",17
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf072/web)"")",28
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf020/api)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf061/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf004/api)"")",67
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf062/web)"")",61
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf074/web)"")",19
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf049/web)"")",8
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf017/api)"")",13
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf091/web)"")",7
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf082/web)"")",93
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf048/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf021/api)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf046/web)"")",2
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf014/api)"")",81
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf063/web)"")",5
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf088/api)"")",77
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf082/web)"")",3
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf049/api)"")",13
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf023/api)"")",8
+GET,web,"CatchResponseError(""transport RetriesExceeded('https://v74vh6md2t74z7mk.app-listener-poc.sh.nvidia.com/', 0, original=The handshake operation timed out) (perf042/web)"")",1
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf043/web)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf099/web)"")",7
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf039/web)"")",13
+GET,web,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf035/web)"")",1
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf071/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf040/api)"")",70
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf001/web)"")",15
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf014/web)"")",69
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf077/api)"")",2
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf049/api)"")",1
+GET,api,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf027/api)"")",7
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf009/web)"")",16
+GET,api,"CatchResponseError(""transport gaierror(-3, 'Temporary failure in name resolution') (perf082/api)"")",1
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf052/web)"")",45
+GET,web,"CatchResponseError(""transport SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)') (perf059/web)"")",3

@@ -1,0 +1,90 @@
+[
+  {
+    "run": "proxy-mixed-100x10-20261202-023022",
+    "requests": 88792,
+    "failures": 0,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 1000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 297,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "supervisor-direct-mixed-100x10-20261202-023751",
+    "requests": 90040,
+    "failures": 0,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 1000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 301,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "proxy-mixed-100x50-20261202-024430",
+    "requests": 871270,
+    "failures": 0,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 5000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 600,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": false
+  },
+  {
+    "run": "proxy-mixed-100x100-20261202-042351",
+    "requests": 1873484,
+    "failures": 95093,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 10000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 895,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "proxy-private-mixed-100x100-20261202-045535",
+    "requests": 486944,
+    "failures": 1,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 10000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 176,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "proxy-mixed-discovery-isolation-100x10-20261202-044929",
+    "requests": 53878,
+    "failures": 0,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 1000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 179,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "proxy-mixed-proxy-rollout-100x10-20261202-050618",
+    "requests": 53779,
+    "failures": 35,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 1000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 177,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  },
+  {
+    "run": "proxy-mixed-100x10-20261202-051246",
+    "requests": 71343,
+    "failures": 0,
+    "identity_or_integrity_failures": 0,
+    "peak_users": 1000,
+    "missing_worker_events": 0,
+    "observed_full_population_seconds": 240,
+    "duration_valid": true,
+    "counter_window_suitable_for_load": true
+  }
+]

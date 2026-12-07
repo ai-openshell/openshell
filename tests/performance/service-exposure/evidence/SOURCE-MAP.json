@@ -1,0 +1,71 @@
+{
+  "description": "The repeatable suite consolidates the retained December 4 harness and the deployed constant-class generator, generalizes profile/placement/namespace settings, and adds local validation and measurement guards. Hashes identify the original inputs, not a claim that every file is copied verbatim. The final generator implementation was recovered from chart-load/values.yaml locustfileSource, which embeds the master-assigned client allocator used for the large-fleet qualification.",
+  "files": [
+    {
+      "suite_file": "app.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/app.py",
+      "original_sha256": "387bd57edecd69180f0091e5394ee6ba6366ddd8e8706de8da452288dd695a3d"
+    },
+    {
+      "suite_file": "workloads.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/workloads.py",
+      "original_sha256": "876b55d87984371ee0ac95abc91794e724491070d6867255f4da91a68efc9db9"
+    },
+    {
+      "suite_file": "campaign.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/campaign.py",
+      "original_sha256": "1a83ae95d2022b93914958d402f3712adf814350f546cb6b9cff8236d3f932f8"
+    },
+    {
+      "suite_file": "load.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/load.py",
+      "original_sha256": "ba1b0461d76f3f5d6dc17d21546505a7c9b556ff9a0e3ede537425f6d38ebdfc"
+    },
+    {
+      "suite_file": "locustfile.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/locustfile.py",
+      "original_sha256": "d32538bc6b8215fa7908082b0fc2e762733a4fecc4dfc899539576bdef27e9dc"
+    },
+    {
+      "suite_file": "check.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/check.py",
+      "original_sha256": "7bbdc6d4429197dfe336dad76ae13edbfd11861dd3e6c381ca715a98cc71b630"
+    },
+    {
+      "suite_file": "analyze.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/analyze.py",
+      "original_sha256": "8a366d8cfc5cbcd70774bfba4199e432d468fa127992b48cb86909db016a191a"
+    },
+    {
+      "suite_file": "telemetry.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/telemetry.py",
+      "original_sha256": "00572c29809f87d55fb38c02f34c278754ee3fd794c08593d34c1e3762f85013"
+    },
+    {
+      "suite_file": "route_churn.py",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/route_churn.py",
+      "original_sha256": "500b795b4e9e4f8a6d54890de65aed02b14afcfabbc9a794af894fba7d4418b7"
+    },
+    {
+      "suite_file": "build-images.sh",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/build-images.sh",
+      "original_sha256": "2d8ac4932748ebcb63bd2c21db89dc369351771fb3949129de5cd72ffd180ad2"
+    },
+    {
+      "suite_file": "Dockerfile.locust",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/Dockerfile.locust",
+      "original_sha256": "b48bbc271f26c488640799667d67b6fa73b87f24fe7f696c6e7dc529d4074874"
+    },
+    {
+      "suite_file": "Dockerfile.workload",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/Dockerfile.workload",
+      "original_sha256": "9a9aa783eacdf8eaf23f07eeb9bedc2798c4056cad99ea060b7f9df5698d5e45"
+    },
+    {
+      "suite_file": "envoy-proxy.yaml",
+      "original_artifact": "plans/attachment-routing-retest-20261204/20-sandboxes/harness/envoy-proxy.yaml",
+      "original_sha256": "2e9dae25e264e62d03f504186d1bef534e5f991c32356fa119156eecee0a4032"
+    }
+  ],
+  "deployed_generator_values_sha256": "fea211fc01a7c511e0105c0d70597907333305064ceb68b956f0916adfe04324"
+}
