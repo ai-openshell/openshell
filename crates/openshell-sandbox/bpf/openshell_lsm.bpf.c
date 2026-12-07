@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 // Boot-once BPF LSM for privileged (true guest root) VM sandboxes.
@@ -36,11 +35,28 @@ typedef __u16 umode_t;
 #define O_APPEND 00002000
 #define MS_RDONLY 1UL
 #define MS_REMOUNT 32UL
+#define MS_MOVE 8192UL
 #define CLONE_THREAD 0x00010000UL
 #define CGROUP2_SUPER_MAGIC 0x63677270UL
+#define PROC_SUPER_MAGIC 0x9fa0UL
+#define SYSFS_MAGIC 0x62656572UL
 #define S_IFMT 0170000U
 #define S_IFDIR 0040000U
 #define S_IFBLK 0060000U
+#define S_IFSOCK 0140000U
+
+// Safe per-socket ioctls permitted on broker-injected init_net sockets.
+#define FIONREAD 0x541BU
+#define TIOCOUTQ 0x5411U
+#define FIONBIO 0x5421U
+#define FIOASYNC 0x5452U
+#define SIOCATMARK 0x8905U
+#define SIOCGSTAMP_OLD 0x8906U
+#define SIOCGSTAMPNS_OLD 0x8907U
+#define FIOSETOWN 0x8901U
+#define SIOCSPGRP 0x8902U
+#define FIOGETOWN 0x8903U
+#define SIOCGPGRP 0x8904U
 
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_ARRAY 2
@@ -112,6 +128,23 @@ struct file {
     struct path f_path;
     struct inode *f_inode;
     unsigned int f_flags;
+    void *private_data;
+} __attribute__((preserve_access_index));
+
+typedef struct {
+    struct net *net;
+} __attribute__((preserve_access_index)) possible_net_t;
+
+struct sock_common {
+    possible_net_t skc_net;
+} __attribute__((preserve_access_index));
+
+struct sock {
+    struct sock_common __sk_common;
+} __attribute__((preserve_access_index));
+
+struct socket {
+    struct sock *sk;
 } __attribute__((preserve_access_index));
 
 struct linux_binprm {
@@ -139,10 +172,14 @@ struct seal_config {
     __u32 holder_tgid;
     __u32 runtime_sb_dev;
     __u32 runtime_root_dev;
+    __u32 runtime_tls_dev;
+    __u32 state_sb_dev;
     __u32 init_net_inum;
     __u64 freezer_cgroup_ino;
     __u32 cgroup_sb_dev;
     __u32 guest_parent_tgid;
+    __u64 proc_sys_ino;
+    __u64 proc_sysrq_ino;
 };
 
 // Live-reloadable policy flags updated only by the sealed shim.
@@ -178,6 +215,7 @@ struct task_lineage {
 
 #define TASK_FLAG_SHIM 1U
 #define TASK_FLAG_WORKLOAD 2U
+#define TASK_FLAG_SHIM_LAUNCHING 4U
 
 // Telemetry event types streamed over telemetry_rb.
 #define EVT_EXEC 1U
@@ -221,7 +259,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 2);
+    __uint(max_entries, 3);
     __type(key, __u32);
     __type(value, __u32);
 } shim_id SEC(".maps");
@@ -312,8 +350,23 @@ static __always_inline int task_is_protected(const struct seal_config *cfg, stru
     }
     pid_t tgid = 0;
     CORE_READ(tgid, task, tgid);
-    return is_shim_tgid(cfg, (__u32)tgid) ||
-           (cfg->holder_tgid != 0 && (__u32)tgid == cfg->holder_tgid);
+    if (is_shim_tgid(cfg, (__u32)tgid) ||
+        (cfg->holder_tgid != 0 && (__u32)tgid == cfg->holder_tgid)) {
+        return 1;
+    }
+    // Protect guest PID 1 (vm-init / kata-agent) and our guest parent so a
+    // workload process cannot ptrace/kill them to inherit guest_init exemptions.
+    if (cfg->shim_tgid > 1 &&
+        (tgid == 1 || (cfg->guest_parent_tgid != 0 && (__u32)tgid == cfg->guest_parent_tgid))) {
+        return 1;
+    }
+    // Protect shim-forked children during the fork-to-exec pre_exec window
+    // before they finish entering workload namespaces and dropping privileges.
+    struct task_lineage *meta = bpf_task_storage_get(&task_meta, task, 0, 0);
+    if (meta && (meta->flags & TASK_FLAG_SHIM_LAUNCHING)) {
+        return 1;
+    }
+    return 0;
 }
 
 static __always_inline __u32 current_parent_tgid(void) {
@@ -405,12 +458,51 @@ static __always_inline int is_protected_runtime_dentry(
     *out_ino = (__u64)ino;
 
     // Block ALL access (reads and writes) to the runtime-private tmpfs
-    // (/run/openshell) so bootstrap secrets cannot be read via open_by_handle_at.
-    if (cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) {
+    // (/run/openshell) and Kata bootstrap state superblock (/.openshell/state)
+    // so bootstrap secrets cannot be read via open_by_handle_at.
+    if ((cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
+        (cfg->state_sb_dev != 0 && s_dev == cfg->state_sb_dev)) {
         return SEAL_REASON_RUNTIME_FS;
     }
-    if (is_write && cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) {
+    if (is_write &&
+        ((cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) ||
+         (cfg->runtime_tls_dev != 0 && s_dev == cfg->runtime_tls_dev))) {
         return SEAL_REASON_RUNTIME_FS;
+    }
+    // Block workload writes to sysfs (uevent_helper, device unbind, etc.).
+    // cgroup2 under /sys/fs/cgroup has CGROUP2_SUPER_MAGIC and stays unaffected.
+    if (is_write && s_magic == SYSFS_MAGIC) {
+        return SEAL_REASON_RUNTIME_FS;
+    }
+    // Block workload writes to /proc/sys/* (core_pattern, modprobe, sysctls)
+    // and /proc/sysrq-trigger while keeping /proc/<pid>/{uid_map,gid_map,...} writable.
+    if (is_write && s_magic == PROC_SUPER_MAGIC) {
+        if (cfg->proc_sysrq_ino != 0 && ino == cfg->proc_sysrq_ino) {
+            return SEAL_REASON_RUNTIME_FS;
+        }
+        if (cfg->proc_sys_ino != 0) {
+            struct dentry *pcur = dentry;
+            for (int i = 0; i < 8; i++) {
+                if (!pcur) {
+                    break;
+                }
+                struct inode *pi = 0;
+                CORE_READ(pi, pcur, d_inode);
+                if (pi) {
+                    unsigned long pino = 0;
+                    CORE_READ(pino, pi, i_ino);
+                    if ((__u64)pino == cfg->proc_sys_ino) {
+                        return SEAL_REASON_RUNTIME_FS;
+                    }
+                }
+                struct dentry *pp = 0;
+                CORE_READ(pp, pcur, d_parent);
+                if (!pp || pp == pcur) {
+                    break;
+                }
+                pcur = pp;
+            }
+        }
     }
 
     // Protect the runtime-owned workload freezer cgroup directory itself
@@ -484,11 +576,12 @@ static __always_inline __u32 lookup_fs_rule(struct dentry *dentry, __u32 *matche
         struct dentry *parent = 0;
         CORE_READ(parent, cur, d_parent);
         if (!parent || parent == cur) {
-            break;
+            return 0;
         }
         cur = parent;
     }
-    return 0;
+    // Fail closed for writes when directory nesting exceeds the walk bound.
+    return FS_RULE_RO;
 }
 
 static __always_inline int check_dentry_access(struct dentry *dentry, int is_write) {
@@ -570,11 +663,30 @@ int openshell_lsm_ptrace(unsigned long long *ctx) {
     if (ret != 0) {
         return ret;
     }
+    struct task_struct *child = (struct task_struct *)ctx[0];
     const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim(cfg)) {
+    if (!cfg || !cfg->active) {
+        // Pre-seal helper: when the shim reads /proc/<holder_pid>/environ
+        // before sealing, record the holder's root-PID-namespace TGID in
+        // shim_id[2] so Kata Containers (child PID ns) protects workload-hold.
+        __u32 k0 = 0;
+        __u32 *rec_shim = bpf_map_lookup_elem(&shim_id, &k0);
+        __u32 k2 = 2;
+        __u32 *rec_holder = bpf_map_lookup_elem(&shim_id, &k2);
+        __u32 cur_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+        if (rec_shim && *rec_shim != 0 && cur_tgid == *rec_shim &&
+            rec_holder && *rec_holder == 0 && child) {
+            pid_t ctgid = 0;
+            CORE_READ(ctgid, child, tgid);
+            if (ctgid > 0 && (__u32)ctgid != cur_tgid) {
+                *rec_holder = (__u32)ctgid;
+            }
+        }
         return 0;
     }
-    struct task_struct *child = (struct task_struct *)ctx[0];
+    if (current_is_shim(cfg)) {
+        return 0;
+    }
     if (task_is_protected(cfg, child)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_PTRACE, 0, (__u64)ctx[1]);
         return -EACCES;
@@ -661,6 +773,13 @@ int openshell_lsm_socket_create(unsigned long long *ctx) {
     return 0;
 }
 
+static __always_inline int is_protected_runtime_sb(const struct seal_config *cfg, dev_t s_dev) {
+    return (cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
+           (cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) ||
+           (cfg->runtime_tls_dev != 0 && s_dev == cfg->runtime_tls_dev) ||
+           (cfg->state_sb_dev != 0 && s_dev == cfg->state_sb_dev);
+}
+
 SEC("lsm/sb_remount")
 int openshell_lsm_sb_remount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
@@ -677,8 +796,7 @@ int openshell_lsm_sb_remount(unsigned long long *ctx) {
     }
     dev_t s_dev = 0;
     CORE_READ(s_dev, sb, s_dev);
-    if ((cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
-        (cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev)) {
+    if (is_protected_runtime_sb(cfg, s_dev)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, (__u32)s_dev, 0);
         return -EPERM;
     }
@@ -706,8 +824,7 @@ int openshell_lsm_sb_umount(unsigned long long *ctx) {
     }
     dev_t s_dev = 0;
     CORE_READ(s_dev, sb, s_dev);
-    if ((cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
-        (cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev)) {
+    if (is_protected_runtime_sb(cfg, s_dev)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, (__u32)s_dev, 0);
         return -EPERM;
     }
@@ -742,6 +859,21 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
     if (!file) {
         return 0;
     }
+    const struct seal_config *cfg = get_seal_cfg();
+    if (cfg && cfg->active && !current_is_shim_or_guest_init(cfg)) {
+        struct inode *inode = 0;
+        CORE_READ(inode, file, f_inode);
+        if (inode) {
+            umode_t mode = 0;
+            CORE_READ(mode, inode, i_mode);
+            if ((mode & S_IFMT) == S_IFBLK) {
+                unsigned long ino = 0;
+                CORE_READ(ino, inode, i_ino);
+                emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, 0, (__u64)ino);
+                return -EPERM;
+            }
+        }
+    }
     unsigned int flags = 0;
     CORE_READ(flags, file, f_flags);
     int is_write = ((flags & O_ACCMODE) == O_WRONLY) ||
@@ -750,6 +882,71 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
     struct dentry *dentry = 0;
     CORE_READ(dentry, file, f_path.dentry);
     return check_dentry_access(dentry, is_write);
+}
+
+SEC("lsm/file_ioctl")
+int openshell_lsm_file_ioctl(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret != 0) {
+        return ret;
+    }
+    const struct seal_config *cfg = get_seal_cfg();
+    if (!cfg || !cfg->active || cfg->init_net_inum == 0 || current_is_shim_or_guest_init(cfg)) {
+        return 0;
+    }
+    struct file *file = (struct file *)ctx[0];
+    if (!file) {
+        return 0;
+    }
+    struct inode *inode = 0;
+    CORE_READ(inode, file, f_inode);
+    if (!inode) {
+        return 0;
+    }
+    umode_t mode = 0;
+    CORE_READ(mode, inode, i_mode);
+    if ((mode & S_IFMT) != S_IFSOCK) {
+        return 0;
+    }
+    void *priv = 0;
+    CORE_READ(priv, file, private_data);
+    if (!priv) {
+        return 0;
+    }
+    struct socket *sock = (struct socket *)priv;
+    struct sock *sk = 0;
+    CORE_READ(sk, sock, sk);
+    if (!sk) {
+        return 0;
+    }
+    struct net *sk_net = 0;
+    CORE_READ(sk_net, sk, __sk_common.skc_net.net);
+    if (!sk_net) {
+        return 0;
+    }
+    unsigned int inum = 0;
+    CORE_READ(inum, sk_net, ns.inum);
+    if ((__u32)inum != cfg->init_net_inum) {
+        return 0;
+    }
+    unsigned int cmd = (unsigned int)ctx[1];
+    switch (cmd) {
+        case FIONREAD:
+        case TIOCOUTQ:
+        case FIONBIO:
+        case FIOASYNC:
+        case SIOCATMARK:
+        case SIOCGSTAMP_OLD:
+        case SIOCGSTAMPNS_OLD:
+        case FIOSETOWN:
+        case SIOCSPGRP:
+        case FIOGETOWN:
+        case SIOCGPGRP:
+            return 0;
+        default:
+            emit_event(EVT_DENY_SEAL, SEAL_REASON_INIT_NET, (__u32)inum, (__u64)cmd);
+            return -EPERM;
+    }
 }
 
 SEC("lsm/inode_create")
@@ -789,6 +986,26 @@ int openshell_lsm_inode_rename(unsigned long long *ctx) {
 
 SEC("lsm/inode_setattr")
 int openshell_lsm_inode_setattr(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_setxattr")
+int openshell_lsm_inode_setxattr(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[6]);
+    if (ret != 0) {
+        return ret;
+    }
+    struct dentry *dentry = (struct dentry *)ctx[1];
+    return check_dentry_access(dentry, 1);
+}
+
+SEC("lsm/inode_removexattr")
+int openshell_lsm_inode_removexattr(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
     if (ret != 0) {
         return ret;
@@ -953,9 +1170,12 @@ int openshell_lsm_sb_mount(unsigned long long *ctx) {
         emit_event(EVT_DENY_FS, rule, mdev, mino);
         return -EPERM;
     }
-    // Block read-write remounts or writable shadow mounts over read-only policy paths.
-    // Read-only remounts/binds (e.g. bwrap --ro-bind) stay allowed.
-    if (rule == FS_RULE_RO && !(flags & MS_RDONLY)) {
+    // Block read-write remounts, MS_MOVE, or new shadow mounts (including
+    // MS_BIND | MS_RDONLY, since Linux ignores MS_RDONLY on plain MS_BIND)
+    // over read-only policy paths. Only explicit read-only remounts
+    // (MS_REMOUNT | MS_RDONLY) stay allowed.
+    if (rule == FS_RULE_RO &&
+        ((flags & MS_MOVE) || !((flags & MS_REMOUNT) && (flags & MS_RDONLY)))) {
         emit_event(EVT_DENY_FS, rule, mdev, mino);
         return -EPERM;
     }
@@ -1019,6 +1239,16 @@ int openshell_lsm_bprm_check(unsigned long long *ctx) {
         }
     }
 
+    // Clear the fork-to-exec launch protection flag now that pre_exec has
+    // finished entering workload namespaces, installing seccomp, and dropping caps.
+    struct task_struct *cur = bpf_get_current_task_btf();
+    if (cur) {
+        struct task_lineage *meta = bpf_task_storage_get(&task_meta, cur, 0, 0);
+        if (meta && (meta->flags & TASK_FLAG_SHIM_LAUNCHING)) {
+            meta->flags &= ~TASK_FLAG_SHIM_LAUNCHING;
+        }
+    }
+
     emit_event(EVT_EXEC, 0, dev, ino);
     return 0;
 }
@@ -1050,10 +1280,15 @@ int openshell_lsm_task_alloc(unsigned long long *ctx) {
         CORE_READ(child_tgid, child, tgid);
         meta->tgid = (__u32)child_tgid;
         meta->parent_tgid = parent_tgid;
-        // Only same-process threads of the shim inherit TASK_FLAG_SHIM;
-        // forked workload children never inherit shim authority.
-        if ((clone_flags & CLONE_THREAD) && is_shim_tgid(cfg, parent_tgid)) {
-            meta->flags = TASK_FLAG_SHIM;
+        // Only same-process threads of the shim inherit TASK_FLAG_SHIM.
+        // Forked children of the shim get TASK_FLAG_SHIM_LAUNCHING during the
+        // pre_exec window until bprm_check_security clears it.
+        if (is_shim_tgid(cfg, parent_tgid)) {
+            if (clone_flags & CLONE_THREAD) {
+                meta->flags = TASK_FLAG_SHIM;
+            } else {
+                meta->flags = TASK_FLAG_WORKLOAD | TASK_FLAG_SHIM_LAUNCHING;
+            }
         } else {
             meta->flags = TASK_FLAG_WORKLOAD;
         }

@@ -3449,17 +3449,16 @@ mod linux {
                     .message("Supervisor recovery expired; terminating sandbox workload")
                     .build()
             );
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.kill_workload();
+            }
             if let Some(process) = process
                 && let Err(error) = Self::terminate_process_tree(&process, true).await
             {
                 tracing::error!(%error, "sandbox workload did not terminate after recovery loss");
-                if let Some(priv_rt) = &self.privileged {
-                    priv_rt.kill_workload();
+                if self.privileged.is_none() {
+                    return;
                 }
-                return;
-            }
-            if let Some(priv_rt) = &self.privileged {
-                priv_rt.kill_workload();
             }
             *lock(&self.supervisor_connection) = SupervisorConnectionState::Terminal;
         }
@@ -3484,6 +3483,9 @@ mod linux {
                     | RuntimeState::Ready(_) => None,
                 }
             };
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.thaw_workload();
+            }
             let terminated = match process {
                 Some(process) => Self::terminate_process_tree(&process, false).await,
                 None => Ok(()),
@@ -3921,7 +3923,7 @@ mod linux {
             {
                 return guest_error(BoundaryErrorKind::Denied, error);
             }
-            if let Some(priv_rt) = &self.privileged {
+            if self.privileged.is_some() {
                 let sandbox_policy: openshell_core::policy::SandboxPolicy = policy.clone().into();
                 if matches!(
                     sandbox_policy.landlock.compatibility,
@@ -3941,15 +3943,19 @@ mod linux {
                         "privileged mode does not permit unrestricted network mode",
                     );
                 }
-                if let Err(error) = priv_rt.apply_policy(&sandbox_policy, "/sandbox") {
-                    return guest_error(
-                        BoundaryErrorKind::Process,
-                        format!("apply BPF LSM policy: {error}"),
-                    );
-                }
             }
             let accepted = match &*state {
                 RuntimeState::AwaitingAttach => {
+                    if let Some(priv_rt) = &self.privileged {
+                        let sandbox_policy: openshell_core::policy::SandboxPolicy =
+                            policy.clone().into();
+                        if let Err(error) = priv_rt.apply_policy(&sandbox_policy, "/sandbox") {
+                            return guest_error(
+                                BoundaryErrorKind::Process,
+                                format!("apply BPF LSM policy: {error}"),
+                            );
+                        }
+                    }
                     let prepared = match PreparedBoundary::establish(self.network_broker.clone()) {
                         Ok(prepared) => prepared,
                         Err(error) => return guest_error(BoundaryErrorKind::Process, error),
@@ -4155,7 +4161,12 @@ mod linux {
                     "boundary must be attached before start_agent",
                 );
             };
-            let spec = match resolve_agent_spec(spec) {
+            let spec = match resolve_agent_spec(
+                spec,
+                self.privileged
+                    .as_deref()
+                    .map(crate::privileged::PrivilegedRuntime::workload_root),
+            ) {
                 Ok(spec) => spec,
                 Err(error) => return guest_error(BoundaryErrorKind::Process, error),
             };
@@ -4241,7 +4252,6 @@ mod linux {
                     provider_env,
                     ca_file_paths,
                 };
-                let provider_file_count = provider_files.len();
                 let process = match ManagedProcess::spawn(
                     &self.process_runtime,
                     &self.workload_launcher,
@@ -4256,10 +4266,7 @@ mod linux {
                 let revision = process.provider_credentials.snapshot().revision;
                 let generation = *lock(&process.provider_environment_generation);
                 *state = RuntimeState::Running(process);
-                tracing::info!(
-                    provider_file_count,
-                    "Privileged workload canonical process started"
-                );
+                tracing::info!("Privileged workload canonical process started");
                 return Response::Started {
                     process_id,
                     provider_env_revision: revision,
@@ -4684,19 +4691,30 @@ mod linux {
         ca_file_paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
     }
 
-    fn resolve_agent_spec(mut spec: AgentSpecWire) -> Result<AgentSpecWire, String> {
+    fn resolve_agent_spec(
+        mut spec: AgentSpecWire,
+        workload_root: Option<&Path>,
+    ) -> Result<AgentSpecWire, String> {
         if !spec.program.is_empty() {
             return Ok(spec);
         }
         if !spec.args.is_empty() {
             return Err("default agent command cannot include arguments".to_string());
         }
-        let shell = openshell_core::shell::detect_login_shell();
-        if !openshell_core::shell::is_executable(&shell) {
-            return Err(format!(
-                "sandbox image does not provide an executable login shell at {shell}"
-            ));
-        }
+        let shell = if let Some(root) = workload_root {
+            crate::privileged::find_workload_login_shell(root).ok_or_else(|| {
+                "sandbox image does not provide an executable login shell in workload root"
+                    .to_string()
+            })?
+        } else {
+            let shell = openshell_core::shell::detect_login_shell();
+            if !openshell_core::shell::is_executable(&shell) {
+                return Err(format!(
+                    "sandbox image does not provide an executable login shell at {shell}"
+                ));
+            }
+            shell
+        };
         spec.program = shell;
         spec.args = vec!["-l".to_string()];
         Ok(spec)
@@ -5784,14 +5802,17 @@ mod linux {
 
         #[test]
         fn scratch_agent_command_resolves_inside_the_workload_filesystem() {
-            let resolved = resolve_agent_spec(AgentSpecWire {
-                program: String::new(),
-                args: Vec::new(),
-                workdir: Some("/sandbox".to_string()),
-                timeout_secs: 0,
-                interactive: true,
-                otlp_relay_active: false,
-            })
+            let resolved = resolve_agent_spec(
+                AgentSpecWire {
+                    program: String::new(),
+                    args: Vec::new(),
+                    workdir: Some("/sandbox".to_string()),
+                    timeout_secs: 0,
+                    interactive: true,
+                    otlp_relay_active: false,
+                },
+                None,
+            )
             .expect("resolve scratch command");
 
             assert!(openshell_core::shell::is_executable(&resolved.program));

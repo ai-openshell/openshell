@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Boot-once BPF LSM loader, policy map updater, and ringbuf telemetry reader.
@@ -6,8 +5,8 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::AsFd as _;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use aya::maps::{Array, HashMap as BpfHashMap, RingBuf};
@@ -20,7 +19,7 @@ use openshell_ocsf::{
 };
 use tokio::io::unix::AsyncFd;
 
-use super::path_view::stat_in_root;
+use super::path_view::open_stat_in_root;
 
 const BPF_MAP_FREEZE: libc::c_long = 22;
 
@@ -44,10 +43,14 @@ pub struct SealConfig {
     pub holder_tgid: u32,
     pub runtime_sb_dev: u32,
     pub runtime_root_dev: u32,
+    pub runtime_tls_dev: u32,
+    pub state_sb_dev: u32,
     pub init_net_inum: u32,
     pub freezer_cgroup_ino: u64,
     pub cgroup_sb_dev: u32,
     pub guest_parent_tgid: u32,
+    pub proc_sys_ino: u64,
+    pub proc_sysrq_ino: u64,
 }
 
 // SAFETY: `SealConfig` is a plain C-layout struct matching `struct seal_config`
@@ -131,6 +134,8 @@ pub struct BpfLsmHandle {
     ebpf: Ebpf,
     _links: Vec<LsmLink>,
     tracked_fs_keys: Vec<InodeKey>,
+    #[allow(dead_code, reason = "held open for inode pinning lifetime")]
+    pinned_fs_fds: Vec<OwnedFd>,
 }
 
 const LSM_HOOKS: &[(&str, &str)] = &[
@@ -144,10 +149,13 @@ const LSM_HOOKS: &[(&str, &str)] = &[
     ("openshell_lsm_sb_umount", "sb_umount"),
     ("openshell_lsm_locked_down", "locked_down"),
     ("openshell_lsm_file_open", "file_open"),
+    ("openshell_lsm_file_ioctl", "file_ioctl"),
     ("openshell_lsm_inode_create", "inode_create"),
     ("openshell_lsm_inode_unlink", "inode_unlink"),
     ("openshell_lsm_inode_rename", "inode_rename"),
     ("openshell_lsm_inode_setattr", "inode_setattr"),
+    ("openshell_lsm_inode_setxattr", "inode_setxattr"),
+    ("openshell_lsm_inode_removexattr", "inode_removexattr"),
     ("openshell_lsm_inode_link", "inode_link"),
     ("openshell_lsm_inode_mkdir", "inode_mkdir"),
     ("openshell_lsm_inode_rmdir", "inode_rmdir"),
@@ -189,19 +197,18 @@ impl BpfLsmHandle {
             links.push(link);
         }
 
-        // Measure our true root-PID-namespace TGID and parent TGID from inside
-        // the kernel via `openshell_lsm_bpf` before arming and freezing
-        // `seal_cfg`. This works both when running as guest PID 1
-        // (libkrun/Firecracker) and inside a child PID namespace (Kata
-        // Containers on Kubernetes, where `kata-agent` is our parent task).
-        let (kernel_tgid, guest_parent_tgid) = {
+        // Measure our true root-PID-namespace TGID, parent TGID, and holder TGID
+        // from inside the kernel via `openshell_lsm_bpf` / `openshell_lsm_ptrace`
+        // before arming and freezing `seal_cfg`. This works both when running as
+        // guest PID 1/2 (libkrun/Firecracker) and inside a child PID namespace
+        // (Kata Containers on Kubernetes, where `kata-agent` is our parent task).
+        let (kernel_tgid, guest_parent_tgid, kernel_holder_tgid) = {
             let map = ebpf
                 .map("shim_id")
                 .ok_or_else(|| anyhow::anyhow!("missing shim_id BPF map"))?;
             let array: Array<_, u32> =
                 Array::try_from(map).map_err(|e| anyhow::anyhow!("open shim_id BPF array: {e}"))?;
-            // First lookup triggers lsm/bpf (which populates shim_id[0..2]);
-            // subsequent lookups read back the recorded kernel TGIDs.
+            // First lookup triggers lsm/bpf (which populates shim_id[0..2]).
             let _ = array.get(&0, 0);
             let tgid = array
                 .get(&0, 0)
@@ -209,15 +216,23 @@ impl BpfLsmHandle {
             let parent_tgid = array
                 .get(&1, 0)
                 .map_err(|e| anyhow::anyhow!("read shim_id[1] BPF array: {e}"))?;
-            (tgid, parent_tgid)
+            // Trigger lsm/ptrace_access_check on workload-hold so shim_id[2]
+            // captures its true root-PID-namespace TGID even inside Kata.
+            if cfg.holder_tgid != 0 {
+                let _ = std::fs::read(format!("/proc/{}/environ", cfg.holder_tgid));
+            }
+            let holder_tgid = array
+                .get(&2, 0)
+                .map_err(|e| anyhow::anyhow!("read shim_id[2] BPF array: {e}"))?;
+            (tgid, parent_tgid, holder_tgid)
         };
         if kernel_tgid == 0 {
             anyhow::bail!("BPF LSM failed to record kernel shim TGID");
         }
         cfg.shim_tgid = kernel_tgid;
-        // `holder_tgid` passed by caller is in our PID namespace; only use it
-        // in root-PID-namespace comparisons when we are in the root PID ns.
-        if kernel_tgid != std::process::id() {
+        if kernel_holder_tgid != 0 {
+            cfg.holder_tgid = kernel_holder_tgid;
+        } else if kernel_tgid != std::process::id() {
             cfg.holder_tgid = 0;
         }
         cfg.guest_parent_tgid = if kernel_tgid > 1 {
@@ -266,49 +281,76 @@ impl BpfLsmHandle {
             ebpf,
             _links: links,
             tracked_fs_keys: Vec::new(),
+            pinned_fs_fds: Vec::new(),
         })
     }
 
-    /// Populate or live-reload `filesystem_policy` and `process` rules in the
-    /// BPF LSM maps from `policy`.
+    /// Populate or live-reload `filesystem_policy` rules in the BPF LSM maps
+    /// from `policy`.
     pub fn apply_policy(
         &mut self,
         workload_root: &Path,
         policy: &SandboxPolicy,
         workdir: &str,
     ) -> anyhow::Result<usize> {
+        let workload_root_dev =
+            std::fs::metadata(workload_root).map_or(0, |meta| kernel_dev(meta.dev()));
         let mut entries: Vec<(InodeKey, u32)> = Vec::new();
-        for ro_path in &policy.filesystem.read_only {
-            if let Ok((st_dev, st_ino)) = stat_in_root(workload_root, ro_path) {
-                entries.push((
-                    InodeKey {
-                        dev: kernel_dev(st_dev),
-                        _pad: 0,
-                        ino: st_ino,
-                    },
-                    FS_RULE_RO,
-                ));
+        let mut pinned_fds: Vec<OwnedFd> = Vec::new();
+
+        let mut push_path = |path: &Path, verdict: u32| {
+            match open_stat_in_root(workload_root, path) {
+                Ok((fd, st_dev, st_ino)) => {
+                    let kdev = kernel_dev(st_dev);
+                    entries.push((
+                        InodeKey {
+                            dev: kdev,
+                            _pad: 0,
+                            ino: st_ino,
+                        },
+                        verdict,
+                    ));
+                    // On overlayfs without xino, lower-layer regular files report
+                    // the lower filesystem's st_dev while dentry->d_sb->s_dev is
+                    // the overlay superblock. Register both keys so file rules match.
+                    if workload_root_dev != 0 && kdev != workload_root_dev {
+                        entries.push((
+                            InodeKey {
+                                dev: workload_root_dev,
+                                _pad: 0,
+                                ino: st_ino,
+                            },
+                            verdict,
+                        ));
+                    }
+                    pinned_fds.push(fd);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "skipping missing or inaccessible filesystem_policy path in BPF LSM map"
+                    );
+                }
             }
-        }
+        };
+
+        // Insert read_write before read_only so an explicit read_only rule wins
+        // if the same inode appears in both lists, while more-specific read_write
+        // subdirectories still match first during d_parent ancestor walks.
         let mut rw_paths: Vec<PathBuf> = policy.filesystem.read_write.clone();
         if !workdir.is_empty() && !rw_paths.iter().any(|p| p == Path::new(workdir)) {
             rw_paths.push(PathBuf::from(workdir));
         }
         for rw_path in &rw_paths {
-            if let Ok((st_dev, st_ino)) = stat_in_root(workload_root, rw_path) {
-                entries.push((
-                    InodeKey {
-                        dev: kernel_dev(st_dev),
-                        _pad: 0,
-                        ino: st_ino,
-                    },
-                    FS_RULE_RW,
-                ));
-            }
+            push_path(rw_path, FS_RULE_RW);
+        }
+        for ro_path in &policy.filesystem.read_only {
+            push_path(ro_path, FS_RULE_RO);
         }
 
-        // Remove stale entries before inserting the new snapshot so live reload
-        // drops removed rules without leaving orphans.
+        // Insert new entries first, then remove stale keys so live reloads never
+        // briefly drop an active rule.
         let new_keys: Vec<InodeKey> = entries.iter().map(|(k, _)| *k).collect();
         let stale: Vec<InodeKey> = self
             .tracked_fs_keys
@@ -324,16 +366,17 @@ impl BpfLsmHandle {
                 .ok_or_else(|| anyhow::anyhow!("missing fs_rules BPF map"))?;
             let mut fs_map: BpfHashMap<_, InodeKey, u32> = BpfHashMap::try_from(map)
                 .map_err(|e| anyhow::anyhow!("open fs_rules BPF map: {e}"))?;
-            for key in stale {
-                let _ = fs_map.remove(&key);
-            }
             for &(key, verdict) in &entries {
                 fs_map
                     .insert(key, verdict, 0)
                     .map_err(|e| anyhow::anyhow!("insert fs_rules BPF entry: {e}"))?;
             }
+            for key in stale {
+                let _ = fs_map.remove(&key);
+            }
         }
         self.tracked_fs_keys = new_keys;
+        self.pinned_fs_fds = pinned_fds;
 
         let fs_enabled = u32::from(!policy.filesystem.read_only.is_empty());
         {

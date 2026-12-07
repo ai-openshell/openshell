@@ -3403,13 +3403,34 @@ impl KubernetesComputeDriver {
             .find(|container| container.name == "agent")
             .ok_or_else(|| fail("agent container missing"))?;
         if privileged_runtime_class.is_some() {
+            if spec.containers.len() != 1 {
+                return Err(fail(
+                    "privileged workload Pod must contain exactly one container",
+                ));
+            }
+            let expected_command = [
+                format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+                "--bootstrap".to_string(),
+                BOUNDARY_CONFIG_PATH.to_string(),
+                "--privileged".to_string(),
+                "--workload-root".to_string(),
+                "/".to_string(),
+            ];
+            if agent.command.as_deref() != Some(expected_command.as_slice()) {
+                return Err(fail("privileged agent command changed"));
+            }
             let context = agent
                 .security_context
                 .as_ref()
                 .ok_or_else(|| fail("privileged agent container has no security context"))?;
+            let seccomp_unconfined = context
+                .seccomp_profile
+                .as_ref()
+                .is_some_and(|profile| profile.type_ == "Unconfined");
             if context.privileged != Some(true)
                 || context.run_as_user != Some(0)
                 || context.run_as_group != Some(0)
+                || !seccomp_unconfined
             {
                 return Err(fail("privileged agent security context changed"));
             }
@@ -15317,6 +15338,167 @@ mod tests {
         assert!(!sandbox_runtime_should_run(&alpha));
         alpha.data = serde_json::json!({"spec": {"replicas": 1}});
         assert!(sandbox_runtime_should_run(&alpha));
+    }
+
+    #[test]
+    fn privileged_workload_pod_validation_enforces_runtime_class_command_and_single_container() {
+        let sandbox_id = "sb-priv-test";
+        let secret_name = "sb-priv-secret";
+        let owner_uid = "owner-uid-1";
+        let pair_label = crate::sandbox_runtime::pair_label_value(sandbox_id);
+        let base_pod_json = || {
+            serde_json::json!({
+                "metadata": {
+                    "name": "sb-priv-pod",
+                    "uid": "pod-uid-1",
+                    "labels": {
+                        BOUNDARY_ROLE_LABEL: "workload",
+                        BOUNDARY_PAIR_LABEL: pair_label,
+                    },
+                    "ownerReferences": [{
+                        "apiVersion": format!("{SANDBOX_GROUP}/{SANDBOX_VERSION_V1BETA1}"),
+                        "kind": SANDBOX_KIND,
+                        "name": sandbox_id,
+                        "uid": owner_uid,
+                        "controller": true,
+                    }],
+                },
+                "spec": {
+                    "runtimeClassName": "kata-qemu",
+                    "restartPolicy": "Never",
+                    "dnsPolicy": "None",
+                    "dnsConfig": { "nameservers": ["127.0.0.53"] },
+                    "automountServiceAccountToken": false,
+                    "schedulingGates": [{ "name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE }],
+                    "securityContext": {
+                        "sysctls": [{ "name": "net.ipv4.ip_unprivileged_port_start", "value": "0" }],
+                    },
+                    "initContainers": [{
+                        "name": SANDBOX_BOOTSTRAP_CONTAINER_NAME,
+                        "securityContext": {
+                            "runAsUser": 1000,
+                            "runAsGroup": 1000,
+                            "runAsNonRoot": true,
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            { "name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH },
+                            { "name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "mountPath": "/run/openshell" },
+                        ],
+                    }],
+                    "containers": [{
+                        "name": "agent",
+                        "command": [
+                            format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+                            "--bootstrap",
+                            BOUNDARY_CONFIG_PATH,
+                            "--privileged",
+                            "--workload-root",
+                            "/",
+                        ],
+                        "securityContext": {
+                            "privileged": true,
+                            "runAsUser": 0,
+                            "runAsGroup": 0,
+                            "allowPrivilegeEscalation": true,
+                            "seccompProfile": { "type": "Unconfined" },
+                        },
+                        "volumeMounts": [
+                            { "name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH },
+                        ],
+                    }],
+                    "volumes": [
+                        { "name": SANDBOX_RUNTIME_VOLUME_NAME, "emptyDir": {} },
+                        { "name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "secret": { "secretName": secret_name } },
+                    ],
+                },
+            })
+        };
+
+        let valid: Pod = serde_json::from_value(base_pod_json()).unwrap();
+        KubernetesComputeDriver::validate_capability_free_workload_pod(
+            &valid,
+            owner_uid,
+            sandbox_id,
+            1000,
+            1000,
+            secret_name,
+            Some("kata-qemu"),
+        )
+        .expect("valid privileged Pod should pass");
+
+        // Wrong runtimeClassName fails.
+        let mut wrong_rc = base_pod_json();
+        wrong_rc["spec"]["runtimeClassName"] = serde_json::json!("runc");
+        let wrong_rc: Pod = serde_json::from_value(wrong_rc).unwrap();
+        assert!(
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                &wrong_rc,
+                owner_uid,
+                sandbox_id,
+                1000,
+                1000,
+                secret_name,
+                Some("kata-qemu"),
+            )
+            .is_err()
+        );
+
+        // Mutated agent command (dropping --privileged) fails.
+        let mut bad_cmd = base_pod_json();
+        bad_cmd["spec"]["containers"][0]["command"] = serde_json::json!(["/bin/sh"]);
+        let bad_cmd: Pod = serde_json::from_value(bad_cmd).unwrap();
+        assert!(
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                &bad_cmd,
+                owner_uid,
+                sandbox_id,
+                1000,
+                1000,
+                secret_name,
+                Some("kata-qemu"),
+            )
+            .is_err()
+        );
+
+        // Extra injected sidecar container fails.
+        let mut sidecar = base_pod_json();
+        sidecar["spec"]["containers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "name": "sidecar", "image": "busybox" }));
+        let sidecar: Pod = serde_json::from_value(sidecar).unwrap();
+        assert!(
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                &sidecar,
+                owner_uid,
+                sandbox_id,
+                1000,
+                1000,
+                secret_name,
+                Some("kata-qemu"),
+            )
+            .is_err()
+        );
+
+        // Missing Unconfined seccompProfile fails.
+        let mut bad_seccomp = base_pod_json();
+        bad_seccomp["spec"]["containers"][0]["securityContext"]["seccompProfile"] =
+            serde_json::json!({ "type": "RuntimeDefault" });
+        let bad_seccomp: Pod = serde_json::from_value(bad_seccomp).unwrap();
+        assert!(
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                &bad_seccomp,
+                owner_uid,
+                sandbox_id,
+                1000,
+                1000,
+                secret_name,
+                Some("kata-qemu"),
+            )
+            .is_err()
+        );
     }
 
     include!("lifecycle_tests.rs");

@@ -272,6 +272,15 @@ impl LocalBoundaryExec {
     }
 
     fn spawn_piped(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
+        self.spawn_piped_inner(spec, None)
+    }
+
+    fn spawn_piped_inner(
+        &self,
+        spec: &ExecSpec,
+        #[cfg(target_os = "linux")] pinned_self_exe: Option<(OwnedFd, Vec<std::ffi::CString>)>,
+        #[cfg(not(target_os = "linux"))] _pinned_self_exe: Option<()>,
+    ) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
         let mut command = self.command(spec)?;
         let program = command.get_program().to_string_lossy().into_owned();
@@ -280,6 +289,8 @@ impl LocalBoundaryExec {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
+        #[cfg(target_os = "linux")]
+        let keep_pinned_exe;
         #[cfg(target_os = "linux")]
         let landlock_report = if let Some(placement) = self.launcher.privileged_placement() {
             placement
@@ -291,8 +302,12 @@ impl LocalBoundaryExec {
                 .map_err(|error| {
                     BackendError::Process(format!("prepare privileged exec placement: {error}"))
                 })?;
+            keep_pinned_exe = pinned_self_exe.map(|(exe_fd, argv_cstrings)| {
+                crate::privileged::placement::install_execveat(&mut command, exe_fd, argv_cstrings)
+            });
             None
         } else {
+            keep_pinned_exe = None;
             let prepared = self.prepare_sandbox(effective_workdir)?;
             let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
                 .map_err(|error| BackendError::Process(error.to_string()))?;
@@ -334,6 +349,8 @@ impl LocalBoundaryExec {
             crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
         }
         .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        drop(keep_pinned_exe);
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -594,10 +611,29 @@ impl BoundaryExec for LocalBoundaryExec {
                         BackendError::Process("SFTP requires a workload directory".to_string())
                     })?
                     .to_string();
-                // Execute `/proc/self/exe` (the kernel-pinned trusted shim
-                // binary from the read-only runtime root) inside the workload
-                // namespaces rather than a path inside the writable workload
-                // rootfs.
+                // Open `/proc/self/exe` in the shim's own mount namespace
+                // before entering the workload namespaces, and invoke it via
+                // `execveat(AT_EMPTY_PATH)` so a compromised guest root cannot
+                // hijack SFTP by overmounting `/proc` inside the workload.
+                let exe_fd = crate::privileged::placement::open_self_exe().map_err(|error| {
+                    BackendError::Process(format!(
+                        "open /proc/self/exe for privileged SFTP helper: {error}"
+                    ))
+                })?;
+                let argv_cstrings = vec![
+                    std::ffi::CString::new("openshell-sandbox").map_err(|error| {
+                        BackendError::Process(format!("invalid SFTP argv0: {error}"))
+                    })?,
+                    std::ffi::CString::new(crate::privileged::SFTP_ROLE).map_err(|error| {
+                        BackendError::Process(format!("invalid SFTP role arg: {error}"))
+                    })?,
+                    std::ffi::CString::new("--root").map_err(|error| {
+                        BackendError::Process(format!("invalid SFTP --root arg: {error}"))
+                    })?,
+                    std::ffi::CString::new(root.as_str()).map_err(|error| {
+                        BackendError::Process(format!("invalid SFTP root path: {error}"))
+                    })?,
+                ];
                 let helper_spec = ExecSpec {
                     program: "/proc/self/exe".to_string(),
                     args: vec![
@@ -614,7 +650,9 @@ impl BoundaryExec for LocalBoundaryExec {
                 let executor = self.clone();
                 let (send, receive) = tokio::sync::oneshot::channel();
                 tokio::task::spawn_blocking(move || {
-                    let _ = send.send(executor.spawn_piped(&helper_spec));
+                    let _ = send.send(
+                        executor.spawn_piped_inner(&helper_spec, Some((exe_fd, argv_cstrings))),
+                    );
                 });
                 let mut spawned = receive.await.map_err(|_| {
                     BackendError::Process("privileged SFTP helper spawn cancelled".to_string())

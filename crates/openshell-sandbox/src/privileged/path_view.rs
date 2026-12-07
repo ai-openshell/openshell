@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Confined lookups inside the separate workload root using `openat2(RESOLVE_IN_ROOT)`.
@@ -56,12 +55,19 @@ pub fn open_in_root(root: &Path, guest_path: &Path, flags: i32) -> io::Result<Ow
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-/// Resolve a workload path to its `(st_dev, st_ino)` confined to `root`.
-pub fn stat_in_root(root: &Path, guest_path: &Path) -> io::Result<(u64, u64)> {
+/// Resolve a workload path to its pinned `O_PATH` descriptor and `(st_dev, st_ino)` confined to `root`.
+pub fn open_stat_in_root(root: &Path, guest_path: &Path) -> io::Result<(OwnedFd, u64, u64)> {
     let fd = open_in_root(root, guest_path, libc::O_PATH)?;
     let file = File::from(fd);
     let meta = file.metadata()?;
-    Ok((meta.dev(), meta.ino()))
+    let (dev, ino) = (meta.dev(), meta.ino());
+    Ok((file.into(), dev, ino))
+}
+
+/// Resolve a workload path to its `(st_dev, st_ino)` confined to `root`.
+pub fn stat_in_root(root: &Path, guest_path: &Path) -> io::Result<(u64, u64)> {
+    let (_fd, dev, ino) = open_stat_in_root(root, guest_path)?;
+    Ok((dev, ino))
 }
 
 /// Read a bounded file inside `root` confined with `RESOLVE_IN_ROOT`.

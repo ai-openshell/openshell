@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Placement of privileged (true guest root) workload processes.
@@ -34,8 +33,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use super::{
-    RUNTIME_TLS_DIR, WORKLOAD_CGROUP_DIR, WORKLOAD_CGROUP_INIT_DIR, WORKLOAD_HOLD_ROLE,
-    WORKLOAD_TLS_DIR,
+    RUNTIME_TLS_DIR, WORKLOAD_CGROUP_APP_DIR, WORKLOAD_CGROUP_DIR, WORKLOAD_CGROUP_INIT_DIR,
+    WORKLOAD_HOLD_ROLE, WORKLOAD_TLS_DIR,
 };
 use crate::linux::child_seccomp::{self, ChildHardeningProgram};
 
@@ -178,16 +177,6 @@ pub fn loopback_up() -> io::Result<()> {
 
 fn cstring(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
-}
-
-fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe2 writes two fresh descriptors.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: descriptors are newly created and owned here.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 fn mount_call(
@@ -374,15 +363,151 @@ fn collect_container_submounts() -> io::Result<Vec<(String, bool)>> {
     Ok(mounts)
 }
 
+struct CharDeviceSpec {
+    rel_path: String,
+    major: u32,
+    minor: u32,
+    mode: u32,
+}
+
+fn collect_gpu_char_devices() -> Vec<CharDeviceSpec> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let mut out = Vec::new();
+    let collect_dir = |dir: &Path, prefix: &str, out: &mut Vec<CharDeviceSpec>| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("nvidia") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.file_type().is_char_device() {
+                continue;
+            }
+            let rdev = meta.rdev();
+            out.push(CharDeviceSpec {
+                rel_path: format!("{prefix}{name_str}"),
+                major: libc::major(rdev),
+                minor: libc::minor(rdev),
+                mode: meta.mode() & 0o777,
+            });
+        }
+    };
+    collect_dir(Path::new("/dev"), "", &mut out);
+    collect_dir(Path::new("/dev/nvidia-caps"), "nvidia-caps/", &mut out);
+    out
+}
+
+fn mknod_char_device(path: &Path, major: u32, minor: u32, mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path_c = cstring(
+        path.to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 dev path"))?,
+    )?;
+    let dev = libc::makedev(major, minor);
+    // SAFETY: `path_c` is a valid NUL-terminated path for creating a char node.
+    if unsafe { libc::mknod(path_c.as_ptr(), libc::S_IFCHR | mode, dev) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+    // SAFETY: `path_c` is valid; ensure exact mode regardless of umask.
+    let _ = unsafe { libc::chmod(path_c.as_ptr(), mode) };
+    Ok(())
+}
+
+fn setup_minimal_dev(gpu_devices: &[CharDeviceSpec]) -> io::Result<()> {
+    let dev_t = cstring("/dev")?;
+    let tmpfs = cstring("tmpfs")?;
+    let dev_opts = cstring("mode=0755,size=64k")?;
+    std::fs::create_dir_all("/dev")?;
+    mount_call(
+        Some(&tmpfs),
+        &dev_t,
+        Some(&tmpfs),
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some(&dev_opts),
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount minimal /dev tmpfs: {e}")))?;
+
+    for (name, major, minor, mode) in [
+        ("null", 1, 3, 0o666),
+        ("zero", 1, 5, 0o666),
+        ("full", 1, 7, 0o666),
+        ("random", 1, 8, 0o666),
+        ("urandom", 1, 9, 0o666),
+        ("tty", 5, 0, 0o666),
+    ] {
+        mknod_char_device(&Path::new("/dev").join(name), major, minor, mode)?;
+    }
+    for dev in gpu_devices {
+        mknod_char_device(
+            &Path::new("/dev").join(&dev.rel_path),
+            dev.major,
+            dev.minor,
+            dev.mode,
+        )?;
+    }
+    for (link, target) in [
+        ("/dev/ptmx", "pts/ptmx"),
+        ("/dev/fd", "/proc/self/fd"),
+        ("/dev/stdin", "/proc/self/fd/0"),
+        ("/dev/stdout", "/proc/self/fd/1"),
+        ("/dev/stderr", "/proc/self/fd/2"),
+    ] {
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+    Ok(())
+}
+
+fn remount_path_read_only(path: &str) {
+    if !Path::new(path).exists() {
+        return;
+    }
+    let Ok(target) = cstring(path) else {
+        return;
+    };
+    if mount_call(Some(&target), &target, None, libc::MS_BIND, None).is_ok() {
+        let _ = mount_call(
+            None,
+            &target,
+            None,
+            libc::MS_BIND
+                | libc::MS_REMOUNT
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC,
+            None,
+        );
+    }
+}
+
 /// Entrypoint of the hidden `workload-hold` role.
 ///
 /// Runs as workload PID 1 inside its own PID, mount, cgroup, and loopback-only
-/// network namespaces. Pivots into `--root`, mounts fresh `/proc`, `/dev/shm`,
-/// and read-only `/etc/openshell-tls`, signals readiness on stdout (`"OK\n"`),
+/// network namespaces. Pivots into `--root`, mounts a minimal `/dev`, fresh
+/// `/proc` (with `/proc/sys` read-only), read-only `/sys`, `/dev/shm`, and
+/// read-only `/etc/openshell-tls`, signals readiness on stdout (`"OK\n"`),
 /// and reaps workload orphans until signaled to exit.
-pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
+pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Result<()> {
     // Bring up loopback in the fresh CLONE_NEWNET namespace.
     loopback_up()?;
+
+    // Snapshot any explicitly provisioned NVIDIA GPU char devices before
+    // pivoting away from host `/dev` (block devices are never copied).
+    let gpu_devices = collect_gpu_char_devices();
 
     // Private mount propagation so nothing propagates back to PID 1's tree.
     let slash = cstring("/")?;
@@ -424,11 +549,6 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     let root_dir = File::open(&pivot_target)?;
     let root_fd = root_dir.as_raw_fd();
 
-    // Non-recursively bind `/dev` so host `/dev/pts` and `/dev/shm` do not
-    // leak beneath the workload's fresh mounts. `/sys` is mounted fresh after
-    // `pivot_root` so host `/sys/fs/{cgroup,bpf}`, `/sys/kernel/security`, and
-    // `init_net` interfaces are never exposed.
-    bind_onto_pinned(root_fd, "/dev", "/dev", false, false)?;
     if container_root_mode {
         // Preserve non-runtime container submounts (kubelet /etc/hosts,
         // /etc/resolv.conf, /etc/hostname, /sandbox PVC, user volume mounts)
@@ -446,15 +566,17 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
             let dot = cstring(".")?;
             let opts = cstring("size=4k,mode=0555")?;
             // SAFETY: `fchdir` pins `/.openshell` inside the workload root.
-            if unsafe { libc::fchdir(target_fd.as_raw_fd()) } == 0 {
-                let _ = mount_call(
-                    Some(&tmpfs),
-                    &dot,
-                    Some(&tmpfs),
-                    libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                    Some(&opts),
-                );
+            if unsafe { libc::fchdir(target_fd.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
             }
+            mount_call(
+                Some(&tmpfs),
+                &dot,
+                Some(&tmpfs),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                Some(&opts),
+            )
+            .map_err(|e| io::Error::new(e.kind(), format!("mask /.openshell: {e}")))?;
         }
     }
     if Path::new(RUNTIME_TLS_DIR).is_dir() {
@@ -486,7 +608,8 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     }
 
     // Mount a fresh /proc for this child PID namespace so guest PID 1
-    // (openshell-sandbox) is completely invisible to workload processes.
+    // (openshell-sandbox) is completely invisible to workload processes, and
+    // remount sensitive procfs control trees read-only.
     let proc_t = cstring("/proc")?;
     let proc_fs = cstring("proc")?;
     let _ = std::fs::create_dir_all("/proc");
@@ -498,10 +621,19 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
         None,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount /proc: {e}")))?;
+    for ro_proc in [
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+        "/proc/bus",
+        "/proc/irq",
+        "/proc/fs",
+    ] {
+        remount_path_read_only(ro_proc);
+    }
 
-    // Mount a fresh /sys for the workload's isolated network namespace so no
-    // host submounts (/sys/fs/cgroup, /sys/fs/bpf, /sys/kernel/security) or
-    // init_net interfaces leak into the workload.
+    // Mount a fresh read-only /sys for the workload's isolated network namespace
+    // so no host submounts (/sys/fs/bpf, /sys/kernel/security) or init_net
+    // interfaces leak into the workload.
     let sys_t = cstring("/sys")?;
     let sys_fs = cstring("sysfs")?;
     let _ = std::fs::create_dir_all("/sys");
@@ -509,12 +641,14 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
         Some(&sys_fs),
         &sys_t,
         Some(&sys_fs),
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         None,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount /sys: {e}")))?;
 
-    // Mount fresh /dev/pts, /dev/shm (needed by Chrome), and /sys/fs/cgroup.
+    // Mount a minimal tmpfs /dev (no block devices), fresh /dev/pts, /dev/shm
+    // (needed by Chrome), and optional /sys/fs/cgroup.
+    setup_minimal_dev(&gpu_devices)?;
     let _ = std::fs::create_dir_all("/dev/pts");
     let _ = std::fs::create_dir_all("/dev/shm");
     let _ = std::fs::create_dir_all("/tmp");
@@ -540,17 +674,19 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
         Some(&shm_opts),
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount /dev/shm: {e}")))?;
-    let cgroup2 = cstring("cgroup2")?;
-    let cgroup_t = cstring("/sys/fs/cgroup")?;
-    let _ = std::fs::create_dir_all("/sys/fs/cgroup");
-    mount_call(
-        Some(&cgroup2),
-        &cgroup_t,
-        Some(&cgroup2),
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        None,
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount /sys/fs/cgroup: {e}")))?;
+    if has_cgroup_v2 {
+        let cgroup2 = cstring("cgroup2")?;
+        let cgroup_t = cstring("/sys/fs/cgroup")?;
+        let _ = std::fs::create_dir_all("/sys/fs/cgroup");
+        mount_call(
+            Some(&cgroup2),
+            &cgroup_t,
+            Some(&cgroup2),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            None,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("mount /sys/fs/cgroup: {e}")))?;
+    }
 
     // Harden workload PID 1 before signaling readiness: install the privileged
     // seccomp filter, disable core dumps / privilege escalation, and drop all
@@ -617,27 +753,34 @@ impl PrivilegedPlacement {
         let init_pid_ns = File::open("/proc/self/ns/pid")?.into();
 
         // Prepare cgroup v2 subtree if available:
-        // /sys/fs/cgroup/openshell-workload       (freezer owned by shim)
-        // /sys/fs/cgroup/openshell-workload/init  (workload's cgroupns root)
-        let cgroup_procs = if has_cgroup_v2 {
-            let _ = std::fs::create_dir_all(WORKLOAD_CGROUP_INIT_DIR);
+        // /sys/fs/cgroup/openshell-workload               (freezer owned by shim)
+        // /sys/fs/cgroup/openshell-workload/init          (workload's cgroupns root)
+        // /sys/fs/cgroup/openshell-workload/init/workload (leaf cgroup for processes)
+        // Placing processes in a leaf child avoids EBUSY if a workload (e.g. systemd)
+        // enables `cgroup.subtree_control` on its cgroupns root `init/`.
+        let (init_cgroup_procs, app_cgroup_procs) = if has_cgroup_v2 {
+            let _ = std::fs::create_dir_all(WORKLOAD_CGROUP_APP_DIR);
             // Enable controllers on the parent if possible (best effort).
             let _ = std::fs::write(
                 Path::new(WORKLOAD_CGROUP_DIR).join("cgroup.subtree_control"),
                 "+cpu +memory +pids",
             );
-            Some(cstring(&format!(
-                "{WORKLOAD_CGROUP_INIT_DIR}/cgroup.procs"
-            ))?)
+            (
+                Some(cstring(&format!(
+                    "{WORKLOAD_CGROUP_INIT_DIR}/cgroup.procs"
+                ))?),
+                Some(cstring(&format!("{WORKLOAD_CGROUP_APP_DIR}/cgroup.procs"))?),
+            )
         } else {
-            None
+            (None, None)
         };
 
         // Fork the holder into its own PID, mount, network, and cgroup namespaces.
         // We unshare(CLONE_NEWPID) on a short-lived helper thread so the main
         // runtime thread's `pid_ns_for_children` is never disturbed.
         let root_arg = workload_root.clone();
-        let cg_procs_clone = cgroup_procs.clone();
+        let init_cg_pre = init_cgroup_procs;
+        let app_cg_pre = app_cgroup_procs.clone();
         let holder = std::thread::Builder::new()
             .name("openshell-holder-spawn".to_string())
             .spawn(move || -> io::Result<Child> {
@@ -653,16 +796,18 @@ impl PrivilegedPlacement {
                     root_arg.to_str().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 workload root")
                     })?,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
+                ]);
+                if !has_cgroup_v2 {
+                    cmd.arg("--no-cgroupv2");
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit());
 
-                let cg_procs_pre = cg_procs_clone;
                 // SAFETY: pre_exec runs only async-signal-safe syscalls.
                 unsafe {
                     cmd.pre_exec(move || {
-                        if let Some(ref procs_path) = cg_procs_pre {
+                        if let Some(ref procs_path) = init_cg_pre {
                             let fd =
                                 libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                             if fd < 0 {
@@ -676,11 +821,21 @@ impl PrivilegedPlacement {
                             }
                         }
                         let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWNET;
-                        if cg_procs_pre.is_some() {
+                        if init_cg_pre.is_some() {
                             flags |= libc::CLONE_NEWCGROUP;
                         }
                         if libc::unshare(flags) != 0 {
                             return Err(io::Error::last_os_error());
+                        }
+                        // Move holder out of the cgroupns root into the leaf
+                        // `workload` cgroup so `init/` has no direct processes.
+                        if let Some(ref app_path) = app_cg_pre {
+                            let fd =
+                                libc::open(app_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                            if fd >= 0 {
+                                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                                libc::close(fd);
+                            }
                         }
                         Ok(())
                     });
@@ -732,7 +887,7 @@ impl PrivilegedPlacement {
             workload_mnt_ns,
             workload_net_ns,
             workload_cgroup_ns,
-            workload_cgroup_procs: cgroup_procs,
+            workload_cgroup_procs: app_cgroup_procs,
             workload_net_inum,
         })
     }
@@ -772,8 +927,6 @@ impl PrivilegedPlacement {
     }
 
     /// Install the async-signal-safe `pre_exec` placement hook onto `cmd`.
-    ///
-    /// Returns a `PlacementGate` whose `finish()` must be called after spawning.
     pub fn install(
         &self,
         cmd: &mut Command,
@@ -853,14 +1006,72 @@ impl PrivilegedPlacement {
     }
 }
 
+/// Open `/proc/self/exe` in the shim's mount namespace with `O_RDONLY | O_CLOEXEC`.
+///
+/// Children placed inside workload namespaces can execute this descriptor via
+/// [`install_execveat`] without resolving `/proc/self/exe` in a guest-writable
+/// mount namespace.
+pub fn open_self_exe() -> io::Result<OwnedFd> {
+    // SAFETY: static NUL-terminated path; returned fd is checked for `< 0`.
+    let fd = unsafe { libc::open(c"/proc/self/exe".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by `open(2)` and is valid.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Register a `pre_exec` hook on `command` that invokes
+/// `execveat(exe_fd, "", argv, [NULL], AT_EMPTY_PATH)` after earlier `pre_exec`
+/// hooks (such as [`PrivilegedPlacement::install`]) have completed.
+///
+/// The caller must keep the returned [`OwnedFd`] alive until `command.spawn()`
+/// returns so the forked child inherits the descriptor.
+pub fn install_execveat(
+    command: &mut Command,
+    exe_fd: OwnedFd,
+    argv_cstrings: Vec<CString>,
+) -> OwnedFd {
+    struct ExecveatArgs {
+        _storage: Vec<CString>,
+        ptrs: Vec<*const libc::c_char>,
+    }
+    // SAFETY: `ptrs` points into `_storage`'s heap buffers which are never
+    // mutated after construction and are dropped together with `ptrs`.
+    unsafe impl Send for ExecveatArgs {}
+    // SAFETY: `ExecveatArgs` is immutable after construction and contains no
+    // interior mutability.
+    unsafe impl Sync for ExecveatArgs {}
+
+    let raw_fd = exe_fd.as_raw_fd();
+    let mut ptrs: Vec<*const libc::c_char> = argv_cstrings.iter().map(|arg| arg.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let exec_args = ExecveatArgs {
+        _storage: argv_cstrings,
+        ptrs,
+    };
+    // SAFETY: `pre_exec` runs async-signal-safely after `fork` with no heap
+    // allocations; `exec_args` is moved as a whole into the closure.
+    unsafe {
+        command.pre_exec(move || {
+            let args = &exec_args;
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            libc::syscall(
+                libc::SYS_execveat,
+                raw_fd,
+                c"".as_ptr(),
+                args.ptrs.as_ptr(),
+                envp.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+            Err(io::Error::last_os_error())
+        });
+    }
+    exe_fd
+}
+
 impl Drop for PrivilegedPlacement {
     fn drop(&mut self) {
         self.terminate_holder();
     }
-}
-
-/// Also keep `pipe_cloexec` used for future readiness pipes if needed.
-#[allow(dead_code)]
-fn _unused_pipe_ref() {
-    let _ = pipe_cloexec;
 }

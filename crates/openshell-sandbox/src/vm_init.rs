@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Thin guest PID 1 (`openshell-sandbox vm-init`) for VM-backed sandboxes.
@@ -123,7 +122,13 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     fs::create_dir_all("/overlay/upper").map_err(|e| format!("mkdir /overlay/upper: {e}"))?;
     fs::create_dir_all("/overlay/work").map_err(|e| format!("mkdir /overlay/work: {e}"))?;
 
-    load_env_file_if_present(Path::new("/overlay/upper/srv/openshell-env.sh"));
+    let env_config = Path::new("/overlay/config/openshell-env.sh");
+    let env_path = if env_config.is_file() {
+        env_config
+    } else {
+        Path::new("/overlay/upper/srv/openshell-env.sh")
+    };
+    load_env_file_if_present(env_path);
 
     let init_mode = env_or_default("OPENSHELL_VM_INIT_MODE", "sandbox");
     if init_mode == "image-prep" {
@@ -223,16 +228,15 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
         for path in ["/proc", "/sys", "/tmp", "/dev", "/run"] {
             bind_mount_into_root(Path::new(path), root);
         }
-    }
-
-    for (rel, fstype) in [
-        ("dev/pts", "devpts"),
-        ("dev/shm", "tmpfs"),
-        ("sys/fs/cgroup", "cgroup2"),
-    ] {
-        let target = root.join(rel);
-        let _ = fs::create_dir_all(&target);
-        let _ = mount_call(Some(fstype), &target, Some(fstype), 0, None);
+        for (rel, fstype) in [
+            ("dev/pts", "devpts"),
+            ("dev/shm", "tmpfs"),
+            ("sys/fs/cgroup", "cgroup2"),
+        ] {
+            let target = root.join(rel);
+            let _ = fs::create_dir_all(&target);
+            let _ = mount_call(Some(fstype), &target, Some(fstype), 0, None);
+        }
     }
 
     reconcile_sandbox_account_from_env(root, log)?;
@@ -519,21 +523,27 @@ fn reap_until_child_exits(sandbox_pid: libc::pid_t) -> i32 {
 }
 
 fn shutdown_and_reboot(log: &Logger, exit_code: i32) -> ! {
-    // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
-    // SAFETY: PID 1 shutting down the guest VM.
-    unsafe {
-        libc::kill(-1, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        let mut status: libc::c_int = 0;
-        // SAFETY: non-blocking waitpid drains exited processes during shutdown.
-        let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
-        if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            break;
+    // In privileged mode, the BPF LSM seal drops as soon as the shim exits.
+    // Skip the graceful SIGTERM grace period and SIGKILL immediately so
+    // workload processes never get an unsealed window.
+    let privileged = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
+    if !privileged {
+        // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
+        // SAFETY: PID 1 shutting down the guest VM.
+        unsafe {
+            libc::kill(-1, libc::SIGTERM);
         }
-        if pid <= 0 {
-            std::thread::sleep(Duration::from_millis(25));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            // SAFETY: non-blocking waitpid drains exited processes during shutdown.
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+            if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                break;
+            }
+            if pid <= 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
     // SAFETY: PID 1 final termination sweep before unmounting and rebooting.
@@ -664,8 +674,8 @@ fn prepare_guest_image_rootfs(log: &Logger) -> Result<(), String> {
     ));
 
     for dir in [image_root, partial_root] {
-        if dir.exists() {
-            fs::remove_dir_all(dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+        if fs::symlink_metadata(dir).is_ok() {
+            remove_path_entry(dir)?;
         }
     }
 
@@ -1011,9 +1021,18 @@ fn setup_sandbox_workdir(root: &Path, log: &Logger) -> Result<(), String> {
     }
     let meta =
         fs::metadata(&sandbox_dir).map_err(|e| format!("stat {}: {e}", sandbox_dir.display()))?;
-    if meta.uid() != uid || meta.gid() != gid {
-        chown_recursive(&sandbox_dir, uid, gid)
-            .map_err(|e| format!("failed to apply sandbox ownership ({uid}:{gid}): {e}"))?;
+    if (meta.uid() != uid || meta.gid() != gid)
+        && let Err(err) = chown_recursive(&sandbox_dir, uid, gid)
+    {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            log.log(&format!(
+                "WARNING: could not chown /sandbox to ({uid}:{gid}) ({err}); continuing"
+            ));
+        } else {
+            return Err(format!(
+                "failed to apply sandbox ownership ({uid}:{gid}): {err}"
+            ));
+        }
     }
     chmod_path(&sandbox_dir, 0o755).map_err(|e| format!("chmod {}: {e}", sandbox_dir.display()))?;
     log.log(&format!("prepared /sandbox ownership ({uid}:{gid})"));
@@ -1106,11 +1125,11 @@ fn run_openshell_init_dropins(root: &Path, log: &Logger) -> Result<(), String> {
         .ok_or_else(|| "non-UTF-8 ROOT_PREFIX".to_string())?;
     for name in names {
         let dropin = init_dir.join(&name);
-        let meta = fs::metadata(&dropin)
+        let meta = fs::symlink_metadata(&dropin)
             .map_err(|_| format!("init drop-in '{name}' listed in manifest but not found"))?;
-        if !meta.is_file() {
+        if !meta.file_type().is_file() {
             return Err(format!(
-                "init drop-in '{name}' listed in manifest but not found"
+                "init drop-in '{name}' must be a regular file (symlinks are rejected)"
             ));
         }
         if meta.permissions().mode() & 0o111 == 0 {
@@ -1272,7 +1291,18 @@ fn load_env_file_if_present(path: &Path) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
+    let privileged_from_vmm = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
     for (key, value) in parse_env_file(&content) {
+        // Never allow the writable overlay env file to disable or toggle the
+        // VMM-authoritative privileged mode flag, or hijack PATH in privileged
+        // mode.
+        if key == "OPENSHELL_VM_PRIVILEGED" && std::env::var_os("OPENSHELL_VM_PRIVILEGED").is_some()
+        {
+            continue;
+        }
+        if privileged_from_vmm && key == "PATH" {
+            continue;
+        }
         // SAFETY: vm-init is single-threaded.
         unsafe {
             std::env::set_var(key, value);

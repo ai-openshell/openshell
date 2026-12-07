@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Privileged (true guest root) VM runtime with boot-once BPF LSM sealing.
@@ -14,6 +13,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,13 +37,49 @@ pub const WORKLOAD_TLS_DIR: &str = "/etc/openshell-tls";
 pub const WORKLOAD_CGROUP_DIR: &str = "/sys/fs/cgroup/openshell-workload";
 /// Workload's child cgroup directory (the workload's cgroupns root).
 pub const WORKLOAD_CGROUP_INIT_DIR: &str = "/sys/fs/cgroup/openshell-workload/init";
+/// Leaf cgroup inside `init/` where workload processes are placed so workloads
+/// (e.g. systemd) can enable `cgroup.subtree_control` on `init/` without EBUSY.
+pub const WORKLOAD_CGROUP_APP_DIR: &str = "/sys/fs/cgroup/openshell-workload/init/workload";
 
 /// Hidden subcommand for the workload namespace holder (workload PID 1).
 pub const WORKLOAD_HOLD_ROLE: &str = "workload-hold";
 /// Hidden subcommand for the cgroup freezer qualification canary.
 pub const FREEZE_CANARY_ROLE: &str = "guest-freeze-canary";
+/// Hidden subcommand for the post-seal BPF LSM active self-probe.
+pub const SEAL_PROBE_ROLE: &str = "guest-seal-probe";
 /// Hidden subcommand for placed SFTP helper (runs inside workload namespaces).
 pub const SFTP_ROLE: &str = "sftp-server";
+
+/// Active self-probe run in a fresh non-shim child after `load_and_seal`:
+/// verifies that BPF LSM denies `bpf()` and `AF_VSOCK` for non-shim tasks.
+pub fn run_seal_probe() -> io::Result<()> {
+    // SAFETY: invalid BPF_MAP_CREATE call is rejected by lsm/bpf with EPERM
+    // before attribute dereference.
+    let bpf_rc = unsafe { libc::syscall(libc::SYS_bpf, 0, std::ptr::null::<u8>(), 0) };
+    let bpf_err = io::Error::last_os_error().raw_os_error();
+    if bpf_rc >= 0 || bpf_err != Some(libc::EPERM) {
+        return Err(io::Error::other(format!(
+            "BPF LSM did not block bpf() for non-shim task (rc={bpf_rc}, errno={bpf_err:?})"
+        )));
+    }
+    // SAFETY: scalar socket(AF_VSOCK, SOCK_STREAM, 0) probe.
+    let vsock_fd =
+        unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    let vsock_err = io::Error::last_os_error().raw_os_error();
+    if vsock_fd >= 0 {
+        // SAFETY: close leaked probe descriptor before failing.
+        unsafe { libc::close(vsock_fd) };
+        return Err(io::Error::other(
+            "BPF LSM did not block AF_VSOCK socket creation for non-shim task",
+        ));
+    }
+    if vsock_err != Some(libc::EPERM) && vsock_err != Some(libc::EAFNOSUPPORT) {
+        return Err(io::Error::other(format!(
+            "unexpected AF_VSOCK probe errno={vsock_err:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// Freezer-qualification canary: arms a periodic `SIGCONT` timer and writes
 /// progress bytes until killed. Proves `cgroup.freeze` holds even against a
@@ -184,12 +220,33 @@ fn qualify_cgroup_freezer() -> bool {
     frozen
 }
 
+fn qualify_seal_probe() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new(exe)
+        .arg(SEAL_PROBE_ROLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Active privileged (true guest root) runtime owned by `BoundaryServer`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independently measured startup security checks reported as audit evidence"
+)]
 pub struct PrivilegedRuntime {
     profile: PrivilegedGuestProfile,
     workload_root: PathBuf,
+    separate_workload_root: bool,
     placement: Arc<PrivilegedPlacement>,
     bpf_lsm: Mutex<BpfLsmHandle>,
+    bpf_lsm_sealed: bool,
+    vsock_blocked: bool,
+    bpf_policy_enforced: AtomicBool,
     standing_freeze: bool,
     init_net_isolated: bool,
     seccomp_addfd_send: bool,
@@ -286,7 +343,15 @@ impl PrivilegedRuntime {
             kernel_dev(root_dev_raw)
         };
         let runtime_sb_dev = kernel_dev(fs::metadata(RUNTIME_BASE_DIR)?.dev());
+        let runtime_tls_dev = kernel_dev(fs::metadata(RUNTIME_TLS_DIR)?.dev());
         let workload_root_dev = kernel_dev(fs::metadata(&workload_root)?.dev());
+        let state_sb_dev = fs::metadata("/.openshell/state")
+            .ok()
+            .map(|meta| kernel_dev(meta.dev()))
+            .filter(|&dev| dev != workload_root_dev && dev != runtime_sb_dev)
+            .unwrap_or(0);
+        let proc_sys_ino = fs::metadata("/proc/sys").map_or(0, |meta| meta.ino());
+        let proc_sysrq_ino = fs::metadata("/proc/sysrq-trigger").map_or(0, |meta| meta.ino());
         if !container_root_mode && workload_root_dev == runtime_root_dev {
             anyhow::bail!(
                 "workload root {} must reside on a separate mount from runtime root /",
@@ -336,12 +401,22 @@ impl PrivilegedRuntime {
             holder_tgid: placement.holder_pid(),
             runtime_sb_dev,
             runtime_root_dev,
+            runtime_tls_dev,
+            state_sb_dev,
             init_net_inum,
             freezer_cgroup_ino,
             cgroup_sb_dev,
             guest_parent_tgid: 0,
+            proc_sys_ino,
+            proc_sysrq_ino,
         })?;
         bpf_lsm.spawn_telemetry_reader()?;
+
+        // Actively verify from a non-shim child that BPF LSM blocks bpf() and AF_VSOCK.
+        let seal_probe_ok = qualify_seal_probe();
+        if !seal_probe_ok {
+            anyhow::bail!("post-seal BPF LSM self-probe failed (bpf/AF_VSOCK not blocked)");
+        }
 
         // Qualify seccomp_notify ADDFD support.
         let seccomp_probe = crate::linux::seccomp_notify::probe_notification_api()
@@ -363,8 +438,12 @@ impl PrivilegedRuntime {
         let runtime = Arc::new(Self {
             profile,
             workload_root,
+            separate_workload_root: !container_root_mode,
             placement,
             bpf_lsm: Mutex::new(bpf_lsm),
+            bpf_lsm_sealed: seal_probe_ok,
+            vsock_blocked: seal_probe_ok,
+            bpf_policy_enforced: AtomicBool::new(false),
             standing_freeze,
             init_net_isolated,
             seccomp_addfd_send,
@@ -390,13 +469,18 @@ impl PrivilegedRuntime {
         self.standing_freeze
     }
 
-    /// Apply or live-reload `filesystem_policy` and `process` rules in the BPF LSM maps.
+    /// Apply or live-reload `filesystem_policy` rules in the BPF LSM maps.
     pub fn apply_policy(&self, policy: &SandboxPolicy, workdir: &str) -> anyhow::Result<usize> {
         let mut lsm = self
             .bpf_lsm
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        lsm.apply_policy(&self.workload_root, policy, workdir)
+        let rules = lsm.apply_policy(&self.workload_root, policy, workdir)?;
+        self.bpf_policy_enforced.store(
+            !policy.filesystem.read_only.is_empty() && rules > 0,
+            Ordering::Release,
+        );
+        Ok(rules)
     }
 
     /// Write supervisor CA certificate and bundle into `/run/openshell/tls`
@@ -474,11 +558,11 @@ impl PrivilegedRuntime {
             core_limit_zero,
             native_architecture: self.native_architecture.clone(),
             kernel_release: self.kernel_release.clone(),
-            separate_workload_root: true,
-            bpf_lsm_sealed: true,
-            bpf_policy_enforced: true,
+            separate_workload_root: self.separate_workload_root,
+            bpf_lsm_sealed: self.bpf_lsm_sealed,
+            bpf_policy_enforced: self.bpf_policy_enforced.load(Ordering::Acquire),
             init_net_isolated: self.init_net_isolated,
-            vsock_blocked: true,
+            vsock_blocked: self.vsock_blocked,
             network_mediation: broker_healthy,
             seccomp_addfd_send: self.seccomp_addfd_send,
             standing_freeze: self.standing_freeze,

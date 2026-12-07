@@ -1861,21 +1861,36 @@ fn run_vm_init() -> Result<()> {
 fn run_privileged_role(role: &str, args: &[String]) -> Option<Result<()>> {
     #[cfg(target_os = "linux")]
     {
-        use openshell_sandbox::privileged::{FREEZE_CANARY_ROLE, SFTP_ROLE, WORKLOAD_HOLD_ROLE};
+        use openshell_sandbox::privileged::{
+            FREEZE_CANARY_ROLE, SEAL_PROBE_ROLE, SFTP_ROLE, WORKLOAD_HOLD_ROLE,
+        };
         match role {
             WORKLOAD_HOLD_ROLE => {
                 return Some(match args {
                     [flag, root] if flag == "--root" => {
-                        openshell_sandbox::privileged::placement::run_workload_hold(Path::new(root))
-                            .into_diagnostic()
+                        openshell_sandbox::privileged::placement::run_workload_hold(
+                            Path::new(root),
+                            true,
+                        )
+                        .into_diagnostic()
+                    }
+                    [flag, root, no_cg] if flag == "--root" && no_cg == "--no-cgroupv2" => {
+                        openshell_sandbox::privileged::placement::run_workload_hold(
+                            Path::new(root),
+                            false,
+                        )
+                        .into_diagnostic()
                     }
                     _ => Err(miette::miette!(
-                        "usage: openshell-sandbox {WORKLOAD_HOLD_ROLE} --root <DIR>"
+                        "usage: openshell-sandbox {WORKLOAD_HOLD_ROLE} --root <DIR> [--no-cgroupv2]"
                     )),
                 });
             }
             FREEZE_CANARY_ROLE => {
                 return Some(openshell_sandbox::privileged::run_freeze_canary().into_diagnostic());
+            }
+            SEAL_PROBE_ROLE => {
+                return Some(openshell_sandbox::privileged::run_seal_probe().into_diagnostic());
             }
             SFTP_ROLE => {
                 return Some(match args {

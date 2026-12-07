@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Privileged (true guest root) VM isolation profile and confirmation evidence.
@@ -128,9 +127,7 @@ impl PrivilegedSandboxAuditEvidence {
             && self.core_limit_zero
             && !self.native_architecture.is_empty()
             && !self.kernel_release.is_empty()
-            && self.separate_workload_root
             && self.bpf_lsm_sealed
-            && self.bpf_policy_enforced
             && self.init_net_isolated
             && self.vsock_blocked
             && self.network_mediation
@@ -143,5 +140,90 @@ impl PrivilegedSandboxAuditEvidence {
                 "privileged sandbox audit evidence is incomplete".to_string(),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_evidence() -> PrivilegedSandboxAuditEvidence {
+        PrivilegedSandboxAuditEvidence {
+            profile: PrivilegedGuestProfile::vm_bpf_lsm(),
+            runtime_uid: 0,
+            workload_uid: 0,
+            sandbox_dumpable: false,
+            core_limit_zero: true,
+            native_architecture: "x86_64".to_string(),
+            kernel_release: "6.12.0".to_string(),
+            separate_workload_root: true,
+            bpf_lsm_sealed: true,
+            bpf_policy_enforced: true,
+            init_net_isolated: true,
+            vsock_blocked: true,
+            network_mediation: true,
+            seccomp_addfd_send: true,
+            standing_freeze: true,
+            landlock_applied: false,
+        }
+    }
+
+    #[test]
+    fn privileged_guest_profile_claim_roundtrip_and_rejection() {
+        let mut claims = BTreeMap::new();
+        assert_eq!(PrivilegedGuestProfile::from_claims(&claims).unwrap(), None);
+
+        let profile = PrivilegedGuestProfile::vm_bpf_lsm();
+        profile.insert_claim(&mut claims).unwrap();
+        assert_eq!(
+            PrivilegedGuestProfile::from_claims(&claims).unwrap(),
+            Some(profile)
+        );
+
+        let invalid = PrivilegedGuestProfile { bpf_lsm: false };
+        assert!(invalid.validate().is_err());
+        assert!(invalid.insert_claim(&mut claims).is_err());
+
+        claims.insert(
+            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            r#"{"bpf_lsm":false}"#.to_string(),
+        );
+        assert!(PrivilegedGuestProfile::from_claims(&claims).is_err());
+
+        claims.insert(
+            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            r#"{"bpf_lsm":true,"extra":1}"#.to_string(),
+        );
+        assert!(PrivilegedGuestProfile::from_claims(&claims).is_err());
+    }
+
+    #[test]
+    fn privileged_audit_evidence_validation_checks_required_fields() {
+        let profile = PrivilegedGuestProfile::vm_bpf_lsm();
+        let evidence = valid_evidence();
+        evidence.validate(profile).unwrap();
+
+        // Separate workload root may be false in Kata (`--workload-root /`) mode.
+        let mut kata_evidence = valid_evidence();
+        kata_evidence.separate_workload_root = false;
+        kata_evidence.bpf_policy_enforced = false;
+        kata_evidence.validate(profile).unwrap();
+
+        // Missing seal or vsock block or dumpable must fail.
+        let mut unsealed = valid_evidence();
+        unsealed.bpf_lsm_sealed = false;
+        assert!(unsealed.validate(profile).is_err());
+
+        let mut vsock_open = valid_evidence();
+        vsock_open.vsock_blocked = false;
+        assert!(vsock_open.validate(profile).is_err());
+
+        let mut dumpable = valid_evidence();
+        dumpable.sandbox_dumpable = true;
+        assert!(dumpable.validate(profile).is_err());
+
+        let mut landlock = valid_evidence();
+        landlock.landlock_applied = true;
+        assert!(landlock.validate(profile).is_err());
     }
 }
