@@ -1,16 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs testkit suites in tmachine environments on CI. Each row, from
-# tests/suites/ci-matrix.yaml (expanded by tasks/scripts/e2e_suite_rows.py),
-# names a tmachine environment and installer, the family (the path of a
-# workspace under tests/suites/, such as conformance or drivers/podman) and,
-# optionally, the package in it.
-# A row without a package runs every package in the workspace; each driver
-# suite is a workspace of its own. `openshell-test-runner`
-# builds the tests, boots the environment, runs them inside it and checks the
-# results. With `prebuilt`, the rows run what the caller built once for the
-# run instead: conformance rows the static `openshell-conformance`, the other
+# Runs testkit suites in tmachine environments on CI, one job per row of
+# tests/suites/ci-matrix.yaml. Each row names a suite, a tmachine environment
+# and an installer. `openshell-test-runner matrix` lists the rows, and
+# `openshell-test-runner run --matrix` builds the row's tests, boots the
+# environment, runs them inside it and checks the results. With `prebuilt`,
+# the rows run what the caller built once for the run instead: conformance rows the static `openshell-conformance`, the other
 # rows their family's test bundle. The `family` input selects the rows of one
 # family, including the workspaces under it (drivers selects drivers/docker
 # and drivers/podman); leave it empty to run every row.
@@ -75,7 +71,8 @@ jobs:
   select:
     name: Select E2E suites
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Building the runner is a download from Cachix unless it changed.
+    timeout-minutes: 30
     outputs:
       matrix: ${{ steps.rows.outputs.matrix }}
       upgrade_source_tag: ${{ steps.baseline.outputs.tag }}
@@ -86,10 +83,9 @@ jobs:
           ref: ${{ inputs['source-sha'] }}
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - uses: ./.github/actions/setup-nix
         with:
-          version: "0.10.12"
-          python-version: "3.13"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Select the rows to run
         id: rows
@@ -99,22 +95,23 @@ jobs:
           UPGRADE_SOURCE: ${{ inputs.upgrade-source }}
         run: |
           set -euo pipefail
-          rows="$(uv run -q tasks/scripts/e2e_suite_rows.py)"
           # The workflow picks the runner, and the bundle target to match, so a
           # matrix change can't choose one. Only amd64 for now: CI has no arm64
           # runner with KVM for tmachine, and the caller only builds amd64 inputs.
-          matrix=$(jq -c --arg family "${FAMILY}" --arg external "${EXTERNAL_DRIVERS}" --arg upgrade "${UPGRADE_SOURCE}" '{include: map(
-              select($family == "" or .family == $family or (.family | startswith($family + "/")))
-              | select((.external_driver // false) == false or $external == "true")
-              | select((.upgrade_source // false) == false or $upgrade == "true")
-              | .runner = "ubuntu-24.04"
-              | .bundle = "openshell-e2e-bundle-\(.bundle_family)-x86_64-unknown-linux-musl"
-              | del(.bundle_family)
-            )}' <<< "$rows")
-          if [ "$(jq '.include | length' <<< "$matrix")" -eq 0 ]; then
-            echo "::error::No E2E suites match family '${FAMILY}'"
-            exit 1
+          selection=(--target x86_64-unknown-linux-musl)
+          if [ -n "${FAMILY}" ]; then
+            selection+=(--family "${FAMILY}")
           fi
+          if [ "${EXTERNAL_DRIVERS}" = "true" ]; then
+            selection+=(--external-drivers)
+          fi
+          if [ "${UPGRADE_SOURCE}" = "true" ]; then
+            selection+=(--upgrade-source)
+          fi
+          # Retry dependency preparation, then list the rows once.
+          nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
+          matrix=$(nix run .#openshell-test-runner -- matrix \
+            --file tests/suites/ci-matrix.yaml --format github "${selection[@]}")
           echo "$matrix"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
@@ -138,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,10 +223,7 @@ jobs:
           ENVIRONMENT: ${{ matrix.environment }}
           INSTALLER: ${{ matrix.installer }}
           FAMILY: ${{ matrix.family }}
-          PACKAGE: ${{ matrix.package }}
-          DISRUPTION: ${{ matrix.disruption }}
-          TEST_THREADS: ${{ matrix.test_threads }}
-          TEST_TIMEOUT_SECS: ${{ matrix.test_timeout_secs }}
+          SUITE: ${{ matrix.suite }}
         run: |
           # The tests this environment can't pass yet; the runner passes the
           # variable on to the guest.
@@ -243,37 +237,24 @@ jobs:
           # prebuilt tests, the runner builds the suites for the guest, so it
           # needs no prepared archives.
           nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
-          # A prebuilt program replaces the build, and so the package choice.
-          # A prebuilt bundle holds the whole family; the package selects the
-          # tests to run from it.
+          # The row in the matrix file sets the family, package, disruption,
+          # test threads and test timeout. A prebuilt program replaces the
+          # build, and so the package choice; a prebuilt bundle holds the whole
+          # family, and the row's package selects the tests to run from it.
           selection=()
           if [ "${PREBUILT}" = "true" ] && [ "${FAMILY}" = "conformance" ]; then
             program="artifacts/prebuilt-conformance/openshell-conformance"
             chmod +x "${program}"
             "${program}" list > /dev/null
             selection=(--program "${program}")
-          else
-            if [ "${PREBUILT}" = "true" ]; then
-              selection=(--bundle artifacts/prebuilt-bundle)
-            fi
-            if [ -n "${PACKAGE}" ]; then
-              selection+=(--package "${PACKAGE}")
-            fi
-          fi
-          if [ -n "${TEST_THREADS}" ]; then
-            selection+=(--test-threads "${TEST_THREADS}")
-          fi
-          if [ -n "${TEST_TIMEOUT_SECS}" ]; then
-            selection+=(--test-timeout "${TEST_TIMEOUT_SECS}")
-          fi
-          # A continuity row seeds state, applies the disruption, and verifies.
-          if [ -n "${DISRUPTION}" ]; then
-            selection+=(--disruption "${DISRUPTION}")
+          elif [ "${PREBUILT}" = "true" ]; then
+            selection=(--bundle artifacts/prebuilt-bundle)
           fi
           nix run .#openshell-test-runner -- run \
+            --matrix tests/suites/ci-matrix.yaml \
+            --suite "${SUITE}" \
             --environment "${ENVIRONMENT}" \
             --installer "${INSTALLER}" \
-            --family "${FAMILY}" \
             "${selection[@]}" \
             --results artifacts/test-results
 

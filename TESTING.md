@@ -57,7 +57,7 @@ find the gateway and CLI.
 **tmachine** boots a VM, sets up the engine and any add-ons, and installs
 OpenShell. **`openshell-test-runner`** runs your selected suite in that VM
 using nextest. The [CI matrix](tests/suites/ci-matrix.yaml) lists the suites
-that each environment and installer runs.
+CI runs and the environment and installer of each run (a row).
 
 On a host with virtualization support, build the installer inputs once with
 `nix run .#build-artifacts`. Then run a feature or driver suite:
@@ -70,6 +70,13 @@ nix run .#openshell-test-runner -- run \
 nix run .#openshell-test-runner -- run \
   --environment fedora-podman-rootful-userns-default --installer rpm \
   --family drivers/podman
+```
+
+To run a row of the CI matrix the way CI does, name it instead:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
 ```
 
 Results and logs go to `artifacts/test-results/` by default. See
@@ -349,15 +356,15 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 
-**CI.** `tests/suites/ci-matrix.yaml` lists, for each environment and
-installer, the suites CI runs there. `.github/workflows/e2e-suites.yml` runs the
-runner once per suite, environment and installer (a row), and picks the runner
-itself. Keep each list sorted; `tasks/scripts/e2e_suite_rows.py` expands the file
-and rejects unsorted lists and unknown suites or installers. Branch E2E calls it once
-per family when the `test:e2e` label is set, and a failure fails the Core E2E
-result. Release Dev and Release Qualification run the conformance and feature
-families. To run a suite in another environment on CI, add it to that
-environment's list.
+**CI.** `tests/suites/ci-matrix.yaml` names each suite (its workspace and
+package, and options such as `test_threads`) and lists the rows: a suite, an
+environment and an installer. `.github/workflows/e2e-suites.yml` runs one job
+per row: `openshell-test-runner matrix` lists them, rejecting unknown or unused
+names, and each job runs `run --matrix`. The workflow, not the file, picks the
+machine. Branch E2E calls it once per family when the `test:e2e` label is set,
+and a failure fails the Core E2E result. Release Dev and Release Qualification
+run the conformance and feature families. To run a suite in another
+environment on CI, add a row.
 
 ### Adding a feature suite
 
@@ -375,8 +382,9 @@ suite, with a name that says what the suite tests.
    tests/suites/features/Cargo.toml`, then
    `uv run tasks/scripts/check_cargo_lockfile_alignment.py --fix`. `cargo fmt`
    and `cargo clippy` already cover every package in the workspace.
-4. Add `features/<name>` to the lists of the environments it runs in, in
-   `tests/suites/ci-matrix.yaml`.
+4. In `tests/suites/ci-matrix.yaml`, add
+   `features/<name>: { path: features, package: <name> }` under `suites` and
+   a row for each environment it runs in.
 
 If the feature only needs the gateway, run the suite in an existing
 environment such as `ubuntu-docker-rootful`, and skip the rest of this
@@ -435,7 +443,7 @@ or `ubuntu-docker-rootful-cdi`. Each feature is a file,
 `tests/tmachine/features/<feature>.nix`, that lists the feature's setup
 playbooks, the inputs they read, and the bases it supports. To add one, add a
 file there (`git add` it, since the flake only sees tracked files) and use the
-generated environment name in `tests/suites/ci-matrix.yaml`. The CDI suite
+generated environment name in the suite's rows in `tests/suites/ci-matrix.yaml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
