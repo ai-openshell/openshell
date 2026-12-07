@@ -59,20 +59,20 @@ use openshell_core::proto::{
     ListWorkspaceMembersRequest, ListWorkspaceMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, MemoryResourceCapabilities, NegotiatedExtensionInfo,
     PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse, PeerRelayFrame,
-    ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest, PushSandboxLogsResponse,
-    RefreshSandboxTokenRequest, RefreshSandboxTokenResponse, RejectDraftChunkRequest,
-    RejectDraftChunkResponse, RelayFrame, RemoveWorkspaceMemberRequest,
-    RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest, ReportEndpointStatusResponse,
-    ReportMainProcessExitRequest, ReportMainProcessExitResponse, ReportPolicyStatusRequest,
-    ReportPolicyStatusResponse, ReportProviderReadinessRequest, ReportProviderReadinessResponse,
-    ResourceCapabilities, ResumeSandboxRequest, RevokeSshSessionRequest, RevokeSshSessionResponse,
-    RotateProviderCredentialRequest, RotateProviderCredentialResponse, SandboxResponse,
-    SandboxTemplateResponse, ServiceEndpointResponse, ServiceStatus, StartSandboxRequest,
-    StopSandboxRequest, SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse,
-    SupervisorMessage, SuspendSandboxRequest, TcpForwardFrame, UndoDraftChunkRequest,
-    UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
-    UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
-    WatchSandboxRequest, open_shell_server::OpenShell,
+    ProviderProfileResponse, ProviderResponse, RefreshSandboxTokenRequest,
+    RefreshSandboxTokenResponse, RejectDraftChunkRequest, RejectDraftChunkResponse, RelayFrame,
+    RemoveWorkspaceMemberRequest, RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest,
+    ReportEndpointStatusResponse, ReportMainProcessExitRequest, ReportMainProcessExitResponse,
+    ReportPolicyStatusRequest, ReportPolicyStatusResponse, ReportProviderReadinessRequest,
+    ReportProviderReadinessResponse, ResourceCapabilities, ResumeSandboxRequest,
+    RevokeSshSessionRequest, RevokeSshSessionResponse, RotateProviderCredentialRequest,
+    RotateProviderCredentialResponse, SandboxResponse, SandboxTemplateResponse,
+    ServiceEndpointResponse, ServiceStatus, StartSandboxRequest, StopSandboxRequest,
+    SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, SupervisorMessage,
+    SuspendSandboxRequest, TcpForwardFrame, UndoDraftChunkRequest, UndoDraftChunkResponse,
+    UpdateConfigRequest, UpdateConfigResponse, UpdateProviderProfilesRequest,
+    UpdateProviderProfilesResponse, UpdateProviderRequest, WatchSandboxRequest,
+    open_shell_server::OpenShell,
 };
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
@@ -251,6 +251,7 @@ impl OpenShellService {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
+        state.record_forwarder.start(&state);
         Self { state }
     }
 }
@@ -1095,13 +1096,6 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_logs(&self.state, request).await
     }
 
-    async fn push_sandbox_logs(
-        &self,
-        request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
-    ) -> Result<Response<PushSandboxLogsResponse>, Status> {
-        policy::handle_push_sandbox_logs(&self.state, request).await
-    }
-
     // --- Draft policy recommendations ---
 
     async fn submit_policy_analysis(
@@ -1461,10 +1455,10 @@ pub mod test_support {
         NoopTestDriver, new_test_runtime, new_test_runtime_for_driver, new_test_runtime_with_driver,
     };
     use crate::persistence::Store;
+    use crate::record_forwarder::SandboxRecordForwarder;
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
-    use crate::tracing_bus::TracingLogBus;
     use openshell_core::Config;
     use openshell_core::proto::open_shell_client::OpenShellClient;
     use openshell_core::proto::open_shell_server::OpenShellServer;
@@ -1568,6 +1562,7 @@ pub mod test_support {
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
+                    supports_log_retrieval: false,
                     supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
@@ -1713,7 +1708,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1745,7 +1740,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1773,7 +1768,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))

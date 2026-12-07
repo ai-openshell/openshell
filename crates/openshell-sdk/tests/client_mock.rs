@@ -1073,13 +1073,6 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("unused"))
     }
 
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
     type WatchSandboxStream =
         tokio_stream::wrappers::ReceiverStream<Result<proto::SandboxStreamEvent, Status>>;
 

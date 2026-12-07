@@ -681,13 +681,6 @@ service OpenShell {
     };
   }
 
-  // Push sandbox supervisor logs to the server (client-streaming).
-  rpc PushSandboxLogs(stream PushSandboxLogsRequest) returns (PushSandboxLogsResponse) {
-    option (openshell.options.v1.authorization) = {
-      auth_mode: "sandbox"
-    };
-  }
-
   // Persistent supervisor-to-gateway session (bidirectional streaming).
   //
   // The supervisor opens this stream at startup and keeps it alive for the
@@ -3511,22 +3504,11 @@ message GetSandboxLogsRequest {
   string min_level = 5;
 }
 
-// Batch of log lines pushed from sandbox to server.
-message PushSandboxLogsRequest {
-  // The sandbox ID.
-  string sandbox_id = 1;
-  // Log lines to ingest.
-  repeated SandboxLogLine logs = 2;
-}
-
-// Push sandbox logs response.
-message PushSandboxLogsResponse {}
-
 // Get sandbox logs response.
 message GetSandboxLogsResponse {
   // Log lines in chronological order.
   repeated SandboxLogLine logs = 1;
-  // Total number of lines in the server's buffer for this sandbox.
+  // Number of retained supervisor log lines considered for this response.
   uint32 buffer_total = 2;
 }
 
@@ -3593,6 +3575,8 @@ message SupervisorHello {
   // Versioned capabilities of the supervisor's compiled policy backends.
   // Missing capabilities never authorize a policy requiring that backend.
   repeated string supported_capabilities = 9;
+  // Supports supervisor-owned log reads on a log reverse relay.
+  bool supports_log_retrieval = 10;
 }
 
 // Gateway accepts the supervisor session.
@@ -3717,6 +3701,8 @@ message RelayOpen {
   oneof target {
     SshRelayTarget ssh = 2;
     TcpRelayTarget tcp = 3;
+    // Supervisor-owned logs, outside the workload boundary. Gateway-only.
+    SupervisorLogRequest logs = 6;
   }
   // Optional service identifier for audit/correlation.
   string service_id = 5;
@@ -3724,6 +3710,27 @@ message RelayOpen {
 
 // Built-in SSH relay target.
 message SshRelayTarget {}
+
+// Internal reverse-relay operations, bound to the authenticated supervisor's
+// sandbox. Public authorization and name resolution happen at the gateway.
+message SupervisorLogRequest {
+  oneof operation {
+    GetSandboxLogsRequest history = 1;
+    WatchSandboxRequest watch = 2;
+    // Gateway-originated log or platform event; the supervisor assigns its cursor.
+    SandboxStreamEvent append = 3;
+  }
+}
+
+// Length-prefixed protobuf frames on a supervisor log relay. Each frame has a
+// four-byte big-endian length, limited to 1 MiB. Errors terminate the read.
+message SupervisorLogReply {
+  SandboxStreamEvent event = 1;
+  uint32 buffer_total = 2;
+  int32 error_code = 3;
+  string error = 4;
+  bool end = 5;
+}
 
 // TCP target dialed by the supervisor from inside the sandbox.
 message TcpRelayTarget {

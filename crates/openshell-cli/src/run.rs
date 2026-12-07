@@ -7327,11 +7327,14 @@ pub async fn sandbox_logs(
             .into_inner();
 
         while let Some(event) = stream.next().await {
-            let event = event.into_diagnostic()?;
-            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                event.payload
-            {
-                print_log_line(&log);
+            match event.into_diagnostic()?.payload {
+                Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) => {
+                    print_log_line(&log)
+                }
+                Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(warning)) => {
+                    eprintln!("Warning: {}", warning.message)
+                }
+                _ => {}
             }
         }
     } else {
