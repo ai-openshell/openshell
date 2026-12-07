@@ -998,6 +998,9 @@ impl SharedHost {
                 .as_bytes(),
         )
         .map_err(failure)?;
+        let additional_ca_bundle =
+            write_additional_ca_bundle(dir, registration.additional_ca_bundle.as_deref())
+                .map_err(failure)?;
         let trust_dir = dir.join("trust");
         crate::sandbox_instance_host::prepare_private_dir(&trust_dir).map_err(failure)?;
         let ssh_socket = dir.join("ssh.sock");
@@ -1022,11 +1025,10 @@ impl SharedHost {
             ssh_socket_path: Some(ssh_socket.to_string_lossy().into_owned()),
             shared_ssh_socket: false,
             // The Kubernetes driver refuses the gateway topology when an
-            // upstream proxy is configured,
-            // and it configures no extra CA for dedicated supervisors.
+            // upstream proxy is configured.
             upstream_proxy_args:
                 openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs::default(),
-            additional_ca_bundle: None,
+            additional_ca_bundle,
             policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
             nat64_prefixes: self.nat64_prefixes.clone(),
             backend_descriptor: descriptor,
@@ -1165,6 +1167,17 @@ fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
     Err(miette::miette!("shared supervision requires a Unix host"))
 }
 
+/// Write the instance's additional CA bundle into `dir`, returning the path
+/// the network supervisor reads it from.
+fn write_additional_ca_bundle(dir: &Path, pem: Option<&str>) -> Result<Option<String>> {
+    let Some(pem) = pem else {
+        return Ok(None);
+    };
+    let path = dir.join("additional-ca.pem");
+    write_private_file(&path, pem.as_bytes())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
     /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
@@ -1177,9 +1190,32 @@ pub struct GatewayLink {
     pub token_file: PathBuf,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
+    /// File holding this Pod's projected `ServiceAccount` token, which proves
+    /// to the gateway that the supervisor token's holder is a supervisor Pod.
+    /// Re-read on every connection attempt, as the kubelet rotates it.
+    pub identity_token_file: Option<PathBuf>,
 }
 
 impl GatewayLink {
+    fn read_identity_token(&self) -> Result<Option<tonic::metadata::AsciiMetadataValue>> {
+        use miette::{IntoDiagnostic as _, WrapErr as _};
+
+        let Some(path) = &self.identity_token_file else {
+            return Ok(None);
+        };
+        let contents = std::fs::read_to_string(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("read identity token {}", path.display()))?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(miette::miette!("the identity token file is empty"));
+        }
+        token
+            .parse()
+            .map(Some)
+            .map_err(|_| miette::miette!("the identity token is not a valid header value"))
+    }
+
     /// Read the current supervisor token. A missing, empty, malformed, or
     /// already expired token is an error; the gateway keeps the file fresh,
     /// so the caller retries later.
@@ -1220,6 +1256,7 @@ fn status_message(host: &SharedHost, applied_revision: u64) -> HostMessage {
                 .iter()
                 .map(SandboxInstanceStatusReport::to_proto)
                 .collect(),
+            enforced_shards: None,
         })),
     }
 }
@@ -1279,6 +1316,9 @@ impl GatewayConnector for GatewayLink {
             let token = self
                 .read_token()
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
+            let identity_token = self
+                .read_identity_token()
+                .map_err(|error| format!("no usable identity token: {error}"))?;
             let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
@@ -1287,7 +1327,15 @@ impl GatewayConnector for GatewayLink {
             let mut client = SupervisorHostClient::with_interceptor(channel, token.interceptor())
                 .max_decoding_message_size(self.limits.max_gateway_message_bytes())
                 .max_encoding_message_size(self.limits.max_host_message_bytes());
-            let attach = client.attach(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            let mut request =
+                tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            if let Some(identity_token) = identity_token {
+                request.metadata_mut().insert(
+                    openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
+                    identity_token,
+                );
+            }
+            let attach = client.attach(request);
             let response = tokio::time::timeout_at(deadline, attach)
                 .await
                 .map_err(|_| {
@@ -1351,6 +1399,7 @@ async fn attach_with(
                 } else {
                     hops < REDIRECT_HOPS
                 },
+            enforcer: None,
         };
         let accepts_redirect = hello.accepts_redirect;
         let attempt_timeout = timings.attempt_timeout(unanswered);
@@ -1693,7 +1742,7 @@ async fn run_stream(
     let mut inbound = match opened {
         Ok(inbound) => inbound,
         Err(error) => {
-            tracing::warn!(%error, "could not open the supervisor host stream");
+            tracing::warn!("could not open the supervisor host stream: {error}");
             return lost(false);
         }
     };
@@ -1722,7 +1771,7 @@ async fn run_stream(
                 let payload = match message {
                     Some(Ok(message)) => message.payload,
                     Some(Err(status)) => {
-                        tracing::warn!(%status, "gateway assignment stream failed");
+                        tracing::warn!("gateway assignment stream failed: {status}");
                         break lost(accepted);
                     }
                     None => break lost(accepted),
@@ -1902,6 +1951,26 @@ mod tests {
                     .any(|assignment| assignment.route == "rt-00")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn additional_ca_bundle_is_written_privately_only_when_present() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(write_additional_ca_bundle(dir.path(), None).unwrap(), None);
+        assert!(!dir.path().join("additional-ca.pem").exists());
+
+        let pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+        let path = write_additional_ca_bundle(dir.path(), Some(pem))
+            .unwrap()
+            .expect("a bundle yields a path");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// A hosted instance whose stop path reports on `stopped`.

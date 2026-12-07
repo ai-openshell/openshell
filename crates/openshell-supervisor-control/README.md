@@ -17,9 +17,15 @@ re-implementing the control contracts.
   are served at once and each instance has one durable owner: a member, its
   process, and an ownership term. Every member names itself in its hello; a
   hello without a member, or with an invalid one, is refused with the
-  `OPENSHELL_SUPERVISOR_POOL_*` setting to fix. One session per member: a
-  newer connection epoch of the same member process or a new process of the
-  member supersedes its stream, a delayed older hello is refused, and reports
+  `OPENSHELL_SUPERVISOR_POOL_*` setting to fix. `require_host_identity` names
+  the `HostAccount` whose pod-bound tokens, sent in
+  `HOST_IDENTITY_TOKEN_HEADER` with the role's `identity_audience`, prove that
+  a host token's holder is that role's Pod; a supervisor's token also proves
+  its node (`HostIdentity.node`). `HostAccount.identity_required` refuses a
+  host token without one. After `bind_members_to_nodes`, a supervisor's member
+  ID must be that node. One session per
+  member: a newer connection epoch of the same member process or a new
+  process of the member supersedes its stream, a delayed older hello is refused, and reports
   from superseded streams, acks of revisions never sent, regressing acks,
   and oversized reports are dropped. A stream ends when the token that opened
   it expires; hosted instances keep running. The pool's recovery deadline
@@ -54,6 +60,18 @@ re-implementing the control contracts.
   replica on its ring below an even share of supervisors, counting placements
   the records do not show yet. A host follows at most two redirects in a row.
   Replicas place hosts without coordinating, so the spread is best effort.
+  In native-network mode (`accept_enforcers`) an external enforcer attaches
+  with the enforcer token (`HostRole::Enforcer`), its identity token, and an
+  `EnforcerHello` that must declare exactly the configured workload
+  nameservers;
+  `proto/supervisor_host.proto` defines its snapshots and reports. Enforcer
+  sessions live in their own map, are never redirected, and supersede only
+  enforcer sessions of the same member ID. A snapshot is sent only once a view
+  was listed after the stream attached, so a view older than the stream never
+  clears a generation another replica just published. An enforcer that
+  declares `enforced_shards` in its status receives only the instances whose
+  pinned node hashes into those shards, and its session alone is resent a
+  snapshot when the declaration changes.
 - `pool_timing`: the timing contract between pool hosts and the gateway: the
   15 s membership TTL, the 2 s record refresh, 1 s heartbeats, host silence
   detection and bounded reconnect attempts, and `reconnect_budget`, the worst
@@ -86,8 +104,8 @@ re-implementing the control contracts.
   that has not reconciled to the assignment yet is degraded, and only a host
   that reconciled past it without hosting the instance, hosts it for another
   sandbox, or reports it ended makes it unavailable.
-- `credential`: `deliver_credentials` delivers the current supervisor token
-  and every renewal through the driver's operation, retrying a failed
+- `credential`: `deliver_credentials` delivers the current supervisor or
+  enforcer token and every renewal through the driver's operation, retrying a failed
   delivery until it succeeds or a newer token supersedes it.
 - `proto`: the private wire protocol, generated in `openshell-core`.
 

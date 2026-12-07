@@ -359,12 +359,75 @@ flag — so the default value works for any release name or namespace without
 override.
 */}}
 {{/*
-Whether the gateway supervisor topology is enabled. Read from the
-raw gateway configuration so openshell.effectiveKubernetesConfig can use it.
+Whether a shared supervisor topology (gateway or node) is enabled. Read from
+the raw gateway configuration so openshell.effectiveKubernetesConfig can use it.
 */}}
 {{- define "openshell.supervisorEnabled" -}}
 {{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
-{{- if eq (get $kubernetes "supervisor_topology" | default "") "gateway" -}}true{{- end -}}
+{{- if has (get $kubernetes "supervisor_topology" | default "") (list "gateway" "node") -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Whether the shared supervisor runs one Pod per node (a DaemonSet) instead of a
+replicated Deployment.
+*/}}
+{{- define "openshell.supervisorNodeTopology" -}}
+{{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
+{{- if eq (get $kubernetes "supervisor_topology" | default "") "node" -}}true{{- end -}}
+{{- end }}
+
+{{/*
+"true" when an external enforcer enforces network policy, which selects
+native-network mode for every new sandbox.
+*/}}
+{{- define "openshell.externalEnforcer" -}}
+{{- if get (.Values.externalEnforcer | default dict) "enabled" -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Node label the external enforcer keeps at "true" on the nodes where it
+enforces. Must match
+openshell_driver_kubernetes::config::EXTERNAL_ENFORCER_READY_NODE_LABEL.
+Empty without an external enforcer.
+*/}}
+{{- define "openshell.externalEnforcerReadyNodeLabel" -}}
+{{- if include "openshell.externalEnforcer" . -}}
+node-restriction.kubernetes.io/openshell-external-enforcer-ready
+{{- end -}}
+{{- end }}
+
+{{/*
+Secret in externalEnforcer.namespace that delivers the external enforcer's
+token.
+*/}}
+{{- define "openshell.externalEnforcerTokenSecretName" -}}
+{{- printf "%s-external-enforcer-token" (include "openshell.fullname" .) -}}
+{{- end }}
+
+{{/*
+A network table from externalEnforcer.network values, or empty when it names
+no attachment.
+*/}}
+{{- define "openshell.externalEnforcerPodNetwork" -}}
+{{- with get . "networkAttachment" -}}
+network_attachment: {{ . | quote }}
+{{- end -}}
+{{- with get . "resource" }}
+resource: {{ . | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
+The node supervisors' additional network, the driver's
+external_enforcer.network.supervisor table, or empty when none is configured.
+*/}}
+{{- define "openshell.supervisorPodNetwork" -}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $network := get (.Values.externalEnforcer.network | default dict) "supervisor" | default dict -}}
+{{- if get $network "networkAttachment" -}}
+{{- include "openshell.externalEnforcerPodNetwork" $network -}}
+{{- end -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -514,9 +577,14 @@ key, default, and optionally max.
 {{- end -}}
 {{- end }}
 
-{{/* Most sandboxes one supervisor runs (supervisor.pool.maxInstancesPerMember). */}}
+{{/*
+Most sandboxes one supervisor runs (supervisor.pool.maxInstancesPerMember).
+A node supervisor takes the sandboxes the kubelet admits on its node, so the
+node topology defaults to more than the kubelet's default maxPods.
+*/}}
 {{- define "openshell.supervisorMaxInstancesPerMember" -}}
-{{- include "openshell.supervisorPoolLimit" (dict "root" . "key" "maxInstancesPerMember" "max" 1024 "default" 128) -}}
+{{- $default := ternary 300 128 (eq (include "openshell.supervisorNodeTopology" .) "true") -}}
+{{- include "openshell.supervisorPoolLimit" (dict "root" . "key" "maxInstancesPerMember" "max" 1024 "default" $default) -}}
 {{- end }}
 
 {{/* Most supervisors one gateway replica serves (supervisor.pool.maxMembersPerGateway). */}}
@@ -563,7 +631,9 @@ TOML form.
 {{- fail "supervisor_pool is rendered by the chart; set supervisor.replicas, supervisor.pool, and supervisor.recoveryTimeoutSeconds" -}}
 {{- end -}}
 {{- if include "openshell.supervisorEnabled" . -}}
+{{- if not (include "openshell.supervisorNodeTopology" .) -}}
 {{- include "openshell.validateSupervisorMembers" . -}}
+{{- end -}}
 {{- $table := dict "max_instances_per_member" (int64 (include "openshell.supervisorMaxInstancesPerMember" .)) "max_members_per_gateway" (int64 (include "openshell.supervisorMaxMembersPerGateway" .)) -}}
 {{- $recoveryTimeout := include "openshell.supervisorRecoveryTimeoutSeconds" . -}}
 {{- if $recoveryTimeout -}}
@@ -832,7 +902,19 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- $_ := set $kubernetes "sandbox_runtime" $runtimeConfig -}}
 {{/* The chart owns the shared supervisor and the Secret that delivers its token. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
-{{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .))) -}}
+{{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (.Values.supervisor.requireIdentityToken | default false)) -}}
+{{- end -}}
+{{/* The chart owns the external enforcer table and its token Secret. */}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $values := .Values.externalEnforcer -}}
+{{- $networkValues := $values.network | default dict -}}
+{{- $sandboxValues := get $networkValues "sandbox" | default dict -}}
+{{- $sandbox := include "openshell.externalEnforcerPodNetwork" $sandboxValues | fromYaml | default dict -}}
+{{- $_ := set $sandbox "nameservers" (get $sandboxValues "nameservers" | default list) -}}
+{{- $network := dict "sandbox" $sandbox -}}
+{{- $supervisor := include "openshell.supervisorPodNetwork" . | fromYaml -}}
+{{- if $supervisor -}}{{- $_ := set $network "supervisor" $supervisor -}}{{- end -}}
+{{- $_ := set $kubernetes "external_enforcer" (dict "namespace" (get $values "namespace" | default "") "token_secret_name" (include "openshell.externalEnforcerTokenSecretName" .) "service_account_name" (get $values "serviceAccountName" | default "") "network" $network) -}}
 {{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}
@@ -845,8 +927,8 @@ Validate chart values that Helm would otherwise accept silently.
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
 {{- if hasKey $kubernetes "supervisor_topology" -}}
 {{- $topology := get $kubernetes "supervisor_topology" -}}
-{{- if not (has $topology (list "gateway" "workspace")) -}}
-{{- fail "supervisor_topology must be gateway or workspace; omit it to disable the shared supervisor" -}}
+{{- if not (has $topology (list "gateway" "node" "workspace")) -}}
+{{- fail "supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor" -}}
 {{- end -}}
 {{- if eq $topology "workspace" -}}
 {{- fail "supervisor_topology=workspace is not implemented" -}}
@@ -856,27 +938,62 @@ Validate chart values that Helm would otherwise accept silently.
 {{- fail "supervisor_topology requires the kubernetes compute driver" -}}
 {{- end -}}
 {{- if or (get $kubernetes "https_proxy") (get $kubernetes "proxy_ca_bundle") (get $kubernetes "proxy_auth_secret_name") -}}
-{{- fail "supervisor_topology=gateway does not support upstream proxy settings" -}}
+{{- fail (printf "supervisor_topology=%s does not support upstream proxy settings" $topology) -}}
 {{- end -}}
 {{- if .Values.server.disableTls -}}
-{{- fail "supervisor_topology=gateway requires gateway TLS; the supervisor token travels only over TLS" -}}
+{{- fail (printf "supervisor_topology=%s requires gateway TLS; the supervisor token travels only over TLS" $topology) -}}
 {{- end -}}
 {{- if and (eq (get $kubernetes "workspace_mode" | default "shared") "operator") (not (regexMatch "^[A-Za-z0-9][-A-Za-z0-9_./]*==?[-A-Za-z0-9_.]*$" (get $kubernetes "operator_namespace_label" | default ""))) -}}
-{{- fail "supervisor_topology=gateway in operator workspace mode requires operator_namespace_label of the form key=value" -}}
+{{- fail (printf "supervisor_topology=%s in operator workspace mode requires operator_namespace_label of the form key=value" $topology) -}}
 {{- end -}}
 {{- end -}}
 {{- $broker := get (.Values.gatewayConfig | default dict) "openshell.gateway.spiffe_broker" | default dict -}}
-{{- if and (eq (get $kubernetes "supervisor_topology" | default "") "gateway") (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
+{{- if and (include "openshell.supervisorEnabled" .) (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
 {{- fail "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor" -}}
 {{- end -}}
 {{- if $broker -}}
-{{- if ne (get $kubernetes "supervisor_topology" | default "") "gateway" -}}
-{{- fail "spiffe_broker requires supervisor_topology=gateway" -}}
+{{- if not (include "openshell.supervisorEnabled" .) -}}
+{{- fail "spiffe_broker requires supervisor_topology=gateway or node" -}}
 {{- end -}}
 {{- include "openshell.validateSpiffeBroker" (dict "broker" $broker) -}}
 {{- end -}}
 {{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "shared_supervisor" -}}
 {{- fail "shared_supervisor is rendered by the chart; set only supervisor_topology" -}}
+{{- end -}}
+{{- range $key := keys (.Values.gatewayConfig | default dict) -}}
+{{- if hasPrefix "openshell.drivers.kubernetes.external_enforcer" $key -}}
+{{- fail "external_enforcer is rendered by the chart; set externalEnforcer instead" -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "external_enforcer" -}}
+{{- fail "external_enforcer is rendered by the chart; set externalEnforcer instead" -}}
+{{- end -}}
+{{- if include "openshell.externalEnforcer" . -}}
+{{- $enforcer := .Values.externalEnforcer -}}
+{{- $network := $enforcer.network | default dict -}}
+{{- $sandbox := get $network "sandbox" | default dict -}}
+{{- $supervisor := get $network "supervisor" | default dict -}}
+{{- if not (get $enforcer "namespace") -}}
+{{- fail "externalEnforcer.namespace is required; the external enforcer runs in its own namespace" -}}
+{{- end -}}
+{{- if eq (get $enforcer "namespace") .Release.Namespace -}}
+{{- fail "externalEnforcer.namespace must differ from the release namespace, which holds the supervisor's credentials" -}}
+{{- end -}}
+{{- if not (get $enforcer "serviceAccountName") -}}
+{{- fail "externalEnforcer.serviceAccountName is required; the gateway accepts the external enforcer token only beside a pod-bound token for that ServiceAccount" -}}
+{{- end -}}
+{{- if not (get $sandbox "networkAttachment") -}}
+{{- fail "externalEnforcer.network.sandbox.networkAttachment is required" -}}
+{{- end -}}
+{{- if not (get $sandbox "nameservers") -}}
+{{- fail "externalEnforcer.network.sandbox.nameservers is required; the external enforcer answers the sandboxes' DNS" -}}
+{{- end -}}
+{{- if and (get $supervisor "resource") (not (get $supervisor "networkAttachment")) -}}
+{{- fail "externalEnforcer.network.supervisor.resource requires externalEnforcer.network.supervisor.networkAttachment" -}}
+{{- end -}}
+{{- if and (include "openshell.supervisorPodNetwork" .) (get (include "openshell.appListenerConfig" . | fromYaml) "enabled") -}}
+{{- fail "externalEnforcer.network.supervisor does not support the supervisor app listener" -}}
+{{- end -}}
 {{- end -}}
 {{- include "openshell.validateSupervisorAutoscaling" . -}}
 {{- $pdb := get (.Values.supervisor | default dict) "podDisruptionBudget" | default dict -}}

@@ -42,9 +42,10 @@ pub mod proto {
 }
 
 pub use controller::{
-    AssignmentError, ConnectedMember, HostIdentity, InstanceOwner, MemberReport, MemberView,
-    ObservedInstance, POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE,
-    POOL_RECOVERY_TIMEOUT_SECS, PoolView, SupervisorCredential, SupervisorHostController,
+    AssignmentError, ConnectedMember, DesiredInstance, HOST_IDENTITY_TOKEN_HEADER, HostAccount,
+    HostIdentity, HostRole, InstanceOwner, MemberReport, MemberView, ObservedInstance,
+    POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE, POOL_RECOVERY_TIMEOUT_SECS, PoolView,
+    SupervisorCredential, SupervisorHostController,
 };
 pub use coordinator::{
     ActivationRequest, InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim,
@@ -61,8 +62,8 @@ pub use pool_limits::{
     MAX_POOL_INSTANCES_CEILING, PoolLimits, PoolLimitsError,
 };
 pub use registration::{
-    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, PreparedRuntimeRegistration,
-    ProxyCaMaterial, RegistrationError, RegistrationTraceContext, SandboxInstanceRegistration,
-    SecretPem,
+    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, MAX_SHARED_TRUST_MATERIAL_BYTES,
+    PreparedRuntimeRegistration, ProxyCaMaterial, RegistrationError, RegistrationTraceContext,
+    SandboxInstanceRegistration, SecretPem,
 };
 pub use status::{SandboxInstancePhaseReport, SandboxInstanceStatusReport};

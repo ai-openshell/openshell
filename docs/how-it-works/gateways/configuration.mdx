@@ -202,7 +202,10 @@ The normalized certificates augment the default bundled, system, or native
 roots used for sandbox destination TLS. Normal certificate-chain and hostname
 verification remains enabled. A configured CA can authenticate every
 policy-permitted endpoint whose certificate chains to that CA and matches the
-requested hostname, so scope private CAs accordingly.
+requested hostname, so scope private CAs accordingly. Agent processes trust
+them too: `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` all name the sandbox's combined bundle,
+which holds the system roots, the OpenShell CA, and these certificates.
 
 This setting is separate from all other trust domains:
 
@@ -224,6 +227,19 @@ value, not a supervisor argument. The supervisor
 reads the mounted bundle and folds it into its system roots. Remote and custom
 compute drivers reject this setting because the compute-driver protocol does
 not carry the normalized material.
+
+With a shared Kubernetes supervisor topology, each sandbox generation's launch
+material carries the bundle instead of a ConfigMap. The bundle, the headers of
+the supervisor OTLP exports, including headers the gateway reads from its
+environment, and their TLS files (`ca_file`, `cert_file`, and `key_file`) must
+total at most 192 KiB as encoded in the launch material, where each line break
+counts as two bytes. Exports with the same three files count them once; a CA
+file shared by exports with different client certificates counts once for each
+export. The gateway refuses a larger total at startup. The rest of
+the 256 KiB launch limit holds each generation's credentials. Upgrade
+the shared supervisors before you configure the bundle, because older
+supervisors refuse launch material that carries it. To downgrade, remove the
+bundle and stop and start every affected sandbox first.
 
 ### Lifecycle and certificate rollover
 
@@ -267,6 +283,114 @@ for this feature. Use a dedicated gateway service account and namespace-scoped
 bindings when this read boundary matters. Updating only the source ConfigMap
 does not trigger the gateway workload checksum, so explicitly restart or
 redeploy the gateway and then stop/start every affected sandbox.
+
+## Native Network Mode
+
+Native-network mode is experimental. A gateway built without the experimental
+feature bundle refuses to start with `external_enforcer` configured. Build it
+with `cargo build -p openshell-gateway --features experimental`, or use
+published Release Dev artifacts.
+
+With `[openshell.drivers.kubernetes.external_enforcer]` configured, every new
+sandbox runs in native-network mode. An external enforcer on the sandbox
+network enforces the sandbox's network policy, and the sandbox doesn't mediate
+the agent's sockets: the agent opens TCP and UDP sockets over IPv4 and IPv6
+directly, and the enforcer filters them. The sandbox and supervisor Multus
+networks exist only under this table, so no configuration attaches a sandbox to
+a network that bypasses both the supervisor and an enforcer. Agents see these
+differences:
+
+- DNS goes to the enforcer's resolvers in `network.sandbox.nameservers`.
+- A connection to a blocked destination times out instead of failing with a
+  permission error.
+- Denied connections produce no policy proposals.
+- The agent trace relay is off.
+- The image's `/etc/openshell/policy.yaml` is ignored. A sandbox with neither
+  its own nor a global policy gets the restrictive default policy, which blocks
+  all network access except provider endpoints.
+
+The driver schedules every sandbox Pod only to nodes labeled
+`node-restriction.kubernetes.io/openshell-external-enforcer-ready=true`. The
+enforcer must keep that label `true` on exactly the nodes where it enforces.
+Until a node carries it, new sandbox Pods stay `Pending`. In the `node`
+topology the Helm chart runs the node supervisors on the same nodes, so
+removing the label from a node removes the node's supervisor, which leaves
+every sandbox on it unreachable. Enable the `NodeRestriction` admission plugin
+so a kubelet can't set the label on its own node.
+
+The mode works with `supervisor_topology = "gateway"` or `"node"`, and requires
+`config_delivery_mode = "poll"`; the gateway refuses to start otherwise. In the
+`gateway` topology each sandbox dials the supervisor Service's ClusterIP and
+may be redirected to the supervisor that owns it, so the sandbox network must
+route to the Service and to every supervisor Pod's runtime port.
+
+A sandbox runs only under the mode it was created in. After you add or remove
+`external_enforcer`, the gateway stops the sandboxes created under the other
+mode and refuses to restart them; delete and recreate them.
+
+The enforcer runs in its own namespace, `external_enforcer.namespace`, which
+must differ from the supervisor's. It authenticates to the gateway with an
+enforcer token. The gateway mints and renews it like the supervisor token and
+writes it to the `external_enforcer.token_secret_name` Secret in that
+namespace. The gateway accepts the enforcer token only with a Pod-bound
+projected ServiceAccount token (audience `openshell-enforcer`) for
+`external_enforcer.service_account_name` in that namespace, which it checks
+with Kubernetes TokenReview, so the Secret alone doesn't admit a caller. An
+enforcer can attach to the assignment stream and read and acknowledge sandbox
+configuration only; it can't launch, take over, or act as a sandbox.
+
+With Helm, set `externalEnforcer.enabled`, `externalEnforcer.namespace`,
+`externalEnforcer.serviceAccountName`, and `externalEnforcer.network`. The
+namespace must already exist; the chart creates the
+`<release>-external-enforcer-token` Secret there and a Role that lets the
+gateway update it and read the enforcer's Pods. Without the chart, create the
+Secret and grant the gateway `get` and `patch` on it and `get` on Pods in that
+namespace.
+
+A new sandbox's agent starts only after the enforcer accepts its
+configuration. Until then the sandbox's `ConfigurationReady` condition reports
+`EnforcerPending`, or `EnforcerRejected` with the enforcer's message. Without an
+enforcer on the node, the sandbox fails when its provisioning deadline expires.
+A policy update takes effect once both the supervisor and the enforcer apply
+it; `openshell policy set --wait` waits for both and reports an enforcer
+rejection as a failed revision. After a credential
+rotation, new processes receive the rotated credentials once the enforcer
+accepts them, even while it rejects a policy update. When the enforcer rejects an update of a running sandbox, the
+`DesiredConfigurationReady` condition reports `EnforcerRejected`.
+
+The enforcer also receives [warm capacity](#experimental-warm-capacity) spares, marked prepared and
+without a sandbox ID. It clears a spare's interface policy as it does on
+teardown, leaving the spare's supervisor reachable, and programs the sandbox
+policy once a claim gives the instance a sandbox ID.
+
+The enforcer runs the policy's middleware, not the supervisor. Register only
+middleware the enforcer serves under `[[openshell.supervisor.middleware]]`.
+The gateway rejects policies that use built-in `openshell/` middleware in this
+mode.
+
+The mode is safe only when the deployment guarantees all of the following:
+
+1. Every packet leaving the sandbox Pod, of any IP protocol, is checked against
+   the sandbox's policy, and everything else is dropped.
+2. The Pod's source MAC and IP addresses are pinned, so spoofed packets are
+   dropped.
+3. Nothing can open a new connection into the sandbox Pod.
+4. Traffic between sandboxes is dropped.
+5. The only supervisor address the Pod can reach is its own supervisor's
+   runtime port, and new connections to it are rate-limited per sandbox.
+6. When the policy uses TLS interception, the enforcer terminates TLS and
+   publishes the CA that sandboxes trust. Trust it with
+   [`additional_ca_bundle`](#additional-destination-cas).
+7. The workload network doesn't enforce Kubernetes NetworkPolicy. The driver
+   writes a deny-all egress NetworkPolicy for every workload Pod, which would
+   block all of the agent's traffic.
+8. Only sandbox Pods request the workload network's `resource`. The enforcer
+   identifies a sandbox's network interface by the Pod that holds it.
+
+A stopped sandbox whose next runtime launches in native-network mode uses the
+network its stored Pod template names. Recreate sandboxes created before the
+workload network was set or before the gateway ran in native-network mode;
+their policy updates never become current.
 
 ## Migrate to schema version 2
 
@@ -909,7 +1033,7 @@ On SQLite, writers are serialized regardless of pool size, so a larger ceiling b
 
 ## Shared Supervisor Pool
 
-`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
+`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
 
 ```toml
 [openshell.gateway.supervisor_pool]
@@ -1019,7 +1143,7 @@ protocol = "http/protobuf"
 headers  = { x-mlflow-experiment-id = "0" }
 ```
 
-Use an `https://` endpoint for TLS over either protocol. The gateway verifies the collector certificate against the system trust roots, or only against the PEM certificates in `ca_file` when it is set. Set `cert_file` and `key_file` together to present a PEM client certificate to a collector that requires one. The gateway reads these files at startup and fails to start if one is unreadable, larger than 64 KiB, or holds no usable PEM, if the key does not match the certificate, or if one is set for an `http://` endpoint. A relative path uses the gateway's working directory. Supervisors receive each distinct set of files once, however many tables share it, and the files they receive may total at most 192 KiB. A shared supervisor's launch credentials, these files and headers included, may total at most 256 KiB, so large headers alongside large TLS files can still stop sandboxes from launching on one. Compute drivers and supervisors use the same CA and client certificate for their own exports, and the agent trace relay uses its collector's. Supervisors receive the file contents with their launch credentials, never through the sandbox environment or file system, so the collector cannot tell a supervisor's exports from the gateway's by certificate. The private key is stored with each sandbox's launch credentials wherever its compute driver keeps them, such as a Kubernetes Secret. The VM driver receives the trace collector's file paths. A standalone compute driver reads its own with `--otlp-ca-file`, `--otlp-cert-file`, and `--otlp-key-file`.
+Use an `https://` endpoint for TLS over either protocol. The gateway verifies the collector certificate against the system trust roots, or only against the PEM certificates in `ca_file` when it is set. Set `cert_file` and `key_file` together to present a PEM client certificate to a collector that requires one. The gateway reads these files at startup and fails to start if one is unreadable, larger than 64 KiB, or holds no usable PEM, if the key does not match the certificate, or if one is set for an `http://` endpoint. A relative path uses the gateway's working directory. Supervisors receive each distinct set of files once, however many tables share it, and the files they receive may total at most 192 KiB. A shared supervisor's launch credentials, these files, headers, and any additional destination CA included, may total at most 256 KiB, so large headers alongside large TLS files can still stop sandboxes from launching on one. Compute drivers and supervisors use the same CA and client certificate for their own exports, and the agent trace relay uses its collector's. Supervisors receive the file contents with their launch credentials, never through the sandbox environment or file system, so the collector cannot tell a supervisor's exports from the gateway's by certificate. The private key is stored with each sandbox's launch credentials wherever its compute driver keeps them, such as a Kubernetes Secret. The VM driver receives the trace collector's file paths. A standalone compute driver reads its own with `--otlp-ca-file`, `--otlp-cert-file`, and `--otlp-key-file`.
 
 The files are read once. To rotate a certificate, restart the gateway; running sandboxes keep the previous certificate until they restart. Supervisors and external compute drivers from an earlier release than the gateway reject launch credentials that carry TLS material, and an earlier VM driver rejects the TLS file flags, so when a collector sets TLS files, upgrade them with or before the gateway. A gateway rolled back to an earlier release cannot read the stored launch credentials of sandboxes created with TLS material, so delete and recreate those sandboxes after a rollback.
 
@@ -1585,7 +1709,7 @@ The Kubernetes, Docker, Podman, and MicroVM driver tables accept two keys that t
 - `policy_dns_ipv6_egress` sets how mediated policy DNS answers AAAA queries: `auto` (default), `enabled`, or `disabled`. `auto` answers AAAA only when the supervisor network namespace has an IPv6 default route and no IPv4 default route. `disabled` answers AAAA with an empty response so dual-stack clients fall back to IPv4.
 - `nat64_prefixes` lists the NAT64 prefixes of the sandbox network as RFC 6052 CIDRs (`/32`, `/40`, `/48`, `/56`, `/64`, or `/96`). The supervisor applies the IPv4 SSRF rules to the IPv4 address embedded in any destination inside these prefixes. It always recognizes the well-known prefix `64:ff9b::/96` and also discovers the network prefix through `ipv4only.arpa` (RFC 7050), so set this key when the network uses a prefix that discovery cannot find.
 
-With `supervisor_topology = "gateway"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
+With `supervisor_topology = "gateway"` or `"node"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
 
 The gateway rejects an unknown mode or a malformed prefix at startup.
 
@@ -1761,6 +1885,66 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # (hot-reloaded on change, e.g. via ConfigMap volume mount).
 # operator_namespace_file      = "/etc/openshell/workspace-namespaces.json"
 
+# Shared supervisor topology for new sandbox generations: "gateway" runs a
+# replicated pool, and "node" runs one supervisor per node for the sandboxes
+# scheduled there. Omit it for a supervisor Pod per sandbox. Helm renders the
+# shared_supervisor table and refuses a hand-written one.
+# supervisor_topology          = "node"
+# [openshell.drivers.kubernetes.shared_supervisor]
+# service_name                 = "openshell-supervisor"
+# service_namespace            = "openshell"
+# runtime_port                 = 5500
+# token_secret_name            = "openshell-supervisor-token"
+# The ServiceAccount the supervisors run as. The gateway verifies its
+# pod-bound token, which in the "node" topology proves each supervisor's node.
+# Without it, the "gateway" topology accepts the supervisor token alone.
+# service_account_name         = "openshell-supervisor"
+# Refuse supervisors without the pod-bound token (supervisor.requireIdentityToken).
+# require_identity_token       = false
+
+# An external enforcer launches every new sandbox in native-network mode (see
+# Native Network Mode). Helm renders this table from externalEnforcer and
+# refuses a hand-written one. It requires supervisor_topology = "gateway" or
+# "node" and config_delivery_mode = "poll". Don't allowlist the `v1.multus-cni.io` or
+# `k8s.v1.cni.cncf.io` domains in `allowed_pod_annotations` while it is set.
+# namespace is where the enforcer runs, distinct from
+# shared_supervisor.service_namespace. The gateway keeps token_secret_name
+# there current with the enforcer token and accepts that token only beside a
+# pod-bound token for service_account_name there.
+# [openshell.drivers.kubernetes.external_enforcer]
+# namespace                    = "openshell-enforcer"
+# token_secret_name            = "openshell-external-enforcer-token"
+# service_account_name         = "external-enforcer"
+#
+# Multus network that replaces the cluster network of every new sandbox pod
+# (`v1.multus-cni.io/default-network`), the extended resource its device
+# plugin allocates, requested once on the agent container, and the sandboxes'
+# only DNS servers (one to three, answered by the enforcer). The attachment
+# must route to the supervisor Service, or, with network.supervisor, to each
+# node supervisor's address on that network. Its CNI might not enforce the
+# driver's NetworkPolicy fences. A bare `network_attachment` name resolves in
+# each sandbox's namespace; with per-workspace namespaces, use
+# `<namespace>/<name>` and let Multus namespace isolation allow that namespace.
+# Changing `network_attachment` affects new sandboxes only. Drain sandboxes before
+# removing or renaming `resource`: reconcile re-admits running sandboxes and
+# suspends those that request a resource it no longer accepts.
+# [openshell.drivers.kubernetes.external_enforcer.network.sandbox]
+# network_attachment           = "openshell/sandbox-vf"
+# resource                     = "example.com/sriov_vf"
+# nameservers                  = ["192.168.100.1"]
+#
+# Optional: the Multus network each supervisor joins as net1. In the "node"
+# topology each sandbox dials its node supervisor's net1 address instead of the
+# Service ClusterIP; in the "gateway" topology sandboxes still dial the Service.
+# The gateway reads it from the supervisor Pod's network-status at launch and
+# fails the launch without one. The address is fixed in the sandbox's boundary
+# config, so the attachment must give each node's supervisor a stable address,
+# for example through static IPAM keyed by node. The gateway needs list on Pods
+# in service_namespace. It doesn't support the supervisor app listener.
+# [openshell.drivers.kubernetes.external_enforcer.network.supervisor]
+# network_attachment           = "openshell/supervisor-vf"
+# resource                     = "example.com/sriov_supervisor_vf"
+
 [openshell.drivers.kubernetes.managed_ssh_ingress]
 enabled = true
 gateway_namespace = "openshell"
@@ -1774,7 +1958,8 @@ boundary_port = 5500
 The Kubernetes driver always creates the workload `NetworkPolicy` before
 releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
-enforcement.
+enforcement. With `external_enforcer`, the sandbox attachment's CNI decides whether the
+policy applies to sandbox Pods.
 
 #### Experimental warm capacity
 
@@ -1881,6 +2066,9 @@ until claimed. The response supplies the assigned identity and credentials, so
 claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
 request to the gateway. Shared supervisors receive claims through their existing
 assignment stream. Drain warm pools before changing supervisor topology.
+In the node topology or [native-network mode](#native-network-mode), a spare is
+scheduled first and reserves its supervisor once bound to a node; in the node
+topology it waits until that node's supervisor joins the pool.
 
 A claim keeps the existing Pod and supervisor connection. Policy, credentials,
 and the main process are assigned at claim time. A stopped sandbox starts with

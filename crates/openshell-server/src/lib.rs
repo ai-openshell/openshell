@@ -259,18 +259,25 @@ fn spawn_gateway_extension_token_refresh(
     });
 }
 
-/// Mint the shared supervisor's token and renew it at half its lifetime so
-/// the delivered copy is never close to expiry when the supervisor restarts
-/// or reconnects. Minting failures are logged and retried shortly.
-fn spawn_supervisor_token_refresh(
-    authority: Arc<auth::sandbox_jwt::SandboxSessionJwtAuthority>,
+/// Mint a host token and renew it at half its lifetime so the delivered copy
+/// is never close to expiry when the host restarts or reconnects. Minting
+/// failures are logged and retried shortly.
+fn spawn_host_token_refresh(
+    role: &'static str,
     ttl: Duration,
-    controller: openshell_supervisor_control::SupervisorHostController,
+    mint: impl Fn(
+        Duration,
+    ) -> std::result::Result<
+        openshell_core::jwt::MintedSessionToken,
+        openshell_core::jwt::SessionJwtError,
+    > + Send
+    + 'static,
+    publish: impl Fn(openshell_supervisor_control::SupervisorCredential) + Send + 'static,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         loop {
-            let delay = match authority.mint_supervisor_token(ttl) {
+            let delay = match mint(ttl) {
                 Ok(minted) => {
                     let remaining = minted.expires_at.saturating_sub(
                         i64::try_from(
@@ -280,17 +287,15 @@ fn spawn_supervisor_token_refresh(
                         )
                         .unwrap_or(i64::MAX),
                     );
-                    controller.publish_credential(
-                        openshell_supervisor_control::SupervisorCredential {
-                            token: minted.token,
-                            expires_at: minted.expires_at,
-                        },
-                    );
+                    publish(openshell_supervisor_control::SupervisorCredential {
+                        token: minted.token,
+                        expires_at: minted.expires_at,
+                    });
                     Duration::from_secs(u64::try_from(remaining).unwrap_or(0) / 2)
                         .max(Duration::from_secs(1))
                 }
                 Err(error) => {
-                    warn!(%error, "failed to mint the supervisor token; retrying");
+                    warn!(%error, role, "failed to mint the host token; retrying");
                     Duration::from_secs(10)
                 }
             };
@@ -429,6 +434,15 @@ pub struct ServerState {
 
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
+
+    /// Resolves each host role's identity tokens, and whether the role's
+    /// host tokens are refused without one. Without a resolver, supervisor
+    /// tokens are accepted alone and enforcer tokens are refused.
+    pub host_identity_resolvers: Vec<(
+        openshell_supervisor_control::HostRole,
+        Arc<auth::peer::CachingGatewayPeerResolver>,
+        bool,
+    )>,
 
     /// Credentials that have recently logged on, so each records one
     /// authentication success rather than one per request.
@@ -723,6 +737,7 @@ impl ServerState {
             compute_driver_authenticator: None,
             dedicated_warm_pool: None,
             peer_authenticator: None,
+            host_identity_resolvers: Vec::new(),
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
@@ -1070,6 +1085,60 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let native_network = state.compute.native_network();
+        let mut roles = vec![openshell_supervisor_control::HostRole::Supervisor];
+        if native_network.is_some() {
+            roles.push(openshell_supervisor_control::HostRole::Enforcer);
+        }
+        let mut kube_client = None;
+        for role in roles {
+            let Some(account) = controller.host_account(role) else {
+                // Without an account, supervisors attach on their host token
+                // alone; the node topology needs each Pod's identity.
+                if role == openshell_supervisor_control::HostRole::Supervisor
+                    && !controller.members_bound_to_nodes()
+                {
+                    continue;
+                }
+                return Err(Error::config(format!(
+                    "the compute driver registered no ServiceAccount for {role:?} hosts, whose \
+                     pod-bound tokens prove their identity"
+                )));
+            };
+            let client = if let Some(client) = &kube_client {
+                kube::Client::clone(client)
+            } else {
+                let client = kube::Client::try_default().await.map_err(|error| {
+                    Error::config(format!(
+                        "shared supervisor hosts prove their Pod with Kubernetes TokenReview, \
+                         but the in-cluster client failed: {error}"
+                    ))
+                })?;
+                kube_client.insert(client).clone()
+            };
+            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+                client,
+                &account.namespace,
+                role.identity_audience().to_string(),
+                account.service_account.clone(),
+                Vec::new(),
+            ));
+            state.host_identity_resolvers.push((
+                role,
+                Arc::new(auth::peer::CachingGatewayPeerResolver::new(
+                    resolver,
+                    auth::peer::peer_token_cache_ttl_from_env(),
+                )),
+                account.identity_required,
+            ));
+            info!(
+                ?role,
+                namespace = %account.namespace,
+                service_account = %account.service_account,
+                required = account.identity_required,
+                "host identity verification enabled"
+            );
+        }
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1079,7 +1148,26 @@ pub(crate) async fn run_server(
             state.supervisor_spread.clone(),
         )
         .start(shutdown_rx.clone());
-        spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+        if let Some(nameservers) = native_network {
+            controller.accept_enforcers(nameservers);
+            let enforcer_authority = authority.clone();
+            let enforcer_controller = controller.clone();
+            spawn_host_token_refresh(
+                "enforcer",
+                ttl,
+                move |ttl| enforcer_authority.mint_enforcer_token(ttl),
+                move |credential| enforcer_controller.publish_enforcer_credential(credential),
+                shutdown_rx.clone(),
+            );
+        }
+        let supervisor_controller = controller.clone();
+        spawn_host_token_refresh(
+            "supervisor",
+            ttl,
+            move |ttl| authority.mint_supervisor_token(ttl),
+            move |credential| supervisor_controller.publish_credential(credential),
+            shutdown_rx.clone(),
+        );
     }
 
     if let Some(supervision) = state.compute.dedicated_warm_supervision() {
@@ -1911,6 +1999,16 @@ pub trait ComputeDriverFactory: Send + Sync {
         Ok(false)
     }
 
+    /// The sandboxes' resolvers when this configuration launches every new
+    /// runtime in native-network mode, where an external enforcer owns
+    /// the workload network. Same constraints as [`Self::validate_config`].
+    fn native_network(
+        &self,
+        _context: ComputeDriverConfigContext<'_>,
+    ) -> Result<Option<Vec<std::net::IpAddr>>> {
+        Ok(None)
+    }
+
     async fn build(&self, context: ComputeDriverBuildContext<'_>) -> Result<ComputeDriverInstance>;
 
     /// Build with a separately registered, optional in-process image updater.
@@ -2620,6 +2718,27 @@ async fn build_compute_runtime(
         &config.log_level,
         driver_startup,
     )?;
+    let native_network =
+        match &driver {
+            ConfiguredComputeDriver::Registered(registration) => registration
+                .factory
+                .native_network(ComputeDriverConfigContext {
+                    driver_name: &registration.name,
+                    gateway_name: &config.name,
+                    gateway_bind_address: config.bind_address,
+                    gateway_log_level: &config.log_level,
+                    driver_startup,
+                })?,
+            ConfiguredComputeDriver::Remote { .. } => None,
+        };
+    if native_network.is_some() && !cfg!(feature = "experimental") {
+        return Err(Error::config(NATIVE_NETWORK_WITHOUT_EXPERIMENTAL));
+    }
+    if native_network.is_some()
+        && config.config_delivery_mode == openshell_core::config::ConfigDeliveryMode::Push
+    {
+        return Err(Error::config(NATIVE_NETWORK_WITH_PUSH_DELIVERY));
+    }
     let telemetry_compute_driver = driver.telemetry_compute_driver(registry);
     let admission = match &driver {
         ConfiguredComputeDriver::Registered(registration) => registration
@@ -2756,8 +2875,17 @@ async fn build_compute_runtime(
                 .with_provisioning_repair_window_seconds(config.provisioning_repair_window_seconds)
         })
         .map_err(Error::config)?;
-    Ok(runtime.with_telemetry_compute_driver(telemetry_compute_driver))
+    Ok(runtime
+        .with_telemetry_compute_driver(telemetry_compute_driver)
+        .with_native_network(native_network))
 }
+
+const NATIVE_NETWORK_WITHOUT_EXPERIMENTAL: &str = "external_enforcer requires a gateway \
+     built with the experimental feature";
+
+const NATIVE_NETWORK_WITH_PUSH_DELIVERY: &str = "external_enforcer requires \
+     config_delivery_mode = \"poll\": the supervisor must poll for the enforcer's acceptance \
+     before it installs a new provider environment";
 
 #[derive(Debug, Clone)]
 enum ConfiguredComputeDriver {

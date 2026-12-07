@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -220,10 +221,13 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorTopology {
     Gateway,
+    /// One shared supervisor per node, serving the sandboxes whose workload
+    /// Pods run on that node.
+    Node,
     Workspace,
 }
 
-/// The supervisor Helm deploys for the gateway topology.
+/// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -236,6 +240,16 @@ pub struct SharedSupervisorConfig {
     /// gateway-minted supervisor token (key `token`); the supervisor Pod
     /// mounts it and presents the token on its assignment stream.
     pub token_secret_name: String,
+    /// `ServiceAccount` in `service_namespace` the supervisor Pods run as; a
+    /// pod-bound token for it accompanies the supervisor token. Unset, the
+    /// gateway topology accepts the supervisor token alone and refuses a
+    /// pod-bound token it cannot verify.
+    #[serde(default)]
+    pub service_account_name: Option<String>,
+    /// Refuse a supervisor token without the pod-bound token. A present
+    /// token is verified either way.
+    #[serde(default)]
+    pub require_identity_token: bool,
 }
 
 impl SharedSupervisorConfig {
@@ -251,6 +265,15 @@ impl SharedSupervisorConfig {
         if !is_dns_subdomain(&self.token_secret_name) {
             return Err("shared_supervisor token_secret_name must be a DNS subdomain name".into());
         }
+        if self
+            .service_account_name
+            .as_deref()
+            .is_some_and(|name| !is_dns_subdomain(name))
+        {
+            return Err(
+                "shared_supervisor service_account_name must be a DNS subdomain name".into(),
+            );
+        }
         Ok(())
     }
 
@@ -258,6 +281,160 @@ impl SharedSupervisorConfig {
     #[must_use]
     pub fn service_host(&self) -> String {
         format!("{}.{}.svc", self.service_name, self.service_namespace)
+    }
+}
+
+/// A Multus network attachment and its optional device resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodNetwork {
+    /// Multus `NetworkAttachmentDefinition`, as `namespace/name` or `name`.
+    pub network_attachment: String,
+    /// Extended resource the attachment's device plugin allocates, requested
+    /// once per Pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+impl PodNetwork {
+    fn validate(&self, table: &str) -> Result<(), String> {
+        let (namespace, name) = self.network_attachment.split_once('/').map_or(
+            (None, self.network_attachment.as_str()),
+            |(namespace, name)| (Some(namespace), name),
+        );
+        if namespace.is_some_and(|namespace| !is_dns_label(namespace)) || !is_dns_subdomain(name) {
+            return Err(format!(
+                "{table}.network_attachment must be <namespace>/<name> or <name>"
+            ));
+        }
+        if let Some(resource) = &self.resource {
+            let qualified = resource.split_once('/').is_some_and(|(domain, name)| {
+                is_dns_subdomain(domain) && is_qualified_name_segment(name)
+            });
+            if !qualified {
+                return Err(format!(
+                    "{table}.resource must be an extended resource name such as example.com/device"
+                ));
+            }
+            let domain = resource.split_once('/').map_or("", |(domain, _)| domain);
+            if domain == "kubernetes.io" || domain.ends_with(".kubernetes.io") {
+                return Err(format!(
+                    "{table}.resource cannot be in the kubernetes.io domain, which Kubernetes reserves"
+                ));
+            }
+            if resource == "nvidia.com/gpu" {
+                return Err(format!(
+                    "{table}.resource cannot be nvidia.com/gpu; GPUs are requested per sandbox"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Node label the external enforcer keeps at `true` on exactly the nodes
+/// where it can enforce.
+///
+/// Native-network workload Pods and node supervisors select it. With the
+/// `NodeRestriction` admission plugin, kubelets can't set labels under
+/// `node-restriction.kubernetes.io/` on their own node.
+pub const EXTERNAL_ENFORCER_READY_NODE_LABEL: &str =
+    "node-restriction.kubernetes.io/openshell-external-enforcer-ready";
+
+/// Kubernetes refuses a Pod whose `dnsConfig` names more nameservers.
+const MAX_POD_NAMESERVERS: usize = 3;
+
+/// An external enforcer outside the Pod enforces network policy and injects
+/// credentials. Configuring it launches every new runtime in native-network
+/// mode: the runtime hands agent sockets to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalEnforcerConfig {
+    /// Namespace the external enforcer runs in, distinct from the
+    /// supervisor's.
+    pub namespace: String,
+    /// Secret in `namespace` the driver keeps current with the gateway-minted
+    /// external enforcer token (key `token`), which the external enforcer
+    /// mounts.
+    pub token_secret_name: String,
+    /// `ServiceAccount` in `namespace` the external enforcer's Pods run as; a
+    /// pod-bound token for it must accompany the external enforcer token.
+    pub service_account_name: String,
+    pub network: ExternalEnforcerNetwork,
+}
+
+/// The networks the external enforcer owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalEnforcerNetwork {
+    /// The only network of every new workload Pod, with its device requested
+    /// on the agent container.
+    pub sandbox: SandboxNetwork,
+    /// Additional network sandbox runtimes reach the node supervisor on. The
+    /// driver gives each runtime the address of its node's supervisor on this
+    /// network instead of the Service `ClusterIP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<PodNetwork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxNetwork {
+    #[serde(flatten)]
+    pub network: PodNetwork,
+    /// The sandboxes' only DNS servers, answered by the external enforcer on
+    /// port 53.
+    pub nameservers: Vec<IpAddr>,
+}
+
+impl ExternalEnforcerConfig {
+    /// The sandboxes' resolvers.
+    #[must_use]
+    pub fn nameservers(&self) -> &[IpAddr] {
+        &self.network.sandbox.nameservers
+    }
+
+    fn validate(&self, shared: &SharedSupervisorConfig) -> Result<(), String> {
+        if !is_dns_label(&self.namespace) || self.namespace == shared.service_namespace {
+            return Err(
+                "external_enforcer.namespace must be a DNS label distinct from \
+                 shared_supervisor.service_namespace"
+                    .into(),
+            );
+        }
+        if !is_dns_subdomain(&self.token_secret_name) {
+            return Err("external_enforcer.token_secret_name must be a DNS subdomain name".into());
+        }
+        if !is_dns_subdomain(&self.service_account_name) {
+            return Err(
+                "external_enforcer.service_account_name must be a DNS subdomain name".into(),
+            );
+        }
+        let sandbox = &self.network.sandbox;
+        sandbox
+            .network
+            .validate("external_enforcer.network.sandbox")?;
+        if sandbox.nameservers.is_empty() {
+            return Err("external_enforcer.network.sandbox.nameservers must not be empty".into());
+        }
+        if sandbox.nameservers.len() > MAX_POD_NAMESERVERS {
+            return Err(format!(
+                "external_enforcer.network.sandbox.nameservers accepts at most \
+                 {MAX_POD_NAMESERVERS} addresses, as a Pod's dnsConfig does"
+            ));
+        }
+        for (index, nameserver) in sandbox.nameservers.iter().enumerate() {
+            if sandbox.nameservers[..index].contains(nameserver) {
+                return Err(format!(
+                    "external_enforcer.network.sandbox.nameservers lists {nameserver} more \
+                     than once"
+                ));
+            }
+        }
+        if let Some(supervisor) = &self.network.supervisor {
+            supervisor.validate("external_enforcer.network.supervisor")?;
+        }
+        Ok(())
     }
 }
 
@@ -498,6 +675,10 @@ pub struct KubernetesComputeConfig {
     /// by the gateway administrator; sandbox creators cannot change it, and
     /// it never inherits the workload class. Empty (default) = omit the field.
     pub supervisor_runtime_class_name: String,
+    /// External enforcer of network policy; selects native-network mode for
+    /// every new runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_enforcer: Option<ExternalEnforcerConfig>,
     /// Pod annotation keys that sandbox templates may set. Each entry is an
     /// exact key (`example.com/team`) or a prefix wildcard (`example.com/*`).
     /// Empty (default) rejects every caller-supplied pod annotation.
@@ -621,6 +802,7 @@ impl Default for KubernetesComputeConfig {
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
             supervisor_runtime_class_name: String::new(),
+            external_enforcer: None,
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
             sa_token_ttl_secs: 3600,
@@ -665,7 +847,60 @@ impl KubernetesComputeConfig {
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
-        self.ipv6_egress_config().validate()
+        self.ipv6_egress_config().validate()?;
+        let Some(enforcer) = &self.external_enforcer else {
+            return Ok(());
+        };
+        // Native-network workloads dial a shared supervisor; there is no
+        // dedicated supervisor Pod to reach them.
+        let shared = self
+            .shared_supervisor
+            .as_ref()
+            .ok_or("external_enforcer requires supervisor_topology=gateway or node")?;
+        enforcer.validate(shared)?;
+        // App endpoints require the advertised runtime address to be the Pod
+        // IP, which the supervisor network attachment replaces.
+        if enforcer.network.supervisor.is_some() && self.sandbox_runtime.app_listener.common.enabled
+        {
+            return Err(
+                "external_enforcer.network.supervisor does not support the supervisor app listener"
+                    .into(),
+            );
+        }
+        if let Some(entry) = self.allowed_pod_annotations.iter().find(|entry| {
+            let key = entry.strip_suffix("/*").unwrap_or(entry);
+            let domain = key.split_once('/').map_or(key, |(domain, _)| domain);
+            MULTUS_ANNOTATION_DOMAINS.contains(&domain)
+        }) {
+            return Err(format!(
+                "external_enforcer refuses allowed_pod_annotations entry {entry:?}, which would \
+                 let a sandbox add a network interface the external enforcer doesn't own"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The external enforcer, when new runtimes launch in native-network
+    /// mode.
+    #[must_use]
+    pub fn external_enforcer(&self) -> Option<&ExternalEnforcerConfig> {
+        self.external_enforcer.as_ref()
+    }
+
+    /// The extended resource the sandbox network requests.
+    #[must_use]
+    pub fn sandbox_network_resource(&self) -> Option<&str> {
+        self.external_enforcer
+            .as_ref()
+            .and_then(|enforcer| enforcer.network.sandbox.network.resource.as_deref())
+    }
+
+    /// The sandboxes' resolvers, empty outside native-network mode.
+    #[must_use]
+    pub fn sandbox_nameservers(&self) -> &[IpAddr] {
+        self.external_enforcer
+            .as_ref()
+            .map_or(&[], ExternalEnforcerConfig::nameservers)
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -693,18 +928,33 @@ impl KubernetesComputeConfig {
         match self.supervisor_topology {
             None => {
                 if self.shared_supervisor.is_some() {
-                    return Err("shared_supervisor requires supervisor_topology=gateway".into());
+                    return Err(
+                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
+                    );
                 }
                 Ok(())
             }
             Some(SupervisorTopology::Workspace) => {
                 Err("supervisor_topology=workspace is not implemented".into())
             }
-            Some(SupervisorTopology::Gateway) => {
+            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
+                let topology_name = if topology == SupervisorTopology::Node {
+                    "node"
+                } else {
+                    "gateway"
+                };
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
-                    "supervisor_topology=gateway requires shared_supervisor".to_string()
+                    format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
+                if shared.service_account_name.is_none() {
+                    if topology == SupervisorTopology::Node {
+                        return Err("supervisor_topology=node requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor's node".into());
+                    }
+                    if shared.require_identity_token {
+                        return Err("shared_supervisor.require_identity_token requires shared_supervisor.service_account_name".into());
+                    }
+                }
                 if self.sandbox_runtime.app_listener.common.enabled
                     && self.sandbox_runtime.app_listener.common.port == shared.runtime_port
                 {
@@ -714,10 +964,9 @@ impl KubernetesComputeConfig {
                     || self.proxy_auth_secret_name.is_some()
                     || self.proxy_ca_bundle.is_some()
                 {
-                    return Err(
-                        "supervisor_topology=gateway does not support upstream proxy settings"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "supervisor_topology={topology_name} does not support upstream proxy settings"
+                    ));
                 }
                 Ok(())
             }
@@ -1204,6 +1453,9 @@ fn validate_pod_metadata_allowlist(field: &str, entries: &[String]) -> Result<()
     Ok(())
 }
 
+/// Annotation domains through which Multus adds or replaces Pod networks.
+const MULTUS_ANNOTATION_DOMAINS: [&str; 2] = ["k8s.v1.cni.cncf.io", "v1.multus-cni.io"];
+
 fn pod_metadata_key_allowed(entries: &[String], key: &str) -> bool {
     let prefix = key.split_once('/').map(|(prefix, _)| prefix);
     if prefix.is_some_and(is_reserved_pod_metadata_domain) {
@@ -1317,6 +1569,8 @@ mod tests {
             service_namespace: "openshell".to_string(),
             runtime_port: 8443,
             token_secret_name: "openshell-supervisor-token".to_string(),
+            service_account_name: Some("openshell-supervisor".to_string()),
+            require_identity_token: false,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),
@@ -1348,6 +1602,10 @@ mod tests {
                 token_secret_name: "Not_A_Secret_Name".to_string(),
                 ..shared()
             },
+            SharedSupervisorConfig {
+                service_account_name: Some("Not_A_Name".to_string()),
+                ..shared()
+            },
         ] {
             assert!(
                 gateway(Some(invalid))
@@ -1371,6 +1629,48 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(workspace.validate_supervisor_topology().is_err());
+    }
+
+    #[test]
+    fn shared_supervisor_account_is_required_only_to_verify_pod_identity() {
+        let legacy: KubernetesComputeConfig = toml::from_str(
+            r#"
+            supervisor_topology = "gateway"
+
+            [shared_supervisor]
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            "#,
+        )
+        .expect("a shared_supervisor table without the account parses");
+        let shared = legacy.shared_supervisor.clone().unwrap();
+        assert_eq!(shared.service_account_name, None);
+        assert!(legacy.validate_supervisor_topology().is_ok());
+
+        let node = KubernetesComputeConfig {
+            supervisor_topology: Some(SupervisorTopology::Node),
+            ..legacy.clone()
+        };
+        assert!(
+            node.validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
+        let enforced = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                require_identity_token: true,
+                ..shared
+            }),
+            ..legacy
+        };
+        assert!(
+            enforced
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
     }
 
     #[test]
@@ -1544,6 +1844,256 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.default_runtime_class_name, "nvidia");
+    }
+
+    fn external_enforcer_config(extra: &str) -> KubernetesComputeConfig {
+        toml::from_str(&format!(
+            r#"
+            supervisor_topology = "node"
+            {extra}
+
+            [shared_supervisor]
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            service_account_name = "openshell-supervisor"
+
+            [external_enforcer]
+            namespace = "openshell-enforcer"
+            token_secret_name = "openshell-enforcer-token"
+            service_account_name = "external-enforcer"
+
+            [external_enforcer.network.sandbox]
+            network_attachment = "openshell/sandbox-vf"
+            resource = "example.com/vf"
+            nameservers = ["192.168.100.1", "fd00::1"]
+
+            [external_enforcer.network.supervisor]
+            network_attachment = "openshell/supervisor-vf"
+            resource = "example.com/supervisor-vf"
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn external_enforcer_parses_and_requires_a_shared_supervisor() {
+        let config = external_enforcer_config("");
+        config.validate_configuration().unwrap();
+        let enforcer = config.external_enforcer().unwrap();
+        assert_eq!(
+            enforcer.nameservers(),
+            [
+                "192.168.100.1".parse::<IpAddr>().unwrap(),
+                "fd00::1".parse().unwrap()
+            ]
+        );
+        assert_eq!(config.sandbox_nameservers(), enforcer.nameservers());
+        assert_eq!(config.sandbox_network_resource(), Some("example.com/vf"));
+        assert_eq!(
+            enforcer.network.supervisor,
+            Some(PodNetwork {
+                network_attachment: "openshell/supervisor-vf".to_string(),
+                resource: Some("example.com/supervisor-vf".to_string()),
+            })
+        );
+        assert!(
+            KubernetesComputeConfig::default()
+                .external_enforcer()
+                .is_none()
+        );
+        assert!(
+            KubernetesComputeConfig::default()
+                .sandbox_nameservers()
+                .is_empty()
+        );
+
+        let mut without_supervisor_network = config.clone();
+        without_supervisor_network
+            .external_enforcer
+            .as_mut()
+            .unwrap()
+            .network
+            .supervisor = None;
+        without_supervisor_network.validate_configuration().unwrap();
+
+        let mut gateway = config.clone();
+        gateway.supervisor_topology = Some(SupervisorTopology::Gateway);
+        gateway.validate_configuration().unwrap();
+        let dedicated = KubernetesComputeConfig {
+            supervisor_topology: None,
+            shared_supervisor: None,
+            ..config.clone()
+        };
+        let error = dedicated.validate_configuration().unwrap_err();
+        assert!(
+            error.contains("supervisor_topology=gateway or node"),
+            "{error}"
+        );
+
+        let mut app_listener = without_supervisor_network;
+        app_listener.sandbox_runtime.app_listener.tls_secret_name = "app-tls".into();
+        app_listener.sandbox_runtime.app_listener.common =
+            openshell_core::app_listener::AppListenerConfig {
+                base_url: Some("https://services.example.com".into()),
+                enabled: true,
+                port: 9443,
+            };
+        app_listener.validate_configuration().unwrap();
+        app_listener.external_enforcer = config.external_enforcer.clone();
+        let error = app_listener.validate_configuration().unwrap_err();
+        assert!(error.contains("app listener"), "{error}");
+    }
+
+    #[test]
+    fn external_enforcer_runs_in_its_own_namespace_with_valid_names() {
+        let config = external_enforcer_config("");
+        let with = |change: &dyn Fn(&mut ExternalEnforcerConfig)| {
+            let mut config = config.clone();
+            change(config.external_enforcer.as_mut().unwrap());
+            config.validate_configuration()
+        };
+
+        let error = with(&|enforcer| enforcer.namespace = "openshell".to_string()).unwrap_err();
+        assert!(
+            error.contains("distinct from shared_supervisor.service_namespace"),
+            "{error}"
+        );
+        let error = with(&|enforcer| enforcer.namespace = "Not_A_Label".to_string()).unwrap_err();
+        assert!(error.contains("external_enforcer.namespace"), "{error}");
+        let error = with(&|enforcer| enforcer.token_secret_name.clear()).unwrap_err();
+        assert!(
+            error.contains("external_enforcer.token_secret_name"),
+            "{error}"
+        );
+        let error = with(&|enforcer| enforcer.service_account_name.clear()).unwrap_err();
+        assert!(
+            error.contains("external_enforcer.service_account_name"),
+            "{error}"
+        );
+
+        for missing in ["namespace", "token_secret_name", "service_account_name"] {
+            let mut value = toml::Value::try_from(&config).unwrap();
+            value["external_enforcer"]
+                .as_table_mut()
+                .unwrap()
+                .remove(missing);
+            assert!(
+                value.try_into::<KubernetesComputeConfig>().is_err(),
+                "{missing} is required"
+            );
+        }
+    }
+
+    #[test]
+    fn external_enforcer_networks_validate() {
+        let config = external_enforcer_config("");
+        let with = |change: &dyn Fn(&mut ExternalEnforcerNetwork)| {
+            let mut config = config.clone();
+            change(&mut config.external_enforcer.as_mut().unwrap().network);
+            config.validate_configuration()
+        };
+
+        for resource in ["nvidia.com/nvidia_sriov", "example.com/VF.pool-1"] {
+            with(&|network| network.sandbox.network.resource = Some(resource.to_string())).unwrap();
+        }
+        for (network, message) in [
+            (
+                serde_json::json!({"network_attachment": "Bad/Name"}),
+                "network_attachment",
+            ),
+            (
+                serde_json::json!({"network_attachment": ""}),
+                "network_attachment",
+            ),
+            (
+                serde_json::json!({"network_attachment": "net", "resource": "vf"}),
+                "extended resource",
+            ),
+            (
+                serde_json::json!({"network_attachment": "net", "resource": "example.com/_vf"}),
+                "extended resource",
+            ),
+            (
+                serde_json::json!({"network_attachment": "net", "resource": "nvidia.com/gpu"}),
+                "nvidia.com/gpu",
+            ),
+            (
+                serde_json::json!({"network_attachment": "net", "resource": "kubernetes.io/vf"}),
+                "kubernetes.io",
+            ),
+            (
+                serde_json::json!({"network_attachment": "net", "resource": "dev.kubernetes.io/vf"}),
+                "kubernetes.io",
+            ),
+        ] {
+            let network: PodNetwork = serde_json::from_value(network).unwrap();
+            let error = with(&|enforcer| enforcer.sandbox.network = network.clone()).unwrap_err();
+            assert!(
+                error.contains("external_enforcer.network.sandbox"),
+                "{error}"
+            );
+            assert!(error.contains(message), "{error}");
+            let error = with(&|enforcer| enforcer.supervisor = Some(network.clone())).unwrap_err();
+            assert!(
+                error.contains("external_enforcer.network.supervisor"),
+                "{error}"
+            );
+            assert!(error.contains(message), "{error}");
+        }
+
+        let error = with(&|network| network.sandbox.nameservers.clear()).unwrap_err();
+        assert!(error.contains("must not be empty"), "{error}");
+        let error = with(&|network| {
+            network.sandbox.nameservers = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
+                .map(|address| address.parse().unwrap())
+                .to_vec();
+        })
+        .unwrap_err();
+        assert!(error.contains("at most 3"), "{error}");
+        let error = with(&|network| {
+            network.sandbox.nameservers = ["10.0.0.1", "10.0.0.1"]
+                .map(|address| address.parse().unwrap())
+                .to_vec();
+        })
+        .unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+
+        for entry in ["k8s.v1.cni.cncf.io/networks", "v1.multus-cni.io/*"] {
+            let error = external_enforcer_config(&format!("allowed_pod_annotations = [{entry:?}]"))
+                .validate_configuration()
+                .unwrap_err();
+            assert!(error.contains(entry), "{error}");
+        }
+        external_enforcer_config(r#"allowed_pod_annotations = ["sub.k8s.v1.cni.cncf.io/*"]"#)
+            .validate_configuration()
+            .unwrap();
+    }
+
+    #[test]
+    fn external_enforcer_rejects_unknown_keys() {
+        let base = toml::Value::try_from(external_enforcer_config("")).unwrap();
+        for path in [
+            &["external_enforcer"][..],
+            &["external_enforcer", "network"],
+            &["external_enforcer", "network", "sandbox"],
+            &["external_enforcer", "network", "supervisor"],
+        ] {
+            let mut value = base.clone();
+            let mut table = &mut value;
+            for segment in path {
+                table = &mut table[*segment];
+            }
+            table
+                .as_table_mut()
+                .unwrap()
+                .insert("extra".to_string(), true.into());
+            assert!(
+                value.try_into::<KubernetesComputeConfig>().is_err(),
+                "{path:?}.extra"
+            );
+        }
     }
 
     fn with_allowed_pod_annotations(entries: &[&str]) -> KubernetesComputeConfig {

@@ -10,6 +10,8 @@ Shared startup checks the admitted backend name before passing the opaque payloa
 
 The built-in decoder also carries the VM driver's fixed workload identity into shared policy validation. Startup and later policy updates must reject selectors that conflict with that identity. Other launch descriptors do not enable this VM-specific check.
 
+Both built-in decoders, the dedicated one and the routed one for shared instances, read the `openshell.native_network` resource claim into `LaunchIdentity.native_network`. The claim means an external enforcer filters the workload's connections, so `SelectedBackend::native_network()` makes startup skip policy DNS, the egress proxy and the agent trace relay, with `AgentSpec::otlp_relay_active` false.
+
 The supervisor admits policy and prepares credentials before constructing and attaching the selected client. It uses the concrete RPC client handles `BoundBoundary` and `ConfirmedBoundary` from `openshell-sandbox-backend`: confirm the attached boundary, prepare network mediation, then start the workload. Backends supply native enforcement evidence through the Sandbox Protocol; the client validates it before exposing the confirmed handle.
 
 The client receives the supervisor's live provider state, bearer-token slot, and CA-path slot. Provider refresh, token rotation, and later CA publication must remain visible through those shared handles. Startup does not create independent copies of their current values.
@@ -194,7 +196,11 @@ control listener: it dials the gateway and receives its assignments from it.
   expired token as a reason to retry later, and the gateway ends a stream
   when the token that opened it expires, so the host reconnects with the
   renewed one. The host never acts with any other identity and has no
-  Kubernetes identity. The stream starts with a hello carrying a per-process
+  Kubernetes API access. With `--identity-token-file`, the host also sends
+  its Pod's projected `ServiceAccount` token, which the gateway verifies and
+  which ends the stream when it expires. `--node-supervisor` requires it: the
+  host serves only its node's sandboxes, as the member named after the node.
+  The stream starts with a hello carrying a per-process
   instance id and a connection epoch; the gateway supersedes an older stream
   of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
@@ -240,7 +246,10 @@ control listener: it dials the gateway and receives its assignments from it.
   and relinquishes whatever it still hosts; their workloads keep running.
 - **Pool members.** `--pool-member-id` and `--pool-advertise-ip` (or
   `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` and `_ADVERTISE_IP`) are required with
-  `--mode=shared`: every shared supervisor is a member of the gateway's
+  `--mode=shared`. `--pool-advertise-interface` (`_ADVERTISE_INTERFACE`)
+  replaces the IP with the only non-link-local IPv4 address of the named
+  interface, resolved at startup, for a supervisor runtimes reach on an
+  additional Pod network. Every shared supervisor is a member of the gateway's
   high-availability pool, and its hello names the member and its runtime
   address. The member ID is an opaque, stable logical ID served by one
   process at a time; the hello's `instance_id` and `connection_epoch` identify

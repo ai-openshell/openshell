@@ -7,7 +7,9 @@ templates:
   - templates/supervisor-networkpolicy.yaml
   - templates/supervisor-token-secret.yaml
   - templates/supervisor-pdb.yaml
+  - templates/supervisor-serviceaccount.yaml
   - templates/gateway-config.yaml
+  - templates/external-enforcer-role.yaml
 release:
   name: openshell
   namespace: gateway
@@ -43,7 +45,7 @@ tests:
           value: "[::]:5501"
         documentIndex: 0
       - equal:
-          path: spec.template.spec.containers[0].args[8]
+          path: spec.template.spec.containers[0].args[10]
           value: "[::]:5500"
         documentIndex: 0
       - notContains:
@@ -60,22 +62,22 @@ tests:
           nat64_prefixes: ["2001:db8:64::/96"]
     asserts:
       - equal:
-          path: spec.template.spec.containers[0].args[11]
+          path: spec.template.spec.containers[0].args[13]
           value: --policy-dns-ipv6-egress
         documentIndex: 0
       - equal:
-          path: spec.template.spec.containers[0].args[12]
+          path: spec.template.spec.containers[0].args[14]
           value: enabled
         documentIndex: 0
       - equal:
-          path: spec.template.spec.containers[0].args[13]
+          path: spec.template.spec.containers[0].args[15]
           value: --nat64-prefix
         documentIndex: 0
       - equal:
-          path: spec.template.spec.containers[0].args[14]
+          path: spec.template.spec.containers[0].args[16]
           value: 2001:db8:64::/96
         documentIndex: 0
-  - it: deploys the supervisor pool without Kubernetes identity in the gateway namespace
+  - it: deploys the supervisor pool with a Pod identity and no Kubernetes API access in the gateway namespace
     template: templates/supervisor.yaml
     set:
       gatewayConfig:
@@ -89,6 +91,9 @@ tests:
       - hasDocuments:
           count: 1
         template: templates/supervisor-service.yaml
+      - notExists:
+          path: spec.internalTrafficPolicy
+        template: templates/supervisor-service.yaml
       - hasDocuments:
           count: 1
         template: templates/supervisor-networkpolicy.yaml
@@ -98,6 +103,9 @@ tests:
       - hasDocuments:
           count: 1
         template: templates/supervisor-pdb.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-serviceaccount.yaml
       - equal:
           path: kind
           value: Deployment
@@ -105,6 +113,28 @@ tests:
       - equal:
           path: metadata.namespace
           value: gateway
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: openshell-supervisor
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: identity
+            mountPath: /var/run/secrets/openshell-supervisor
+            readOnly: true
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: identity
+            projected:
+              sources:
+                - serviceAccountToken:
+                    audience: openshell-supervisor
+                    expirationSeconds: 600
+                    path: token
         documentIndex: 0
       - equal:
           path: spec.replicas
@@ -128,6 +158,8 @@ tests:
             - 0.0.0.0:5501
             - --token-file
             - /etc/openshell/supervisor-token/token
+            - --identity-token-file
+            - /var/run/secrets/openshell-supervisor/token
             - --runtime-listen
             - 0.0.0.0:5500
             - --session-root
@@ -350,7 +382,7 @@ tests:
           pattern: 'supervisor_topology = "gateway"'
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{ runtime_port = 5500, service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
+          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
   - it: runs one replica as a high-availability pool by default
     template: templates/supervisor.yaml
     set:
@@ -617,7 +649,7 @@ tests:
         template: templates/supervisor.yaml
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{ runtime_port = 5500, service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
+          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
         template: templates/gateway-config.yaml
       - notMatchRegex:
           path: data["gateway.toml"]
@@ -653,7 +685,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{ runtime_port = 5500, service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
+          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
       - matchRegex:
           path: data["gateway.toml"]
           pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 128\nmax_members_per_gateway = 32\nrecovery_timeout_secs = 60\n'
@@ -693,7 +725,7 @@ tests:
           pattern: '\[openshell\.gateway\.supervisor_pool\]\n(max_[a-z_]+ = [0-9]+\n)*recovery_timeout_secs = 45\n'
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'shared_supervisor = \{ runtime_port = 5500, service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
+          pattern: 'shared_supervisor = \{ require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "gateway", token_secret_name = "openshell-supervisor-token" \}'
   - it: renders no supervisor pool without the gateway topology
     template: templates/gateway-config.yaml
     set:
@@ -769,6 +801,43 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].resources.limits.memory
           value: 512Mi
+        template: templates/supervisor.yaml
+        documentIndex: 0
+  - it: defaults node supervisors to a cap of 300
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 300\n'
+        template: templates/gateway-config.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+            value: "300"
+        template: templates/supervisor.yaml
+        documentIndex: 0
+  - it: keeps an explicit per-member cap in the node topology
+    set:
+      supervisor:
+        pool:
+          maxInstancesPerMember: 1000
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.supervisor_pool\]\nmax_instances_per_member = 1000\n'
+        template: templates/gateway-config.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+            value: "1000"
         template: templates/supervisor.yaml
         documentIndex: 0
   - it: accepts a per-member cap of one sandbox
@@ -994,7 +1063,7 @@ tests:
           supervisor_topology: invalid
     asserts:
       - failedTemplate:
-          errorMessage: supervisor_topology must be gateway or workspace; omit it to disable the shared supervisor
+          errorMessage: supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor
   - it: rejects enabled topology for another compute driver
     template: templates/supervisor.yaml
     set:
@@ -1006,3 +1075,480 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology requires the kubernetes compute driver
+  - it: runs one supervisor per node bound to its node in the node topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        # The node topology ignores replicas, which exceed the member limit.
+        replicas: 3
+        pool:
+          maxMembersPerGateway: 2
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - notExists:
+          path: spec.replicas
+      - notExists:
+          path: spec.strategy
+      - equal:
+          path: spec.updateStrategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: openshell-supervisor
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.priorityClassName
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-supervisor
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: /var/run/secrets/openshell-supervisor/token
+  - it: replaces the configured share of node supervisors at once
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        updateStrategy:
+          maxUnavailable: 10%
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.updateStrategy.rollingUpdate
+          value:
+            maxSurge: 0
+            maxUnavailable: 10%
+  - it: sets the node supervisor priority class
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        priorityClassName: system-node-critical
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
+  - it: places node supervisors on tainted and selected nodes
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        nodeSelector:
+          openshell.ai/sandbox-pool: gpu
+        tolerations:
+          - key: nvidia.com/gpu
+            operator: Exists
+            effect: NoSchedule
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            openshell.ai/sandbox-pool: gpu
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+  - it: runs node supervisors only on external-enforcer-ready nodes
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: &externalEnforcer
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            resource: example.com/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"
+  - it: creates the external enforcer token Secret in its namespace and renders the driver table
+    set:
+      externalEnforcer: *externalEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: templates/supervisor-token-secret.yaml
+      - equal:
+          path: metadata.name
+          value: openshell-external-enforcer-token
+        documentIndex: 1
+        template: templates/supervisor-token-secret.yaml
+      - equal:
+          path: metadata.namespace
+          value: openshell-enforcer
+        documentIndex: 1
+        template: templates/supervisor-token-secret.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'external_enforcer = \{ namespace = "openshell-enforcer", network = \{ sandbox = \{ nameservers = \["192.168.100.1"\], network_attachment = "openshell/sandbox-vf", resource = "example.com/sandbox-vf" \} \}, service_account_name = "external-enforcer", token_secret_name = "openshell-external-enforcer-token" \}'
+        template: templates/gateway-config.yaml
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'shared_supervisor = \{[^\n]*enforcer'
+        template: templates/gateway-config.yaml
+  - it: requires the external enforcer's namespace
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.namespace is required
+  - it: requires the external enforcer ServiceAccount
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.serviceAccountName is required
+  - it: requires the sandbox network
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.network.sandbox.networkAttachment is required
+  - it: keeps the external enforcer out of the release namespace
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: gateway
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.namespace must differ from the release namespace
+  - it: requires the sandbox network nameservers
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorPattern: externalEnforcer.network.sandbox.nameservers is required
+  - it: runs gateway-topology supervisors on any node with an external enforcer
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *externalEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - isKind:
+          of: Deployment
+      - notExists:
+          path: spec.template.spec.nodeSelector
+  - it: refuses an external_enforcer table in gatewayConfig
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+          external_enforcer:
+            namespace: openshell-enforcer
+    asserts:
+      - failedTemplate:
+          errorPattern: external_enforcer is rendered by the chart
+  - it: refuses a flattened external_enforcer table in gatewayConfig
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+        openshell.drivers.kubernetes.external_enforcer.network.sandbox:
+          network_attachment: openshell/sandbox-vf
+    asserts:
+      - failedTemplate:
+          errorPattern: external_enforcer is rendered by the chart
+  - it: creates no external enforcer token Secret without an external enforcer
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-token-secret.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/external-enforcer-role.yaml
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: external_enforcer
+        template: templates/gateway-config.yaml
+  - it: merges the external-enforcer-ready label into the configured node selector
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *externalEnforcer
+      supervisor:
+        nodeSelector:
+          openshell.ai/sandbox-pool: gpu
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            openshell.ai/sandbox-pool: gpu
+            node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"
+  - it: keeps node-topology runtimes on their node and renders no disruption budget
+    template: templates/supervisor-service.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.internalTrafficPolicy
+          value: Local
+        template: templates/supervisor-service.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-pdb.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-serviceaccount.yaml
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        template: templates/supervisor-serviceaccount.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor_topology = "node"'
+        template: templates/gateway-config.yaml
+  - it: rejects autoscaling in the node topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        autoscaling:
+          enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+  - it: names the node topology in its refusals
+    template: templates/supervisor.yaml
+    set:
+      upstreamProxy:
+        url: http://proxy.example:3128
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor_topology=node does not support upstream proxy settings
+  - it: attaches node supervisors to the external enforcer's supervisor network
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: &supervisorNetworkEnforcer
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+            resource: example.com/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["k8s.v1.cni.cncf.io/networks"]
+          value: openshell/supervisor-vf@net1
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests["example.com/supervisor-vf"]
+          value: "1"
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits["example.com/supervisor-vf"]
+          value: "1"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE
+            value: net1
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+  - it: adds the supervisor network resource to the configured resources
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        resources:
+          requests:
+            cpu: 250m
+          limits:
+            memory: 1536Mi
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 250m
+              example.com/supervisor-vf: "1"
+            limits:
+              memory: 1536Mi
+              example.com/supervisor-vf: "1"
+  - it: renders the supervisor network into the driver config
+    template: templates/gateway-config.yaml
+    set:
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor = \{ network_attachment = "openshell/supervisor-vf", resource = "example.com/supervisor-vf" \}'
+  - it: keeps node supervisors on the Pod network without a supervisor network
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+      - notExists:
+          path: spec.template.spec.containers[0].resources
+  - it: ignores the supervisor network values without an external enforcer
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        network:
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+  - it: rejects a supervisor network with the app listener
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer: *supervisorNetworkEnforcer
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+        openshell.supervisor.app_listener:
+          enabled: true
+          domain: services.example.com
+        openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+          tls_secret_name: app-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: externalEnforcer.network.supervisor does not support the supervisor app listener
+  - it: rejects a supervisor network resource without an attachment
+    template: templates/supervisor.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            resource: example.com/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: externalEnforcer.network.supervisor.resource requires externalEnforcer.network.supervisor.networkAttachment

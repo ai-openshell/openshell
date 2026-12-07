@@ -23,14 +23,16 @@
 {{- $endpoint := get $kubernetes "grpc_endpoint" }}
 {{- $endpointUrl := urlParse $endpoint }}
 {{- $gatewayTls := and (not .Values.server.disableTls) .Values.server.tls.clientTlsSecretName }}
+{{- $node := include "openshell.supervisorNodeTopology" . }}
+{{- $podNetwork := include "openshell.supervisorPodNetwork" . | fromYaml }}
 # One supervisor process per replica hosts a sandbox instance for each sandbox
 # generation placed on it. The process dials the gateway over TLS with the
 # supervisor token the gateway mints for it and receives its assignments from
 # it; nothing but sandbox runtimes and kubelet probes connect to it. The Pod
-# holds no Kubernetes identity of its own: each instance acts only with the
+# holds no Kubernetes API identity of its own: each instance acts only with the
 # credentials the gateway issued for its generation.
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ ternary "DaemonSet" "Deployment" (eq $node "true") }}
 metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
@@ -38,6 +40,15 @@ metadata:
     {{- include "openshell.labels" . | nindent 4 }}
     app.kubernetes.io/component: supervisor
 spec:
+  {{- if $node }}
+  # No surge: two live members with one node's ID would keep superseding each
+  # other.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: {{ .Values.supervisor.updateStrategy.maxUnavailable }}
+  {{- else }}
   # The replicas form a high-availability pool. Each instance lives in the
   # process hosting it; the pool rolls one member at a time, starting a new
   # member before an old one leaves, and the gateway hands a failed or leaving
@@ -53,6 +64,7 @@ spec:
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+  {{- end }}
   selector:
     matchLabels:
       {{- include "openshell.supervisorSelectorLabels" . | nindent 6 }}
@@ -60,12 +72,29 @@ spec:
     metadata:
       labels:
         {{- include "openshell.supervisorSelectorLabels" . | nindent 8 }}
+      {{- with $podNetwork }}
+      # Sandbox runtimes on this node dial the supervisor's net1 address.
+      annotations:
+        k8s.v1.cni.cncf.io/networks: {{ printf "%s@net1" (get . "network_attachment") | quote }}
+      {{- end }}
     spec:
+      serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       # A stopping member announces that it is leaving, and the gateway moves
       # its instances to the remaining members before it exits.
       terminationGracePeriodSeconds: 60
+      {{- $nodeSelector := deepCopy (.Values.supervisor.nodeSelector | default dict) }}
+      {{- with (include "openshell.externalEnforcerReadyNodeLabel" .) }}
+      {{- if $node }}
+      {{- /* The Kubernetes driver schedules every workload Pod to these nodes. */}}
+      {{- $_ := set $nodeSelector . "true" }}
+      {{- end }}
+      {{- end }}
+      {{- with $nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with ($imagePullSecrets | uniq) }}
       imagePullSecrets:
         {{- range . }}
@@ -80,6 +109,13 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.supervisor.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.supervisor.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
       containers:
         - name: supervisor
           image: {{ get $kubernetes "supervisor_image" | quote }}
@@ -92,6 +128,8 @@ spec:
             - {{ printf "%s:5501" $listenHost | quote }}
             - --token-file
             - /etc/openshell/supervisor-token/token
+            - --identity-token-file
+            - /var/run/secrets/openshell-supervisor/token
             - --runtime-listen
             - {{ printf "%s:%v" $listenHost (get $shared "runtime_port") | quote }}
             - --session-root
@@ -103,6 +141,9 @@ spec:
             {{- range get $kubernetes "nat64_prefixes" | default list }}
             - --nat64-prefix
             - {{ . | quote }}
+            {{- end }}
+            {{- if $node }}
+            - --node-supervisor
             {{- end }}
           env:
             {{- if get $app "enabled" }}
@@ -129,17 +170,23 @@ spec:
             - name: OPENSHELL_GATEWAY_TLS_SERVER_NAME
               value: {{ get $endpointUrl "hostname" | quote }}
             {{- end }}
-            # Pool membership: the Pod name is this member's stable ID, and
-            # other members redirect the runtimes of its instances to its Pod
-            # IP.
+            # Pool membership: the Pod name (the node name in the node
+            # topology) is this member's stable ID, and other members redirect
+            # the runtimes of its instances to its Pod IP, or to its net1
+            # address on the supervisor network.
             - name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
               valueFrom:
                 fieldRef:
-                  fieldPath: metadata.name
+                  fieldPath: {{ ternary "spec.nodeName" "metadata.name" (eq $node "true") }}
+            {{- if $podNetwork }}
+            - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_INTERFACE
+              value: net1
+            {{- else }}
             - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- end }}
             # The same per-member cap the gateway places by.
             - name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
               value: {{ include "openshell.supervisorMaxInstancesPerMember" . | quote }}
@@ -160,7 +207,12 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          {{- with .Values.supervisor.resources }}
+          {{- $resources := deepCopy (.Values.supervisor.resources | default dict) }}
+          {{- with get $podNetwork "resource" }}
+          {{- $_ := set $resources "requests" (merge (dict . "1") (get $resources "requests" | default dict)) }}
+          {{- $_ := set $resources "limits" (merge (dict . "1") (get $resources "limits" | default dict)) }}
+          {{- end }}
+          {{- with $resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -186,6 +238,9 @@ spec:
             - name: supervisor-token
               mountPath: /etc/openshell/supervisor-token
               readOnly: true
+            - name: identity
+              mountPath: /var/run/secrets/openshell-supervisor
+              readOnly: true
             {{- if $gatewayTls }}
             - name: gateway-ca
               mountPath: /var/run/secrets/openshell-tls
@@ -204,6 +259,13 @@ spec:
         - name: supervisor-token
           secret:
             secretName: {{ $name }}-token
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: openshell-supervisor
+                  expirationSeconds: 600
+                  path: token
         {{- if $gatewayTls }}
         - name: gateway-ca
           secret:

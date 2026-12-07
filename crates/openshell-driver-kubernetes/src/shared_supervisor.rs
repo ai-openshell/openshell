@@ -25,7 +25,7 @@ use kube::core::DynamicObject;
 use openshell_supervisor_control::{SharedSupervision, SupervisorCredential, deliver_credentials};
 use tracing::info;
 
-use crate::config::SharedSupervisorConfig;
+use crate::config::{ExternalEnforcerConfig, SharedSupervisorConfig, SupervisorTopology};
 use crate::driver::KubernetesDriverError;
 
 /// Supervisor placement of the current generation; absent means a dedicated
@@ -35,6 +35,12 @@ pub const ANNOTATION_SUPERVISOR_TOPOLOGY: &str = "openshell.ai/sandbox-runtime-s
 /// annotation key keeps its established `-session` name.
 pub const ANNOTATION_SUPERVISOR_SESSION: &str = "openshell.ai/sandbox-runtime-supervisor-session";
 pub const GATEWAY_TOPOLOGY: &str = "gateway";
+pub const NODE_TOPOLOGY: &str = "node";
+/// Node a generation's workload was scheduled to. In the node topology it
+/// names the pool member that alone may supervise the generation; in
+/// native-network mode enforcer shards select by it. Recovery reads it from
+/// the Sandbox resource, since the workload Pod may be gone.
+pub const ANNOTATION_SANDBOX_RUNTIME_NODE: &str = "openshell.ai/sandbox-runtime-node";
 /// Key of the supervisor token in `shared_supervisor.token_secret_name`.
 pub const TOKEN_SECRET_KEY: &str = "token";
 /// Annotation recording the token's expiry (Unix seconds) for operators.
@@ -58,7 +64,7 @@ pub fn supervisor_placement(
     let annotation = |key: &str| annotations.and_then(|annotations| annotations.get(key));
     match annotation(ANNOTATION_SUPERVISOR_TOPOLOGY).map(String::as_str) {
         None => Ok(SupervisorPlacement::Dedicated),
-        Some(GATEWAY_TOPOLOGY) => {
+        Some(GATEWAY_TOPOLOGY | NODE_TOPOLOGY) => {
             let route = annotation(ANNOTATION_SUPERVISOR_SESSION)
                 .filter(|route| {
                     openshell_sandbox_backend::runtime_routed::validate_route_handle(route).is_ok()
@@ -79,43 +85,84 @@ pub fn supervisor_placement(
     }
 }
 
+/// The topology a shared generation records: the configured one.
+pub fn shared_topology(topology: Option<SupervisorTopology>) -> &'static str {
+    if topology == Some(SupervisorTopology::Node) {
+        NODE_TOPOLOGY
+    } else {
+        GATEWAY_TOPOLOGY
+    }
+}
+
+/// Node-topology member recorded on a generation: its node, when it records
+/// the node topology.
+pub fn recorded_node_member(object: &DynamicObject) -> Option<String> {
+    let annotations = object.metadata.annotations.as_ref()?;
+    if annotations
+        .get(ANNOTATION_SUPERVISOR_TOPOLOGY)
+        .map(String::as_str)
+        != Some(NODE_TOPOLOGY)
+    {
+        return None;
+    }
+    annotations
+        .get(ANNOTATION_SANDBOX_RUNTIME_NODE)
+        .filter(|node| !node.is_empty())
+        .cloned()
+}
+
 /// The shared supervisor as this driver reaches it: the Helm-deployed
 /// Service and token Secret it is configured with, and the gateway's
 /// coordination of its sandbox instances.
 #[derive(Clone, Debug)]
 pub struct SharedSupervisor {
-    config: SharedSupervisorConfig,
+    config: std::sync::Arc<SharedSupervisorConfig>,
     supervision: SharedSupervision,
 }
 
 impl SharedSupervisor {
     pub fn new(config: SharedSupervisorConfig, supervision: SharedSupervision) -> Self {
         Self {
-            config,
+            config: std::sync::Arc::new(config),
             supervision,
         }
     }
 
-    /// Keep the supervisor token Secret current with every token the gateway
-    /// publishes, until shutdown. The Secret itself is deployment packaging
-    /// (the chart creates it empty); the driver only replaces its token.
+    /// Keep the supervisor token Secret, and the external enforcer's token
+    /// Secret when configured, current with every token the gateway
+    /// publishes, until shutdown. The Secrets themselves are deployment
+    /// packaging (the chart creates them empty); the driver only replaces
+    /// their tokens.
     pub fn spawn_token_secret_writer(
         &self,
         client: kube::Client,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        external_enforcer: Option<&ExternalEnforcerConfig>,
     ) {
-        let secrets = Api::<Secret>::namespaced(client, &self.config.service_namespace);
-        let name = self.config.token_secret_name.clone();
-        tokio::spawn(deliver_credentials(
+        let mut writers = vec![(
+            Api::<Secret>::namespaced(client.clone(), &self.config.service_namespace),
+            self.config.token_secret_name.clone(),
             self.supervision.credentials(),
-            shutdown_rx,
-            TOKEN_WRITE_RETRY,
-            move |credential| {
-                let secrets = secrets.clone();
-                let name = name.clone();
-                async move { write_token_secret(&secrets, &name, &credential).await }
-            },
-        ));
+        )];
+        if let Some(enforcer) = external_enforcer {
+            writers.push((
+                Api::<Secret>::namespaced(client, &enforcer.namespace),
+                enforcer.token_secret_name.clone(),
+                self.supervision.enforcer_credentials(),
+            ));
+        }
+        for (secrets, name, credentials) in writers {
+            tokio::spawn(deliver_credentials(
+                credentials,
+                shutdown_rx.clone(),
+                TOKEN_WRITE_RETRY,
+                move |credential| {
+                    let secrets = secrets.clone();
+                    let name = name.clone();
+                    async move { write_token_secret(&secrets, &name, &credential).await }
+                },
+            ));
+        }
     }
 
     pub fn config(&self) -> &SharedSupervisorConfig {
@@ -154,19 +201,19 @@ async fn write_token_secret(
         .await
         .map_err(|error| match &error {
             kube::Error::Api(response) if response.code == 404 => format!(
-                "the supervisor token Secret {name} does not exist; the chart creates it, \
-                 restore it (helm upgrade) so the shared supervisor can authenticate"
+                "the token Secret {name} does not exist; the chart creates it, restore it \
+                 (helm upgrade) so its host can authenticate"
             ),
             kube::Error::Api(response) if response.code == 403 => format!(
-                "the gateway may not patch the supervisor token Secret {name}; check the \
+                "the gateway may not patch the token Secret {name}; check the \
                  chart's gateway Role"
             ),
-            _ => format!("failed to write the supervisor token Secret {name}: {error}"),
+            _ => format!("failed to write the token Secret {name}: {error}"),
         })?;
     info!(
         secret = %name,
         expires_at = credential.expires_at,
-        "wrote the supervisor token Secret"
+        "wrote the host token Secret"
     );
     Ok(())
 }
@@ -205,6 +252,16 @@ mod tests {
                 (ANNOTATION_SUPERVISOR_SESSION, &route),
             ]))
             .unwrap(),
+            SupervisorPlacement::Shared {
+                route: route.clone()
+            }
+        );
+        assert_eq!(
+            supervisor_placement(&object(&[
+                (ANNOTATION_SUPERVISOR_TOPOLOGY, NODE_TOPOLOGY),
+                (ANNOTATION_SUPERVISOR_SESSION, &route),
+            ]))
+            .unwrap(),
             SupervisorPlacement::Shared { route }
         );
         for annotations in [
@@ -217,5 +274,28 @@ mod tests {
         ] {
             assert!(supervisor_placement(&object(annotations)).is_err());
         }
+    }
+
+    #[test]
+    fn only_node_topology_generations_record_a_member() {
+        let node = (ANNOTATION_SANDBOX_RUNTIME_NODE, "node-a");
+        assert_eq!(
+            recorded_node_member(&object(&[
+                (ANNOTATION_SUPERVISOR_TOPOLOGY, NODE_TOPOLOGY),
+                node
+            ])),
+            Some("node-a".to_string())
+        );
+        assert_eq!(
+            recorded_node_member(&object(&[
+                (ANNOTATION_SUPERVISOR_TOPOLOGY, GATEWAY_TOPOLOGY),
+                node
+            ])),
+            None
+        );
+        assert_eq!(
+            recorded_node_member(&object(&[(ANNOTATION_SUPERVISOR_TOPOLOGY, NODE_TOPOLOGY)])),
+            None
+        );
     }
 }

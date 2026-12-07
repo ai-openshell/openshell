@@ -107,6 +107,10 @@ OPENSHELL_E2E_KUBE_IMAGE_PULL_SECRET=e2e-regcred \
   mise run e2e:kubernetes:shared-supervisor
 ```
 
+`mise run e2e:kubernetes:additional-ca-shared` runs the additional destination
+CA e2e against the same one-member pool, delivering the CA in each sandbox's
+launch material instead of a ConfigMap mount.
+
 `mise run e2e:kubernetes:shared-supervisor-spiffe` installs pinned SPIRE charts
 (`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
 overlay (`ci/values-supervisor-spiffe.yaml`). It exercises provider exchange and
@@ -142,6 +146,10 @@ adds an unprivileged process-control sidecar and enables the supervisor Pod's
 shared process namespace. The sidecar sends SIGKILL to the supervisor as the
 same UID; it needs no host PID namespace, capabilities, or runtime socket.
 The default k3d/kind test continues to kill through the node container runtime.
+
+`mise run e2e:kubernetes:shared-supervisor-node` runs the
+`supervisor_topology: node` e2e (`ci/values-supervisor-node.yaml`) on a
+two-node k3d cluster.
 
 ### Shared supervisor high availability
 

@@ -511,7 +511,12 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(
+        &self,
+        _: SandboxInstanceAssignment,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -779,6 +784,8 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         service_namespace: "openshell".into(),
         runtime_port: 5500,
         token_secret_name: "token".into(),
+        service_account_name: Some("supervisor".into()),
+        require_identity_token: false,
     };
     let config = KubernetesComputeConfig {
         namespace: "openshell".into(),
@@ -930,7 +937,12 @@ impl InstancePlacement for ApiTestPlacement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(
+        &self,
+        _: SandboxInstanceAssignment,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -1271,11 +1283,16 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 takeover: None,
             },
         );
-        view.desired.insert(route.clone());
-        view.assignments.insert(
+        let assignment = prepared.registration.to_assignment().unwrap();
+        view.desired.insert(
             route.clone(),
-            prepared.registration.to_assignment().unwrap(),
+            openshell_supervisor_control::DesiredInstance {
+                sandbox_id: assignment.sandbox_id.clone(),
+                generation: assignment.generation.clone(),
+                node: None,
+            },
         );
+        view.assignments.insert(route.clone(), assignment);
         view.reports.insert(
             route.clone(),
             openshell_supervisor_control::proto::SandboxInstanceStatus {
@@ -2520,6 +2537,79 @@ async fn creates_a_unique_gated_runtime_and_reserves_before_releasing() {
 }
 
 #[tokio::test]
+async fn node_topology_reserves_on_the_scheduled_nodes_supervisor_once_it_attaches() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.supervisor_topology = Some(SupervisorTopology::Node);
+    let error = driver.prepare_warm_runtime(&request()).await.unwrap_err();
+    assert!(error.to_string().contains("not scheduled yet"), "{error}");
+    {
+        let state = state.lock().unwrap();
+        assert!(!has_gate(&pod(&state)));
+        let (_, object) = state
+            .objects
+            .iter()
+            .find(|(path, _)| path.starts_with(SANDBOXES))
+            .unwrap();
+        assert!(
+            object["spec"]["podTemplate"]["spec"]["affinity"]["podAffinity"].is_object(),
+            "spares schedule only beside a node supervisor"
+        );
+    }
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    let error = driver.resume_warm_runtime(&inventory[0]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no supervisor attached on node node-a"),
+        "{error}"
+    );
+    {
+        let state = state.lock().unwrap();
+        assert!(state.preparations.is_empty());
+        assert!(!state.objects.keys().any(|path| path.starts_with(SECRETS)));
+    }
+    driver
+        .shared_supervisor
+        .as_ref()
+        .unwrap()
+        .supervision()
+        .controller()
+        .update_pool(
+            openshell_supervisor_control::PoolView {
+                members: vec![openshell_supervisor_control::MemberView {
+                    member_id: "node-a".into(),
+                    process_id: "node-a-process".into(),
+                    runtime_address: "10.0.0.1:5500".into(),
+                    leaving: false,
+                }],
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+    let prepared = driver.resume_warm_runtime(&inventory[0]).await.unwrap();
+    assert!(prepared.resource.released);
+    let state = state.lock().unwrap();
+    assert_eq!(state.preparations.len(), 1);
+    assert_eq!(state.preparations[0].member.as_deref(), Some("node-a"));
+    assert_eq!(state.preparations[0].node.as_deref(), Some("node-a"));
+    let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
+    assert_eq!(
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
+        "node-a"
+    );
+}
+
+#[tokio::test]
 async fn capacity_refusal_stays_gated_and_cannot_adopt_bootstrap_on_retry() {
     let state = Arc::new(Mutex::new(State {
         refuse_capacity: true,
@@ -2640,6 +2730,73 @@ async fn only_openshell_gate_is_removed() {
     let gates = pod.spec.unwrap().scheduling_gates.unwrap();
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].name, "other.example/gate");
+}
+
+#[tokio::test]
+async fn native_network_spares_schedule_first_and_reserve_with_their_node() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.external_enforcer = Some(crate::ExternalEnforcerConfig {
+        namespace: "openshell-enforcer".into(),
+        token_secret_name: "enforcer-token".into(),
+        service_account_name: "enforcer".into(),
+        network: crate::ExternalEnforcerNetwork {
+            sandbox: crate::SandboxNetwork {
+                network: crate::PodNetwork {
+                    network_attachment: "net".into(),
+                    resource: None,
+                },
+                nameservers: vec![std::net::IpAddr::from([192, 168, 100, 1])],
+            },
+            supervisor: None,
+        },
+    });
+
+    let request = request();
+    let error = driver.prepare_warm_runtime(&request).await.unwrap_err();
+    assert!(error.to_string().contains("not scheduled yet"), "{error}");
+    {
+        let state = state.lock().unwrap();
+        assert!(state.preparations.is_empty());
+        let (_, object) = state
+            .objects
+            .iter()
+            .find(|(path, _)| path.starts_with(SANDBOXES))
+            .unwrap();
+        let annotations = &object["metadata"]["annotations"];
+        assert_eq!(annotations[ANNOTATION_NATIVE_NETWORK], "true");
+        assert_eq!(
+            annotations[ANNOTATION_SANDBOX_RUNTIME_GENERATION],
+            request.session_id.to_string()
+        );
+        let pod_spec = &object["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod_spec["dnsPolicy"], "None");
+        assert_eq!(
+            pod_spec["dnsConfig"]["nameservers"],
+            json!(["192.168.100.1"])
+        );
+    }
+    let inventory = driver.warm_runtime_inventory("team-a").await.unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, pod) = state
+            .objects
+            .iter_mut()
+            .find(|(path, _)| path.starts_with(PODS))
+            .unwrap();
+        pod["spec"]["nodeName"] = json!("node-a");
+    }
+    let prepared = driver.resume_warm_runtime(&inventory[0]).await.unwrap();
+    assert!(prepared.resource.released);
+    let state = state.lock().unwrap();
+    assert_eq!(state.preparations.len(), 1);
+    assert_eq!(state.preparations[0].member, None);
+    assert_eq!(state.preparations[0].node.as_deref(), Some("node-a"));
+    let object = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)];
+    assert_eq!(
+        object["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
+        "node-a"
+    );
 }
 
 #[tokio::test]

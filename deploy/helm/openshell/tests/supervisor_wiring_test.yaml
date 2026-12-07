@@ -4,6 +4,7 @@ suite: supervisor gateway wiring
 templates:
   - templates/certgen.yaml
   - templates/peer-role.yaml
+  - templates/external-enforcer-role.yaml
   - templates/statefulset.yaml
   - templates/gateway-config.yaml
 release:
@@ -89,6 +90,50 @@ tests:
             verbs:
               - get
         documentIndex: 0
+  - it: lets the gateway list Pods only with a supervisor pod network
+    template: templates/peer-role.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+          supervisor:
+            networkAttachment: openshell/supervisor-vf
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - pods
+            verbs:
+              - list
+        documentIndex: 0
+  - it: grants no Pod list without a supervisor pod network
+    template: templates/peer-role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - pods
+            verbs:
+              - list
+        documentIndex: 0
   - it: lets the gateway replace only the supervisor token in its Secret
     template: templates/peer-role.yaml
     set:
@@ -109,6 +154,48 @@ tests:
               - get
               - patch
         documentIndex: 0
+  - it: lets the gateway replace the external enforcer token and verify its Pods in its namespace
+    template: templates/external-enforcer-role.yaml
+    set:
+      externalEnforcer:
+        enabled: true
+        namespace: openshell-enforcer
+        serviceAccountName: external-enforcer
+        network:
+          sandbox:
+            networkAttachment: openshell/sandbox-vf
+            nameservers: ["192.168.100.1"]
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: openshell-enforcer
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups:
+                - ""
+              resources:
+                - pods
+              verbs:
+                - get
+            - apiGroups:
+                - ""
+              resources:
+                - secrets
+              resourceNames:
+                - openshell-external-enforcer-token
+              verbs:
+                - get
+                - patch
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: gateway
+        documentIndex: 1
   - it: grants no supervisor Secret access without the topology
     template: templates/peer-role.yaml
     asserts:

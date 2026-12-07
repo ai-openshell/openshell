@@ -382,7 +382,8 @@ generation becomes a sandbox instance on one supervisor process that Helm
 deploys in the gateway namespace, instead of a supervisor Pod and boundary
 Service of its own. A sandbox instance is one running generation of a stable
 Sandbox resource. The generation's placement is recorded on the Sandbox
-resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway` and the
+resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway`, or
+`node` in the node topology, and the
 instance route in `openshell.ai/sandbox-runtime-supervisor-session`, whose key
 keeps its established name) when the generation starts. Every later lifecycle decision reads the record, so changing the setting
 never reinterprets a running generation, and an unknown or incomplete record
@@ -409,7 +410,20 @@ fails closed.
   replaces the `token` key of the chart-created
   `shared_supervisor.token_secret_name` Secret in `service_namespace`, which
   the supervisor Pod mounts, and names a missing Secret or a denied patch in
-  the retried error.
+  the retried error. With `external_enforcer`, a second writer delivers the
+  enforcer token the same way to `external_enforcer.token_secret_name` in
+  `external_enforcer.namespace`.
+- **Pod identity.** The driver registers
+  `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
+  Pods run as, with the controller (`require_host_identity`), and with
+  `external_enforcer` its `service_account_name` in its `namespace` for the
+  enforcer. A projected ServiceAccount token sent with a host token must
+  resolve to a live Pod of its role's account. The enforcer always needs one;
+  with `shared_supervisor.require_identity_token`, or in the node topology, so
+  does a supervisor, so a copy of the token Secret alone admits no caller.
+  The gateway topology may omit the supervisor account, which validation
+  refuses with the node topology or `require_identity_token`; the gateway then
+  accepts the supervisor token alone and refuses a projected token.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
   supervisor's Service selects, on the runtime port, binds its UID and
@@ -447,9 +461,9 @@ fails closed.
 - **Isolation.** The supervisor token is a profile of its own, separate from
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
-  when the token that opened it expires. Sandboxes cannot reach the stream,
-  and the routing preface only selects which generation-pinned TLS identity
-  the supervisor demands.
+  when the token or the Pod identity token that opened it expires. Sandboxes
+  cannot reach the stream, and the routing preface only selects which
+  generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
   exchange when `openshell.gateway.spiffe_broker` is configured.
   Shared supervisors receive final access tokens through their authenticated
@@ -468,6 +482,40 @@ any of them.
 When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
+
+#### Node topology
+
+`supervisor_topology = "node"` runs the same shared pool with one supervisor
+per node, and pins each generation to the supervisor on its workload's node.
+The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
+accepts a supervisor only when the Pod its identity token resolves to is
+scheduled on the node it claims as its pool member ID.
+
+- **Placement.** Each generation's workload Pod requires Pod affinity, on
+  `kubernetes.io/hostname`, to a Pod the supervisor Service selects in
+  `service_namespace`, so the scheduler only picks nodes running a supervisor;
+  a restart outside this topology clears it. The driver removes the
+  scheduling gate and returns from create or restart before it assigns the
+  instance. The bootstrap task watches
+  the workload Pod, waits for the supervisor of the node in its `spec.nodeName`
+  to join the pool, and launches there. A Pod that is deleted or replaced, or a
+  node supervisor that refuses the instance, rolls the bootstrap back. So does
+  a Pod that isn't scheduled, or a node supervisor that doesn't join, within
+  `runtime_bootstrap_grace_seconds`. A failed create first records its cause
+  in `openshell.ai/sandbox-runtime-launch-failure`, reported as a terminal
+  `Ready=False` (`SandboxRuntimeLaunchFailed`), and the reaper deletes it on
+  its next pass. Each launch write re-checks that the
+  Sandbox still awaits this launch, so a stop, delete, or newer attempt served
+  by another gateway replica wins.
+  The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
+  pinned node. The bootstrap Secret exists before the gate is removed; until the
+  launch places the route, the supervisor refuses the runtime's dials and the
+  workload does not start.
+- **Recovery and takeover.** Recovery reads the node annotation and skips a
+  node-topology generation that lacks one. Placement, takeover, and recovery
+  of a pinned instance only consider its own member, so a lost node
+  supervisor's instances wait for it to return. A restart clears the
+  annotation, and the new generation records its own node.
 
 ## Sandbox Resource
 
@@ -608,6 +656,54 @@ for `nvidia.com/gpu` and requests the configured GPU count in the workload spec.
 When no count is set, the driver requests one GPU resource. The sandbox image
 must provide the user-space libraries needed by the agent workload.
 
+## External Enforcer
+
+`external_enforcer` selects native-network mode and owns the only Multus
+networks the driver attaches, so no setting attaches a sandbox to a network
+that bypasses both the supervisor and an enforcer.
+`external_enforcer.network.sandbox` sets `v1.multus-cni.io/default-network`
+on every new workload Pod, overriding any caller annotation. When `resource` is
+set, the
+agent container requests and limits `1` of it, and resource admission accepts
+it next to `nvidia.com/gpu` at create and at reconcile. Reconcile suspends
+stored sandboxes that request a resource the config no longer names. Restarts
+reuse the stored template. See
+[gateway configuration](../../docs/how-it-works/gateways/configuration.mdx#kubernetes)
+for operator requirements.
+
+In native-network mode `provision()` writes the resource claim
+`openshell.native_network = "true"` into both the boundary config and the
+runtime descriptor. `validate_configuration` enforces the mode's requirements
+in the gateway configuration reference, including the refusal of the Multus
+annotation domains, which would let a sandbox creator add a network interface
+the enforcer doesn't own. The gateway reads the mode and the
+resolvers through `ComputeDriverFactory::native_network`. The workload Pod's
+`dnsConfig` names `network.sandbox.nameservers` instead of the supervisor's policy DNS on
+`127.0.0.53`, and the launch posture check holds the Pod to them; a restart
+applies the current list.
+The mode also sets
+`node-restriction.kubernetes.io/openshell-external-enforcer-ready: "true"` in
+every workload Pod's `nodeSelector`, after caller driver config, so a caller
+can't schedule a sandbox to a node the enforcer doesn't cover.
+Each launch patches the Sandbox with the workload Pod's UID in
+`openshell.ai/sandbox-runtime-workload-uid` and the gateway's runtime
+generation in `openshell.ai/sandbox-runtime-gateway-generation`. An enforcer
+matches a Pod to the generation it reports against through these two
+annotations.
+Create marks a native-network Sandbox with `openshell.ai/native-network:
+"true"`. Stored-resource admission refuses a Sandbox whose mark differs from the
+current mode, so reconcile suspends it and launch, restart and image update
+fail with `FailedPrecondition`.
+
+With `external_enforcer.network.supervisor`, the boundary listener dials the workload
+node's supervisor at its address on that network, with the runtime port,
+instead of the Service `ClusterIP`. The TLS authority stays the Service name.
+The driver reads the address after scheduling from the `network-status` of the
+node's Ready supervisor Pods. Each Ready Pod must report the same single
+routable IPv4 address, or the launch fails. Because the address is part of the
+boundary config, the driver writes the bootstrap Secret then too, and the
+workload Pod waits in `ContainerCreating` until it exists.
+
 ## Driver Config
 
 Following RFC 0006, this driver accepts the selected
@@ -646,7 +742,9 @@ Resource keys use native Kubernetes resource names and quantity strings. The
 parser renders the keys listed above and rejects unknown fields.
 `pod.runtime_class_name` maps to PodSpec `runtimeClassName` and overrides the
 driver's configured `default_runtime_class_name`; the typed public
-`SandboxTemplate.runtime_class_name` still takes precedence when set. Use the
+`SandboxTemplate.runtime_class_name` still takes precedence when set.
+The driver overrides any `containers.agent.resources` value for
+`external_enforcer.network.sandbox.resource` with `1`. Use the
 public `--gpu` flag for the default GPU request, pass a count to `--gpu` for
 counted GPU requests, and use `driver_config` only for additional driver-owned
 resource details.
