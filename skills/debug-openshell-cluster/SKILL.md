@@ -1966,9 +1966,11 @@ hints advance. There are at most 16 indexed workspaces and four concurrent
 refreshes; idle workers stop after five seconds and restart on demand. Reader
 cancellation does not cancel initial hydration. `UNAVAILABLE` includes storage,
 synchronization and index readiness failure; ready Pods do not establish healthy
-public ingress. Frames are shared for one second. Unary limits remain 16 total,
-four per principal and eight per explicit workspace; watches remain 32 total,
-four per principal and 16 per explicit workspace. `RESOURCE_EXHAUSTED` also covers
+public ingress. Frames refresh on committed changes and authenticated peer
+notifications, with a 30-second recovery scan. Refresh hints advance in memory.
+Unary limits remain 16 total,
+four per principal and eight per explicit workspace; watches default to 128 total,
+64 per principal and 16 per explicit workspace. `RESOURCE_EXHAUSTED` also covers
 record/route/byte limits. Watches recheck credentials/access each second and end
 after one minute; reconnect and relist.
 
@@ -2039,13 +2041,17 @@ certificates fail closed. `OU=discovery` remains restricted even without a grant
 configuration and takes precedence over `OU=operator`. Configured grants files
 are validated at startup; reload failures produce rate-limited diagnostics.
 Verify the projected grant file on every replica;
-propagation precedes the gateway's one-second refresh and bounded collection
+propagation precedes the gateway's one-second authorization and bounded collection
 rechecks. Do not replace a discovery identity with an operator certificate.
 Discovery requests explicitly select one workspace or all workspaces. A finite
 grant authorizes separate watches for each listed workspace; consumers combine
 their views. Check `openshell.gateway.auth.discovery.max_watches` (128) and
 `max_watches_per_principal` (64) against the subscription and consumer-replica
-counts on each gateway. All-workspaces has no 64-row ceiling, and platform
+counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,
+and consumers together when moving from leases to installation reports; mixed
+versions and rollback to the lease format are unsupported. Owner heartbeat renewal alone does not trigger a discovery scan. For `RESOURCE_EXHAUSTED`
+cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace, at most 16
+cached workspaces) and gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
 consumers do not take per-tenant permits.
 Workspace users retain membership checks and cannot request platform scope.
 

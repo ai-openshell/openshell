@@ -251,10 +251,10 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
-    // Supervisor installation acknowledgement adds one session-protocol
-    // message without changing durable schemas or discovery response fields.
+    // Installation acknowledgements and peer discovery invalidation extend
+    // control protocols without changing durable schemas or discovery fields.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "aed3d40bfff8721632e47ef4e918dfe375bec26b69d36873eb5a109c20b7cd6b";
+        "7dba95c08b536f21596ef753bd8b931b1381cee2a35819346ad0043c0aff848e";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =

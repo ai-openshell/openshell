@@ -4,7 +4,9 @@
 //! Batched durable change tracking for derived in-memory views.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
+use futures::TryStreamExt as _;
 use sqlx::Row as _;
 
 use super::{ObjectRecord, PersistenceResult, PostgresStore, SqliteStore, Store, map_db_error};
@@ -23,6 +25,24 @@ pub struct ObjectVersion {
     pub labels: Option<String>,
     pub resource_version: u64,
     pub updated_at_ms: i64,
+    pub payload_bytes: usize,
+}
+
+impl ObjectVersion {
+    // Includes payload, duplicated map keys/headers and conservative hash-table
+    // overhead. Synchronization also bounds its temporary inventory and fetches.
+    fn cache_bytes(&self) -> usize {
+        1024_usize
+            .saturating_add(self.payload_bytes)
+            .saturating_add(
+                4 * (self.id.len()
+                    + self.object_type.len()
+                    + self.workspace.len()
+                    + self.name.len()
+                    + self.scope.as_ref().map_or(0, String::len)
+                    + self.labels.as_ref().map_or(0, String::len)),
+            )
+    }
 }
 
 /// The same authority predicates run against durable storage at admission and
@@ -62,6 +82,10 @@ pub struct ObjectView {
 }
 
 impl ObjectView {
+    pub fn cache_bytes(&self) -> usize {
+        self.versions.values().map(ObjectVersion::cache_bytes).sum()
+    }
+
     /// One consistent version inventory detects writes and deletions made by
     /// any replica. Reading headers also detects a late-committing write; this
     /// does not depend on wall-clock or sequence allocation commit ordering.
@@ -70,9 +94,14 @@ impl ObjectView {
         store: &Store,
         workspace: &str,
         types: &[&str],
+        max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
-        self.synchronize_versions(store, store.object_versions(workspace, types).await?)
-            .await
+        self.synchronize_versions(
+            store,
+            store.object_versions(workspace, types, max_bytes).await?,
+            max_bytes,
+        )
+        .await
     }
 
     /// Refresh only the globally stored authority objects referenced by a
@@ -81,15 +110,21 @@ impl ObjectView {
         &mut self,
         store: &Store,
         names: &[(&str, String)],
+        max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
-        self.synchronize_versions(store, store.named_object_versions(names).await?)
-            .await
+        self.synchronize_versions(
+            store,
+            store.named_object_versions(names, max_bytes).await?,
+            max_bytes,
+        )
+        .await
     }
 
     async fn synchronize_versions(
         &mut self,
         store: &Store,
         versions: Vec<ObjectVersion>,
+        max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
         let mut versions: HashMap<_, _> = versions.into_iter().map(|v| (v.id.clone(), v)).collect();
         let changed: Vec<_> = versions
@@ -98,7 +133,7 @@ impl ObjectView {
             .cloned()
             .collect();
         let ids: Vec<_> = changed.iter().map(|v| v.id.as_str()).collect();
-        let fetched = store.object_records(&ids).await?;
+        let fetched = store.object_records(&ids, max_bytes).await?;
         // Configuration stamps must match their payload. Receipt/authority
         // renewal is expected during the read: use its newer identity and
         // deadline together, and let the common authority predicates check it.
@@ -122,11 +157,20 @@ impl ObjectView {
                 current.resource_version = record.resource_version;
                 current.updated_at_ms = record.updated_at_ms;
                 current.labels.clone_from(&record.labels);
+                current.payload_bytes = record.payload.len();
             } else {
                 // A concurrent deletion is a withdrawal, not a reason to
                 // retain the old object until its deadline.
                 versions.remove(&v.id);
             }
+        }
+        if versions
+            .values()
+            .map(ObjectVersion::cache_bytes)
+            .sum::<usize>()
+            > max_bytes
+        {
+            return Err(super::PersistenceError::ViewCapacity);
         }
         let mut events = changed;
         events.extend(
@@ -195,95 +239,159 @@ impl Store {
         &self,
         workspace: &str,
         types: &[&str],
+        max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
         match self {
-            Self::Postgres(s) => s.object_versions(workspace, types).await,
-            Self::Sqlite(s) => s.object_versions(workspace, types).await,
+            Self::Postgres(s) => s.object_versions(workspace, types, max_bytes).await,
+            Self::Sqlite(s) => s.object_versions(workspace, types, max_bytes).await,
         }
     }
 
     pub(crate) async fn named_object_versions(
         &self,
         names: &[(&str, String)],
+        max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
         match self {
-            Self::Postgres(s) => s.named_object_versions(names).await,
-            Self::Sqlite(s) => s.named_object_versions(names).await,
+            Self::Postgres(s) => s.named_object_versions(names, max_bytes).await,
+            Self::Sqlite(s) => s.named_object_versions(names, max_bytes).await,
         }
     }
 
     pub(crate) async fn object_records(
         &self,
         ids: &[&str],
+        max_bytes: usize,
     ) -> PersistenceResult<HashMap<String, ObjectRecord>> {
         match self {
-            Self::Postgres(s) => s.object_records(ids).await,
-            Self::Sqlite(s) => s.object_records(ids).await,
+            Self::Postgres(s) => s.object_records(ids, max_bytes).await,
+            Self::Sqlite(s) => s.object_records(ids, max_bytes).await,
         }
     }
 }
 
-const VERSION_SELECT: &str = "SELECT id, object_type, workspace, name, scope, CAST(labels AS TEXT) AS labels, resource_version, updated_at_ms FROM objects o WHERE ";
+// Mask oversized rows in SQL before the driver allocates their strings/blobs.
+// The row remains visible so exceeding a budget fails instead of omitting data.
+fn object_select(max_bytes: usize, payload: bool, byte_length: fn(&str) -> String) -> String {
+    let fields = [
+        "id",
+        "object_type",
+        "workspace",
+        "name",
+        "scope",
+        "CAST(labels AS TEXT)",
+    ];
+    let metadata_bytes = fields
+        .iter()
+        .map(|column| format!("COALESCE({}, 0)", byte_length(column)))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let mut columns = fields
+        .into_iter()
+        .zip(["id", "object_type", "workspace", "name", "scope", "labels"])
+        .map(|(column, alias)| {
+            format!("CASE WHEN ({metadata_bytes}) <= {max_bytes} THEN {column} END AS {alias}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if payload {
+        write!(
+            columns,
+            ", CASE WHEN length(payload) <= {max_bytes} THEN payload END AS payload, created_at_ms"
+        )
+        .expect("writing to String cannot fail");
+    }
+    format!(
+        "SELECT {columns}, CAST(({metadata_bytes}) AS BIGINT) AS metadata_bytes, CAST(length(payload) AS BIGINT) AS payload_bytes, resource_version, updated_at_ms FROM objects o WHERE "
+    )
+}
 
 macro_rules! implement_view_reads {
-    ($store:ty, $db:ty) => {
+    ($store:ty, $db:ty, $byte_length:expr) => {
         impl $store {
-            async fn object_versions(&self, workspace: &str, types: &[&str]) -> PersistenceResult<Vec<ObjectVersion>> {
+            async fn object_versions(&self, workspace: &str, types: &[&str], max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
                 if types.is_empty() { return Ok(Vec::new()); }
-                let mut sql = sqlx::QueryBuilder::<$db>::new(VERSION_SELECT);
+                let mut sql = sqlx::QueryBuilder::<$db>::new(object_select(max_bytes, false, $byte_length));
                 sql.push("workspace = ").push_bind(workspace).push(" AND object_type IN (");
                 let mut items = sql.separated(", ");
                 for kind in types { items.push_bind(*kind); }
                 items.push_unseparated(")");
                 sql.push(" AND (object_type <> 'sandbox' OR EXISTS (SELECT 1 FROM objects receipt WHERE receipt.object_type = 'supervisor_service_installation' AND receipt.name = o.id AND receipt.workspace = o.workspace))");
-                self.read_object_versions(&mut sql).await
+                let mut bytes = 0;
+                self.read_object_versions(&mut sql, &mut bytes, max_bytes).await
             }
 
-            async fn named_object_versions(&self, names: &[(&str, String)]) -> PersistenceResult<Vec<ObjectVersion>> {
+            async fn named_object_versions(&self, names: &[(&str, String)], max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
                 let mut by_type: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
                 for (kind, name) in names {
                     by_type.entry(*kind).or_default().push(name);
                 }
                 let mut versions = Vec::new();
-                // Grouping by type lets the existing (type, workspace, name)
-                // index serve these lookups on both SQLite and PostgreSQL.
+                let mut bytes = 0;
+                // Keep indexed, type-grouped reads below both backends' bind limits.
                 for (kind, names) in by_type {
                     for batch in names.chunks(super::EXISTING_IDS_BATCH_SIZE - 1) {
-                        let mut sql = sqlx::QueryBuilder::<$db>::new(VERSION_SELECT);
+                        let mut sql = sqlx::QueryBuilder::<$db>::new(object_select(max_bytes, false, $byte_length));
                         sql.push("workspace = '' AND object_type = ").push_bind(kind).push(" AND name IN (");
                         let mut items = sql.separated(", ");
                         for name in batch { items.push_bind(*name); }
                         items.push_unseparated(")");
-                        versions.extend(self.read_object_versions(&mut sql).await?);
+                        versions.extend(self.read_object_versions(&mut sql, &mut bytes, max_bytes).await?);
                     }
                 }
                 Ok(versions)
             }
 
-            async fn read_object_versions(&self, sql: &mut sqlx::QueryBuilder<$db>) -> PersistenceResult<Vec<ObjectVersion>> {
-                sql.build().fetch_all(&self.pool).await.map_err(|e| map_db_error(&e))?
-                    .into_iter().map(|row| {
-                        let version: i64 = row.get("resource_version");
-                        Ok(ObjectVersion {
-                            id: row.get("id"), object_type: row.get("object_type"), workspace: row.get("workspace"),
-                            name: row.get::<Option<String>,_>("name").unwrap_or_default(), scope: row.get("scope"),
-                            labels: row.get("labels"), resource_version: version.max(1).cast_unsigned(), updated_at_ms: row.get("updated_at_ms"),
-                        })
-                    }).collect()
+            async fn read_object_versions(&self, sql: &mut sqlx::QueryBuilder<$db>, bytes: &mut usize, max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
+                let mut versions = Vec::new();
+                // Every accounted row costs at least 1024 bytes. One extra
+                // row detects overflow without transferring an unbounded set.
+                sql.push(" LIMIT ").push_bind(i64::try_from(max_bytes / 1024 + 1).unwrap_or(i64::MAX));
+                let query = sql.build();
+                let mut rows = query.fetch(&self.pool);
+                while let Some(row) = rows.try_next().await.map_err(|e| map_db_error(&e))? {
+                    let metadata_bytes: i64 = row.get("metadata_bytes");
+                    let payload_bytes: i64 = row.get("payload_bytes");
+                    if usize::try_from(metadata_bytes).unwrap_or(usize::MAX) > max_bytes {
+                        return Err(super::PersistenceError::ViewCapacity);
+                    }
+                    let version: i64 = row.get("resource_version");
+                    let object = ObjectVersion {
+                        id: row.get("id"), object_type: row.get("object_type"), workspace: row.get("workspace"),
+                        name: row.get::<Option<String>,_>("name").unwrap_or_default(), scope: row.get("scope"),
+                        labels: row.get("labels"), resource_version: version.max(1).cast_unsigned(), updated_at_ms: row.get("updated_at_ms"),
+                        payload_bytes: usize::try_from(payload_bytes).unwrap_or(usize::MAX),
+                    };
+                    *bytes = bytes.saturating_add(object.cache_bytes());
+                    if *bytes > max_bytes { return Err(super::PersistenceError::ViewCapacity); }
+                    versions.push(object);
+                }
+                Ok(versions)
             }
 
-            async fn object_records(&self, ids: &[&str]) -> PersistenceResult<HashMap<String,ObjectRecord>> {
+            async fn object_records(&self, ids: &[&str], max_bytes: usize) -> PersistenceResult<HashMap<String,ObjectRecord>> {
                 let mut records = HashMap::new();
+                let mut bytes: usize = 0;
                 for batch in ids.chunks(super::EXISTING_IDS_BATCH_SIZE) {
-                    let mut sql = sqlx::QueryBuilder::<$db>::new("SELECT id, object_type, workspace, name, payload, created_at_ms, updated_at_ms, CAST(labels AS TEXT) AS labels, resource_version FROM objects WHERE id IN (");
+                    // Protect against a payload or labels growing after inventory.
+                    let mut sql = sqlx::QueryBuilder::<$db>::new(object_select(max_bytes, true, $byte_length));
+                    sql.push("id IN (");
                     let mut items = sql.separated(", ");
                     for id in batch { items.push_bind(*id); }
                     items.push_unseparated(")");
-                    for row in sql.build().fetch_all(&self.pool).await.map_err(|e| map_db_error(&e))? {
+                    let query = sql.build();
+                    let mut rows = query.fetch(&self.pool);
+                    while let Some(row) = rows.try_next().await.map_err(|e| map_db_error(&e))? {
                         let version: i64 = row.get("resource_version");
+                        let payload: Option<Vec<u8>> = row.get("payload");
+                        let metadata_bytes: i64 = row.get("metadata_bytes");
+                        let metadata_bytes = usize::try_from(metadata_bytes).unwrap_or(usize::MAX);
+                        let payload = payload.ok_or(super::PersistenceError::ViewCapacity)?;
+                        bytes = bytes.saturating_add(payload.len()).saturating_add(metadata_bytes.saturating_mul(4)).saturating_add(1024);
+                        if bytes > max_bytes { return Err(super::PersistenceError::ViewCapacity); }
                         let record = ObjectRecord {
                             id: row.get("id"), object_type: row.get("object_type"), workspace: row.get("workspace"),
-                            name: row.get::<Option<String>,_>("name").unwrap_or_default(), payload: row.get("payload"),
+                            name: row.get::<Option<String>,_>("name").unwrap_or_default(), payload,
                             created_at_ms: row.get("created_at_ms"), updated_at_ms: row.get("updated_at_ms"), labels: row.get("labels"),
                             resource_version: version.max(1).cast_unsigned(),
                         };
@@ -296,5 +404,9 @@ macro_rules! implement_view_reads {
     }
 }
 
-implement_view_reads!(PostgresStore, sqlx::Postgres);
-implement_view_reads!(SqliteStore, sqlx::Sqlite);
+implement_view_reads!(PostgresStore, sqlx::Postgres, |column| format!(
+    "octet_length({column})"
+));
+implement_view_reads!(SqliteStore, sqlx::Sqlite, |column| format!(
+    "length(CAST({column} AS BLOB))"
+));

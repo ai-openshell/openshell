@@ -975,9 +975,11 @@ service OpenShell {
   }
 }
 
-// Application ingress consumers discover routes independently of sandbox management.
+// Experimental: application ingress consumers discover routes independently of sandbox
+// management. The installation-report contract requires coordinated gateway,
+// supervisor, and discovery-consumer upgrades; mixed lease/report versions are unsupported.
 service ServiceDiscovery {
-  // Read installed, unexpired application routes in one explicit workspace.
+  // Read installed application routes; expires_at is a consumer refresh hint.
   rpc GetServiceRouteSnapshot(GetServiceRouteSnapshotRequest) returns (GetServiceRouteSnapshotResponse) {
     option (openshell.options.v1.authorization) = {
       auth_mode: "bearer"
@@ -3758,6 +3760,8 @@ message PeerNotifyConfigUpdateRequest {
     string workspace = 2;
     bool all_connected = 3;
     PeerConfigProviderTarget provider = 4;
+    // Best-effort invalidation of derived discovery indexes; independent of config push.
+    bool discovery = 5;
   }
 }
 
@@ -4553,7 +4557,7 @@ message ServiceRouteLease {
   google.protobuf.Timestamp expires_at = 3;
 }
 
-// Complete installed-route replacement for the current sandbox attachment.
+// Experimental: complete installed-route replacement for the current sandbox attachment.
 // No address is accepted from the supervisor; the compute driver supplies it.
 // Unacknowledged reports are retried, without a serving-expiry deadline.
 message SupervisorServiceAdvertisement {
@@ -4566,7 +4570,7 @@ message SupervisorServiceAdvertisement {
   string service_domain = 5;
 }
 
-// Acknowledges durable acceptance on the current authenticated supervisor
+// Experimental: acknowledges durable acceptance on the current authenticated supervisor
 // session. Reports are retried until acknowledged; this grants no timed lease.
 message ServiceAdvertisementAck {
   uint64 sequence = 1;

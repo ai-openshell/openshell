@@ -20,7 +20,10 @@ const WORKSPACE_TYPES: &[&str] = &[
     "service_endpoint",
 ];
 
-type Frame = Option<(tokio::time::Instant, Result<ServiceRouteSnapshot, Status>)>;
+const RECOVERY_REFRESH: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Frame = Option<(u64, Result<ServiceRouteSnapshot, Status>)>;
 
 pub(super) struct Slot {
     pub index: tokio::sync::Mutex<Index>,
@@ -53,9 +56,8 @@ impl Slot {
         }
     }
 
-    pub fn publish(&self, result: Result<ServiceRouteSnapshot, Status>) {
-        self.frame
-            .send_replace(Some((tokio::time::Instant::now(), result)));
+    pub fn publish(&self, generation: u64, result: Result<ServiceRouteSnapshot, Status>) {
+        self.frame.send_replace(Some((generation, result)));
     }
 
     pub async fn read(
@@ -63,30 +65,38 @@ impl Slot {
         state: &Arc<ServerState>,
         workspace: &str,
     ) -> Result<ServiceRouteSnapshot, Status> {
+        // A read waits for changes known at admission, not for a globally
+        // quiet fleet. Later writes must not indefinitely postpone this read.
+        let required_generation = *state.discovery.changes.borrow();
         let start = {
             let mut usage = self.usage.lock().expect("discovery index usage lock");
             usage.used_at = tokio::time::Instant::now();
-            !std::mem::replace(&mut usage.running, true)
+            let start = !std::mem::replace(&mut usage.running, true);
+            if start {
+                self.frame.send_replace(None);
+            }
+            start
         };
         if start {
             let weak_slot = Arc::downgrade(self);
             let weak_state = Arc::downgrade(state);
+            let mut changes = state.discovery.changes.subscribe();
             let workspace = workspace.to_string();
             tokio::spawn(async move {
                 loop {
+                    let generation = *changes.borrow_and_update();
                     let (Some(slot), Some(state)) = (weak_slot.upgrade(), weak_state.upgrade())
                     else {
                         return;
                     };
                     {
                         let mut usage = slot.usage.lock().expect("discovery index usage lock");
-                        if usage.used_at.elapsed() > Duration::from_secs(5) {
+                        if usage.used_at.elapsed() >= IDLE_TIMEOUT {
                             usage.running = false;
                             return;
                         }
                     }
                     // Startup hydration survives an individual RPC's deadline.
-                    // Eviction/drop stops the worker after its current pass.
                     let result = async {
                         let _permit = state
                             .discovery
@@ -97,25 +107,77 @@ impl Slot {
                         slot.index.lock().await.refresh(&state, &workspace).await
                     }
                     .await;
+                    let failed = result.is_err();
+                    slot.publish(generation, result);
                     drop(state);
-                    slot.publish(result);
                     drop(slot);
-                    tokio::time::sleep(REFRESH_INTERVAL).await;
+                    let recovery = tokio::time::sleep(if failed {
+                        IDLE_TIMEOUT
+                    } else {
+                        RECOVERY_REFRESH
+                    });
+                    tokio::pin!(recovery);
+                    loop {
+                        tokio::select! {
+                            result = changes.changed() => {
+                                if result.is_err() { return; }
+                                // Coalesce bulk declaration/installation notifications.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                break;
+                            }
+                            () = &mut recovery => break,
+                            () = tokio::time::sleep(IDLE_TIMEOUT) => {}
+                        }
+                        let Some(slot) = weak_slot.upgrade() else {
+                            return;
+                        };
+                        let mut usage = slot.usage.lock().expect("discovery index usage lock");
+                        if usage.used_at.elapsed() >= IDLE_TIMEOUT {
+                            usage.running = false;
+                            return;
+                        }
+                    }
                 }
             });
         }
         let mut rx = self.frame.subscribe();
         tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
             loop {
-                if let Some((at, result)) = rx.borrow_and_update().clone()
-                    && at.elapsed() < REFRESH_INTERVAL
+                let frame = rx.borrow_and_update().clone();
+                if let Some((generation, result)) = frame
+                    && generation >= required_generation
                 {
-                    let snapshot = result?;
-                    return if snapshot.routes.iter().all(route_is_live) {
-                        Ok(snapshot)
-                    } else {
-                        finish_snapshot(snapshot.routes)
-                    };
+                    let mut snapshot = result?;
+                    let expires_at = openshell_core::time::timestamp_from_millis(
+                        (current_time_ms() / 5000) * 5000 + 30_000,
+                    )
+                    .map_err(|_| Status::internal("invalid discovery freshness deadline"))?;
+                    if snapshot
+                        .routes
+                        .iter()
+                        .all(|route| route.expires_at == Some(expires_at))
+                    {
+                        return Ok(snapshot);
+                    }
+                    let previous_revision = snapshot.revision.clone();
+                    for route in &mut snapshot.routes {
+                        route.expires_at = Some(expires_at);
+                    }
+                    let next = finish_snapshot(snapshot.routes)?;
+                    // Share the refreshed hint frame without overwriting a
+                    // concurrent synchronization (including its error).
+                    self.frame.send_if_modified(|frame| {
+                        if let Some((current_generation, Ok(current))) = frame
+                            && *current_generation == generation
+                            && current.revision == previous_revision
+                        {
+                            current.clone_from(&next);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    return Ok(next);
                 }
                 rx.changed()
                     .await
@@ -166,11 +228,29 @@ impl Index {
         {
             self.refreshes += 1;
         }
+        let result = self.refresh_inner(state, workspace).await;
+        if result.is_err() {
+            self.view = ObjectView::default();
+            self.authority = ObjectView::default();
+        }
+        result
+    }
+
+    async fn refresh_inner(
+        &mut self,
+        state: &ServerState,
+        workspace: &str,
+    ) -> Result<ServiceRouteSnapshot, Status> {
         let changes = self
             .view
-            .synchronize(&state.store, workspace, WORKSPACE_TYPES)
+            .synchronize(
+                &state.store,
+                workspace,
+                WORKSPACE_TYPES,
+                state.discovery.max_workspace_cache_bytes,
+            )
             .await
-            .map_err(|_| Status::unavailable("discovery index storage unavailable or changing"))?;
+            .map_err(storage_status)?;
         for changed in changes {
             if changed.object_type == "sandbox"
                 && let Some(record) = self.view.records.get_mut(&changed.id)
@@ -214,11 +294,13 @@ impl Index {
             .synchronize_named(
                 &state.store,
                 &authority_names.into_iter().collect::<Vec<_>>(),
+                state
+                    .discovery
+                    .max_workspace_cache_bytes
+                    .saturating_sub(self.view.cache_bytes()),
             )
             .await
-            .map_err(|_| {
-                Status::unavailable("discovery authority storage unavailable or changing")
-            })?;
+            .map_err(storage_status)?;
         let names = self
             .view
             .records
@@ -324,5 +406,14 @@ impl ObjectReader for Index {
                     .await
             }
         }
+    }
+}
+
+fn storage_status(error: crate::persistence::PersistenceError) -> Status {
+    match error {
+        crate::persistence::PersistenceError::ViewCapacity => {
+            Status::resource_exhausted("service discovery workspace cache budget exceeded")
+        }
+        _ => Status::unavailable("discovery index storage unavailable or changing"),
     }
 }

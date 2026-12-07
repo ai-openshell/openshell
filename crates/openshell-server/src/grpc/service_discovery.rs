@@ -33,7 +33,7 @@ use crate::persistence::{ObjectCursor, current_time_ms};
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const WATCH_LIFETIME: Duration = Duration::from_mins(1);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WATCH_AUTH_INTERVAL: Duration = Duration::from_secs(1);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, Status>>;
 
@@ -48,6 +48,8 @@ type CacheSlot = Arc<index::Slot>;
 
 #[derive(Debug)]
 pub struct DiscoveryState {
+    max_workspace_cache_bytes: usize,
+    changes: tokio::sync::watch::Sender<u64>,
     max_watches_per_principal: usize,
     unary: Arc<tokio::sync::Semaphore>,
     collections: Arc<tokio::sync::Semaphore>,
@@ -60,6 +62,9 @@ pub struct DiscoveryState {
 impl Default for DiscoveryState {
     fn default() -> Self {
         Self {
+            changes: tokio::sync::watch::channel(0).0,
+            max_workspace_cache_bytes: openshell_core::config::DiscoveryLimits::default()
+                .max_workspace_cache_bytes,
             max_watches_per_principal: openshell_core::config::DiscoveryLimits::default()
                 .max_watches_per_principal,
             unary: Arc::new(tokio::sync::Semaphore::new(MAX_UNARY)),
@@ -85,6 +90,11 @@ fn principal_key(principal: &Principal) -> Result<String, Status> {
 }
 
 impl DiscoveryState {
+    pub(crate) fn invalidate(&self) {
+        self.changes
+            .send_modify(|generation| *generation = generation.saturating_add(1));
+    }
+
     pub fn new(limits: &openshell_core::config::DiscoveryLimits) -> Result<Self, &'static str> {
         if [limits.max_watches, limits.max_watches_per_principal]
             .iter()
@@ -92,7 +102,11 @@ impl DiscoveryState {
         {
             return Err("discovery watch limits must be positive and fit semaphore capacity");
         }
+        if limits.max_workspace_cache_bytes == 0 {
+            return Err("discovery workspace cache budget must be positive");
+        }
         Ok(Self {
+            max_workspace_cache_bytes: limits.max_workspace_cache_bytes,
             max_watches_per_principal: limits.max_watches_per_principal,
             ..Self::default()
         })
@@ -556,7 +570,7 @@ pub async fn watch(
         let _caller_permits = caller_permits;
         let mut shares = Some(shares);
         let run = async {
-            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            let mut interval = tokio::time::interval(WATCH_AUTH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
@@ -618,7 +632,7 @@ pub async fn watch(
 async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
     let slot = state.discovery.slot(workspace).await?;
     let result = slot.index.lock().await.refresh(state, workspace).await;
-    slot.publish(result.clone());
+    slot.publish(*state.discovery.changes.borrow(), result.clone());
     result
 }
 
@@ -765,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_watch_limits_reject_invalid_capacity() {
+    fn discovery_limits_reject_invalid_capacity() {
         use openshell_core::config::{DiscoveryLimits, GatewayAuthConfig};
         let auth: GatewayAuthConfig = serde_json::from_value(serde_json::json!({
             "discovery": {"max_watches_per_principal": 7}
@@ -777,6 +791,13 @@ mod tests {
                 .unwrap()
                 .caller_limit(true),
             7
+        );
+        assert!(
+            DiscoveryState::new(&DiscoveryLimits {
+                max_workspace_cache_bytes: 0,
+                ..Default::default()
+            })
+            .is_err()
         );
         for invalid in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
             assert!(
@@ -1281,7 +1302,7 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(WATCH_LIFETIME).await;
         assert!(
-            tokio::time::timeout(WATCH_LIFETIME + REFRESH_INTERVAL, stream.next())
+            tokio::time::timeout(WATCH_LIFETIME + WATCH_AUTH_INTERVAL, stream.next())
                 .await
                 .unwrap()
                 .is_none()
@@ -1432,7 +1453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_cache_shares_collection_and_refreshes_after_a_tick() {
+    async fn snapshot_cache_shares_collection_and_refreshes_after_invalidation() {
         let (state, owner, report) = installed_fixture().await;
         accept(&state, &owner, &report).await.unwrap();
         let first = cached_snapshot(&state, "default").await.unwrap();
@@ -1456,7 +1477,7 @@ mod tests {
             .delete(OBJECT_TYPE, "service-installation:sandbox")
             .await
             .unwrap();
-        tokio::time::sleep(REFRESH_INTERVAL).await;
+        state.discovery.invalidate();
         assert!(
             cached_snapshot(&state, "default")
                 .await
@@ -1527,26 +1548,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn expired_cached_routes_are_never_returned() {
-        let (state, _, _) = installed_fixture().await;
-        let slot = state.discovery.slot("default").await.unwrap();
-        let mut route = discovered();
-        route.expires_at =
-            Some(openshell_core::time::timestamp_from_millis(current_time_ms() - 1).unwrap());
-        slot.publish(Ok(ServiceRouteSnapshot {
-            routes: vec![route],
-            revision: "old".into(),
-        }));
-        assert!(
-            cached_snapshot(&state, "default")
-                .await
-                .unwrap()
-                .routes
-                .is_empty()
-        );
     }
 
     #[test]

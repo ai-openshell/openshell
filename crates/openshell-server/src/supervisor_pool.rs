@@ -5975,6 +5975,7 @@ mod tests {
             .synchronize_named(
                 &fixture.store,
                 &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
             )
             .await
             .unwrap();
@@ -6086,6 +6087,7 @@ mod tests {
             .synchronize_named(
                 &fixture.store,
                 &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
             )
             .await
             .unwrap();
@@ -6109,6 +6111,7 @@ mod tests {
             .synchronize_named(
                 &fixture.store,
                 &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
             )
             .await
             .unwrap();

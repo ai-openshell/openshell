@@ -2493,6 +2493,12 @@ Other drivers do not require these VM tools. A VM configuration table alone does
 
 ## Supervisor application listener
 
+Application ingress, service discovery, and installation reports are Experimental.
+The installation-report protocol replaces serving leases; upgrade gateways,
+supervisors, and discovery consumers together. Mixed lease/report versions and
+rollback to lease-based installations are unsupported. JWT and session
+credentials retain their existing validity and authorization requirements.
+
 Enable a separate application TLS listener for declared sandbox HTTP and
 WebSocket services. Application traffic reaches the supervisor directly and uses
 authentication supplied by your application or ingress edge. Gateway service
@@ -2623,19 +2629,27 @@ workspace and 4 MiB per combined snapshot, with a ten-second request deadline.
 Installation and route counts have no fixed ceiling within these size bounds. Up to four
 background index refreshes and 16 unary requests run concurrently. Requests wait
 for a fresh index frame within that deadline; unary requests are limited
-to four per principal and eight per workspace. Watches are limited to 32 total,
-four per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
+to four per principal and eight per workspace. Watches default to 128 total,
+64 per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
 `RESOURCE_EXHAUSTED`; storage failures, configuration changes during collection,
 and timeouts return `UNAVAILABLE`; corrupt
 records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITION`.
 
-Discovery reads a maintained route index that synchronizes durable changes across
-gateway replicas once per refresh interval. It joins declarations with installed
-attachment state without rebuilding policy or provider configuration. Indexes are
-bounded to 16 workspaces;
-unused workers stop polling after five seconds. Initial hydration continues if a
-caller times out. Retry `UNAVAILABLE` while the index becomes ready. A stale frame
-is not returned. Discovery freshness hints do not expire supervisor routes.
+Discovery reads a maintained route index that joins declarations with installed
+attachment state without rebuilding policy or provider configuration. Committed
+routing changes invalidate cached views locally and notify peer gateways. A
+30-second recovery synchronization handles missed notifications. Refresh hints
+are generated in memory; supervisor serving does not depend on those hints or
+control-plane availability.
+
+Each gateway caches at most 16 workspace indexes. Each index accounts for up to
+`auth.discovery.max_workspace_cache_bytes` (64 MiB by default) across payloads,
+labels, and indexes, including undeployed declarations and referenced supervisor
+authority. Overflow returns `RESOURCE_EXHAUSTED`; increase the budget for larger
+workspaces while allowing memory for concurrent refreshes. Unused workers stop
+after five seconds. Initial hydration continues if a caller times out. Retry
+`UNAVAILABLE` while the index becomes ready; a request waits for invalidations
+known when it started, without waiting for later writes to stop.
 Watches recheck
 bearer credentials and workspace access every second and terminate if either is lost.
 OIDC token revocation follows the configured verifier's semantics; offline JWT
@@ -2774,15 +2788,16 @@ All-workspace requests use principal/global capacity independently of
 per-workspace tenant quotas. Installation-record limits apply per workspace;
 route and response-size limits also apply to the combined view.
 
-Watch admission limits apply per gateway process:
+Discovery limits apply per gateway process:
 
 ```toml
 [openshell.gateway.auth.discovery]
 max_watches = 128
 max_watches_per_principal = 64
+max_workspace_cache_bytes = 67108864
 ```
 
-Both values must be positive. Size the budgets for the number of consumer
+All three values must be positive. Size the watch budgets for the number of consumer
 replicas multiplied by their workspace subscriptions, allowing for reconnects.
 Identities sharing a certificate share the per-principal budget. Unary snapshot
 requests and per-workspace tenant quotas retain separate admission budgets.

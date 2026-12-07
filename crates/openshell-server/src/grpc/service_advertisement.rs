@@ -305,6 +305,7 @@ pub async fn accept(
         )
         .await
         .map_err(|_| Status::unavailable("service installation write failed"))?;
+    crate::config_delivery::discovery_changed(state);
     Ok(())
 }
 
@@ -468,7 +469,7 @@ async fn retain_installation(
     is_current(state, installation).await
 }
 
-async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(), Status> {
+async fn cleanup_record(state: &Arc<ServerState>, record: ObjectRecord) -> Result<(), Status> {
     let installation: Installation = serde_json::from_slice(&record.payload)
         .map_err(|_| Status::internal("invalid stored service installation"))?;
     if retain_installation(state, &installation).await? {
@@ -504,6 +505,7 @@ async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(),
         .delete_if(OBJECT_TYPE, &current.id, current.resource_version)
         .await
         .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
+    crate::config_delivery::discovery_changed(state);
     Ok(())
 }
 
@@ -712,7 +714,7 @@ mod tests {
 
     async fn assert_stale_cleanup_preserves_recreated_installation(
         state: &Arc<ServerState>,
-        collector: &ServerState,
+        collector: &Arc<ServerState>,
         owner: &OwnerGuard,
         mut report: SupervisorServiceAdvertisement,
     ) {
@@ -985,7 +987,7 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub mod test_support {
     use super::*;
     pub async fn installed_fixture()
     -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {

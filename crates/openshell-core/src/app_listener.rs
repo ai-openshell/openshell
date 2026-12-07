@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Driver-independent application listener configuration.
+//! Experimental driver-independent application listener configuration.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ pub fn is_gateway_service_auth_cookie(name: &[u8]) -> bool {
         || name.eq_ignore_ascii_case(b"__Host-openshell-service-login")
 }
 
-/// Explicitly enabled application ingress. Deployment details such as TLS
+/// Experimental, explicitly enabled application ingress. Deployment details such as TLS
 /// Secret names belong to the driver, not to this common configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

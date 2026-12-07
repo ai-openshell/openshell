@@ -441,6 +441,13 @@ These records establish neither application health nor external ingress readines
 
 ## Workspace service discovery
 
+Application ingress, discovery, and supervisor installation reports are
+Experimental. The installation-report protocol replaces serving leases and the
+persisted installation format. Upgrade gateways, supervisors, and discovery
+consumers together; mixed lease/report versions and rollback to lease-based
+installations are unsupported. JWT/session authentication is unchanged. See the
+[RFC 0017 revision history](../../rfc/0017-sandbox-service-exposure/README.md#revision-history).
+
 Both discovery RPCs require `supervisor_app_listener.enabled = true`. When the
 listener is disabled, they return `FAILED_PRECONDITION` without collecting routes
 or starting a watch.
@@ -469,23 +476,35 @@ records omit duplicate workload configuration. Storage/synchronization errors
 remain errors rather than empty replacements.
 
 The index retains at most 16 workspaces and allows four concurrent refreshes.
-Unused workers stop polling after five seconds and restart on demand. Initial
-hydration survives an individual caller's timeout, avoiding repeated cold scans.
-Requests wait at most ten seconds for a fresh frame and return `UNAVAILABLE`
-until one is ready; a frame older than one refresh interval is not served.
-Installation payloads per workspace and combined snapshots remain bounded to
-4 MiB each, without a fixed installation or route count ceiling.
+Committed declarations, installation reports, and session changes invalidate
+local indexes and send coalesced, authenticated notifications to all peer gateways,
+independently of configuration-push mode. Notifications never refanout. A
+30-second durable synchronization recovers missed notifications and changes made
+outside these publication paths; failures remain errors until synchronization
+recovers. Routine owner heartbeats do not trigger scans. Refresh hints are renewed
+from the indexed routes in memory. Watch authorization continues to be checked
+separately every second.
+Unused workers stop after five seconds and restart on demand. Initial hydration
+survives an individual caller's timeout. Requests wait at most ten seconds for a
+frame reflecting known invalidations, returning `UNAVAILABLE` until ready.
+`gateway.auth.discovery.max_workspace_cache_bytes` defaults to 64 MiB. This
+accounts for payloads, labels, version/name indexes, and map overhead across both
+workspace records and referenced global authority, including declarations without
+installations. Inventory and payload reads enforce the budget while streaming;
+overflow fails with `RESOURCE_EXHAUSTED` without publishing a partial snapshot.
+The 16-workspace bound limits retained object indexes to 1 GiB at this default;
+refreshes use additional bounded temporary storage. The separate 4-MiB limits for
+installation payloads and combined snapshots remain in place, without a fixed
+installation or route count ceiling.
 At most 16 unary requests run concurrently, with four per principal and eight
 per explicitly selected workspace. Overflow returns `RESOURCE_EXHAUSTED`;
 storage failure, concurrent configuration invalidation, or index readiness
 failure returns `UNAVAILABLE`; malformed installation records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
-Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
+Each gateway defaults to 128 watches, at most 64 per principal. The eight-snapshot /
 16-watch per-workspace limits apply only to explicit single-workspace requests;
 finite and all-workspace consumers use caller/global limits independently.
-Cache reuse adds one refresh interval to synchronization latency. Consumer refresh
-hints do not expire supervisor routes.
 Reconnect and relist on stream termination; revisions are opaque
 equality tokens, not resumable cursors or an ordering across gateway replicas.
 

@@ -83,6 +83,8 @@ pub enum PersistenceError {
     /// was never sent.
     #[error("database unavailable: {0}")]
     Unavailable(String),
+    #[error("object view cache budget exceeded")]
+    ViewCapacity,
 }
 
 impl PersistenceError {
