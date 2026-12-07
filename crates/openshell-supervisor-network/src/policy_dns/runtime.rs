@@ -8,10 +8,12 @@ use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::policy_dns::resolver::MAX_DNS_MESSAGE_BYTES;
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
-use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
+use crate::policy_dns::{
+    POLICY_LOCAL_ADDRESS, PolicyDnsService, RuntimeResolver, SocketTrustedResolver, wire,
+};
 use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
-use miette::{IntoDiagnostic, Result, WrapErr};
+use miette::{IntoDiagnostic, Result};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
@@ -50,6 +52,7 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
     ipv6_egress: bool,
+    #[cfg(test)]
     trusted_resolver: Option<SocketAddr>,
 }
 
@@ -85,6 +88,7 @@ impl PolicyDnsRuntimeConfig {
             ipv6_cidr,
             pools,
             ipv6_egress: false,
+            #[cfg(test)]
             trusted_resolver: None,
         })
     }
@@ -97,15 +101,33 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
+    /// Use `server` instead of the platform resolver.
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
         self.trusted_resolver = Some(server);
         self
     }
 
-    fn upstream(&self) -> Result<SocketAddr> {
-        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
+    fn into_service(
+        self,
+        policy: PolicyEngine,
+        trusted_host_gateway: Option<IpAddr>,
+    ) -> Result<Arc<PolicyDnsService>> {
+        #[cfg(test)]
+        let resolver = match self.trusted_resolver {
+            Some(server) => RuntimeResolver::Socket(SocketTrustedResolver::new(server)),
+            None => RuntimeResolver::production()?,
+        };
+        #[cfg(not(test))]
+        let resolver = RuntimeResolver::production()?;
+        let store = StoreConfig::new(self.pools, MAX_MAPPINGS)
+            .map_err(|error| miette::miette!(error.to_string()))?;
+        Ok(Arc::new(PolicyDnsService::new(
+            policy,
+            resolver,
+            Arc::new(ResolvedEndpointStore::new(store)),
+            trusted_host_gateway,
+        )))
     }
 }
 
@@ -124,18 +146,8 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = config.into_service(policy, trusted_host_gateway)?;
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
@@ -188,7 +200,7 @@ impl PolicyDnsRuntime {
                 });
             }
         });
-        let expiry_store = store;
+        let expiry_store = service.store.clone();
         let expiry_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
@@ -222,18 +234,8 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = config.into_service(policy, trusted_host_gateway)?;
         let address = udp.local_addr().into_diagnostic()?;
 
         let udp_service = service.clone();
@@ -307,7 +309,7 @@ impl PolicyDnsRuntime {
                 });
             }
         });
-        let expiry_store = store;
+        let expiry_store = service.store.clone();
         let expiry_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
@@ -340,25 +342,35 @@ impl Drop for PolicyDnsRuntime {
     }
 }
 
-/// The resolver policy DNS queries upstream. An explicit launcher setting wins;
-/// otherwise the first literal `/etc/resolv.conf` nameserver is used.
-pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
-    resolve_trusted_resolver(
-        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
-        trusted_resolver_from_resolv_conf,
-    )
+impl RuntimeResolver {
+    pub(crate) fn production() -> Result<Self> {
+        Self::from_setting(std::env::var_os(
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER,
+        ))
+    }
+
+    pub(super) fn from_setting(explicit: Option<std::ffi::OsString>) -> Result<Self> {
+        if let Some(server) = explicit_trusted_resolver(explicit)? {
+            return Ok(Self::Socket(SocketTrustedResolver::new(server)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self::MacOs)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Self::Socket(SocketTrustedResolver::new(
+                trusted_resolver_from_resolv_conf()?,
+            )))
+        }
+    }
 }
 
-/// An explicit setting never falls back: a malformed value is an error. That
-/// includes a variable that is set but empty, so a launcher that exports an empty
-/// `OPENSHELL_TRUSTED_DNS_SERVER` stops the supervisor instead of silently using a
-/// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
-fn resolve_trusted_resolver(
-    explicit: Option<std::ffi::OsString>,
-    fallback: impl FnOnce() -> Result<SocketAddr>,
-) -> Result<SocketAddr> {
+/// Only an unset value selects the platform default. Empty, non-UTF-8, and
+/// malformed overrides are errors rather than a fallback to another resolver.
+fn explicit_trusted_resolver(explicit: Option<std::ffi::OsString>) -> Result<Option<SocketAddr>> {
     let Some(value) = explicit else {
-        return fallback();
+        return Ok(None);
     };
     let value = value.into_string().map_err(|_| {
         miette::miette!(
@@ -366,7 +378,7 @@ fn resolve_trusted_resolver(
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
         )
     })?;
-    parse_trusted_resolver(&value)
+    parse_trusted_resolver(&value).map(Some)
 }
 
 fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
@@ -398,7 +410,9 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
-pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
+#[cfg(not(target_os = "macos"))]
+fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
+    use miette::WrapErr as _;
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .into_diagnostic()
         .wrap_err("failed to read trusted supervisor resolver configuration")?;
@@ -512,44 +526,30 @@ mod tests {
     #[test]
     fn a_resolver_that_is_not_utf8_fails_closed_without_falling_back() {
         use std::os::unix::ffi::OsStringExt;
-        let error =
-            resolve_trusted_resolver(Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])), || {
-                panic!("a malformed explicit resolver must not fall back to resolv.conf")
-            })
+        let error = explicit_trusted_resolver(Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])))
             .unwrap_err();
         assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 
     #[test]
     fn an_empty_explicit_resolver_fails_closed_without_falling_back() {
-        resolve_trusted_resolver(Some("".into()), || {
-            panic!("an empty explicit resolver must not fall back to resolv.conf")
-        })
-        .unwrap_err();
+        explicit_trusted_resolver(Some("".into())).unwrap_err();
     }
 
     #[test]
-    fn an_explicit_resolver_overrides_resolv_conf() {
-        let resolved = resolve_trusted_resolver(Some("10.1.2.3".into()), || {
-            panic!("resolv.conf must not be read when a resolver is set")
-        })
-        .unwrap();
-        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+    fn an_explicit_resolver_selects_the_configured_address() {
+        let resolved = explicit_trusted_resolver(Some("10.1.2.3".into())).unwrap();
+        assert_eq!(resolved, Some("10.1.2.3:53".parse().unwrap()));
     }
 
     #[test]
-    fn without_an_explicit_resolver_resolv_conf_is_used() {
-        let resolved =
-            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
-        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+    fn without_an_explicit_resolver_the_platform_default_is_requested() {
+        assert_eq!(explicit_trusted_resolver(None).unwrap(), None);
     }
 
     #[test]
     fn an_invalid_explicit_resolver_fails_closed_without_falling_back() {
-        let error = resolve_trusted_resolver(Some("not-an-address".into()), || {
-            panic!("an invalid explicit resolver must not fall back to resolv.conf")
-        })
-        .unwrap_err();
+        let error = explicit_trusted_resolver(Some("not-an-address".into())).unwrap_err();
         assert!(
             error
                 .to_string()

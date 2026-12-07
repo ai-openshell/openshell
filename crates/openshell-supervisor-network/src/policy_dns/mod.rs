@@ -18,6 +18,8 @@
 )]
 
 mod egress;
+#[cfg(target_os = "macos")]
+mod macos;
 mod name;
 mod resolver;
 mod runtime;
@@ -27,8 +29,10 @@ mod wire;
 pub(crate) use egress::{DefaultRoutes, Ipv6EgressDecision, Nat64Setup};
 pub(crate) use name::NormalizedName;
 pub(crate) use resolver::ResolveError as TrustedResolveError;
-pub(crate) use resolver::{AddressFamily, SocketTrustedResolver, TrustedAnswer, TrustedResolver};
-pub(crate) use runtime::{PolicyDnsRuntime, PolicyDnsRuntimeConfig, trusted_resolver};
+pub(crate) use resolver::{
+    AddressFamily, RuntimeResolver, SocketTrustedResolver, TrustedAnswer, TrustedResolver,
+};
+pub(crate) use runtime::{PolicyDnsRuntime, PolicyDnsRuntimeConfig};
 pub(crate) use store::{
     MappingLookup, MappingLookupError, PolicyEndpointId, PublishError, PublishRequest,
     ResolvedEndpointRecord, ResolvedEndpointStore, StoreConfig, SyntheticPools,
@@ -89,7 +93,7 @@ pub(crate) enum PolicyDnsError {
 ///
 /// No socket is bound by this type. A later runtime adapter owns listener and
 /// namespace lifecycle and calls the bounded wire helpers in this module.
-pub(crate) struct PolicyDnsService<R = SocketTrustedResolver> {
+pub(crate) struct PolicyDnsService<R = RuntimeResolver> {
     policy: PolicyEngine,
     resolver: R,
     store: Arc<ResolvedEndpointStore>,
