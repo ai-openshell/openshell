@@ -160,6 +160,8 @@
           - --filename
           - /var/lib/openshell/k3s/agent-sandbox.yaml
 
+    # kubectl wait fails at once, instead of waiting, while the new CRD has
+    # no status yet, so retry until it can wait.
     - name: Wait for Agent Sandbox CRD
       ansible.builtin.command:
         argv:
@@ -169,6 +171,10 @@
           - --for=condition=Established
           - crd/sandboxes.agents.x-k8s.io
           - --timeout=120s
+      register: agent_sandbox_crd
+      until: agent_sandbox_crd.rc == 0
+      retries: 10
+      delay: 2
       changed_when: false
 
     - name: Wait for Agent Sandbox controller

@@ -231,7 +231,9 @@ selected by its matrix.
 Two opt-in labels enable the long-running E2E suites:
 
 - `test:e2e` runs the Docker, rootless Podman, Kubernetes, and VM E2E suites
-  with both managed and standalone compute drivers in `Branch E2E Checks`
+  with both managed and standalone compute drivers, plus the Kubernetes
+  credential-driver suites (Kubernetes Secrets and Vault), in
+  `Branch E2E Checks`
 - `test:e2e:continuity` runs the continuity suites in `Branch E2E Checks`. Apply it
   with `test:e2e`, whose builds it reuses.
 
