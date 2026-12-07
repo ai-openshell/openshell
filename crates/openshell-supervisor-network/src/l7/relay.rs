@@ -38,6 +38,7 @@ use openshell_ocsf::{
     ActionId, ActivityId, DetectionFindingBuilder, DispositionId, Endpoint, FindingInfo,
     HttpActivityBuilder, HttpRequest, NetworkActivityBuilder, SeverityId, StatusId, Url as OcsfUrl,
 };
+use openshell_policy_runtime_interface::HardDeny;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -1924,16 +1925,15 @@ where
         }
 
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
-        let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason) = if let Some(reason) = hard_deny_reason {
-            (false, reason)
+        let (allowed, reason, force_deny) = if let Some(reason) = hard_deny_reason {
+            (false, reason, true)
         } else {
             correlation
                 .run_stage_sync(
                     RequestStage::PolicyEvaluate,
                     HttpOutcome::PlatformError,
                     "policy_evaluation_failed",
-                    || evaluate_l7_request(&engine, ctx, &request_info),
+                    || evaluate_l7_request_with_hard_deny(&engine, ctx, &request_info),
                 )
                 .map_err(&capture_error)?
         };
@@ -2787,13 +2787,13 @@ where
             return Ok(());
         }
 
-        // Evaluate L7 policy via Rego (using redacted target)
-        let (allowed, reason) = correlation
+        // Evaluate L7 policy (using redacted target)
+        let (allowed, reason, force_deny) = correlation
             .run_stage_sync(
                 RequestStage::PolicyEvaluate,
                 HttpOutcome::PlatformError,
                 "policy_evaluation_failed",
-                || evaluate_l7_request(engine, ctx, &request_info),
+                || evaluate_l7_request_with_hard_deny(engine, ctx, &request_info),
             )
             .map_err(&capture_error)?;
 
@@ -2815,6 +2815,7 @@ where
         };
 
         let decision_str = match (allowed, config.enforcement, is_upgrade_request) {
+            (_, _, _) if force_deny => "deny",
             (true, _, true) => "allow_upgrade",
             (true, _, false) => "allow",
             (false, EnforcementMode::Audit, _) => "audit",
@@ -2856,7 +2857,7 @@ where
             correlation.emit(event);
         }
 
-        if allowed || config.enforcement == EnforcementMode::Audit {
+        if allowed || (config.enforcement == EnforcementMode::Audit && !force_deny) {
             let chain = engine
                 .query_middleware_chain(&middleware_network_input(ctx))
                 .map_err(&capture_error)?;
@@ -3367,26 +3368,42 @@ where
         };
 
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
-        let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason, jsonrpc_log_info) = if let Some(reason) = hard_deny_reason {
-            (false, reason, jsonrpc_info.clone())
+        let (allowed, reason, jsonrpc_log_info, force_deny) = if let Some(reason) = hard_deny_reason
+        {
+            (false, reason, jsonrpc_info.clone(), true)
         } else {
             let evaluation = correlation
                 .run_stage_sync(
                     RequestStage::PolicyEvaluate,
                     HttpOutcome::PlatformError,
                     "policy_evaluation_failed",
-                    || {
-                        evaluate_jsonrpc_l7_request_for_log(
-                            engine,
-                            ctx,
-                            &request_info,
-                            &jsonrpc_info,
-                        )
+                    || match evaluate_jsonrpc_l7_request_for_log(
+                        engine,
+                        ctx,
+                        &request_info,
+                        &jsonrpc_info,
+                    ) {
+                        Ok(evaluation) => Ok((evaluation, false)),
+                        Err(error) => engine_hard_deny_reason(&error)
+                            .map(|reason| {
+                                let evaluation = JsonRpcEvaluation {
+                                    allowed: false,
+                                    reason,
+                                    log_info: jsonrpc_info.clone(),
+                                };
+                                (evaluation, true)
+                            })
+                            .ok_or(error),
                     },
                 )
                 .map_err(&capture_error)?;
-            (evaluation.allowed, evaluation.reason, evaluation.log_info)
+            let (evaluation, hard) = evaluation;
+            (
+                evaluation.allowed,
+                evaluation.reason,
+                evaluation.log_info,
+                hard,
+            )
         };
 
         if close_if_stale(engine.generation_guard(), ctx) {
@@ -3753,16 +3770,15 @@ where
         // keeps parser-differential cases fail-closed even if the endpoint is
         // otherwise in audit mode.
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
-        let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason) = if let Some(reason) = hard_deny_reason {
-            (false, reason)
+        let (allowed, reason, force_deny) = if let Some(reason) = hard_deny_reason {
+            (false, reason, true)
         } else {
             correlation
                 .run_stage_sync(
                     RequestStage::PolicyEvaluate,
                     HttpOutcome::PlatformError,
                     "policy_evaluation_failed",
-                    || evaluate_l7_request(engine, ctx, &request_info),
+                    || evaluate_l7_request_with_hard_deny(engine, ctx, &request_info),
                 )
                 .map_err(&capture_error)?
         };
@@ -4073,6 +4089,31 @@ pub(crate) fn l7_request_hard_deny_reason(
         })
 }
 
+/// The reason of an engine's [`HardDeny`], if `error` is one.
+pub(crate) fn engine_hard_deny_reason(error: &miette::Report) -> Option<String> {
+    error
+        .downcast_ref::<HardDeny>()
+        .map(|hard| hard.reason.clone())
+}
+
+/// Evaluates an L7 request like [`evaluate_l7_request`], and reports whether
+/// the engine refused it in every enforcement mode.
+///
+/// Returns `(allowed, deny_reason, hard)`. A hard denial blocks the request
+/// under audit too, as [`l7_request_hard_deny_reason`] does.
+pub fn evaluate_l7_request_with_hard_deny(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<(bool, String, bool)> {
+    match evaluate_l7_request(engine, ctx, request) {
+        Ok((allowed, reason)) => Ok((allowed, reason, false)),
+        Err(error) => engine_hard_deny_reason(&error)
+            .map(|reason| (false, reason, true))
+            .ok_or(error),
+    }
+}
+
 /// Check if a miette error represents a benign connection close.
 ///
 /// TLS handshake EOF, missing `close_notify`, connection resets, and broken
@@ -4283,8 +4324,8 @@ fn reevaluate_transformed_body(
         return Ok(Some(reason));
     }
 
-    let evaluate = || evaluate_l7_request(engine, ctx, &transformed_info);
-    let (allowed, reason) = correlation.map_or_else(evaluate, |correlation| {
+    let evaluate = || evaluate_l7_request_with_hard_deny(engine, ctx, &transformed_info);
+    let (allowed, reason, hard) = correlation.map_or_else(evaluate, |correlation| {
         correlation.run_stage_sync(
             RequestStage::PolicyEvaluate,
             HttpOutcome::PlatformError,
@@ -4296,7 +4337,7 @@ fn reevaluate_transformed_body(
         return Ok(None);
     }
     let reason = format!("middleware transformation denied by policy: {reason}");
-    if config.enforcement == EnforcementMode::Audit {
+    if config.enforcement == EnforcementMode::Audit && !hard {
         emit_transformed_body_decision(
             ctx,
             request_info,
@@ -8203,6 +8244,123 @@ network_policies:
             .expect("relay should finish")
             .unwrap()
             .unwrap();
+    }
+
+    /// An engine that refuses every request in all enforcement modes, as the
+    /// Cedar engine refuses a query over its combination cap.
+    struct HardDenyingPolicy;
+
+    impl openshell_policy_runtime_interface::RequestPolicy for HardDenyingPolicy {
+        fn query_middleware_chain(
+            &self,
+            _input: &NetworkInput,
+        ) -> Result<Vec<openshell_supervisor_middleware::ChainEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn evaluate_request(
+            &self,
+            _ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+            _request: &L7RequestInfo,
+        ) -> Result<(bool, String)> {
+            Err(miette::Report::new(HardDeny {
+                reason: "query has too many value combinations".to_string(),
+            }))
+        }
+
+        fn admitted_token_grant_owners(
+            &self,
+            _ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+            _request: &L7RequestInfo,
+        ) -> Result<HashSet<String>> {
+            Ok(HashSet::new())
+        }
+    }
+
+    #[test]
+    fn an_engine_hard_denial_is_reported_as_one() {
+        let (_config, engine, ctx) =
+            middleware_relay_context_with_enforcement("openshell/regex", "fail_closed", "audit");
+        let engine = TunnelPolicyEngine::new(
+            engine.generation_guard().clone(),
+            engine.middleware_runner().clone(),
+            engine.websocket_assembly_budget(),
+            HardDenyingPolicy,
+        );
+        let request = L7RequestInfo {
+            action: "GET".to_string(),
+            target: "/other".to_string(),
+            query_params: TestHashMap::new(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let (allowed, reason, hard) =
+            evaluate_l7_request_with_hard_deny(&engine, &ctx, &request).expect("a decision");
+        assert!(!allowed);
+        assert!(hard);
+        assert!(reason.contains("value combinations"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_blocks_an_engine_hard_denial() {
+        // Unlike an ordinary policy denial, which the audit endpoint above
+        // forwards, a hard denial is blocked under audit too.
+        let (config, engine, ctx) =
+            middleware_relay_context_with_enforcement("openshell/regex", "fail_closed", "audit");
+        let tunnel_engine = TunnelPolicyEngine::new(
+            engine.generation_guard().clone(),
+            engine.middleware_runner().clone(),
+            engine.websocket_assembly_budget(),
+            HardDenyingPolicy,
+        );
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_inspection(
+                &config,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /other HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut client_response = [0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            app.read(&mut client_response),
+        )
+        .await
+        .expect("a denial should reach the client")
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&client_response[..n]).contains("403"),
+            "{}",
+            String::from_utf8_lossy(&client_response[..n])
+        );
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+            .unwrap();
+        let mut upstream_request = [0u8; 64];
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            upstream.read(&mut upstream_request),
+        )
+        .await;
+        assert!(
+            !matches!(forwarded, Ok(Ok(n)) if n > 0),
+            "a hard denial must not reach the upstream"
+        );
     }
 
     #[tokio::test]

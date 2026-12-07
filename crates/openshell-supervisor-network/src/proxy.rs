@@ -6520,16 +6520,15 @@ async fn handle_forward_proxy_inner(
 
         let hard_deny_reason =
             crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
-        let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
-        let (allowed, reason) = hard_deny_reason.map_or_else(
+        let (allowed, reason, force_deny) = hard_deny_reason.map_or_else(
             || {
                 let evaluation = correlation.run_stage_sync(
                     RequestStage::PolicyEvaluate,
                     HttpOutcome::PlatformError,
                     "policy_evaluation_failed",
                     || {
-                        crate::l7::relay::evaluate_l7_request(
+                        crate::l7::relay::evaluate_l7_request_with_hard_deny(
                             &tunnel_engine,
                             &l7_ctx,
                             &request_info,
@@ -6543,10 +6542,10 @@ async fn handle_forward_proxy_inner(
                         l7_config.config.enforcement,
                         &e.to_string(),
                     ));
-                    (false, format!("L7 evaluation error: {e}"))
+                    (false, format!("L7 evaluation error: {e}"), false)
                 })
             },
-            |reason| (false, reason),
+            |reason| (false, reason, true),
         );
 
         let decision_str = match (allowed, l7_config.config.enforcement) {

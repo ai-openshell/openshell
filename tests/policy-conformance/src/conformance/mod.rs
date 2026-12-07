@@ -39,6 +39,7 @@ use crate::l7::jsonrpc::{JsonRpcCallInfo, JsonRpcRequestInfo, McpMethodClassific
 use crate::l7::relay::L7EvalContext;
 use crate::opa::OpaEngine;
 use crate::policy_types::{EgressAuthorization, NetworkAction, NetworkInput};
+use openshell_policy_runtime_interface::HardDeny;
 
 const REGO: &str =
     include_str!("../../../../crates/openshell-supervisor-network/data/sandbox-policy.rego");
@@ -1133,6 +1134,8 @@ fn http_message_complete(bytes: &[u8]) -> bool {
 fn request_outcome(result: &miette::Result<bool>) -> String {
     match result {
         Ok(allowed) => allow_or_deny(*allowed),
+        // A denial the engine requires in every enforcement mode.
+        Err(error) if error.downcast_ref::<HardDeny>().is_some() => "hard deny".to_string(),
         Err(error) => format!("deny (error: {})", error_line(error)),
     }
 }

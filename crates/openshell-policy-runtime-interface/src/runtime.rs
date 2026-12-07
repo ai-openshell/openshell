@@ -83,6 +83,28 @@ pub trait PreparedPolicy: Send {
     ) -> Result<PolicyGenerationGuard>;
 }
 
+/// A request an engine refuses in every enforcement mode, as malformed
+/// requests are: under audit it is blocked, not forwarded.
+///
+/// An engine returns it as the error of [`RequestPolicy::evaluate_request`].
+/// Networking turns it into a forced denial; a caller that does not recognize
+/// it treats it as an evaluation error, which also blocks the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardDeny {
+    /// Why the request was refused.
+    pub reason: String,
+}
+
+impl fmt::Display for HardDeny {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for HardDeny {}
+
+impl miette::Diagnostic for HardDeny {}
+
 pub trait RequestPolicy: Send + Sync {
     fn query_middleware_chain(&self, input: &NetworkInput) -> Result<Vec<ChainEntry>>;
     fn evaluate_request(

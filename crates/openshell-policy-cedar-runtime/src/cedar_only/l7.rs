@@ -12,6 +12,7 @@ use openshell_ocsf::{
     Url as OcsfUrl, ocsf_emit,
 };
 use openshell_policy_cedar::{CedarEngine, CedarEngineError, Decision, HttpRequestInput};
+use openshell_policy_runtime_interface::HardDeny;
 
 use super::routes::{RequestRoute, UNMATCHED_PATH};
 use super::{LoadedPolicy, PLACEHOLDER_IDENTITY};
@@ -82,8 +83,12 @@ impl CedarL7TunnelEngine {
         // `evaluate_request` already logged any staged audit decision for
         // this request.
         for l7_request in &requests {
-            if !Self::evaluate_one(&guard.cedar, ctx, request, l7_request, StagedAudit::Skip)?.0 {
-                return Ok(none());
+            match Self::evaluate_one(&guard.cedar, ctx, request, l7_request, StagedAudit::Skip) {
+                Ok((true, _)) => {}
+                // A denied or hard-denied request admits no owner.
+                Ok((false, _)) => return Ok(none()),
+                Err(error) if error.downcast_ref::<HardDeny>().is_some() => return Ok(none()),
+                Err(error) => return Err(error),
             }
         }
         let hash_only = request
@@ -297,7 +302,14 @@ impl CedarL7TunnelEngine {
     /// logging any staged audit decision when `staged_audit` asks for it.
     ///
     /// A query with too many value combinations to evaluate, or a request
-    /// field over the engine's length cap, is denied with that reason.
+    /// field over the engine's length cap, is a [`HardDeny`]: it is blocked
+    /// in both enforcement modes, as a malformed request is, rather than
+    /// forwarded on an audit path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HardDeny`] for those requests, and an error if Cedar fails to
+    /// evaluate the request.
     fn evaluate_one(
         cedar: &CedarEngine,
         ctx: &crate::L7PolicyContext,
@@ -311,7 +323,9 @@ impl CedarL7TunnelEngine {
                 error @ (CedarEngineError::TooManyQueryCombinations { .. }
                 | CedarEngineError::RequestFieldTooLong { .. }),
             ) => {
-                return Ok((false, error.to_string()));
+                return Err(miette::Report::new(HardDeny {
+                    reason: error.to_string(),
+                }));
             }
             Err(error) => return Err(miette::miette!("{error}")),
         };

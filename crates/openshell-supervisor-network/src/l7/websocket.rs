@@ -6,7 +6,7 @@
 //! The relay parses only client-to-server frames. Server-to-client bytes stay
 //! raw passthrough so inspection and rewriting cannot expose response payloads.
 
-use crate::l7::relay::{L7EvalContext, evaluate_l7_request};
+use crate::l7::relay::{L7EvalContext, evaluate_l7_request_with_hard_deny};
 use crate::l7::{EnforcementMode, L7RequestInfo};
 use crate::policy_engine::TunnelPolicyEngine;
 use crate::policy_types::PolicyGenerationGuard;
@@ -1381,9 +1381,11 @@ fn inspect_websocket_text_message(
         graphql: None,
         jsonrpc: None,
     };
-    let (allowed, reason) = evaluate_l7_request(inspector.engine, inspector.ctx, &request_info)
-        .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?;
+    let (allowed, reason, force_deny) =
+        evaluate_l7_request_with_hard_deny(inspector.engine, inspector.ctx, &request_info)
+            .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?;
     let decision = match (allowed, inspector.enforcement) {
+        (_, _) if force_deny => "deny",
         (true, _) => "allow",
         (false, EnforcementMode::Audit) => "audit",
         (false, EnforcementMode::Enforce) => "deny",
@@ -1397,7 +1399,7 @@ fn inspect_websocket_text_message(
         &reason,
         None,
     );
-    if !allowed && inspector.enforcement == EnforcementMode::Enforce {
+    if (!allowed && inspector.enforcement == EnforcementMode::Enforce) || force_deny {
         return Err(terminate(
             WebSocketTerminationCause::PolicyDenial,
             miette!("websocket text message denied by policy"),
@@ -1448,11 +1450,10 @@ fn inspect_graphql_websocket_message(
                 .error
                 .as_deref()
                 .map(|error| format!("GraphQL WebSocket message rejected: {error}"));
-            let force_deny = parse_error_reason.is_some();
-            let (allowed, reason) = if let Some(reason) = parse_error_reason {
-                (false, reason)
+            let (allowed, reason, force_deny) = if let Some(reason) = parse_error_reason {
+                (false, reason, true)
             } else {
-                evaluate_l7_request(inspector.engine, inspector.ctx, &request_info)
+                evaluate_l7_request_with_hard_deny(inspector.engine, inspector.ctx, &request_info)
                     .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?
             };
             let decision = match (allowed, inspector.enforcement) {
