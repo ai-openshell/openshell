@@ -77,7 +77,9 @@ USER {OCI_IDENTITY}
         .await
         .context("sandbox starts from the OCI identity image")?;
 
-    let supervisor = engine.supervisor(sandbox.name()).await?;
+    let supervisor = engine
+        .container_for_role(sandbox.name(), "supervisor")
+        .await?;
     let user = engine
         .inspect_container(&supervisor, "{{.Config.User}}")
         .await?;

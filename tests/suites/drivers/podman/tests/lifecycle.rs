@@ -48,7 +48,9 @@ async fn stopped_workload_container_is_terminal(cx: &mut Context) -> testkit::Re
         .await
         .context("the sandbox workload must not be able to read its bootstrap JWT")?;
 
-    let supervisor = engine.supervisor(sandbox.name()).await?;
+    let supervisor = engine
+        .container_for_role(sandbox.name(), "supervisor")
+        .await?;
     let token = engine.copy_from(&supervisor, TOKEN_PATH).await?;
     require_unexpired(&String::from_utf8_lossy(&token))?;
 
