@@ -6050,7 +6050,7 @@ impl ComputeRuntime {
             if let Err(error) =
                 Box::pin(self.prune_missing_sandbox(record, sweep_started_at_ms, grace_ms)).await
             {
-                warn!(sandbox_id = sandbox.object_id(), %error, "Failed to reconcile missing sandbox");
+                warn!(sandbox_id = %sandbox.object_id(), error = %error, "Failed to reconcile missing sandbox");
                 first_error.get_or_insert(error);
             }
         }
