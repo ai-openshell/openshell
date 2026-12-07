@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::core::v1::{Namespace, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -364,6 +364,35 @@ pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
         .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
         .map(String::as_str)
         .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
+}
+
+/// Whether `pod` has passed its readiness checks.
+pub fn is_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .into_iter()
+        .flatten()
+        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+}
+
+/// Whether `pod` is in the `Running` phase.
+pub fn is_running(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Running")
+}
+
+/// The number of `container`'s port named `name` in `pod`.
+pub fn container_port(pod: &Pod, container: &str, name: &str) -> Option<i32> {
+    pod.spec
+        .iter()
+        .flat_map(|spec| &spec.containers)
+        .filter(|candidate| candidate.name == container)
+        .flat_map(|candidate| candidate.ports.iter().flatten())
+        .find(|port| port.name.as_deref() == Some(name))
+        .map(|port| port.container_port)
 }
 
 /// `text` without ANSI escape sequences, such as the gateway's console

@@ -442,11 +442,11 @@ async fn gateway_pods(cluster: &Cluster) -> Result<Vec<String>> {
 
 /// The gateway runs two or more replicas, all of them up.
 async fn require_gateway_replicas(cluster: &Cluster) -> Result {
-    let replicas = cluster.gateway_workload().await?.replicas;
+    let replicas = cluster.ha_gateway_replicas().await?;
     let pods = gateway_pods(cluster).await?;
     testkit::ensure!(
-        replicas >= 2 && usize::try_from(replicas).is_ok_and(|replicas| pods.len() == replicas),
-        "the environment runs {replicas} gateway replicas, at least two: {pods:?}"
+        usize::try_from(replicas).is_ok_and(|replicas| pods.len() == replicas),
+        "the gateway asks for {replicas} replicas, but runs {pods:?}"
     );
     Ok(())
 }

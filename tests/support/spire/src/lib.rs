@@ -23,7 +23,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use kube_support::k8s_openapi::api::core::v1::Pod;
 use kube_support::kube::api::{DeleteParams, ListParams};
-use kube_support::{Cluster, KubeResultExt as _};
+use kube_support::{Cluster, KubeResultExt as _, is_ready};
 use testkit::{Error, Poll, Result, poll_until};
 
 mod broker_probe;
@@ -127,7 +127,7 @@ impl Spire {
             .kube_context("list SPIRE agent Pods")?
             .items
             .into_iter()
-            .filter(|pod| pod.metadata.deletion_timestamp.is_none() && ready(pod))
+            .filter(|pod| pod.metadata.deletion_timestamp.is_none() && is_ready(pod))
             .collect())
     }
 
@@ -171,13 +171,4 @@ pub fn node_of(pod: &Pod) -> &str {
         .as_ref()
         .and_then(|spec| spec.node_name.as_deref())
         .unwrap_or_default()
-}
-
-fn ready(pod: &Pod) -> bool {
-    pod.status
-        .as_ref()
-        .and_then(|status| status.conditions.as_ref())
-        .into_iter()
-        .flatten()
-        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
 }

@@ -12,7 +12,7 @@ use kube::Api;
 use kube::api::{DynamicObject, ListParams, LogParams, Patch, PatchParams};
 use testkit::{Context, Error, Poll, Result, poll_until, with_deadline};
 
-use crate::{Cluster, KubeResultExt as _, strip_ansi};
+use crate::{Cluster, KubeResultExt as _, container_port, strip_ansi};
 
 /// Bound on a workload's rollout, as `kubectl rollout status --timeout=300s`.
 pub const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(5);
@@ -156,20 +156,24 @@ impl Cluster {
             .await
     }
 
+    /// The gateway's replica count, which must be two or more: the caller
+    /// needs a high-availability gateway.
+    pub async fn ha_gateway_replicas(&self) -> Result<i32> {
+        let replicas = self.gateway_workload().await?.replicas;
+        testkit::ensure!(
+            replicas >= 2,
+            "the gateway runs {replicas} replicas; a high-availability gateway runs at least two"
+        );
+        Ok(replicas)
+    }
+
     /// Each live gateway Pod's Prometheus metrics, read through the API
     /// server's Pod proxy from its `metrics` container port.
     pub async fn gateway_metrics(&self) -> Result<BTreeMap<String, String>> {
         let mut metrics = BTreeMap::new();
         for pod in self.gateway_pods().await? {
             let name = pod.metadata.name.clone().unwrap_or_default();
-            let port = pod
-                .spec
-                .iter()
-                .flat_map(|spec| &spec.containers)
-                .filter(|container| container.name == GATEWAY_CONTAINER)
-                .flat_map(|container| container.ports.iter().flatten())
-                .find(|port| port.name.as_deref() == Some("metrics"))
-                .map(|port| port.container_port)
+            let port = container_port(&pod, GATEWAY_CONTAINER, "metrics")
                 .ok_or_else(|| Error::msg(format!("gateway Pod {name} has no metrics port")))?;
             let path = format!(
                 "/api/v1/namespaces/{}/pods/{name}:{port}/proxy/metrics",

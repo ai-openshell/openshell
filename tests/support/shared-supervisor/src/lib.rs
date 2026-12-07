@@ -20,7 +20,7 @@ use host_server_support::{HttpRecorder, TEST_HOST, allow_host};
 use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::Pod;
 use kube_support::kube::api::{DeleteParams, ListParams};
-use kube_support::{Cluster, KubeResultExt as _, strip_ansi};
+use kube_support::{Cluster, KubeResultExt as _, is_running, strip_ansi};
 use sandbox_clients_support::{Http, Request, http};
 use testkit::policy::{Access, Endpoint as _};
 use testkit::sdk::raw::proto;
@@ -328,14 +328,7 @@ pub async fn members(cluster: &Cluster) -> Result<Members> {
         pods: pods.len(),
         running: pods
             .into_iter()
-            .filter(|pod| {
-                pod.metadata.deletion_timestamp.is_none()
-                    && pod
-                        .status
-                        .as_ref()
-                        .and_then(|status| status.phase.as_deref())
-                        == Some("Running")
-            })
+            .filter(|pod| pod.metadata.deletion_timestamp.is_none() && is_running(pod))
             .filter_map(|pod| Some((pod.metadata.name?, pod.metadata.uid.unwrap_or_default())))
             .collect(),
     })

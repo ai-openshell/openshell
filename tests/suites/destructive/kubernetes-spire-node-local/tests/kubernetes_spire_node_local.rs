@@ -21,7 +21,8 @@ use kube_support::k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube_support::kube::Api;
 use kube_support::kube::api::{Patch, PatchParams};
 use kube_support::{
-    Cluster, KubeResultExt as _, WorkloadKind, delete_ignoring_missing, wait_until_serving,
+    Cluster, KubeResultExt as _, WorkloadKind, delete_ignoring_missing, is_running,
+    wait_until_serving,
 };
 use shared_supervisor_support::{supervisor_pods, wait_until_attached};
 use spire_support::{Setup, Spire, node_of};
@@ -42,12 +43,7 @@ async fn gateway_pod(cluster: &Cluster) -> Result<Pod> {
         .gateway_pods()
         .await?
         .into_iter()
-        .filter(|pod| {
-            pod.status
-                .as_ref()
-                .and_then(|status| status.phase.as_deref())
-                == Some("Running")
-        })
+        .filter(is_running)
         .collect();
     let [pod] = <[Pod; 1]>::try_from(pods).map_err(|pods| {
         Error::msg(format!(

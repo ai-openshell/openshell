@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use kube_support::k8s_openapi::api::core::v1::Pod;
 use kube_support::kube::api::DeleteParams;
-use kube_support::{Cluster, GATEWAY_CONTAINER, KubeResultExt as _, Steps};
+use kube_support::{
+    Cluster, GATEWAY_CONTAINER, KubeResultExt as _, Steps, container_port, is_ready,
+};
 use sha2::{Digest, Sha256};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,7 +39,7 @@ const POD_DELETE_TIMEOUT: Duration = Duration::from_secs(90);
 async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
-    let replicas = gateway_replicas(&cluster).await?;
+    let replicas = cluster.ha_gateway_replicas().await?;
     let mut steps = Steps::start();
 
     let mut pods = wait_for_gateway_pods(&cluster, replicas)
@@ -112,7 +114,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
 async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
-    let replicas = gateway_replicas(&cluster).await?;
+    let replicas = cluster.ha_gateway_replicas().await?;
 
     wait_for_gateway_pods(&cluster, replicas).await?;
 
@@ -193,17 +195,6 @@ async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Resul
     Ok(())
 }
 
-/// The gateway's replica count. A high-availability gateway runs two or
-/// more.
-async fn gateway_replicas(cluster: &Cluster) -> Result<i32> {
-    let replicas = cluster.gateway_workload().await?.replicas;
-    testkit::ensure!(
-        replicas >= 2,
-        "the gateway runs {replicas} replicas; a high-availability gateway runs at least two"
-    );
-    Ok(replicas)
-}
-
 #[derive(Clone, Debug)]
 struct GatewayPod {
     name: String,
@@ -218,31 +209,16 @@ async fn gateway_pods(cluster: &Cluster) -> Result<Vec<GatewayPod>> {
         .into_iter()
         .filter_map(|pod| {
             let name = pod.metadata.name.clone()?;
-            let status = pod.status.as_ref();
-            let ready = status
-                .and_then(|status| status.conditions.as_ref())
-                .is_some_and(|conditions| {
-                    conditions
-                        .iter()
-                        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-                });
-            let ip = status
+            let ip = pod
+                .status
+                .as_ref()
                 .and_then(|status| status.pod_ip.as_deref())
                 .and_then(|ip| ip.parse::<IpAddr>().ok());
-            let port = pod
-                .spec
-                .as_ref()?
-                .containers
-                .iter()
-                .find(|container| container.name == GATEWAY_CONTAINER)?
-                .ports
-                .iter()
-                .flatten()
-                .find(|port| port.name.as_deref() == Some("grpc"))
-                .and_then(|port| u16::try_from(port.container_port).ok());
+            let port = container_port(&pod, GATEWAY_CONTAINER, "grpc")
+                .and_then(|port| u16::try_from(port).ok());
             Some(GatewayPod {
                 name,
-                ready,
+                ready: is_ready(&pod),
                 address: ip.zip(port).map(SocketAddr::from),
             })
         })
