@@ -126,11 +126,11 @@ in the shared supervisor bootstrap metadata.
 
 ## Console logging
 
-Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox-local log capture and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
 
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
-Console JSON is installed independently of optional file appenders and uses an INFO filter independent of the diagnostic filter. Its runtime enabled flag and target schema version are shared with the existing JSONL file layer. The supervisor retains the writer guards until shutdown. The gateway log push layer continues to emit shorthand only.
+Console JSON is installed independently of optional file appenders and uses an INFO filter independent of the diagnostic filter. Its runtime enabled flag and target schema version are shared with the existing JSONL file layer. The supervisor retains the writer guards until shutdown. The supervisor-owned log history preserves shorthand for interactive reads and native OCSF JSON in its separate NDJSON envelope.
 
 ## OTLP agent trace relay
 
@@ -275,7 +275,7 @@ sandbox. Shared sandbox instances obtain final provider access tokens through th
 intermediate token. The gateway owns identity authorization, acquisition,
 exchange, and caching. The host also initializes no OTLP trace or OCSF exporters, because one process
 cannot export each instance's records with that instance's collector headers and
-identity. Its console logs and each instance's gateway log push remain, and the
+identity. Its console logs and each instance's local log capture remain, and the
 Kubernetes driver warns at startup when the gateway configures supervisor
 export.
 

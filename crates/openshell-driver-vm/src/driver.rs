@@ -1438,6 +1438,7 @@ impl VmDriver {
         isolate_host_control_environment(&mut command);
         command
             .kill_on_drop(true)
+            .env("OPENSHELL_SUPERVISOR_LOG_DIRECTORY", state_dir.join("logs"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 fs::File::create(state_dir.join("supervisor.log"))

@@ -3,6 +3,34 @@
 This crate manages workload processes and SSH sessions through the admitted
 isolation backend.
 
+## Supervisor-owned log storage development
+
+`log_store::LocalLogStore` implements supervisor-owned local storage for [#5948](https://github.com/ai-openshell/openshell/issues/5948). It stores supervisor log lines and platform events in a common, versioned NDJSON sequence under `<directory>/<sandbox-id>/segment-<sequence>.jsonl`. Native OCSF JSON can accompany a log line. The root must be an operator-owned absolute directory outside the workload boundary.
+
+The store bounds encoded record bytes, recent-memory bytes, segment size/age, retained disk bytes, and segment count. History reads are paginated; recent replay and live subscription share one handoff. Foreign or evicted resume positions fail explicitly, and slow subscribers receive broadcast lag errors. Reopening retained storage recovers the sequence and cursor space, repairs an incomplete final line, and rejects malformed complete records. One writer holds an exclusive lock for each sandbox directory. On Unix, newly created directories and files use modes `0700` and `0600`.
+
+The blocking store runs behind `log_store::runtime::LogRuntime`. A bounded capture queue accepts tracing records without waiting for disk; a batching task performs storage work on Tokio's blocking pool. A complete write precedes memory publication; `sync()` provides an explicit local file/directory sync boundary on Unix. A surviving backing filesystem is required. An I/O failure stops writes until recovery rather than allowing a partial line to corrupt later records. Encoded-byte budgets do not include total allocator overhead; live channels have a separate bounded slot capacity.
+
+Dedicated and shared supervisors install `log_capture::LogLayer` and serve history/follow/append operations through a `SupervisorLogRequest` reverse relay. Log data uses separate RelayStream HTTP/2 streams rather than filling the control stream. Readers are capped per instance, framed responses are bounded, cancellation releases readers, and capture loss/reader lag produce warnings. Gateway-originated logs and platform events are appended by the authenticated owner; the gateway keeps only bounded forwarding transport, not history or cursor state. Missing owners fail explicitly. Provisioning watches keep status observation independent of log availability. The former PushSandboxLogs RPC and push/reconnect loop are removed.
+
+Supervisor startup selects an absolute root with `--log-directory` or `OPENSHELL_SUPERVISOR_LOG_DIRECTORY` (default `/var/log/openshell-history`); both instance modes use the same setting. The VM driver supplies a sandbox driver-state directory. Persistent backing mounts and cleanup determine file lifetime independently of the storage engine. The sandbox mirror, integrity chain, and object shipping remain follow-up phases.
+
+Run the storage tests locally:
+
+```shell
+cargo test -p openshell-supervisor-process log_store::tests --lib
+```
+
+The example exercises persistence across independent process invocations, without starting a gateway or sandbox. Choose an absolute directory on persistent local storage:
+
+```shell
+cargo run -p openshell-supervisor-process --example local_log_store -- /tmp/openshell-log-demo sb-demo append-log "supervisor started"
+cargo run -p openshell-supervisor-process --example local_log_store -- /tmp/openshell-log-demo sb-demo append-event Started "sandbox started"
+cargo run -p openshell-supervisor-process --example local_log_store -- /tmp/openshell-log-demo sb-demo tail 10
+```
+
+The `/tmp` path above is disposable test storage. Choose production backing storage and a cleanup policy independently of this example.
+
 ## Bounded streaming uploads
 
 The CLI's built-in uploads use the `openshell-upload-v1` SSH subsystem. Russh

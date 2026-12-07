@@ -303,6 +303,7 @@ impl PeerRouteCache {
 
 /// A live supervisor session handle.
 struct LiveSession {
+    supports_log_retrieval: bool,
     #[allow(dead_code)]
     sandbox_id: String,
     /// Uniquely identifies this session instance. Used by cleanup to avoid
@@ -514,6 +515,7 @@ impl SupervisorSessionRegistry {
         sessions.insert(
             sandbox_id.clone(),
             LiveSession {
+                supports_log_retrieval: false,
                 sandbox_id,
                 session_id,
                 auth_epoch,
@@ -1001,6 +1003,11 @@ impl SupervisorSessionRegistry {
                         .get(sandbox_id)
                         .is_some_and(|session| session.session_id == session_id)
                     {
+                        if matches!(relay_open.target, Some(relay_open::Target::Logs(_)))
+                            && !sessions.get(sandbox_id).is_some_and(|s| s.supports_log_retrieval)
+                        {
+                            return Err(Status::unimplemented("supervisor does not support supervisor-owned logging"));
+                        }
                         let mut pending = self.pending_relays.lock().unwrap();
                         if pending.len() >= MAX_PENDING_RELAYS {
                             gateway_metrics::record_relay_rejected(RelayRejection::ReplicaCapacity);
@@ -1046,6 +1053,18 @@ impl SupervisorSessionRegistry {
         })
         .await
         .map_err(|_| Status::deadline_exceeded("supervisor relay setup timed out"))?
+    }
+
+    pub(crate) fn set_log_retrieval(&self, sandbox_id: &str, session_id: &str, enabled: bool) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(sandbox_id)
+            .filter(|s| s.session_id == session_id)
+        {
+            session.supports_log_retrieval = enabled;
+        }
     }
 
     pub fn fail_pending_relay(&self, channel_id: &str, error: String) -> bool {
@@ -1634,7 +1653,13 @@ pub async fn open_routed_relay_with_target(
         target: Some(target),
         service_id,
     };
-    open_routed_relay_with_message(state, sandbox_id, relay_open, session_wait_timeout).await
+    Box::pin(open_routed_relay_with_message(
+        state,
+        sandbox_id,
+        relay_open,
+        session_wait_timeout,
+    ))
+    .await
 }
 
 fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
@@ -1642,6 +1667,7 @@ fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
     match relay_open.target.as_ref() {
         Some(relay_open::Target::Ssh(_)) | None => RelayKind::Ssh,
         Some(relay_open::Target::Tcp(_)) => RelayKind::Tcp,
+        Some(relay_open::Target::Logs(_)) => RelayKind::Logs,
     }
 }
 
@@ -2242,6 +2268,7 @@ struct ConfigPushSetup {
 /// session task or drops with early cleanup.
 struct SessionSetup {
     workspace: String,
+    supports_log_retrieval: bool,
     advertises_services: bool,
     state: Arc<ServerState>,
     sandbox_id: String,
@@ -2262,6 +2289,7 @@ struct SessionSetup {
 async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     let SessionSetup {
         workspace,
+        supports_log_retrieval,
         advertises_services,
         state,
         sandbox_id,
@@ -2368,6 +2396,9 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
             ));
         }
     }
+    state
+        .supervisor_sessions
+        .set_log_retrieval(&sandbox_id, &session_id, supports_log_retrieval);
     if let Some(bootstrap) = bootstrap_in_flight {
         state.supervisor_sessions.begin_config_bootstrap(
             &sandbox_id,
@@ -2682,6 +2713,7 @@ pub async fn handle_connect_supervisor(
 
     let setup = SessionSetup {
         workspace: sandbox.object_workspace().to_string(),
+        supports_log_retrieval: hello.supports_log_retrieval,
         advertises_services: hello.supports_service_advertisements,
         state: Arc::clone(state),
         sandbox_id,

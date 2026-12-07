@@ -576,12 +576,6 @@ impl OpenShell for RelayGateway {
     ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
     async fn submit_policy_analysis(
         &self,
         _: tonic::Request<openshell_core::proto::SubmitPolicyAnalysisRequest>,

@@ -30,7 +30,8 @@ use openshell_core::grpc_client::GatewayCredentials;
 use openshell_ocsf::OcsfJsonSettings;
 use openshell_supervisor_control::{SandboxInstancePhaseReport, SandboxInstanceStatusReport};
 use openshell_supervisor_network::policy_local::{DenialLogSource, SandboxInstanceDenialLog};
-use openshell_supervisor_process::log_push::LogSink;
+#[cfg(test)]
+use openshell_supervisor_process::log_capture::LogSink;
 use tokio::sync::watch;
 
 use crate::{SandboxInstanceBindings, SandboxInstanceControls};
@@ -44,7 +45,7 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 fn bind_thread(bindings: &SandboxInstanceBindings) {
     openshell_ocsf::ctx::bind_thread_ctx(Some(bindings.event_context.clone()));
     openshell_ocsf::bind_thread_json_settings(Some(bindings.ocsf_json.clone()));
-    openshell_supervisor_process::log_push::bind_thread_sink(bindings.log_sink.clone());
+    openshell_supervisor_process::log_capture::bind_thread_sink(bindings.log_sink.clone());
     bind_thread_denial_log(match &bindings.denial_log {
         DenialLogSource::SandboxInstance(log) => Some(log.clone()),
         DenialLogSource::ShorthandFiles(_) => None,
@@ -54,7 +55,7 @@ fn bind_thread(bindings: &SandboxInstanceBindings) {
 fn unbind_thread() {
     openshell_ocsf::ctx::bind_thread_ctx(None);
     openshell_ocsf::bind_thread_json_settings(None);
-    openshell_supervisor_process::log_push::bind_thread_sink(None);
+    openshell_supervisor_process::log_capture::bind_thread_sink(None);
     bind_thread_denial_log(None);
 }
 
@@ -719,7 +720,7 @@ fn run_hosted_sandbox_instance(
 }
 
 /// Prepare a hosted sandbox instance of `config` whose private files live in
-/// `dir`: bindings with its own gateway credentials, log push stream, and
+/// `dir`: bindings with its own gateway credentials, local log store, and
 /// denial log, and a body that supervises it.
 ///
 /// # Errors
@@ -735,31 +736,29 @@ pub fn sandbox_instance_launch(
         .proxy_tls
         .directory
         .get_or_insert_with(|| dir.to_path_buf());
-    // Log push, supervision, and renewal share these credentials.
+    // Supervision and renewal share these credentials.
     let gateway_credentials = GatewayCredentials::from_auth_bundle(&config.auth_bundle)?;
-    let log_push = config
-        .sandbox_id
-        .clone()
-        .zip(config.openshell_endpoint.as_deref().map(|endpoint| {
-            openshell_core::grpc_client::GatewayEndpoint::new(endpoint, gateway_credentials.clone())
-        }));
-    let (log_tx, log_rx) =
-        tokio::sync::mpsc::channel(openshell_supervisor_process::log_push::LOG_PUSH_QUEUE_LINES);
+    let root = openshell_supervisor_process::log_store::runtime::directory();
+    let (log_sink, log_worker) =
+        openshell_supervisor_process::log_store::runtime::LogRuntime::prepare(
+            &root,
+            config
+                .sandbox_id
+                .as_deref()
+                .ok_or_else(|| miette::miette!("missing log identity"))?,
+        )
+        .into_diagnostic()?;
     let bindings = SandboxInstanceBindings {
         gateway_credentials,
         event_context: Arc::new(config.event_context()),
         ocsf_json: OcsfJsonSettings::default(),
-        log_sink: log_push
-            .as_ref()
-            .map(|(sandbox_id, _)| LogSink::new(sandbox_id.as_str(), log_tx)),
+        log_sink: Some(log_sink),
         denial_log: DenialLogSource::SandboxInstance(SandboxInstanceDenialLog::default()),
     };
     let instance_bindings = bindings.clone();
     let body: SandboxInstanceBody = Box::new(move |controls| {
         Box::pin(async move {
-            let _log_push = log_push.map(|(sandbox_id, gateway)| {
-                openshell_supervisor_process::log_push::start_log_push(gateway, sandbox_id, log_rx)
-            });
+            let _log_worker = tokio::spawn(log_worker.run());
             Box::pin(crate::run_sandbox_instance(
                 backend_setup.as_ref(),
                 config,
@@ -827,7 +826,6 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
     use openshell_core::grpc_client::GatewayEndpoint;
-    use openshell_core::proto::SandboxLogLine;
     use tokio::sync::mpsc;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -894,7 +892,7 @@ mod tests {
 
     struct Instance {
         identity: tokio::sync::oneshot::Receiver<String>,
-        logs: mpsc::Receiver<SandboxLogLine>,
+        logs: mpsc::Receiver<openshell_supervisor_process::log_capture::CapturedLine>,
         call_again: mpsc::Sender<()>,
         alive: mpsc::Receiver<()>,
         credentials: GatewayCredentials,
@@ -943,7 +941,7 @@ mod tests {
                     openshell_core::grpc_client::fetch_settings_snapshot(&gateway, sandbox).await;
                 let dispatch = tracing::Dispatch::new(
                     tracing_subscriber::registry()
-                        .with(openshell_supervisor_process::log_push::LogPushLayer::thread_bound()),
+                        .with(openshell_supervisor_process::log_capture::LogLayer::thread_bound()),
                 );
                 tokio::spawn(async move {
                     tracing::dispatcher::with_default(&dispatch, || {
@@ -1360,7 +1358,7 @@ mod tests {
             ["Bearer token-sandbox-beta"]
         );
         for (instance, sandbox) in [(&mut alpha, "sandbox-alpha"), (&mut beta, "sandbox-beta")] {
-            let line = instance.logs.try_recv().expect("instance log line");
+            let line = instance.logs.try_recv().expect("instance log line").line;
             assert_eq!(line.sandbox_id, sandbox);
             assert_eq!(line.message, format!("emitted by {sandbox}"));
             assert!(instance.logs.try_recv().is_err());

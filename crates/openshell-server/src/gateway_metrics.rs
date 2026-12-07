@@ -101,15 +101,17 @@ pub const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
 pub enum RelayKind {
     Ssh,
     Tcp,
+    Logs,
 }
 
 impl RelayKind {
-    pub const ALL: [Self; 2] = [Self::Ssh, Self::Tcp];
+    pub const ALL: [Self; 3] = [Self::Ssh, Self::Tcp, Self::Logs];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ssh => "ssh",
             Self::Tcp => "tcp",
+            Self::Logs => "logs",
         }
     }
 }
@@ -874,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn routed_attempts_have_seven_bounded_success_series_and_keep_counts_on_initialize() {
+    fn routed_attempts_have_bounded_success_series_and_keep_counts_on_initialize() {
         let metrics = MetricsCapture::install();
         for kind in RelayKind::ALL {
             for route in RelayRoute::ALL {
@@ -884,7 +886,7 @@ mod tests {
         RoutedRequestTimer::relay(RelayKind::Tcp, RelayRoute::Peer).finish(&Ok::<(), Status>(()));
         describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
 
-        for kind in ["ssh", "tcp"] {
+        for kind in ["ssh", "tcp", "logs"] {
             for route in ["local", "peer"] {
                 let series = format!(
                     "openshell_server_routed_request_attempts_total{{operation=\"relay\",route=\"{route}\",relay_kind=\"{kind}\",outcome=\"success\",grpc_code=\"ok\"}}"
@@ -906,7 +908,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("openshell_server_routed_request_attempts_total{"))
                 .count(),
-            7
+            9
         );
     }
 

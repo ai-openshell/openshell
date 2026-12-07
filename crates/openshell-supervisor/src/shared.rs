@@ -129,7 +129,7 @@ from sandbox runtimes)",
         );
         tracing_subscriber::registry()
             .with(logging_layers)
-            .with(openshell_supervisor_process::log_push::LogPushLayer::thread_bound())
+            .with(openshell_supervisor_process::log_capture::LogLayer::thread_bound())
             .with(
                 openshell_ocsf::OcsfShorthandLayer::new(
                     openshell_supervisor::sandbox_instance_host::SandboxInstanceDenialWriter,

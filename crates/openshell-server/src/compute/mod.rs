@@ -20,6 +20,7 @@ use crate::persistence::{
     DRAFT_CHUNK_OBJECT_TYPE, ObjectCursor, ObjectId, ObjectListQuery, ObjectName, ObjectRecord,
     ObjectType, POLICY_OBJECT_TYPE, Store, WriteCondition,
 };
+use crate::record_forwarder::SandboxRecordForwarder;
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 #[cfg(test)]
@@ -28,7 +29,6 @@ use crate::supervisor_owner::{
     OWNER_TTL, SupervisorOwnerIndex, copy_sandbox_fence, only_sandbox_fence_changed,
 };
 use crate::supervisor_session::SupervisorSessionRegistry;
-use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
@@ -1372,7 +1372,7 @@ pub struct ComputeRuntime {
     store: Arc<Store>,
     sandbox_index: SandboxIndex,
     sandbox_watch_bus: SandboxWatchBus,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     supervisor_sessions: Arc<SupervisorSessionRegistry>,
     mutation_locks: Arc<LocalMutationLocks>,
     lifecycle_gates: Arc<LifecycleGateRegistry>,
@@ -1435,7 +1435,7 @@ impl ComputeRuntime {
         store: Arc<Store>,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
         let gateway = gateway_metadata(ExtensionFamily::Compute);
@@ -1498,7 +1498,7 @@ impl ComputeRuntime {
             store,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -1670,7 +1670,7 @@ impl ComputeRuntime {
         store: Arc<Store>,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
         let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
@@ -1681,7 +1681,7 @@ impl ComputeRuntime {
             store,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
         )
         .await
@@ -6161,7 +6161,7 @@ impl ComputeRuntime {
             }
             Some(watch_sandboxes_event::Payload::PlatformEvent(platform_event)) => {
                 if let Some(event) = platform_event.event {
-                    self.tracing_log_bus.platform_event_bus.publish(
+                    self.record_forwarder.platform_event_bus.publish(
                         &platform_event.sandbox_id,
                         openshell_core::proto::SandboxStreamEvent {
                             payload: Some(
@@ -7309,10 +7309,6 @@ impl ComputeRuntime {
     }
 
     fn cleanup_sandbox_state(&self, sandbox_id: &str) {
-        // `tracing_log_bus.close` also clears the platform event bus and leaves
-        // a terminal tombstone in the shared cursor allocator, so late
-        // publishers cannot re-create the buffers this frees (see its docs).
-        self.tracing_log_bus.close(sandbox_id);
         self.sandbox_watch_bus.remove(sandbox_id);
     }
 
@@ -9504,7 +9500,7 @@ pub fn new_test_runtime_with_driver(
         store,
         sandbox_index: SandboxIndex::new(),
         sandbox_watch_bus: SandboxWatchBus::new(),
-        tracing_log_bus: TracingLogBus::new(),
+        record_forwarder: SandboxRecordForwarder::new(),
         supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
         mutation_locks: Arc::new(LocalMutationLocks::new()),
         lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -11048,7 +11044,7 @@ mod tests {
             store,
             sandbox_index: SandboxIndex::new(),
             sandbox_watch_bus: SandboxWatchBus::new(),
-            tracing_log_bus: TracingLogBus::new(),
+            record_forwarder: SandboxRecordForwarder::new(),
             supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -16980,105 +16976,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_tombstones_sandbox_log_and_event_buses() {
-        // #5402: cleanup frees the sandbox's log and platform-event buffers.
-        // Resetting the cursor space (`remove`) lets a late publisher re-create
-        // both, and nothing ever frees them again. The delete path must leave a
-        // terminal tombstone in the shared allocator instead.
-        let runtime = test_runtime(ControlledDriver::new()).await;
-        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
-        runtime.store.put_message(&sandbox).await.unwrap();
-
-        let log_line = |message: &str| openshell_core::proto::SandboxLogLine {
-            sandbox_id: "sb-1".to_string(),
-            event_time: openshell_core::time::timestamp_from_millis(1_000).ok(),
-            level: "INFO".to_string(),
-            target: "delete-tombstone".to_string(),
-            message: message.to_string(),
-            source: "sandbox".to_string(),
-            fields: HashMap::new(),
-        };
-        let platform_event = |message: &str| openshell_core::proto::SandboxStreamEvent {
-            payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
-                PlatformEvent {
-                    source: "test".to_string(),
-                    reason: "Delete".to_string(),
-                    message: message.to_string(),
-                    ..Default::default()
-                },
-            )),
-            cursor: String::new(),
-        };
-
-        // Both buses hold buffers before the delete, so cleanup has memory to
-        // reclaim and the assertions below observe a real transition.
-        runtime
-            .tracing_log_bus
-            .publish_external(log_line("before delete"));
-        runtime
-            .tracing_log_bus
-            .platform_event_bus
-            .publish("sb-1", platform_event("before delete"));
-        assert_eq!(runtime.tracing_log_bus.tail("sb-1", 10).len(), 1);
-        assert_eq!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .len(),
-            1
-        );
-
-        // The real delete: request, driver acknowledgement, then the Deleted
-        // watch event that owns gateway-side cleanup.
-        runtime
-            .delete_sandbox("default", "sandbox-a")
-            .await
-            .expect("the delete request is accepted");
-        runtime
-            .apply_deleted("sb-1")
-            .await
-            .expect("the deleted watch event completes cleanup");
-
-        assert!(
-            runtime.tracing_log_bus.is_closed("sb-1"),
-            "delete cleanup must tombstone the sandbox's cursor space, not reset it"
-        );
-        assert!(runtime.tracing_log_bus.tail("sb-1", 10).is_empty());
-        assert!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .is_empty()
-        );
-
-        // Late publishers: an open PushSandboxLogs stream, a driver event
-        // queued behind the Deleted event, and the gateway tracing layer.
-        runtime
-            .tracing_log_bus
-            .publish_external(log_line("after delete"));
-        runtime
-            .tracing_log_bus
-            .platform_event_bus
-            .publish("sb-1", platform_event("after delete"));
-
-        assert!(
-            runtime.tracing_log_bus.tail("sb-1", 10).is_empty(),
-            "a late log publish must not re-create the buffers cleanup freed"
-        );
-        assert!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .is_empty(),
-            "a late platform event must not re-create the buffers cleanup freed"
-        );
-        assert!(runtime.tracing_log_bus.is_closed("sb-1"));
-    }
-
-    #[tokio::test]
     async fn apply_deleted_releases_driver_resources_for_out_of_band_removal() {
         // Regression test for #2352: a container removed without going
         // through OpenShell's own DeleteSandbox (e.g. `podman rm -f`) must
@@ -19707,7 +19604,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -19730,7 +19627,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -19880,7 +19777,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -19940,7 +19837,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -20207,7 +20104,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -20249,7 +20146,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -20501,7 +20398,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 store.clone(),
                 SandboxIndex::new(),
                 SandboxWatchBus::new(),
-                TracingLogBus::new(),
+                SandboxRecordForwarder::new(),
                 Arc::new(SupervisorSessionRegistry::new()),
             )
             .await
@@ -20639,7 +20536,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store.clone(),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -20696,7 +20593,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await

@@ -4403,7 +4403,6 @@ mod tests {
 
             for path in [
                 "/openshell.v1.OpenShell/ReportPolicyStatus",
-                "/openshell.v1.OpenShell/PushSandboxLogs",
                 "/openshell.v1.OpenShell/SubmitPolicyAnalysis",
                 "/openshell.v1.OpenShell/GetSandboxProviderEnvironment",
                 "/openshell.v1.OpenShell/ConnectSupervisor",
