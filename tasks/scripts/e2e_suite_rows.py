@@ -24,7 +24,7 @@ import yaml
 
 SUITES = Path(__file__).resolve().parents[2] / "tests" / "suites"
 INSTALLER_KEYS = {"external_driver", "upgrade_source", "upgrade_package"}
-SUITE_KEYS = {"family", "package", "disruption", "test_threads"}
+SUITE_KEYS = {"family", "package", "disruption", "test_threads", "test_timeout_secs"}
 
 # Workspace directories, and the Cargo package name of every other crate.
 workspaces, packages = set(), {}
