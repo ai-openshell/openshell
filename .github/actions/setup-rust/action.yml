@@ -9,14 +9,14 @@ inputs:
     description: Rust target cache namespace
     required: true
   save-cache:
-    description: Whether this job writes the Rust target cache
+    description: Whether this job writes the Rust target cache when it runs on main
     required: false
     default: "false"
 
 outputs:
   cache-hit:
     description: "true when the cache key matched exactly"
-    value: ${{ steps.cache.outputs.cache-hit }}
+    value: ${{ steps.cache-save.outputs.cache-hit || steps.cache-restore.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -29,21 +29,23 @@ runs:
         echo "hash=$(nix hash file --type sha256 --base16 "$shell_drv")" >> "$GITHUB_OUTPUT"
 
     # rust-cache reads save-if in its post step, where the runner leaves this
-    # action's inputs empty (actions/runner#2800) and rust-cache would save.
-    - name: Record whether to save the Rust cache
-      shell: bash
-      env:
-        SAVE_CACHE: ${{ inputs.save-cache }}
-      run: | # zizmor: ignore[github-env] the value is normalized to true or false
-        [[ "$SAVE_CACHE" == true ]] && save=true || save=false
-        echo "SETUP_RUST_SAVE_CACHE=$save" >> "$GITHUB_ENV"
-
-    - name: Cache Rust target and registry
-      id: cache
+    # action's inputs empty (actions/runner#2800), so each step uses a literal.
+    - name: Restore and save Rust target and registry
+      id: cache-save
+      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
       uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
       with:
         shared-key: ${{ inputs.cache-key }}-${{ steps.dev-shell.outputs.hash }}
-        save-if: ${{ env.SETUP_RUST_SAVE_CACHE }}
-        cache-on-failure: ${{ inputs.save-cache }}
+        save-if: "true"
+        cache-bin: "false"
+        cmd-format: nix develop -c {0}
+
+    - name: Restore Rust target and registry
+      id: cache-restore
+      if: inputs.save-cache != 'true' || github.ref != 'refs/heads/main'
+      uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
+      with:
+        shared-key: ${{ inputs.cache-key }}-${{ steps.dev-shell.outputs.hash }}
+        save-if: "false"
         cache-bin: "false"
         cmd-format: nix develop -c {0}
