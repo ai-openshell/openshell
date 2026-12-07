@@ -162,6 +162,7 @@ jobs:
             {"environment":"ubuntu-k3s","installer":"k3s-workspace-operator","family":"drivers/kubernetes","package":"workspace-operator","runner":"ubuntu-24.04"},
             {"environment":"ubuntu-k3s","installer":"k3s-credentials-secrets","family":"drivers/kubernetes","package":"credential-drivers","runner":"ubuntu-24.04"},
             {"environment":"ubuntu-k3s","installer":"k3s-credentials-vault","family":"drivers/kubernetes","package":"credential-drivers","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s-spire","family":"drivers/kubernetes","package":"spire","runner":"ubuntu-24.04","test_timeout_secs":300},
             {"environment":"fedora-podman-rootful-userns-default","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootful-userns-auto","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootful-userns-keep-id","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},

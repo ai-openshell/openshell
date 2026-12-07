@@ -712,8 +712,8 @@ user-namespace mappings. The Kubernetes driver suite
 sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
-and `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`. Conformance also runs on `k3s-workspace-managed` and
+`credential-drivers` on `k3s-credentials-secrets` and
+`k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance also runs on `k3s-workspace-managed` and
 both credential installers, but not on `k3s-workspace-operator`, where a
 workspace needs a namespace an operator provisioned (#2971). Every k3s
 installer publishes the cluster's kubeconfig and the release namespace for

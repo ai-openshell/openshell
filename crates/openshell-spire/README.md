@@ -52,15 +52,22 @@ eligible agent, even when the sandbox and supervisor remain on other nodes.
 ## Verification
 
 ```shell
-mise run e2e:kubernetes:shared-supervisor-spiffe
-mise run e2e:kubernetes:shared-supervisor-spiffe-node-local
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-spire \
+  --family drivers/kubernetes --package spire
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-spire \
+  --family destructive --package kubernetes-spire --test-threads 1
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-spire-node-local \
+  --family destructive --package kubernetes-spire-node-local --test-threads 1
 ```
 
-The test installs pinned SPIRE charts, exercises the full provider exchange,
-forces acquisition through each agent on a three-node cluster and a replacement
-agent without re-registering sandboxes, checks supervisor
-takeover and stale-session fencing, and forces acquisition
-after the fixture's 30-second workload X.509-SVID expires. It also checks that
+The installers stage pinned SPIRE charts. The suites exercise the full provider
+exchange, force acquisition through each agent and a replacement
+agent without re-registering sandboxes, check supervisor
+takeover and stale-session fencing, and force acquisition
+after the fixture's 30-second workload X.509-SVID expires. They also check that
 the gateway Pod passes Restricted Pod Security admission.
 The node-local variant uses external PostgreSQL to move the gateway across
 nodes, restricts Broker egress to its current node, and verifies fresh acquisition
