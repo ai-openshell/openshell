@@ -372,7 +372,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "true"
+          save-cache: "false"
 
       - name: Verify crypto backend independence
         shell: nix develop -c bash -euo pipefail {0}

@@ -28,12 +28,22 @@ runs:
         shell_drv=$(nix eval --raw --impure .#devShells --apply 'shells: shells.${builtins.currentSystem}.default.drvPath')
         echo "hash=$(nix hash file --type sha256 --base16 "$shell_drv")" >> "$GITHUB_OUTPUT"
 
+    # rust-cache reads save-if in its post step, where the runner leaves this
+    # action's inputs empty (actions/runner#2800) and rust-cache would save.
+    - name: Record whether to save the Rust cache
+      shell: bash
+      env:
+        SAVE_CACHE: ${{ inputs.save-cache }}
+      run: | # zizmor: ignore[github-env] the value is normalized to true or false
+        [[ "$SAVE_CACHE" == true ]] && save=true || save=false
+        echo "SETUP_RUST_SAVE_CACHE=$save" >> "$GITHUB_ENV"
+
     - name: Cache Rust target and registry
       id: cache
       uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
       with:
         shared-key: ${{ inputs.cache-key }}-${{ steps.dev-shell.outputs.hash }}
-        save-if: ${{ inputs.save-cache }}
+        save-if: ${{ env.SETUP_RUST_SAVE_CACHE }}
         cache-on-failure: ${{ inputs.save-cache }}
         cache-bin: "false"
         cmd-format: nix develop -c {0}
