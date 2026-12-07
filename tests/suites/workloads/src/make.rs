@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! make and gcc building the small C project in the make workload's image
@@ -12,12 +11,7 @@ const PROJECT: &str = "/sandbox/project";
 /// then finds nothing to rebuild.
 #[testkit::test]
 async fn make_builds_a_c_program(cx: &mut Context) -> testkit::Result {
-    let image = std::env::var("OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE").map_err(|_| {
-        testkit::Error::msg(
-            "OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE is not set; it names the make workload's \
-             image (see tests/suites/workloads/README.md)",
-        )
-    })?;
+    let image = crate::workload_image("make")?;
     let sandbox = cx
         .sandbox("make")
         .image(image)
@@ -26,7 +20,11 @@ async fn make_builds_a_c_program(cx: &mut Context) -> testkit::Result {
         .create_ready()
         .await?;
 
-    sandbox.exec(["make", "--version"]).await?.success()?;
+    sandbox
+        .exec(["make", "--version"])
+        .await?
+        .success()
+        .context("run make --version")?;
     sandbox
         .exec(["make", "-C", PROJECT])
         .await?

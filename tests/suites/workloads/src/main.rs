@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! `openshell-workloads`: the workloads suite as one program, to run against
@@ -14,5 +13,5 @@ use std::process::ExitCode;
 use workloads as _;
 
 fn main() -> ExitCode {
-    testkit::main()
+    testkit::program::main_for(env!("CARGO_PKG_NAME"), env!("CARGO_BIN_NAME"))
 }

@@ -288,8 +288,10 @@ contract and nothing a driver is free to change.
   `tests/suites/features` or `tests/suites/drivers`. A real tool doing a
   realistic task, such as a build with `make`, belongs in
   `tests/suites/workloads` ([README](tests/suites/workloads/README.md)).
-- The only way to skip a test is `#[ignore = "<issue link>"]`, for a broken or
-  flaky test.
+- Use `tests/suites/unsupported.yaml`
+  ([unsupported tests](tests/testkit/README.md#unsupported-tests)) to skip a
+  test in specific CI environments, or `#[ignore = "<issue link>"]` for a
+  broken or flaky test everywhere.
 
 Adapted from the handover notes in ai-openshell/openshell#4629 by Evan Lezar.
 
