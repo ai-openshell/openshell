@@ -113,6 +113,16 @@ pub(crate) fn ca_runtime_read_only_paths(ca_paths: Option<&(PathBuf, PathBuf)>) 
     paths
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn runtime_read_only_paths(ca_paths: Option<&(PathBuf, PathBuf)>) -> Vec<PathBuf> {
+    let mut paths = ca_runtime_read_only_paths(ca_paths);
+    let provider_dir = PathBuf::from(openshell_sandbox_backend::PROVIDER_FILES_RUNTIME_DIR);
+    if provider_dir.is_dir() {
+        paths.push(provider_dir);
+    }
+    paths
+}
+
 /// Prefix of environment variable names reserved for `OpenShell`.
 pub(crate) const RESERVED_ENV_PREFIX: &str = "OPENSHELL_";
 
@@ -614,7 +624,7 @@ impl ProcessHandle {
         // Prepare the Landlock ruleset as the workload UID. Inaccessible paths
         // are already unavailable to the child and remain omitted.
         #[cfg(target_os = "linux")]
-        let runtime_read_only = ca_runtime_read_only_paths(ca_paths);
+        let runtime_read_only = runtime_read_only_paths(ca_paths);
         let prepared_sandbox = prepare_child_sandbox(policy, workspace.root(), &runtime_read_only)
             .map_err(|err| miette::miette!("Failed to prepare sandbox: {err}"))?;
         #[cfg(target_os = "linux")]

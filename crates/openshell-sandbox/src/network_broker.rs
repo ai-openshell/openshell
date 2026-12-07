@@ -295,13 +295,42 @@ impl NetworkBroker {
         )
     }
 
+    #[cfg(test)]
+    fn start_for_test_with_provider_root(
+        listener: NotificationListener,
+        provider_root: std::path::PathBuf,
+    ) -> io::Result<Self> {
+        Self::start_configured_with_provider_files(
+            listener,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            None,
+            NETWORK_DECISION_TIMEOUT,
+            crate::provider_files::ProviderFiles::at_root(provider_root),
+        )
+    }
+
     fn start_configured(
         listener: NotificationListener,
         dns_address: SocketAddr,
         protected_control_port: Option<u16>,
         decision_timeout: Duration,
     ) -> io::Result<Self> {
-        let provider_files = crate::provider_files::ProviderFiles::default();
+        Self::start_configured_with_provider_files(
+            listener,
+            dns_address,
+            protected_control_port,
+            decision_timeout,
+            crate::provider_files::ProviderFiles::default(),
+        )
+    }
+
+    fn start_configured_with_provider_files(
+        listener: NotificationListener,
+        dns_address: SocketAddr,
+        protected_control_port: Option<u16>,
+        decision_timeout: Duration,
+        provider_files: crate::provider_files::ProviderFiles,
+    ) -> io::Result<Self> {
         let listener = Arc::new(listener);
         let (pending_tx, pending_rx) = mpsc::channel(OPEN_QUEUE_CAPACITY);
         let (pending_dns_tx, pending_dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
@@ -741,11 +770,16 @@ fn dispatch_notification(
 ) -> io::Result<()> {
     let syscall = i64::from(notification.syscall);
     if syscall == libc::SYS_openat || syscall == libc::SYS_openat2 {
-        return queues.provider_files.handle_open(listener, notification);
+        return crate::provider_files::ProviderFiles::handle_open(listener, notification);
     }
     #[cfg(target_arch = "x86_64")]
     if syscall == libc::SYS_open {
-        return queues.provider_files.handle_open(listener, notification);
+        return crate::provider_files::ProviderFiles::handle_open(listener, notification);
+    }
+    if crate::provider_files::is_metadata_confinement_syscall(syscall) {
+        return queues
+            .provider_files
+            .handle_metadata_mutation(listener, notification);
     }
     if matches!(syscall, libc::SYS_kill | libc::SYS_rt_sigqueueinfo) {
         return crate::linux::process_signal::mediate_process_signal(
@@ -2452,84 +2486,156 @@ mod tests {
     }
 
     #[test]
-    fn provider_files_are_opened_on_demand_and_replaced() {
+    fn provider_files_are_materialized_confined_and_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start workload launcher");
-        let broker = NetworkBroker::start_for_test(listener).expect("start broker");
-        let path = "/run/openshell/providers/acme/client.toml".to_string();
+        let temp = tempfile::tempdir().unwrap();
+        let provider_root = temp.path().join("providers");
+        std::fs::create_dir(&provider_root).unwrap();
+        let broker =
+            NetworkBroker::start_for_test_with_provider_root(listener, provider_root.clone())
+                .expect("start broker");
+        broker.provider_files().initialize_if_present().unwrap();
+
+        let virtual_path = "/run/openshell/providers/acme/client.toml".to_string();
+        let disk_path = provider_root.join("acme/client.toml");
+        let symlink_path = temp.path().join("link-to-client.toml");
+        std::os::unix::fs::symlink(&disk_path, &symlink_path).unwrap();
+        let ordinary_path = temp.path().join("ordinary.txt");
+        std::fs::write(&ordinary_path, "ordinary").unwrap();
+
         broker
             .provider_files()
-            .replace(HashMap::from([(path.clone(), "version = 1\n".into())]))
+            .replace(HashMap::from([(
+                virtual_path.clone(),
+                "version = 1\n".into(),
+            )]))
             .unwrap();
+
         let first = launcher
             .execute({
-                let path = path.clone();
-                move || std::fs::read_to_string(path)
+                let disk_path = disk_path.clone();
+                move || std::fs::read_to_string(disk_path)
             })
             .unwrap()
             .expect("first open");
         assert_eq!(first, "version = 1\n");
+
         let mut old_descriptor = launcher
             .execute({
-                let path = path.clone();
-                move || std::fs::File::open(path)
+                let disk_path = disk_path.clone();
+                move || std::fs::File::open(disk_path)
             })
             .unwrap()
             .expect("open old version");
-        let denied_write = launcher
+
+        // DAC rejects writes, unlinks, and renames; broker rejects chmod*/setxattr*
+        // on protected inodes (including via fd and symlink) while allowing chmod
+        // on ordinary workload files.
+        let confinement = launcher
             .execute({
-                let path = path.clone();
-                move || std::fs::OpenOptions::new().write(true).open(path)
+                let disk_path = disk_path.clone();
+                let provider_root = provider_root.clone();
+                move || -> Result<(), String> {
+                    let write_err = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&disk_path)
+                        .expect_err("provider file is read only");
+                    if write_err.raw_os_error() != Some(libc::EACCES) {
+                        return Err(format!("expected EACCES on write open, got {write_err}"));
+                    }
+                    let unlink_err = std::fs::remove_file(&disk_path)
+                        .expect_err("provider file cannot be unlinked");
+                    if unlink_err.raw_os_error() != Some(libc::EACCES) {
+                        return Err(format!("expected EACCES on unlink, got {unlink_err}"));
+                    }
+
+                    let file = std::fs::File::open(&disk_path).map_err(|e| e.to_string())?;
+                    if file.metadata().map_err(|e| e.to_string())?.mode() & 0o7777 != 0o400 {
+                        return Err("provider file mode must be 0400".into());
+                    }
+                    if rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600))
+                        != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err("fchmod on provider file was not rejected with EPERM".into());
+                    }
+                    if rustix::fs::chmod(&disk_path, rustix::fs::Mode::from_bits_truncate(0o600))
+                        != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err("chmod on provider file was not rejected with EPERM".into());
+                    }
+                    if rustix::fs::chmod(&symlink_path, rustix::fs::Mode::from_bits_truncate(0o600))
+                        != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err(
+                            "chmod via symlink to provider file was not rejected with EPERM".into(),
+                        );
+                    }
+                    if rustix::fs::chmod(
+                        disk_path.parent().unwrap(),
+                        rustix::fs::Mode::from_bits_truncate(0o700),
+                    ) != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err("chmod on provider dir was not rejected with EPERM".into());
+                    }
+                    if rustix::fs::chmod(
+                        &provider_root,
+                        rustix::fs::Mode::from_bits_truncate(0o700),
+                    ) != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err("chmod on provider root was not rejected with EPERM".into());
+                    }
+                    if rustix::fs::setxattr(
+                        &disk_path,
+                        "user.openshell_test",
+                        b"x",
+                        rustix::fs::XattrFlags::empty(),
+                    ) != Err(rustix::io::Errno::PERM)
+                    {
+                        return Err("setxattr on provider file was not rejected with EPERM".into());
+                    }
+
+                    // Normal workload chmod still works through the broker.
+                    rustix::fs::chmod(&ordinary_path, rustix::fs::Mode::from_bits_truncate(0o640))
+                        .map_err(|e| format!("chmod on ordinary file failed: {e}"))?;
+                    if std::fs::metadata(&ordinary_path)
+                        .map_err(|e| e.to_string())?
+                        .mode()
+                        & 0o7777
+                        != 0o640
+                    {
+                        return Err("ordinary chmod did not update mode".into());
+                    }
+                    Ok(())
+                }
             })
-            .unwrap()
-            .expect_err("provider file is read only");
-        assert_eq!(denied_write.raw_os_error(), Some(libc::EACCES));
+            .unwrap();
+        confinement.unwrap();
+
         broker
             .provider_files()
-            .replace(HashMap::from([(path.clone(), "version = 2\n".into())]))
+            .replace(HashMap::from([(virtual_path, "version = 2\n".into())]))
             .unwrap();
         let mut old_content = String::new();
         io::Read::read_to_string(&mut old_descriptor, &mut old_content).unwrap();
         assert_eq!(old_content, "version = 1\n");
+
         let second = launcher
             .execute({
-                let path = path.clone();
-                move || std::fs::read_to_string(path)
+                let disk_path = disk_path.clone();
+                move || std::fs::read_to_string(disk_path)
             })
             .unwrap()
             .expect("second open");
         assert_eq!(second, "version = 2\n");
-        let via_openat2 = launcher
-            .execute({
-                let path = path.clone();
-                move || -> io::Result<String> {
-                    let path = std::ffi::CString::new(path).unwrap();
-                    let how = [libc::O_CLOEXEC as u64, 0, 0];
-                    let fd = unsafe {
-                        libc::syscall(
-                            libc::SYS_openat2,
-                            libc::AT_FDCWD,
-                            path.as_ptr(),
-                            how.as_ptr(),
-                            24_usize,
-                        )
-                    };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let mut file = unsafe {
-                        std::fs::File::from_raw_fd(i32::try_from(fd).expect("open fd fits"))
-                    };
-                    let mut content = String::new();
-                    io::Read::read_to_string(&mut file, &mut content)?;
-                    Ok(content)
-                }
-            })
-            .unwrap();
-        assert_eq!(via_openat2.unwrap(), "version = 2\n");
+
         broker.provider_files().replace(HashMap::new()).unwrap();
-        let detached = launcher.execute(move || std::fs::read(path)).unwrap();
+        let detached = launcher.execute(move || std::fs::read(disk_path)).unwrap();
         assert_eq!(detached.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+
+        rustix::fs::chmod(&provider_root, rustix::fs::Mode::from_bits_truncate(0o700)).unwrap();
     }
 
     /// `openat2` with the given `open_how` fields.
@@ -2633,17 +2739,10 @@ mod tests {
     }
 
     #[test]
-    fn injected_provider_descriptors_and_open_classification_keep_syscall_results() {
-        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
-
+    fn open_classification_and_thread_comm_keep_syscall_results() {
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start workload launcher");
         let broker = NetworkBroker::start_for_test(listener).expect("start broker");
-        let provider = "/run/openshell/providers/acme/client.toml";
-        broker
-            .provider_files()
-            .replace(HashMap::from([(provider.to_string(), "0123456789".into())]))
-            .unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let ordinary = scratch.path().join("ordinary");
         std::fs::write(&ordinary, "ordinary").unwrap();
@@ -2658,92 +2757,7 @@ mod tests {
                         Err(format!("{what}: {}", io::Error::last_os_error()))
                     }
                 };
-                let provider_path = std::ffi::CString::new(provider).unwrap();
-                let missing = c"/run/openshell/providers/acme/missing";
                 let read_only = libc::O_RDONLY | libc::O_CLOEXEC;
-
-                // Two injected descriptors: one file, two file offsets.
-                let mut first = std::fs::File::open(provider).map_err(|e| e.to_string())?;
-                let mut second = raw_openat2(&provider_path, read_only, 0, 0, 24)
-                    .map_err(|e| format!("openat2 provider file: {e}"))?;
-                let mut head = [0_u8; 4];
-                first.read_exact(&mut head).map_err(|e| e.to_string())?;
-                let mut whole = String::new();
-                second
-                    .read_to_string(&mut whole)
-                    .map_err(|e| e.to_string())?;
-                let mut rest = String::new();
-                first.read_to_string(&mut rest).map_err(|e| e.to_string())?;
-                check(
-                    &head == b"0123" && whole == "0123456789" && rest == "456789",
-                    "injected descriptors share a file offset",
-                )?;
-                let identity = |file: &std::fs::File| {
-                    let metadata = file.metadata().expect("injected descriptor metadata");
-                    (metadata.dev(), metadata.ino(), metadata.mode() & 0o7777)
-                };
-                check(
-                    identity(&first) == identity(&second) && identity(&first).2 == 0o600,
-                    "opens of one revision are one private file",
-                )?;
-                check(
-                    first.write_at(b"changed", 0).is_err() && first.set_len(0).is_err(),
-                    "injected descriptor is writable",
-                )?;
-
-                // Close-on-exec follows the request, for both entry points.
-                let close_on_exec = |file: &std::fs::File| {
-                    // SAFETY: F_GETFD on a live descriptor.
-                    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-                    flags & libc::FD_CLOEXEC != 0
-                };
-                let inherited = raw_openat(provider_path.as_ptr(), libc::O_RDONLY)
-                    .map_err(|e| format!("openat provider file: {e}"))?;
-                check(
-                    close_on_exec(&second) && !close_on_exec(&inherited),
-                    "close-on-exec does not follow the open flags",
-                )?;
-                let inherited = raw_openat2(&provider_path, libc::O_RDONLY, 0, 0, 24)
-                    .map_err(|e| format!("openat2 provider file: {e}"))?;
-                check(!close_on_exec(&inherited), "openat2 forced close-on-exec")?;
-
-                // Managed flags keep their errno through openat and openat2.
-                for (flags, errno) in [
-                    (libc::O_WRONLY, libc::EACCES),
-                    (libc::O_RDWR, libc::EACCES),
-                    (libc::O_RDONLY | libc::O_CREAT, libc::EACCES),
-                    (libc::O_RDONLY | libc::O_TRUNC, libc::EACCES),
-                    (libc::O_RDONLY | libc::O_APPEND, libc::EACCES),
-                    // O_TMPFILE includes the O_DIRECTORY bit, so a directory
-                    // open is refused as a creating one.
-                    (libc::O_RDONLY | libc::O_DIRECTORY, libc::EACCES),
-                    (libc::O_RDONLY | libc::O_DIRECT, libc::EINVAL),
-                    (libc::O_RDONLY | libc::O_PATH, libc::EINVAL),
-                ] {
-                    check(
-                        errno_of(raw_openat(provider_path.as_ptr(), flags)) == Some(errno),
-                        &format!("openat provider file with flags {flags:#o}"),
-                    )?;
-                    check(
-                        errno_of(raw_openat2(&provider_path, flags, 0, 0, 24)) == Some(errno),
-                        &format!("openat2 provider file with flags {flags:#o}"),
-                    )?;
-                }
-                // An openat2 request the broker cannot serve exactly.
-                for (mode, resolve, size) in [(0, 0x08, 24), (0o600, 0, 24), (0, 0, 16)] {
-                    check(
-                        errno_of(raw_openat2(&provider_path, read_only, mode, resolve, size))
-                            == Some(libc::EINVAL),
-                        "openat2 provider file with unsupported open_how",
-                    )?;
-                }
-                // A file that is not published is absent whatever the flags.
-                check(
-                    errno_of(raw_openat(missing.as_ptr(), libc::O_WRONLY)) == Some(libc::ENOENT)
-                        && errno_of(raw_openat2(missing, read_only, 0, 0x08, 24))
-                            == Some(libc::ENOENT),
-                    "unpublished provider file",
-                )?;
 
                 // Ordinary opens are the kernel's, with every open_how field.
                 let ordinary = std::ffi::CString::new(ordinary.to_str().unwrap()).unwrap();

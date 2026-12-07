@@ -420,6 +420,7 @@ fn workload_filter_rules() -> Vec<FilterRule> {
             .iter()
             .map(|mediated| mediated.number),
     );
+    syscalls.extend(crate::provider_files::metadata_confinement_syscalls());
     #[cfg(target_arch = "x86_64")]
     syscalls.push(libc::SYS_open);
     syscalls
@@ -923,6 +924,15 @@ fn build_filter(rules: &[FilterRule]) -> io::Result<Vec<libc::sock_filter>> {
             append_sendto_filter(&mut program)?;
             continue;
         }
+        if syscall == libc::SYS_openat {
+            append_open_write_only_filter(&mut program, syscall, 2)?;
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if syscall == libc::SYS_open {
+            append_open_write_only_filter(&mut program, syscall, 1)?;
+            continue;
+        }
         if matches!(syscall, libc::SYS_tgkill | libc::SYS_rt_tgsigqueueinfo) {
             append_resume_signal_filter(&mut program, syscall)?;
             continue;
@@ -1011,6 +1021,31 @@ fn append_setsockopt_filter(program: &mut Vec<libc::sock_filter>) -> io::Result<
         ]);
     }
     program.push(stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF));
+    Ok(())
+}
+
+/// Notify `open` / `openat` only for write opens (`O_WRONLY` or `O_RDWR`),
+/// which the broker still inspects for `/proc/*/comm` writes. Read-only opens
+/// (`(flags & O_ACCMODE) == O_RDONLY`) stay in the kernel.
+fn append_open_write_only_filter(
+    program: &mut Vec<libc::sock_filter>,
+    syscall: i64,
+    flags_arg: u32,
+) -> io::Result<()> {
+    let syscall = u32::try_from(syscall)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative syscall number"))?;
+    let accmode = u32::try_from(libc::O_ACCMODE)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative O_ACCMODE"))?;
+    let rdonly = u32::try_from(libc::O_RDONLY)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative O_RDONLY"))?;
+    program.extend([
+        jump(BPF_JMP_JEQ_K, syscall, 0, 5),
+        stmt(BPF_LD_W_ABS, argument_word_offset(flags_arg, 0)),
+        stmt(BPF_ALU_AND_K, accmode),
+        jump(BPF_JMP_JEQ_K, rdonly, 0, 1),
+        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF),
+    ]);
     Ok(())
 }
 
@@ -1369,15 +1404,26 @@ mod tests {
     }
 
     #[test]
-    fn workload_filter_notifies_every_open() {
+    fn workload_filter_allows_rdonly_opens_and_notifies_writes_and_metadata() {
         let program = build_filter(&workload_filter_rules()).unwrap();
         for flags in [
             libc::O_RDONLY,
             libc::O_RDONLY | libc::O_CLOEXEC,
             libc::O_RDONLY | libc::O_DIRECTORY,
-            libc::O_WRONLY,
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
         ] {
+            assert_eq!(
+                evaluate(&program, libc::SYS_openat, [0, 0x1000, arg(flags), 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "{flags:#o}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                evaluate(&program, libc::SYS_open, [0x1000, arg(flags), 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "{flags:#o}"
+            );
+        }
+        for flags in [libc::O_WRONLY, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC] {
             assert_eq!(
                 evaluate(&program, libc::SYS_openat, [0, 0x1000, arg(flags), 0, 0, 0]),
                 SECCOMP_RET_USER_NOTIF,
@@ -1394,6 +1440,13 @@ mod tests {
             evaluate(&program, libc::SYS_openat2, [0, 0x1000, 0x2000, 24, 0, 0]),
             SECCOMP_RET_USER_NOTIF
         );
+        for syscall in crate::provider_files::metadata_confinement_syscalls() {
+            assert_eq!(
+                evaluate(&program, syscall, [0; 6]),
+                SECCOMP_RET_USER_NOTIF,
+                "metadata confinement syscall {syscall}"
+            );
+        }
     }
 
     #[test]

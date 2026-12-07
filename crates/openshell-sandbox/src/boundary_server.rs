@@ -4120,6 +4120,12 @@ mod linux {
                 ca_file_paths,
             };
             let provider_file_count = provider_files.len();
+            if let Err(error) = self.network_broker.provider_files().initialize_if_present() {
+                return guest_error(
+                    BoundaryErrorKind::Process,
+                    format!("initialize provider files root: {error}"),
+                );
+            }
             if let Err(error) = self.network_broker.provider_files().replace(provider_files) {
                 return guest_error(
                     BoundaryErrorKind::Process,

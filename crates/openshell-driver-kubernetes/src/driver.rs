@@ -898,6 +898,7 @@ const KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES: &[&str] = &[
     SANDBOX_BOOTSTRAP_VOLUME_NAME,
     SANDBOX_POD_IDENTITY_VOLUME_NAME,
     SANDBOX_PROXY_CA_VOLUME_NAME,
+    SANDBOX_PROVIDER_FILES_VOLUME_NAME,
     WORKSPACE_VOLUME_NAME,
 ];
 
@@ -7714,6 +7715,9 @@ const SANDBOX_POD_IDENTITY_MOUNT_PATH: &str = "/.openshell/pod-identity";
 const SANDBOX_POD_UID_PATH: &str = "/.openshell/pod-identity/uid";
 const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
+const SANDBOX_PROVIDER_FILES_VOLUME_NAME: &str = "openshell-provider-files";
+const SANDBOX_PROVIDER_FILES_MOUNT_PATH: &str =
+    openshell_sandbox_backend::PROVIDER_FILES_RUNTIME_DIR;
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
 
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
@@ -7848,6 +7852,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
                     | SANDBOX_BOOTSTRAP_VOLUME_NAME
                     | SANDBOX_POD_IDENTITY_VOLUME_NAME
                     | SANDBOX_PROXY_CA_VOLUME_NAME
+                    | SANDBOX_PROVIDER_FILES_VOLUME_NAME
             )
         )
     });
@@ -7867,6 +7872,10 @@ fn apply_supervisor_sandbox_runtime_boundary(
         serde_json::json!({
             "name": SANDBOX_PROXY_CA_VOLUME_NAME,
             "emptyDir": {"medium": "Memory"}
+        }),
+        serde_json::json!({
+            "name": SANDBOX_PROVIDER_FILES_VOLUME_NAME,
+            "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}
         }),
     ]);
 
@@ -7942,6 +7951,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
         serde_json::json!({"name": SANDBOX_STATE_VOLUME_NAME, "mountPath": SANDBOX_STATE_MOUNT_PATH}),
         serde_json::json!({"name": SANDBOX_POD_IDENTITY_VOLUME_NAME, "mountPath": SANDBOX_POD_IDENTITY_MOUNT_PATH, "readOnly": true}),
         serde_json::json!({"name": SANDBOX_PROXY_CA_VOLUME_NAME, "mountPath": SANDBOX_PROXY_CA_MOUNT_PATH}),
+        serde_json::json!({"name": SANDBOX_PROVIDER_FILES_VOLUME_NAME, "mountPath": SANDBOX_PROVIDER_FILES_MOUNT_PATH}),
     ]);
     let env = container
         .entry("env")
@@ -12473,6 +12483,11 @@ mod tests {
         assert!(mounts.iter().any(|mount| {
             mount["name"] == SANDBOX_PROXY_CA_VOLUME_NAME
                 && mount["mountPath"] == SANDBOX_PROXY_CA_MOUNT_PATH
+                && mount["readOnly"].is_null()
+        }));
+        assert!(mounts.iter().any(|mount| {
+            mount["name"] == SANDBOX_PROVIDER_FILES_VOLUME_NAME
+                && mount["mountPath"] == SANDBOX_PROVIDER_FILES_MOUNT_PATH
                 && mount["readOnly"].is_null()
         }));
         assert!(

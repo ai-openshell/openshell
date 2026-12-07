@@ -45,37 +45,25 @@ probe exercises both sides.
 
 ## Provider files
 
-Provider files appear to the workload beneath `/run/openshell/providers`.
-Every workload `open`, `openat`, and `openat2` notifies the broker, which
-serves a provider path by injecting a read-only descriptor for a sealed
-in-memory file and continues every other open.
+Provider files are materialized beneath `/run/openshell/providers` on a
+memory-backed mount owned by the sandbox runtime (`0400` files inside `0500`
+directories). Read-only `open` and `openat` calls run natively in the kernel
+via a BPF fast path (`SECCOMP_RET_ALLOW`), while write opens continue to notify
+only for `/proc/*/comm` thread-name writes.
 
-Each published file is an immutable revision backed by one in-memory file. The
-runtime creates that file when the revision is published, not when the
-workload opens it: it writes the content, seals the file against writes,
-growing, shrinking, and further sealing, and keeps only a read-only descriptor
-for it. Each workload open reopens that descriptor through the runtime's own
-`/proc/self/fd`, so every open gets its own read-only open file description
-and file offset, positioned at the start.
+The runtime mutates `/run/openshell/providers` exclusively through pinned
+directory descriptors (`O_DIRECTORY | O_NOFOLLOW`), writing changed files to a
+short-lived temporary file, locking the mode to `0400`, and atomically swapping
+it into place with `renameat`. Files whose bytes did not change keep their
+inode. Open workload descriptors continue reading the unlinked inode across
+updates, and detached files return `ENOENT` on subsequent opens.
 
-An update prepares every new revision before it replaces the published set in
-one step, so a failed update leaves the previous set in place. A file whose
-bytes did not change keeps its revision. Opens after an update see the new
-revisions, descriptors opened earlier keep the bytes they opened, and a
-detached file is `ENOENT` for later opens.
-
-All opens of one revision refer to one file, which the workload owns: it can
-change that file's mode or reopen a descriptor for writing. Neither reaches
-the content, which the seals protect, and the runtime restores the mode if it
-denies an open. The runtime holds one descriptor per published file, at most
-64.
-
-The broker classifies each open from an exact copy of the first six bytes of
-its path. Six bytes identify a `/proc/` path and the start of a provider path;
-only those candidates have their whole path read and decided. An open whose
-first six bytes cannot be read, or match neither, continues, and unrelated
-`openat2` calls do not require a copy of their `open_how`. Every continued
-open remains subject to the kernel and Landlock.
+In unprivileged mode, kernel DAC (`0400`/`0500` with `CapDrop: ALL`) blocks
+workload writes, truncates, unlinks, renames, and execution inside
+`/run/openshell/providers`, while the broker intercepts `chmod*` and
+`setxattr*` without `SECCOMP_USER_NOTIF_FLAG_CONTINUE` and rejects any call
+whose target `(st_dev, st_ino)` matches a protected provider directory or file
+(or resolves beneath `/.openshell`).
 
 A boundary configured with `RuntimeInitiatedTlsTcp` binds no listener. It dials
 only the driver-provided supervisor addresses, which must be concrete,

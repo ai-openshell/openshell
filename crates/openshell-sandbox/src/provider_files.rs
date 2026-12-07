@@ -1,233 +1,191 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-only provider files.
+//! Disk-backed read-only provider files and unprivileged metadata confinement.
 //!
-//! Every workload file open notifies the broker, which serves a path beneath
-//! the provider prefix by injecting a read-only descriptor for a sealed
-//! in-memory file and continues every other open.
-//!
-//! Two things are kept apart. A [`Revision`] is one immutable version of one
-//! file, and a [`Snapshot`] is the complete set a publication replaces at
-//! once; neither knows how bytes reach the workload. What a revision prepares
-//! at publication is its backing, a [`SealedMemfd`], created once when the
-//! revision is published and reopened for each workload open.
+//! `openshell-sandbox` materializes provider files under `/run/openshell/providers`
+//! (mode `0400` files inside `0500` directories) using pinned directory fds and
+//! atomic `renameat` replacement. Because ordinary reads, stats, and writes
+//! stay in the kernel, only rare mode/ACL-changing syscalls (`chmod*`,
+//! `setxattr*`) and `/proc/*/comm` write opens reach the broker.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
-use rustix::fs::{Mode, OFlags, SealFlags};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, XattrFlags};
 
 use crate::linux::seccomp_notify::{Notification, NotificationListener};
 use crate::linux::task_memory;
 
 const PREFIX: &str = "/run/openshell/providers/";
 const PROC_PREFIX: &str = "/proc/";
+const PRIVATE_ROOT_PREFIX: &str = "/.openshell";
 const MAX_FILE_BYTES: usize = 65_536;
 pub const MAX_TOTAL_BYTES: usize = 262_144;
 const MAX_PATH_BYTES: usize = 4_096;
+const MAX_XATTR_NAME_BYTES: usize = 256;
+const MAX_XATTR_VALUE_BYTES: usize = 65_536;
 
-/// The mode a provider file reports. It keeps the file's metadata private
-/// to the sandbox identity; the seals and the read-only descriptor protect
-/// its content.
-const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
+/// Owner read-only mode for materialized provider files.
+const FILE_MODE: Mode = Mode::from_bits_truncate(0o400);
+/// Owner read+traverse mode for locked provider directories.
+const DIR_LOCKED_MODE: Mode = Mode::from_bits_truncate(0o500);
+/// Temporary owner read+write+traverse mode used only while mutating a directory.
+const DIR_UNLOCKED_MODE: Mode = Mode::from_bits_truncate(0o700);
 
-/// One immutable version of one provider file: its bytes, and what was
-/// prepared at publication to serve them.
-struct Revision<Backing> {
+/// Linux `SYS_fchmodat2` (identical on `x86_64` and `aarch64`).
+pub const SYS_FCHMODAT2: i64 = 452;
+/// Linux `SYS_setxattrat` (identical on `x86_64` and `aarch64`, Linux 6.13+).
+pub const SYS_SETXATTRAT: i64 = 463;
+
+/// Unprivileged confinement syscalls that can relax `0400`/`0500` mode bits
+/// or POSIX ACLs on same-UID provider files.
+pub fn metadata_confinement_syscalls() -> Vec<i64> {
+    #[allow(unused_mut)] // SYS_chmod is x86_64-only.
+    let mut syscalls = vec![
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        SYS_FCHMODAT2,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        SYS_SETXATTRAT,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    syscalls.push(libc::SYS_chmod);
+    syscalls
+}
+
+pub fn is_metadata_confinement_syscall(syscall: i64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if syscall == libc::SYS_chmod {
+        return true;
+    }
+    matches!(
+        syscall,
+        libc::SYS_fchmod
+            | libc::SYS_fchmodat
+            | SYS_FCHMODAT2
+            | libc::SYS_setxattr
+            | libc::SYS_lsetxattr
+            | libc::SYS_fsetxattr
+            | SYS_SETXATTRAT
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct InodeId {
+    dev: u64,
+    ino: u64,
+}
+
+impl InodeId {
+    fn from_stat(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+        }
+    }
+}
+
+struct FileEntry {
     content: Box<[u8]>,
-    backing: Backing,
+    inode: InodeId,
 }
 
-/// A complete generation of provider files, by path.
-type Snapshot<Backing> = HashMap<String, Arc<Revision<Backing>>>;
-
-/// Build the generation that holds exactly `desired`.
-///
-/// A path whose bytes are unchanged keeps its revision, and with it the
-/// backing every earlier open of that path used. Every other file gets a new
-/// revision from `prepare`. Nothing is published here: if `prepare` fails,
-/// the revisions already prepared are dropped and `current` is untouched.
-fn next_snapshot<Backing>(
-    current: &Snapshot<Backing>,
-    desired: HashMap<String, String>,
-    mut prepare: impl FnMut(&[u8]) -> io::Result<Backing>,
-) -> io::Result<Snapshot<Backing>> {
-    desired
-        .into_iter()
-        .map(|(path, content)| {
-            let revision = match current.get(&path) {
-                Some(revision) if *revision.content == *content.as_bytes() => Arc::clone(revision),
-                _ => Arc::new(Revision {
-                    backing: prepare(content.as_bytes())?,
-                    content: content.into_bytes().into_boxed_slice(),
-                }),
-            };
-            Ok((path, revision))
-        })
-        .collect()
+struct ProviderDir {
+    fd: OwnedFd,
+    inode: InodeId,
+    files: HashMap<String, FileEntry>,
 }
 
-/// This process's own descriptor table in procfs.
-///
-/// Opening a descriptor's entry here yields a new open file description of
-/// the same file. The directory is opened once and verified to be procfs, so
-/// a later reopen walks no path.
-struct OwnDescriptors(OwnedFd);
+struct DiskState {
+    root: PathBuf,
+    root_fd: Option<OwnedFd>,
+    root_inode: Option<InodeId>,
+    root_owned: bool,
+    providers: HashMap<String, ProviderDir>,
+    nonce: u64,
+}
 
-impl OwnDescriptors {
-    fn open() -> io::Result<Self> {
-        let directory = rustix::fs::open(
-            "/proc/self/fd",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        if rustix::fs::fstatfs(&directory)?.f_type != rustix::fs::PROC_SUPER_MAGIC {
-            return Err(io::Error::other("/proc/self/fd is not on procfs"));
+impl DiskState {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            root_fd: None,
+            root_inode: None,
+            root_owned: false,
+            providers: HashMap::new(),
+            nonce: 0,
         }
-        Ok(Self(directory))
     }
 
-    /// A new read-only open file description of the file `descriptor` refers
-    /// to, positioned at its start. Duplicating `descriptor` instead would
-    /// share one file offset between every holder.
-    fn reopen_read_only(&self, descriptor: impl AsFd) -> io::Result<OwnedFd> {
-        Ok(rustix::fs::openat(
-            &self.0,
-            rustix::path::DecInt::new(descriptor.as_fd().as_raw_fd()),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY,
-            Mode::empty(),
-        )?)
-    }
-}
-
-/// The sealed in-memory file behind one revision.
-///
-/// The content is written once and sealed against writes, resizing, and
-/// further sealing, so no descriptor of the file, however it was opened, can
-/// change it. The only descriptor kept here is itself read-only: the
-/// writable one `memfd_create` returns is closed before the revision is
-/// published.
-struct SealedMemfd {
-    anchor: OwnedFd,
-    descriptors: Arc<OwnDescriptors>,
-}
-
-impl SealedMemfd {
-    fn create(content: &[u8], descriptors: &Arc<OwnDescriptors>) -> io::Result<Self> {
-        let writable = rustix::fs::memfd_create(
-            "openshell-provider",
-            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
-        )?;
-        rustix::fs::fchmod(&writable, FILE_MODE)?;
-        let mut writable = File::from(writable);
-        writable.write_all(content)?;
-        rustix::fs::fcntl_add_seals(
-            &writable,
-            SealFlags::SEAL | SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK,
-        )?;
-        let anchor = descriptors.reopen_read_only(&writable)?;
-        Ok(Self {
-            anchor,
-            descriptors: Arc::clone(descriptors),
-        })
-    }
-
-    /// A descriptor for one workload open: its own read-only open file
-    /// description, positioned at the start of the file.
-    fn open(&self) -> io::Result<OwnedFd> {
-        match self.descriptors.reopen_read_only(&self.anchor) {
-            // Every open of a revision shares one file, which the workload
-            // owns as well and may have made unreadable through a descriptor
-            // it holds. Its mode is not what protects the content, so
-            // restore it rather than fail opens until the next revision.
-            Err(error) if error.raw_os_error() == Some(libc::EACCES) => {
-                rustix::fs::fchmod(&self.anchor, FILE_MODE)?;
-                self.descriptors.reopen_read_only(&self.anchor)
+    fn collect_protected_inodes(&self) -> HashSet<InodeId> {
+        let mut inodes = HashSet::new();
+        if let Some(inode) = self.root_inode {
+            inodes.insert(inode);
+        }
+        for provider in self.providers.values() {
+            inodes.insert(provider.inode);
+            for file in provider.files.values() {
+                inodes.insert(file.inode);
             }
-            opened => opened,
         }
+        inodes
     }
 }
 
-/// The published generation of provider files.
-#[derive(Default)]
-struct VirtualFiles {
-    /// Replaced as a whole. Open handlers clone the selected revision before
-    /// dropping the lock, so an update never waits on a workload open and a
-    /// revision outlives its generation for as long as an open uses it.
-    current: RwLock<Arc<Snapshot<SealedMemfd>>>,
-    /// Opened by the first publication that needs it.
-    descriptors: OnceLock<Arc<OwnDescriptors>>,
-}
-
-impl VirtualFiles {
-    fn descriptors(&self) -> io::Result<&Arc<OwnDescriptors>> {
-        if let Some(descriptors) = self.descriptors.get() {
-            return Ok(descriptors);
-        }
-        let opened = Arc::new(OwnDescriptors::open()?);
-        Ok(self.descriptors.get_or_init(|| opened))
-    }
-
-    fn snapshot(&self) -> Arc<Snapshot<SealedMemfd>> {
-        Arc::clone(
-            &self
-                .current
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn revision(&self, path: &str) -> Option<Arc<Revision<SealedMemfd>>> {
-        self.current
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(path)
-            .cloned()
-    }
-
-    fn publish(&self, desired: HashMap<String, String>) -> io::Result<()> {
-        self.publish_with(desired, |content| {
-            SealedMemfd::create(content, self.descriptors()?)
-        })
-    }
-
-    /// Replace the generation with exactly `desired`, or leave it untouched.
-    ///
-    /// Every new revision is prepared before the publication lock is taken,
-    /// which is then held only to exchange the generation. Concurrent
-    /// publications each publish a complete generation, and the last to
-    /// take the lock is the one new opens see.
-    fn publish_with(
-        &self,
-        desired: HashMap<String, String>,
-        prepare: impl FnMut(&[u8]) -> io::Result<SealedMemfd>,
-    ) -> io::Result<()> {
-        let next = Arc::new(next_snapshot(&self.snapshot(), desired, prepare)?);
-        let replaced = std::mem::replace(
-            &mut *self
-                .current
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            next,
-        );
-        // Closes the backing of revisions no open still uses, after the lock.
-        drop(replaced);
-        Ok(())
-    }
+struct Inner {
+    state: Mutex<DiskState>,
+    protected_inodes: RwLock<HashSet<InodeId>>,
 }
 
 /// The provider files of one sandbox.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ProviderFiles {
-    files: Arc<VirtualFiles>,
+    inner: Arc<Inner>,
+}
+
+impl Default for ProviderFiles {
+    fn default() -> Self {
+        Self::at_root(PathBuf::from(
+            openshell_sandbox_backend::PROVIDER_FILES_RUNTIME_DIR,
+        ))
+    }
 }
 
 impl ProviderFiles {
+    pub(crate) fn at_root(root: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(DiskState::new(root)),
+                protected_inodes: RwLock::new(HashSet::new()),
+            }),
+        }
+    }
+
+    /// Initialize and lock the provider root directory if it already exists.
+    ///
+    /// Called at sandbox startup so `/run/openshell/providers` is locked to
+    /// `0500` and recorded in the protected inode set even before any provider
+    /// is attached.
+    pub(crate) fn initialize_if_present(&self) -> io::Result<()> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.ensure_root(&mut state, false)?;
+        self.sync_protected_inodes(&state);
+        Ok(())
+    }
+
     pub(crate) fn validate(desired: &HashMap<String, String>) -> io::Result<()> {
         if desired.len() > 64 || desired.values().map(String::len).sum::<usize>() > MAX_TOTAL_BYTES
         {
@@ -237,7 +195,7 @@ impl ProviderFiles {
             ));
         }
         for (path, content) in desired {
-            validate_path(path)?;
+            let _ = parse_provider_path(path)?;
             if content.len() > MAX_FILE_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -248,13 +206,284 @@ impl ProviderFiles {
         Ok(())
     }
 
+    /// Atomically reconcile the on-disk provider files to match `desired`.
     pub(crate) fn replace(&self, desired: HashMap<String, String>) -> io::Result<()> {
         Self::validate(&desired)?;
-        self.files.publish(desired)
+        let mut by_provider: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+        for (path, content) in desired {
+            let (provider, name) = parse_provider_path(&path)?;
+            by_provider
+                .entry(provider.to_string())
+                .or_default()
+                .insert(name.to_string(), content.into_bytes());
+        }
+
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.ensure_root(&mut state, !by_provider.is_empty())? {
+            return Ok(());
+        }
+
+        let needs_root_unlock = state.root_owned
+            && (by_provider
+                .keys()
+                .any(|provider| !state.providers.contains_key(provider))
+                || state
+                    .providers
+                    .keys()
+                    .any(|provider| !by_provider.contains_key(provider)));
+        if needs_root_unlock && let Some(root_fd) = state.root_fd.as_ref() {
+            rustix::fs::fchmod(root_fd, DIR_UNLOCKED_MODE)?;
+        }
+
+        let result = self.reconcile_locked(&mut state, by_provider);
+
+        if needs_root_unlock && let Some(root_fd) = state.root_fd.as_ref() {
+            let _ = rustix::fs::fchmod(root_fd, DIR_LOCKED_MODE);
+        }
+        self.sync_protected_inodes(&state);
+        result
     }
 
-    pub(crate) fn handle_open(
+    fn ensure_root(&self, state: &mut DiskState, create_if_missing: bool) -> io::Result<bool> {
+        if state.root_fd.is_some() {
+            return Ok(true);
+        }
+        let open_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match rustix::fs::open(&state.root, open_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) if !create_if_missing => return Ok(false),
+            Err(rustix::io::Errno::NOENT) => {
+                std::fs::create_dir_all(&state.root)?;
+                rustix::fs::open(&state.root, open_flags, Mode::empty())?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let inode = InodeId::from_stat(&rustix::fs::fstat(&fd)?);
+        let root_owned = match rustix::fs::fchmod(&fd, DIR_LOCKED_MODE) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::PERM) => false,
+            Err(error) => return Err(error.into()),
+        };
+        state.root_fd = Some(fd);
+        state.root_inode = Some(inode);
+        state.root_owned = root_owned;
+        self.insert_protected_inode(inode);
+        Ok(true)
+    }
+
+    fn reconcile_locked(
         &self,
+        state: &mut DiskState,
+        by_provider: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    ) -> io::Result<()> {
+        // Remove detached providers first so space inside the 1 MiB tmpfs is freed
+        // before writing replacements.
+        let removed_providers: Vec<String> = state
+            .providers
+            .keys()
+            .filter(|name| !by_provider.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        for provider_name in removed_providers {
+            if let Some(provider_dir) = state.providers.remove(&provider_name) {
+                let _ = rustix::fs::fchmod(&provider_dir.fd, DIR_UNLOCKED_MODE);
+                for file_name in provider_dir.files.keys() {
+                    let _ = rustix::fs::unlinkat(&provider_dir.fd, file_name, AtFlags::empty());
+                }
+                let _ = sweep_unexpected_entries(&provider_dir.fd, &HashMap::new());
+                drop(provider_dir);
+                if let Some(root_fd) = state.root_fd.as_ref() {
+                    let _ = rustix::fs::unlinkat(root_fd, &provider_name, AtFlags::REMOVEDIR);
+                }
+            }
+        }
+
+        for (provider_name, desired_files) in by_provider {
+            if !state.providers.contains_key(&provider_name) {
+                let root_fd = state
+                    .root_fd
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("provider root fd not initialized"))?;
+                match rustix::fs::mkdirat(root_fd, &provider_name, DIR_UNLOCKED_MODE) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let dir_fd = rustix::fs::openat(
+                    root_fd,
+                    &provider_name,
+                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let inode = InodeId::from_stat(&rustix::fs::fstat(&dir_fd)?);
+                self.insert_protected_inode(inode);
+                rustix::fs::fchmod(&dir_fd, DIR_LOCKED_MODE)?;
+                state.providers.insert(
+                    provider_name.clone(),
+                    ProviderDir {
+                        fd: dir_fd,
+                        inode,
+                        files: HashMap::new(),
+                    },
+                );
+            }
+
+            let nonce = &mut state.nonce;
+            let provider_dir = state
+                .providers
+                .get_mut(&provider_name)
+                .ok_or_else(|| io::Error::other("missing provider directory state"))?;
+            self.reconcile_provider_dir(provider_dir, desired_files, nonce)?;
+        }
+
+        Ok(())
+    }
+
+    fn reconcile_provider_dir(
+        &self,
+        provider_dir: &mut ProviderDir,
+        desired_files: BTreeMap<String, Vec<u8>>,
+        nonce: &mut u64,
+    ) -> io::Result<()> {
+        let removed_files: Vec<String> = provider_dir
+            .files
+            .keys()
+            .filter(|name| !desired_files.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+
+        let mut to_write: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, bytes) in desired_files {
+            let unchanged = provider_dir.files.get(&name).is_some_and(|existing| {
+                existing.content.as_ref() == bytes.as_slice()
+                    && rustix::fs::statat(&provider_dir.fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|stat| InodeId::from_stat(&stat) == existing.inode)
+            });
+            if !unchanged {
+                to_write.push((name, bytes));
+            }
+        }
+
+        if removed_files.is_empty() && to_write.is_empty() {
+            return Ok(());
+        }
+
+        rustix::fs::fchmod(&provider_dir.fd, DIR_UNLOCKED_MODE)?;
+        let update_result = (|| -> io::Result<()> {
+            for (name, bytes) in to_write {
+                *nonce = nonce.wrapping_add(1);
+                let tmp_name = format!(".tmp.{nonce}");
+                let tmp_fd = rustix::fs::openat(
+                    &provider_dir.fd,
+                    &tmp_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )?;
+                let mut file = File::from(tmp_fd);
+                let write_result = (|| -> io::Result<InodeId> {
+                    file.write_all(&bytes)?;
+                    rustix::fs::fchmod(&file, FILE_MODE)?;
+                    Ok(InodeId::from_stat(&rustix::fs::fstat(&file)?))
+                })();
+                let inode = match write_result {
+                    Ok(inode) => inode,
+                    Err(error) => {
+                        drop(file);
+                        let _ = rustix::fs::unlinkat(&provider_dir.fd, &tmp_name, AtFlags::empty());
+                        return Err(error);
+                    }
+                };
+                drop(file);
+                // Register the inode before renameat makes it visible in the directory.
+                self.insert_protected_inode(inode);
+                if let Err(error) =
+                    rustix::fs::renameat(&provider_dir.fd, &tmp_name, &provider_dir.fd, &name)
+                {
+                    let _ = rustix::fs::unlinkat(&provider_dir.fd, &tmp_name, AtFlags::empty());
+                    return Err(error.into());
+                }
+                provider_dir.files.insert(
+                    name,
+                    FileEntry {
+                        content: bytes.into_boxed_slice(),
+                        inode,
+                    },
+                );
+            }
+
+            for name in removed_files {
+                match rustix::fs::unlinkat(&provider_dir.fd, &name, AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                provider_dir.files.remove(&name);
+            }
+            Ok(())
+        })();
+
+        let relock_result = rustix::fs::fchmod(&provider_dir.fd, DIR_LOCKED_MODE);
+        update_result?;
+        relock_result?;
+
+        // Verify post-lock entries and sweep anything raced into the directory
+        // during the microsecond unlock window.
+        let unexpected = list_unexpected_entries(&provider_dir.fd, &provider_dir.files)?;
+        if !unexpected.is_empty() {
+            rustix::fs::fchmod(&provider_dir.fd, DIR_UNLOCKED_MODE)?;
+            let sweep = sweep_entries(&provider_dir.fd, &unexpected);
+            let _ = rustix::fs::fchmod(&provider_dir.fd, DIR_LOCKED_MODE);
+            sweep?;
+        }
+
+        for (name, entry) in &provider_dir.files {
+            let stat = rustix::fs::statat(&provider_dir.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if InodeId::from_stat(&stat) != entry.inode {
+                return Err(io::Error::other(
+                    "provider file inode changed concurrently during publication",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn insert_protected_inode(&self, inode: InodeId) {
+        self.inner
+            .protected_inodes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(inode);
+    }
+
+    fn sync_protected_inodes(&self, state: &DiskState) {
+        let next = state.collect_protected_inodes();
+        *self
+            .inner
+            .protected_inodes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn is_protected_inode(&self, inode: InodeId) -> bool {
+        self.inner
+            .protected_inodes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&inode)
+    }
+
+    /// Handle write `open`/`openat`/`openat2` notifications for `/proc/*/comm`.
+    ///
+    /// Read-only `open`/`openat` calls are allowed directly in BPF and never
+    /// reach this handler.
+    pub fn handle_open(
         listener: &NotificationListener,
         notification: Notification,
     ) -> io::Result<()> {
@@ -264,73 +493,377 @@ impl ProviderFiles {
         } else {
             notification.args[0]
         };
-        // Every workload open reaches the listener, and nearly all of them
-        // are ordinary paths the kernel decides. One exact copy of the
-        // path's first six bytes tells those apart from the two kinds of path
-        // served here; an ordinary open costs nothing else, and in
-        // particular no read of an `openat2` argument structure.
-        //
-        // Six bytes are enough. `/proc/` is six bytes, and every provider
-        // path starts with the first six bytes of its prefix and is longer
-        // than that, so both kinds always have six readable bytes. A copy
-        // that fails is an unreadable pointer or a shorter path that ends
-        // before an unmapped page: neither is served here, and the kernel
-        // resolves the path or reports its own EFAULT.
-        //
-        // The copy only classifies. Both served kinds read the whole path
-        // again and decide from that, and neither is ever continued: the
-        // kernel and Landlock authorize every open that is.
-        let mut start = [0_u8; PROC_PREFIX.len()];
+        let mut start = [0u8; 6];
         if task_memory::read_exact(notification.tid, path_address, &mut start).is_err() {
             return listener.respond_continue(notification.id);
         }
-        if start == PROC_PREFIX.as_bytes() {
-            if handle_thread_comm_open(listener, notification, path_address)? {
-                return Ok(());
-            }
-            return listener.respond_continue(notification.id);
+        if start == *b"/proc/" && handle_thread_comm_open(listener, notification, path_address)? {
+            return Ok(());
         }
-        if start != PREFIX.as_bytes()[..PROC_PREFIX.len()] {
-            return listener.respond_continue(notification.id);
-        }
-        // A failed or non-absolute lookup is left to the kernel. In particular,
-        // this preserves its normal EFAULT result for an invalid path pointer.
-        let Ok(path) = read_path(notification.tid, path_address) else {
-            return listener.respond_continue(notification.id);
-        };
-        if !path.starts_with(PREFIX) {
-            return listener.respond_continue(notification.id);
-        }
-        let Some(revision) = self.files.revision(&path) else {
-            return listener.respond_errno(notification.id, libc::ENOENT);
-        };
-        let flags = match open_flags(&notification) {
-            Ok(flags) => flags,
-            Err(error) => {
-                return listener.respond_errno(
-                    notification.id,
-                    error.raw_os_error().unwrap_or(libc::EINVAL),
-                );
-            }
-        };
-        if flags & libc::O_ACCMODE != libc::O_RDONLY
-            || flags
-                & (libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_TMPFILE | libc::O_APPEND)
-                != 0
-        {
-            return listener.respond_errno(notification.id, libc::EACCES);
-        }
-        if flags & (libc::O_DIRECTORY | libc::O_PATH | libc::O_DIRECT) != 0 {
-            return listener.respond_errno(notification.id, libc::EINVAL);
-        }
-        let file = revision.backing.open()?;
-        listener.add_fd_and_send(
-            notification.id,
-            file.as_raw_fd(),
-            flags & libc::O_CLOEXEC != 0,
-        )?;
-        Ok(())
+        listener.respond_continue(notification.id)
     }
+
+    /// Handle unprivileged `chmod*` and `setxattr*` notifications without
+    /// returning `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
+    pub(crate) fn handle_metadata_mutation(
+        &self,
+        listener: &NotificationListener,
+        notification: Notification,
+    ) -> io::Result<()> {
+        let syscall = i64::from(notification.syscall);
+        if syscall == SYS_SETXATTRAT {
+            return listener.respond_errno(notification.id, libc::ENOSYS);
+        }
+
+        let outcome = match syscall {
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chmod => self.emulate_chmod(
+                listener,
+                notification,
+                TargetSpec::Path {
+                    dirfd: libc::AT_FDCWD,
+                    path_address: notification.args[0],
+                    nofollow: false,
+                    empty_path: false,
+                },
+                notification.args[1],
+            ),
+            libc::SYS_fchmod => self.emulate_chmod(
+                listener,
+                notification,
+                TargetSpec::Fd(crate::linux::seccomp_notify::scalar_int(
+                    notification.args[0],
+                )),
+                notification.args[1],
+            ),
+            libc::SYS_fchmodat => self.emulate_chmod(
+                listener,
+                notification,
+                TargetSpec::Path {
+                    dirfd: crate::linux::seccomp_notify::scalar_int(notification.args[0]),
+                    path_address: notification.args[1],
+                    nofollow: false,
+                    empty_path: false,
+                },
+                notification.args[2],
+            ),
+            SYS_FCHMODAT2 => {
+                let flags = crate::linux::seccomp_notify::scalar_int(notification.args[3]);
+                let allowed = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+                if flags & !allowed != 0 {
+                    return listener.respond_errno(notification.id, libc::EINVAL);
+                }
+                self.emulate_chmod(
+                    listener,
+                    notification,
+                    TargetSpec::Path {
+                        dirfd: crate::linux::seccomp_notify::scalar_int(notification.args[0]),
+                        path_address: notification.args[1],
+                        nofollow: flags & libc::AT_SYMLINK_NOFOLLOW != 0,
+                        empty_path: flags & libc::AT_EMPTY_PATH != 0,
+                    },
+                    notification.args[2],
+                )
+            }
+            libc::SYS_setxattr | libc::SYS_lsetxattr => self.emulate_setxattr(
+                listener,
+                notification,
+                TargetSpec::Path {
+                    dirfd: libc::AT_FDCWD,
+                    path_address: notification.args[0],
+                    nofollow: syscall == libc::SYS_lsetxattr,
+                    empty_path: false,
+                },
+                notification.args[1],
+                notification.args[2],
+                notification.args[3],
+                notification.args[4],
+            ),
+            libc::SYS_fsetxattr => self.emulate_setxattr(
+                listener,
+                notification,
+                TargetSpec::Fd(crate::linux::seccomp_notify::scalar_int(
+                    notification.args[0],
+                )),
+                notification.args[1],
+                notification.args[2],
+                notification.args[3],
+                notification.args[4],
+            ),
+            _ => return listener.respond_errno(notification.id, libc::ENOSYS),
+        };
+
+        match outcome {
+            Ok(BrokerOutcome::Success) => listener.respond_value(notification.id, 0),
+            Ok(BrokerOutcome::Errno(errno)) => listener.respond_errno(notification.id, errno),
+            Ok(BrokerOutcome::Stale) => Ok(()),
+            Err(error) => {
+                let errno = error.raw_os_error().unwrap_or(libc::EIO);
+                listener.respond_errno(notification.id, errno)
+            }
+        }
+    }
+
+    fn resolve_target(
+        &self,
+        tid: u32,
+        spec: TargetSpec,
+    ) -> Result<(OwnedFd, rustix::fs::Stat), i32> {
+        let target_fd = match spec {
+            TargetSpec::Fd(fd) => open_task_fd(tid, fd)?,
+            TargetSpec::Path {
+                dirfd,
+                path_address,
+                nofollow,
+                empty_path,
+            } => {
+                let path = read_c_bytes(tid, path_address, MAX_PATH_BYTES)?;
+                if path.is_empty() {
+                    if empty_path {
+                        open_task_fd(tid, dirfd)?
+                    } else {
+                        return Err(libc::ENOENT);
+                    }
+                } else {
+                    let mut flags = OFlags::PATH | OFlags::CLOEXEC;
+                    if nofollow {
+                        flags |= OFlags::NOFOLLOW;
+                    }
+                    let os_path = OsStr::from_bytes(&path);
+                    if path[0] == b'/' {
+                        rustix::fs::open(os_path, flags, Mode::empty())
+                            .map_err(rustix::io::Errno::raw_os_error)?
+                    } else {
+                        let base = open_task_base_dir(tid, dirfd)?;
+                        rustix::fs::openat(&base, os_path, flags, Mode::empty())
+                            .map_err(rustix::io::Errno::raw_os_error)?
+                    }
+                }
+            }
+        };
+
+        let stat = rustix::fs::fstat(&target_fd).map_err(rustix::io::Errno::raw_os_error)?;
+        if self.is_protected_inode(InodeId::from_stat(&stat)) {
+            return Err(libc::EPERM);
+        }
+        if is_under_private_root(&target_fd) {
+            return Err(libc::EACCES);
+        }
+        Ok((target_fd, stat))
+    }
+
+    fn emulate_chmod(
+        &self,
+        listener: &NotificationListener,
+        notification: Notification,
+        spec: TargetSpec,
+        mode_arg: u64,
+    ) -> io::Result<BrokerOutcome> {
+        let nofollow = matches!(spec, TargetSpec::Path { nofollow: true, .. });
+        let (target_fd, stat) = match self.resolve_target(notification.tid, spec) {
+            Ok(resolved) => resolved,
+            Err(errno) => return Ok(BrokerOutcome::Errno(errno)),
+        };
+        if nofollow && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Ok(BrokerOutcome::Errno(libc::EOPNOTSUPP));
+        }
+        if !validate_notification_alive(listener, notification.id)? {
+            return Ok(BrokerOutcome::Stale);
+        }
+        let proc_path = format!("/proc/self/fd/{}", target_fd.as_raw_fd());
+        let mode_bits = u32::try_from(mode_arg & 0o7777).unwrap_or(0);
+        let mode = Mode::from_bits_truncate(mode_bits);
+        match rustix::fs::chmod(proc_path, mode) {
+            Ok(()) => Ok(BrokerOutcome::Success),
+            Err(errno) => Ok(BrokerOutcome::Errno(errno.raw_os_error())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emulate_setxattr(
+        &self,
+        listener: &NotificationListener,
+        notification: Notification,
+        spec: TargetSpec,
+        name_address: u64,
+        value_address: u64,
+        size_arg: u64,
+        flags_arg: u64,
+    ) -> io::Result<BrokerOutcome> {
+        let nofollow = matches!(spec, TargetSpec::Path { nofollow: true, .. });
+        let (target_fd, stat) = match self.resolve_target(notification.tid, spec) {
+            Ok(resolved) => resolved,
+            Err(errno) => return Ok(BrokerOutcome::Errno(errno)),
+        };
+        let name_bytes = match read_c_bytes(notification.tid, name_address, MAX_XATTR_NAME_BYTES) {
+            Ok(bytes) => bytes,
+            Err(errno) => return Ok(BrokerOutcome::Errno(errno)),
+        };
+        if name_bytes.is_empty() {
+            return Ok(BrokerOutcome::Errno(libc::ERANGE));
+        }
+        let size = usize::try_from(size_arg).unwrap_or(usize::MAX);
+        if size > MAX_XATTR_VALUE_BYTES {
+            return Ok(BrokerOutcome::Errno(libc::E2BIG));
+        }
+        let mut value = vec![0u8; size];
+        if size > 0 && task_memory::read_exact(notification.tid, value_address, &mut value).is_err()
+        {
+            return Ok(BrokerOutcome::Errno(libc::EFAULT));
+        }
+        let raw_flags = crate::linux::seccomp_notify::scalar_int(flags_arg);
+        let xattr_flags = match raw_flags {
+            0 => XattrFlags::empty(),
+            x if x == libc::XATTR_CREATE => XattrFlags::CREATE,
+            x if x == libc::XATTR_REPLACE => XattrFlags::REPLACE,
+            _ => return Ok(BrokerOutcome::Errno(libc::EINVAL)),
+        };
+        if nofollow && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            // An unprivileged process with CapDrop: ALL cannot set xattrs on a symlink.
+            return Ok(BrokerOutcome::Errno(libc::EPERM));
+        }
+        if !validate_notification_alive(listener, notification.id)? {
+            return Ok(BrokerOutcome::Stale);
+        }
+        let proc_path = format!("/proc/self/fd/{}", target_fd.as_raw_fd());
+        match rustix::fs::setxattr(
+            proc_path,
+            OsStr::from_bytes(&name_bytes),
+            &value,
+            xattr_flags,
+        ) {
+            Ok(()) => Ok(BrokerOutcome::Success),
+            Err(errno) => Ok(BrokerOutcome::Errno(errno.raw_os_error())),
+        }
+    }
+}
+
+enum TargetSpec {
+    Fd(i32),
+    Path {
+        dirfd: i32,
+        path_address: u64,
+        nofollow: bool,
+        empty_path: bool,
+    },
+}
+
+enum BrokerOutcome {
+    Success,
+    Errno(i32),
+    Stale,
+}
+
+fn validate_notification_alive(listener: &NotificationListener, id: u64) -> io::Result<bool> {
+    match listener.validate_id(id) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_task_fd(tid: u32, fd: i32) -> Result<OwnedFd, i32> {
+    if fd < 0 {
+        return Err(libc::EBADF);
+    }
+    rustix::fs::open(
+        format!("/proc/{tid}/fd/{fd}"),
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::NOENT {
+            libc::EBADF
+        } else {
+            errno.raw_os_error()
+        }
+    })
+}
+
+fn open_task_base_dir(tid: u32, dirfd: i32) -> Result<OwnedFd, i32> {
+    if dirfd == libc::AT_FDCWD {
+        return rustix::fs::open(
+            format!("/proc/{tid}/cwd"),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(rustix::io::Errno::raw_os_error);
+    }
+    if dirfd < 0 {
+        return Err(libc::EBADF);
+    }
+    rustix::fs::open(
+        format!("/proc/{tid}/fd/{dirfd}"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::NOENT {
+            libc::EBADF
+        } else {
+            errno.raw_os_error()
+        }
+    })
+}
+
+fn is_under_private_root(fd: &OwnedFd) -> bool {
+    let Ok(target) = rustix::fs::readlink(format!("/proc/self/fd/{}", fd.as_raw_fd()), Vec::new())
+    else {
+        return false;
+    };
+    let bytes = target.as_bytes();
+    let prefix = PRIVATE_ROOT_PREFIX.as_bytes();
+    bytes == prefix || (bytes.starts_with(prefix) && bytes.get(prefix.len()) == Some(&b'/'))
+}
+
+fn list_unexpected_entries(
+    dir_fd: &OwnedFd,
+    expected: &HashMap<String, FileEntry>,
+) -> io::Result<Vec<(String, bool)>> {
+    let dup = rustix::fs::openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let dir = Dir::new(dup)?;
+    let mut unexpected = Vec::new();
+    for entry in dir {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy();
+        if name == "." || name == ".." {
+            continue;
+        }
+        if !expected.contains_key(name.as_ref()) {
+            let is_dir = rustix::fs::statat(dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR);
+            unexpected.push((name.into_owned(), is_dir));
+        }
+    }
+    Ok(unexpected)
+}
+
+fn sweep_unexpected_entries(
+    dir_fd: &OwnedFd,
+    expected: &HashMap<String, FileEntry>,
+) -> io::Result<()> {
+    let unexpected = list_unexpected_entries(dir_fd, expected)?;
+    sweep_entries(dir_fd, &unexpected)
+}
+
+fn sweep_entries(dir_fd: &OwnedFd, entries: &[(String, bool)]) -> io::Result<()> {
+    for (name, is_dir) in entries {
+        let flags = if *is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        match rustix::fs::unlinkat(dir_fd, name, flags) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn safe_component(value: &str) -> bool {
@@ -342,7 +875,7 @@ fn safe_component(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-fn validate_path(path: &str) -> io::Result<()> {
+fn parse_provider_path(path: &str) -> io::Result<(&str, &str)> {
     let suffix = path.strip_prefix(PREFIX).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -361,7 +894,7 @@ fn validate_path(path: &str) -> io::Result<()> {
             "invalid provider file path",
         ));
     }
-    Ok(())
+    Ok((provider, name))
 }
 
 /// Serve a write open of the caller's own thread name file.
@@ -453,60 +986,65 @@ fn thread_group_of(tid: u32) -> Option<u32> {
         .ok()
 }
 
-fn read_path(tid: u32, mut address: u64) -> io::Result<String> {
+fn read_c_bytes(tid: u32, mut address: u64, max_len: usize) -> Result<Vec<u8>, i32> {
     if address == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+        return Err(libc::EFAULT);
     }
-    let mut path = Vec::with_capacity(128);
-    while path.len() < MAX_PATH_BYTES {
-        // VMAs are page aligned. Never read across a page boundary before
-        // finding NUL, because the following page may be unmapped.
-        let page_remaining = 4096 - usize::try_from(address & 4095).expect("page offset fits");
-        let length = page_remaining.min(MAX_PATH_BYTES - path.len());
-        let mut chunk = vec![0; length];
-        task_memory::read_exact(tid, address, &mut chunk)?;
-        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            path.extend_from_slice(&chunk[..end]);
-            return String::from_utf8(path).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
+    let mut bytes = Vec::with_capacity(128.min(max_len));
+    while bytes.len() < max_len {
+        let page_remaining = 4_096usize - usize::try_from(address % 4_096).unwrap_or(0);
+        let length = page_remaining.min(max_len - bytes.len());
+        let mut chunk = vec![0u8; length];
+        if task_memory::read_exact(tid, address, &mut chunk).is_err() {
+            return Err(libc::EFAULT);
         }
-        path.extend_from_slice(&chunk);
-        address += length as u64;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk);
+        address = address.checked_add(length as u64).ok_or(libc::EFAULT)?;
     }
-    Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG))
+    Err(libc::ENAMETOOLONG)
+}
+
+fn read_path(tid: u32, address: u64) -> io::Result<String> {
+    let bytes = read_c_bytes(tid, address, MAX_PATH_BYTES).map_err(io::Error::from_raw_os_error)?;
+    String::from_utf8(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 fn open_flags(notification: &Notification) -> io::Result<i32> {
     let syscall = i64::from(notification.syscall);
     if syscall == libc::SYS_openat2 {
-        if notification.args[3] < 24 {
+        let size = notification.args[3];
+        if !(24..=4_096).contains(&size) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let mut how = [0_u8; 24];
-        task_memory::read_exact(notification.tid, notification.args[2], &mut how)?;
-        let flags = u64::from_ne_bytes(how[0..8].try_into().expect("eight bytes"));
-        let mode = u64::from_ne_bytes(how[8..16].try_into().expect("eight bytes"));
-        let resolve = u64::from_ne_bytes(how[16..24].try_into().expect("eight bytes"));
-        if mode != 0 || resolve != 0 {
+        let mut raw = [0u8; 24];
+        task_memory::read_exact(notification.tid, notification.args[2], &mut raw)?;
+        let flags = u64::from_ne_bytes(raw[0..8].try_into().expect("8 bytes"));
+        let resolve = u64::from_ne_bytes(raw[16..24].try_into().expect("8 bytes"));
+        if resolve != 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        i32::try_from(flags).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+        return i32::try_from(flags).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
     } else if syscall == libc::SYS_openat {
-        i32::try_from(notification.args[2]).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
-    } else {
-        i32::try_from(notification.args[1]).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+        return Ok(crate::linux::seccomp_notify::scalar_int(
+            notification.args[2],
+        ));
     }
+    Ok(crate::linux::seccomp_notify::scalar_int(
+        notification.args[1],
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILE_BYTES, ProviderFiles, SealedMemfd, VirtualFiles, comm_target};
-    use std::collections::HashMap;
-    use std::fs::File;
-    use std::io::{self, Read as _, Seek as _, SeekFrom};
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+
+    use super::*;
 
     const CONFIG: &str = "/run/openshell/providers/acme/client.toml";
     const KEY: &str = "/run/openshell/providers/acme/key.pem";
@@ -519,46 +1057,27 @@ mod tests {
             .collect()
     }
 
-    fn virtual_files(provider_files: &ProviderFiles) -> &VirtualFiles {
-        &provider_files.files
-    }
-
-    /// What the broker injects for a workload open of `path`, or `None`
-    /// where it answers `ENOENT`.
-    fn open(provider_files: &ProviderFiles, path: &str) -> Option<File> {
-        let revision = virtual_files(provider_files).revision(path)?;
-        Some(File::from(revision.backing.open().expect("open revision")))
-    }
-
-    fn read(provider_files: &ProviderFiles, path: &str) -> Option<String> {
-        let mut content = String::new();
-        open(provider_files, path)?
-            .read_to_string(&mut content)
-            .unwrap();
-        Some(content)
-    }
-
-    /// The identity of the file a descriptor refers to.
-    fn file_identity(file: &File) -> (u64, u64) {
-        let metadata = file.metadata().unwrap();
-        (metadata.dev(), metadata.ino())
+    fn disk_path(root: &Path, virtual_path: &str) -> PathBuf {
+        let suffix = virtual_path.strip_prefix(PREFIX).unwrap();
+        root.join(suffix)
     }
 
     #[test]
-    fn comm_target_accepts_only_the_callers_own_thread_names() {
-        let (caller_tid, group) = (4242, 4200);
+    fn comm_target_matches_only_own_thread_group() {
+        let caller_tid = 200;
+        let group = 100;
         for (path, expected) in [
             ("/proc/thread-self/comm", Some(caller_tid)),
             ("/proc/self/comm", Some(group)),
-            ("/proc/4200/comm", Some(group)),
-            ("/proc/self/task/4243/comm", Some(4243)),
-            ("/proc/4200/task/4243/comm", Some(4243)),
-            // Another process's thread, or not a comm file.
-            ("/proc/1/task/1/comm", None),
-            ("/proc/9999/comm", None),
-            ("/proc/self/task/4243/environ", None),
-            ("/proc/self/task/4243/comm/extra", None),
+            ("/proc/100/comm", Some(group)),
+            ("/proc/self/task/200/comm", Some(200)),
+            ("/proc/self/task/201/comm", Some(201)),
+            ("/proc/100/task/200/comm", Some(200)),
+            ("/proc/999/comm", None),
+            ("/proc/999/task/200/comm", None),
             ("/proc/self/mem", None),
+            ("/proc/self/task/200/mem", None),
+            ("/proc/self/task/not-a-tid/comm", None),
         ] {
             assert_eq!(comm_target(path, caller_tid, group), expected, "{path}");
         }
@@ -566,13 +1085,14 @@ mod tests {
 
     #[test]
     fn paths_cannot_escape_the_managed_tree() {
-        let valid = "/run/openshell/providers/acme/client.toml";
+        let valid = CONFIG;
         assert!(ProviderFiles::validate(&HashMap::from([(valid.into(), "ok".into())])).is_ok());
         for path in [
             "/etc/passwd",
             "/run/openshell/providers/acme/../passwd",
             "/run/openshell/providers/acme/sub/file",
             "/run/openshell/providers/../client.toml",
+            "/run/openshell/providers/only-one",
         ] {
             assert!(
                 ProviderFiles::validate(&HashMap::from([(path.into(), "ok".into())])).is_err(),
@@ -582,106 +1102,38 @@ mod tests {
     }
 
     #[test]
-    fn each_open_is_its_own_read_only_description_of_one_sealed_file() {
-        let provider_files = ProviderFiles::default();
-        provider_files
-            .replace(files(&[(CONFIG, "0123456789")]))
-            .unwrap();
-        let mut first = open(&provider_files, CONFIG).unwrap();
-        let mut second = open(&provider_files, CONFIG).unwrap();
+    fn disk_files_publish_preserve_unchanged_inodes_update_and_detach() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("providers");
+        std::fs::create_dir(&root).unwrap();
+        let provider_files = ProviderFiles::at_root(root.clone());
+        provider_files.initialize_if_present().unwrap();
 
-        // Both opens are positioned at the start, and neither moves the
-        // other: a duplicated descriptor would share one offset.
-        let mut head = [0_u8; 4];
-        first.read_exact(&mut head).unwrap();
-        assert_eq!(&head, b"0123");
-        let mut whole = String::new();
-        second.read_to_string(&mut whole).unwrap();
-        assert_eq!(whole, "0123456789");
-        let mut rest = String::new();
-        first.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "456789");
-        second.seek(SeekFrom::Start(8)).unwrap();
-        assert_eq!(first.stream_position().unwrap(), 10);
-
-        // One file serves every open of a revision.
-        assert_eq!(file_identity(&first), file_identity(&second));
-        for file in [&first, &second] {
-            assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
-            assert_eq!(
-                rustix::fs::fcntl_getfl(file).unwrap() & rustix::fs::OFlags::ACCMODE,
-                rustix::fs::OFlags::RDONLY
-            );
-            let seals = rustix::fs::fcntl_get_seals(file).unwrap();
-            assert!(seals.contains(
-                rustix::fs::SealFlags::SEAL
-                    | rustix::fs::SealFlags::WRITE
-                    | rustix::fs::SealFlags::GROW
-                    | rustix::fs::SealFlags::SHRINK
-            ));
-            assert!(file.write_at(b"changed", 0).is_err());
-            assert!(file.set_len(0).is_err());
-        }
-
-        // The workload owns the file and can reopen its descriptor for
-        // writing. The seals, not the descriptor's access mode, are what
-        // keep the content, and they cannot be lifted.
-        let link = format!("/proc/self/fd/{}", first.as_raw_fd());
-        for options in [
-            std::fs::OpenOptions::new().write(true).clone(),
-            std::fs::OpenOptions::new().read(true).write(true).clone(),
-            std::fs::OpenOptions::new().append(true).clone(),
-        ] {
-            if let Ok(writable) = options.open(&link) {
-                assert!(writable.write_at(b"changed", 0).is_err());
-                assert!(io::Write::write_all(&mut &writable, b"changed").is_err());
-                assert!(writable.set_len(0).is_err());
-                assert!(writable.set_len(1 << 20).is_err());
-            }
-        }
-        assert!(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&link)
-                .is_err()
-        );
-        assert_eq!(read(&provider_files, CONFIG).unwrap(), "0123456789");
-
-        // The descriptor the runtime keeps for the revision is read-only too.
-        let revision = virtual_files(&provider_files).revision(CONFIG).unwrap();
-        assert_eq!(
-            rustix::fs::fcntl_getfl(&revision.backing.anchor).unwrap()
-                & rustix::fs::OFlags::ACCMODE,
-            rustix::fs::OFlags::RDONLY
-        );
-    }
-
-    #[test]
-    fn a_cleared_mode_does_not_deny_later_opens() {
-        let provider_files = ProviderFiles::default();
-        provider_files.replace(files(&[(KEY, "key-1")])).unwrap();
-        let held = open(&provider_files, KEY).unwrap();
-        // The workload owns the shared file and can change its mode.
-        held.set_permissions(std::fs::Permissions::from_mode(0o000))
-            .unwrap();
-        assert_eq!(read(&provider_files, KEY).unwrap(), "key-1");
-        // An identical update keeps the revision; it must stay readable.
-        provider_files.replace(files(&[(KEY, "key-1")])).unwrap();
-        assert_eq!(read(&provider_files, KEY).unwrap(), "key-1");
-    }
-
-    #[test]
-    fn updates_and_detach_change_later_opens_and_keep_open_descriptors() {
-        let provider_files = ProviderFiles::default();
-        assert!(open(&provider_files, CONFIG).is_none());
         provider_files
             .replace(files(&[(CONFIG, "version = 1\n"), (KEY, "key-1")]))
             .unwrap();
-        let old_config = open(&provider_files, CONFIG).unwrap();
-        let old_key = open(&provider_files, KEY).unwrap();
 
-        // Change one file, keep one, attach one.
+        let config_path = disk_path(&root, CONFIG);
+        let key_path = disk_path(&root, KEY);
+        let token_path = disk_path(&root, TOKEN);
+
+        // Mode is 0400 on files and 0500 on directories.
+        let config_meta = std::fs::metadata(&config_path).unwrap();
+        assert_eq!(config_meta.mode() & 0o7777, 0o400);
+        assert_eq!(
+            std::fs::metadata(config_path.parent().unwrap())
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o500
+        );
+        assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o7777, 0o500);
+
+        // Hold an open fd across an update; it keeps reading the old unlinked inode.
+        let mut held = File::open(&config_path).unwrap();
+        let old_config_ino = config_meta.ino();
+        let old_key_ino = std::fs::metadata(&key_path).unwrap().ino();
+
         provider_files
             .replace(files(&[
                 (CONFIG, "version = 2\n"),
@@ -689,196 +1141,59 @@ mod tests {
                 (TOKEN, "token"),
             ]))
             .unwrap();
-        let new_config = open(&provider_files, CONFIG).unwrap();
-        assert_ne!(file_identity(&new_config), file_identity(&old_config));
-        assert_eq!(read(&provider_files, CONFIG).unwrap(), "version = 2\n");
-        assert_eq!(read(&provider_files, TOKEN).unwrap(), "token");
-        // An unchanged file keeps its revision: the same file as before.
-        assert_eq!(
-            file_identity(&open(&provider_files, KEY).unwrap()),
-            file_identity(&old_key)
-        );
 
-        // An identical update changes nothing an open can observe.
-        provider_files
-            .replace(files(&[
-                (CONFIG, "version = 2\n"),
-                (KEY, "key-1"),
-                (TOKEN, "token"),
-            ]))
-            .unwrap();
-        assert_eq!(
-            file_identity(&open(&provider_files, CONFIG).unwrap()),
-            file_identity(&new_config)
-        );
-        assert_eq!(
-            file_identity(&open(&provider_files, KEY).unwrap()),
-            file_identity(&old_key)
-        );
+        let mut held_content = String::new();
+        held.read_to_string(&mut held_content).unwrap();
+        assert_eq!(held_content, "version = 1\n");
 
-        // Detach one provider, then everything.
-        provider_files.replace(files(&[(TOKEN, "token")])).unwrap();
-        assert!(open(&provider_files, CONFIG).is_none());
-        assert!(open(&provider_files, KEY).is_none());
-        assert_eq!(read(&provider_files, TOKEN).unwrap(), "token");
-        provider_files.replace(HashMap::new()).unwrap();
-        assert!(open(&provider_files, TOKEN).is_none());
-
-        // Reattaching the same bytes is a new revision, not the detached one.
-        provider_files.replace(files(&[(KEY, "key-1")])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "version = 2\n"
+        );
         assert_ne!(
-            file_identity(&open(&provider_files, KEY).unwrap()),
-            file_identity(&old_key)
+            std::fs::metadata(&config_path).unwrap().ino(),
+            old_config_ino
+        );
+        // Unchanged file keeps its inode.
+        assert_eq!(std::fs::metadata(&key_path).unwrap().ino(), old_key_ino);
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), "token");
+
+        // Detach acme: files and empty provider dir are removed.
+        provider_files.replace(files(&[(TOKEN, "token")])).unwrap();
+        assert!(!config_path.exists());
+        assert!(!key_path.exists());
+        assert!(!config_path.parent().unwrap().exists());
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), "token");
+
+        // Detach all: root stays present and locked at 0500.
+        provider_files.replace(HashMap::new()).unwrap();
+        assert!(!token_path.exists());
+        assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o7777, 0o500);
+
+        // Unlock so tempfile::TempDir cleanup can remove the directory.
+        rustix::fs::chmod(&root, DIR_UNLOCKED_MODE).unwrap();
+    }
+
+    #[test]
+    fn failed_replace_leaves_existing_files_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("providers");
+        std::fs::create_dir(&root).unwrap();
+        let provider_files = ProviderFiles::at_root(root.clone());
+        provider_files
+            .replace(files(&[(CONFIG, "version = 1\n")]))
+            .unwrap();
+
+        let err = provider_files
+            .replace(files(&[("/run/openshell/providers/a/../b", "x")]))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_to_string(disk_path(&root, CONFIG)).unwrap(),
+            "version = 1\n"
         );
 
-        // Descriptors opened before any of this still read what they opened.
-        for (held, expected) in [
-            (old_config, "version = 1\n"),
-            (new_config, "version = 2\n"),
-            (old_key, "key-1"),
-        ] {
-            let mut content = vec![0_u8; expected.len() + 1];
-            let length = held.read_at(&mut content, 0).unwrap();
-            assert_eq!(&content[..length], expected.as_bytes());
-        }
-    }
-
-    #[test]
-    fn a_refused_publication_leaves_the_published_generation() {
-        let provider_files = ProviderFiles::default();
-        provider_files
-            .replace(files(&[(CONFIG, "version = 1\n"), (KEY, "key-1")]))
-            .unwrap();
-        let published = [CONFIG, KEY].map(|path| {
-            (
-                file_identity(&open(&provider_files, path).unwrap()),
-                read(&provider_files, path).unwrap(),
-            )
-        });
-        let unchanged = || {
-            for (path, (identity, content)) in [CONFIG, KEY].into_iter().zip(&published) {
-                assert_eq!(&read(&provider_files, path).unwrap(), content);
-                assert_eq!(
-                    &file_identity(&open(&provider_files, path).unwrap()),
-                    identity
-                );
-            }
-            assert!(open(&provider_files, TOKEN).is_none());
-        };
-
-        // Input the validation refuses, alongside otherwise valid changes.
-        let oversized = "x".repeat(MAX_FILE_BYTES + 1);
-        let mut too_many = files(&[(CONFIG, "version = 2\n")]);
-        for index in 0..64 {
-            too_many.insert(format!("/run/openshell/providers/many/{index}"), "x".into());
-        }
-        for refused in [
-            files(&[(CONFIG, "version = 2\n"), (TOKEN, &oversized)]),
-            files(&[(CONFIG, "version = 2\n"), ("/etc/passwd", "x")]),
-            files(&[
-                (CONFIG, "version = 2\n"),
-                ("/run/openshell/providers/a/../b", "x"),
-            ]),
-            too_many,
-        ] {
-            let error = provider_files.replace(refused).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            unchanged();
-        }
-
-        // A revision that cannot be prepared, after another one was.
-        let files_state = virtual_files(&provider_files);
-        let mut prepared = 0;
-        let error = files_state
-            .publish_with(
-                files(&[(CONFIG, "version = 2\n"), (KEY, "key-2"), (TOKEN, "token")]),
-                |content| {
-                    prepared += 1;
-                    if prepared == 2 {
-                        return Err(io::Error::from_raw_os_error(libc::EMFILE));
-                    }
-                    SealedMemfd::create(content, files_state.descriptors()?)
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-        assert_eq!(prepared, 2);
-        unchanged();
-
-        // Publication still works afterwards.
-        provider_files.replace(files(&[(TOKEN, "token")])).unwrap();
-        assert_eq!(read(&provider_files, TOKEN).unwrap(), "token");
-        assert!(open(&provider_files, CONFIG).is_none());
-    }
-
-    #[test]
-    fn concurrent_publications_and_opens_observe_only_complete_revisions() {
-        const PATHS: [&str; 3] = [CONFIG, KEY, TOKEN];
-        const GENERATIONS: usize = 150;
-        // Every file of a generation carries the generation's token on
-        // every line, so a partial or mixed file is recognizable.
-        fn generation(token: usize) -> HashMap<String, String> {
-            let document = format!("{token:08}\n").repeat(512);
-            files(&PATHS.map(|path| (path, document.as_str())))
-        }
-        let token_of = |content: &str| -> usize {
-            let first = content
-                .lines()
-                .next()
-                .expect("a published file is not empty");
-            assert_eq!(content.len(), 512 * 9, "partial file");
-            assert!(content.lines().all(|line| line == first), "mixed file");
-            first.parse().expect("token")
-        };
-
-        let provider_files = ProviderFiles::default();
-        provider_files.replace(generation(0)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let readers = (0..3)
-            .map(|_| {
-                let provider_files = provider_files.clone();
-                let stop = Arc::clone(&stop);
-                std::thread::spawn(move || {
-                    let mut opened = 0_usize;
-                    while !stop.load(Ordering::Acquire) {
-                        let held = PATHS.map(|path| {
-                            let mut file =
-                                open(&provider_files, path).expect("the file is always published");
-                            let mut content = String::new();
-                            file.read_to_string(&mut content).unwrap();
-                            (file, token_of(&content))
-                        });
-                        opened += held.len();
-                        // Descriptors opened earlier keep their revision
-                        // while newer generations are published.
-                        for (file, token) in held {
-                            let mut again = vec![0_u8; 512 * 9];
-                            file.read_exact_at(&mut again, 0).unwrap();
-                            assert_eq!(token_of(std::str::from_utf8(&again).unwrap()), token);
-                        }
-                    }
-                    opened
-                })
-            })
-            .collect::<Vec<_>>();
-        let publishers = [1_000, 2_000].map(|base| {
-            let provider_files = provider_files.clone();
-            std::thread::spawn(move || {
-                for step in 0..GENERATIONS {
-                    provider_files.replace(generation(base + step)).unwrap();
-                }
-            })
-        });
-        for publisher in publishers {
-            publisher.join().expect("publisher");
-        }
-        stop.store(true, Ordering::Release);
-        for reader in readers {
-            assert!(reader.join().expect("reader") > 0);
-        }
-        // What stays published is one publisher's last generation, whole.
-        let last = PATHS.map(|path| token_of(&read(&provider_files, path).unwrap()));
-        assert!(last[0] == 1_000 + GENERATIONS - 1 || last[0] == 2_000 + GENERATIONS - 1);
-        assert_eq!(last, [last[0]; 3]);
+        provider_files.replace(HashMap::new()).unwrap();
+        rustix::fs::chmod(&root, DIR_UNLOCKED_MODE).unwrap();
     }
 }
