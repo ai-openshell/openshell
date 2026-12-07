@@ -9790,7 +9790,7 @@ mod tests {
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
                     )),
-                    supported_capabilities: policy_capabilities(false),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -10105,7 +10105,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
-                    supported_capabilities: policy_capabilities(false),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -10170,7 +10170,7 @@ mod tests {
                     Request::new(GetSandboxConfigRequest {
                         name: sandbox_id.clone(),
                         workspace_scope: None,
-                        supported_capabilities: policy_capabilities(false),
+                        ..Default::default()
                     }),
                     &sandbox_id,
                 ),
@@ -10439,7 +10439,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
-                    supported_capabilities: policy_capabilities(false),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -10509,7 +10509,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
-                    supported_capabilities: policy_capabilities(false),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),

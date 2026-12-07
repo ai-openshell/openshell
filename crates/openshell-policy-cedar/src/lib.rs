@@ -1337,7 +1337,7 @@ mod tests {
                         .get(policy.id())
                         .is_some_and(|permit| {
                             permit.endpoint.1 == *port
-                                && analysis::host_patterns_overlap(&permit.endpoint.0, host)
+                                && host_patterns_overlap(&permit.endpoint.0, host)
                                 && permit.path != *path
                                 && !permit.graphql_aware
                         })

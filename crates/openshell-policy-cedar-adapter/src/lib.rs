@@ -206,9 +206,7 @@ pub fn analyze_engine_provider_transports(
                             })
                         })
                     };
-                    let conflict = if !covered(path, None) {
-                        Some(path.as_str())
-                    } else {
+                    let conflict = if covered(path, None) {
                         settings
                             .iter()
                             .find(|s| {
@@ -216,6 +214,8 @@ pub fn analyze_engine_provider_transports(
                                     && !covered(&s.path, Some(&s.host))
                             })
                             .map(|s| s.path.as_str())
+                    } else {
+                        Some(path.as_str())
                     };
                     let Some(uncovered) = conflict else {
                         return true;

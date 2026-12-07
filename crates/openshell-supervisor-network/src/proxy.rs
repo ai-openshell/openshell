@@ -3334,25 +3334,7 @@ async fn handle_mediated_connection(
         }
     };
 
-    // Fail closed AFTER SSRF/allowed_ips validation (an internal-address CONNECT
-    // has already returned the SSRF 403 above) but BEFORE connecting upstream
-    // and BEFORE `200 Connection Established`. A terminating route with no TLS
-    // termination state cannot rewrite credential placeholders; the 503 must be
-    // the first bytes on the socket rather than a post-200 in-tunnel write the
-    // client would misread as a TLS error. No "allowed CONNECT" event is emitted
-    // for this path — that log lives after the `200` below.
-    // When plaintext is permitted, wait for the client to select a transport.
-    // A missing TLS context still blocks TLS before we connect to the origin.
-    if !matches!(
-        allowed_transports,
-        Some(AllowedTransports::Plaintext | AllowedTransports::Both)
-    ) && refuse_connect_when_tls_unavailable(
-        &mut client,
-        tls_state.is_some(),
-        effective_tls_skip,
-    )
-    .await?
-    {
+    let emit_tls_unavailable = || {
         if let Some(observer) = connect_endpoint_observer.as_ref() {
             observer.observe(EndpointResult::TlsFailed);
         }
@@ -3382,6 +3364,28 @@ async fn handle_mediated_connection(
             TLS_TERMINATION_UNAVAILABLE_DETAIL,
             "connect-tls-termination-unavailable",
         );
+    };
+
+    // Fail closed AFTER SSRF/allowed_ips validation (an internal-address CONNECT
+    // has already returned the SSRF 403 above) but BEFORE connecting upstream
+    // and BEFORE `200 Connection Established`. A terminating route with no TLS
+    // termination state cannot rewrite credential placeholders; the 503 must be
+    // the first bytes on the socket rather than a post-200 in-tunnel write the
+    // client would misread as a TLS error. No "allowed CONNECT" event is emitted
+    // for this path — that log lives after the `200` below.
+    // When plaintext is permitted, wait for the client to select a transport.
+    // A missing TLS context still blocks TLS before we connect to the origin.
+    if !matches!(
+        allowed_transports,
+        Some(AllowedTransports::Plaintext | AllowedTransports::Both)
+    ) && refuse_connect_when_tls_unavailable(
+        &mut client,
+        tls_state.is_some(),
+        effective_tls_skip,
+    )
+    .await?
+    {
+        emit_tls_unavailable();
         return Ok(());
     }
 
@@ -3537,35 +3541,7 @@ async fn handle_mediated_connection(
             return Ok(());
         }
         if protocol == TunnelProtocol::Tls && tls_state.is_none() {
-            if let Some(observer) = connect_endpoint_observer.as_ref() {
-                observer.observe(EndpointResult::TlsFailed);
-            }
-            let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                .activity(ActivityId::Open)
-                .action(ActionId::Denied)
-                .disposition(DispositionId::Blocked)
-                .severity(SeverityId::High)
-                .status(StatusId::Failure)
-                .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
-                .actor_process(actor.clone())
-                .firewall_rule(policy_str, "tls")
-                .message(format!(
-                    "CONNECT refused for {host_lc}:{port}: {TLS_TERMINATION_UNAVAILABLE_DETAIL}"
-                ))
-                .status_detail(TLS_TERMINATION_UNAVAILABLE_DETAIL)
-                .build();
-            egress_emit!(event);
-            emit_activity_simple(activity_tx.as_ref(), true, "tls_termination_unavailable");
-            emit_denial(
-                &denial_tx,
-                &host_lc,
-                port,
-                &binary_str,
-                &decision,
-                TLS_TERMINATION_UNAVAILABLE_DETAIL,
-                "connect-tls-termination-unavailable",
-            );
+            emit_tls_unavailable();
             return Ok(());
         }
         client = replay_tunnel_prefix(client, prefix);

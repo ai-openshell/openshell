@@ -20,28 +20,12 @@ const CREDENTIALED: &str = "        provider_credentialed: true\n";
 const ORIGIN_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-ok";
 
-async fn proxy_connection(
-    port: u16,
-    endpoint_fields: &str,
+async fn proxy_connection_for_policy(
+    raw_policy: &str,
     tls_state: Option<Arc<ProxyTlsState>>,
     upstream_proxy: Option<UpstreamProxyConfig>,
 ) -> (TcpStream, JoinHandle<Result<()>>) {
-    let policy = policy_with_native_executable_paths(&format!(
-        r"
-network_policies:
-  api:
-    name: api
-    endpoints:
-      - host: {HOST}
-        port: {port}
-        protocol: rest
-        enforcement: enforce
-{endpoint_fields}        rules:
-          - allow: {{ method: GET, path: /status }}
-    binaries:
-      - path: /usr/bin/test-client
-",
-    ));
+    let policy = policy_with_native_executable_paths(raw_policy);
     let engine = Arc::new(
         OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
             .expect("load transport policy"),
@@ -72,25 +56,54 @@ network_policies:
         tokio::io::BufReader::new(Box::new(server)),
         Some(Ok(identity)),
         addresses,
-        None, // transparent_open
-        None, // policy_dns
+        None,
+        None,
         engine.into(),
         Arc::new(BinaryIdentityCache::new()),
         Arc::new(AtomicU32::new(0)),
         tls_state,
-        None, // policy_local_ctx
+        None,
         AgentProposals::default(),
-        Arc::new(Some("127.0.0.1".parse().unwrap())), // backend-pinned gateway
-        Arc::new(None),                               // trusted_host_gateway
+        Arc::new(Some("127.0.0.1".parse().unwrap())),
+        Arc::new(None),
         Arc::new(upstream_proxy),
-        None,                   // provider_credentials
-        resolver.map(Arc::new), // secret_resolver
-        None,                   // denial_tx
-        None,                   // activity_tx
-        None,                   // endpoint_observation_tx
-        None,                   // required_proxy_authorization
+        None,
+        resolver.map(Arc::new),
+        None,
+        None,
+        None,
+        None,
     )));
     (client, task)
+}
+
+async fn proxy_connection(
+    port: u16,
+    endpoint_fields: &str,
+    tls_state: Option<Arc<ProxyTlsState>>,
+    upstream_proxy: Option<UpstreamProxyConfig>,
+) -> (TcpStream, JoinHandle<Result<()>>) {
+    proxy_connection_for_policy(
+        &format!(
+            r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: {HOST}
+        port: {port}
+        protocol: rest
+        enforcement: enforce
+{endpoint_fields}        rules:
+          - allow: {{ method: GET, path: /status }}
+    binaries:
+      - path: /usr/bin/test-client
+"
+        ),
+        tls_state,
+        upstream_proxy,
+    )
+    .await
 }
 
 async fn read_headers(stream: &mut (impl TokioAsyncRead + Unpin)) -> Vec<u8> {
@@ -388,8 +401,13 @@ async fn mixed_transports_never_fall_back_to_an_opaque_tunnel() {
 #[tokio::test]
 async fn credentialed_sibling_intersects_to_tls_across_paths() {
     let port = 8443;
-    let policy = policy_with_native_executable_paths(&format!(
-        r"
+    let (listener, upstream) = upstream_listener().await;
+    let ca = SandboxCa::generate().unwrap();
+    let roots = trust_ca(&ca);
+    let tls_state = Arc::new(ProxyTlsState::new(CertCache::new(ca), roots));
+    let (mut client, proxy) = proxy_connection_for_policy(
+        &format!(
+            r"
 network_policies:
   auth_api:
     name: auth_api
@@ -416,53 +434,12 @@ network_policies:
           - allow: {{ method: GET, path: /status }}
     binaries:
       - path: /usr/bin/test-client
-",
-    ));
-    let engine = Arc::new(
-        OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), &policy)
-            .expect("load sibling transport policy"),
-    );
-    let identity = ContractBinaryIdentity {
-        executable: ContractExecutableIdentity {
-            path: executable_path("/usr/bin/test-client"),
-            digest: Some("00".repeat(32).parse().unwrap()),
-        },
-        ancestors: Vec::new(),
-        cmdline_paths: Vec::new(),
-        process: None,
-    };
-    let (listener, upstream) = upstream_listener().await;
-    let ca = SandboxCa::generate().unwrap();
-    let roots = trust_ca(&ca);
-    let tls_state = Arc::new(ProxyTlsState::new(CertCache::new(ca), roots));
-    let proxy_listener = TcpListener::bind(LOOPBACK).await.unwrap();
-    let mut client = connect_tcp_nodelay_best_effort(proxy_listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (server, peer) = proxy_listener.accept().await.unwrap();
-    let addresses = Some((peer, server.local_addr().unwrap()));
-    let proxy = tokio::spawn(Box::pin(handle_mediated_connection(
-        tokio::io::BufReader::new(Box::new(server)),
-        Some(Ok(identity)),
-        addresses,
-        None,
-        None,
-        engine.into(),
-        Arc::new(BinaryIdentityCache::new()),
-        Arc::new(AtomicU32::new(0)),
+"
+        ),
         Some(tls_state),
-        None,
-        AgentProposals::default(),
-        Arc::new(Some("127.0.0.1".parse().unwrap())),
-        Arc::new(None),
-        Arc::new(Some(upstream)),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )));
+        Some(upstream),
+    )
+    .await;
 
     start_connect(&mut client, port).await;
     client.write_all(&request(port, false)).await.unwrap();
