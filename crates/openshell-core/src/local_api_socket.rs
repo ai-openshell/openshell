@@ -3,7 +3,22 @@
 
 //! Generic discovery and probing for local HTTP APIs over Unix sockets.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+/// Return `relative` under `XDG_RUNTIME_DIR`, or `None` when it is unset or
+/// empty. The XDG spec treats an empty value as unset, and joining onto it
+/// would yield a path relative to the working directory.
+#[must_use]
+pub fn runtime_dir_socket(relative: &str) -> Option<PathBuf> {
+    join_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"), relative)
+}
+
+fn join_runtime_dir(runtime_dir: Option<OsString>, relative: &str) -> Option<PathBuf> {
+    runtime_dir
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join(relative))
+}
 
 /// Return the first candidate whose HTTP ping response is accepted.
 #[must_use]
@@ -78,4 +93,23 @@ fn socket_responds(path: &Path, accepts_response: &impl Fn(&[u8]) -> bool) -> bo
 fn socket_responds(path: &Path, accepts_response: &impl Fn(&[u8]) -> bool) -> bool {
     let _ = (path, accepts_response);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_dir_socket_joins_a_non_empty_dir() {
+        assert_eq!(
+            join_runtime_dir(Some("/run/user/1000".into()), "docker.sock"),
+            Some(PathBuf::from("/run/user/1000/docker.sock"))
+        );
+    }
+
+    #[test]
+    fn runtime_dir_socket_skips_an_unset_or_empty_dir() {
+        assert_eq!(join_runtime_dir(None, "docker.sock"), None);
+        assert_eq!(join_runtime_dir(Some(OsString::new()), "docker.sock"), None);
+    }
 }

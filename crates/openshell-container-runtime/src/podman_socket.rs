@@ -25,9 +25,9 @@ fn socket_candidates() -> Vec<PathBuf> {
     if let Some(path) = env_var_nonempty("OPENSHELL_PODMAN_SOCKET") {
         candidates.push(PathBuf::from(path));
     }
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        candidates.push(PathBuf::from(runtime_dir).join("podman/podman.sock"));
-    }
+    candidates.extend(openshell_core::local_api_socket::runtime_dir_socket(
+        "podman/podman.sock",
+    ));
     #[cfg(target_os = "linux")]
     candidates.push(PathBuf::from(format!(
         "/run/user/{}/podman/podman.sock",

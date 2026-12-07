@@ -902,9 +902,9 @@ pub fn detect_socket() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".docker/run/docker.sock"));
     }
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        candidates.push(PathBuf::from(runtime_dir).join("docker.sock"));
-    }
+    candidates.extend(openshell_core::local_api_socket::runtime_dir_socket(
+        "docker.sock",
+    ));
     openshell_core::local_api_socket::first_responsive_socket(&candidates, |response| {
         openshell_core::local_api_socket::http_response_is_success(response)
             && openshell_core::local_api_socket::contains_ascii(response, b"Api-Version:")
