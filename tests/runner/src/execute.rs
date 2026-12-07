@@ -21,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use tmachine::Session;
 use tmachine::config::Config;
 
-use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
+use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY, test_timeout_secs};
 use crate::disruption::Disruption;
 use crate::test_env;
 
@@ -46,6 +46,9 @@ const READY_SLACK: Duration = Duration::from_mins(1);
 const NEXTEST_TEST_FAILED: i32 = 100;
 /// nextest's exit code when `--no-tests fail` found no tests to run.
 const NEXTEST_NO_TESTS_RUN: i32 = 4;
+/// The variable that tells a test its per-test limit; testkit reads it
+/// (`openshell_testkit::TIMEOUT_ENV`).
+const TEST_TIMEOUT_ENV: &str = "OPENSHELL_TEST_TIMEOUT_SECS";
 /// How much of the end of the nextest log to print after a failure. nextest
 /// ends its output with a summary that names the failed tests.
 const LOG_TAIL_LINES: usize = 40;
@@ -411,7 +414,11 @@ async fn run_selected(
     let export = test_env::export_script(test_env::ENV_DIR);
     let mut args: Vec<&str> = vec!["--config-file", GUEST_CONFIG, "--profile", PROFILE];
     let env_args = std::iter::once("env").chain(env.iter().map(String::as_str));
+    // Each test is told its own limit, so a stuck step fails with its own
+    // error before the runner stops the test.
+    let budget = format!("{TEST_TIMEOUT_ENV}={}", test_timeout_secs(run.test_timeout));
     let mut tests: Vec<_> = env_args.clone().collect();
+    tests.push(&budget);
     tests.extend([
         "cargo-nextest",
         "nextest",

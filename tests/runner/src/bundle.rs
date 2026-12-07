@@ -41,6 +41,11 @@ const SLOW_TERMINATE_AFTER: u64 = 4;
 /// How long a terminated test has between SIGTERM and SIGKILL.
 const GRACE_PERIOD_SECS: u64 = 10;
 
+/// The seconds one test may run: `timeout_secs`, or the default.
+pub fn test_timeout_secs(timeout_secs: Option<NonZeroU64>) -> u64 {
+    timeout_secs.map_or(SLOW_PERIOD_SECS * SLOW_TERMINATE_AFTER, NonZeroU64::get)
+}
+
 /// The nextest configuration for a nextest bundle. Each test is terminated
 /// after `timeout_secs`, as in a program bundle, or after two minutes without
 /// one.
