@@ -2289,3 +2289,9 @@ The application Gateway listener derives its port from `app_listener.base_url`
 unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
 `v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
 only if cluster API discovery advertises that version alone.
+
+## Supervisor-owned sandbox logs
+
+`openshell logs` reads through the gateway from the owning supervisor; the gateway keeps no sandbox log/event history. A missing live supervisor returns `UNAVAILABLE`, and a supervisor without the log-read protocol returns `UNIMPLEMENTED`. Use matching gateway/supervisor builds rather than enabling a gateway ingestion fallback. Provisioning watches can continue reporting status while log ownership is unavailable.
+
+Inspect supervisor console output, its shorthand/OCSF files, and the history directory (default `/var/log/openshell-history/<sandbox-id>/`; the VM driver uses `logs/` in its sandbox driver-state directory). The supervisor's `--log-directory` / `OPENSHELL_SUPERVISOR_LOG_DIRECTORY` selects another absolute path for either dedicated or shared mode. Verify that the backing mount survives the replacement you are investigating; default tmpfs or pod-local storage is not a persistent archive. Use native compute-platform events for events emitted before supervisor attachment, and collect workload stdout/stderr separately. Gateway forwarding drops are counted by `openshell_log_forward_dropped_total{reason}`; supervisor read warnings also report local capture loss and reader lag. See the published Accessing Logs documentation for retention and collection limits.

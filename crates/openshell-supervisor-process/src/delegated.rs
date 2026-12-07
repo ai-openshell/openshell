@@ -96,6 +96,7 @@ pub async fn start_boundary_access(
     host_key: Option<russh::keys::PrivateKey>,
     gateway_home: Option<tokio::sync::watch::Receiver<Option<String>>>,
     app_installations: Option<openshell_core::app_listener::InstallationSource>,
+    logs: Option<crate::log_store::runtime::LogRuntime>,
 ) -> Result<BoundaryAccess> {
     let instance_id = uuid::Uuid::new_v4().to_string();
     let terminating = Arc::new(AtomicBool::new(false));
@@ -129,6 +130,7 @@ pub async fn start_boundary_access(
                 None,
                 terminating.clone(),
                 crate::supervisor_session::SessionRuntimeContext {
+                    logs,
                     instance_id: instance_id.clone(),
                     app_installations,
                     session_id_updates: supervisor_session_updates,
@@ -383,6 +385,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("access without SSH is portable");
@@ -424,6 +427,7 @@ mod tests {
             tokio::sync::mpsc::channel(1).0,
             tokio::sync::watch::channel(false).0,
             Vec::new(),
+            None,
             None,
             None,
             None,
