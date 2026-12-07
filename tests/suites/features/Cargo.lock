@@ -584,8 +584,6 @@ name = "container-engine-support"
 version = "0.0.0"
 dependencies = [
  "openshell-testkit",
- "serde",
- "serde_json",
  "tempfile",
  "tokio",
 ]
