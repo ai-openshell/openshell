@@ -3325,9 +3325,10 @@ message RemoveNetworkBinary {
 // Cedar sandbox. Unlike the remove operations, which take grants out of a YAML
 // policy, a denial overrides every grant that would allow the request: the
 // sandbox's own, a host glob, a provider's, and the gateway-wide policy's. It
-// only narrows access. The gateway keeps denials apart from the sandbox's
-// policy revisions and composes them into the policy it delivers. A YAML
-// sandbox rejects this operation.
+// only narrows access. The gateway stores denials apart from the sandbox's
+// policy text and composes them into the policy it delivers; a change writes
+// a policy revision, as other merge operations do. A YAML sandbox rejects
+// this operation.
 message DenyNetworkRequests {
   // Destination host, a literal name or address without wildcards.
   string host = 1;
