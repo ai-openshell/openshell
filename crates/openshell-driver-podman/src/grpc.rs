@@ -100,7 +100,7 @@ impl ComputeDriver for ComputeDriverService {
                     .validate_sandbox_create(&sandbox)
                     .await
                     .map_err(Status::from)?;
-                Ok(Response::new(ValidateSandboxCreateResponse {}))
+                Ok(Response::new(ValidateSandboxCreateResponse::default()))
             })
             .await
     }
