@@ -438,8 +438,8 @@ or starting a watch.
 
 `openshell.v1.ServiceDiscovery.GetServiceRouteSnapshot` and `WatchServiceRoutes` expose accepted installations
 for one explicit active workspace. They require `sandbox:read` and workspace
-user access; omitted/all-workspaces selectors and sandbox principals are rejected.
-Dedicated discovery machine grants are separate work.
+user access. Omitted selectors and sandbox principals are rejected. Dedicated
+reader grants and cross-workspace scopes are described below.
 
 Each successful response replaces the complete view. Consumers preserve the
 returned hostname as TLS SNI and HTTP authority when dialing the supervisor
@@ -468,11 +468,60 @@ failure, configuration changes during collection or timeout return `UNAVAILABLE`
 malformed records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
-Each gateway allows 32 watches, at most four per principal and 16 per workspace.
+Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
+16-watch per-workspace limits apply only to explicit single-workspace requests;
+finite and all-workspace consumers use caller/global limits independently.
 Cache reuse adds at most one refresh interval to collection freshness; consumers
 must independently honor the advertised lease expiry.
 Reconnect and relist on stream termination; revisions are opaque
 equality tokens, not resumable cursors or an ordering across gateway replicas.
+
+## Gateway application authentication
+
+Gateway service authentication defaults to disabled, independently of the app
+listener. Disabled mode preserves application routing, reserved-looking paths,
+and the pre-existing header/cookie policy. CLI `--enable-gateway-service-auth` and
+`OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH` override the TOML setting.
+
+With `[openshell.gateway].enable_gateway_service_auth = true`, gateway-mediated
+application HTTP requests and WebSocket upgrades authenticate
+through the gateway chain or verified TLS client identity before endpoint lookup,
+independently of app-listener enablement. User access requires TCP-forwarding
+role/scope policy (`sandbox:write` when enforced) and current workspace membership;
+operators retain their platform grant. Internal principals are rejected. Only
+explicit local-development unauthenticated access bypasses this gate.
+
+`/auth/services` hosts browser login on an exact control-plane origin allowed by
+`[openshell.gateway].service_auth_login_origins`. The empty default disables
+browser login without affecting bearer or mTLS application access. The application
+origin receives a single-use bootstrap code bound to a browser login nonce, then
+a distinct host-only, Secure/HttpOnly session cookie. Shared metadata contains
+only credential-driver handles and hashes; the configured credential driver
+stores the access token. Login codes expire after two minutes, sessions after
+at most ten minutes or token expiry. Every request revalidates the token and
+workspace authorization. Session deletion, credential revocation, and redemption
+CAS use the shared database. Redemption atomically replaces the pending record
+without consuming another session slot. Admission is per authenticated principal:
+1,024 sessions and 12 login attempts per rolling minute, enforced in the shared
+store. A paginated background reaper retires expired sessions, credential secrets,
+and revocations on a ten-second cadence. WebSockets close at session/credential
+expiry and check shared revocation state every five seconds with a two-second
+check timeout.
+The application path consumes standard gateway bearer headers, or authenticates
+through a separate `X-OpenShell-Authorization`, browser session, or mTLS identity
+while preserving application bearer passthrough and cookies. Gateway headers and
+reserved cookies never reach the workload, and workloads cannot set reserved
+browser auth cookies. Browser ambient credentials require origin checks for
+unsafe methods and WebSocket upgrades. Direct supervisor ingress delegates
+application authentication to its ingress provider.
+
+The optional real-Chrome login test uses an isolated profile and local test
+credentials. Run it with `OPENSHELL_BROWSER_E2E_CHROME` pointing to Chrome:
+
+```shell
+OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  mise run test:gateway-service-auth:browser
+```
 
 ## Application URL publication
 
@@ -485,3 +534,30 @@ URL responses and discovery agree with that installed name. A mode or gateway
 name change changes configuration identity, withdrawing old discovery evidence
 until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
+
+Discovery accepts an explicit workspace or the existing all-workspaces selector;
+omission fails. Consumers of a finite grant open one watch per granted workspace
+and combine the resulting views, replacing only the updated workspace's routes.
+Workspace users retain role/scope/membership authorization for every requested
+workspace; all-workspaces access requires platform administration or a dedicated
+certificate grant. Discovery certificates carry `OU=discovery`, use the configured
+TLS client CA, and receive authority only through the operator-managed fingerprint
+mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
+principals. Certificate expiry and grant removal are rechecked on active watches.
+
+`gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
+bound concurrent watches per gateway process. Size these for the number of
+consumer replicas times their workspace subscriptions. Unary and per-workspace
+admission budgets remain independent.
+
+All-workspaces collection includes future active workspaces and omits terminating
+ones, without a fixed workspace-count ceiling. Active workspace metadata is
+bounded to 4 MiB within the collection deadline. Selected-workspace collection
+does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+and ten-second deadline covering setup, collection, and final reauthorization.
+Caller/global capacity is reserved before workspace lookups. Watches retain
+caller capacity, with tenant-local permits only for single-workspace requests.
+Each refresh has the same ten-second deadline. Each workspace scan retains its existing
+1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
+partial successful views. A workspace-set change during collection requires a
+retry; this is not a cross-resource transactional snapshot.
