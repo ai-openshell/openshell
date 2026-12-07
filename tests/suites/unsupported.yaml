@@ -64,3 +64,10 @@
   issue: https://github.com/ai-openshell/openshell/issues/6306
   environments:
     - ubuntu-k3s/k3s-ha
+
+# A warm supervisor treats a registration stream cut off by a restarting
+# gateway as a refusal and exits, so the spare does not survive the restart.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6324
+  environments:
+    - ubuntu-k3s/k3s-warm-pool
