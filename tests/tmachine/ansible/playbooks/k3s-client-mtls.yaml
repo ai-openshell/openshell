@@ -19,7 +19,8 @@
   no_log: true
 
 # The client registers the gateway after this, so create every directory
-# it writes to as the test user.
+# it writes to as the test user. The name matches the gateway the
+# openshell_client role registers.
 - name: Create guest mTLS directory
   ansible.builtin.file:
     path: "/home/tmachine/{{ item }}"
@@ -30,18 +31,18 @@
     - .config
     - .config/openshell
     - .config/openshell/gateways
-    - .config/openshell/gateways/tmachine
-    - .config/openshell/gateways/tmachine/mtls
+    - .config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}
+    - .config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls
 
 - name: Restrict guest mTLS directory
   ansible.builtin.file:
-    path: /home/tmachine/.config/openshell/gateways/tmachine/mtls
+    path: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls"
     mode: "0700"
 
 - name: Write guest client TLS bundle
   ansible.builtin.copy:
     content: "{{ (k3s_client_tls.stdout | from_json).data[item] | b64decode }}"
-    dest: "/home/tmachine/.config/openshell/gateways/tmachine/mtls/{{ item }}"
+    dest: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls/{{ item }}"
     owner: tmachine
     group: tmachine
     mode: "0600"
