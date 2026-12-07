@@ -23,7 +23,7 @@ pub struct WarmPoolReport {
     pub attempted: usize,
     pub failed: usize,
     pub conflicted: bool,
-    pub suspended: bool,
+    pub paused: bool,
 }
 
 #[derive(Clone)]
@@ -197,8 +197,8 @@ fn plan(
 /// stale contribution.
 fn record_pass(reports: &[WarmPoolReport]) {
     use openshell_supervisor_control::warm_pool::metrics::{
-        LABEL_STATE, OBSERVATION_INCOMPLETE, SPARES, STATE_PENDING, STATE_READY, STATE_RETIRING,
-        SUSPENDED_POOLS,
+        LABEL_STATE, OBSERVATION_INCOMPLETE, PAUSED_POOLS, SPARES, STATE_PENDING, STATE_READY,
+        STATE_RETIRING,
     };
     let total = |count: fn(&WarmPoolReport) -> usize| {
         f64::from(
@@ -215,7 +215,7 @@ fn record_pass(reports: &[WarmPoolReport]) {
     metrics::gauge!(SPARES, LABEL_STATE => STATE_READY).set(total(|r| r.ready));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_PENDING).set(total(|r| r.pending));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_RETIRING).set(total(|r| r.retiring));
-    metrics::gauge!(SUSPENDED_POOLS).set(total(|r| usize::from(r.suspended)));
+    metrics::gauge!(PAUSED_POOLS).set(total(|r| usize::from(r.paused)));
     metrics::gauge!(OBSERVATION_INCOMPLETE).set(if reports.iter().any(|r| r.conflicted) {
         1.0
     } else {
@@ -321,7 +321,7 @@ impl KubernetesComputeDriver {
         let operator_revoked = namespace.is_none();
         if operator_revoked && snapshot.is_none() {
             return Ok(WarmPoolReport {
-                suspended: true,
+                paused: true,
                 ..Default::default()
             });
         }
@@ -444,8 +444,8 @@ impl KubernetesComputeDriver {
             state.fingerprint.clone_from(fingerprint);
         }
         state.draining |= pool.draining;
-        let suspended = operator_revoked || fingerprint.is_err();
-        if suspended {
+        let paused = operator_revoked || fingerprint.is_err();
+        if paused {
             warn!(workspace = %pool.workspace, pool = %pool.name,
                 error = ?fingerprint.as_ref().err(),
                 "warm provisioning paused; recorded cleanup continues");
@@ -475,7 +475,7 @@ impl KubernetesComputeDriver {
         effective.max_size = effective
             .max_size
             .saturating_sub(u32::try_from(reserved_entries.len()).unwrap_or(u32::MAX));
-        let prepare = if suspended || state.draining {
+        let prepare = if paused || state.draining {
             None
         } else {
             trust.as_ref().ok().map(|t| t.auth_epoch)
@@ -495,7 +495,7 @@ impl KubernetesComputeDriver {
                 .get_or_insert_with(|| fallback_namespace.to_owned());
         }
         state.entries.extend(reserved_entries);
-        report.suspended = suspended;
+        report.paused = paused;
         let finish_drain = state.draining
             && state.entries.is_empty()
             && actions.is_empty()
@@ -516,7 +516,7 @@ impl KubernetesComputeDriver {
             // The proposed inventory never committed; do not export it.
             return Ok(WarmPoolReport {
                 conflicted: true,
-                suspended,
+                paused,
                 ..Default::default()
             });
         }
