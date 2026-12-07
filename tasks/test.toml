@@ -25,6 +25,7 @@ depends = [
   "test:maintainer-approval",
   "test:cargo-lockfile-alignment",
   "test:review-readiness",
+  "test:commit-policy",
   "test:stale-closure",
   "test:labeling-agent",
 ]
@@ -389,3 +390,8 @@ hide = true
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"
 run = "bash e2e/cedar/test.sh"
+
+["test:commit-policy"]
+description = "Test commit signing and agent attribution checks"
+run = "uv run --no-project python -m unittest discover -s tasks/scripts -p check_commit_policy_test.py"
+hide = true
