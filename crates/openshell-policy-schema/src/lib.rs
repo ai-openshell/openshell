@@ -275,6 +275,9 @@ pub struct NetworkEndpoint {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tls: String,
+    /// Wire transport policy for an inspected HTTP-family endpoint (`tls` or `plaintext`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub enforcement: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -835,6 +838,7 @@ fn inspect_endpoint(value: &serde_yml::Value, path: &str) -> InspectionResult {
             "ports",
             "protocol",
             "tls",
+            "transport",
             "enforcement",
             "access",
             "rules",

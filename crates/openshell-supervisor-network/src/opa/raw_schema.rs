@@ -8,6 +8,9 @@
 //! the original objects retain their extra fields for Rego evaluation.
 
 use miette::Result;
+use openshell_core::policy_l7::{
+    network_tls_mode_from_str, network_transport_from_str, validate_endpoint_transport,
+};
 use openshell_policy_schema::{
     JsonRpcConfig, L7Allow, L7DenyRule, McpConfig, NetworkBinary, NetworkEndpoint,
     NetworkPolicyRule,
@@ -54,7 +57,13 @@ fn validate_endpoint(endpoint: &Value) -> Result<()> {
     // through the canonical config DTOs and owns their diagnostic category.
     fields.remove("mcp");
     fields.remove("json_rpc");
-    validate_known::<NetworkEndpoint>(fields, diagnostic)?;
+    let config = deserialize_known::<NetworkEndpoint>(fields, diagnostic)?;
+    let transport = network_transport_from_str(&config.transport)
+        .ok_or_else(|| miette::miette!(diagnostic))? as i32;
+    let tls = network_tls_mode_from_str(&config.tls).map_or(-1, |mode| mode as i32);
+    if validate_endpoint_transport(transport, &config.protocol, tls).is_some() {
+        return Err(miette::miette!(diagnostic));
+    }
 
     validate_renamed::<JsonRpcConfig>(
         endpoint,
@@ -168,8 +177,14 @@ fn validate_known<T: DeserializeOwned>(
     fields: Map<String, Value>,
     diagnostic: &'static str,
 ) -> Result<()> {
+    deserialize_known::<T>(fields, diagnostic).map(|_| ())
+}
+
+fn deserialize_known<T: DeserializeOwned>(
+    fields: Map<String, Value>,
+    diagnostic: &'static str,
+) -> Result<T> {
     T::deserialize(KnownFields(Value::Object(fields)))
-        .map(|_| ())
         // Serde errors include authored values and keys. Do not retain their
         // Display, Debug, or source chain at the policy loading boundary.
         .map_err(|_| miette::miette!(diagnostic))

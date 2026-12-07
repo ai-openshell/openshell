@@ -458,6 +458,10 @@ pub struct ServerState {
     pub(crate) sandbox_identity:
         Option<Arc<dyn SandboxIdentityProvider<Error = TokenGrantFailure>>>,
 
+    /// Memoized effective-policy ambiguity and transport-capability analysis
+    /// keyed by `deterministic_policy_hash`.
+    pub(crate) effective_policy_analysis: grpc::policy::EffectivePolicyAnalysisCache,
+
     /// OIDC admin role name for workspace-level authorization.
     /// Empty when OIDC is not configured — `authorize_workspace()` treats
     /// every authenticated user as Platform Admin in that case.
@@ -731,6 +735,7 @@ impl ServerState {
             provider_profile_sources:
                 provider_profile_sources::ProviderProfileSources::with_default_sources(),
             sandbox_identity,
+            effective_policy_analysis: grpc::policy::EffectivePolicyAnalysisCache::default(),
             admin_role,
         })
     }

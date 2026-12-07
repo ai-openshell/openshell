@@ -10,6 +10,8 @@ mod relay;
 pub(crate) use relay::relay_inspected_http_stream_for_test;
 #[cfg(test)]
 mod trace_tests;
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
@@ -43,6 +45,7 @@ use openshell_core::net::{
     set_tcp_nodelay_best_effort,
 };
 use openshell_core::policy::ProxyPolicy;
+use openshell_core::policy_l7::AllowedTransports;
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_core::secrets::{self, SecretResolver};
 #[cfg(any(test, feature = "test-support"))]
@@ -172,10 +175,6 @@ const TUNNEL_PROTOCOL_PEEK_BYTES: usize = crate::l7::rest::HTTP2_PRIOR_KNOWLEDGE
 const TUNNEL_PROTOCOL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(test)]
 const TUNNEL_PROTOCOL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
-#[cfg(not(test))]
-const TUNNEL_PROTOCOL_PEEK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
-#[cfg(test)]
-const TUNNEL_PROTOCOL_PEEK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 const FORWARD_ENCODED_SLASH_REJECTION_DETAIL: &str =
     "request-target contains an encoded '/' (%2F) which is not allowed on this endpoint";
 
@@ -1495,6 +1494,10 @@ async fn handle_transparent_tcp_connection(
         return Ok(());
     }
 
+    if reject_inspected_transparent_tcp(&decision, workload_addr, &activity_tx)? {
+        return Ok(());
+    }
+
     if mapping.record.is_observation() {
         emit_transparent_mapping_denial(
             workload_addr,
@@ -1665,6 +1668,24 @@ struct TransparentTcpAllowAudit<'a> {
     policy_name: &'a str,
     /// Engine that made the decision (`opa` or `cedar`).
     engine: &'a str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reject_inspected_transparent_tcp(
+    decision: &EgressDecision,
+    workload_addr: SocketAddr,
+    activity_tx: &Option<ActivitySender>,
+) -> Result<bool> {
+    if query_allowed_transports(decision)?.is_some() {
+        emit_transport_denial(
+            decision,
+            workload_addr,
+            "Inspected transport is unavailable on the raw transparent TCP adapter",
+        );
+        emit_activity(activity_tx, true, "transport_not_allowed");
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2120,31 +2141,101 @@ fn middleware_uninspectable_gate(
     Ok(crate::l7::middleware::uninspectable_traffic_gate(&chain))
 }
 
-async fn peek_tunnel_protocol<C>(client: &mut C) -> Result<Option<TunnelProtocol>>
+/// Read far enough to classify a fragmented prefix. Bytes consumed while
+/// waiting for the next fragment must be replayed into the selected relay.
+async fn peek_tunnel_protocol<C>(client: &mut C) -> Result<Option<(TunnelProtocol, Vec<u8>)>>
 where
     C: tokio::io::AsyncBufRead + Unpin,
 {
-    let deadline = tokio::time::Instant::now() + TUNNEL_PROTOCOL_PEEK_TIMEOUT;
-
-    loop {
-        let available = client.fill_buf().await.into_diagnostic()?;
-        if available.is_empty() {
-            return Ok(None);
-        }
-
-        let n = available.len().min(TUNNEL_PROTOCOL_PEEK_BYTES);
-        let peek = &available[..n];
-        let protocol = classify_tunnel_protocol(peek);
-        if protocol != TunnelProtocol::Unsupported
-            || !could_be_supported_tunnel_protocol_prefix(peek)
-            || n == TUNNEL_PROTOCOL_PEEK_BYTES
-            || tokio::time::Instant::now() >= deadline
-        {
-            return Ok(Some(protocol));
-        }
-
-        tokio::time::sleep(TUNNEL_PROTOCOL_PEEK_POLL).await;
+    let available = client.fill_buf().await.into_diagnostic()?;
+    if available.is_empty() {
+        return Ok(None);
     }
+    let peek = &available[..available.len().min(TUNNEL_PROTOCOL_PEEK_BYTES)];
+    let protocol = classify_tunnel_protocol(peek);
+    if protocol != TunnelProtocol::Unsupported || !could_be_supported_tunnel_protocol_prefix(peek) {
+        return Ok(Some((protocol, Vec::new())));
+    }
+
+    let mut prefix = peek.to_vec();
+    client.consume(prefix.len());
+    let deadline = tokio::time::Instant::now() + TUNNEL_PROTOCOL_PEEK_TIMEOUT;
+    while prefix.len() < TUNNEL_PROTOCOL_PEEK_BYTES {
+        let Ok(read) = tokio::time::timeout_at(deadline, client.fill_buf()).await else {
+            break;
+        };
+        let available = read.into_diagnostic()?;
+        if available.is_empty() {
+            break;
+        }
+        let n = available
+            .len()
+            .min(TUNNEL_PROTOCOL_PEEK_BYTES - prefix.len());
+        prefix.extend_from_slice(&available[..n]);
+        client.consume(n);
+        let protocol = classify_tunnel_protocol(&prefix);
+        if protocol != TunnelProtocol::Unsupported
+            || !could_be_supported_tunnel_protocol_prefix(&prefix)
+        {
+            return Ok(Some((protocol, prefix)));
+        }
+    }
+    Ok(Some((TunnelProtocol::Unsupported, prefix)))
+}
+
+fn replay_tunnel_prefix(client: ProxyClient, prefix: Vec<u8>) -> ProxyClient {
+    if prefix.is_empty() {
+        return client;
+    }
+    let (read, write) = tokio::io::split(client);
+    let prefixed = std::io::Cursor::new(prefix).chain(read);
+    tokio::io::BufReader::new(Box::new(tokio::io::join(prefixed, write)))
+}
+
+fn transport_rejection(
+    transports: AllowedTransports,
+    protocol: TunnelProtocol,
+) -> Option<&'static str> {
+    match (transports, protocol) {
+        (AllowedTransports::Tls, TunnelProtocol::Tls)
+        | (AllowedTransports::Plaintext, TunnelProtocol::Http1)
+        | (AllowedTransports::Both, TunnelProtocol::Tls | TunnelProtocol::Http1) => None,
+        (AllowedTransports::Both, _) => Some("Endpoint requires inspected TLS or plaintext HTTP"),
+        (AllowedTransports::Tls, _) => Some("Endpoint requires inspected TLS"),
+        (AllowedTransports::Plaintext, _) => Some("Endpoint requires inspected plaintext HTTP"),
+    }
+}
+
+fn emit_transport_denial(decision: &EgressDecision, workload: SocketAddr, detail: &str) {
+    egress_emit!(build_transport_denial_event(decision, workload, detail));
+}
+
+fn build_transport_denial_event(
+    decision: &EgressDecision,
+    workload: SocketAddr,
+    detail: &str,
+) -> openshell_ocsf::OcsfEvent {
+    let policy_name = match &decision.action {
+        NetworkAction::Allow { matched_policy } => matched_policy.as_deref().unwrap_or("-"),
+        NetworkAction::Deny { .. } => "-",
+    };
+    let destination = &decision.intent.destination;
+    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::Open)
+        .action(ActionId::Denied)
+        .disposition(DispositionId::Blocked)
+        .severity(SeverityId::Medium)
+        .status(StatusId::Failure)
+        .dst_endpoint(Endpoint::from_domain(&destination.host, destination.port))
+        .src_endpoint_addr(workload.ip(), workload.port())
+        .actor_process(decision.actor_process())
+        .firewall_rule_value(decision.provenance().rule(policy_name))
+        .message(format!(
+            "Transport denied for {}:{}",
+            destination.host, destination.port
+        ))
+        .status_detail(detail)
+        .build()
 }
 
 fn emit_connect_activity_if_l4_only(
@@ -3234,14 +3325,16 @@ async fn handle_mediated_connection(
     // allowed_ips validation below — so an internal-address CONNECT still gets
     // the SSRF 403 and telemetry in degraded state — but before the upstream
     // connect and before `200 Connection Established`.
+    let allowed_transports = query_allowed_transports(&decision)?;
     hydrate_tls_mode(&mut decision);
-    let effective_tls_skip = decision.endpoint.tls_mode == crate::l7::TlsMode::Skip;
+    let effective_tls_skip =
+        allowed_transports.is_none() && decision.endpoint.tls_mode == crate::l7::TlsMode::Skip;
     let credential_guard =
         query_endpoint_credential_guard(&network_engine, &decision, &host_lc, port)?;
     // Route materialization is safe before destination dialing and lets an
     // unambiguous MCP authority report local fail-closed outcomes that occur
     // before the HTTP request path becomes available.
-    hydrate_l7_route(&mut decision);
+    hydrate_l7_route(&mut decision, allowed_transports.is_some());
     let connect_endpoint_observer = begin_unambiguous_endpoint_observation(
         decision.endpoint.l7_route.as_ref(),
         endpoint_observation_tx.as_ref(),
@@ -3335,16 +3428,7 @@ async fn handle_mediated_connection(
         }
     };
 
-    // Fail closed AFTER SSRF/allowed_ips validation (an internal-address CONNECT
-    // has already returned the SSRF 403 above) but BEFORE connecting upstream
-    // and BEFORE `200 Connection Established`. A terminating route with no TLS
-    // termination state cannot rewrite credential placeholders; the 503 must be
-    // the first bytes on the socket rather than a post-200 in-tunnel write the
-    // client would misread as a TLS error. No "allowed CONNECT" event is emitted
-    // for this path — that log lives after the `200` below.
-    if refuse_connect_when_tls_unavailable(&mut client, tls_state.is_some(), effective_tls_skip)
-        .await?
-    {
+    let emit_tls_unavailable = || {
         if let Some(observer) = connect_endpoint_observer.as_ref() {
             observer.observe(EndpointResult::TlsFailed);
         }
@@ -3374,6 +3458,28 @@ async fn handle_mediated_connection(
             TLS_TERMINATION_UNAVAILABLE_DETAIL,
             "connect-tls-termination-unavailable",
         );
+    };
+
+    // Fail closed AFTER SSRF/allowed_ips validation (an internal-address CONNECT
+    // has already returned the SSRF 403 above) but BEFORE connecting upstream
+    // and BEFORE `200 Connection Established`. A terminating route with no TLS
+    // termination state cannot rewrite credential placeholders; the 503 must be
+    // the first bytes on the socket rather than a post-200 in-tunnel write the
+    // client would misread as a TLS error. No "allowed CONNECT" event is emitted
+    // for this path — that log lives after the `200` below.
+    // When plaintext is permitted, wait for the client to select a transport.
+    // A missing TLS context still blocks TLS before we connect to the origin.
+    if !matches!(
+        allowed_transports,
+        Some(AllowedTransports::Plaintext | AllowedTransports::Both)
+    ) && refuse_connect_when_tls_unavailable(
+        &mut client,
+        tls_state.is_some(),
+        effective_tls_skip,
+    )
+    .await?
+    {
+        emit_tls_unavailable();
         return Ok(());
     }
 
@@ -3443,6 +3549,12 @@ async fn handle_mediated_connection(
         return Ok(());
     }
 
+    let should_inspect_l7 = l7_inspection_active(l7_route);
+    if allowed_transports.is_some() && !should_inspect_l7 {
+        return Err(miette::miette!(
+            "inspected transport has no usable HTTP relay"
+        ));
+    }
     // Build request-processing context shared by CONNECT and forward HTTP.
     let mut ctx = relay::http_context(
         &decision,
@@ -3486,29 +3598,96 @@ async fn handle_mediated_connection(
         }
     }
 
+    let pre_dial_protocol = if let Some(transports) = allowed_transports {
+        // Clients send the tunnel payload only after this acknowledgement.
+        // Classify before dialing so a transport refusal cannot reach the origin.
+        respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        let mut stale_during_peek = false;
+        let peeked = tokio::select! {
+            peeked = peek_tunnel_protocol(&mut client) => peeked?,
+            () = connect_generation_guard.wait_until_stale() => {
+                stale_during_peek = true;
+                None
+            }
+        };
+        let Some((protocol, prefix)) = peeked else {
+            if stale_during_peek {
+                emit_l7_tunnel_close_after_policy_change(
+                    &host_lc,
+                    port,
+                    decision.provenance(),
+                    miette::miette!(
+                        "policy changed while CONNECT was classifying transport \
+                         [captured_generation:{} current_generation:{}]",
+                        connect_generation_guard.captured_generation(),
+                        connect_generation_guard.current_generation(),
+                    ),
+                );
+                emit_activity_simple(activity_tx.as_ref(), true, "policy_stale");
+            }
+            return Ok(());
+        };
+        if let Some(detail) = transport_rejection(transports, protocol) {
+            if let Some(observer) = connect_endpoint_observer.as_ref() {
+                observer.observe(EndpointResult::PolicyDenied);
+            }
+            emit_transport_denial(&decision, workload_addr, detail);
+            emit_activity_simple(activity_tx.as_ref(), true, "transport_not_allowed");
+            if protocol == TunnelProtocol::Http1 {
+                respond(
+                    &mut client,
+                    &build_json_error_response(403, "Forbidden", "transport_not_allowed", detail),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        if protocol == TunnelProtocol::Tls && tls_state.is_none() {
+            emit_tls_unavailable();
+            return Ok(());
+        }
+        client = replay_tunnel_prefix(client, prefix);
+        Some(protocol)
+    } else {
+        None
+    };
+
     let dial_span = egress::dial_span(&connect_span);
     let upstream_result = tokio::select! {
         result = dial_upstream(&upstream_proxy, &host_lc, &raw_host_lc, port, connector.addrs())
             .instrument(dial_span.clone()) => Some(result),
         () = connect_generation_guard.wait_until_stale() => None,
     };
-    let Some(upstream_result) = upstream_result else {
-        reject_stale_connect_policy(
-            &mut client,
-            &host_lc,
-            port,
-            activity_tx.as_ref(),
-            decision.provenance(),
-            miette::miette!(
-                "policy changed while CONNECT was dialing upstream \
-                 [captured_generation:{} current_generation:{}]",
-                connect_generation_guard.captured_generation(),
-                connect_generation_guard.current_generation(),
-            ),
-        )
-        .await?;
-        return Ok(());
+    let stale_error = if upstream_result.is_some() {
+        connect_generation_guard.ensure_current().err()
+    } else {
+        Some(miette::miette!(
+            "policy changed while CONNECT was dialing upstream \
+             [captured_generation:{} current_generation:{}]",
+            connect_generation_guard.captured_generation(),
+            connect_generation_guard.current_generation(),
+        ))
     };
+    if let Some(error) = stale_error {
+        if pre_dial_protocol.is_some() {
+            // The tunnel is established, so close it without sending an HTTP
+            // response into a possibly TLS-speaking stream.
+            emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), error);
+            emit_activity_simple(activity_tx.as_ref(), true, "policy_stale");
+        } else {
+            reject_stale_connect_policy(
+                &mut client,
+                &host_lc,
+                port,
+                activity_tx.as_ref(),
+                decision.provenance(),
+                error,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let upstream_result = upstream_result.expect("missing dial result implies stale policy");
     let mut upstream = match upstream_result {
         Ok(upstream) => upstream,
         Err(error) => {
@@ -3519,25 +3698,12 @@ async fn handle_mediated_connection(
             return Err(error).into_diagnostic();
         }
     };
-    if let Err(error) = connect_generation_guard.ensure_current() {
-        reject_stale_connect_policy(
-            &mut client,
-            &host_lc,
-            port,
-            activity_tx.as_ref(),
-            decision.provenance(),
-            error,
-        )
-        .await?;
-        return Ok(());
-    }
-
     drop(dial_span);
     drop(connect_span);
 
-    respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-
-    let should_inspect_l7 = l7_inspection_active(l7_route);
+    if pre_dial_protocol.is_none() {
+        respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    }
 
     // Log the allowed CONNECT — use CONNECT_L7 when L7 inspection follows,
     // so log consumers can distinguish L4-only decisions from tunnel lifecycle events.
@@ -3580,8 +3746,14 @@ async fn handle_mediated_connection(
     // Auto-detect the tunnel payload. L7-configured endpoints must only
     // enter relays that can enforce their configured protocol; unsupported
     // bytes fail closed below instead of falling through to raw relay.
-    let Some(tunnel_protocol) = peek_tunnel_protocol(&mut client).await? else {
-        return Ok(());
+    let tunnel_protocol = if let Some(protocol) = pre_dial_protocol {
+        protocol
+    } else {
+        let Some((protocol, prefix)) = peek_tunnel_protocol(&mut client).await? else {
+            return Ok(());
+        };
+        client = replay_tunnel_prefix(client, prefix);
+        protocol
     };
 
     if tunnel_protocol == TunnelProtocol::Tls {
@@ -4431,10 +4603,43 @@ where
 ///
 /// Returns `Some(L7EndpointConfig)` if the matched endpoint has L7 config (protocol field),
 /// `None` for L4-only endpoints.
-fn hydrate_l7_route(decision: &mut EgressDecision) {
+fn hydrate_l7_route(decision: &mut EgressDecision, http_transport: bool) {
     let host = decision.intent.destination.host.clone();
     let port = decision.intent.destination.port;
-    decision.endpoint.l7_route = query_l7_route_snapshot(decision, &host, port);
+    let mut route = query_l7_route_snapshot(decision, &host, port);
+    if http_transport && let Some(route) = route.as_mut() {
+        // Defense in depth: admission rejects sql+HTTP on shared ports, and
+        // the SQL passthrough adapter must never relay an inspected HTTP port.
+        route
+            .configs
+            .retain(|snapshot| snapshot.config.protocol != crate::l7::L7Protocol::Sql);
+    }
+    decision.endpoint.l7_route = route;
+}
+
+/// A connection picks a transport before its HTTP path is known. Intersect all
+/// inspected configs from the captured authorization so a stricter sibling
+/// tightens the connection without letting a bare L4 grant hide the policy.
+fn query_allowed_transports(decision: &EgressDecision) -> Result<Option<AllowedTransports>> {
+    let mut effective: Option<AllowedTransports> = None;
+    let port = decision.intent.destination.port;
+    for config in &decision.endpoint.policy_configs {
+        let Some(allowed) = config
+            .allowed_transports_for_port(port)
+            .map_err(|reason| miette::miette!("{reason}"))?
+        else {
+            continue;
+        };
+        effective = match effective {
+            None => Some(allowed),
+            Some(previous) => Some(
+                previous
+                    .intersect(allowed)
+                    .ok_or_else(|| miette::miette!("matched endpoints have disjoint transport"))?,
+            ),
+        };
+    }
+    Ok(effective)
 }
 
 fn hydrate_tls_mode(decision: &mut EgressDecision) {
@@ -6235,7 +6440,25 @@ async fn handle_forward_proxy_inner(
     //     connection, so a single evaluation suffices. The shared HTTP relay
     //     strips hop-by-hop `Connection` headers and drops the upstream after
     //     the response instead of asking the upstream to close it.
-    hydrate_l7_route(&mut decision);
+    let allowed_transports = query_allowed_transports(&decision)?;
+    hydrate_l7_route(&mut decision, allowed_transports.is_some());
+    if let Some(transports) = allowed_transports {
+        if let Some(detail) = transport_rejection(transports, TunnelProtocol::Http1) {
+            emit_transport_denial(&decision, workload_addr, detail);
+            emit_activity_simple(activity_tx, true, "transport_not_allowed");
+            respond(
+                client,
+                &build_json_error_response(403, "Forbidden", "transport_not_allowed", detail),
+            )
+            .await?;
+            return Ok(());
+        }
+        if !l7_inspection_active(decision.endpoint.l7_route.as_ref()) {
+            return Err(miette::miette!(
+                "inspected transport has no usable HTTP relay"
+            ));
+        }
+    }
     let canonicalize_options = crate::l7::path::CanonicalizeOptions {
         allow_encoded_slash: decision.endpoint.l7_route.as_ref().is_some_and(|route| {
             route
@@ -8129,7 +8352,7 @@ process:
         );
 
         assert_eq!(query_allowed_ips(&decision), ["192.0.2.0/24"]);
-        hydrate_l7_route(&mut decision);
+        hydrate_l7_route(&mut decision, false);
         let route = decision
             .endpoint
             .l7_route
@@ -13871,6 +14094,28 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn fragmented_tunnel_prefix_is_replayed_to_the_relay() {
+        let (mut sender, stream) = tokio::io::duplex(128);
+        let mut client: ProxyClient = tokio::io::BufReader::new(Box::new(stream));
+        sender.write_all(b"GE").await.unwrap();
+
+        let mut classification = Box::pin(peek_tunnel_protocol(&mut client));
+        assert!(futures::poll!(classification.as_mut()).is_pending());
+        sender
+            .write_all(b"T /status HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        sender.shutdown().await.unwrap();
+        let (protocol, prefix) = classification.await.unwrap().unwrap();
+        assert_eq!(protocol, TunnelProtocol::Http1);
+
+        let mut client = replay_tunnel_prefix(client, prefix);
+        let mut replayed = Vec::new();
+        client.read_to_end(&mut replayed).await.unwrap();
+        assert_eq!(replayed, b"GET /status HTTP/1.1\r\n\r\n");
+    }
+
+    #[tokio::test]
     async fn h2c_prior_knowledge_is_blocked_for_l7_tunnel() {
         use crate::l7::middleware::UninspectableTrafficGate;
 
@@ -13884,7 +14129,7 @@ network_policies:
             .await
             .unwrap();
 
-        let protocol = peek_tunnel_protocol(&mut tokio::io::BufReader::new(&mut server))
+        let (protocol, _) = peek_tunnel_protocol(&mut tokio::io::BufReader::new(&mut server))
             .await
             .expect("peek should succeed")
             .expect("client sent bytes");

@@ -3,6 +3,7 @@
 
 //! Validation for endpoint selectors whose policy-derived behavior conflicts.
 
+use openshell_core::policy_l7::{L7Protocol, endpoint_allowed_transports, inspected_l7_protocol};
 use openshell_core::proto::{
     NetworkEndpoint, NetworkEnforcementMode, NetworkTlsMode, SandboxPolicy,
 };
@@ -91,6 +92,18 @@ pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguit
             }
 
             let mut conflicts = connection_conflicts(left.endpoint, right.endpoint);
+            // Transport is fixed before the request path is known. Compatible
+            // sets intersect to the stricter transport at connection time, so
+            // only disjoint sets (TLS vs plaintext) conflict across a port.
+            for &port in &overlapping_ports {
+                if let (Some(a), Some(b)) = (
+                    endpoint_allowed_transports(left.endpoint, port),
+                    endpoint_allowed_transports(right.endpoint, port),
+                ) && a.intersect(b).is_none()
+                {
+                    push_conflict(&mut conflicts, &format!("transport on port {port}"), &a, &b);
+                }
+            }
             if endpoint_contributes_request_pipeline_metadata(left.endpoint)
                 && endpoint_contributes_request_pipeline_metadata(right.endpoint)
                 && path_patterns_overlap(&left.endpoint.path, &right.endpoint.path)
@@ -183,6 +196,22 @@ fn connection_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -> Vec<
         &normalized_strings(&left.allowed_ips),
         &normalized_strings(&right.allowed_ips),
     );
+    // SQL uses a non-HTTP wire relay that cannot share a connection port with
+    // an inspected HTTP transport policy.
+    let left_sql = L7Protocol::parse(&left.protocol) == Some(L7Protocol::Sql);
+    let right_sql = L7Protocol::parse(&right.protocol) == Some(L7Protocol::Sql);
+    let left_http =
+        inspected_l7_protocol(&left.protocol, left.tls).is_some_and(L7Protocol::is_http);
+    let right_http =
+        inspected_l7_protocol(&right.protocol, right.tls).is_some_and(L7Protocol::is_http);
+    if (left_sql && right_http) || (right_sql && left_http) {
+        push_conflict(
+            &mut conflicts,
+            "protocol",
+            &normalized_request_protocol(&left.protocol),
+            &normalized_request_protocol(&right.protocol),
+        );
+    }
     conflicts
 }
 
@@ -773,6 +802,66 @@ mod tests {
         left.tls = NetworkTlsMode::Skip as i32;
         let right = endpoint("api.example.com", 8443);
         assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
+    }
+
+    #[test]
+    fn transport_conflicts_allow_stricter_intersection_and_reject_disjoint_sets() {
+        use openshell_core::proto::NetworkTransport::{Plaintext, Tls};
+
+        // Credentialed path (default TLS) and plain sibling (default Both) on a
+        // non-443 port intersect cleanly to TLS, preserving stored policies.
+        let mut credentialed = endpoint("api.example.com", 8443);
+        credentialed.protocol = "rest".into();
+        credentialed.path = "/auth/**".into();
+        credentialed.provider_credentialed = true;
+        let mut sibling = endpoint("api.example.com", 8443);
+        sibling.protocol = "rest".into();
+        sibling.path = "/public/**".into();
+        assert!(find_endpoint_ambiguities(&policy_with(credentialed.clone(), sibling)).is_empty());
+
+        // Explicit [tls] with a broader default-Both rule also intersects to TLS.
+        let mut wildcard = endpoint("*.example.com", 0);
+        wildcard.ports = vec![443, 8443];
+        wildcard.protocol = "rest".into();
+        wildcard.path = "/read/**".into();
+        let mut explicit_tls = endpoint("api.example.com", 8443);
+        explicit_tls.protocol = "rest".into();
+        explicit_tls.path = "/write/**".into();
+        explicit_tls.transport = Tls as i32;
+        assert!(find_endpoint_ambiguities(&policy_with(wildcard.clone(), explicit_tls)).is_empty());
+
+        // Disjoint sets (TLS vs plaintext) still fail before path matching.
+        let mut plaintext_only = endpoint("api.example.com", 443);
+        plaintext_only.protocol = "rest".into();
+        plaintext_only.path = "/write/**".into();
+        plaintext_only.transport = Plaintext as i32;
+        let conflicts = find_endpoint_ambiguities(&policy_with(wildcard, plaintext_only.clone()));
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].conflicts[0].contains("transport on port 443"));
+
+        plaintext_only.port = 8443;
+        let cred_conflicts = find_endpoint_ambiguities(&policy_with(credentialed, plaintext_only));
+        assert_eq!(cred_conflicts.len(), 1);
+        assert!(cred_conflicts[0].conflicts[0].contains("transport on port 8443"));
+    }
+
+    #[test]
+    fn sql_and_inspected_http_cannot_share_a_host_and_port() {
+        let mut sql = endpoint("db.example.com", 5432);
+        sql.protocol = "sql".into();
+        sql.path = "/sql/**".into();
+        let mut http = endpoint("db.example.com", 5432);
+        http.protocol = "rest".into();
+        http.path = "/health".into();
+
+        let conflicts = find_endpoint_ambiguities(&policy_with(sql, http));
+        assert_eq!(conflicts.len(), 1);
+        assert!(
+            conflicts[0]
+                .conflicts
+                .iter()
+                .any(|c| c.contains("protocol="))
+        );
     }
 
     #[test]

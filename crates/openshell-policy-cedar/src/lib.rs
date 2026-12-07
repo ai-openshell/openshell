@@ -21,7 +21,9 @@ mod error;
 mod limits;
 mod token_grants;
 
-pub use analysis::{AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, NetworkTransport};
+pub use analysis::{
+    AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, NetworkTransport, host_patterns_overlap,
+};
 pub use error::CedarEngineError;
 pub use limits::{
     MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_NESTING, MAX_POLICY_SOURCE_BYTES,
@@ -894,7 +896,7 @@ fn graphql_exclusions(
                         .get(port)
                         .into_iter()
                         .flatten()
-                        .filter(|permit_host| analysis::host_patterns_overlap(permit_host, host))
+                        .filter(|permit_host| host_patterns_overlap(permit_host, host))
                         .map(|permit_host| (*permit_host).to_string())
                         .collect(),
                 );
@@ -1335,7 +1337,7 @@ mod tests {
                         .get(policy.id())
                         .is_some_and(|permit| {
                             permit.endpoint.1 == *port
-                                && analysis::host_patterns_overlap(&permit.endpoint.0, host)
+                                && host_patterns_overlap(&permit.endpoint.0, host)
                                 && permit.path != *path
                                 && !permit.graphql_aware
                         })
