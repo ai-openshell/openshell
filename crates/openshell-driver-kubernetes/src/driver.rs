@@ -92,9 +92,11 @@ use tracing::{debug, info, warn};
 
 use self::kubevirt_fence::{FENCE_RESTORED_ANNOTATION, kubevirt_supervisor_failure};
 use self::kubevirt_vm::VmiPhasesByNamespace;
+#[allow(unused_imports)]
+use crate::sandbox_runtime::gateway_verification_keys;
 
 #[path = "image_update.rs"]
-mod image_update;
+pub(crate) mod image_update;
 #[path = "warm_pool.rs"]
 pub mod warm_pool;
 
@@ -103,6 +105,9 @@ mod kubevirt_fence;
 
 #[path = "kubevirt_lifecycle.rs"]
 mod kubevirt_lifecycle;
+
+#[path = "kubevirt_image.rs"]
+pub(crate) mod kubevirt_image;
 
 #[path = "kubevirt_vm.rs"]
 mod kubevirt_vm;
@@ -4811,6 +4816,7 @@ impl KubernetesComputeDriver {
                             sandbox_id,
                             &sandbox_name,
                             sandbox_runtime_sandbox_owner_reference(
+                                "Sandbox",
                                 cr_name,
                                 cr_uid,
                                 &sandbox_api.resource.api_version,
@@ -9827,6 +9833,10 @@ mod tests {
                 .insert(path.to_string(), object);
         }
 
+        fn remove(&self, path: &str) {
+            self.inner.lock().unwrap().objects.remove(path);
+        }
+
         fn requests(&self) -> Vec<String> {
             self.inner.lock().unwrap().requests.clone()
         }
@@ -9897,6 +9907,7 @@ mod tests {
             "persistentvolumeclaims" => "PersistentVolumeClaim",
             "namespaces" => "Namespace",
             "configmaps" => "ConfigMap",
+            "jobs" => "Job",
             _ => "Unknown",
         };
         (api_version, kind)
@@ -10214,9 +10225,45 @@ mod tests {
             grpc_endpoint: "http://127.0.0.1:18085".to_string(),
             kubevirt: crate::KubeVirtConfig {
                 guest_image: "openshell/sandbox-vm:test".to_string(),
+                // The mock cluster has no prep Job controller, so the tests
+                // seed a prepared image disk (see `seed_kubevirt_namespace`)
+                // and the create takes the cache-hit path.
+                default_workload_image: "ubuntu:24.04".to_string(),
+                image_prep_image: "openshell/kubevirt-image-prep:test".to_string(),
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    /// Rebuild a `DynamicObject` from the mock store's JSON, exactly as the
+    /// API client would hand it to the status mapper.
+    fn dynamic_object_from_value(value: serde_json::Value) -> DynamicObject {
+        let mut object = DynamicObject::new(
+            value["metadata"]["name"].as_str().unwrap_or_default(),
+            &crate::kubevirt::virtual_machine_api_resource(),
+        );
+        object.metadata.namespace = value["metadata"]["namespace"].as_str().map(str::to_string);
+        object.metadata.uid = value["metadata"]["uid"].as_str().map(str::to_string);
+        object.metadata.annotations = value["metadata"]["annotations"].as_object().map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                .collect()
+        });
+        object.metadata.labels = value["metadata"]["labels"].as_object().map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                .collect()
+        });
+        object.data = value;
+        object
+    }
+
+    impl KubernetesComputeDriver {
+        /// The client the reconciler helpers take, for tests that drive them
+        /// directly.
+        fn client(&self) -> &Client {
+            &self.client
         }
     }
 
@@ -10230,6 +10277,7 @@ mod tests {
             network_trust_bundle: None,
             operator_allowlist: None,
             shared_supervisor: None,
+            warm_supervision: None,
         }
     }
 
@@ -10281,6 +10329,171 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    /// The whole point of the split image: a create whose workload image disk
+    /// is not prepared yet must not boot a guest (there is no root filesystem
+    /// to mount) and must not look like a stalled create. It leaves the VM
+    /// `Halted` with the `preparing` state, and the prep reconciler releases
+    /// it once the disk is ready.
+    #[tokio::test]
+    async fn kubevirt_create_waits_for_the_image_disk_and_the_reconciler_releases_it() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        // Drop the seeded prepared cache: this create has to build it.
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let pvc_name = kubevirt_image::image_pvc_name(&key);
+        let job_name = kubevirt_image::image_prep_job_name(&key);
+        state.remove(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        ));
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds while the image prepares");
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(
+            vm["spec"]["runStrategy"], "Halted",
+            "the VM must not boot before its root filesystem exists"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-image-prep-state"], "preparing"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image"], "ubuntu:24.04"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image-disk"],
+            pvc_name
+        );
+        // The cache objects are the driver's, not the sandbox's: they exist and
+        // carry the image disk PVC and its prep Job.
+        assert!(state.exists(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        )));
+        assert!(state.exists(&format!(
+            "/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"
+        )));
+        // The status mapper reports the wait as a condition, and the sandbox
+        // stays provisioning (Ready=False, transient reason) rather than
+        // failing.
+        let mut with_status = vm.clone();
+        with_status["status"] = serde_json::json!({"ready": false, "printableStatus": "Stopped"});
+        let (_, sandbox) = crate::kubevirt::sandbox_from_vm_object(
+            "openshell-e2e-ns",
+            dynamic_object_from_value(with_status),
+        )
+        .expect("vm converts");
+        let conditions = sandbox.status.unwrap().conditions;
+        assert!(
+            conditions.iter().any(|condition| {
+                condition.r#type == "ImagePreparing" && condition.status == "True"
+            }),
+            "{conditions:?}"
+        );
+        let ready = conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition");
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "Starting");
+
+        // The prep Job completes: the reconciler marks the disk prepared and
+        // boots the VM.
+        state.seed(
+            &format!("/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"),
+            serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": job_name, "namespace": "openshell-e2e-ns",
+                              "uid": "prep-job-uid", "resourceVersion": "1"},
+                "status": {"conditions": [{"type": "Complete", "status": "True"}]}
+            }),
+        );
+        kubevirt_image::reconcile_kubevirt_image_prep(
+            driver.client(),
+            "openshell-e2e-ns",
+        )
+        .await;
+        let released = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(
+            released["spec"]["runStrategy"], "Once",
+            "the reconciler boots the VM once the disk exists: {released}"
+        );
+        assert!(
+            released["metadata"]["annotations"]
+                .get("openshell.ai/kubevirt-image-prep-state")
+                .is_none(),
+            "the prep state is cleared when the disk is ready"
+        );
+        assert!(
+            state
+                .object(&format!(
+                    "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+                ))
+                .expect("the cache PVC is stored")["metadata"]["annotations"]
+                .get("openshell.ai/kubevirt-image-prepared-at")
+                .is_some(),
+            "the prepared stamp is what later sandboxes hit"
+        );
+    }
+
+    /// A failed prep is terminal: the reconciler records the failure, and the
+    /// status mapper turns it into `Ready=False` with a non-transient reason so
+    /// the sandbox surfaces as Error instead of provisioning forever.
+    #[tokio::test]
+    async fn kubevirt_failed_image_prep_surfaces_as_error() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let pvc_name = kubevirt_image::image_pvc_name(&key);
+        let job_name = kubevirt_image::image_prep_job_name(&key);
+        state.remove(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        ));
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds while the image prepares");
+        state.seed(
+            &format!("/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"),
+            serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": job_name, "namespace": "openshell-e2e-ns",
+                              "uid": "prep-job-uid", "resourceVersion": "1"},
+                "status": {"conditions": [{
+                    "type": "Failed", "status": "True",
+                    "reason": "BackoffLimitExceeded",
+                    "message": "the image could not be pulled"
+                }]}
+            }),
+        );
+        kubevirt_image::reconcile_kubevirt_image_prep(
+            driver.client(),
+            "openshell-e2e-ns",
+        )
+        .await;
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(vm["spec"]["runStrategy"], "Halted", "a failed prep never boots");
+        let mut with_status = vm;
+        with_status["status"] = serde_json::json!({"ready": false, "printableStatus": "Stopped"});
+        let (_, sandbox) = crate::kubevirt::sandbox_from_vm_object(
+            "openshell-e2e-ns",
+            dynamic_object_from_value(with_status),
+        )
+        .expect("vm converts");
+        let conditions = sandbox.status.unwrap().conditions;
+        let ready = conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition");
+        assert_eq!(ready.status, "False");
+        assert_eq!(
+            ready.reason, "ImagePrepFailed",
+            "a failed prep is not a transient reason: {conditions:?}"
+        );
+        assert!(ready.message.contains("could not be pulled"), "{ready:?}");
     }
 
     /// H6: a GPU request in `KubeVirt` mode is rejected at admission, before
@@ -10412,6 +10625,33 @@ mod tests {
             "/api/v1/namespaces/openshell-e2e-ns",
             serde_json::json!({"apiVersion": "v1", "kind": "Namespace",
                 "metadata": {"name": "openshell-e2e-ns", "uid": "ns-uid-1"}}),
+        );
+        seed_prepared_workload_image(state);
+    }
+
+    /// Seed the workload image cache PVC as already prepared: the mock cluster
+    /// has no prep Job controller, and these tests exercise the cache-hit path
+    /// (the create must not block on, or depend on, the image build).
+    fn seed_prepared_workload_image(state: &MockKube) {
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let name = kubevirt_image::image_pvc_name(&key);
+        state.seed(
+            &format!("/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{name}"),
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": name,
+                    "namespace": "openshell-e2e-ns",
+                    "uid": "image-cache-uid",
+                    "resourceVersion": "1",
+                    "annotations": {
+                        kubevirt_image::IMAGE_PREPARED_ANNOTATION: "1"
+                    }
+                },
+                "spec": {"accessModes": ["ReadWriteOnce"]},
+                "status": {"phase": "Bound"}
+            }),
         );
     }
 
@@ -10584,8 +10824,9 @@ mod tests {
             "the generation-2 Secret exists"
         );
         let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        // Volume order: imagedisk, writable, cloudinit, workspace.
         assert_eq!(
-            vm["spec"]["template"]["spec"]["volumes"][1]["cloudInitNoCloud"]["secretRef"]["name"],
+            vm["spec"]["template"]["spec"]["volumes"][2]["cloudInitNoCloud"]["secretRef"]["name"],
             serde_json::json!("default--demo-boot-generation2"),
             "the config-disk volume points at the new generation's Secret"
         );

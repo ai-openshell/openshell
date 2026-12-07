@@ -37,19 +37,14 @@ pub struct BoundaryLaunchInputs {
     pub tls: openshell_sandbox_backend::boundary_protocol::SandboxTlsMaterial,
 }
 
-/// Interpret the gateway's launch authentication into the shared boundary
-/// inputs, generating the session TLS material bound to this launch.
-pub fn boundary_launch_inputs(
-    launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
-) -> Result<BoundaryLaunchInputs, KubernetesDriverError> {
-    let supervisor = &launch_authentication.supervisor;
-    let tls = openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(
-        supervisor.session_id,
-    )
-    .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
-    let verification_keys = launch_authentication
-        .verification_keys
-        .iter()
+/// Convert the gateway's session verification keys into the boundary's
+/// public-key form. A key that is not UTF-8 PEM fails the launch: handing the
+/// boundary a key it cannot load would make every session fail later, with a
+/// far less obvious error.
+pub fn gateway_verification_keys(
+    keys: &[openshell_core::jwt::SessionVerificationKey],
+) -> Result<Vec<GatewayVerificationKey>, KubernetesDriverError> {
+    keys.iter()
         .map(|key| {
             String::from_utf8(key.public_key_pem.clone())
                 .map(|public_key_pem| GatewayVerificationKey {
@@ -62,7 +57,20 @@ pub fn boundary_launch_inputs(
                     ))
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+/// Interpret the gateway's launch authentication into the shared boundary
+/// inputs, generating the session TLS material bound to this launch.
+pub fn boundary_launch_inputs(
+    launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
+) -> Result<BoundaryLaunchInputs, KubernetesDriverError> {
+    let supervisor = &launch_authentication.supervisor;
+    let tls = openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(
+        supervisor.session_id,
+    )
+    .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+    let verification_keys = gateway_verification_keys(&launch_authentication.verification_keys)?;
     Ok(BoundaryLaunchInputs {
         session_id: supervisor.session_id,
         session_rotation: supervisor.session_rotation,

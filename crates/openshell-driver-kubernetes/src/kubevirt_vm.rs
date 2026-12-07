@@ -318,6 +318,12 @@ struct KubeVirtGeneration<'a> {
     /// The guest image the rendered VM actually boots (M6: claimed, not
     /// the configured string).
     boot_image: String,
+    /// The per-reference cache PVC holding the workload image's prepared
+    /// ext4 filesystem.
+    image_disk_pvc: String,
+    /// Whether that disk is still being prepared: the create then leaves the
+    /// VM `Halted` for the prep reconciler to release.
+    image_preparing: bool,
 }
 
 impl KubernetesComputeDriver {
@@ -384,6 +390,25 @@ impl KubernetesComputeDriver {
                 })?
         };
 
+        // The workload image disk: prepared once per reference by a Job that
+        // unpacks the sandbox's own OCI image and formats an ext4 filesystem
+        // the guest alone cannot influence. The VM can be rendered before the
+        // Job finishes (the PVC name derives from the reference), so the
+        // create does not block on the pull: it reports an `ImagePreparing`
+        // condition and the prep reconciler boots the VM when the disk is
+        // ready.
+        let workload_image = crate::driver::kubevirt_image::workload_image(&self.config, sandbox)?;
+        let image_state = self
+            .ensure_kubevirt_image_disk(&namespace, &workload_image)
+            .await?;
+        if let crate::driver::kubevirt_image::ImagePrepState::Failed(failure) = &image_state {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "the workload image {} could not be prepared: {failure}",
+                workload_image.reference
+            )));
+        }
+        let image_disk_pvc = workload_image.pvc_name();
+
         let vm_api = crate::kubevirt::virtual_machine_api(&self.client, &namespace);
         // The VM is the owning resource: if it already exists this sandbox
         // already exists.
@@ -436,6 +461,7 @@ impl KubernetesComputeDriver {
                 .supervisor
                 .runtime_generation
                 .to_string(),
+            image_disk_pvc: &workload_image.pvc_name(),
         };
         // W6: create the VirtualMachine first with runStrategy Halted so
         // its UID is known before the boundary claims are rendered — the
@@ -501,6 +527,27 @@ impl KubernetesComputeDriver {
                 ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.to_string(),
                 log_level.clone(),
             );
+        // The workload image disk the VM attaches, its reference, and (while
+        // the prep Job runs) the state the status mapper turns into an
+        // `ImagePreparing` condition. Recording all three on the VM keeps
+        // start and the prep reconciler reading one source of truth.
+        {
+            let annotations = vm.metadata.annotations.get_or_insert_with(Default::default);
+            annotations.insert(
+                crate::driver::kubevirt_image::IMAGE_DISK_ANNOTATION.to_string(),
+                image_disk_pvc.clone(),
+            );
+            annotations.insert(
+                crate::driver::kubevirt_image::IMAGE_REFERENCE_VM_ANNOTATION.to_string(),
+                workload_image.reference.clone(),
+            );
+            if image_state != crate::driver::kubevirt_image::ImagePrepState::Prepared {
+                annotations.insert(
+                    crate::driver::kubevirt_image::IMAGE_PREP_STATE_ANNOTATION.to_string(),
+                    crate::driver::kubevirt_image::IMAGE_PREP_STATE_PREPARING.to_string(),
+                );
+            }
+        }
         let vm_uid: String = {
             let created_vm =
                 tokio::time::timeout(KUBE_API_TIMEOUT, vm_api.create(&PostParams::default(), &vm))
@@ -577,6 +624,8 @@ impl KubernetesComputeDriver {
             log_level: &log_level,
             launch_authentication: &launch_authentication,
             boot_image: crate::kubevirt::kubevirt_boot_image(&vm),
+            image_disk_pvc,
+            image_preparing: image_state != crate::driver::kubevirt_image::ImagePrepState::Prepared,
         };
         let supervisor_component = match self
             .provision_kubevirt_generation(&generation, &mut created)
@@ -892,6 +941,7 @@ impl KubernetesComputeDriver {
                     namespace,
                     kube_name,
                     generation: &generation_string,
+                    image_disk_pvc: &generation.image_disk_pvc,
                 });
             pvc.metadata.owner_references = Some(vec![vm_owner.clone()]);
             let created_pvc = tokio::time::timeout(
@@ -976,6 +1026,37 @@ impl KubernetesComputeDriver {
             supervisor_secret: recorded_supervisor_secret,
         };
         let companions_annotation = recorded.to_annotation();
+        // A VM whose workload image disk is still being prepared stays
+        // Halted: the guest has no root filesystem to mount until the prep
+        // Job finishes, so booting it would only produce an opaque overlay
+        // failure. The companions and the in-flight window are recorded
+        // anyway, and the prep reconciler releases the VM with the `Once`
+        // patch once the disk is ready.
+        if generation.image_preparing {
+            patch_kubevirt_vm_pinned_to_checked_uid(&vm_api, kube_name, vm_uid, |_| {
+                serde_json::json!({
+                    "metadata": {
+                        "annotations": {
+                            crate::kubevirt::COMPANIONS_ANNOTATION: companions_annotation,
+                        }
+                    }
+                })
+            })
+            .await?;
+            info!(
+                sandbox_id = %generation.sandbox.id,
+                vm = %kube_name,
+                image = %generation.image_disk_pvc,
+                "workload image disk is being prepared; the VirtualMachine stays Halted"
+            );
+            return Ok((
+                match placement {
+                    SupervisorPlacement::Shared { route } => route.clone(),
+                    SupervisorPlacement::Dedicated => supervisor_pod_uid,
+                },
+                recorded,
+            ));
+        }
         patch_kubevirt_vm_pinned_to_checked_uid(&vm_api, kube_name, vm_uid, |_| {
             serde_json::json!({
                 "metadata": {
@@ -1082,6 +1163,7 @@ impl KubernetesComputeDriver {
             main_process_spec,
             log_level,
             staged.upstream_proxy_ca_bundle.is_some(),
+            false,
         )
         .await
     }

@@ -32,6 +32,7 @@ use super::kubevirt_fence::{
     ensure_kubevirt_launcher_isolation_with, kubevirt_supervisor_failure,
     reconcile_kubevirt_fences,
 };
+use super::kubevirt_image::recorded_workload_image;
 use super::kubevirt_vm::{
     patch_kubevirt_vm_pinned_to_checked_uid, reconcile_kubevirt_image_pins,
     select_expected_kubevirt_vm, select_single_kubevirt_vm,
@@ -136,6 +137,33 @@ impl KubernetesComputeDriver {
         // H1: keep the isolation floor present across starts (the
         // reconciler also restores it while running).
         self.ensure_kubevirt_launcher_isolation(&namespace).await?;
+
+        // The workload image disk is a shared, per-reference cache: a start
+        // after an operator pruned it (or after a gateway crash between the
+        // PVC and Job creates) must rebuild it before the guest mounts its
+        // root filesystem. A boot without it would fail in the guest with an
+        // opaque overlay error, so start refuses with the reason instead.
+        let workload_image = recorded_workload_image(&object)?;
+        let image_disk_pvc = workload_image.pvc_name();
+        match self
+            .ensure_kubevirt_image_disk(&namespace, &workload_image)
+            .await?
+        {
+            crate::driver::kubevirt_image::ImagePrepState::Prepared => {}
+            crate::driver::kubevirt_image::ImagePrepState::Preparing => {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "the workload image disk for {} is being prepared; retry the start when \
+                     the prep Job completes",
+                    workload_image.reference
+                )));
+            }
+            crate::driver::kubevirt_image::ImagePrepState::Failed(failure) => {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "the workload image disk for {} could not be prepared: {failure}",
+                    workload_image.reference
+                )));
+            }
+        }
 
         // Refresh the guest's launch credentials before booting: the
         // create-time token frozen in the bootstrap Secret expires under
@@ -520,8 +548,12 @@ impl KubernetesComputeDriver {
             .await
             .map(|_| ())
         };
-        let volumes =
-            crate::kubevirt::render_volumes(&kube_name, &current_generation, &self.config.kubevirt);
+        let volumes = crate::kubevirt::render_volumes(
+            &kube_name,
+            &current_generation,
+            &self.config.kubevirt,
+            &image_disk_pvc,
+        );
         let recorded_companions = crate::kubevirt::RecordedCompanions {
             boot_secret: recorded_boot_secret,
             supervisor_secret: recorded_supervisor_secret,
@@ -1323,6 +1355,14 @@ impl KubernetesComputeDriver {
                             // the launcher has pulled it.
                             reconcile_kubevirt_image_pins(&reconcile_client, &reconcile_namespace)
                                 .await;
+                            // Release (or fail) every sandbox waiting on its
+                            // workload image disk, so a slow prep is visible
+                            // progress rather than a stalled create.
+                            super::kubevirt_image::reconcile_kubevirt_image_prep(
+                                &reconcile_client,
+                                &reconcile_namespace,
+                            )
+                            .await;
                         }
                         // M2: re-emit every sandbox's snapshot so a
                         // dedicated supervisor Pod deleted under a quiet

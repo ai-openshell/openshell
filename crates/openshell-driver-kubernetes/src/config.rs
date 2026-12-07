@@ -191,11 +191,16 @@ impl std::fmt::Display for KubernetesRuntimeMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubeVirtConfig {
-    /// containerDisk image providing the bootable guest filesystem. The image
-    /// must contain a Linux guest with the static `openshell-sandbox`
-    /// supervisor and an init that consumes the driver-rendered bootstrap
-    /// Secret (cloudInitNoCloud transport). Not an arbitrary sandbox OCI
-    /// image — see `e2e/kubevirt/` for the purpose-built image build.
+    /// containerDisk image providing the guest **boot** artifacts only: the
+    /// kernel, the initramfs (which carries the static `openshell-sandbox`
+    /// boundary binary and the guest init) and the containerDisk helper.
+    ///
+    /// It does not carry a workload userland: the workload's root filesystem
+    /// comes from the sandbox's own OCI image (`template.image`), which the
+    /// driver materializes into a read-only ext4 disk (see
+    /// `image_prep_image`). Only the operator picks what boots — kernel, init
+    /// and boundary — so a workload can never substitute a modified sandbox
+    /// binary. See `e2e/kubevirt/` for the purpose-built image build.
     pub guest_image: String,
     /// Kubernetes `imagePullPolicy` for the guest containerDisk.
     /// Empty string omits the field, using the Kubernetes default.
@@ -207,6 +212,26 @@ pub struct KubeVirtConfig {
     /// Attach a per-sandbox PVC at `/sandbox` so the workspace survives
     /// stop/start (mirrors the pod path's PVC-backed workspace).
     pub workspace_pvc: bool,
+    /// Workload image used when a sandbox request carries no
+    /// `template.image`. Empty (the default) means the request must name one:
+    /// in `KubeVirt` mode the guest userland *is* the workload image.
+    pub default_workload_image: String,
+    /// Image the per-digest prep Job runs. It must provide `skopeo`, `umoci`,
+    /// `mke2fs` and the entrypoint
+    /// `deploy/kubevirt/image-prep/kubevirt-image-prep.sh` installs. Empty
+    /// disables workload images: every create fails with a clear precondition
+    /// instead of booting a guest without a root filesystem.
+    pub image_prep_image: String,
+    /// Kubernetes `imagePullPolicy` for the image prep Job's container.
+    /// Empty string omits the field, using the Kubernetes default.
+    pub image_prep_image_pull_policy: String,
+    /// Size of the read-only ext4 disk built from one workload image, e.g.
+    /// `"8Gi"`. The cache holds one block PVC per prepared image reference.
+    pub image_cache_size: String,
+    /// Size of the guest's writable overlay disk (a `KubeVirt` `emptyDisk`):
+    /// the workload root's upper layer, created empty on every boot and
+    /// discarded when the VM stops.
+    pub writable_disk_size: String,
 }
 
 impl Default for KubeVirtConfig {
@@ -217,6 +242,11 @@ impl Default for KubeVirtConfig {
             cpu_cores: 1,
             memory: "1Gi".to_string(),
             workspace_pvc: true,
+            default_workload_image: String::new(),
+            image_prep_image: String::new(),
+            image_prep_image_pull_policy: String::new(),
+            image_cache_size: "8Gi".to_string(),
+            writable_disk_size: "4Gi".to_string(),
         }
     }
 }
@@ -883,6 +913,20 @@ impl KubernetesComputeConfig {
         }
         if self.kubevirt.memory.trim().is_empty() {
             return Err("kubevirt.memory must be set (e.g. \"1Gi\")".to_string());
+        }
+        if self.kubevirt.image_prep_image.trim().is_empty() {
+            return Err(
+                "kubevirt runtime requires kubevirt.image_prep_image: the sandbox's own OCI \
+                 image is materialized into a read-only ext4 disk by a prep Job, so the driver \
+                 cannot boot a guest without knowing which image runs it"
+                    .to_string(),
+            );
+        }
+        if self.kubevirt.image_cache_size.trim().is_empty() {
+            return Err("kubevirt.image_cache_size must be set (e.g. \"8Gi\")".to_string());
+        }
+        if self.kubevirt.writable_disk_size.trim().is_empty() {
+            return Err("kubevirt.writable_disk_size must be set (e.g. \"4Gi\")".to_string());
         }
         if !matches!(
             self.workspace_mode,
