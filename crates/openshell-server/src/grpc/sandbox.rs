@@ -975,10 +975,15 @@ async fn check_parent_has_room(
         .get_message::<Sandbox>(&parent.id)
         .await
         .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?;
-    let usable = current.as_ref().is_some_and(|current| {
-        current.parent.is_none() && !crate::compute::is_being_deleted(current)
-    });
-    if !usable {
+    // Deleted since the request resolved its name: not found, as a name
+    // that never existed.
+    let Some(live) = current.as_ref() else {
+        return Err(Status::not_found(format!(
+            "parent sandbox '{}' not found",
+            parent.name
+        )));
+    };
+    if live.parent.is_some() || crate::compute::is_being_deleted(live) {
         return Err(Status::failed_precondition(format!(
             "parent sandbox '{}' is no longer available",
             parent.name
@@ -1067,7 +1072,7 @@ async fn copy_parent_policy(
         return Ok(None);
     }
     Err(Status::failed_precondition(format!(
-        "parent sandbox '{}' has no policy yet; try again once it is running",
+        "parent sandbox '{}' has no policy of its own; set one with `openshell policy set`, or try again once it has started",
         parent.name
     )))
 }
@@ -2044,16 +2049,12 @@ pub(super) async fn handle_list_sandboxes(
 ) -> Result<Response<ListSandboxesResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let request = request.into_inner();
-    if !request.label_selector.is_empty() {
-        crate::grpc::validation::validate_label_selector(&request.label_selector)?;
-    }
-    let lists_children = !request.parent.is_empty()
-        || matches!(principal, crate::auth::principal::Principal::Sandbox(_));
-    if lists_children {
-        ensure_child_sandboxes_enabled(state)?;
-    }
     let (workspace, parent_id) =
         if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
+            ensure_child_sandboxes_enabled(state)?;
+            if !request.label_selector.is_empty() {
+                crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+            }
             // A sandbox caller (only through `/mcp`) lists its own children, in
             // its own workspace, whatever scope or parent the request names.
             let caller = state
@@ -2075,6 +2076,14 @@ pub(super) async fn handle_list_sandboxes(
                 MinWorkspaceRole::User,
             )
             .await?;
+            // Authorization comes first, as without child sandboxes, so a
+            // caller with no access learns nothing from the checks below.
+            if !request.label_selector.is_empty() {
+                crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+            }
+            if !request.parent.is_empty() {
+                ensure_child_sandboxes_enabled(state)?;
+            }
             let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
                 None
             } else {
@@ -2889,24 +2898,28 @@ pub(super) async fn handle_detach_sandbox_provider(
     // the parent between this check and that detach can still abort the call
     // after the children changed; the caller retries, and until then the
     // children have lost the provider while the parent still has it.
-    let version_is_current = request.expected_resource_version == 0
-        || state
-            .store
-            .get_message::<Sandbox>(&sandbox_id)
-            .await
-            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
-            .is_some_and(|current| {
-                current.get_resource_version() == request.expected_resource_version
-            });
-    if version_is_current {
-        // Boxed: this path would otherwise make every detach's future large.
-        Box::pin(detach_from_children(
-            state,
-            &sandbox_id,
-            &holders,
-            &request.provider,
-        ))
-        .await?;
+    // A detach that reaches no child reads and writes what it did without
+    // child sandboxes.
+    if !holders.is_empty() {
+        let version_is_current = request.expected_resource_version == 0
+            || state
+                .store
+                .get_message::<Sandbox>(&sandbox_id)
+                .await
+                .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+                .is_some_and(|current| {
+                    current.get_resource_version() == request.expected_resource_version
+                });
+        if version_is_current {
+            // Boxed: this path would otherwise make every detach's future large.
+            Box::pin(detach_from_children(
+                state,
+                &sandbox_id,
+                &holders,
+                &request.provider,
+            ))
+            .await?;
+        }
     }
 
     let (sandbox, detached, receipt) = detach_provider_locked(
@@ -9240,7 +9253,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(
             err.message()
-                .contains("parent sandbox 'lead' has no policy yet"),
+                .contains("parent sandbox 'lead' has no policy of its own"),
             "{}",
             err.message()
         );
@@ -9737,9 +9750,8 @@ mod tests {
         let mut request = http::Request::post("/mcp")
             .header("content-type", "application/json")
             .header("authorization", "Bearer caller-token");
-        if let Some(workspace) = workspace {
-            request = request.header("x-openshell-workspace", workspace);
-        }
+        // A user names its workspace, as `openshell mcp serve` always does.
+        request = request.header("x-openshell-workspace", workspace.unwrap_or("default"));
         let response = crate::mcp::router()
             .layer(axum::Extension(connection))
             .oneshot(
@@ -10871,6 +10883,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_create_does_not_reuse_a_child_of_a_deleted_parent_with_the_same_name() {
+        let state = member_checked_state().await;
+        let old_lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: old_lead_id.clone(),
+        };
+        put_parent_record(&state, "w1", &[], Some(link), false).await;
+        state
+            .store
+            .delete(Sandbox::object_type(), &old_lead_id)
+            .await
+            .unwrap();
+        put_parent_record(&state, "lead", &[], None, false).await;
+        put_member(&state, "alice").await;
+
+        let result = call_mcp_as(
+            &state,
+            mcp_user("alice", &["openshell-user"]),
+            None,
+            None,
+            "create_sandbox",
+            serde_json::json!({"name": "w1", "parent": "lead"}),
+        )
+        .await;
+
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "already_exists");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "a sandbox named 'w1' already exists as a child of a deleted sandbox that was named 'lead'"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_waits_for_the_sandbox_it_accepted_not_for_its_name() {
+        let state = child_sandboxes_state().await;
+        let lead_id = member_root(&state, "lead", &[]).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let first_id = put_parent_record(&state, "w1", &[], Some(link.clone()), false).await;
+        // While the call waits for the first `w1`, that sandbox is deleted
+        // and another one takes its name.
+        let rename = async {
+            tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            state
+                .store
+                .delete(Sandbox::object_type(), &first_id)
+                .await
+                .unwrap();
+            put_parent_record(&state, "w1", &[], Some(link), false).await;
+        };
+
+        let (result, ()) = tokio::join!(
+            call_mcp_tool(
+                &state,
+                &lead_id,
+                "create_sandbox",
+                serde_json::json!({"name": "w1"}),
+            ),
+            rename
+        );
+
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "not_found");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "sandbox 'w1' was deleted while this call waited for it"
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_create_says_when_the_name_is_still_being_deleted() {
         let state = child_sandboxes_state().await;
         let lead_id = member_root(&state, "lead", &[]).await;
@@ -11436,7 +11522,7 @@ mod tests {
         assert!(sandbox_spec(&state, &worker_id).await.providers.is_empty());
     }
 
-    /// Wait for a background sync to reach the store.
+    /// Poll until `reached` holds, for at most five seconds.
     async fn eventually<F, Fut>(mut reached: F)
     where
         F: FnMut() -> Fut,
@@ -11899,6 +11985,104 @@ mod tests {
             "two syncs write one revision"
         );
         assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+    }
+
+    /// A Cedar policy that permits one network endpoint.
+    #[cfg(feature = "experimental")]
+    fn cedar_policy_permitting(endpoint: &str) -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: format!(
+                    "permit(principal, action == Sandbox::Action::\"NetworkConnect\", resource == Sandbox::NetworkEndpoint::\"{endpoint}\");"
+                ),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The Cedar source a sandbox is served, when its supervisor does or does
+    /// not support Cedar.
+    #[cfg(feature = "experimental")]
+    async fn served_cedar_source(
+        state: &Arc<ServerState>,
+        sandbox_id: &str,
+        name: &str,
+        supervisor_supports_cedar: bool,
+    ) -> Result<String, Status> {
+        super::super::policy::handle_get_sandbox_config(
+            state,
+            sandbox_request(
+                sandbox_id,
+                openshell_core::proto::GetSandboxConfigRequest {
+                    name: name.to_string(),
+                    workspace_scope: Some(default_scope()),
+                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                        supervisor_supports_cedar,
+                    ),
+                },
+            ),
+        )
+        .await
+        .map(|config| {
+            config
+                .into_inner()
+                .policy
+                .map(|policy| policy.cedar_source().to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn a_child_copies_and_follows_its_parents_cedar_policy() {
+        let state = child_sandboxes_state().await;
+        // A parent whose only policy is Cedar: a sandbox keeps one format.
+        let lead_id = uuid::Uuid::new_v4().to_string();
+        let lead = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: lead_id.clone(),
+                name: "lead".to_string(),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        state.store.put_message(&lead).await.unwrap();
+        let first = cedar_policy_permitting("api.github.com:443");
+        put_policy_revision_with_status(&state, &lead_id, 1, &first, "loaded").await;
+
+        let worker_id = create_child(&state, "worker1", "lead")
+            .await
+            .object_id()
+            .to_string();
+
+        // The child's first revision is its parent's Cedar policy, and it is
+        // served as Cedar under the rule every sandbox has: only to a
+        // supervisor that supports Cedar.
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        let served = served_cedar_source(&state, &worker_id, "worker1", true)
+            .await
+            .unwrap();
+        assert!(served.contains("api.github.com:443"), "{served}");
+        let refused = served_cedar_source(&state, &worker_id, "worker1", false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+
+        // The parent's next Cedar revision reaches the child the same way.
+        let second = cedar_policy_permitting("pypi.org:443");
+        put_policy_revision_with_status(&state, &lead_id, 2, &second, "pending").await;
+        sync_children(&state, &lead_id).await.unwrap();
+
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        let served = served_cedar_source(&state, &worker_id, "worker1", true)
+            .await
+            .unwrap();
+        assert!(served.contains("pypi.org:443"), "{served}");
+        assert!(!served.contains("api.github.com:443"), "{served}");
     }
 
     #[tokio::test]

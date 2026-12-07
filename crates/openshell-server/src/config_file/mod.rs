@@ -193,7 +193,7 @@ pub struct GatewayFileSection {
     pub config_delivery_mode: Option<openshell_core::config::ConfigDeliveryMode>,
 
     // ── Child sandboxes ──────────────────────────────────────────────────
-    /// Allow child sandboxes under a root sandbox. Experimental; disabled
+    /// Allow child sandboxes under a parent sandbox. Experimental; disabled
     /// when omitted. While off the gateway serves no `/mcp`, creates no
     /// children and does not sync or count the children it already has.
     #[serde(default)]

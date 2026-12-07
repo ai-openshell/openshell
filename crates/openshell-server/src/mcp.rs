@@ -182,8 +182,15 @@ async fn handle(
     let workspace = match &principal {
         Principal::Sandbox(_) => None,
         Principal::User(_) => match headers.get(WORKSPACE_HEADER).map(|value| value.to_str()) {
-            None => Some(DEFAULT_WORKSPACE.to_string()),
-            Some(Ok(workspace)) => Some(workspace.to_string()),
+            // As for a gRPC request: the workspace is named, never assumed.
+            Some(Ok(workspace)) if !workspace.is_empty() => Some(workspace.to_string()),
+            None | Some(Ok(_)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "name the workspace in the x-openshell-workspace header",
+                )
+                    .into_response();
+            }
             Some(Err(_)) => {
                 return (StatusCode::BAD_REQUEST, "invalid workspace header").into_response();
             }
@@ -333,29 +340,37 @@ const EXEC_DESCRIPTION: &str = concat!(
 
 struct Tool {
     name: &'static str,
+    /// What a user is told the tool does.
     description: &'static str,
+    /// What a sandbox is told: it acts only on its own children.
+    from_sandbox: &'static str,
 }
 
 const TOOLS: &[Tool] = &[
     Tool {
         name: "create_sandbox",
-        description: "Create a sandbox. Called from a sandbox, it creates a child of that sandbox; called by a user, a sandbox with no parent, or a child of `parent`. A child never contacts its parent on its own: results come only from exec. Delete a child when its work is done.",
+        description: "Create a sandbox with no parent, or a child of `parent`. A child never contacts its parent on its own: results come only from exec. Delete a sandbox when its work is done.",
+        from_sandbox: "Create a child of this sandbox. A child never contacts its parent on its own: results come only from exec. Delete a child when its work is done.",
     },
     Tool {
         name: "list",
-        description: "List sandboxes: a sandbox's own children, or the sandboxes in a user's workspace.",
+        description: "List the sandboxes in the workspace, or one sandbox's children.",
+        from_sandbox: "List this sandbox's children.",
     },
     Tool {
         name: "exec",
         description: EXEC_DESCRIPTION,
+        from_sandbox: EXEC_DESCRIPTION,
     },
     Tool {
         name: "delete",
-        description: "Delete a sandbox (from a sandbox: one of its children) and everything running in it. Deletion finishes in the background; a later not_found for the same name means it is gone.",
+        description: "Delete a sandbox and everything running in it. Deletion finishes in the background; a later not_found for the same name means it is gone.",
+        from_sandbox: "Delete one of this sandbox's children and everything running in it. Deletion finishes in the background; a later not_found for the same name means it is gone.",
     },
     Tool {
         name: "logs",
-        description: "Read a sandbox's own recent log lines (its output and policy denials), newest kept. From a sandbox: one of its children.",
+        description: "Read a sandbox's recent log lines (its output, policy denials and the gateway's lines about it), newest kept.",
+        from_sandbox: "Read the recent log lines of one of this sandbox's children (its output and policy denials), newest kept.",
     },
 ];
 
@@ -382,7 +397,12 @@ fn tool_definitions(templates: &[SandboxWorkloadTemplate], user: bool) -> Vec<Va
     TOOLS
         .iter()
         .map(|tool| {
-            let mut description = tool.description.to_string();
+            let mut description = if user {
+                tool.description
+            } else {
+                tool.from_sandbox
+            }
+            .to_string();
             let schema = match tool.name {
                 "create_sandbox" => {
                     let mut template = json!({"type": "string", "description": "Sandbox template made available to agents."});
@@ -497,7 +517,7 @@ fn output_schema(tool: &str) -> Value {
             let properties = &mut schema["properties"];
             properties["already_existed"] =
                 json!({"type": "boolean", "description": "The sandbox existed before this call."});
-            properties["ready"] = json!({"type": "boolean", "description": "False when the wait ended before the sandbox was ready."});
+            properties["ready"] = json!({"type": "boolean", "description": "False when the wait ended before the sandbox was ready, or when it is in a state that does not become ready on its own."});
             properties["timed_out"] = json!({"type": "boolean", "description": "The wait ended first; call again with the same name to keep waiting."});
             properties["message"] = json!({"type": "string"});
             schema["required"] = json!(["id", "name", "state", "already_existed"]);
@@ -1274,10 +1294,24 @@ async fn wait_for_existing(
         .as_ref()
         .map_or("", |parent| parent.name.as_str());
     // A sandbox caller sees only its own children, so only a user can name a
-    // sandbox that sits under a different parent than the one requested.
-    if call.is_user() && parent != requested_parent {
+    // sandbox that sits under a different parent than the one requested. The
+    // gateway matches a parent by id, so a new sandbox under a deleted
+    // parent's name is a different parent.
+    let under_requested_parent = if !call.is_user() {
+        true
+    } else if requested_parent.is_empty() {
+        existing.parent.is_none()
+    } else {
+        caller_children(call, requested_parent)
+            .await?
+            .iter()
+            .any(|child| child.object_id() == existing.object_id())
+    };
+    if !under_requested_parent {
         let place = if parent.is_empty() {
             "with no parent".to_string()
+        } else if parent == requested_parent {
+            format!("as a child of a deleted sandbox that was named '{parent}'")
         } else {
             format!("as a child of '{parent}'")
         };
@@ -1458,8 +1492,6 @@ fn child_summary(sandbox: &Sandbox) -> Value {
 
 /// The workspace a user's bridge names; sandboxes never send it.
 const WORKSPACE_HEADER: &str = "x-openshell-workspace";
-/// A user's workspace when the bridge names none, as in the CLI.
-const DEFAULT_WORKSPACE: &str = "default";
 
 /// One tool call: the connection, the caller's headers and, for a user, the
 /// workspace to act in. A sandbox caller has no workspace here; its handlers
@@ -1743,9 +1775,37 @@ mod tests {
             (Some(user(IdentityProvider::Mtls)), StatusCode::OK),
             (Some(sandbox_principal("lead")), StatusCode::OK),
         ] {
-            let (status, _) = post_mcp(connection(caller), &[], initialize()).await;
+            let (status, _) = post_mcp(
+                connection(caller),
+                &[(WORKSPACE_HEADER, "default")],
+                initialize(),
+            )
+            .await;
             assert_eq!(status, expected);
         }
+    }
+
+    /// A user names the workspace on every request, as a gRPC request does.
+    /// A sandbox acts in its own and sends none.
+    #[tokio::test]
+    async fn a_user_request_that_names_no_workspace_is_refused() {
+        let initialize = || rpc("initialize", json!({"protocolVersion": "2025-06-18"}));
+        for headers in [&[][..], &[(WORKSPACE_HEADER, "")][..]] {
+            let (status, _) = post_mcp(
+                connection(Some(user(IdentityProvider::Oidc))),
+                headers,
+                initialize(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _) = post_mcp(
+            connection(Some(sandbox_principal("lead"))),
+            &[],
+            initialize(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1788,7 +1848,7 @@ mod tests {
         // The connection's gRPC stack panics if called.
         let (status, reply) = post_mcp(
             connection(Some(user(IdentityProvider::Oidc))),
-            &[],
+            &[(WORKSPACE_HEADER, "default")],
             rpc("tools/list", json!({})),
         )
         .await;
@@ -2360,9 +2420,9 @@ mod tests {
         let invalid = "invalid_argument";
         for (arguments, error, message) in [
             (
-                json!({"name": "w", "command": ["ls"], "background": true}),
+                json!({"name": "w", "command": ["ls"], "shell": true}),
                 invalid,
-                "unknown argument 'background'",
+                "unknown argument 'shell'",
             ),
             (
                 json!({"name": "w", "command": ["ls"], "stdin": big}),

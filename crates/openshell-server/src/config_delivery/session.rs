@@ -2516,6 +2516,65 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
         }
     }
 
+    /// A gateway that turns child sandboxes on or off changes nothing else in
+    /// a sandbox's configuration, so the door flag alone must make the update
+    /// a new one, for an admitted configuration and for a rejected one.
+    #[test]
+    fn a_door_toggle_is_delivered_and_not_suppressed_as_unchanged() {
+        let registry = SupervisorSessionRegistry::new();
+        let snapshot = SandboxConfigSnapshot {
+            configuration_admitted: true,
+            config_revision: 7,
+            ..Default::default()
+        };
+        let with = |snapshot: SandboxConfigSnapshot| SupervisorConfig {
+            sandbox_config: snapshot,
+            provider_environment: ProviderEnvironmentSnapshot::default(),
+        };
+        let (mut slots, bootstrap) =
+            register_bootstrapped_session(&registry, "sb-1", "session-1", with(snapshot.clone()));
+        answer_bootstrap(
+            &registry,
+            "sb-1",
+            "session-1",
+            &bootstrap,
+            ConfigApplyOutcome::Applied,
+        );
+        assert_eq!(
+            registry.deliver_config("sb-1", "session-1", with(snapshot.clone())),
+            DeliveryDisposition::SuppressedUnchanged
+        );
+        assert_eq!(
+            registry.deliver_config(
+                "sb-1",
+                "session-1",
+                with(SandboxConfigSnapshot {
+                    child_sandboxes_enabled: true,
+                    ..snapshot
+                })
+            ),
+            DeliveryDisposition::Queued
+        );
+        assert!(take_update(&mut slots).is_some());
+
+        // A rejected configuration has revision zero, so the flag is all that
+        // tells two of them apart.
+        let rejected = |child_sandboxes_enabled| SandboxConfigSnapshot {
+            configuration_admitted: false,
+            configuration_error: "stored policy is invalid".into(),
+            child_sandboxes_enabled,
+            ..Default::default()
+        };
+        assert_ne!(
+            ConfigFingerprint::of(&rejected(false)),
+            ConfigFingerprint::of(&rejected(true))
+        );
+        assert_eq!(
+            ConfigFingerprint::of(&rejected(true)),
+            ConfigFingerprint::of(&rejected(true))
+        );
+    }
+
     #[tokio::test]
     async fn poll_mode_gateway_does_not_enable_apply() {
         let state = state_with_sandbox("sb-poll-apply").await;

@@ -52,8 +52,10 @@ pub enum MutationScope<'a> {
         workspace: &'a str,
         sandbox_id: &'a str,
     },
-    /// Creation of a child sandbox. Also excludes other writers of the parent,
-    /// so concurrent creates under one parent count its children in turn.
+    /// A change to a child sandbox that depends on its parent: creating it,
+    /// attaching a provider to it, or copying the parent's policy into it.
+    /// Also excludes other writers of the parent, so concurrent creates under
+    /// one parent count its children in turn.
     ChildSandbox {
         workspace: &'a str,
         sandbox_id: &'a str,

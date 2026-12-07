@@ -13022,6 +13022,48 @@ mod tests {
         .expect("terminal finalization should delete before the supervisor disconnects");
     }
 
+    /// With child sandboxes on, a delete first checks for children. An
+    /// ephemeral sandbox cannot be a parent, so it has none, and its
+    /// automatic cleanup still deletes it.
+    #[tokio::test]
+    async fn ephemeral_cleanup_still_deletes_with_child_sandboxes_on() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone())
+            .await
+            .with_child_sandboxes(true);
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+        sandbox.metadata.as_mut().unwrap().annotations.insert(
+            "openshell.nvidia.com/retention".to_string(),
+            "ephemeral".to_string(),
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        runtime
+            .supervisor_session_connected("sb-1", "instance-1")
+            .await
+            .unwrap();
+        runtime
+            .report_main_process_exit("sb-1", "instance-1", 0)
+            .await
+            .unwrap();
+        runtime
+            .finalize_main_process_exit("sb-1", "instance-1")
+            .await
+            .unwrap();
+
+        runtime
+            .cleanup_finalized_ephemeral_sandbox("sb-1", "instance-1")
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while driver.delete_calls() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the ephemeral sandbox is deleted");
+    }
+
     #[tokio::test]
     async fn finalized_ephemeral_cleanup_skips_retained_and_restarting_sandboxes() {
         for (retention, restart_policy, exit_code) in [

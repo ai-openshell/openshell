@@ -1516,8 +1516,10 @@ message CreateSandboxRequest {
   repeated SandboxServiceExposure service_exposures = 9;
   // EXPERIMENTAL: Optional name of a sandbox in the same workspace to create
   // this sandbox under, as its child. The parent cannot itself be a child.
-  // Empty creates a sandbox with no parent. This API and its behavior may
-  // change or be removed.
+  // Empty creates a sandbox with no parent. Refused with FAILED_PRECONDITION
+  // while the gateway has child sandboxes off, and with NOT_FOUND when no
+  // sandbox has that name. This API and its behavior may change or be
+  // removed.
   string parent = 10;
 }
 

@@ -1394,8 +1394,9 @@ impl CallerAuthenticator {
         headers: &http::HeaderMap,
         path: &str,
     ) -> Result<Principal, tonic::Status> {
-        let chain = self.authenticator_chain.clone();
-        let peer_identity = self.peer_identity.clone();
+        // Borrowed: only the branch that builds a principal copies anything.
+        let chain = self.authenticator_chain.as_ref();
+        let peer_identity = self.peer_identity.as_ref();
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
         let operator = self.operator.clone();
@@ -1444,7 +1445,9 @@ impl CallerAuthenticator {
             match chain.authenticate(headers, path).await {
                 Ok(Authentication::Accepted(p)) => p,
                 Ok(outcome) => match (mtls_auth_enabled, peer_identity) {
-                    (true, Some(identity)) => Principal::User(UserPrincipal { identity }),
+                    (true, Some(identity)) => Principal::User(UserPrincipal {
+                        identity: identity.clone(),
+                    }),
                     _ if allow_unauthenticated_users => unauthenticated_dev_user_principal(),
                     _ => {
                         let (mechanism, reason) = match outcome {
@@ -1484,7 +1487,9 @@ impl CallerAuthenticator {
                 );
                 return Err(tonic::Status::unauthenticated("missing client certificate"));
             };
-            Principal::User(UserPrincipal { identity })
+            Principal::User(UserPrincipal {
+                identity: identity.clone(),
+            })
         } else if allow_unauthenticated_users {
             unauthenticated_dev_user_principal()
         } else {
@@ -1536,8 +1541,6 @@ where
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let caller_authenticator = self.caller_authenticator();
-        // Service discovery rechecks a bearer token later with the same chain.
-        let chain = caller_authenticator.authenticator_chain.clone();
         let authz_policy = self.authz_policy.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
@@ -1642,7 +1645,8 @@ where
 
             if path.starts_with("/openshell.v1.ServiceDiscovery/")
                 && req.headers().contains_key(http::header::AUTHORIZATION)
-                && let Some(chain) = &chain
+                // Service discovery rechecks a bearer token with the same chain.
+                && let Some(chain) = &caller_authenticator.authenticator_chain
             {
                 let recheck = crate::grpc::service_discovery::BearerRecheck {
                     chain: chain.clone(),
