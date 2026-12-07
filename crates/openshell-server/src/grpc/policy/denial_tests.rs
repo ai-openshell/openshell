@@ -143,7 +143,7 @@ async fn a_denial_is_composed_into_the_delivered_policy() {
 
     let after = delivered(&state, "sb-1", "dev").await;
     let source = after.policy.as_ref().expect("policy").cedar_source();
-    assert_eq!(forbids(source), 2, "{source}");
+    assert_eq!(forbids(source), 1, "{source}");
     assert!(source.contains("api.github.com:443"), "{source}");
     assert!(source.contains("/usr/bin/gh"), "{source}");
     assert_ne!(after.policy_hash, before.policy_hash);
@@ -200,7 +200,34 @@ async fn a_denial_writes_a_revision_of_the_unchanged_policy() {
     // denial.
     let config = delivered(&state, "sb-1", "dev").await;
     assert_eq!(config.version, 2);
-    assert_eq!(forbids(config.policy.expect("policy").cedar_source()), 2);
+    assert_eq!(forbids(config.policy.expect("policy").cedar_source()), 1);
+}
+
+#[tokio::test]
+async fn a_denial_on_a_native_tcp_endpoint_keeps_the_policy_loadable() {
+    // A request-level forbid would make a native TCP endpoint inspected,
+    // which a Cedar policy cannot state; a denial only denies connections.
+    let state = test_server_state().await;
+    let tcp = r#"@transport("tcp")
+permit (
+    principal,
+    action == Sandbox::Action::"NetworkConnect",
+    resource == Sandbox::NetworkEndpoint::"redis.internal:6379"
+);"#;
+    add_sandbox(&state, "sb-1", "dev", cedar(tcp)).await;
+    update(
+        &state,
+        "dev",
+        vec![deny("redis.internal", 6379, Some("/usr/bin/redis-cli"))],
+    )
+    .await
+    .expect("denial accepted");
+    let policy = delivered(&state, "sb-1", "dev")
+        .await
+        .policy
+        .expect("policy");
+    assert_eq!(forbids(policy.cedar_source()), 1);
+    validate_and_canonicalize_policy(policy).expect("the delivered policy loads");
 }
 
 #[tokio::test]
@@ -227,7 +254,7 @@ async fn the_same_denial_twice_is_stored_once() {
     assert_eq!(first.version, second.version);
     assert_eq!(
         forbids(second.policy.as_ref().expect("policy").cedar_source()),
-        2
+        1
     );
 }
 

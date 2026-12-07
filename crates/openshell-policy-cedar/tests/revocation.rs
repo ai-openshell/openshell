@@ -6,9 +6,7 @@
 
 use openshell_policy_cedar::composition::{PolicyEffect, compose, policy_entries};
 use openshell_policy_cedar::revocation::{Revocation, compile};
-use openshell_policy_cedar::{
-    CedarEngine, CedarEngineError, Decision, HttpRequestInput, NetworkConnectRequest,
-};
+use openshell_policy_cedar::{CedarEngine, CedarEngineError, Decision, NetworkConnectRequest};
 
 const GRANTS: &str = r#"
 permit (
@@ -107,44 +105,51 @@ fn a_binary_glob_revocation_uses_the_glob_set() {
 }
 
 #[test]
-fn a_revocation_also_denies_requests_inside_an_open_tunnel() {
+fn a_revocation_denies_only_the_connection_and_leaves_inspection_unchanged() {
     let layer = compile(&[Revocation::Endpoint {
         host: "api.github.com".to_string(),
         port: 443,
     }])
     .expect("compiles");
-    let http_grant = r#"
+    let entries = policy_entries(&layer).expect("parses");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].effect, PolicyEffect::Forbid);
+    assert!(
+        entries[0].text.contains("NetworkConnect"),
+        "{}",
+        entries[0].text
+    );
+    assert!(!layer.contains("HttpRequest"), "{layer}");
+
+    // An endpoint the grants leave uninspected stays uninspected.
+    let engine = CedarEngine::from_policy_str(&compose(&[GRANTS, &layer]).expect("composes"))
+        .expect("loads");
+    assert!(engine.l7_endpoint("api.github.com", 443).is_none());
+}
+
+#[test]
+fn a_revocation_composes_with_a_native_tcp_endpoint() {
+    let tcp = r#"
+@transport("tcp")
 permit (
     principal,
-    action == Sandbox::Action::"HttpRequest",
-    resource == Sandbox::NetworkEndpoint::"api.github.com:443"
+    action == Sandbox::Action::"NetworkConnect",
+    resource == Sandbox::NetworkEndpoint::"redis.internal:6379"
 );
 "#;
-    let composed = compose(&[http_grant, &layer]).expect("composes");
-    let entries = policy_entries(&composed).expect("parses");
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| entry.effect == PolicyEffect::Forbid)
-            .count(),
-        2
-    );
-    let engine = CedarEngine::from_policy_str(&composed).expect("loads");
-    let request = HttpRequestInput {
-        user: "sandbox".to_string(),
-        group: "sandbox".to_string(),
-        binary_path: "/usr/bin/gh".to_string(),
-        host: "api.github.com".to_string(),
-        port: 443,
-        method: "GET".to_string(),
-        path: "/repos".to_string(),
-        ..HttpRequestInput::default()
-    };
-    let evaluation = engine.evaluate_l7(&request).expect("evaluates");
-    assert!(
-        matches!(evaluation.decision, Decision::Deny { .. }),
-        "{evaluation:?}"
-    );
+    let layer = compile(&[Revocation::EndpointBinary {
+        host: "redis.internal".to_string(),
+        port: 6379,
+        binary_path: "/usr/bin/redis-cli".to_string(),
+    }])
+    .expect("compiles");
+    let engine = CedarEngine::from_policy_str(&compose(&[tcp, &layer]).expect("composes"))
+        .expect("a native TCP endpoint with a denial loads");
+    let mut request = connect("redis.internal", "/usr/bin/redis-cli");
+    request.port = 6379;
+    assert!(!allowed(&engine, &request));
+    request.binary_path = "/usr/bin/other".to_string();
+    assert!(allowed(&engine, &request));
 }
 
 #[test]

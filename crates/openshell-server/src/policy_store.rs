@@ -37,6 +37,21 @@ pub struct AtomicPolicyRevisionWrite {
     /// Populate the create-time baseline, or replace it while startup admission
     /// is blocked and no workload has consumed the static restrictions.
     pub backfill_policy: Option<ProtoSandboxPolicy>,
+    /// Objects created in the same transaction as the revision, such as the
+    /// records of a policy layer the revision records a change to. A name
+    /// already taken fails the whole write with a unique violation.
+    pub scoped_objects: Vec<ScopedObjectCreate>,
+}
+
+/// An object [`AtomicPolicyRevisionWrite`] creates beside the revision.
+#[derive(Debug, Clone)]
+pub struct ScopedObjectCreate {
+    pub object_type: String,
+    pub id: String,
+    pub name: String,
+    pub workspace: String,
+    pub scope: String,
+    pub payload: Vec<u8>,
 }
 
 pub fn policy_record_for_atomic_write(
@@ -740,6 +755,7 @@ mod tests {
             expected_resource_version: 0,
             annotations: HashMap::new(),
             backfill_policy: Some(replacement.clone()),
+            scoped_objects: Vec::new(),
         };
         for activated in [None, Some(false), Some(true)] {
             for state in [Admission::Pending, Admission::Rejected, Admission::Accepted] {

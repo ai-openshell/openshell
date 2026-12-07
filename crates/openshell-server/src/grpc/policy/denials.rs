@@ -16,7 +16,8 @@ use openshell_policy::NetworkDenial;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
-use crate::persistence::{PersistenceError, Store};
+use crate::persistence::Store;
+use crate::policy_store::ScopedObjectCreate;
 
 /// Object type of a stored denial.
 pub const NETWORK_DENIAL_OBJECT_TYPE: &str = "sandbox_network_denial";
@@ -76,18 +77,25 @@ pub(super) async fn load_denials(
     Ok(denials.into_iter().collect())
 }
 
-/// Stores `denials` for the sandbox and returns the record ids of those that
-/// were new.
-///
-/// Each denial is checked to compile before any is stored. A denial the
-/// sandbox already has is kept once.
-pub(super) async fn add_denials(
+/// A change to a sandbox's denials, ready to commit with the revision that
+/// records it.
+pub(super) struct DenialChange {
+    /// Every denial the sandbox holds once the change commits.
+    pub(super) denials: Vec<NetworkDenial>,
+    /// The records of the new denials, created in the revision's transaction.
+    pub(super) records: Vec<ScopedObjectCreate>,
+}
+
+/// Prepares adding `denials` to the sandbox: checks that each compiles and
+/// that the sandbox stays within its limit, and builds the records of those
+/// it does not hold yet. Nothing is written.
+pub(super) async fn prepare_denials(
     store: &Store,
     workspace: &str,
     sandbox_id: &str,
     denials: &[NetworkDenial],
     annotations: &std::collections::HashMap<String, String>,
-) -> Result<Vec<String>, Status> {
+) -> Result<DenialChange, Status> {
     openshell_policy::cedar_denial_layer(denials)
         .map_err(|violation| Status::invalid_argument(violation.to_string()))?;
 
@@ -107,50 +115,30 @@ pub(super) async fn add_denials(
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let mut added = Vec::new();
-    for denial in new {
-        let payload = serde_json::to_vec(&StoredDenial {
-            host: denial.host.clone(),
-            port: denial.port,
-            binary_path: denial.binary_path.clone(),
-            annotations: annotations.clone(),
+    let records = new
+        .iter()
+        .map(|denial| {
+            let payload = serde_json::to_vec(&StoredDenial {
+                host: denial.host.clone(),
+                port: denial.port,
+                binary_path: denial.binary_path.clone(),
+                annotations: annotations.clone(),
+            })
+            .map_err(|e| Status::internal(format!("encode network denial failed: {e}")))?;
+            Ok(ScopedObjectCreate {
+                object_type: NETWORK_DENIAL_OBJECT_TYPE.to_string(),
+                id: uuid::Uuid::new_v4().to_string(),
+                name: record_name(sandbox_id, denial),
+                workspace: workspace.to_string(),
+                scope: sandbox_id.to_string(),
+                payload,
+            })
         })
-        .map_err(|e| Status::internal(format!("encode network denial failed: {e}")))?;
-        let id = uuid::Uuid::new_v4().to_string();
-        match store
-            .create_scoped(
-                NETWORK_DENIAL_OBJECT_TYPE,
-                &id,
-                &record_name(sandbox_id, &denial),
-                workspace,
-                sandbox_id,
-                &payload,
-                None,
-            )
-            .await
-        {
-            Ok(_) => added.push(id),
-            // A concurrent update stored the same denial.
-            Err(PersistenceError::UniqueViolation { .. }) => {}
-            Err(e) => {
-                remove_denials(store, &added).await;
-                return Err(Status::internal(format!(
-                    "store network denial failed: {e}"
-                )));
-            }
-        }
-    }
-    Ok(added)
-}
-
-/// Removes denial records by id, best effort. Undoes [`add_denials`] when the
-/// revision that records the change cannot be written.
-pub(super) async fn remove_denials(store: &Store, ids: &[String]) {
-    for id in ids {
-        if let Err(error) = store.delete(NETWORK_DENIAL_OBJECT_TYPE, id).await {
-            tracing::warn!(%error, denial_id = %id, "failed to remove a network denial");
-        }
-    }
+        .collect::<Result<_, Status>>()?;
+    let mut denials: Vec<_> = existing.into_iter().collect();
+    denials.extend(new);
+    denials.sort();
+    Ok(DenialChange { denials, records })
 }
 
 /// Composes `denials` last into a Cedar policy. A YAML policy, or no denials,

@@ -1877,7 +1877,7 @@ pub fn compose_cedar_sources(
 }
 
 /// Compiles `denials` into the Cedar layer the gateway composes after a
-/// sandbox's own and gateway-wide layers: one `forbid` per action for each
+/// sandbox's own and gateway-wide layers: one connection `forbid` for each
 /// denial. No denials compile to an empty layer.
 ///
 /// # Errors

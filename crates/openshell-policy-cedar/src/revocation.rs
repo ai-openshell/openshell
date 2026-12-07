@@ -10,6 +10,13 @@
 //! as a layer of their own and composes it with the others; see
 //! [`compose`](crate::composition::compose).
 //!
+//! A revocation denies the connection, the `NetworkConnect` action, and never
+//! names the endpoint in an `HttpRequest` policy: naming an endpoint there
+//! makes it inspected, so a request-level `forbid` would change how the
+//! endpoint's traffic is handled, and a native TCP endpoint cannot be
+//! inspected at all. Open connections are covered without it, because a Cedar
+//! sandbox closes them when its policy changes.
+//!
 //! The generated text is parsed again before it is returned, so a revocation
 //! that does not compile never reaches an engine.
 
@@ -42,8 +49,8 @@ pub enum Revocation {
     },
 }
 
-/// Compiles `revocations` into a policy set of `forbid` policies, two for
-/// each revocation: one for the connection and one for each request inside it.
+/// Compiles `revocations` into a policy set of `forbid` policies, one
+/// `NetworkConnect` forbid for each revocation.
 ///
 /// Returns an empty string for no revocations.
 ///
@@ -65,19 +72,18 @@ pub fn compile(revocations: &[Revocation]) -> Result<String, CedarEngineError> {
         };
         let endpoint = endpoint_literal(host, port)?;
         let condition = binary.map(binary_condition).transpose()?;
-        for action in [actions::NETWORK_CONNECT, actions::HTTP_REQUEST] {
-            // Writing to a String cannot fail.
-            let _ = write!(
-                text,
-                "forbid (\n    principal,\n    action == {}::\"{action}\",\n    resource == {}::\"{endpoint}\"\n)",
-                actions::ACTION_TYPE,
-                entity_types::NETWORK_ENDPOINT,
-            );
-            if let Some(condition) = &condition {
-                let _ = write!(text, "\nwhen {{ {condition} }}");
-            }
-            text.push_str(";\n\n");
+        // Writing to a String cannot fail.
+        let _ = write!(
+            text,
+            "forbid (\n    principal,\n    action == {}::\"{}\",\n    resource == {}::\"{endpoint}\"\n)",
+            actions::ACTION_TYPE,
+            actions::NETWORK_CONNECT,
+            entity_types::NETWORK_ENDPOINT,
+        );
+        if let Some(condition) = &condition {
+            let _ = write!(text, "\nwhen {{ {condition} }}");
         }
+        text.push_str(";\n\n");
     }
     let text = text.trim_end().to_string();
     if !text.is_empty() {

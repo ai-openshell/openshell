@@ -252,9 +252,11 @@ pub enum PolicyMergeOp {
     DenyRequests(NetworkDenial),
 }
 
-/// Requests a Cedar sandbox is denied: connections to one endpoint, and the
-/// requests inside them, from every binary or from one binary and the
-/// processes it launched.
+/// Connections a Cedar sandbox is denied to one endpoint.
+///
+/// A denial covers every binary, or one binary and the processes it launched.
+/// Open connections close when the sandbox's policy changes, so the denial
+/// covers them too.
 ///
 /// A denial overrides every grant that would allow the request, so it only
 /// narrows access. The gateway keeps denials apart from the sandbox's policy

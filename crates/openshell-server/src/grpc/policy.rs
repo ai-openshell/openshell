@@ -18,9 +18,9 @@ mod discovery_inputs;
 mod endpoint_status;
 #[cfg(all(test, feature = "experimental"))]
 mod global_cedar_tests;
+mod provisioning_clock;
 #[cfg(all(test, not(feature = "experimental")))]
 mod stable_global_cedar_tests;
-mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
 pub use config_inputs::{SandboxConfigInputs, load_sandbox_config_inputs};
@@ -48,6 +48,7 @@ use crate::persistence::ObjectType;
 use crate::persistence::{
     DraftChunkRecord, ObjectId, ObjectListQuery, ObjectName, ObjectWorkspace, PolicyRecord, Store,
 };
+use crate::policy_store::ScopedObjectCreate;
 use crate::policy_store::{AtomicPolicyRevisionWrite, PolicyStoreExt};
 use crate::provider_profile_sources::EffectiveProviderProfileCatalog;
 #[cfg(test)]
@@ -2629,15 +2630,15 @@ async fn validate_global_change_for_cedar_sandboxes(
                 continue;
             }
             let own = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
+            let network_denials =
+                denials::load_denials(state.store.as_ref(), sandbox.object_id()).await?;
             let result = (|| {
                 let before = match previous {
                     Some(global) => compose_global_cedar(own.clone(), global)?,
                     None => own.clone(),
                 };
-                let after = match next {
-                    Some(global) => validate_composed_with_global_cedar(&own, global)?,
-                    None => own.clone(),
-                };
+                // The whole policy the sandbox would receive, denials included.
+                let after = validate_effective_cedar(&own, next, &network_denials)?;
                 validate_static_fields_unchanged(&before, &after)
             })();
             if let Err(error) = result {
@@ -4909,7 +4910,7 @@ async fn handle_update_config_inner(
                     "sandbox was modified concurrently; reload it and retry",
                 ));
             }
-            let added = denials::add_denials(
+            let change = denials::prepare_denials(
                 state.store.as_ref(),
                 &workspace,
                 &sandbox_id,
@@ -4917,10 +4918,13 @@ async fn handle_update_config_inner(
                 &req.annotations,
             )
             .await?;
+            let added = change.records.len();
             // As a YAML merge does, a change writes a revision, so the
             // sandbox's history, load status, and provenance record it. The
-            // sandbox's own policy is unchanged; the denials live apart.
-            let (version, hash) = if added.is_empty() {
+            // sandbox's own policy is unchanged; the new denial records are
+            // created in the revision's transaction, so neither commits
+            // without the other.
+            let (version, hash) = if added == 0 {
                 response_annotations = persist_update_config_annotations(
                     state,
                     &sandbox_id,
@@ -4931,28 +4935,32 @@ async fn handle_update_config_inner(
                 .await?;
                 current_policy_version_and_hash(state.store.as_ref(), &sandbox).await?
             } else {
+                // The supervisor must be able to load what the gateway will
+                // deliver, so the whole composed policy is checked first.
+                let own = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
+                let global = match global_policy_effect(
+                    decode_policy_from_global_settings(&global_settings)?,
+                    true,
+                ) {
+                    GlobalPolicyEffect::ComposeCedar(global) => Some(global),
+                    _ => None,
+                };
+                validate_effective_cedar(&own, global.as_ref(), &change.denials)?;
                 let context = AtomicPolicyWriteContext {
                     expected_resource_version: req.expected_resource_version,
                     provenance: &req.annotations,
                     annotations: &req.annotations,
                 };
-                match write_unchanged_policy_revision(
+                let (version, hash, updated) = write_unchanged_policy_revision(
                     state.store.as_ref(),
                     &sandbox,
                     &workspace,
                     &context,
+                    change.records,
                 )
-                .await
-                {
-                    Ok((version, hash, updated)) => {
-                        response_annotations = sandbox_metadata_annotations(&updated);
-                        (u32::try_from(version).unwrap_or(0), hash)
-                    }
-                    Err(error) => {
-                        denials::remove_denials(state.store.as_ref(), &added).await;
-                        return Err(error);
-                    }
-                }
+                .await?;
+                response_annotations = sandbox_metadata_annotations(&updated);
+                (u32::try_from(version).unwrap_or(0), hash)
             };
             for denial in &denials {
                 emit_gateway_policy_audit_log(
@@ -4970,11 +4978,11 @@ async fn handle_update_config_inner(
             info!(
                 sandbox_id = %sandbox_id,
                 requested = denials.len(),
-                added = added.len(),
+                added,
                 version,
                 "UpdateConfig: stored network denials"
             );
-            if !added.is_empty() {
+            if added > 0 {
                 state.sandbox_watch_bus.notify(&sandbox_id);
                 publish_sandbox_config_update(state, &sandbox_id);
             }
@@ -5126,8 +5134,16 @@ async fn handle_update_config_inner(
     new_policy = validate_and_canonicalize_policy(new_policy)?;
     let backfill_policy = should_backfill_policy.then(|| new_policy.clone());
     validate_policy_safety(&new_policy)?;
-    if let GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
-        validate_composed_with_global_cedar(&new_policy, global_policy)?;
+    if new_policy.is_cedar() {
+        let network_denials =
+            denials::load_denials(state.store.as_ref(), sandbox.object_id()).await?;
+        let global_policy = match &global {
+            GlobalPolicyEffect::ComposeCedar(global_policy) => Some(global_policy),
+            _ => None,
+        };
+        if global_policy.is_some() || !network_denials.is_empty() {
+            validate_effective_cedar(&new_policy, global_policy, &network_denials)?;
+        }
     }
     crate::middleware::validate_policy(state.middleware_registry.as_ref(), &new_policy).await?;
     let provider_layers =
@@ -5215,6 +5231,7 @@ async fn handle_update_config_inner(
                 expected_resource_version: req.expected_resource_version,
                 annotations: req.annotations.clone(),
                 backfill_policy: backfill_policy.clone(),
+                scoped_objects: Vec::new(),
             };
 
             match state.store.put_policy_revision_atomic(&write).await {
@@ -8026,6 +8043,7 @@ async fn write_unchanged_policy_revision(
     sandbox: &Sandbox,
     workspace: &str,
     context: &AtomicPolicyWriteContext<'_>,
+    scoped_objects: Vec<ScopedObjectCreate>,
 ) -> Result<(i64, String, Sandbox), Status> {
     let sandbox_id = sandbox.object_id();
     for attempt in 1..=MERGE_RETRY_LIMIT {
@@ -8058,6 +8076,7 @@ async fn write_unchanged_policy_revision(
                 expected_resource_version: context.expected_resource_version,
                 annotations: context.annotations.clone(),
                 backfill_policy: None,
+                scoped_objects: scoped_objects.clone(),
             })
             .await;
         match write {
@@ -8070,6 +8089,12 @@ async fn write_unchanged_policy_revision(
                     "write_unchanged_policy_revision: version conflict, retrying"
                 );
                 tokio::task::yield_now().await;
+            }
+            // A concurrent request created one of the same records.
+            Err(crate::persistence::PersistenceError::UniqueViolation { .. }) => {
+                return Err(Status::aborted(
+                    "the sandbox's policy changed concurrently; retry the request",
+                ));
             }
             Err(e) => {
                 return Err(super::persistence_error_to_status(
@@ -8415,6 +8440,7 @@ async fn apply_merge_operations_with_retry(
                     expected_resource_version: context.expected_resource_version,
                     annotations: context.annotations.clone(),
                     backfill_policy: None,
+                    scoped_objects: Vec::new(),
                 })
                 .await
                 .map(Some)
@@ -8965,20 +8991,41 @@ fn validate_composed_with_global_cedar(
     own: &ProtoSandboxPolicy,
     global: &ProtoSandboxPolicy,
 ) -> Result<ProtoSandboxPolicy, Status> {
-    let composed = compose_cedar_layers(own.clone(), global).map_err(|violation| {
+    validate_effective_cedar(own, Some(global), &[])
+}
+
+/// Composes the policy the gateway delivers to a Cedar sandbox, from its own
+/// policy, the gateway-wide Cedar policy if one is set, and its denials, and
+/// checks it as a submitted policy is checked. A change to any layer is
+/// refused here rather than delivered as a policy the supervisor cannot load.
+fn validate_effective_cedar(
+    own: &ProtoSandboxPolicy,
+    global: Option<&ProtoSandboxPolicy>,
+    network_denials: &[openshell_policy::NetworkDenial],
+) -> Result<ProtoSandboxPolicy, Status> {
+    let composed = match global {
+        Some(global) => compose_cedar_layers(own.clone(), global).map_err(|violation| {
+            Status::invalid_argument(format!(
+                "the policy does not compose with the gateway-wide Cedar policy: {violation}"
+            ))
+        })?,
+        None => own.clone(),
+    };
+    let composed = denials::apply_denials(composed, network_denials).map_err(|error| {
         Status::invalid_argument(format!(
-            "the policy does not compose with the gateway-wide Cedar policy: {violation}"
+            "the policy does not compose with the sandbox's network denials: {}",
+            error.message()
         ))
     })?;
     let composed = validate_and_canonicalize_policy(composed).map_err(|error| {
         Status::invalid_argument(format!(
-            "the policy composed with the gateway-wide Cedar policy is invalid: {}",
+            "the composed policy is invalid: {}",
             error.message()
         ))
     })?;
     validate_policy_safety(&composed).map_err(|error| {
         Status::invalid_argument(format!(
-            "the policy composed with the gateway-wide Cedar policy is unsafe: {}",
+            "the composed policy is unsafe: {}",
             error.message()
         ))
     })?;

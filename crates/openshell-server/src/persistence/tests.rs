@@ -1612,6 +1612,91 @@ async fn assert_initial_policy_history_is_insert_only(store: &Store) {
     assert_eq!(store.list_policies(&id, 10, 0).await.unwrap().len(), 2);
 }
 
+async fn policy_atomic_write_creates_scoped_objects_all_or_nothing(store: &Store) {
+    store
+        .put_message(&policy_test_sandbox("sandbox-scoped", "scoped"))
+        .await
+        .unwrap();
+    let policy = SandboxPolicy {
+        version: 1,
+        ..Default::default()
+    };
+    let object = |id: &str, name: &str| crate::policy_store::ScopedObjectCreate {
+        object_type: "test_scoped".to_string(),
+        id: id.to_string(),
+        name: name.to_string(),
+        workspace: "default".to_string(),
+        scope: "sandbox-scoped".to_string(),
+        payload: b"{}".to_vec(),
+    };
+    let write = |version: i64, scoped_objects| AtomicPolicyRevisionWrite {
+        id: format!("policy-scoped-{version}"),
+        sandbox_id: "sandbox-scoped".to_string(),
+        workspace: "default".to_string(),
+        version,
+        policy_payload: policy.encode_to_vec(),
+        policy_hash: format!("hash-scoped-{version}"),
+        provenance: StdHashMap::new(),
+        expected_resource_version: 0,
+        annotations: StdHashMap::new(),
+        backfill_policy: None,
+        scoped_objects,
+    };
+
+    store
+        .put_policy_revision_atomic(&write(1, vec![object("scoped-1", "sandbox-scoped/a")]))
+        .await
+        .expect("the revision and its object commit together");
+
+    // A name already taken fails the whole write: no revision and no object.
+    let error = store
+        .put_policy_revision_atomic(&write(
+            2,
+            vec![
+                object("scoped-2", "sandbox-scoped/b"),
+                object("scoped-3", "sandbox-scoped/a"),
+            ],
+        ))
+        .await
+        .expect_err("a duplicate name fails the write");
+    assert!(
+        matches!(error, PersistenceError::UniqueViolation { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        store
+            .get_latest_policy("sandbox-scoped")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    let objects = store
+        .list_by_scope("test_scoped", "sandbox-scoped", 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        objects.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["scoped-1"]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_policy_atomic_write_creates_scoped_objects_all_or_nothing() {
+    policy_atomic_write_creates_scoped_objects_all_or_nothing(&test_store().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_policy_atomic_write_creates_scoped_objects_all_or_nothing() {
+    let schema = super::test_postgres::TestSchema::create("policy_scoped_objects").await;
+    let store = schema.connect_store().await;
+    policy_atomic_write_creates_scoped_objects_all_or_nothing(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 #[tokio::test]
 async fn policy_atomic_write_commits_revision_provenance_and_sandbox_projection() {
     let store = test_store().await;
@@ -1643,6 +1728,7 @@ async fn policy_atomic_write_commits_revision_provenance_and_sandbox_projection(
             expected_resource_version: current_version,
             annotations: provenance.clone(),
             backfill_policy: Some(policy.clone()),
+            scoped_objects: Vec::new(),
         })
         .await
         .unwrap();
@@ -1712,6 +1798,7 @@ async fn policy_atomic_write_rolls_back_sandbox_when_revision_insert_conflicts()
             expected_resource_version: before_version,
             annotations: StdHashMap::from([("signature".to_string(), "new".to_string())]),
             backfill_policy: Some(policy),
+            scoped_objects: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1757,6 +1844,7 @@ async fn policy_atomic_write_persists_workspace() {
             expected_resource_version: current_version,
             annotations: StdHashMap::new(),
             backfill_policy: Some(policy),
+            scoped_objects: Vec::new(),
         })
         .await
         .unwrap();
