@@ -11,14 +11,12 @@
 //! The upstream server runs on the test host ([`host_server_support`]) and
 //! the sandbox reaches it as `host.openshell.internal`.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use host_server_support::HttpRecorder;
-use testkit::policy;
-use testkit::sdk::raw::proto;
-use testkit::{Context, PYTHON_BINARIES, Result, ResultExt as _, Sandbox};
-
-const TEST_HOST: &str = "host.openshell.internal";
+use host_server_support::{HttpRecorder, TEST_HOST, allow_host};
+use sandbox_clients_support::{Request, connect, http, resolve};
+use testkit::{Context, Result, ResultExt as _, Sandbox, policy};
 
 /// How long the client keeps the address before connecting again.
 ///
@@ -40,100 +38,104 @@ const TEST_HOST: &str = "host.openshell.internal";
 /// same refresh path.
 const CACHED_ADDRESS_AGE: Duration = Duration::from_secs(33);
 
-/// Resolves `TEST_HOST` the way a client does and prints the synthetic IPv4
-/// address policy DNS handed out.
-const RESOLVE: &str = r#"
-import socket, sys
-answers = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), socket.AF_INET, socket.SOCK_STREAM)
-synthetic = [a[4][0] for a in answers if a[4][0].startswith(("198.18.", "198.19."))]
-if not synthetic:
-    sys.exit(f"no policy DNS address for {sys.argv[1]}: {answers}")
-print(synthetic[0])
-"#;
-
-/// Connects to the address in `argv[1]` on the port in `argv[2]`, as a client
-/// with a cached answer does, and prints the response.
-const CONNECT: &str = r#"
-import socket, sys
-address, port = sys.argv[1], int(sys.argv[2])
-with socket.create_connection((address, port), timeout=10) as conn:
-    conn.sendall(f"GET / HTTP/1.1\r\nHost: host.openshell.internal:{port}\r\nConnection: close\r\n\r\n".encode())
-    response = b""
-    while chunk := conn.recv(4096):
-        response += chunk
-print(response.decode(errors="replace"))
-"#;
-
 /// A new connection to a policy DNS address, made after the client has kept
 /// the address for [`CACHED_ADDRESS_AGE`], reaches the allowed server while
-/// the policy still allows the name. An address policy DNS never handed out
-/// is refused. Regression test for NVIDIA/OpenShell#4674.
+/// the policy still allows the name. An unused address in the same synthetic
+/// pool is denied at TCP connect. Regression test for NVIDIA/OpenShell#4674.
 #[testkit::test]
 async fn cached_address_takes_new_connections(cx: &mut Context) -> testkit::Result {
     let marker = format!("policy-dns-{}", cx.run_id());
     let server = HttpRecorder::start(marker.clone()).await?;
-    let port = server.port.to_string();
-    let sandbox = cx
-        .sandbox("pdns")
-        .image(testkit::python_image())
-        .policy(policy(server.port))
-        .command(["sleep", "infinity"])
-        .create_ready()
-        .await?;
+    let mut allowed = policy::base();
+    allow_host(&mut allowed, "host_server", server.port);
+    let sandbox = cx.python_sandbox("pdns", allowed).create_ready().await?;
 
-    let address = python(&sandbox, RESOLVE, TEST_HOST, &port)
-        .await?
-        .success()
-        .context("resolve the host through policy DNS")?
-        .stdout
-        .trim()
-        .to_string();
+    let resolved = resolve(&sandbox, TEST_HOST, server.port)
+        .await
+        .context("resolve the host through policy DNS")?;
+    let address = resolved
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| is_synthetic(*address))
+        .ok_or_else(|| {
+            testkit::Error::msg(format!(
+                "no policy DNS synthetic address for {TEST_HOST}: {resolved:?}"
+            ))
+        })?;
 
-    expect_response(&sandbox, &address, &port, &marker)
+    expect_response(&sandbox, address, server.port, &marker)
         .await
         .context(format!("connect to {address} right after the lookup"))?;
 
     tokio::time::sleep(CACHED_ADDRESS_AGE).await;
-    expect_response(&sandbox, &address, &port, &marker)
+    expect_response(&sandbox, address, server.port, &marker)
         .await
         .context(format!(
             "connect to {address} {}s after the lookup, without a new lookup",
             CACHED_ADDRESS_AGE.as_secs()
         ))?;
 
-    // The last address in the synthetic range, which a sandbox with one
-    // allowed name is never handed.
-    python(&sandbox, CONNECT, "198.19.255.254", &port)
-        .await?
-        .failure()
-        .context("connect to a synthetic address policy DNS never handed out")?;
-    Ok(())
-}
-
-async fn python(
-    sandbox: &Sandbox,
-    script: &str,
-    target: &str,
-    port: &str,
-) -> Result<testkit::ExecOutput> {
-    sandbox.exec(["python3", "-c", script, target, port]).await
-}
-
-/// Fail unless a new connection to `address` gets the server's response.
-async fn expect_response(sandbox: &Sandbox, address: &str, port: &str, marker: &str) -> Result {
-    let output = python(sandbox, CONNECT, address, port).await?.success()?;
+    let unused = unused_in_pool(address);
+    let attempt = connect(&sandbox, &unused.to_string(), server.port).await?;
     testkit::ensure!(
-        output.stdout.contains(marker),
-        "the client did not get the host server's response:\n{}{}",
-        output.stdout,
-        output.stderr
+        attempt.outcome.is_permission_denied(),
+        "expected TCP connect to unmapped synthetic address {unused}:{} to be denied; got {attempt:?}",
+        server.port,
     );
     Ok(())
 }
 
-/// Let the image's Python reach `TEST_HOST` on `port`.
-fn policy(port: u16) -> proto::SandboxPolicy {
-    let mut policy = policy::base();
-    policy::allow(&mut policy, "host_server", TEST_HOST, port, PYTHON_BINARIES);
-    policy
+/// Whether `address` falls in one of policy DNS's synthetic ranges:
+/// `198.18.0.0/15` for IPv4 or `fd23:6f70:656e::/48` for IPv6.
+fn is_synthetic(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && matches!(b, 18 | 19)
+        }
+        IpAddr::V6(v6) => matches!(v6.segments(), [0xfd23, 0x6f70, 0x656e, ..]),
+    }
+}
+
+/// An address inside the same per-sandbox synthetic pool as `address` (`/23`
+/// for IPv4, `/119` for IPv6) that policy DNS has not handed out in a sandbox
+/// with a single allowed name.
+fn unused_in_pool(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) => {
+            let bits = u32::from(v4);
+            let candidate = (bits & !0x1ff) | 0x1fe;
+            IpAddr::V4(Ipv4Addr::from(if candidate != bits {
+                candidate
+            } else {
+                bits ^ 1
+            }))
+        }
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let candidate = (bits & !0x1ff) | 0x1fe;
+            IpAddr::V6(Ipv6Addr::from(if candidate != bits {
+                candidate
+            } else {
+                bits ^ 1
+            }))
+        }
+    }
+}
+
+/// Fail unless a new connection to `address` gets a 200 response containing
+/// `marker` from the host server.
+async fn expect_response(sandbox: &Sandbox, address: IpAddr, port: u16, marker: &str) -> Result {
+    let host_header = format!("{TEST_HOST}:{port}");
+    let request = Request::get("/").header("Host", host_header);
+    let reply = http(sandbox, &address.to_string(), port, &request).await?;
+    testkit::ensure!(
+        reply
+            .response
+            .as_ref()
+            .is_some_and(|response| response.status == 200 && response.body_text().contains(marker)),
+        "expected a 200 response containing {marker:?} from {address}:{port}; got {reply:?}",
+    );
+    Ok(())
 }
