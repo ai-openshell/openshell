@@ -5,15 +5,69 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use axum::{Router, extract::State, routing::get};
 use metrics::{
     Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
     SharedString, Unit,
 };
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::MetricKind;
+use metrics_util::layers::FanoutBuilder;
 use metrics_util::registry::{Registry, Storage};
 use opentelemetry::{KeyValue, metrics as otel};
 
-use super::LATENCY_BUCKETS_SECONDS;
+/// Latency buckets used by the gateway and supervisor, in seconds.
+pub const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
+];
+
+pub fn configure_prometheus_histograms(
+    builder: PrometheusBuilder,
+    histograms: &[&str],
+) -> Result<PrometheusBuilder, BuildError> {
+    histograms.iter().try_fold(builder, |builder, name| {
+        builder.set_buckets_for_metric(Matcher::Full((*name).to_owned()), &LATENCY_BUCKETS_SECONDS)
+    })
+}
+
+/// Install a process-wide recorder for either or both exporters.
+pub fn install_metrics_recorder(
+    prometheus: Option<PrometheusBuilder>,
+    otlp: Option<OtlpRecorder>,
+) -> Result<Option<PrometheusHandle>, metrics::SetRecorderError<()>> {
+    fn install(
+        recorder: impl Recorder + Sync + 'static,
+    ) -> Result<(), metrics::SetRecorderError<()>> {
+        metrics::set_global_recorder(recorder).map_err(|_| metrics::SetRecorderError(()))
+    }
+
+    let prometheus = prometheus.map(PrometheusBuilder::build_recorder);
+    let handle = prometheus
+        .as_ref()
+        .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
+    match (prometheus, otlp) {
+        (Some(prometheus), Some(otlp)) => install(
+            FanoutBuilder::default()
+                .add_recorder(prometheus)
+                .add_recorder(otlp)
+                .build(),
+        )?,
+        (Some(prometheus), None) => install(prometheus)?,
+        (None, Some(otlp)) => install(otlp)?,
+        (None, None) => {}
+    }
+    Ok(handle)
+}
+
+/// Serve Prometheus exposition on the dedicated metrics listener.
+pub fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route(
+            "/metrics",
+            get(|State(handle): State<PrometheusHandle>| async move { handle.render() }),
+        )
+        .with_state(handle)
+}
 
 type Descriptions = Mutex<HashMap<(MetricKind, KeyName), (SharedString, &'static str)>>;
 
@@ -23,7 +77,7 @@ pub struct OtlpRecorder {
 }
 
 impl OtlpRecorder {
-    pub(crate) fn new(meter: otel::Meter) -> Self {
+    pub fn new(meter: otel::Meter) -> Self {
         let descriptions = Arc::new(Descriptions::default());
         let instruments = Registry::new(Instruments {
             meter,

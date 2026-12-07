@@ -50,6 +50,87 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --policy-dns-ipv6-egress
         documentIndex: 0
+  - it: gives shared supervisors a separate metrics pod port when enabled
+    set:
+      supervisor.listenAddress: "::"
+      supervisor.metrics.enabled: true
+      supervisor.metrics.port: 9191
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_SUPERVISOR_METRICS_BIND_ADDRESS
+            value: "[::]:9191"
+        template: templates/supervisor.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: metrics
+            containerPort: 9191
+            protocol: TCP
+        template: templates/supervisor.yaml
+      - notContains:
+          path: spec.ports
+          any: true
+          content:
+            name: metrics
+        template: templates/supervisor-service.yaml
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^metrics_port\s*='
+        template: templates/gateway-config.yaml
+  - it: rejects a metrics port that conflicts with the shared runtime listener
+    template: templates/supervisor.yaml
+    set:
+      supervisor.metrics.enabled: true
+      supervisor.metrics.port: 5500
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor metrics port must differ from runtime, health, and enabled app listener ports
+  - it: renders direct OTLP settings with Prometheus disabled
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+      supervisor:
+        extraEnv:
+          - name: OPENSHELL_OTLP_METRICS_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: supervisor-otel
+                key: endpoint
+          - name: OPENSHELL_OTLP_METRICS_PROTOCOL
+            value: http/protobuf
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_OTLP_METRICS_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: supervisor-otel
+                key: endpoint
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_OTLP_METRICS_PROTOCOL
+            value: http/protobuf
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: metrics
+            containerPort: 9091
+            protocol: TCP
+        documentIndex: 0
   - it: passes the driver policy DNS IPv6 settings to the supervisor pool
     template: templates/supervisor.yaml
     set:

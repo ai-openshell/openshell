@@ -125,6 +125,13 @@ from sandbox runtimes)",
             token_file,
             limits,
         };
+        let metrics = openshell_supervisor::metrics::Exporters::start(
+            args.metrics_bind_address,
+            args.otlp_metrics_endpoint.as_deref(),
+            args.otlp_metrics_protocol,
+            args.gateway_name.as_deref(),
+        )
+        .await?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,
@@ -174,6 +181,7 @@ from sandbox runtimes)",
         // The member relinquishes what it still hosts to the members the
         // gateway grants it to; the workloads keep running.
         host.shut_down().await;
+        metrics.shutdown().await;
         Ok(())
     })
 }

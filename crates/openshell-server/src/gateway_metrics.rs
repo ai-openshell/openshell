@@ -18,13 +18,11 @@ use std::time::{Duration, Instant};
 use metrics::{
     Gauge, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
-use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
-use metrics_util::layers::FanoutBuilder;
+use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use openshell_supervisor_control::warm_pool::metrics as warm_pool;
 use tonic::{Code, Status};
 
-mod otlp_recorder;
-pub use otlp_recorder::OtlpRecorder;
+pub use openshell_otel::OtlpRecorder;
 
 // Gauges
 pub const SUPERVISOR_SESSIONS: &str = "openshell_server_supervisor_sessions";
@@ -39,6 +37,8 @@ pub const MUTATION_LOCK_CONNECTIONS_CAPACITY: &str =
 // Counters
 pub const RELAY_REJECTED_TOTAL: &str = "openshell_server_relay_rejected_total";
 pub const RELAY_EXPIRED_TOTAL: &str = "openshell_server_relay_expired_total";
+const SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL: &str =
+    "openshell_server_service_discovery_report_failures_total";
 pub const ROUTED_REQUEST_ATTEMPTS_TOTAL: &str = "openshell_server_routed_request_attempts_total";
 pub const MUTATION_LOCK_TIMEOUTS_TOTAL: &str = "openshell_server_mutation_lock_timeouts_total";
 pub const MUTATION_LOCK_ERRORS_TOTAL: &str = "openshell_server_mutation_lock_errors_total";
@@ -62,12 +62,6 @@ const LABEL_RELAY_KIND: &str = "relay_kind";
 const LABEL_ROUTE: &str = "route";
 const LABEL_SCOPE: &str = "scope";
 const LABEL_OVERDUE: &str = "overdue";
-
-/// Buckets for the new latency histograms, 1 ms to 15 s. The top buckets cover the 10 s relay
-/// claim and lock timeouts and the 15 s routed-relay wait.
-const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
-];
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
@@ -131,6 +125,23 @@ impl RelayRejection {
         match self {
             Self::ReplicaCapacity => "replica_capacity",
             Self::SandboxCapacity => "sandbox_capacity",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ServiceDiscoveryReportFailure {
+    Rejected,
+    AcceptanceTimeout,
+}
+
+impl ServiceDiscoveryReportFailure {
+    const ALL: [Self; 2] = [Self::Rejected, Self::AcceptanceTimeout];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::AcceptanceTimeout => "acceptance_timeout",
         }
     }
 }
@@ -239,14 +250,7 @@ pub struct RelayCapacity {
 
 /// Apply the bucket overrides. Tests build local recorders from the same builder.
 pub fn configure_exporter(builder: PrometheusBuilder) -> Result<PrometheusBuilder, BuildError> {
-    BUCKETED_HISTOGRAMS
-        .iter()
-        .try_fold(builder, |builder, name| {
-            builder.set_buckets_for_metric(
-                Matcher::Full((*name).to_string()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
+    openshell_otel::configure_prometheus_histograms(builder, &BUCKETED_HISTOGRAMS)
 }
 
 /// Install the process-wide recorder, then describe and zero-initialize the catalog. Call
@@ -261,30 +265,10 @@ pub fn install_global_recorder(
     if !prometheus && otlp.is_none() {
         return Ok(None);
     }
-    let recorder = prometheus
-        .then(|| {
-            configure_exporter(PrometheusBuilder::new()).map(PrometheusBuilder::build_recorder)
-        })
+    let prometheus = prometheus
+        .then(|| configure_exporter(PrometheusBuilder::new()))
         .transpose()?;
-    let handle = recorder
-        .as_ref()
-        .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
-    match (recorder, otlp) {
-        (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
-            FanoutBuilder::default()
-                .add_recorder(prometheus)
-                .add_recorder(otlp)
-                .build(),
-        )
-        .map_err(|error| anyhow::anyhow!("{error}"))?,
-        (Some(prometheus), None) => {
-            metrics::set_global_recorder(prometheus).map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
-        (None, Some(otlp)) => {
-            metrics::set_global_recorder(otlp).map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
-        (None, None) => unreachable!(),
-    }
+    let handle = openshell_otel::install_metrics_recorder(prometheus, otlp)?;
     describe_and_initialize(relay, mutation_lock_connections);
     Ok(handle)
 }
@@ -332,6 +316,11 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         RELAY_EXPIRED_TOTAL,
         Unit::Count,
         "Pending relay channels dropped because the supervisor did not connect back in time."
+    );
+    describe_counter!(
+        SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL,
+        Unit::Count,
+        "Service discovery reports rejected or timed out during gateway acceptance."
     );
     describe_counter!(
         MUTATION_LOCK_TIMEOUTS_TOTAL,
@@ -429,6 +418,10 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(0);
     }
     counter!(RELAY_EXPIRED_TOTAL).increment(0);
+    for reason in ServiceDiscoveryReportFailure::ALL {
+        counter!(SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL, LABEL_REASON => reason.label())
+            .increment(0);
+    }
     for scope in LockScope::ALL {
         counter!(MUTATION_LOCK_TIMEOUTS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
         counter!(MUTATION_LOCK_ERRORS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
@@ -522,6 +515,10 @@ pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
 
 pub fn record_relay_rejected(reason: RelayRejection) {
     counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(1);
+}
+
+pub fn record_service_discovery_report_failure(reason: ServiceDiscoveryReportFailure) {
+    counter!(SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL, LABEL_REASON => reason.label()).increment(1);
 }
 
 /// `count` pending relays were dropped unclaimed (late claim or reaper).
@@ -742,6 +739,14 @@ mod tests {
             ),
             ("openshell_server_relay_expired_total", 0),
             (
+                "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}",
+                0,
+            ),
+            (
+                "openshell_server_service_discovery_report_failures_total{reason=\"acceptance_timeout\"}",
+                0,
+            ),
+            (
                 "openshell_server_mutation_lock_timeouts_total{scope=\"global\"}",
                 0,
             ),
@@ -938,6 +943,7 @@ mod tests {
 
     #[test]
     fn recorder_modes_preserve_gateway_metric_values() {
+        use openshell_otel::LATENCY_BUCKETS_SECONDS;
         use opentelemetry::metrics::MeterProvider as _;
         use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
         use opentelemetry_sdk::metrics::{
@@ -956,6 +962,7 @@ mod tests {
                 requests.increment(2);
                 requests.absolute(3);
                 requests.absolute(2);
+                record_service_discovery_report_failure(ServiceDiscoveryReportFailure::Rejected);
                 let pending = gauge!(RELAY_PENDING);
                 pending.set(4.0);
                 gauge!(RELAY_PENDING).increment(2.0);
@@ -970,6 +977,7 @@ mod tests {
                     assert!(request.contains("method=\"ListSandboxes\""));
                     assert!(request.contains("code=\"0\""));
                     assert!(request.ends_with(" 3"), "{request}");
+                    assert!(rendered.contains("openshell_server_service_discovery_report_failures_total{reason=\"rejected\"} 1\n"));
                     assert!(rendered.contains("openshell_server_relay_pending 3"));
                     assert!(rendered.contains("openshell_server_relay_claim_duration_seconds_count 1"));
                     assert!(rendered.contains(&format!("# TYPE {queue_wait_name} summary")));
@@ -987,6 +995,24 @@ mod tests {
                     let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else { panic!("expected counter") };
                     assert!(sum.is_monotonic());
                     assert_eq!(sum.data_points().next().unwrap().value(), 3);
+                    let failures = metrics
+                        .iter()
+                        .find(|metric| metric.name() == SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL)
+                        .unwrap();
+                    let AggregatedMetrics::U64(MetricData::Sum(failures)) = failures.data() else {
+                        panic!("expected discovery report failure counter");
+                    };
+                    assert!(failures.is_monotonic());
+                    let rejected = failures
+                        .data_points()
+                        .find(|point| {
+                            point.attributes().any(|attribute| {
+                                attribute.key.as_str() == LABEL_REASON
+                                    && attribute.value == opentelemetry::Value::from("rejected")
+                            })
+                        })
+                        .unwrap();
+                    assert_eq!(rejected.value(), 1);
                     let gauge = metrics.iter().find(|metric| metric.name() == RELAY_PENDING).unwrap();
                     assert_eq!(gauge.unit(), "1");
                     let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = gauge.data() else { panic!("expected gauge") };

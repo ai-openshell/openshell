@@ -35,7 +35,7 @@ use crate::config_delivery::MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES;
 use crate::config_delivery::session::{self as config_session, ConfigSessionState};
 use crate::gateway_metrics::{
     self, GaugeSlot, PeerRpc, RelayCapacity, RelayKind, RelayRejection, RelayRoute,
-    RoutedRequestTimer,
+    RoutedRequestTimer, ServiceDiscoveryReportFailure,
 };
 use crate::grpc::provider_readiness::ProviderReadinessEvidence;
 use crate::persistence::{ObjectId, ObjectWorkspace};
@@ -45,6 +45,7 @@ use crate::supervisor_owner::{
 
 const HEARTBEAT_INTERVAL_SECS: u32 = 15;
 const OWNER_RENEW_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALLATION_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a stopping replica waits for a redirected supervisor to publish its
 /// replacement session before marking the sandbox not ready.
@@ -2984,6 +2985,29 @@ pub(crate) struct AcceptedSession {
     pub(crate) advertises_services: bool,
 }
 
+async fn accept_service_advertisement(
+    sandbox_id: &str,
+    sequence: u64,
+    acceptance: impl Future<Output = Result<(), Status>>,
+) -> bool {
+    let failure = match tokio::time::timeout(INSTALLATION_ACCEPTANCE_TIMEOUT, acceptance).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) => {
+            debug!(sandbox_id, sequence, %error, "service installation report rejected");
+            ServiceDiscoveryReportFailure::Rejected
+        }
+        Err(_) => {
+            debug!(
+                sandbox_id,
+                sequence, "service installation acceptance timed out; supervisor will retry"
+            );
+            ServiceDiscoveryReportFailure::AcceptanceTimeout
+        }
+    };
+    gateway_metrics::record_service_discovery_report_failure(failure);
+    false
+}
+
 async fn run_session_loop(
     session: &AcceptedSession,
     inbound: &mut (impl tokio_stream::Stream<Item = Result<SupervisorMessage, Status>> + Unpin),
@@ -3048,21 +3072,15 @@ async fn run_session_loop(
                             let accepted = if last_installation.as_ref() == Some(report) {
                                 true
                             } else {
-                                match tokio::time::timeout(Duration::from_secs(2),
-                                    crate::grpc::service_advertisement::accept(state, owner_guard, report)).await {
-                                    Ok(Ok(())) => {
-                                        last_installation = Some(report.clone());
-                                        true
-                                    }
-                                    Ok(Err(error)) => {
-                                        debug!(sandbox_id, sequence = report.lease_sequence, %error, "service installation report rejected");
-                                        false
-                                    }
-                                    Err(_) => {
-                                        debug!(sandbox_id, sequence = report.lease_sequence, "service installation acceptance timed out; supervisor will retry");
-                                        false
-                                    }
+                                let accepted = accept_service_advertisement(
+                                    sandbox_id,
+                                    report.lease_sequence,
+                                    crate::grpc::service_advertisement::accept(state, owner_guard, report),
+                                ).await;
+                                if accepted {
+                                    last_installation = Some(report.clone());
                                 }
+                                accepted
                             };
                             if accepted {
                                 let ack = GatewayMessage { payload: Some(gateway_message::Payload::ServiceAdvertisementAck(
@@ -3245,6 +3263,23 @@ mod tests {
     use http_body::Frame;
     use http_body_util::{BodyExt, Empty, StreamBody};
     use std::convert::Infallible;
+
+    #[tokio::test(start_paused = true)]
+    async fn service_advertisement_failures_are_counted_at_the_gateway() {
+        let metrics = MetricsCapture::install();
+        let rejection =
+            std::future::ready(Err(Status::failed_precondition("configuration replaced")));
+        assert!(!accept_service_advertisement("sandbox", 1, rejection).await);
+        assert!(!accept_service_advertisement("sandbox", 1, std::future::pending()).await);
+        assert!(accept_service_advertisement("sandbox", 1, std::future::ready(Ok(()))).await);
+
+        for reason in ["rejected", "acceptance_timeout"] {
+            let series = format!(
+                "openshell_server_service_discovery_report_failures_total{{reason=\"{reason}\"}}"
+            );
+            assert_eq!(metrics.value(&series), Some(1));
+        }
+    }
 
     async fn state_with_sandbox(sandbox_id: &str) -> Arc<ServerState> {
         let state = crate::grpc::test_support::test_server_state().await;

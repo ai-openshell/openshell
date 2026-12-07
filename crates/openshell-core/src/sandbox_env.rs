@@ -49,6 +49,12 @@ pub const OTLP_OCSF_PROTOCOL: &str = "OPENSHELL_OTLP_OCSF_PROTOCOL";
 /// Set only when the gateway enables `[openshell.gateway.otlp.agent]`; absent
 /// keeps the relay inactive and leaves the workload environment unchanged.
 pub const OTLP_AGENT_ENDPOINT: &str = "OPENSHELL_OTLP_AGENT_ENDPOINT";
+/// Bind address for the shared supervisor's opt-in Prometheus listener.
+pub const SUPERVISOR_METRICS_BIND_ADDRESS: &str = "OPENSHELL_SUPERVISOR_METRICS_BIND_ADDRESS";
+/// Collector endpoint for shared supervisor metrics.
+pub const OTLP_METRICS_ENDPOINT: &str = "OPENSHELL_OTLP_METRICS_ENDPOINT";
+/// OTLP protocol for shared supervisor metrics.
+pub const OTLP_METRICS_PROTOCOL: &str = "OPENSHELL_OTLP_METRICS_PROTOCOL";
 
 /// OTLP transport that supervisors relay workload traces over. Absent means
 /// gRPC.

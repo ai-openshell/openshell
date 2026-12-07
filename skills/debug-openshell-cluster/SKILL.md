@@ -964,6 +964,15 @@ curl -s http://localhost:9090/metrics \
 kill "${pf_pid}"
 ```
 
+For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=true`
+and allow your scraper to reach the `metrics` Pod port (9091 by default) through
+NetworkPolicy. For direct OTLP export, set `OPENSHELL_OTLP_METRICS_ENDPOINT` on
+the supervisor with `supervisor.extraEnv`. Port-forward a shared supervisor Pod
+to inspect its `openshell_supervisor_app_listener_*`
+and `openshell_supervisor_service_discovery_*` series. A registered count above
+the advertised count indicates the supervisor is waiting for acknowledgement
+of its current installation report. See [Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/supervisor-metrics).
+
 Check required Helm deployment secrets:
 
 ```bash

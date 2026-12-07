@@ -38,6 +38,8 @@ mod logs;
 mod metrics;
 #[cfg(feature = "export")]
 mod ocsf;
+#[cfg(feature = "metric-recorder")]
+mod otlp_recorder;
 #[cfg(feature = "export")]
 mod setup;
 #[cfg(feature = "export")]
@@ -68,6 +70,13 @@ pub use grpc::{
 pub use headers::{encode_otlp_headers, merge_otlp_headers, parse_otlp_headers};
 #[cfg(feature = "export")]
 pub use ocsf::{OcsfOtlp, OcsfOtlpLayer};
+#[cfg(feature = "metric-recorder")]
+pub use opentelemetry_sdk::metrics::SdkMeterProvider;
+#[cfg(feature = "metric-recorder")]
+pub use otlp_recorder::{
+    LATENCY_BUCKETS_SECONDS, OtlpRecorder, configure_prometheus_histograms,
+    install_metrics_recorder, metrics_router,
+};
 #[cfg(feature = "export")]
 pub use tls::{MAX_TLS_FILE_BYTES, OtlpTls, TlsError, TlsFileError};
 #[cfg(feature = "export")]

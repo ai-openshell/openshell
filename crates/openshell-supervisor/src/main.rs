@@ -206,6 +206,18 @@ struct Args {
     #[arg(long, env = openshell_core::sandbox_env::OTLP_OCSF_PROTOCOL, default_value_t)]
     otlp_ocsf_protocol: OtlpProtocol,
 
+    /// Opt-in address for the shared supervisor's Prometheus /metrics listener.
+    #[arg(long, env = openshell_core::sandbox_env::SUPERVISOR_METRICS_BIND_ADDRESS)]
+    metrics_bind_address: Option<std::net::SocketAddr>,
+
+    /// OTLP collector endpoint for shared supervisor metrics.
+    #[arg(long, env = openshell_core::sandbox_env::OTLP_METRICS_ENDPOINT)]
+    otlp_metrics_endpoint: Option<String>,
+
+    /// OTLP transport for shared supervisor metrics: `grpc` or `http/protobuf`.
+    #[arg(long, env = openshell_core::sandbox_env::OTLP_METRICS_PROTOCOL, default_value_t)]
+    otlp_metrics_protocol: OtlpProtocol,
+
     /// OTLP collector endpoint that workload traces are relayed to. Absent
     /// keeps the relay inactive.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_AGENT_ENDPOINT)]

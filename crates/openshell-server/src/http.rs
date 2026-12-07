@@ -24,7 +24,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use metrics_exporter_prometheus::PrometheusHandle;
+pub use openshell_otel::metrics_router;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -164,17 +164,6 @@ pub fn health_router_from_receiver(receiver: watch::Receiver<HealthState>) -> Ro
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(state)
-}
-
-/// Create the metrics router for the dedicated metrics port.
-pub fn metrics_router(handle: PrometheusHandle) -> Router {
-    Router::new()
-        .route("/metrics", get(render_metrics))
-        .with_state(handle)
-}
-
-async fn render_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
-    handle.render()
 }
 
 /// Create the HTTP router served on the multiplexed gateway port.

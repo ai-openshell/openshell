@@ -1,0 +1,114 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Supervisor Metrics"
+sidebar-title: "Supervisor Metrics"
+description: "Collect OpenShell shared supervisor app-listener and discovery metrics with Prometheus or OTLP."
+position: 4
+---
+
+Each shared supervisor reports app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
+
+## Configure Collection
+
+Prometheus scraping and OTLP export are independently opt-in. The shared supervisor serves `GET /metrics` on a separate HTTP listener. When launching a supervisor with `--mode=shared`, set `--metrics-bind-address` or `OPENSHELL_SUPERVISOR_METRICS_BIND_ADDRESS`. Use a loopback address for local collection.
+
+In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The chart declares a Pod port named `metrics`.
+
+```yaml
+supervisor:
+  metrics:
+    enabled: true
+    port: 9091
+```
+
+The metrics port serves plaintext HTTP without authentication. The chart's default supervisor NetworkPolicy permits workload traffic on the runtime port. Add a policy that allows the scraper to reach the `metrics` port. This example allows Pods in `monitoring` to scrape a release named `openshell` in the `openshell` namespace.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-supervisor-metrics
+  namespace: openshell
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-supervisor
+      app.kubernetes.io/instance: openshell
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+          protocol: TCP
+```
+
+Use Pod discovery in the release namespace to scrape each shared supervisor process directly.
+
+```yaml
+scrape_configs:
+  - job_name: openshell-supervisor
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [openshell]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: supervisor;metrics
+```
+
+To push metrics, set `OPENSHELL_OTLP_METRICS_ENDPOINT` in the shared supervisor process environment. The default protocol is `grpc`. In Helm, use `supervisor.extraEnv` to configure the collector. This example uses OTLP/HTTP.
+
+```yaml
+supervisor:
+  extraEnv:
+    - name: OPENSHELL_OTLP_METRICS_ENDPOINT
+      value: http://otel-collector.monitoring.svc:4318
+    - name: OPENSHELL_OTLP_METRICS_PROTOCOL
+      value: http/protobuf
+```
+
+Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`. Each process exports with `service.name=openshell-supervisor` and a distinct `service.instance.id`.
+
+## Metric Catalog
+
+Names have the `openshell_supervisor_` prefix. A logical service is identified by its name within a sandbox attachment. An empty name identifies the unnamed service. Alternate hostnames share the same service identity. Counters reset on restart, and the inventory reflects each configuration as it is reinstalled.
+
+| Suffix | Type | Meaning |
+| --- | --- | --- |
+| `app_listener_services_registered` | Gauge | Locally installed logical services. |
+| `app_listener_services_advertised` | Gauge | Locally installed services in the current configuration whose complete report the gateway acknowledged. |
+| `app_listener_service_additions_total` | Counter | Newly installed service names. Identical replays and report retries leave this count unchanged. |
+| `app_listener_service_updates_total` | Counter | Effective changes to an existing service, such as a different target port. A revision-only replay leaves this count unchanged. |
+| `app_listener_service_removals_total{reason}` | Counter | Services removed with `withdrawn`, `configuration_unavailable`, `installation_rejected`, or `teardown`. Teardown covers sandbox shutdown and shared assignment removal. |
+| `app_listener_service_registration_failures_total{reason}` | Counter | Distinct rejected configurations by reason. Replays of a rejection are counted once until a configuration installs successfully or the rejection changes. |
+| `service_discovery_reports_total{operation,outcome,reason}` | Counter | Report attempts for `install` or `withdraw`. Outcomes are `accepted`, `failed`, and `cancelled`. |
+| `service_discovery_report_duration_seconds{operation,outcome}` | Histogram | Time from starting a send to an acknowledgement, timeout, send failure, or cancellation. |
+| `service_discovery_last_accepted_timestamp_seconds` | Gauge | Unix time of the latest acknowledgement, including a withdrawal, across all attachments in the process. Zero before the first acknowledgement. |
+
+A configuration change clears its acknowledged count until the gateway acknowledges a matching report. An unchanged reconnect retains the count. Acknowledgements record installation evidence without a periodic renewal deadline. The discovery API's freshness hint governs consumer refresh. Gateway-side eligibility can change asynchronously, and a recent acknowledgement can cover only one attachment in a shared supervisor.
+
+An attempt is `failed` with reason `ack_timeout` when the retry deadline passes without an acknowledgement. A closed outbound channel reports `send_failed`, and superseded or closed sessions report `superseded` or `session_closed`. Successful reports use `reason="none"`.
+
+Use `openshell_server_service_discovery_report_failures_total` to identify gateway rejections and processing timeouts. Adding it to the supervisor's `ack_timeout` count can count the same attempt twice. See [Gateway Metrics](/observability/gateway-metrics#service-discovery-metrics).
+
+## Example Alerts
+
+Alert when some locally installed services remain unacknowledged for five minutes. Evaluate this expression per scrape target with an alert rule `for: 5m`.
+
+```promql
+openshell_supervisor_app_listener_services_registered
+  > openshell_supervisor_app_listener_services_advertised
+```
+
+Track repeated missing acknowledgements by scrape target.
+
+```promql
+sum by (instance) (
+  increase(openshell_supervisor_service_discovery_reports_total{reason="ack_timeout"}[5m])
+) > 3
+```
