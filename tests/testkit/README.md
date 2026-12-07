@@ -313,8 +313,9 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, features or drivers test can't pass in one CI environment,
-keep it in the row and skip it there instead of using `#[ignore]` everywhere:
+When a conformance, features, drivers or workloads test can't pass in one CI
+environment, keep it in the row and skip it there instead of using `#[ignore]`
+everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared

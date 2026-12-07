@@ -8,7 +8,7 @@ and may only work on some drivers. The crate also builds the
 
 | Workload | Test | Covers |
 |---|---|---|
-| `make` | `make_builds_a_c_program` | `make` builds a C program, it runs, and `make -q` finds nothing to rebuild. Fails until [#4102](https://github.com/NVIDIA/OpenShell/issues/4102) is fixed |
+| `make` | `make_builds_a_c_program` | `make` builds a C program, it runs, and `make -q` finds nothing to rebuild. Skipped in CI until [#4102](https://github.com/ai-openshell/openshell/issues/4102) is fixed (see [`unsupported.yaml`](../unsupported.yaml)) |
 
 Each workload has its own image, built from `<workload>/Dockerfile` on a base
 pinned by digest, with the `sandbox` user (uid and gid 1000) that the testkit
