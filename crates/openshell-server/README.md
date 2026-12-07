@@ -527,8 +527,8 @@ OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Goo
 
 Experimental, behind `experimental_enable_child_sandboxes`. With the setting
 off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
-sync, refuses a list by parent, and takes no extra lock on a delete or a
-provider detach.
+sync, refuses a list by parent, and a delete or a provider detach takes no
+extra lock and reads nothing extra.
 
 A child records its parent's name and id, copies its parent's latest policy
 when it is created, and may use only providers its parent has. Creating a
@@ -548,7 +548,10 @@ authorization, rate limits and interceptors apply as for any caller. A sandbox
 caller reaches six methods (create, list, list templates, exec, delete, logs),
 only on requests that carry the in-process `McpOrigin` marker, and only for its
 own children. A sandbox may create children only while the user it was created
-on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member. Each tool
+on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member with at
+least the user role; a gateway with no admin role configured skips the check.
+A user's request names its workspace in the `x-openshell-workspace` header,
+which `openshell mcp serve` sends. Each tool
 call the endpoint runs emits one API Activity event, besides any record of the
 RPC it invokes; an exec's arguments are recorded only with
 `capture_exec_command`.

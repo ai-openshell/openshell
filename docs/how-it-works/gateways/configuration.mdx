@@ -899,20 +899,20 @@ never print token files or token responses while diagnosing authentication.
 When it is `true`, a sandbox can be created as a child of another sandbox, and
 the gateway serves the MCP tools at `/mcp`.
 
-Turning it off blocks new children and the MCP tools: agents in sandboxes and
+Turning it off blocks new children and the MCP tools. Agents in sandboxes and
 `openshell mcp serve` can no longer reach any tool, and sandboxes stop serving
 `openshell.local/mcp`. Children that already exist keep running, with these
 differences:
 
 - A plain `openshell sandbox list` still shows them, with the `PARENT` column.
-  `openshell sandbox list --parent` is refused while the setting is off.
+  The gateway refuses `openshell sandbox list --parent` while the setting is off.
 - You can still use and delete them from the CLI.
 - Their policy no longer follows their parent's. The gateway stops copying the
   parent's policy changes, and a child's own policy cannot be changed.
 - A child still uses a provider only while its parent has it attached. The
   gateway no longer removes a detached provider from the child's record, so
   attaching it to the parent again gives it back to the child.
-- A parent can be deleted while it still has children.
+- You can delete a parent while it still has children.
 
 Delete children before you turn the setting off.
 

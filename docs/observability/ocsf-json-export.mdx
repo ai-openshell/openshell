@@ -74,11 +74,11 @@ Records never include credentials, tokens, environment variables, or standard in
 
 With [child sandboxes](/how-it-works/sandboxes/child-sandboxes) enabled, the gateway emits one API Activity event for each [MCP tool](/how-it-works/sandboxes/mcp-tools) call it runs at `/mcp`. This is in addition to any record of the RPC the tool invokes, such as a mutation record for a user's call. `api.service.name` is `mcp`, `api.operation` is the tool name, and `actor.user` and `src_endpoint` name the caller.
 
-`unmapped` holds the call's main fields: `target` is the sandbox the tool acts on, and `acting_for` is the user a calling sandbox was created on behalf of. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed inside the gateway holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
+`unmapped` holds the call's main fields. `target` is the sandbox the tool acts on, and `acting_for` is the user a calling sandbox was created on behalf of. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed with an internal error, or because the gateway was unavailable, holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
 
 An allowed call is Informational. A refused or failed call is Low, with the tool's error code in `status_detail`.
 
-Records never include tokens, standard input, command output, or log lines. An `exec` call's command arguments appear as `argv` only when `capture_exec_command` is [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+Records never include tokens, standard input, command output, or log lines. An `exec` call's command arguments appear as `argv`, cut to 1024 bytes, only when `capture_exec_command` is [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
 
 Without JSONL enabled, gateway OCSF events still appear as shorthand in console output, subject to the diagnostic log filter. Events associated with a sandbox also appear in its gateway log stream; gateway-wide events have no sandbox association.
 

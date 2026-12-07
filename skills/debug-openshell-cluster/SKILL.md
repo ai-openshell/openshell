@@ -720,9 +720,11 @@ kubectl -n <namespace> logs deployment/<postgres-workload> --tail=200
 ```
 
 With the experimental `experimental_enable_child_sandboxes` gateway setting
-on, three sandbox operations take more than their own sandbox key, so they
+on, four sandbox operations take more than their own sandbox key, so they
 can wait on another sandbox in the same workspace: creating a child or
-attaching a provider to it also takes its parent's key; deleting a sandbox
+attaching a provider to it also takes its parent's key; copying a parent's
+policy into a child, after each parent policy change and every 30 seconds,
+takes both keys; deleting a sandbox
 that has no parent takes that sandbox's mutation lock, an advisory lock on
 PostgreSQL, where other deletes take only the process-local lock; and
 detaching a provider from a parent whose children use it takes the workspace
