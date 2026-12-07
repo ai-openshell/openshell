@@ -6512,6 +6512,39 @@ async fn sandbox_list_sends_the_parent_filter_and_labels_children() {
 }
 
 #[tokio::test]
+async fn sandbox_list_by_parent_does_not_show_an_empty_page_for_a_missing_parent() {
+    let server = run_server().await;
+    // A gateway older than child sandboxes, with no sandbox in the workspace:
+    // its empty page is not "lead has no children".
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    state
+        .get_sandbox_script
+        .lock()
+        .await
+        .push_back(GetSandboxOutcome::Missing);
+    let tls = test_tls(&server);
+
+    let error = run::sandbox_list(
+        &server.endpoint,
+        100,
+        "",
+        false,
+        false,
+        None,
+        Some("lead"),
+        "table",
+        "default",
+        false,
+        &tls,
+    )
+    .await
+    .expect_err("an empty page from a gateway that ignores the filter is not shown");
+
+    assert_eq!(error.to_string(), "parent sandbox 'lead' not found");
+}
+
+#[tokio::test]
 async fn sandbox_list_by_parent_reports_a_gateway_that_ignores_the_filter() {
     let server = run_server().await;
     // A gateway older than child sandboxes returns the whole workspace.

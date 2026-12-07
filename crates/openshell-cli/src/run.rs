@@ -3511,6 +3511,12 @@ pub async fn sandbox_list(
     let sandboxes = response.sandboxes;
     if let Some(parent) = parent {
         ensure_parent_filter_was_applied(parent, &sandboxes)?;
+        if sandboxes.is_empty() {
+            // An empty page proves nothing: a gateway that ignores the
+            // filter also returns one for an empty workspace, or when the
+            // selector matches no sandbox.
+            ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
+        }
     }
 
     if crate::output::print_paginated_output_collection(
