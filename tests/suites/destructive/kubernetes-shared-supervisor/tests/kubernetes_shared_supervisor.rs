@@ -27,12 +27,13 @@ use std::time::Duration;
 use futures::{AsyncBufReadExt as _, StreamExt as _};
 use kube_support::k8s_openapi::api::core::v1::{Pod, Secret, Service};
 use kube_support::kube::api::{DeleteParams, LogParams};
-use kube_support::shared_supervisor::{
-    EXEC_PROBE_TIMEOUT, HostEndpoint, SUPERVISOR_CONTAINER, counts_past, create, gateway_log_lines,
-    generation, is_takeover, kill_abruptly, main_process, owner_of, policy, supervisor_deployment,
-    supervisor_pods, try_call_host, wait_for_owner, wait_until_attached,
-};
 use kube_support::{Cluster, KubeResultExt as _, Steps, WorkloadKind};
+use shared_supervisor_support::{
+    EXEC_PROBE_TIMEOUT, Placed, SUPERVISOR_CONTAINER, counts_past, create,
+    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation, is_takeover,
+    kill_abruptly, main_process, owner_of, policy, start_host, supervisor_deployment,
+    supervisor_pods, wait_for_owner, wait_until_attached,
+};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions as _, Row as _};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
@@ -44,11 +45,6 @@ fn main() -> std::process::ExitCode {
 /// Bound on the takeover: membership expiry, a reconciliation pass, the
 /// replacement's startup, and the CLI's own retries.
 const RECOVERY_DEADLINE: Duration = Duration::from_mins(3);
-/// Sandboxes created, at most, until two land on different members. The ring
-/// places each sandbox by its random server-assigned ID, so placements can
-/// cluster on one member for many sandboxes in a row; the bound must not
-/// assume they alternate (eight in a row on one member was seen live).
-const PLACEMENT_ATTEMPTS: usize = 32;
 /// A member that announces it is leaving is drained within a reconciliation
 /// pass (2 s); an abruptly lost member is taken over only once its record
 /// expires (15 s TTL, refreshed every 2 s). A move this late cannot come from
@@ -148,47 +144,24 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     let mut steps = Steps::start();
     wait_until_attached(&cluster, &members).await?;
     steps.done("supervisors attach");
-    let endpoint = HostEndpoint::start().await?;
+    let endpoint = start_host().await?;
     let policy = policy(endpoint.port);
 
-    // Two sandboxes on different members: create until the pool spreads one
-    // away from the first, and remove the extra ones.
+    // Two sandboxes on different members.
     let first = create(cx, "first", policy.clone()).await?;
     let first_generation = generation(&cluster, first.name()).await?;
     let first_owner = wait_for_owner(&cluster, &first_generation.route).await?;
-    let mut extras = Vec::new();
-    let mut placed = None;
-    for attempt in 0..PLACEMENT_ATTEMPTS {
-        let candidate = create(cx, &format!("c{attempt}"), policy.clone()).await?;
-        let candidate_generation = generation(&cluster, candidate.name()).await?;
-        let candidate_owner = wait_for_owner(&cluster, &candidate_generation.route).await?;
-        if candidate_owner == first_owner {
-            extras.push(candidate);
-        } else {
-            placed = Some((candidate, candidate_generation, candidate_owner));
-            break;
-        }
-    }
-    for extra in extras {
-        extra.delete().await?;
-    }
-    let (second, second_generation, second_owner) = placed.ok_or_else(|| {
-        Error::msg(format!(
-            "the pool placed {} sandboxes on {first_owner} alone; members: {members:?}",
-            PLACEMENT_ATTEMPTS + 1
-        ))
-    })?;
+    let Placed {
+        sandbox: second,
+        generation: second_generation,
+        owner: second_owner,
+    } = create_on_member_other_than(cx, &cluster, "c", &policy, &first_owner).await?;
     steps.done(&format!(
         "{} on {first_owner}, {} on {second_owner}",
         first.name(),
         second.name()
     ));
-    let reply = try_call_host(&first, endpoint.port).await?;
-    testkit::ensure!(
-        reply == "HA_OK",
-        "{} reached the host endpoint: {reply}",
-        first.name()
-    );
+    expect_host_reachable(&first, endpoint.port).await?;
     let before = main_process(&first).await.context("main process before")?;
     let second_before = main_process(&second)
         .await
@@ -206,16 +179,9 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     let during = main_process(&second)
         .await
         .context("a sandbox of the surviving member answers during the failover")?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let later = main_process(&second).await.context("still answering")?;
-    testkit::ensure!(
-        during.pid == later.pid,
-        "the surviving member's main process was restarted: {during:?} then {later:?}"
-    );
-    testkit::ensure!(
-        later.counter > during.counter,
-        "the surviving member's workload must keep running: {during:?} then {later:?}"
-    );
+    counts_past(&second, &during)
+        .await
+        .context("the surviving member's workload keeps running")?;
 
     // The route moves only once the lost member's record expires, which a
     // leaving member would not wait for.
@@ -304,12 +270,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
 
     // Mediated networking works again through the replacement's policy, and
     // the workload is running again.
-    let reply = try_call_host(&first, endpoint.port).await?;
-    testkit::ensure!(
-        reply == "HA_OK",
-        "{} reached the host endpoint: {reply}",
-        first.name()
-    );
+    expect_host_reachable(&first, endpoint.port).await?;
     counts_past(&first, &after).await?;
 
     // The other sandbox is still its original process, under its original
@@ -325,12 +286,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
         still == second_owner,
         "the surviving member's sandbox must not move: {second_owner} became {still}"
     );
-    let reply = try_call_host(&second, endpoint.port).await?;
-    testkit::ensure!(
-        reply == "HA_OK",
-        "{} reached the host endpoint: {reply}",
-        second.name()
-    );
+    expect_host_reachable(&second, endpoint.port).await?;
     let second_after = counts_past(&second, &second_before).await?;
     testkit::ensure!(
         second_after.start_ticks == second_before.start_ticks,
@@ -529,15 +485,6 @@ async fn require_gateway_replicas(cluster: &Cluster) -> Result {
     Ok(())
 }
 
-async fn delete_pod(cluster: &Cluster, pod: &str, params: &DeleteParams) -> Result {
-    cluster
-        .api::<Pod>()
-        .delete(pod, params)
-        .await
-        .kube_context(format!("delete Pod {pod}"))?;
-    Ok(())
-}
-
 async fn wait_for_supervisor_rollout(cluster: &Cluster) -> Result {
     let deployment = supervisor_deployment(cluster).await?;
     let name = deployment.metadata.name.unwrap_or_default();
@@ -593,7 +540,11 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
     // below its even share, so restarting each in turn spreads them.
     let members = supervisor_pods(&cluster).await?;
     for pod in &members {
-        delete_pod(&cluster, pod, &DeleteParams::default()).await?;
+        cluster
+            .api::<Pod>()
+            .delete(pod, &DeleteParams::default())
+            .await
+            .kube_context(format!("delete supervisor Pod {pod}"))?;
         let replaced = poll_until(
             &format!("{pod} to be replaced"),
             SETTLE_DEADLINE,
@@ -658,7 +609,11 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
 
     let force = DeleteParams::default().grace_period(0);
     let crashed = vec![branches[0].supervisor_gateway.clone()];
-    delete_pod(&cluster, &crashed[0], &force).await?;
+    cluster
+        .api::<Pod>()
+        .delete(&crashed[0], &force)
+        .await
+        .kube_context(format!("force-delete gateway Pod {}", crashed[0]))?;
     cluster.wait_for_gateway_rollout().await?;
     steps.done("gateway crash and rollout");
     assert_tree(&cluster, "gateway crash", &routes, &crashed).await?;
@@ -673,7 +628,11 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     steps.done("sessions checked after the gateway rolling restart");
 
     let crashed = vec![branches[0].member.clone()];
-    delete_pod(&cluster, &crashed[0], &force).await?;
+    cluster
+        .api::<Pod>()
+        .delete(&crashed[0], &force)
+        .await
+        .kube_context(format!("force-delete supervisor Pod {}", crashed[0]))?;
     wait_for_supervisor_rollout(&cluster).await?;
     steps.done("supervisor crash and rollout");
     assert_tree(&cluster, "supervisor crash", &routes, &crashed).await?;

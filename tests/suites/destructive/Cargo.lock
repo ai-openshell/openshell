@@ -1935,8 +1935,6 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
- "host-server-support",
  "k8s-openapi",
  "kube",
  "openshell-crypto",
@@ -1944,7 +1942,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -1966,6 +1963,7 @@ dependencies = [
  "futures",
  "kube-support",
  "openshell-testkit",
+ "shared-supervisor-support",
  "sqlx",
  "tokio",
 ]
@@ -1978,6 +1976,7 @@ dependencies = [
  "kube-support",
  "openshell-testkit",
  "serde_json",
+ "shared-supervisor-support",
  "tokio",
 ]
 
@@ -1988,6 +1987,8 @@ dependencies = [
  "kube-support",
  "openshell-testkit",
  "serde_json",
+ "shared-supervisor-support",
+ "spire-support",
  "tokio",
 ]
 
@@ -1998,6 +1999,8 @@ dependencies = [
  "kube-support",
  "openshell-testkit",
  "serde_json",
+ "shared-supervisor-support",
+ "spire-support",
  "tokio",
 ]
 
@@ -3353,6 +3356,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-clients-support"
+version = "0.0.0"
+dependencies = [
+ "httparse",
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3579,6 +3592,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shared-supervisor-support"
+version = "0.0.0"
+dependencies = [
+ "host-server-support",
+ "kube-support",
+ "openshell-testkit",
+ "sandbox-clients-support",
+ "tokio",
+]
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3663,6 +3687,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api 0.4.14",
+]
+
+[[package]]
+name = "spire-support"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "host-server-support",
+ "kube-support",
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+ "url",
 ]
 
 [[package]]

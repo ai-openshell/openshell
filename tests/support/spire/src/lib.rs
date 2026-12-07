@@ -24,18 +24,22 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use host_server_support::{HttpRecorder, Request, Response, TEST_HOST};
-use k8s_openapi::api::core::v1::{ConfigMap, Node, Pod, Secret, Service, ServicePort};
-use k8s_openapi::api::discovery::v1::{Endpoint, EndpointPort, EndpointSlice};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::Api;
-use kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
+use kube_support::k8s_openapi::api::core::v1::{
+    ConfigMap, Node, Pod, Secret, Service, ServicePort,
+};
+use kube_support::k8s_openapi::api::discovery::v1::{Endpoint, EndpointPort, EndpointSlice};
+use kube_support::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube_support::k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kube_support::kube::Api;
+use kube_support::kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use serde::Deserialize;
 use testkit::sdk::raw::proto;
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until};
 
-use crate::shared_supervisor::{COUNTER_MAIN, main_process, supervisor_pods, wait_until_attached};
-use crate::{Cluster, KubeResultExt as _};
+use kube_support::{Cluster, KubeResultExt as _, SANDBOX_ID_LABEL, k8s_openapi, kube};
+use shared_supervisor_support::{
+    COUNTER_MAIN, supervisor_pods, wait_until_attached, wait_until_counting,
+};
 
 pub const SPIRE_NAMESPACE_ENV: &str = "OPENSHELL_TEST_SPIRE_NAMESPACE";
 pub const SPIRE_MIN_AGENTS_ENV: &str = "OPENSHELL_TEST_SPIRE_MIN_AGENTS";
@@ -704,7 +708,7 @@ impl BrokerProbe {
         let secrets = Api::<Secret>::all(cluster.client().clone())
             .list(&ListParams::default().labels(&format!(
                 "{}={sandbox_id},{LAUNCH_SECRET_COMPONENT}",
-                crate::SANDBOX_ID_LABEL
+                SANDBOX_ID_LABEL
             )))
             .await
             .kube_context(format!("list the launch Secrets of {sandbox_id}"))?
@@ -841,18 +845,7 @@ impl Setup {
             .command(["sh", "-c", COUNTER_MAIN])
             .create_ready()
             .await?;
-        poll_until(
-            &format!("{} to start counting", sandbox.name()),
-            Duration::from_mins(2),
-            Duration::from_secs(2),
-            async || {
-                Ok(match main_process(&sandbox).await {
-                    Ok(_) => Poll::Ready(()),
-                    Err(error) => Poll::Pending(error.to_string()),
-                })
-            },
-        )
-        .await?;
+        wait_until_counting(&sandbox).await?;
         Ok(sandbox)
     }
 

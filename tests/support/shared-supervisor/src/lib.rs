@@ -10,20 +10,19 @@
 //! is leaving, so a missing variable fails the test.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use host_server_support::{TEST_HOST, allow_host};
-use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::{DeleteParams, ListParams};
+use host_server_support::{HttpRecorder, TEST_HOST, allow_host};
+use kube_support::k8s_openapi::api::apps::v1::Deployment;
+use kube_support::k8s_openapi::api::core::v1::Pod;
+use kube_support::kube::api::{DeleteParams, ListParams};
+use kube_support::{Cluster, KubeResultExt as _, strip_ansi};
+use sandbox_clients_support::{Http, Request, http};
 use testkit::policy::{Access, Endpoint as _};
 use testkit::sdk::raw::proto;
-use testkit::{Error, Poll, Result, Sandbox, poll_until, with_deadline};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
-
-use crate::{Cluster, KubeResultExt as _, strip_ansi};
+use testkit::{Context, Error, Poll, Result, Sandbox, poll_until, with_deadline};
 
 pub const KILL_CONTAINER_ENV: &str = "OPENSHELL_TEST_KILL_CONTAINER";
 pub const SUPERVISOR_COMPONENT: &str = "app.kubernetes.io/component=supervisor";
@@ -65,10 +64,27 @@ pub const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
 /// Bound on the environment's kill executable.
 const KILL_TIMEOUT: Duration = Duration::from_mins(1);
 
+/// How [`kill_abruptly`] killed a supervisor container.
+#[derive(Debug)]
+pub struct Killed {
+    pub container: String,
+    pub hook: String,
+}
+
+impl fmt::Display for Killed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SIGKILL of container {} by {}",
+            self.container, self.hook
+        )
+    }
+}
+
 /// SIGKILL the supervisor container of `pod`, so it cannot announce that it
 /// is leaving, then force-delete the Pod so its member does not come back in
-/// place. Returns how the container was killed.
-pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<String> {
+/// place.
+pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
     let hook = testkit::required_env(
         KILL_CONTAINER_ENV,
         "an executable that SIGKILLs a container by ID through the node's runtime",
@@ -110,7 +126,7 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<String> {
         .delete(pod, &DeleteParams::default().grace_period(0))
         .await
         .kube_context(format!("force-delete supervisor Pod {pod}"))?;
-    Ok(format!("SIGKILL of container {container} by {hook}"))
+    Ok(Killed { container, hook })
 }
 
 /// Identity of a sandbox's running generation as Kubernetes records it.
@@ -188,30 +204,41 @@ pub async fn supervisor_deployment(cluster: &Cluster) -> Result<Deployment> {
 }
 
 /// The release's shared supervisor Pods.
-pub async fn supervisor_pod_items(cluster: &Cluster) -> Result<Vec<Pod>> {
-    Ok(cluster
+#[derive(Debug)]
+pub struct Members {
+    /// Every supervisor Pod, including any being deleted.
+    pub pods: usize,
+    /// UIDs of the running ones, by name.
+    pub running: BTreeMap<String, String>,
+}
+
+pub async fn members(cluster: &Cluster) -> Result<Members> {
+    let pods = cluster
         .api::<Pod>()
         .list(&ListParams::default().labels(SUPERVISOR_COMPONENT))
         .await
         .kube_context("list shared supervisor Pods")?
-        .items)
+        .items;
+    Ok(Members {
+        pods: pods.len(),
+        running: pods
+            .into_iter()
+            .filter(|pod| {
+                pod.metadata.deletion_timestamp.is_none()
+                    && pod
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.phase.as_deref())
+                        == Some("Running")
+            })
+            .filter_map(|pod| Some((pod.metadata.name?, pod.metadata.uid.unwrap_or_default())))
+            .collect(),
+    })
 }
 
 /// Names of the running shared supervisor Pods.
 pub async fn supervisor_pods(cluster: &Cluster) -> Result<Vec<String>> {
-    Ok(supervisor_pod_items(cluster)
-        .await?
-        .into_iter()
-        .filter(|pod| {
-            pod.metadata.deletion_timestamp.is_none()
-                && pod
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.phase.as_deref())
-                    == Some("Running")
-        })
-        .filter_map(|pod| pod.metadata.name)
-        .collect())
+    Ok(members(cluster).await?.running.into_keys().collect())
 }
 
 /// Whether `text` holds `phrase` followed by exactly `value` as a whole
@@ -418,53 +445,28 @@ pub async fn counts_past(sandbox: &Sandbox, previous: &MainProcess) -> Result<Ma
     .await
 }
 
-/// Host endpoint that answers every request with `HA_OK`.
-pub struct HostEndpoint {
-    pub port: u16,
-    task: tokio::task::JoinHandle<()>,
+/// Wait until `sandbox`'s main process answers a probe.
+pub async fn wait_until_counting(sandbox: &Sandbox) -> Result<MainProcess> {
+    poll_until(
+        &format!("{} to start counting", sandbox.name()),
+        Duration::from_mins(2),
+        Duration::from_secs(2),
+        async || {
+            Ok(match main_process(sandbox).await {
+                Ok(process) => Poll::Ready(process),
+                Err(error) => Poll::Pending(error.to_string()),
+            })
+        },
+    )
+    .await
 }
 
-impl HostEndpoint {
-    pub async fn start() -> Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
-        let port = listener.local_addr()?.port();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let _ = answer(stream).await;
-                });
-            }
-        });
-        Ok(Self { port, task })
-    }
-}
+/// What the host endpoint answers every request with.
+pub const HOST_REPLY: &str = "HA_OK";
 
-impl Drop for HostEndpoint {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// The host endpoint's only response.
-const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHA_OK";
-
-/// Read one request head and answer it; returns the head as received.
-async fn answer(stream: TcpStream) -> std::io::Result<String> {
-    let _ = stream.set_nodelay(true);
-    let mut reader = tokio::io::BufReader::new(stream);
-    let mut head = String::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        head.push_str(&line);
-        if line == "\r\n" {
-            break;
-        }
-    }
-    reader.get_mut().write_all(RESPONSE).await?;
-    Ok(head)
+/// Start a host endpoint that answers every request with [`HOST_REPLY`].
+pub async fn start_host() -> Result<HttpRecorder> {
+    HttpRecorder::start(HOST_REPLY).await
 }
 
 /// A policy that lets the sandbox's Python reach the host endpoint on
@@ -475,45 +477,35 @@ pub fn policy(port: u16) -> proto::SandboxPolicy {
     policy
 }
 
-/// Python that sends one HTTP request to `host:port` and prints `HA_OK`,
-/// `UNEXPECTED`, or `DENIED`. The policy enforces the request's authority, so
-/// the Host header names the port as well as the host. The Rust raw string
-/// leaves `\r\n` for Python's bytes literal to turn into CRLF.
-fn host_call_script(host: &str, port: u16) -> String {
-    format!(
-        r#"
-import socket
-try:
-    with socket.create_connection(({host:?}, {port}), timeout=15) as sock:
-        sock.sendall(b"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
-        sock.settimeout(15)
-        response = b""
-        while chunk := sock.recv(4096):
-            response += chunk
-    print("HA_OK" if b"HA_OK" in response else "UNEXPECTED")
-except OSError:
-    print("DENIED")
-"#
-    )
-}
-
-/// One bounded call from the sandbox to the host endpoint through its policy:
-/// `HA_OK`, `UNEXPECTED`, `DENIED`, or `NO_RESULT`.
-pub async fn try_call_host(sandbox: &Sandbox, port: u16) -> Result<String> {
-    let script = host_call_script(TEST_HOST, port);
-    let output = with_deadline(
+/// One bounded call from `sandbox` to the host endpoint on `port`, through
+/// its policy.
+pub async fn call_host(sandbox: &Sandbox, port: u16) -> Result<Http> {
+    with_deadline(
         &format!("network probe from {}", sandbox.name()),
         NETWORK_PROBE_TIMEOUT,
-        async { sandbox.exec(["python3", "-c", &script]).await?.success() },
+        http(sandbox, TEST_HOST, port, &Request::get("/")),
     )
-    .await?;
-    Ok(output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| matches!(*line, "HA_OK" | "UNEXPECTED" | "DENIED"))
-        .unwrap_or("NO_RESULT")
-        .to_string())
+    .await
+}
+
+/// Whether a call reached the host endpoint and read its answer.
+pub fn reached_host(reply: &Http) -> bool {
+    reply.status() == Some(200)
+        && reply
+            .response
+            .as_ref()
+            .is_some_and(|response| response.body_text() == HOST_REPLY)
+}
+
+/// `sandbox` reaches the host endpoint on `port` through its policy.
+pub async fn expect_host_reachable(sandbox: &Sandbox, port: u16) -> Result {
+    let reply = call_host(sandbox, port).await?;
+    testkit::ensure!(
+        reached_host(&reply),
+        "{} cannot reach the host endpoint through its policy: {reply:?}",
+        sandbox.name()
+    );
+    Ok(())
 }
 
 /// Gateway log lines that mention `route`.
@@ -528,29 +520,55 @@ pub async fn gateway_log_lines(cluster: &Cluster, route: &str) -> Result<Vec<Str
 
 /// Create a sandbox named `cx.name(suffix)` whose main process counts in
 /// memory, under `policy`, and wait until it counts.
-pub async fn create(
-    cx: &testkit::Context,
-    suffix: &str,
-    policy: proto::SandboxPolicy,
-) -> Result<Sandbox> {
+pub async fn create(cx: &Context, suffix: &str, policy: proto::SandboxPolicy) -> Result<Sandbox> {
     let sandbox = cx
         .python_sandbox(suffix, policy)
         .command(["sh", "-c", COUNTER_MAIN])
         .create_ready()
         .await?;
-    poll_until(
-        &format!("{} to start counting", sandbox.name()),
-        Duration::from_mins(2),
-        Duration::from_secs(2),
-        async || {
-            Ok(match main_process(&sandbox).await {
-                Ok(_) => Poll::Ready(()),
-                Err(error) => Poll::Pending(error.to_string()),
-            })
-        },
-    )
-    .await?;
+    wait_until_counting(&sandbox).await?;
     Ok(sandbox)
+}
+
+/// Sandboxes created, at most, until one lands on another member. The ring
+/// places each sandbox by its random server-assigned ID, so placements can
+/// cluster on one member for many sandboxes in a row; the bound must not
+/// assume they alternate (eight in a row on one member was seen live).
+const PLACEMENT_ATTEMPTS: usize = 32;
+
+/// A sandbox from [`create`] and where the pool placed it.
+pub struct Placed {
+    pub sandbox: Sandbox,
+    pub generation: Generation,
+    pub owner: String,
+}
+
+/// Create sandboxes from [`create`], named `prefix` and a number, until the
+/// pool places one on a member other than `member`, deleting the others.
+pub async fn create_on_member_other_than(
+    cx: &Context,
+    cluster: &Cluster,
+    prefix: &str,
+    policy: &proto::SandboxPolicy,
+    member: &str,
+) -> Result<Placed> {
+    for attempt in 0..PLACEMENT_ATTEMPTS {
+        let sandbox = create(cx, &format!("{prefix}{attempt}"), policy.clone()).await?;
+        let generation = generation(cluster, sandbox.name()).await?;
+        let owner = wait_for_owner(cluster, &generation.route).await?;
+        if owner != member {
+            return Ok(Placed {
+                sandbox,
+                generation,
+                owner,
+            });
+        }
+        sandbox.delete().await?;
+    }
+    Err(Error::msg(format!(
+        "the pool placed {PLACEMENT_ATTEMPTS} new sandboxes on {member} alone; members: {:?}",
+        supervisor_pods(cluster).await?
+    )))
 }
 
 #[cfg(test)]
@@ -637,52 +655,6 @@ mod tests {
             field("term", "2"),
             field("cause", cause),
         )
-    }
-
-    /// The sandbox's request reaches a listener as a well-formed HTTP request
-    /// whose authority names the port, and the endpoint's answer reads as
-    /// `HA_OK`: the exact bytes both ways, without a cluster.
-    #[tokio::test]
-    async fn the_host_call_sends_a_request_with_its_authority_and_reads_the_answer() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let served = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            answer(stream).await.unwrap()
-        });
-        let output = match tokio::process::Command::new("python3")
-            .args(["-c", &host_call_script("127.0.0.1", port)])
-            .stdin(Stdio::null())
-            .output()
-            .await
-        {
-            Ok(output) => output,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("python3 is not installed; skipping");
-                return;
-            }
-            Err(error) => panic!("run python3: {error}"),
-        };
-        let head = tokio::time::timeout(Duration::from_secs(20), served)
-            .await
-            .expect("the request arrives")
-            .unwrap();
-        assert_eq!(
-            head,
-            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "HA_OK",
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // The response's Content-Length is its body's.
-        let (headers, body) = std::str::from_utf8(RESPONSE)
-            .unwrap()
-            .split_once("\r\n\r\n")
-            .unwrap();
-        assert!(headers.contains(&format!("Content-Length: {}", body.len())));
     }
 
     #[test]

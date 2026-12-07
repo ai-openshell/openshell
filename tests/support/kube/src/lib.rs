@@ -10,7 +10,6 @@
 //! | `OPENSHELL_TEST_KUBE_NAMESPACE` | The namespace of the gateway's Helm release, where it creates sandboxes |
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
 //! | `OPENSHELL_TEST_KUBE_CHART` | The Helm chart the release was installed from, for tests that upgrade it |
-//! | `OPENSHELL_TEST_KILL_CONTAINER` | An executable that SIGKILLs a container by ID, for [`shared_supervisor::kill_abruptly`] |
 //!
 //! Under `openshell-test-runner`, the tmachine `k3s` and `k3s-ha` installers
 //! publish them (`tests/tmachine/ansible/playbooks/openshell-k3s.yaml`). The
@@ -32,8 +31,6 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
 use testkit::{Error, Result};
 
-pub mod shared_supervisor;
-pub mod spire;
 mod steps;
 mod workload;
 

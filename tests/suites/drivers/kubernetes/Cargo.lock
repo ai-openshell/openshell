@@ -1269,21 +1269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "host-server-support"
-version = "0.0.0"
-dependencies = [
- "openshell-crypto",
- "openshell-testkit",
- "rcgen",
- "rustls",
- "serde_json",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tungstenite",
-]
-
-[[package]]
 name = "hostname"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1937,8 +1922,6 @@ dependencies = [
 name = "kube-support"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
- "host-server-support",
  "k8s-openapi",
  "kube",
  "openshell-crypto",
@@ -1946,7 +1929,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "url",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ harness = false
 [dependencies]
 futures = "0.3"
 kube-support = { path = "../../../support/kube" }
+shared-supervisor-support = { path = "../../../support/shared-supervisor" }
 openshell-testkit = { path = "../../../testkit/testkit" }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1.43", features = ["macros", "rt", "sync", "time"] }

@@ -24,12 +24,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures::future::join_all;
-use kube_support::shared_supervisor::{
-    Generation, HostEndpoint, MainProcess, TAKEOVER, counts_past, create, gateway_log_lines,
-    generation, is_takeover, main_process, owner_of, policy, supervisor_deployment,
-    supervisor_pod_items, supervisor_pods, try_call_host, wait_for_owner, wait_until_attached,
-};
 use kube_support::{CHART_ENV, Cluster, KUBECONFIG_ENV};
+use shared_supervisor_support::{
+    Generation, MainProcess, Placed, TAKEOVER, call_host, counts_past, create,
+    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation, is_takeover,
+    main_process, members, owner_of, policy, reached_host, start_host, supervisor_deployment,
+    wait_for_owner, wait_until_attached, wait_until_counting,
+};
 use testkit::sdk::raw::proto;
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until};
 use tokio::time::Instant;
@@ -38,11 +39,6 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-/// Sandboxes created, at most, until one lands on the new member. The ring
-/// places each sandbox by its random server-assigned ID, so placements can
-/// cluster on one member for many sandboxes in a row; the bound must not
-/// assume they alternate (eight in a row on one member was seen live).
-const PLACEMENT_ATTEMPTS: usize = 32;
 /// Bound on one `helm upgrade --wait`.
 const HELM_TIMEOUT: Duration = Duration::from_mins(6);
 /// Bound on the pool reaching its new size once Helm returns: a removed
@@ -115,21 +111,6 @@ async fn untouched(cluster: &Cluster) -> Result<Untouched> {
     })
 }
 
-/// UIDs of the running supervisor Pods, by name.
-async fn running_members(cluster: &Cluster) -> Result<BTreeMap<String, String>> {
-    let running = supervisor_pods(cluster).await?;
-    Ok(supervisor_pod_items(cluster)
-        .await?
-        .into_iter()
-        .filter_map(|pod| {
-            let name = pod.metadata.name?;
-            running
-                .contains(&name)
-                .then(|| (name, pod.metadata.uid.unwrap_or_default()))
-        })
-        .collect())
-}
-
 /// `helm upgrade` the release to `replicas` pool members with its own
 /// values and the exact chart it was installed from, and wait for Helm.
 async fn helm_scale(namespace: &str, release: &str, replicas: usize) -> Result {
@@ -185,13 +166,14 @@ async fn scale_pool(cluster: &Cluster, replicas: usize) -> Result<BTreeMap<Strin
         CONVERGENCE_TIMEOUT,
         Duration::from_secs(1),
         async || {
-            let pods = supervisor_pod_items(cluster).await?;
-            let members = running_members(cluster).await?;
-            Ok(if members.len() == replicas && pods.len() == replicas {
-                Poll::Ready(members)
-            } else {
-                Poll::Pending(format!("{} Pods, running {members:?}", pods.len()))
-            })
+            let members = members(cluster).await?;
+            Ok(
+                if members.running.len() == replicas && members.pods == replicas {
+                    Poll::Ready(members.running)
+                } else {
+                    Poll::Pending(format!("{members:?}"))
+                },
+            )
         },
     )
     .await
@@ -248,13 +230,13 @@ async fn sample(
             }
             Err(error) => samples.exec_failures.push(error.to_string()),
         }
-        match try_call_host(sandbox, port).await {
-            Ok(result) if result == "HA_OK" => {
+        match call_host(sandbox, port).await {
+            Ok(reply) if reached_host(&reply) => {
                 samples.network_outage = samples.network_outage.max(last_network.elapsed());
                 last_network = Instant::now();
                 samples.network_ok += 1;
             }
-            Ok(result) => samples.network_failures.push(result),
+            Ok(reply) => samples.network_failures.push(format!("{reply:?}")),
             Err(error) => samples.network_failures.push(error.to_string()),
         }
         if *stop.borrow() {
@@ -345,18 +327,11 @@ impl Tracked {
     ) -> Result<Self> {
         let sandbox = create(cx, suffix, policy).await?;
         let generation = generation(cluster, sandbox.name()).await?;
-        let baseline = poll_until(
-            &format!("{}'s main process to answer", sandbox.name()),
-            Duration::from_mins(1),
-            Duration::from_secs(2),
-            async || {
-                Ok(match main_process(&sandbox).await {
-                    Ok(baseline) => Poll::Ready(baseline),
-                    Err(error) => Poll::Pending(error.to_string()),
-                })
-            },
-        )
-        .await?;
+        Self::new(sandbox, generation).await
+    }
+
+    async fn new(sandbox: Sandbox, generation: Generation) -> Result<Self> {
+        let baseline = wait_until_counting(&sandbox).await?;
         Ok(Self {
             sandbox,
             generation,
@@ -375,12 +350,9 @@ impl Tracked {
             self.generation
         );
         self.baseline = counts_past(&self.sandbox, &self.baseline).await?;
-        let reply = try_call_host(&self.sandbox, port).await?;
-        testkit::ensure!(
-            reply == "HA_OK",
-            "{phase}: {name} cannot reach the host endpoint through its policy: {reply}"
-        );
-        Ok(())
+        expect_host_reachable(&self.sandbox, port)
+            .await
+            .context(phase)
     }
 }
 
@@ -395,7 +367,7 @@ async fn scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running(
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
     // A one-member pool: pool mode is chosen explicitly, not by the count.
-    let initial = running_members(&cluster).await?;
+    let initial = members(&cluster).await?.running;
     testkit::ensure!(
         initial.len() == 1,
         "the release must start with one supervisor pool member: {initial:?}"
@@ -424,7 +396,7 @@ async fn scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running(
         "scale the supervisor pool back to one member",
         async move || helm_scale(&namespace, &release, 1).await,
     );
-    let endpoint = HostEndpoint::start().await?;
+    let endpoint = start_host().await?;
     let policy = policy(endpoint.port);
 
     // Phase 1: one member supervises a sandbox.
@@ -480,21 +452,17 @@ async fn scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running(
 
     // A new sandbox lands on the new member; others the ring places on the
     // first member are removed again.
-    let mut b = None;
-    for attempt in 0..PLACEMENT_ATTEMPTS {
-        let candidate =
-            Tracked::create(cx, &cluster, &format!("b-{attempt}"), policy.clone()).await?;
-        if wait_for_owner(&cluster, &candidate.generation.route).await? == second_member {
-            b = Some(candidate);
-            break;
-        }
-        candidate.sandbox.delete().await?;
-    }
-    let mut b = b.ok_or_else(|| {
-        Error::msg(format!(
-            "the pool placed {PLACEMENT_ATTEMPTS} new sandboxes on {first_member}, none on {second_member}"
-        ))
-    })?;
+    let Placed {
+        sandbox,
+        generation,
+        owner,
+    } = create_on_member_other_than(cx, &cluster, "b", &policy, &first_member).await?;
+    testkit::ensure!(
+        owner == second_member,
+        "{} landed on {owner}, not the new member {second_member}",
+        sandbox.name()
+    );
+    let mut b = Tracked::new(sandbox, generation).await?;
     b.check_continuity(&cluster, "two members", endpoint.port)
         .await?;
     eprintln!(
