@@ -15,17 +15,15 @@
 use host_server_support::{HttpRecorder, Request as Upstream, TEST_HOST};
 use sandbox_clients_support::{Request, http};
 use testkit::policy::{self, Access, Endpoint as _};
-use testkit::sdk::raw::proto;
 use testkit::{
     Context, Credential, Error, GrpcCode, PYTHON_BINARIES, Profile, Result, ResultExt as _,
-    Sandbox, is_placeholder_for,
+    Sandbox, SandboxBuilder, is_placeholder_for,
 };
 
 const TOKEN_ENV: &str = "E2E_PLACEMENT_TOKEN";
 const TEST_SECRET: &str = "synthetic-placement-secret";
-/// The built-in Google Cloud profile. A gateway starts without profiles, so
-/// the metadata test imports it. It keeps its built-in ID, which the
-/// supervisor's metadata server keys on.
+/// The example Google Cloud profile declares the workload environment for the
+/// supervisor's metadata server.
 const GOOGLE_CLOUD_PROFILE: &str = include_str!("../../../../providers/google-cloud.yaml");
 
 /// A credential the profile places in the Authorization header is refused,
@@ -186,6 +184,55 @@ async fn expect_placement(cx: &Context, suffix: &str, placement: &str) -> Result
     Ok(upstream)
 }
 
+/// An endpointless provider exposes a credential placeholder only when the
+/// sandbox policy explicitly binds an endpoint to the provider.
+#[testkit::test]
+async fn endpointless_profile_requires_explicit_credential_binding(cx: &mut Context) -> Result {
+    const KEY: &str = "E2E_ENDPOINTLESS_TOKEN";
+
+    let provider = cx.name("ep");
+    let profile = Profile::new(&provider)
+        .credential(
+            Credential::new("api_token")
+                .env_var(KEY)
+                .required()
+                .auth_style("bearer")
+                .header_name("authorization"),
+        )
+        .to_yaml()?;
+    cx.install_provider(&provider, &profile, &[(KEY, "e2e-token")])
+        .await?;
+
+    let unbound = cx
+        .python_sandbox("epu", policy::base())
+        .providers([&provider])
+        .create_ready()
+        .await?;
+    expect_unset(&unbound, KEY, "without an explicit credential binding").await?;
+
+    let mut bound = policy::base();
+    policy::allow(
+        &mut bound,
+        "endpointless_api",
+        "api.example.com",
+        443,
+        PYTHON_BINARIES,
+    )
+    .rest(Access::Full)
+    .credential_binding(&provider);
+    let sandbox = cx
+        .python_sandbox("epb", bound)
+        .providers([&provider])
+        .create_ready()
+        .await?;
+    let value = sandbox.env_var(KEY).await?;
+    testkit::ensure!(
+        is_placeholder_for(&value, KEY),
+        "expected a placeholder for {KEY} with an explicit credential binding"
+    );
+    Ok(())
+}
+
 /// Fetches the Google Cloud metadata server named by `GCE_METADATA_HOST`
 /// the way Google's SDKs do, and prints what it returned as JSON.
 const METADATA_CLIENT: &str = r#"
@@ -203,6 +250,7 @@ print(json.dumps({
     "metadata_host": host,
     "metadata_ip": os.environ.get("GCE_METADATA_IP"),
     "project": get("project/project-id"),
+    "environment_project": os.environ.get("GCP_PROJECT_ID"),
     "email": get("instance/service-accounts/default/email"),
     "token": get("instance/service-accounts/default/token"),
 }))
@@ -218,24 +266,29 @@ async fn google_metadata_serves_placeholder_token(cx: &mut Context) -> testkit::
     const EMAIL: &str = "sdk@metadata-test-project.iam.gserviceaccount.com";
     const SECRET: &str = "gcp-metadata-real-secret";
     const KEY: &str = "GCP_ADC_ACCESS_TOKEN";
+    const PROJECT_ENV: &str = "GCP_PROJECT_ID";
 
     let provider = cx.name("gcp");
-    cx.install_provider(&provider, GOOGLE_CLOUD_PROFILE, &[(KEY, SECRET)])
+    let profile = cx.import_profile(GOOGLE_CLOUD_PROFILE).await?;
+    cx.create_provider(&provider, &profile, &[(KEY, SECRET)])
         .config("project_id", PROJECT)
         .config("service_account_email", EMAIL)
         .await?;
 
-    let mut bound = policy::base();
-    policy::allow(
-        &mut bound,
-        "gcp_api",
-        "storage.googleapis.com",
-        443,
-        PYTHON_BINARIES,
-    )
-    .rest(Access::Full)
-    .credential_binding(&provider);
-    let metadata = fetch_metadata(cx, "gcpb", bound, &provider).await?;
+    let bound_sandbox = |suffix: &str, provider: &str| {
+        let mut policy = policy::base();
+        policy::allow(
+            &mut policy,
+            "gcp_api",
+            "storage.googleapis.com",
+            443,
+            PYTHON_BINARIES,
+        )
+        .rest(Access::Full)
+        .credential_binding(provider);
+        cx.python_sandbox(suffix, policy).providers([provider])
+    };
+    let metadata = fetch_metadata(bound_sandbox("gcpb", &provider)).await?;
     let field = |name: &str| metadata[name].clone();
     testkit::ensure!(
         field("metadata_host") == "127.0.0.1:8174" && field("metadata_ip") == "127.0.0.1:8174",
@@ -243,6 +296,7 @@ async fn google_metadata_serves_placeholder_token(cx: &mut Context) -> testkit::
     );
     testkit::ensure!(
         field("project") == serde_json::json!([200, PROJECT])
+            && field("environment_project") == PROJECT
             && field("email") == serde_json::json!([200, EMAIL]),
         "unexpected project or service account: {metadata}"
     );
@@ -260,25 +314,63 @@ async fn google_metadata_serves_placeholder_token(cx: &mut Context) -> testkit::
         "the token response isn't a placeholder with an expiry: {token}"
     );
 
-    let unbound = fetch_metadata(cx, "gcpf", policy::base(), &provider).await?;
+    let unbound = fetch_metadata(
+        cx.python_sandbox("gcpf", policy::base())
+            .providers([&provider]),
+    )
+    .await?;
     testkit::ensure!(
         unbound["token"][0] == 503 && !unbound.to_string().contains(SECRET),
         "without a policy binding the token should be withheld with 503: {unbound}"
     );
+
+    let no_default = cx.name("gcpnd");
+    cx.create_provider(&no_default, &profile, &[(KEY, SECRET)])
+        .await?;
+    for (suffix, provider, template_project, caller_project, expected) in [
+        (
+            "gcpt",
+            &provider,
+            Some("template-project"),
+            None,
+            "template-project",
+        ),
+        (
+            "gcps",
+            &provider,
+            Some("template-project"),
+            Some("caller-project"),
+            "caller-project",
+        ),
+        (
+            "gcpn",
+            &no_default,
+            None,
+            Some("caller-project"),
+            "caller-project",
+        ),
+    ] {
+        let mut sandbox = bound_sandbox(suffix, provider);
+        if let Some(project) = template_project {
+            sandbox = sandbox.template_env(PROJECT_ENV, project);
+        }
+        if let Some(project) = caller_project {
+            sandbox = sandbox.spec(|spec| {
+                spec.environment.insert(PROJECT_ENV.into(), project.into());
+            });
+        }
+        let metadata = fetch_metadata(sandbox).await?;
+        testkit::ensure!(
+            metadata["project"] == serde_json::json!([200, expected])
+                && metadata["environment_project"] == expected,
+            "expected project {expected:?} in the workload environment and metadata: {metadata}"
+        );
+    }
     Ok(())
 }
 
-async fn fetch_metadata(
-    cx: &Context,
-    suffix: &str,
-    policy: proto::SandboxPolicy,
-    provider: &str,
-) -> Result<serde_json::Value> {
-    let sandbox = cx
-        .python_sandbox(suffix, policy)
-        .providers([provider])
-        .create_ready()
-        .await?;
+async fn fetch_metadata(sandbox: SandboxBuilder) -> Result<serde_json::Value> {
+    let sandbox = sandbox.create_ready().await?;
     sandbox
         .run_python(METADATA_CLIENT, &[])
         .await

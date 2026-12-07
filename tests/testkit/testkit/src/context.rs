@@ -3,6 +3,7 @@
 
 //! Per-test context: the SDK client, the run ID, and the resources to clean up.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use openshell_sdk::raw::{AuthedGrpcClient, proto};
@@ -201,6 +202,7 @@ impl Context {
             policy: None,
             driver_config: None,
             log_level: None,
+            template_environment: HashMap::new(),
             spec: SandboxSpec {
                 name: Some(self.sandbox_name(suffix)),
                 ..SandboxSpec::default()
@@ -457,6 +459,7 @@ pub struct SandboxBuilder {
     policy: Option<proto::SandboxPolicy>,
     driver_config: Option<serde_json::Value>,
     log_level: Option<String>,
+    template_environment: HashMap<String, String>,
     spec: SandboxSpec,
 }
 
@@ -521,6 +524,13 @@ impl SandboxBuilder {
         self
     }
 
+    /// Set an environment variable on the inline sandbox template.
+    pub fn template_env(mut self, name: &str, value: &str) -> Self {
+        self.template_environment
+            .insert(name.to_string(), value.to_string());
+        self
+    }
+
     /// Full access to the spec for fields without a builder method.
     pub fn spec(mut self, update: impl FnOnce(&mut SandboxSpec)) -> Self {
         update(&mut self.spec);
@@ -543,6 +553,7 @@ impl SandboxBuilder {
         let id = if self.policy.is_none()
             && self.driver_config.is_none()
             && self.log_level.is_none()
+            && self.template_environment.is_empty()
         {
             self.handles
                 .client
@@ -551,20 +562,27 @@ impl SandboxBuilder {
                 .context(format!("create sandbox {name}"))?
                 .id
         } else {
-            // The SDK's spec has no policy, driver config or log level, so
-            // create through gRPC.
+            // Create through gRPC for fields the SDK's spec does not expose.
             crate::ensure!(
                 !self.spec.gpu && self.spec.service_exposures.is_empty(),
-                "testkit doesn't create a sandbox with a policy, driver config or log level and a GPU or service exposures"
+                "testkit doesn't support GPU or service exposures with policy, driver config, log level, or template environment"
             );
             let driver_config = self.driver_config.map(driver_config_struct).transpose()?;
-            let request = grpc_create_request(
+            let mut request = grpc_create_request(
                 self.spec,
                 self.policy,
                 driver_config,
                 self.log_level,
                 self.handles.grpc.scope(),
             );
+            if !self.template_environment.is_empty() {
+                request
+                    .spec
+                    .get_or_insert_with(proto::SandboxSpec::default)
+                    .template
+                    .get_or_insert_with(proto::SandboxTemplate::default)
+                    .environment = self.template_environment;
+            }
             self.handles
                 .grpc
                 .client()
