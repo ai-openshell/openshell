@@ -1610,6 +1610,14 @@ enum SandboxCommands {
         #[arg(long, value_hint = ValueHint::FilePath)]
         policy: Option<String>,
 
+        /// Freeze the first accepted policy and provider authorization until the sandbox is deleted.
+        ///
+        /// Policy edits, proposal approvals, and provider attach or detach
+        /// then fail; recreate the sandbox to change them. Every gateway
+        /// replica must support frozen policies.
+        #[arg(long)]
+        frozen: bool,
+
         /// Forward a local port to the sandbox before the initial command or shell starts.
         /// Accepts [`bind_address`:]port (e.g. 8080, 0.0.0.0:8080). Keeps the sandbox alive.
         #[arg(long, conflicts_with = "no_keep")]
@@ -1768,6 +1776,11 @@ enum SandboxCommands {
         /// Filter sandboxes by label selector (key1=value1,key2=value2).
         #[arg(long)]
         selector: Option<String>,
+
+        /// Show only sandboxes created with `--frozen`, with their freeze state.
+        /// Pages without a frozen sandbox are skipped.
+        #[arg(long)]
+        frozen: bool,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["ids", "names"])]
@@ -3639,6 +3652,7 @@ async fn run_async() -> Result<()> {
                     driver_config_json,
                     providers,
                     policy,
+                    frozen,
                     forward,
                     expose,
                     expose_authorization_mode,
@@ -3755,6 +3769,7 @@ async fn run_async() -> Result<()> {
                             restart_policy: &restart_policy,
                             provision_timeout_secs: timeout.map(std::num::NonZeroU32::get),
                             create_retry_timeout_secs,
+                            frozen,
                         },
                         &cli.workspace,
                         &tls,
@@ -3839,6 +3854,7 @@ async fn run_async() -> Result<()> {
                             ids,
                             names,
                             selector,
+                            frozen,
                             output,
                             all_workspaces,
                         } => {
@@ -3849,6 +3865,11 @@ async fn run_async() -> Result<()> {
                                 ids,
                                 names,
                                 selector.as_deref(),
+                                if frozen {
+                                    run::SandboxListFilter::Frozen
+                                } else {
+                                    run::SandboxListFilter::All
+                                },
                                 output.as_str(),
                                 &cli.workspace,
                                 all_workspaces,
@@ -6770,6 +6791,38 @@ mod tests {
             ),
             other => panic!("expected SandboxCommands::Create, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sandbox_create_frozen_supports_inline_and_named_templates() {
+        for args in [
+            vec!["openshell", "sandbox", "create", "--frozen"],
+            vec![
+                "openshell",
+                "sandbox",
+                "create",
+                "--template",
+                "agent",
+                "--frozen",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sandbox {
+                    command: Some(SandboxCommands::Create { frozen: true, .. }),
+                    ..
+                })
+            ));
+        }
+        let cli = Cli::try_parse_from(["openshell", "sandbox", "create"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::Create { frozen: false, .. }),
+                ..
+            })
+        ));
     }
 
     #[test]
