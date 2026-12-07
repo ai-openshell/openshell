@@ -231,6 +231,39 @@ permit (
 }
 
 #[tokio::test]
+async fn the_provider_environment_reports_the_policy_with_its_denials() {
+    // The supervisor installs a configuration only when the provider
+    // environment reports the same policy hash, so both must compose the
+    // denials, or a denial is never loaded.
+    let state = test_server_state().await;
+    add_sandbox(&state, "sb-1", "dev", cedar(SANDBOX_GITHUB)).await;
+    update(&state, "dev", vec![deny("api.github.com", 443, None)])
+        .await
+        .expect("denial accepted");
+
+    let config = delivered(&state, "sb-1", "dev").await;
+    let environment = handle_get_sandbox_provider_environment(
+        &state,
+        tests::with_sandbox(
+            Request::new(GetSandboxProviderEnvironmentRequest {
+                sandbox_id: "sb-1".to_string(),
+                supports_static_credential_bindings: true,
+                supports_stable_placeholder_environment_keys: true,
+            }),
+            "sb-1",
+        ),
+    )
+    .await
+    .expect("provider environment")
+    .into_inner();
+    assert_eq!(environment.policy_hash, config.policy_hash);
+    assert_eq!(
+        environment.provider_env_revision,
+        config.provider_env_revision
+    );
+}
+
+#[tokio::test]
 async fn the_same_denial_twice_is_stored_once() {
     let state = test_server_state().await;
     add_sandbox(&state, "sb-1", "dev", cedar(SANDBOX_GITHUB)).await;

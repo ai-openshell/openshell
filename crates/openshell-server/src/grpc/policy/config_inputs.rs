@@ -34,6 +34,9 @@ pub struct SandboxConfigInputs {
     /// Observed for its version metadata even under a global policy, whose
     /// dormant sandbox payload is never decoded.
     pub(super) latest_policy: Option<PolicyRecord>,
+    /// The sandbox's network denials, read with the other inputs so the
+    /// configuration and the provider environment compose the same policy.
+    pub(super) network_denials: Vec<openshell_policy::NetworkDenial>,
 }
 
 impl SandboxConfigInputs {
@@ -55,7 +58,7 @@ pub async fn load_sandbox_config_inputs(
         .as_ref()
         .map(|spec| spec.providers.as_slice())
         .unwrap_or_default();
-    let (catalog, provider_records, global_settings, latest_policy) = tokio::try_join!(
+    let (catalog, provider_records, global_settings, latest_policy, network_denials) = tokio::try_join!(
         state
             .provider_profile_sources
             .snapshot_catalog(store, workspace),
@@ -67,6 +70,7 @@ pub async fn load_sandbox_config_inputs(
                 .await
                 .map_err(|e| Status::internal(format!("fetch policy history failed: {e}")))
         },
+        super::denials::load_denials(store, sandbox.object_id()),
     )?;
     Ok(SandboxConfigInputs {
         sandbox,
@@ -74,5 +78,6 @@ pub async fn load_sandbox_config_inputs(
         provider_records,
         global_settings,
         latest_policy,
+        network_denials,
     })
 }

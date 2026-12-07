@@ -2027,15 +2027,19 @@ async fn current_effective_policy_from_records(
             .await
             .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?
     };
-    let (policy, source) = effective_policy_from_captured_inputs(
+    let network_denials = if sandbox_is_cedar(sandbox) {
+        denials::load_denials(state.store.as_ref(), sandbox_id).await?
+    } else {
+        Vec::new()
+    };
+    effective_policy_from_captured_inputs(
         catalog,
         records,
         global_policy,
         latest_policy.as_ref(),
+        &network_denials,
         sandbox,
-    )?;
-    let policy = denials::apply_stored_denials(state.store.as_ref(), sandbox_id, policy).await?;
-    Ok((policy, source))
+    )
 }
 
 /// Derive the effective policy from already loaded sources without further
@@ -2045,6 +2049,7 @@ fn effective_policy_from_captured_inputs(
     records: &[super::provider::ProviderEnvironmentRecord],
     global_policy: Option<ProtoSandboxPolicy>,
     latest_policy: Option<&PolicyRecord>,
+    network_denials: &[openshell_policy::NetworkDenial],
     sandbox: &Sandbox,
 ) -> Result<(ProtoSandboxPolicy, PolicySource), Status> {
     let global = global_policy_effect(global_policy, sandbox_is_cedar(sandbox));
@@ -2074,6 +2079,9 @@ fn effective_policy_from_captured_inputs(
     if let GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
         policy = compose_global_cedar(policy, global_policy)?;
     }
+    // Composed where configuration delivery composes them, so the provider
+    // environment and the configuration report the same policy hash.
+    let policy = denials::apply_denials(policy, network_denials)?;
 
     apply_captured_policy_context(
         provider_policy_context_from_records(catalog, records),
@@ -4169,6 +4177,7 @@ fn provider_environment_target(
         provider_records,
         decode_policy_from_global_settings(&inputs.global_settings)?,
         inputs.latest_policy.as_ref(),
+        &inputs.network_denials,
         sandbox,
     )?;
     let policy_credential_bindings =
