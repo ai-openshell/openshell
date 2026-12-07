@@ -48,18 +48,12 @@ e2e-kubernetes-shared-supervisor-ha = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-kubernetes-shared-supervisor-scaling = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-podman = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-podman-gpu = ["e2e-podman", "e2e-gpu"]
-e2e-oidc-pkce = []
 e2e-vm = ["e2e", "e2e-host-gateway"]
 
 [[test]]
 name = "policy_activation"
 path = "tests/policy_activation.rs"
 required-features = ["e2e-docker"]
-
-[[test]]
-name = "oidc_pkce"
-path = "tests/oidc_pkce.rs"
-required-features = ["e2e-oidc-pkce"]
 
 [[test]]
 name = "vm_overlay"
@@ -147,11 +141,6 @@ path = "tests/user_namespaces.rs"
 required-features = ["e2e-kubernetes"]
 
 [[test]]
-name = "supervisor_middleware_http_hooks"
-path = "tests/supervisor_middleware_http_hooks.rs"
-required-features = ["e2e-docker"]
-
-[[test]]
 name = "workspace_namespace_managed"
 path = "tests/workspace_namespace_managed.rs"
 required-features = ["e2e-kubernetes-workspace-managed"]
@@ -193,7 +182,6 @@ tower = "0.5"
 url = "2"
 
 [dev-dependencies]
-flate2 = "1"
 serial_test = "3"
 
 [lints.rust]
