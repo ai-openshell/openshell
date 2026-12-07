@@ -771,15 +771,22 @@ fn socket_option_is_denied(level: i32, option: i32) -> bool {
         (libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT)
             | (
                 libc::IPPROTO_IPV6,
-                libc::IPV6_ADDRFORM | libc::IPV6_UNICAST_IF | libc::IPV6_MULTICAST_IF
+                libc::IPV6_ADDRFORM
+                    | libc::IPV6_UNICAST_IF
+                    | libc::IPV6_MULTICAST_IF
+                    | libc::IPV6_TRANSPARENT
+                    | libc::IPV6_FREEBIND
             )
             | (
                 libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE | libc::SO_BINDTOIFINDEX
+                libc::SO_BINDTODEVICE | libc::SO_BINDTOIFINDEX | libc::SO_MARK
             )
             | (
                 libc::IPPROTO_IP,
-                libc::IP_UNICAST_IF | libc::IP_MULTICAST_IF
+                libc::IP_UNICAST_IF
+                    | libc::IP_MULTICAST_IF
+                    | libc::IP_TRANSPARENT
+                    | libc::IP_FREEBIND
             )
     )
 }

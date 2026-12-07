@@ -623,6 +623,7 @@ fn grpc_create_request(
         tty,
         service_exposures: _,
         restart_policy,
+        privileged,
     } = spec;
     proto::CreateSandboxRequest {
         name: name.unwrap_or_default(),
@@ -643,6 +644,7 @@ fn grpc_create_request(
             policy,
             log_level: log_level.unwrap_or_default(),
             restart_policy: proto::SandboxRestartPolicy::from(restart_policy) as i32,
+            privileged,
             ..proto::SandboxSpec::default()
         }),
         ..proto::CreateSandboxRequest::default()

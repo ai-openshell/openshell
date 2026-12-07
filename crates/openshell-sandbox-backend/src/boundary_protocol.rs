@@ -529,6 +529,13 @@ impl fmt::Debug for SandboxRuntimeDescriptor {
 }
 
 impl SandboxRuntimeDescriptor {
+    /// Decode and validate the driver-admitted privileged VM guest profile, if present.
+    pub fn privileged_profile(
+        &self,
+    ) -> Result<Option<crate::privileged::PrivilegedGuestProfile>, BackendError> {
+        crate::privileged::PrivilegedGuestProfile::from_claims(&self.resource_claims)
+    }
+
     /// Encode this runtime configuration for the `openshell-sandbox` backend.
     pub fn backend_descriptor(&self) -> Result<BackendDescriptor, BackendError> {
         let payload = serde_json::to_vec(self).map_err(|error| {
@@ -582,6 +589,15 @@ pub struct BoundaryConfig {
     /// Driver-resolved environment exposed only to workload processes.
     #[serde(default)]
     pub child_env: std::collections::HashMap<String, String>,
+}
+
+impl BoundaryConfig {
+    /// Decode and validate the driver-admitted privileged VM guest profile, if present.
+    pub fn privileged_profile(
+        &self,
+    ) -> Result<Option<crate::privileged::PrivilegedGuestProfile>, BackendError> {
+        crate::privileged::PrivilegedGuestProfile::from_claims(&self.resource_claims)
+    }
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its
