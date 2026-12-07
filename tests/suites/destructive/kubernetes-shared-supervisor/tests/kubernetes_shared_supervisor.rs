@@ -34,8 +34,8 @@ use shared_supervisor_support::{
     kill_abruptly, main_process, owner_of, policy, start_host, supervisor_deployment,
     supervisor_pods, wait_for_owner, wait_until_attached,
 };
-use sqlx::postgres::PgConnectOptions;
-use sqlx::{ConnectOptions as _, Row as _};
+use sqlx::Row as _;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 
 fn main() -> std::process::ExitCode {
@@ -330,7 +330,8 @@ struct Branch {
 
 /// The gateway's database, reached through its Service's cluster IP from
 /// the test host, which runs on the cluster's node.
-async fn database(cluster: &Cluster) -> Result<sqlx::PgConnection> {
+/// One connection to the gateway's database, reused across polls.
+async fn database(cluster: &Cluster) -> Result<PgPool> {
     let service = cluster
         .get_in::<Service>(cluster.namespace(), POSTGRES)
         .await?;
@@ -358,8 +359,9 @@ async fn database(cluster: &Cluster) -> Result<sqlx::PgConnection> {
         &format!("connect to PostgreSQL at {ip}"),
         Duration::from_secs(30),
         async {
-            options
-                .connect()
+            PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
                 .await
                 .map_err(|error| Error::msg(format!("connect to PostgreSQL at {ip}: {error}")))
         },
@@ -368,10 +370,9 @@ async fn database(cluster: &Cluster) -> Result<sqlx::PgConnection> {
 }
 
 /// Run `query`, whose columns are all text, and return its rows.
-async fn rows(cluster: &Cluster, query: &'static str) -> Result<Vec<Vec<String>>> {
-    let mut connection = database(cluster).await?;
+async fn rows(database: &PgPool, query: &'static str) -> Result<Vec<Vec<String>>> {
     let rows = sqlx::query(query)
-        .fetch_all(&mut connection)
+        .fetch_all(database)
         .await
         .map_err(|error| Error::msg(format!("query the gateway's database: {error}")))?;
     rows.iter()
@@ -387,8 +388,8 @@ async fn rows(cluster: &Cluster, query: &'static str) -> Result<Vec<Vec<String>>
         .collect()
 }
 
-async fn tree(cluster: &Cluster, routes: &[String]) -> Result<Vec<Branch>> {
-    Ok(rows(cluster, TREE)
+async fn tree(database: &PgPool, routes: &[String]) -> Result<Vec<Branch>> {
+    Ok(rows(database, TREE)
         .await?
         .into_iter()
         .filter_map(|row| {
@@ -406,7 +407,7 @@ async fn tree(cluster: &Cluster, routes: &[String]) -> Result<Vec<Branch>> {
 /// Wait until the session of every sandbox on `routes` runs on its
 /// supervisor's replica and no record names a `gone` gateway or supervisor Pod.
 async fn assert_tree(
-    cluster: &Cluster,
+    database: &PgPool,
     step: &str,
     routes: &[String],
     gone: &[String],
@@ -416,7 +417,7 @@ async fn assert_tree(
         SETTLE_DEADLINE,
         Duration::from_secs(2),
         async || {
-            let last = tree(cluster, routes).await?;
+            let last = tree(database, routes).await?;
             let settled = last.len() == routes.len()
                 && last.iter().all(|branch| {
                     !branch.session_gateway.is_empty()
@@ -495,7 +496,7 @@ async fn wait_for_supervisor_rollout(cluster: &Cluster) -> Result {
 
 /// Wait until every live supervisor streams to a live gateway and no gateway
 /// serves more than its even share.
-async fn assert_spread(cluster: &Cluster, step: &str) -> Result {
+async fn assert_spread(cluster: &Cluster, database: &PgPool, step: &str) -> Result {
     poll_until(
         &format!("{step}: supervisors to spread across gateways"),
         SETTLE_DEADLINE,
@@ -503,7 +504,7 @@ async fn assert_spread(cluster: &Cluster, step: &str) -> Result {
         async || {
             let members = supervisor_pods(cluster).await?;
             let gateways = gateway_pods(cluster).await?;
-            let last = rows(cluster, HOMES)
+            let last = rows(database, HOMES)
                 .await?
                 .into_iter()
                 .filter_map(|row| <[String; 2]>::try_from(row).ok())
@@ -535,6 +536,7 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
     require_gateway_replicas(&cluster).await?;
+    let database = database(&cluster).await?;
     let mut steps = Steps::start();
     // A supervisor that restarts picks the first gateway along the ring
     // below its even share, so restarting each in turn spreads them.
@@ -566,13 +568,13 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
         steps.done("replacement supervisors attach");
     }
     wait_for_supervisor_rollout(&cluster).await?;
-    assert_spread(&cluster, "supervisor restarts").await?;
+    assert_spread(&cluster, &database, "supervisor restarts").await?;
     steps.done("supervisors spread after their restarts");
 
     // A stopping gateway hands its supervisors to the others the same way.
     cluster.restart_gateway().await?;
     steps.done("gateway rolling restart");
-    assert_spread(&cluster, "gateway rolling restart").await?;
+    assert_spread(&cluster, &database, "gateway rolling restart").await?;
     steps.done("supervisors spread after the gateway restart");
     Ok(())
 }
@@ -585,6 +587,7 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     testkit::require_disposable_gateway()?;
     let cluster = Cluster::from_env().await?;
     require_gateway_replicas(&cluster).await?;
+    let database = database(&cluster).await?;
     let mut steps = Steps::start();
     wait_until_attached(&cluster, &supervisor_pods(&cluster).await?).await?;
     steps.done("supervisors attach");
@@ -603,7 +606,7 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
         routes.push(generation(&cluster, sandbox.name()).await?.route);
     }
     steps.done("sandboxes ready");
-    let branches = assert_tree(&cluster, "start", &routes, &[]).await?;
+    let branches = assert_tree(&database, "start", &routes, &[]).await?;
     assert_exec("start", &sandboxes).await?;
     steps.done("sessions checked at start");
 
@@ -616,14 +619,14 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
         .kube_context(format!("force-delete gateway Pod {}", crashed[0]))?;
     cluster.wait_for_gateway_rollout().await?;
     steps.done("gateway crash and rollout");
-    assert_tree(&cluster, "gateway crash", &routes, &crashed).await?;
+    assert_tree(&database, "gateway crash", &routes, &crashed).await?;
     assert_exec("gateway crash", &sandboxes).await?;
     steps.done("sessions checked after the gateway crash");
 
     let restarted = gateway_pods(&cluster).await?;
     cluster.restart_gateway().await?;
     steps.done("gateway rolling restart");
-    let branches = assert_tree(&cluster, "gateway rolling restart", &routes, &restarted).await?;
+    let branches = assert_tree(&database, "gateway rolling restart", &routes, &restarted).await?;
     assert_exec("gateway rolling restart", &sandboxes).await?;
     steps.done("sessions checked after the gateway rolling restart");
 
@@ -635,7 +638,7 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
         .kube_context(format!("force-delete supervisor Pod {}", crashed[0]))?;
     wait_for_supervisor_rollout(&cluster).await?;
     steps.done("supervisor crash and rollout");
-    assert_tree(&cluster, "supervisor crash", &routes, &crashed).await?;
+    assert_tree(&database, "supervisor crash", &routes, &crashed).await?;
     assert_exec("supervisor crash", &sandboxes).await?;
     steps.done("sessions checked after the supervisor crash");
     Ok(())

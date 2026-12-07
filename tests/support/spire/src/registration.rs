@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use kube_support::k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube_support::kube::Api;
-use kube_support::kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
-use kube_support::{Cluster, KubeResultExt as _, kube};
+use kube_support::kube::api::{ApiResource, DynamicObject, ListParams, PostParams};
+use kube_support::{Cluster, KubeResultExt as _, delete_ignoring_missing};
 use testkit::{Context, Error, Result, ResultExt as _, Sandbox};
 
 use crate::{ENTRY_LABEL, Spire, spiffe_id};
@@ -81,14 +81,9 @@ pub async fn register(
     let resource = static_entries();
     let api = Api::<DynamicObject>::all_with(cluster.client().clone(), &resource);
     let (cleanup, owned) = (api.clone(), name.clone());
-    cx.on_cleanup(
-        format!("delete registration {name}"),
-        async move || match cleanup.delete(&owned, &DeleteParams::default()).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
-            Err(error) => Err(Error::msg(format!("delete registration {owned}: {error}"))),
-        },
-    );
+    cx.on_cleanup(format!("delete registration {name}"), async move || {
+        delete_ignoring_missing(&cleanup, &owned).await
+    });
     let mut entry = DynamicObject::new(&name, &resource).data(serde_json::json!({
         "spec": {
             "className": spire.class_name(),

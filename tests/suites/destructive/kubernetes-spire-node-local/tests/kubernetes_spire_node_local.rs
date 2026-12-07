@@ -19,8 +19,10 @@ use std::collections::BTreeSet;
 use kube_support::k8s_openapi::api::core::v1::{Pod, Service};
 use kube_support::k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube_support::kube::Api;
-use kube_support::kube::api::{DeleteParams, Patch, PatchParams};
-use kube_support::{Cluster, KubeResultExt as _, WorkloadKind, wait_until_serving};
+use kube_support::kube::api::{Patch, PatchParams};
+use kube_support::{
+    Cluster, KubeResultExt as _, WorkloadKind, delete_ignoring_missing, wait_until_serving,
+};
 use shared_supervisor_support::{supervisor_pods, wait_until_attached};
 use spire_support::{Setup, Spire, node_of};
 use testkit::{Context, Error, Result, ResultExt as _};
@@ -110,19 +112,7 @@ async fn relocate_gateway(cx: &Context, cluster: &Cluster, node: &str) -> Result
 
 /// Put the gateway back on any node and lift the Broker restriction.
 async fn restore(cluster: &Cluster) -> Result {
-    match cluster
-        .api::<NetworkPolicy>()
-        .delete(POLICY, &DeleteParams::default())
-        .await
-    {
-        Ok(_) => {}
-        Err(kube_support::kube::Error::Api(status)) if status.code == 404 => {}
-        Err(error) => {
-            return Err(Error::msg(format!(
-                "delete NetworkPolicy {POLICY}: {error}"
-            )));
-        }
-    }
+    delete_ignoring_missing(&cluster.api::<NetworkPolicy>(), POLICY).await?;
     let patch = serde_json::json!({"spec": {"template": {"spec": {
         "nodeSelector": {"kubernetes.io/hostname": null},
     }}}});

@@ -32,7 +32,7 @@ use shared_supervisor_support::{
     wait_for_owner, wait_until_attached, wait_until_counting,
 };
 use testkit::sdk::raw::proto;
-use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until};
+use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 use tokio::time::Instant;
 
 fn main() -> std::process::ExitCode {
@@ -133,21 +133,16 @@ async fn helm_scale(namespace: &str, release: &str, replicas: usize) -> Result {
         "--timeout",
         "5m",
     ];
-    let output = tokio::time::timeout(
-        HELM_TIMEOUT,
+    let output = with_deadline(&format!("helm {args:?}"), HELM_TIMEOUT, async {
         tokio::process::Command::new("helm")
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        Error::msg(format!(
-            "helm {args:?} did not finish within {HELM_TIMEOUT:?}"
-        ))
-    })?
-    .context(format!("run helm {args:?}"))?;
+            .output()
+            .await
+            .context(format!("run helm {args:?}"))
+    })
+    .await?;
     testkit::ensure!(
         output.status.success(),
         "helm {args:?} failed: {}{}",

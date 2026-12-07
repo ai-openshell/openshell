@@ -6,8 +6,8 @@ use kube_support::k8s_openapi::api::core::v1::{Node, Service, ServicePort, Servi
 use kube_support::k8s_openapi::api::discovery::v1::{Endpoint, EndpointPort, EndpointSlice};
 use kube_support::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube_support::k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube_support::kube::api::{DeleteParams, ListParams, PostParams};
-use kube_support::{Cluster, KubeResultExt as _, kube};
+use kube_support::kube::api::{ListParams, PostParams};
+use kube_support::{Cluster, KubeResultExt as _, delete_ignoring_missing};
 use testkit::{Context, Error, Result};
 
 /// Put a selectorless Service named `cx.name("sts")` in front of the token
@@ -23,23 +23,8 @@ pub async fn expose_token_service(cx: &Context, cluster: &Cluster, port: u16) ->
     let (cleanup_services, cleanup_slices, owned) =
         (services.clone(), slices.clone(), name.clone());
     cx.on_cleanup(format!("delete token Service {name}"), async move || {
-        for result in [
-            cleanup_services
-                .delete(&owned, &DeleteParams::default())
-                .await
-                .map(drop),
-            cleanup_slices
-                .delete(&owned, &DeleteParams::default())
-                .await
-                .map(drop),
-        ] {
-            match result {
-                Ok(()) => {}
-                Err(kube::Error::Api(status)) if status.code == 404 => {}
-                Err(error) => return Err(Error::msg(format!("delete {owned}: {error}"))),
-            }
-        }
-        Ok(())
+        delete_ignoring_missing(&cleanup_services, &owned).await?;
+        delete_ignoring_missing(&cleanup_slices, &owned).await
     });
     let service = Service {
         metadata: ObjectMeta {

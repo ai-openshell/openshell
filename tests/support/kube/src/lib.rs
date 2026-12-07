@@ -65,6 +65,18 @@ impl<T> KubeResultExt<T> for kube::Result<T> {
     }
 }
 
+/// Delete `name` through `api`, succeeding if it is already gone.
+pub async fn delete_ignoring_missing<K>(api: &Api<K>, name: &str) -> Result
+where
+    K: Clone + serde::de::DeserializeOwned + fmt::Debug,
+{
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+        Err(error) => Err(error).kube_context(format!("delete {name}")),
+    }
+}
+
 /// The cluster the gateway runs in, and the release's namespace.
 #[derive(Clone)]
 pub struct Cluster {
@@ -258,13 +270,8 @@ impl Cluster {
     pub fn delete_namespace_on_cleanup(&self, cx: &testkit::Context, name: &str) {
         let api = self.cluster_api::<Namespace>();
         let owned = name.to_string();
-        cx.on_cleanup(format!("delete namespace {name}"), async move || match api
-            .delete(&owned, &DeleteParams::default())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
-            Err(error) => Err(error).kube_context(format!("delete namespace {owned}")),
+        cx.on_cleanup(format!("delete namespace {name}"), async move || {
+            delete_ignoring_missing(&api, &owned).await
         });
     }
 
