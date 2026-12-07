@@ -18,6 +18,8 @@ mod discovery_inputs;
 mod endpoint_status;
 #[cfg(all(test, feature = "experimental"))]
 mod global_cedar_tests;
+#[cfg(all(test, not(feature = "experimental")))]
+mod stable_global_cedar_tests;
 mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
@@ -8834,7 +8836,28 @@ fn decode_policy_from_global_settings(
         .map_err(|e| Status::internal(format!("global policy decode failed: {e}")))?;
     let policy = decode_stored_policy(raw.as_slice())
         .map_err(|e| Status::internal(format!("global policy protobuf decode failed: {e}")))?;
+    // A gateway built without Cedar support can run over a store where a
+    // development gateway set a gateway-wide Cedar policy. That policy applies
+    // only to Cedar sandboxes, which this gateway refuses on their own, so it
+    // must not stop the gateway or its YAML sandboxes. It is returned
+    // unvalidated, so an operator can still delete it or replace it.
+    if require_gateway_cedar_support(&policy).is_err() {
+        warn_unsupported_global_cedar_policy();
+        return Ok(Some(policy));
+    }
     validate_and_canonicalize_stored_policy(policy, STORED_POLICY_SOURCE_GLOBAL).map(Some)
+}
+
+/// Warns, once per process, that the stored gateway-wide policy is a Cedar
+/// policy this gateway cannot apply.
+fn warn_unsupported_global_cedar_policy() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            "the gateway-wide policy is a Cedar policy, which this gateway was built without \
+             support for; it applies to no sandbox here. Delete it or replace it with a YAML policy"
+        );
+    }
 }
 
 /// How the gateway-wide policy applies to one sandbox.
