@@ -225,10 +225,14 @@ operations.
   including that it composes with the other layers into a policy OpenShell
   can enforce exactly.
 - `DenyNetworkRequests { host, port, binary_path? }` denies an endpoint. It
-  compiles to two `forbid` policies, one for the connection and one for the
-  requests inside it, and overrides every grant that would allow the
-  request: the sandbox's own, a grant, a host glob, a provider's, and the
-  gateway-wide policy's. With a binary, it denies that binary and every
+  compiles to one `forbid` on the connection, `NetworkConnect`, and
+  overrides every grant that would allow it: the sandbox's own, a grant, a
+  host glob, a provider's, and the gateway-wide policy's. Open connections to
+  the endpoint close when the denial takes effect, as they do for any Cedar
+  policy change. A denial never names the endpoint in an `HttpRequest`
+  policy, because naming an endpoint there makes it inspected: a denial must
+  not change how an endpoint's traffic is handled, and a native TCP endpoint
+  cannot be inspected at all. With a binary, it denies that binary and every
   process it launches, matched the way permits match a binary: by path, as
   an ancestor, through a symlink alias, or by glob. Hosts must be literal
   names or addresses, so the generated text cannot match more than was
@@ -244,7 +248,15 @@ for YAML. `openshell policy set` keeps grants and denials, deleting the
 sandbox or its workspace deletes them, and a sandbox created later under
 the same name has a new id and starts without them. A sandbox
 holds at most 256 denials and a bounded number of grants, so the composed
-policy stays within the source limits.
+policy stays within the source limits. The records a change adds are
+created in the same transaction as the revision that records it, so neither
+commits without the other.
+
+Whenever any layer changes, whether a grant, a denial, the sandbox's own
+policy, or the gateway-wide policy, the gateway composes the whole policy it
+would deliver to each affected sandbox and checks it as it checks a
+submitted policy. A change the supervisor could not load is refused, naming
+the sandboxes for a gateway-wide change, instead of being delivered.
 
 A denial differs on purpose from YAML's remove operations, which take out
 only the grant they name, so other grants of the same endpoint keep working.
@@ -265,7 +277,9 @@ Analysis never sits on the enforcement path. Supervisors decide requests
 with the Cedar engine; the solver runs only when a policy change is
 proposed or checked. Checks are bounded: a fixed number run at once, each
 waits a bounded time for its turn, and the solver is stopped at a time
-limit. A gateway without the solver reports analysis unavailable and
+limit. Parsing and symbolic compilation run inside the same slot and time
+limit, after the policy text passes the engine's source bounds, with the
+stack the engine gives text of that shape. A gateway without the solver reports analysis unavailable and
 enforces policy as before.
 
 cvc5 runs as a separate program the gateway starts per check, never as a
@@ -291,6 +305,11 @@ by scope, and only operators write them. A sandbox's ceiling is the
 intersection of the ceilings above it, checked one at a time, so it is
 never computed. Supervisors are not a level: they are placement and
 high-availability units, and a sandbox can move between pool members.
+
+A check reads the policy that is enforced: the composed layers without staged
+policies (`@enforcement("staged")`), which the runtime leaves out of
+authorization. Checking text that includes them could approve a grant
+against a policy that does not run.
 
 The check scales with proposals, not with sandboxes or traffic. If a
 sandbox's policy lies inside its ceilings and a new permit does too, the new
@@ -1181,9 +1200,11 @@ Cedar ships as an opt-in, development-only feature:
   policy update; over state that already holds Cedar sandboxes it refuses to
   start them, deliver their configuration, change their policy or providers,
   or show their policy until they are deleted or the gateway returns to a
-  development build.
+  development build. Over a stored gateway-wide Cedar policy, it keeps
+  serving YAML sandboxes, to which that policy never applies, warns once,
+  and lets an operator delete the policy or replace it with a YAML one.
 - The cvc5 solver is built and shipped only with gateways built with the
-  bundle.
+  bundle; a stable image never carries it.
 - The Cedar documentation page states that Cedar policies are available only
   in development builds.
 
