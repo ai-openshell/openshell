@@ -317,12 +317,10 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
     }
 
     /// Complete template inventory, including deleted pools that must drain.
-    /// A sandbox filter selects its original template. A disabled reconciler
-    /// requests recorded pools only, so it can finish draining them.
+    /// A sandbox filter selects its original template.
     fn warm_pool_targets(
         &self,
         _sandbox_id: Option<String>,
-        _recorded_only: bool,
     ) -> PlacementFuture<Vec<crate::warm_pool::WarmPoolTarget>> {
         Box::pin(async { Err("template warm pools are not supported".into()) })
     }
@@ -447,13 +445,23 @@ impl SharedSupervision {
     pub async fn warm_pool_targets(
         &self,
         sandbox_id: Option<String>,
-        recorded_only: bool,
     ) -> Result<Vec<crate::warm_pool::WarmPoolTarget>, String> {
         self.controller
             .placement()
             .ok_or("supervisor pool is not ready")?
-            .warm_pool_targets(sandbox_id, recorded_only)
+            .warm_pool_targets(sandbox_id)
             .await
+    }
+
+    /// Record whether this replica holds the gateway's reconciler lease.
+    pub fn set_reconciler_leader(&self, leader: bool) {
+        self.controller.set_reconciler_leader(leader);
+    }
+
+    /// Only the lease holder reconciles warm pools; claims run everywhere.
+    #[must_use]
+    pub fn is_reconciler_leader(&self) -> bool {
+        self.controller.is_reconciler_leader()
     }
 
     pub async fn warm_runtime_trust(&self) -> Result<crate::warm_pool::WarmRuntimeTrust, String> {

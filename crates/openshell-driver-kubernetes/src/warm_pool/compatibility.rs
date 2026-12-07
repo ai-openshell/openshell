@@ -13,7 +13,7 @@ impl KubernetesComputeDriver {
         pool: &WarmPoolConfig,
         trust: &WarmRuntimeTrust,
     ) -> Result<String, KubernetesDriverError> {
-        if pool.revision == u64::MAX {
+        if pool.draining {
             return Ok("0".repeat(64));
         }
         let physical_id = "00000000-0000-4000-8000-000000000001";

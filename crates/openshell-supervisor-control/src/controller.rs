@@ -30,7 +30,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -359,6 +359,8 @@ struct Inner {
     limits: Mutex<PoolLimits>,
     /// Live gateway replicas serving the pool, which scale its capacity.
     gateway_replicas: AtomicUsize,
+    /// This replica holds the gateway's reconciler lease.
+    reconciler_leader: AtomicBool,
 }
 
 /// Gateway-owned desired assignments and observed status of the shared
@@ -412,8 +414,20 @@ impl SupervisorHostController {
                 peer_endpoint: Mutex::new(String::new()),
                 limits: Mutex::new(PoolLimits::default()),
                 gateway_replicas: AtomicUsize::new(1),
+                reconciler_leader: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn set_reconciler_leader(&self, leader: bool) {
+        self.inner
+            .reconciler_leader
+            .store(leader, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_reconciler_leader(&self) -> bool {
+        self.inner.reconciler_leader.load(Ordering::Relaxed)
     }
 
     /// Size the pool and each member by `limits` instead of the defaults.

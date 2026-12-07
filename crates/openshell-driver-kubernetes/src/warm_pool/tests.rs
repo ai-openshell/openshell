@@ -23,6 +23,7 @@ struct State {
     journal: Option<openshell_supervisor_control::warm_pool::WarmPoolSnapshot>,
     public_trust: Option<Value>,
     fail_journal_read: bool,
+    template_deleted: bool,
     fail_placement: Option<&'static str>,
     fail_pool_inventory: Option<u16>,
     claim_on_cold_launch: Option<openshell_supervisor_control::WarmClaimIntent>,
@@ -302,26 +303,20 @@ impl InstancePlacement for Placement {
     fn warm_pool_targets(
         &self,
         _: Option<String>,
-        recorded_only: bool,
     ) -> PlacementFuture<Vec<openshell_supervisor_control::warm_pool::WarmPoolTarget>> {
         let state = self.0.lock().unwrap();
-        if recorded_only && state.fail_journal_read {
-            return Box::pin(async { Err("journal unavailable".into()) });
-        }
-        if recorded_only && state.journal.is_none() {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
         if state.fail_placement == Some("targets") {
             return Box::pin(async { Err("targets unavailable".into()) });
         }
         let pool = pool_config();
+        let deleted = state.template_deleted;
         Box::pin(async move {
             Ok(vec![
                 openshell_supervisor_control::warm_pool::WarmPoolTarget {
                     pool_id: pool.name,
                     workspace: pool.workspace,
-                    target: pool.target_size,
-                    spec: Some(pool.spec),
+                    target: if deleted { 0 } else { pool.target_size },
+                    spec: (!deleted).then_some(pool.spec),
                 },
             ])
         })
@@ -788,10 +783,6 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         default_image: "workload-image".into(),
         sandbox_runtime_image: "runtime-image".into(),
         shared_supervisor: Some(shared_config.clone()),
-        warm_pool: crate::config::WarmPoolSettings {
-            enabled: true,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let mut driver = KubernetesComputeDriver::new_for_test(config);
@@ -862,11 +853,7 @@ impl InstancePlacement for ApiTestPlacement {
     fn warm_pool_targets(
         &self,
         _: Option<String>,
-        recorded_only: bool,
     ) -> PlacementFuture<Vec<openshell_supervisor_control::warm_pool::WarmPoolTarget>> {
-        if recorded_only && self.journal.lock().unwrap().is_none() {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
         let pool = pool_config();
         Box::pin(async move {
             Ok(vec![
@@ -1081,7 +1068,7 @@ async fn warm_runtime_resources_on_kubernetes() {
         .await
         .expect("Kubernetes must collect the retired runtime's owned resources");
         // Drive the actual reconciler against the API: concurrent replicas fill
-        // once, then a higher configuration revision drains the physical runtime.
+        // once, then deleting the template drains the physical runtime.
         let mut pool = pool_config();
         pool.workspace = "default".into();
         pool.target_size = 1;
@@ -1103,7 +1090,6 @@ async fn warm_runtime_resources_on_kubernetes() {
         assert!(resources[0].released);
         assert_eq!(driver.reconcile_warm_pool(&pool).await?.ready, 0);
         // Updating inventory limits preserves the same physical runtime.
-        pool.revision += 1;
         pool.max_age_secs += 60;
         let report = driver.reconcile_warm_pool(&pool).await?;
         assert!(!report.suspended);
@@ -1112,10 +1098,8 @@ async fn warm_runtime_resources_on_kubernetes() {
             driver.warm_runtime_inventory(&pool.workspace).await?,
             resources
         );
-        // A relevant mismatch suspends provisioning; a higher revision permits draining.
         driver.config.sandbox_runtime_image = "unused-during-drain:v2".into();
-        assert!(driver.reconcile_warm_pool(&pool).await?.suspended);
-        pool.revision += 1;
+        pool.draining = true;
         pool.target_size = 0;
         Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
             loop {
@@ -1205,7 +1189,7 @@ fn pool_config() -> crate::config::WarmPoolConfig {
     crate::config::WarmPoolConfig {
         name: "pool-a".into(),
         workspace: "team-a".into(),
-        revision: 1,
+        draining: false,
         target_size: 2,
         max_size: 2,
         max_age_secs: 600,
@@ -1569,57 +1553,16 @@ async fn discovery_fallback_resumes_claim_that_wins_the_cold_launch_fence() {
 }
 
 #[tokio::test]
-async fn disabled_pools_arbitrate_even_after_a_pass_finds_no_journal() {
+async fn deleted_templates_keep_draining_and_fencing_recorded_pools() {
     let state = Arc::new(Mutex::new(State::default()));
-    let mut driver = fixture(state.clone());
-    driver.config.warm_pool.enabled = false;
-    let sandbox = claiming_sandbox(&request(), "logical-disabled");
-    let cold_launches = || state.lock().unwrap().cold_launches.len();
-
-    // Before any pass the driver cannot rule out a claim, so it fences.
-    assert!(
-        driver
-            .try_claim_warm_runtime(&sandbox, "openshell")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(cold_launches(), 1);
-
-    assert!(driver.template_warm_pools(None).await.unwrap().is_empty());
-    assert!(
-        driver
-            .try_claim_warm_runtime(&sandbox, "openshell")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(cold_launches(), 2);
-    assert!(state.lock().unwrap().journal.is_none());
-
-    state.lock().unwrap().fail_journal_read = true;
-    assert!(driver.template_warm_pools(None).await.is_err());
-    state.lock().unwrap().fail_journal_read = false;
-    assert!(
-        driver
-            .try_claim_warm_runtime(&sandbox, "openshell")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(cold_launches(), 3);
-}
-
-#[tokio::test]
-async fn disabled_pools_keep_draining_and_fencing_recorded_pools() {
-    let state = Arc::new(Mutex::new(State::default()));
-    let (mut driver, request, _) = Box::pin(ready_pool(state.clone(), 1)).await;
-    driver.config.warm_pool.enabled = false;
+    let (driver, request, _) = Box::pin(ready_pool(state.clone(), 1)).await;
+    state.lock().unwrap().template_deleted = true;
     assert!(state.lock().unwrap().journal.is_some());
 
     let pools = driver.template_warm_pools(None).await.unwrap();
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].target_size, 0);
+    assert!(pools[0].draining);
     let sandbox = claiming_sandbox(&request, "logical-draining");
     assert!(
         driver
@@ -1893,10 +1836,10 @@ async fn warm_claim_recovers_lost_intent_binding_and_activation_responses() {
         );
         let current = api.api.get(&prepared.resource.name).await.unwrap();
         if lost == "intent" {
-            // No CR binding exists. Even a disabled pool must resume its intent
+            // No CR binding exists. Even a deleted template must resume its intent
             // before the create path considers cold fallback.
+            state.lock().unwrap().template_deleted = true;
             let mut restarted = fixture(state.clone());
-            restarted.config.warm_pool.enabled = false;
             restarted.config.namespace = "replacement".into();
             assert!(
                 restarted
@@ -2009,15 +1952,14 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
             .namespace = None;
         let mut drain = pool_config();
         drain.name.clone_from(&request.pool_id);
-        drain.revision = u64::MAX;
+        drain.draining = true;
         drain.target_size = 0;
         state.lock().unwrap().journal =
             Some(openshell_supervisor_control::warm_pool::WarmPoolSnapshot {
                 resource_version: 1,
                 state: openshell_supervisor_control::warm_pool::WarmPoolState {
-                    revision: 1,
                     fingerprint: "a".repeat(64),
-                    policy: None,
+                    draining: false,
                     entries: vec![openshell_supervisor_control::warm_pool::WarmPoolEntry {
                         namespace: Some(prepared.resource.namespace.clone()),
                         session_id: prepared.resource.session_id,
@@ -2118,18 +2060,36 @@ async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_
 }
 
 #[tokio::test]
-async fn same_revision_lifetime_change_excludes_ready_spares() {
+async fn runtime_change_replaces_unclaimed_spares_and_refills() {
     let state = Arc::new(Mutex::new(State::default()));
-    let (mut driver, request, _) = Box::pin(ready_pool(state.clone(), 1)).await;
-    driver.config.warm_pool.max_age_secs -= 1;
+    let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+    let journal = || state.lock().unwrap().journal.clone().unwrap().state;
+    let original = journal().fingerprint;
+    let mut pool = pool_config();
+    pool.spec.template.as_mut().unwrap().image = "workload-image:v2".into();
+    permit_next_attempt(&state);
+    assert!(!driver.reconcile_warm_pool(&pool).await.unwrap().suspended);
+    assert_ne!(journal().fingerprint, original);
+    assert!(journal().entries.iter().all(|entry| entry.retiring));
+    // A spare built from the old runtime can no longer be claimed.
     assert!(
         driver
-            .try_claim_warm_runtime(&claiming_sandbox(&request, "suspended"), "openshell")
+            .try_claim_warm_runtime(&claiming_sandbox(&request, "replaced"), "openshell")
             .await
             .unwrap()
             .is_none()
     );
-    assert!(state.lock().unwrap().claims.is_empty());
+    for _ in 0..3 {
+        permit_next_attempt(&state);
+        driver.reconcile_warm_pool(&pool).await.unwrap();
+    }
+    let entries = journal().entries;
+    assert_eq!(entries.iter().filter(|entry| !entry.retiring).count(), 2);
+    assert!(entries.iter().all(|entry| {
+        prepared
+            .iter()
+            .all(|old| old.resource.session_id != entry.session_id)
+    }));
 }
 
 #[tokio::test]
@@ -2166,7 +2126,6 @@ async fn namespace_migration_drains_original_resources() {
         .insert(retirement.route.clone(), retirement);
     driver.config.namespace = "replacement".into();
     let mut pool = pool_config();
-    pool.revision += 1;
     pool.target_size = 0;
     driver.reconcile_warm_pool(&pool).await.unwrap();
     for spare in prepared {
@@ -2217,7 +2176,7 @@ async fn revoked_operator_workspace_drains_recorded_spares() {
         );
     }
     pool.target_size = 0;
-    pool.revision = u64::MAX;
+    pool.draining = true;
     clear_backoff();
     driver.reconcile_warm_pool(&pool).await.unwrap();
     driver.reconcile_warm_pool(&pool).await.unwrap();
@@ -2325,7 +2284,6 @@ async fn pool_replicas_provision_one_inventory_then_drain_without_refill() {
             .unwrap();
         assert!(journal < create);
     }
-    pool.revision = 2;
     pool.target_size = 0;
     permit_next_attempt(&state);
     let report = driver.reconcile_warm_pool(&pool).await.unwrap();
@@ -2354,13 +2312,10 @@ async fn pool_replicas_provision_one_inventory_then_drain_without_refill() {
             .entries
             .is_empty()
     );
-    assert!(
-        driver
-            .reconcile_warm_pool(&pool_config())
-            .await
-            .unwrap()
-            .suspended
-    );
+    // Raising the target again refills without any operator action.
+    let report = driver.reconcile_warm_pool(&pool_config()).await.unwrap();
+    assert!(!report.suspended);
+    assert_eq!(report.attempted, 2);
 }
 
 #[tokio::test]
@@ -3416,27 +3371,50 @@ async fn restarted_warm_sandbox_authenticates_its_new_dedicated_supervisor() {
     }
 }
 
-#[tokio::test]
-async fn template_targets_are_capped_and_disable_drains_without_changing_identity() {
+#[tokio::test(start_paused = true)]
+async fn only_the_reconciler_lease_holder_maintains_pools() {
     let state = Arc::new(Mutex::new(State::default()));
-    let mut driver = fixture(state);
-    assert!(driver.config.warm_pool.enabled);
+    let driver = fixture(state.clone());
+    let supervision = driver.warm_supervision().unwrap().clone();
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    driver.spawn_warm_pool_reconciler(rx);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(state.lock().unwrap().journal.is_none());
+    supervision.set_reconciler_leader(true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(state.lock().unwrap().journal.is_some());
+    supervision.set_reconciler_leader(false);
+    let before = state.lock().unwrap().events.len();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(state.lock().unwrap().events.len(), before);
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn template_targets_are_capped_and_deletion_drains_the_same_pool() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
     driver.config.warm_pool.max_size = 1;
     let active = driver.template_warm_pools(None).await.unwrap().remove(0);
     assert_eq!(active.target_size, 1);
-    let trust = request().trust;
-    let before = driver.warm_pool_fingerprint(&active, &trust).await.unwrap();
-    driver.config.warm_pool.enabled = false;
+    assert!(!active.draining);
     driver.reconcile_warm_pool(&active).await.unwrap();
-    let disabled = driver.template_warm_pools(None).await.unwrap().remove(0);
-    assert_eq!(disabled.target_size, 0);
-    assert_eq!(disabled.name, active.name);
-    assert_eq!(
-        driver
-            .warm_pool_fingerprint(&disabled, &trust)
-            .await
-            .unwrap(),
-        before
+    state.lock().unwrap().template_deleted = true;
+    let deleted = driver.template_warm_pools(None).await.unwrap().remove(0);
+    assert_eq!(deleted.target_size, 0);
+    assert!(deleted.draining);
+    assert_eq!(deleted.name, active.name);
+    permit_next_attempt(&state);
+    driver.reconcile_warm_pool(&deleted).await.unwrap();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .journal
+            .as_ref()
+            .unwrap()
+            .state
+            .draining
     );
 }
 
@@ -3499,7 +3477,7 @@ async fn terminating_candidate_is_skipped_before_claim_admission() {
 async fn dedicated_resume_fences_missing_replaced_or_terminating_supervisor_before_binding() {
     for loss in ["missing", "replaced", "terminating"] {
         let state = Arc::new(Mutex::new(State::default()));
-        let mut driver = dedicated_fixture(state.clone());
+        let driver = dedicated_fixture(state.clone());
         let request = request();
         let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
         let (api, object, record) = claim_object(&driver, &prepared.resource).await;
@@ -3533,7 +3511,7 @@ async fn dedicated_resume_fences_missing_replaced_or_terminating_supervisor_befo
                 }
             }
         }
-        driver.config.warm_pool.enabled = false;
+        state.lock().unwrap().template_deleted = true;
         assert!(
             driver
                 .try_claim_warm_runtime(&sandbox, "openshell")

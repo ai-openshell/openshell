@@ -4577,6 +4577,7 @@ impl ComputeRuntime {
         let _ = self.restart_authority.set(authority);
         let runtime = Arc::new(self.clone());
         if self.store.is_single_replica() {
+            self.set_warm_pool_leader(true);
             let deadline_runtime = runtime.clone();
             let deadline_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -5374,6 +5375,7 @@ impl ComputeRuntime {
         use lease::LEASE_RENEWAL_INTERVAL;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.set_warm_pool_leader(true);
 
         let runtime = self.clone();
         let watch_cancel = cancel_rx.clone();
@@ -5424,6 +5426,7 @@ impl ComputeRuntime {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         info!(replica = %lease.replica_id(), "shutdown — releasing reconciler lease");
+                        self.set_warm_pool_leader(false);
                         if let Err(e) = lease.release(guard).await {
                             warn!(error = %e, "failed to release reconciler lease on shutdown");
                         }
@@ -5438,12 +5441,23 @@ impl ComputeRuntime {
             }
         }
 
+        self.set_warm_pool_leader(false);
         let _ = cancel_tx.send(true);
         let _ = watch_handle.await;
         let _ = reconcile_handle.await;
         let _ = deadline_handle.await;
         let _ = restart_handle.await;
         info!(replica = %lease.replica_id(), "reconciler lease lost — returning to standby");
+    }
+
+    /// Warm-pool reconciliation runs in the driver but only on the lease holder.
+    fn set_warm_pool_leader(&self, leader: bool) {
+        if let Some(host) = &self.supervisor_host {
+            host.set_reconciler_leader(leader);
+        }
+        if let Some(supervision) = &self.dedicated_warm_supervision {
+            supervision.set_reconciler_leader(leader);
+        }
     }
 
     async fn watch_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
