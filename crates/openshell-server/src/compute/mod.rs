@@ -19184,6 +19184,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_persisted_sandboxes_skips_a_child_whose_parent_is_gone() {
+        let driver = ControlledDriver::new();
+        let runtime =
+            test_runtime_with_gateway_managed_lifecycle(driver.clone(), "arbitrary").await;
+        let child_of = |id: &str, name: &str, parent_id: &str| {
+            let mut child = sandbox_record(id, name, SandboxPhase::Ready);
+            child.parent = Some(openshell_core::proto::SandboxParent {
+                name: "lead".to_string(),
+                id: parent_id.to_string(),
+            });
+            child
+        };
+        for sandbox in [
+            sandbox_record("sb-lead", "lead", SandboxPhase::Ready),
+            child_of("sb-child", "child", "sb-lead"),
+            child_of("sb-orphan", "orphan", "sb-gone"),
+        ] {
+            runtime.store.put_message(&sandbox).await.unwrap();
+        }
+
+        runtime.start_persisted_sandboxes().await.unwrap();
+
+        let mut started = driver
+            .start_requests()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        started.sort();
+        assert_eq!(started, ["sb-child", "sb-lead"]);
+    }
+
+    #[tokio::test]
     async fn start_persisted_sandboxes_supplies_fresh_authentication() {
         let driver = ControlledDriver::new();
         let runtime =

@@ -10186,6 +10186,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sandbox_caller_lists_at_most_fifty_agent_templates() {
+        let state = child_sandboxes_state().await;
+        let lead_id = member_root(&state, "lead", &[]).await;
+        for index in 0..=MAX_AGENT_TEMPLATES {
+            put_agent_template(
+                &state,
+                "default",
+                &format!("agents-{index:02}"),
+                true,
+                false,
+            )
+            .await;
+        }
+
+        let listed = handle_list_sandbox_templates(
+            &state,
+            sandbox_request(&lead_id, ListSandboxTemplatesRequest::default()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(listed.templates.len(), 50);
+        assert!(listed.next_page_token.is_empty(), "there is no second page");
+    }
+
+    #[tokio::test]
     async fn mcp_tools_list_offers_a_sandbox_its_agent_templates() {
         let state = child_sandboxes_state().await;
         let lead_id = member_root(&state, "lead", &[]).await;
