@@ -371,49 +371,69 @@ guard_gator_selected_suites() {
         pages="$("$REAL_GH" api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$commit&event=pull_request&per_page=100" --paginate --slurp)" || return 21
         runs="$(jq -ce --arg head "$commit" --arg path ".github/workflows/$workflow" '
             [.[].workflow_runs[] | select(.head_sha == $head and .event == "pull_request" and .path == $path)]
-            | sort_by(.id) | reverse
+            | sort_by([
+                (if (.status | IN("queued", "requested", "waiting", "pending"))
+                 then .updated_at else .run_started_at end) // .created_at // "",
+                .id
+              ]) | reverse
         ' <<< "$pages")" || return 21
         local required_jobs
         required_jobs="$(jq -r --arg workflow "$workflow" '.[] | select(.workflow == $workflow) | .job' <<< "$selected")" || return 21
-        # Inspect each run once, retaining per-suite latest-applicable results.
+        # Compare effective job times as well as run attempts: a partial rerun
+        # must not make an untouched old job newer than another run's result.
         found='{}'
         while IFS= read -r run; do
             [[ -n "$run" ]] || continue
             local run_id
             run_id="$(jq -er '.id | numbers' <<< "$run")" || return 21
-            pages="$("$REAL_GH" api "repos/$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" --paginate --slurp)" || return 21
-            jobs="$(jq -ce '[.[].jobs[]]' <<< "$pages")" || return 21
+            # Partial reruns omit untouched jobs from filter=latest. Keep each
+            # job's latest attempt without losing passes for jobs not rerun.
+            pages="$("$REAL_GH" api "repos/$repo/actions/runs/$run_id/jobs?filter=all&per_page=100" --paginate --slurp)" || return 21
+            jobs="$(jq -ce '[.[].jobs[]] | group_by(.name) | map(max_by([.run_attempt // 1, .id]))' <<< "$pages")" || return 21
             while IFS= read -r job; do
-                [[ "$(jq -r --arg job "$job" 'has($job)' <<< "$found")" == false ]] || continue
-                result="$(jq -er --arg job "$job" --arg workflow "$workflow" --argjson run "$run" '
+                result="$(jq -ce --arg job "$job" --arg workflow "$workflow" --argjson run "$run" '
                     def success: .status == "completed" and .conclusion == "success";
                     def skipped: .status == "completed" and .conclusion == "skipped";
                     . as $jobs |
                     ([.[] | select(.name == $job)] | max_by(.id)) as $check |
-                    if ($run | .status == "completed" and (.conclusion | IN("success", "skipped"))) and
+                    (if ($run | .status == "completed" and (.conclusion | IN("success", "skipped"))) and
                        (($workflow == "windows-msvc.yml" and length > 0 and all(.[]; skipped)) or
                         ($workflow == "branch-e2e.yml" and
                          any(.[]; .name == "Resolve PR metadata" and success) and
                          (($check != null and ($check | skipped)) or
                           any(.[]; .name == "version" and skipped))))
                     then "not_applicable"
+                    elif $run.status != "completed" then ($run.status + "/pending attempt")
                     elif $check == null then "missing result"
                     elif ($check | success) then "success"
                     else ($check.status + "/" + ($check.conclusion // "pending"))
-                    end
+                    end) as $result |
+                    {
+                        result:$result,
+                        observed_at:(
+                          (if $run.status == "completed" and $check != null then $check.started_at else null end) // (
+                            if ($run.status | IN("queued", "requested", "waiting", "pending"))
+                            then $run.updated_at else $run.run_started_at end
+                          ) // $run.created_at // ""
+                        ),
+                        job_id:($check.id // 0)
+                    }
                 ' <<< "$jobs")" || return 21
-                [[ "$result" != not_applicable ]] || continue
-                if [[ "$result" != success ]]; then
-                    echo "openshell-agent: selected suite '$job' in $workflow run $run_id: $result on $commit; approval withheld" >&2
-                    return 23
-                fi
-                found="$(jq -c --arg job "$job" '.[$job] = true' <<< "$found")" || return 21
+                [[ "$(jq -r '.result' <<< "$result")" != not_applicable ]] || continue
+                found="$(jq -c --arg job "$job" --argjson observation "$result" --argjson run "$run_id" '
+                    .[$job] = ([.[$job], ($observation + {run_id:$run})] |
+                        map(select(. != null)) | max_by([.observed_at, .job_id]))
+                ' <<< "$found")" || return 21
             done <<< "$required_jobs"
-            [[ "$(jq 'length' <<< "$found")" == "$(jq -r --arg workflow "$workflow" '[.[] | select(.workflow == $workflow)] | length' <<< "$selected")" ]] && break
         done < <(jq -c '.[]' <<< "$runs")
         while IFS= read -r job; do
-            if [[ "$(jq -r --arg job "$job" 'has($job)' <<< "$found")" != true ]]; then
+            result="$(jq -r --arg job "$job" '.[$job].result // "missing"' <<< "$found")" || return 21
+            if [[ "$result" == missing ]]; then
                 echo "openshell-agent: selected suite '$job' in $workflow: no successful applicable run on $commit; approval withheld" >&2
+                return 23
+            elif [[ "$result" != success ]]; then
+                run_id="$(jq -r --arg job "$job" '.[$job].run_id' <<< "$found")" || return 21
+                echo "openshell-agent: selected suite '$job' in $workflow run $run_id: $result on $commit; approval withheld" >&2
                 return 23
             fi
         done <<< "$required_jobs"

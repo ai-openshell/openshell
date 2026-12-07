@@ -162,6 +162,8 @@ all-clear; skipped suites do not count as passing coverage. The App approval
 guard verifies current-head GitHub Actions results for label-selected suites
 separately from branch-required checks. Completed no-op label runs do not replace
 applicable suite results; failures identify the expected job and workflow.
+Reruns use attempt recency and retain each job's latest effective result,
+including passes from jobs omitted by a partial rerun.
 
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual

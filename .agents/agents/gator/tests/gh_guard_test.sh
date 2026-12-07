@@ -411,12 +411,21 @@ case "$*" in
         workflow="${workflow%%/*}"
         jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" --arg workflow "${APPROVAL_SUITE_WORKFLOW:-$workflow}" \
             --arg event "${APPROVAL_SUITE_EVENT:-pull_request}" \
-            --arg history "${APPROVAL_SUITE_HISTORY:-none}" '
+            --arg history "${APPROVAL_SUITE_HISTORY:-none}" \
+            --arg partial "${APPROVAL_SUITE_PARTIAL_JOB:-}" '
             {id:100,head_sha:$head,event:$event,path:(".github/workflows/" + $workflow),
-             status:"completed",conclusion:"success"} as $run |
-            [{workflow_runs: (if $history == "none" then [] else [$run + {id:200}] end)},
-             {workflow_runs:[$run]}]' ;;
-    *'/actions/runs/'*'/jobs?filter=latest&per_page=100 --paginate --slurp')
+             run_attempt:1,created_at:"2026-12-01T00:00:00Z",run_started_at:"2026-12-01T00:00:00Z",
+             updated_at:"2026-12-01T00:05:00Z",status:"completed",conclusion:"success"} as $run |
+            [{workflow_runs: (if $history == "none" then [] else
+                [$run + {id:200,run_started_at:"2026-12-02T00:00:00Z",updated_at:"2026-12-02T00:05:00Z"}] end)},
+             {workflow_runs:[$run + (
+                if ($history | startswith("rerun-")) or $partial != "" then
+                    {run_attempt:2,run_started_at:(if $history == "rerun-queued" then "2026-12-01T00:00:00Z" else "2026-12-03T00:00:00Z" end),
+                     updated_at:"2026-12-03T00:00:00Z",
+                     status:(if $history == "rerun-pending" then "in_progress" elif $history == "rerun-queued" then "queued" else "completed" end),
+                     conclusion:(if $history == "rerun-failed" then "failure" else null end)}
+                else {} end)]}]' ;;
+    *'/actions/runs/'*'/jobs?filter=all&per_page=100 --paginate --slurp')
         run_id="${2#*/actions/runs/}"
         run_id="${run_id%%/*}"
         windows=false
@@ -428,6 +437,8 @@ case "$*" in
             --arg status "${APPROVAL_SUITE_STATUS:-completed}" \
             --arg omit "${APPROVAL_SUITE_OMIT:-}" \
             --arg history "${APPROVAL_SUITE_HISTORY:-none}" --arg run "$run_id" --argjson windows "$windows" \
+            --arg partial "${APPROVAL_SUITE_PARTIAL_JOB:-}" \
+            --arg replacement "${APPROVAL_SUITE_REPLACEMENT:-success}" \
             --argjson duplicate "${APPROVAL_SUITE_NEW_FAILURE:-false}" '
             [
                 "Core E2E result",
@@ -437,9 +448,24 @@ case "$*" in
                 "PR lint and test (x64)",
                 "PR lint and test (arm64)"
             ] | map(select(. != $omit) | {
-                id:1,name:.,head_sha:$head,status:$status,conclusion:$conclusion
+                id:1,run_attempt:1,name:.,head_sha:$head,status:$status,conclusion:$conclusion,
+                started_at:(if $run == "200" then "2026-12-02T00:00:00Z" else "2026-12-01T00:00:00Z" end)
             }) |
             if $duplicate then . + [.[0] + {id:2,conclusion:"failure"}] else . end |
+            if $run == "100" and $history == "rerun-failed" then
+                . + map(.id = 10 | .run_attempt = 2 | .conclusion = "failure" | .started_at = "2026-12-03T00:00:00Z")
+            elif $run == "100" and $history == "rerun-pending" then
+                . + map(.id = 10 | .run_attempt = 2 | .status = "queued" | .conclusion = null | .started_at = null)
+            else . end |
+            if $partial != "" and $run == "100" then
+                map(if .name == $partial then .conclusion = "failure" else . end) +
+                [{id:20,run_attempt:2,name:$partial,status:(if $replacement == "pending" then "queued" else "completed" end),
+                  conclusion:(if $replacement == "pending" then null else $replacement end),
+                  started_at:(if $replacement == "pending" then null else "2026-12-03T00:00:00Z" end)}]
+            else . end |
+            if $history == "partial-newer-pass" and $run == "100" then
+                map(if .name == "PR lint and test (x64)" then .conclusion = "failure" else . end)
+            else . end |
             if $run == "200" then
                 if $history == "noop" then map(.conclusion = "skipped" | .status = "completed")
                 elif $history == "failed" then map(.conclusion = "failure")
@@ -541,7 +567,7 @@ APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
         if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
     done
     APPROVAL_SUITE_HISTORY=noop approve app maint-one "$head77"
-    for history in failed pending missing; do
+    for history in failed pending missing rerun-failed rerun-pending rerun-queued; do
         if APPROVAL_SUITE_HISTORY="$history" approve app maint-one "$head77"; then
             echo "FAIL: older passing coverage hid newer applicable $history run" >&2
             exit 1
@@ -549,6 +575,23 @@ APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
         grep -Fq "selected suite '" "$approval_dir/err"
         if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
     done
+    # Preserve untouched passes across a partial rerun, regardless of suite.
+    for spec in 'test:windows|PR lint and test (arm64)' 'test:e2e-kubernetes|Kubernetes HA E2E result'; do
+        (
+            export APPROVAL_LABELS="[\"${spec%%|*}\"]"
+            export APPROVAL_SUITE_PARTIAL_JOB="${spec#*|}"
+            approve app maint-one "$head77"
+            for replacement in failure pending; do
+                if APPROVAL_SUITE_REPLACEMENT="$replacement" approve app maint-one "$head77"; then
+                    echo "FAIL: partial rerun ignored $replacement replacement" >&2
+                    exit 1
+                fi
+                if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+            done
+        )
+    done
+    APPROVAL_LABELS='["test:windows"]' APPROVAL_SUITE_PARTIAL_JOB='PR lint and test (arm64)' \
+        APPROVAL_SUITE_HISTORY=partial-newer-pass approve app maint-one "$head77"
     # Only selected results are required; unrelated suites may be skipped.
     for labels in '["test:e2e"]' '["test:e2e-kubernetes"]' '["test:e2e:continuity"]' '["test:windows"]'; do
         APPROVAL_LABELS="$labels" approve app maint-one "$head77"
