@@ -57,3 +57,10 @@
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
     - ubuntu-k3s/k3s-spire-node-local
+
+# A direct SSH relay cut off by a gateway Pod roll is treated as a refusal, so
+# sandbox download stops instead of retrying.
+- test: kubernetes_ha::sandbox_file_sync_survives_gateway_pod_rolls
+  issue: https://github.com/ai-openshell/openshell/issues/6306
+  environments:
+    - ubuntu-k3s/k3s-ha
