@@ -277,10 +277,9 @@ fn build(
         append_unconditional_errno(&mut instructions, syscall, libc::EPERM)?;
     }
 
-    // GNU Make resets its effective IDs before launching each recipe, even
-    // when it is already running with the intended identity. Permit only the
-    // fixed workload ID or the kernel's "leave unchanged" sentinel in every
-    // slot; changing any real, effective, or saved ID remains denied.
+    // Programs may reset their IDs to the values they already hold. Permit
+    // only the fixed workload ID or the kernel's "leave unchanged" sentinel in
+    // every slot; changing any real, effective, or saved ID remains denied.
     append_identity_preserving_setres(&mut instructions, libc::SYS_setresuid, identity.uid)?;
     append_identity_preserving_setres(&mut instructions, libc::SYS_setresgid, identity.gid)?;
 

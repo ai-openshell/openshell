@@ -189,8 +189,7 @@ fn filter_preserves_identity_but_denies_changes() {
                 (libc::SYS_setresuid, identity.uid),
                 (libc::SYS_setresgid, identity.gid),
             ] {
-                // Exercise every combination of fixed ID and unchanged ID,
-                // including Make's (-1, effective ID, -1) recipe setup.
+                // Exercise every combination of fixed ID and unchanged ID.
                 for mask in 0..8 {
                     let args: [u32; 3] = std::array::from_fn(|slot| {
                         if mask & (1 << slot) == 0 {
