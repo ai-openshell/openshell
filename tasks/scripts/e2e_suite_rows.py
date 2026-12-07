@@ -23,7 +23,7 @@ from pathlib import Path
 import yaml
 
 SUITES = Path(__file__).resolve().parents[2] / "tests" / "suites"
-INSTALLER_KEYS = {"gateway", "external_driver", "upgrade_source", "upgrade_package"}
+INSTALLER_KEYS = {"external_driver", "upgrade_source", "upgrade_package"}
 SUITE_KEYS = {"family", "package", "disruption", "test_threads"}
 
 # Workspace directories, and the Cargo package name of every other crate.
@@ -75,8 +75,6 @@ def expand(path):
     defined = matrix.get("suites") or {}
     for name, installer in installers.items():
         check_keys(installer, INSTALLER_KEYS, f"{path}: installer {name}")
-        if "gateway" not in installer:
-            sys.exit(f"{path}: installer {name} needs a gateway")
     for name, suite in defined.items():
         check_keys(suite, SUITE_KEYS, f"{path}: suite {name}")
         if suite.get("family") not in workspaces:

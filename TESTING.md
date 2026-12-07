@@ -330,6 +330,13 @@ and `nextest.log` to the results directory. Branch E2E builds
 the runner builds the suite or uses `--bundle` or `--program`. The default
 is one. CI rows can opt in with `test_threads`.
 
+The runner terminates a test after two minutes, or after 15 minutes for
+`--program`. `--test-timeout <secs>` sets the limit (below the run's 45-minute
+limit) for a built or `--bundle` run, and CI rows set it with
+`test_timeout_secs`. The limit applies to every test in the row, so a
+row runs at its slowest test's limit: put slow tests in rows of their own.
+Keep it above the test's own step timeouts, so those report first.
+
 `openshell-test-runner build --family <family> --out <dir>` builds a family's
 test bundle for the guest without booting a VM, and `run --bundle <dir>` runs
 it instead of building one. `--package` then selects the tests to run from the
@@ -465,12 +472,15 @@ nix run .#openshell-test-runner -- run \
 ```
 
 The `upgrade` disruption installs the candidate over a released package. Use the
-`deb-upgrade-source` installer, which installs the latest release as the baseline.
+`deb-upgrade-source` installer, or `rpm-upgrade-source` on `fedora-podman-rootless` or
+`fedora-podman-rootful`, which installs the latest release as the baseline.
 The candidate is this checkout's `nix run .#build-artifacts` output, which CI also
 builds. CI downloads the baseline; locally, put the release's Debian package at
 `artifacts/upgrade/deb/source/openshell.deb` and its sandbox and supervisor images,
 saved with `docker save`, at
-`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`.
+`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`. For
+`rpm-upgrade-source`, the packages go at `artifacts/upgrade/rpm/source/openshell.rpm`
+and `artifacts/upgrade/rpm/source/openshell-gateway.rpm`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -567,7 +577,6 @@ Suites:
   the selected deployment.
 - Docker suite (`--features e2e-docker`) - includes Docker-only coverage such as Dockerfile image builds, Docker preflight checks, and managed Docker gateway start.
 - Docker GPU suite (`--features e2e-docker-gpu`) - Docker suite plus GPU sandbox smoke coverage.
-- Configuration push suite (`--features e2e-config-push`) - conformance and the policy tests against a Docker gateway with `config_delivery_mode = "push"`. Run it with `mise run e2e:rust:push`.
 - VM suite (`--features e2e-vm`) - runs e2e tests on a VM.
 - Kubernetes credential-driver suite (`--features e2e-kubernetes-credential-drivers`) - targeted Kubernetes Secrets and Vault provider credential storage coverage.
 

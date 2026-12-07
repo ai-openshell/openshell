@@ -10,34 +10,30 @@
 # directory in one: `drivers/podman` runs the whole workspace and
 # `features/cdi` the package in features/cdi, whatever its Cargo name. The
 # path also names the suite's checks. `suites` names the others and sets
-# options for a suite wherever it runs. `installers` sets the gateway name each
-# installer registers with the CLI, plus its options. The workflow, not this
-# file, picks the runner.
+# options for a suite wherever it runs. `installers` sets each installer's
+# options. The workflow, not this file, picks the runner.
 #
 # Installers and environments are grouped by compute driver. Keep the suite
 # lists sorted, so changes that add different suites edit different lines.
 
 installers:
   # Docker.
-  deb:
-    gateway: openshell
+  deb: {}
   deb-external-docker-driver:
-    gateway: openshell
     external_driver: true
   deb-upgrade-source:
-    gateway: openshell
     upgrade_source: true
     upgrade_package: deb
 
   # Podman.
-  rpm:
-    gateway: openshell
+  rpm: {}
+  rpm-upgrade-source:
+    upgrade_source: true
+    upgrade_package: rpm
 
   # Kubernetes (k3s).
-  k3s:
-    gateway: tmachine
-  k3s-ha:
-    gateway: tmachine
+  k3s: {}
+  k3s-ha: {}
 
 # Only for suites that need options, or that aren't a workspace or package
 # path: the continuity entries are names for disruptions, not paths.
@@ -77,6 +73,9 @@ environments:
   ubuntu-docker-rootful-cdi:
     deb:
       - features/cdi
+  ubuntu-docker-rootful-config-push:
+    deb:
+      - conformance
   ubuntu-docker-rootful-corporate-proxy:
     deb:
       - features/corporate-proxy
@@ -86,6 +85,9 @@ environments:
   ubuntu-docker-rootful-keycloak:
     deb:
       - features/keycloak-provider-refresh
+  ubuntu-docker-rootful-middleware-http-hooks:
+    deb:
+      - features/middleware-http-hooks
   ubuntu-docker-rootful-oidc:
     deb:
       - features/oidc-auth
@@ -94,6 +96,7 @@ environments:
   fedora-podman-rootful:
     rpm:
       - conformance
+      - continuity/gateway-restart
       - features/host-gateway
       - features/oci-image
       - features/ocsf
@@ -101,6 +104,8 @@ environments:
       - features/routable-host-ip
       - features/service-exposure
       - features/transparent-tcp
+    rpm-upgrade-source:
+      - continuity/upgrade
   fedora-podman-rootful-cdi:
     rpm:
       - features/cdi
@@ -134,6 +139,8 @@ environments:
       - features/resource-limits
       - features/service-exposure
       - features/transparent-tcp
+    rpm-upgrade-source:
+      - continuity/upgrade
   fedora-podman-rootless-cdi:
     rpm:
       - features/cdi

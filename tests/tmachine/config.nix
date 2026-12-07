@@ -158,15 +158,15 @@ let
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # A suite that needs a feature's setup runs in that environment, so the setup
   # lands in a cached layer and other suites don't carry it. Each feature is a
-  # file, features/<feature>.nix, that takes the base lists and returns the
-  # bases it supports and its setup.
+  # file, features/<feature>.nix, that takes the base lists and the musl
+  # target and returns the bases it supports and its setup.
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
   ) (builtins.readDir ./features);
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit dockerBases podmanBases; }
+      import (./features + "/${file}") { inherit dockerBases podmanBases muslTarget; }
     )
   ) featureFiles;
   featureEnvironments = pkgs.lib.concatMap (
@@ -291,6 +291,23 @@ let
           openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
           openshell_e2e_python_image = e2ePythonImage;
           openshell_candidate_deb = "../../artifacts/packages/openshell.deb";
+          openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+          openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+        };
+      }
+      {
+        # The deb-upgrade-source installer for the rpm packages.
+        name = "rpm-upgrade-source";
+        use_galaxy = false;
+        playbooks = [ "ansible/playbooks/openshell-rpm-upgrade-source.yaml" ];
+        inputs = {
+          openshell_rpm = "../../artifacts/upgrade/rpm/source/openshell.rpm";
+          openshell_gateway_rpm = "../../artifacts/upgrade/rpm/source/openshell-gateway.rpm";
+          openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
+          openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
+          openshell_e2e_python_image = e2ePythonImage;
+          openshell_candidate_rpm = "../../artifacts/packages/rpm/openshell.rpm";
+          openshell_candidate_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
           openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
           openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
         };

@@ -5,7 +5,7 @@
 # tests/suites/ci-matrix.yaml (expanded by tasks/scripts/e2e_suite_rows.py),
 # names a tmachine environment and installer, the family (the path of a
 # workspace under tests/suites/, such as conformance or drivers/podman) and,
-# optionally, the package in it and the gateway name the installer registers.
+# optionally, the package in it.
 # A row without a package runs every package in the workspace; each driver
 # suite is a workspace of its own. `openshell-test-runner`
 # builds the tests, boots the environment, runs them inside it and checks the
@@ -129,6 +129,8 @@ jobs:
         run: |
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          # The latest release moves, so the run must say which one it used.
+          echo "Upgrade baseline for this run: \`${tag:-none found}\`" >> "$GITHUB_STEP_SUMMARY"
 
   suites:
     name: E2E suites (${{ matrix.suite }}, ${{ matrix.environment }}, ${{ matrix.installer }})
@@ -225,9 +227,9 @@ jobs:
           INSTALLER: ${{ matrix.installer }}
           FAMILY: ${{ matrix.family }}
           PACKAGE: ${{ matrix.package }}
-          GATEWAY: ${{ matrix.gateway }}
           DISRUPTION: ${{ matrix.disruption }}
           TEST_THREADS: ${{ matrix.test_threads }}
+          TEST_TIMEOUT_SECS: ${{ matrix.test_timeout_secs }}
         run: |
           # The tests this environment can't pass yet; the runner passes the
           # variable on to the guest.
@@ -261,6 +263,9 @@ jobs:
           if [ -n "${TEST_THREADS}" ]; then
             selection+=(--test-threads "${TEST_THREADS}")
           fi
+          if [ -n "${TEST_TIMEOUT_SECS}" ]; then
+            selection+=(--test-timeout "${TEST_TIMEOUT_SECS}")
+          fi
           # A continuity row seeds state, applies the disruption, and verifies.
           if [ -n "${DISRUPTION}" ]; then
             selection+=(--disruption "${DISRUPTION}")
@@ -270,7 +275,6 @@ jobs:
             --installer "${INSTALLER}" \
             --family "${FAMILY}" \
             "${selection[@]}" \
-            --gateway "${GATEWAY}" \
             --results artifacts/test-results
 
       # The results directory holds the JUnit report (junit.xml), the nextest
