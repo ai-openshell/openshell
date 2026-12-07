@@ -74,6 +74,10 @@ is_operator_workspace_mode() {
 }
 
 run_conformance() {
+  if [ "${OPENSHELL_E2E_KUBE_CONFORMANCE:-1}" = "0" ]; then
+    echo "note: skipping conformance suites (OPENSHELL_E2E_KUBE_CONFORMANCE=0)."
+    return 0
+  fi
   if is_operator_workspace_mode; then
     echo "note: skipping conformance suites in Kubernetes operator workspace mode; default workspace is not operator-allowlisted (see #2971)."
     return 0
@@ -117,7 +121,8 @@ run_e2e() {
   fi
 
   # Pin `--target-dir` so the profile `junit.path` resolves regardless of `CARGO_TARGET_DIR`.
-  cargo nextest run --profile e2e-kubernetes \
+  # NEXTEST_TEST_THREADS sets conformance concurrency, not this suite's.
+  env -u NEXTEST_TEST_THREADS cargo nextest run --profile e2e-kubernetes \
     --config-file "${ROOT}/.config/nextest.toml" \
     --target-dir "${ROOT}/e2e/rust/target" \
     --manifest-path "${ROOT}/e2e/rust/Cargo.toml" \

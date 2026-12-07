@@ -4,7 +4,7 @@
 //! Supervisor middleware application for L7 requests.
 
 use crate::l7::relay::L7EvalContext;
-use crate::opa::PolicyGenerationGuard;
+use crate::policy_types::PolicyGenerationGuard;
 use crate::telemetry::egress_emit;
 use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::proto::MiddlewareSessionEndReason;
@@ -15,8 +15,8 @@ use openshell_ocsf::{
 };
 use openshell_supervisor_middleware::{
     ChainHttpHookVersion, HttpBodyInput, HttpBodyOutput, HttpFailureCode, HttpMiddlewareFailure,
-    HttpPipelineFinish, HttpRequestPipeline, HttpRequestPreflightInput, HttpStageDiagnostics,
-    MiddlewareFailureDetail,
+    HttpPipelineFinish, HttpRequestFailureKind, HttpRequestPipeline, HttpRequestPreflightInput,
+    HttpStageDiagnostics, MiddlewareFailureDetail,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tracing::Instrument as _;
+
+use super::correlation::{RequestStage, emit_request_events};
 
 /// How long the sandbox may stop sending a request body while a DUPLEX
 /// request middleware session is held. DUPLEX has no total deadline, so this
@@ -210,6 +213,7 @@ impl HttpMiddlewareExchange {
         }
     }
 
+    #[cfg(test)]
     pub async fn apply_request<C>(
         &self,
         request: crate::l7::provider::L7Request,
@@ -221,18 +225,36 @@ impl HttpMiddlewareExchange {
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        Box::pin(self.apply_request_with_delivery(
+        self.apply_request_correlated(request, client, ctx, scheme, transformed_body_policy, None)
+            .await
+    }
+
+    pub(crate) async fn apply_request_correlated<C>(
+        &self,
+        request: crate::l7::provider::L7Request,
+        client: &mut C,
+        ctx: &L7EvalContext,
+        scheme: &str,
+        transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) -> Result<MiddlewareApplyResult>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        Box::pin(self.apply_request_with_delivery_correlated(
             request,
             client,
             ctx,
             scheme,
             transformed_body_policy,
             RequestBodyDelivery::Incremental,
+            correlation,
         ))
         .await
     }
 
-    pub async fn apply_request_with_delivery<C>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_request_with_delivery_correlated<C>(
         &self,
         request: crate::l7::provider::L7Request,
         client: &mut C,
@@ -240,12 +262,13 @@ impl HttpMiddlewareExchange {
         scheme: &str,
         transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
         delivery: RequestBodyDelivery,
+        correlation: Option<&super::correlation::RequestCorrelation>,
     ) -> Result<MiddlewareApplyResult>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let result = Box::pin(
-            apply_middleware_chain_for_scheme_with_request_id_and_delivery(
+            apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlated(
                 request,
                 client,
                 ctx,
@@ -256,6 +279,7 @@ impl HttpMiddlewareExchange {
                 transformed_body_policy,
                 &self.request_id,
                 delivery,
+                correlation,
             ),
         )
         .await?;
@@ -393,11 +417,13 @@ pub fn emit_websocket_preflight_events(
     ctx: &L7EvalContext,
     outcome: &openshell_supervisor_middleware::WebSocketPreflightResult,
 ) {
-    emit_websocket_invocations(ctx, &outcome.invocations);
-    emit_websocket_coverage(ctx, &outcome.coverage);
-    for event in websocket_preflight_finding_events(outcome) {
-        egress_emit!(event);
-    }
+    emit_websocket_invocations(
+        ctx,
+        &outcome.invocations,
+        WebSocketMiddlewarePhase::Preflight,
+    );
+    crate::telemetry::emit_decision(websocket_coverage_events(ctx, &outcome.coverage), None);
+    crate::telemetry::emit_decision(websocket_preflight_finding_events(outcome), None);
     if outcome.saturated {
         emit_websocket_saturation(ctx);
     }
@@ -469,14 +495,18 @@ pub(super) fn emit_websocket_session_start_events(
     ctx: &L7EvalContext,
     outcome: &openshell_supervisor_middleware::WebSocketSessionStartOutcome,
 ) {
-    emit_websocket_invocations(ctx, &outcome.invocations);
+    emit_websocket_invocations(
+        ctx,
+        &outcome.invocations,
+        WebSocketMiddlewarePhase::SessionStart,
+    );
 }
 
 pub(super) fn emit_websocket_message_events(
     ctx: &L7EvalContext,
     outcome: &openshell_supervisor_middleware::WebSocketMessageOutcome,
 ) {
-    emit_websocket_invocations(ctx, &outcome.invocations);
+    emit_websocket_invocations(ctx, &outcome.invocations, WebSocketMiddlewarePhase::Message);
     if outcome.saturated {
         emit_websocket_saturation(ctx);
     }
@@ -529,9 +559,27 @@ pub(super) fn middleware_finding_events(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum WebSocketMiddlewarePhase {
+    Preflight,
+    SessionStart,
+    Message,
+}
+
+impl WebSocketMiddlewarePhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preflight => "websocket_preflight",
+            Self::SessionStart => "websocket_session_start",
+            Self::Message => "websocket_message",
+        }
+    }
+}
+
 fn emit_websocket_invocations(
     ctx: &L7EvalContext,
     invocations: &[openshell_supervisor_middleware::WebSocketInvocation],
+    phase: WebSocketMiddlewarePhase,
 ) {
     for invocation in invocations {
         use openshell_supervisor_middleware::WebSocketInvocationOutcome as Outcome;
@@ -595,6 +643,8 @@ fn emit_websocket_invocations(
             .status(status)
             .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
             .firewall_rule(&ctx.policy_name, "supervisor-middleware")
+            .unmapped("http_event_kind", "middleware_invocation")
+            .unmapped("middleware_phase", phase.as_str())
             .message(format!(
                 "WEBSOCKET_MIDDLEWARE {outcome_name} config={} implementation={} sequence={sequence} input_bytes={} replacement_bytes={replacement_size} transformed={} reason_code={reason_code}",
                 invocation.config_name,
@@ -708,10 +758,6 @@ fn middleware_admission_exhausted_event(ctx: &L7EvalContext) -> openshell_ocsf::
         .build()
 }
 
-fn emit_middleware_admission_exhausted(ctx: &L7EvalContext) {
-    egress_emit!(middleware_admission_exhausted_event(ctx));
-}
-
 /// Largest body-buffering limit across the entries that actually resolved to a
 /// registered binding. Buffering for the most capable stage lets every stage
 /// that can handle the body run; stages whose own limit is smaller are failed
@@ -731,6 +777,7 @@ pub(super) fn middleware_chain_body_limit(
         .max()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_middleware_chain_with_request_id<C: AsyncRead + AsyncWrite + Unpin + Send>(
     req: crate::l7::provider::L7Request,
@@ -756,6 +803,7 @@ pub async fn apply_middleware_chain_with_request_id<C: AsyncRead + AsyncWrite + 
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_middleware_chain_with_request_id_and_delivery<
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -787,6 +835,7 @@ pub async fn apply_middleware_chain_with_request_id_and_delivery<
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_middleware_chain_for_scheme_with_request_id<
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -801,8 +850,67 @@ pub async fn apply_middleware_chain_for_scheme_with_request_id<
     transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
     request_id: &str,
 ) -> Result<MiddlewareApplyResult> {
+    apply_middleware_chain_for_scheme_with_request_id_correlated(
+        req,
+        client,
+        ctx,
+        scheme,
+        chain,
+        runner,
+        generation_guard,
+        transformed_body_policy,
+        request_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_middleware_chain_with_request_id_correlated<
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+>(
+    req: crate::l7::provider::L7Request,
+    client: &mut C,
+    ctx: &L7EvalContext,
+    chain: Vec<openshell_supervisor_middleware::ChainEntry>,
+    runner: &openshell_supervisor_middleware::ChainRunner,
+    generation_guard: &PolicyGenerationGuard,
+    transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
+    request_id: &str,
+    correlation: Option<&super::correlation::RequestCorrelation>,
+) -> Result<MiddlewareApplyResult> {
+    apply_middleware_chain_for_scheme_with_request_id_correlated(
+        req,
+        client,
+        ctx,
+        ctx.request_scheme(),
+        chain,
+        runner,
+        generation_guard,
+        transformed_body_policy,
+        request_id,
+        correlation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_middleware_chain_for_scheme_with_request_id_correlated<
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+>(
+    req: crate::l7::provider::L7Request,
+    client: &mut C,
+    ctx: &L7EvalContext,
+    scheme: &str,
+    chain: Vec<openshell_supervisor_middleware::ChainEntry>,
+    runner: &openshell_supervisor_middleware::ChainRunner,
+    generation_guard: &PolicyGenerationGuard,
+    transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
+    request_id: &str,
+    correlation: Option<&super::correlation::RequestCorrelation>,
+) -> Result<MiddlewareApplyResult> {
     Box::pin(
-        apply_middleware_chain_for_scheme_with_request_id_and_delivery(
+        apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlated(
             req,
             client,
             ctx,
@@ -813,14 +921,46 @@ pub async fn apply_middleware_chain_for_scheme_with_request_id<
             transformed_body_policy,
             request_id,
             RequestBodyDelivery::Incremental,
+            correlation,
         ),
     )
     .await
 }
 
-/// Describe the request chain and run it on the engine of its HTTP hook version.
-/// A chain that mixes entries of both HTTP hook versions fails
-/// closed.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_middleware_chain_with_request_id_and_delivery_correlated<
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+>(
+    req: crate::l7::provider::L7Request,
+    client: &mut C,
+    ctx: &L7EvalContext,
+    chain: Vec<openshell_supervisor_middleware::ChainEntry>,
+    runner: &openshell_supervisor_middleware::ChainRunner,
+    generation_guard: &PolicyGenerationGuard,
+    transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
+    request_id: &str,
+    delivery: RequestBodyDelivery,
+    correlation: Option<&super::correlation::RequestCorrelation>,
+) -> Result<MiddlewareApplyResult> {
+    Box::pin(
+        apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlated(
+            req,
+            client,
+            ctx,
+            ctx.request_scheme(),
+            chain,
+            runner,
+            generation_guard,
+            transformed_body_policy,
+            request_id,
+            delivery,
+            correlation,
+        ),
+    )
+    .await
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_middleware_chain_for_scheme_with_request_id_and_delivery<
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -836,61 +976,131 @@ pub async fn apply_middleware_chain_for_scheme_with_request_id_and_delivery<
     request_id: &str,
     delivery: RequestBodyDelivery,
 ) -> Result<MiddlewareApplyResult> {
+    Box::pin(
+        apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlated(
+            req,
+            client,
+            ctx,
+            scheme,
+            chain,
+            runner,
+            generation_guard,
+            transformed_body_policy,
+            request_id,
+            delivery,
+            None,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlated<
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+>(
+    req: crate::l7::provider::L7Request,
+    client: &mut C,
+    ctx: &L7EvalContext,
+    scheme: &str,
+    chain: Vec<openshell_supervisor_middleware::ChainEntry>,
+    runner: &openshell_supervisor_middleware::ChainRunner,
+    generation_guard: &PolicyGenerationGuard,
+    transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
+    request_id: &str,
+    delivery: RequestBodyDelivery,
+    correlation: Option<&super::correlation::RequestCorrelation>,
+) -> Result<MiddlewareApplyResult> {
     if chain.is_empty() {
         return Ok(MiddlewareApplyResult::Allowed(req));
     }
     let chain = runner.describe_chain(&chain).await?;
-    match openshell_supervisor_middleware::chain_http_hook_version(&chain) {
-        ChainHttpHookVersion::Legacy => {
-            Box::pin(apply_protocol1_middleware_chain(
-                req,
-                client,
-                ctx,
-                scheme,
-                chain,
-                runner,
-                generation_guard,
-                transformed_body_policy,
-                request_id,
-            ))
+    let has_stages = !chain.is_empty();
+    let apply = async {
+        let span = if has_stages && correlation.is_some() {
+            tracing::Span::current()
+        } else {
+            tracing::Span::none()
+        };
+        match openshell_supervisor_middleware::chain_http_hook_version(&chain) {
+            ChainHttpHookVersion::Legacy => {
+                Box::pin(apply_protocol1_middleware_chain(
+                    req,
+                    client,
+                    ctx,
+                    scheme,
+                    chain,
+                    runner,
+                    generation_guard,
+                    transformed_body_policy,
+                    request_id,
+                ))
+                .await
+            }
+            ChainHttpHookVersion::Mixed => {
+                emit_mixed_protocol_denial(ctx, &req, &chain);
+                Ok(MiddlewareApplyResult::Denied {
+                    denial: None,
+                    failure: Some(MiddlewareFailureDetail {
+                        config_name: None,
+                        code: HttpFailureCode::HookVersionsMixed,
+                    }),
+                })
+            }
+            ChainHttpHookVersion::Current => {
+                // A body-aware policy re-checks every replaced body, so the
+                // upstream must not see any of it before the last stage's output
+                // is checked.
+                let delivery = match transformed_body_policy {
+                    openshell_supervisor_middleware::TransformedBodyPolicy::NotPolicyRelevant => {
+                        delivery
+                    }
+                    openshell_supervisor_middleware::TransformedBodyPolicy::Reevaluate(_) => {
+                        delivery.or_withhold()
+                    }
+                };
+                Box::pin(apply_pipeline_middleware_chain(
+                    req,
+                    client,
+                    ctx,
+                    scheme,
+                    chain,
+                    runner,
+                    generation_guard,
+                    transformed_body_policy,
+                    request_id,
+                    delivery,
+                    correlation,
+                    span.clone(),
+                ))
+                .await
+            }
+        }
+    };
+    if has_stages && let Some(correlation) = correlation {
+        correlation
+            .run_stage_classified(
+                RequestStage::RequestMiddleware,
+                super::correlation::HttpOutcome::PlatformError,
+                "request_middleware_failed",
+                apply,
+                |outcome| match outcome {
+                    MiddlewareApplyResult::Denied { denial: None, .. } => {
+                        Some("request_middleware_failed")
+                    }
+                    MiddlewareApplyResult::AdmissionExhausted => {
+                        Some("middleware_admission_exhausted")
+                    }
+                    MiddlewareApplyResult::RequestTimeout => Some("request_timeout"),
+                    MiddlewareApplyResult::Allowed(_)
+                    | MiddlewareApplyResult::Streamed { .. }
+                    | MiddlewareApplyResult::Denied {
+                        denial: Some(_), ..
+                    } => None,
+                },
+            )
             .await
-        }
-        ChainHttpHookVersion::Mixed => {
-            emit_mixed_protocol_denial(ctx, &req, &chain);
-            Ok(MiddlewareApplyResult::Denied {
-                denial: None,
-                failure: Some(MiddlewareFailureDetail {
-                    config_name: None,
-                    code: HttpFailureCode::HookVersionsMixed,
-                }),
-            })
-        }
-        ChainHttpHookVersion::Current => {
-            // A body-aware policy re-checks every replaced body, so the
-            // upstream must not see any of it before the last stage's output
-            // is checked.
-            let delivery = match transformed_body_policy {
-                openshell_supervisor_middleware::TransformedBodyPolicy::NotPolicyRelevant => {
-                    delivery
-                }
-                openshell_supervisor_middleware::TransformedBodyPolicy::Reevaluate(_) => {
-                    delivery.or_withhold()
-                }
-            };
-            Box::pin(apply_pipeline_middleware_chain(
-                req,
-                client,
-                ctx,
-                scheme,
-                chain,
-                runner,
-                generation_guard,
-                transformed_body_policy,
-                request_id,
-                delivery,
-            ))
-            .await
-        }
+    } else {
+        apply.await
     }
 }
 
@@ -916,7 +1126,7 @@ async fn apply_protocol1_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Se
                 admission,
             ) => Some(admission),
             openshell_supervisor_middleware::MiddlewareWorkAdmissionOutcome::QueueExhausted => {
-                emit_middleware_admission_exhausted(ctx);
+                egress_emit!(middleware_admission_exhausted_event(ctx));
                 return Ok(MiddlewareApplyResult::AdmissionExhausted);
             }
         }
@@ -945,7 +1155,7 @@ async fn apply_protocol1_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Se
                 admission,
             )
             .await?;
-        emit_middleware_events(ctx, &req, &outcome);
+        crate::telemetry::emit_decision(middleware_events(ctx, &req, &outcome), None);
         return Ok(if outcome.allowed {
             MiddlewareApplyResult::Allowed(req)
         } else {
@@ -996,7 +1206,7 @@ async fn apply_protocol1_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Se
             Some(admission),
         )
         .await?;
-    emit_middleware_events(ctx, &req, &outcome);
+    crate::telemetry::emit_decision(middleware_events(ctx, &req, &outcome), None);
     if !outcome.allowed {
         return Ok(MiddlewareApplyResult::Denied {
             denial: outcome.denial,
@@ -1025,6 +1235,8 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
     transformed_body_policy: openshell_supervisor_middleware::TransformedBodyPolicy<'_>,
     request_id: &str,
     delivery: RequestBodyDelivery,
+    correlation: Option<&super::correlation::RequestCorrelation>,
+    span: tracing::Span,
 ) -> Result<MiddlewareApplyResult> {
     let head = &req.raw_header[..request_header_end(&req.raw_header)];
     // Output that cannot stream to the upstream is withheld up to the route's
@@ -1039,6 +1251,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
     let input = request_preflight_input(scheme, &req, ctx, request_id, withheld_limit)?;
     let mut preflight = runner
         .preflight_described_http_request(chain, input)
+        .instrument(span.clone())
         .await?;
     if preflight.session_capacity_exhausted {
         emit_middleware_session_capacity_exhausted(ctx, "http_request", true);
@@ -1048,8 +1261,9 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         context: ctx.clone(),
         action: req.action.clone(),
         target: req.target.clone(),
-        preflight: std::mem::take(&mut preflight.diagnostics),
-        terminal_reason: None,
+        preflight: Some(std::mem::take(&mut preflight.diagnostics)),
+        terminal_kind: None,
+        span: Some(span.clone()),
     };
     if !preflight.allowed {
         events.emit(
@@ -1057,6 +1271,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
             &preflight.reason,
             preflight.denial.as_ref(),
             HttpStageDiagnostics::default(),
+            correlation,
         );
         return Ok(MiddlewareApplyResult::Denied {
             denial: preflight.denial,
@@ -1066,7 +1281,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
     let Some(session) = preflight.pipeline.take() else {
         let rebuilt =
             crate::l7::rest::rebuild_request_headers_only(&req, &preflight.header_mutations)?;
-        events.emit(true, "", None, HttpStageDiagnostics::default());
+        events.emit(true, "", None, HttpStageDiagnostics::default(), correlation);
         return Ok(MiddlewareApplyResult::Allowed(rebuilt));
     };
 
@@ -1082,6 +1297,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         return Ok(MiddlewareApplyResult::Streamed {
             request,
             body: Box::new(RequestBodyStream {
+                delivery: super::request_delivery::RequestDelivery::default(),
                 reader,
                 session: Some(session),
                 events,
@@ -1125,7 +1341,8 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         progress,
         output,
         transformed_body_policy,
-    );
+    )
+    .instrument(span);
     let (result, collected) = tokio::join!(run, collect);
     let (mut finish, (late, body)) = match (result, collected) {
         (_, None) => {
@@ -1133,7 +1350,11 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
                 false,
                 "middleware_failed: request_output_over_capacity",
                 None,
-                HttpStageDiagnostics::default(),
+                HttpStageDiagnostics {
+                    failure_kind: Some(HttpRequestFailureKind::Capacity),
+                    ..Default::default()
+                },
+                correlation,
             );
             return Ok(MiddlewareApplyResult::Denied {
                 denial: None,
@@ -1143,7 +1364,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
                 }),
             });
         }
-        (Err(error), _) => return events.body_failed(error),
+        (Err(error), _) => return events.body_failed(error, correlation),
         (Ok(finish), Some(collected)) => (finish, collected),
     };
     generation_guard.ensure_current()?;
@@ -1156,7 +1377,13 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         &finish.trailers,
         &header_mutations,
     )?;
-    events.emit(true, "", None, std::mem::take(&mut finish.diagnostics));
+    events.emit(
+        true,
+        "",
+        None,
+        std::mem::take(&mut finish.diagnostics),
+        correlation,
+    );
     Ok(MiddlewareApplyResult::Allowed(rebuilt))
 }
 
@@ -1211,7 +1438,10 @@ enum BodyRunError {
     /// The sandbox sent no body bytes for [`REQUEST_CLIENT_PROGRESS_TIMEOUT`].
     ClientTimeout,
     /// Reading the client failed, or the policy generation changed.
-    Client(miette::Report),
+    Client {
+        kind: HttpRequestFailureKind,
+        error: miette::Report,
+    },
 }
 
 /// Feed a request body to `session` while it runs. Dropping the future
@@ -1255,7 +1485,14 @@ async fn feed_request_body<C: AsyncRead + Unpin>(
         {
             Ok(unit) => unit,
             Err(_) if client.timed_out => return Err(BodyRunError::ClientTimeout),
-            Err(error) => return Err(BodyRunError::Client(error)),
+            Err(error) => {
+                let kind = if error.is::<crate::policy_types::StalePolicyGeneration>() {
+                    HttpRequestFailureKind::StalePolicyGeneration
+                } else {
+                    HttpRequestFailureKind::Io
+                };
+                return Err(BodyRunError::Client { kind, error });
+            }
         };
         let Some(unit) = unit else {
             break;
@@ -1339,9 +1576,10 @@ struct RequestEvents {
     context: L7EvalContext,
     action: String,
     target: String,
-    preflight: HttpStageDiagnostics,
-    /// Reason the events were emitted with, empty for an allowed request.
-    terminal_reason: Option<String>,
+    /// Consumed when the first terminal outcome is recorded.
+    preflight: Option<HttpStageDiagnostics>,
+    terminal_kind: Option<HttpRequestFailureKind>,
+    span: Option<tracing::Span>,
 }
 
 impl RequestEvents {
@@ -1351,14 +1589,14 @@ impl RequestEvents {
         reason: &str,
         denial: Option<&openshell_supervisor_middleware::MiddlewareDenial>,
         body: HttpStageDiagnostics,
+        correlation: Option<&super::correlation::RequestCorrelation>,
     ) {
-        if self.terminal_reason.is_some() {
+        let Some(mut diagnostics) = self.preflight.take() else {
             return;
-        }
-        self.terminal_reason = Some(reason.to_string());
-        let mut diagnostics = std::mem::take(&mut self.preflight);
+        };
         diagnostics.extend(body);
-        for event in request_middleware_events(
+        self.terminal_kind = diagnostics.failure_kind;
+        let events = request_middleware_events(
             &self.context,
             &self.action,
             &self.target,
@@ -1366,46 +1604,70 @@ impl RequestEvents {
             reason,
             denial,
             &diagnostics,
-        ) {
-            egress_emit!(event);
-        }
+        );
+        let span = self.span.take().unwrap_or_else(tracing::Span::none);
+        span.in_scope(|| emit_request_events(correlation, events));
+    }
+
+    fn middleware_failed(
+        &mut self,
+        failure: &mut HttpMiddlewareFailure,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) {
+        self.emit(
+            false,
+            &failure.reason,
+            failure.denial.as_ref(),
+            std::mem::take(&mut *failure.diagnostics),
+            correlation,
+        );
     }
 
     /// Record a failed body run and return the result the relay acts on.
-    fn body_failed(&mut self, error: BodyRunError) -> Result<MiddlewareApplyResult> {
+    fn body_failed(
+        &mut self,
+        error: BodyRunError,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) -> Result<MiddlewareApplyResult> {
         match error {
-            BodyRunError::Middleware(failure) => {
-                self.emit(
-                    false,
-                    &failure.reason,
-                    failure.denial.as_ref(),
-                    *failure.diagnostics,
-                );
+            BodyRunError::Middleware(mut failure) => {
+                self.middleware_failed(&mut failure, correlation);
                 Ok(MiddlewareApplyResult::Denied {
                     denial: failure.denial,
                     failure: failure.failure.map(|failure| *failure),
                 })
             }
             BodyRunError::ClientTimeout => {
-                egress_emit!(request_client_timeout_event(
-                    &self.context,
-                    &self.action,
-                    &self.target
-                ));
+                emit_request_events(
+                    correlation,
+                    [request_client_timeout_event(
+                        &self.context,
+                        &self.action,
+                        &self.target,
+                    )],
+                );
                 self.emit(
                     false,
                     "middleware_cancelled: client_progress_timeout",
                     None,
-                    HttpStageDiagnostics::default(),
+                    HttpStageDiagnostics {
+                        failure_kind: Some(HttpRequestFailureKind::RequestBodyTimeout),
+                        ..Default::default()
+                    },
+                    correlation,
                 );
                 Ok(MiddlewareApplyResult::RequestTimeout)
             }
-            BodyRunError::Client(error) => {
+            BodyRunError::Client { kind, error } => {
                 self.emit(
                     false,
                     "middleware_cancelled: request_body_read_failed",
                     None,
-                    HttpStageDiagnostics::default(),
+                    HttpStageDiagnostics {
+                        failure_kind: Some(kind),
+                        ..Default::default()
+                    },
+                    correlation,
                 );
                 Err(error)
             }
@@ -1415,6 +1677,7 @@ impl RequestEvents {
 
 /// A request body that request middleware streams to the upstream.
 pub struct RequestBodyStream {
+    pub(crate) delivery: super::request_delivery::RequestDelivery,
     reader: crate::l7::rest::RequestBodyReader,
     session: Option<HttpRequestPipeline>,
     events: RequestEvents,
@@ -1461,6 +1724,7 @@ impl RequestBodyStream {
         client: &mut C,
         output: mpsc::Sender<HttpBodyOutput>,
         upstream_failed: &AtomicBool,
+        correlation: Option<&super::correlation::RequestCorrelation>,
     ) -> Result<HttpPipelineFinish> {
         let session = self
             .session
@@ -1478,52 +1742,78 @@ impl RequestBodyStream {
             output,
             openshell_supervisor_middleware::TransformedBodyPolicy::NotPolicyRelevant,
         )
+        .instrument(self.events.span.clone().unwrap_or_else(tracing::Span::none))
         .await
         {
             Ok(mut finish) => {
-                self.events
-                    .emit(true, "", None, std::mem::take(&mut finish.diagnostics));
+                self.events.emit(
+                    true,
+                    "",
+                    None,
+                    std::mem::take(&mut finish.diagnostics),
+                    correlation,
+                );
                 return Ok(finish);
             }
             Err(error) => error,
         };
-        let error = match error {
+        let failure = match error {
             BodyRunError::Middleware(failure)
                 if failure.end_reason == MiddlewareSessionEndReason::Cancellation
                     && upstream_failed.load(Ordering::Acquire) =>
             {
+                let mut diagnostics = *failure.diagnostics;
+                diagnostics.failure_kind = Some(HttpRequestFailureKind::Io);
                 self.events.emit(
                     false,
                     "middleware_cancelled: upstream_write_failed",
                     None,
-                    *failure.diagnostics,
+                    diagnostics,
+                    correlation,
                 );
                 return Err(miette!("upstream stopped accepting the request body"));
             }
-            error => error,
-        };
-        let failure = match &error {
-            BodyRunError::Middleware(failure) => crate::l7::rest::LiveRequestFailure::Middleware {
-                reason: failure.reason.clone(),
-                denial: failure.denial.clone(),
-                failure: failure.failure.as_deref().cloned(),
-            },
-            BodyRunError::ClientTimeout => crate::l7::rest::LiveRequestFailure::ClientTimeout,
-            BodyRunError::Client(_) => {
-                return self.events.body_failed(error).map(|_| unreachable!());
+            BodyRunError::Middleware(mut failure) => {
+                self.events.middleware_failed(&mut failure, correlation);
+                crate::l7::rest::LiveRequestFailure::Middleware {
+                    kind: self.events.terminal_kind,
+                    delivery: self.delivery.clone(),
+                    reason: failure.reason,
+                    denial: failure.denial,
+                    failure: failure.failure.map(|failure| *failure),
+                }
+            }
+            BodyRunError::ClientTimeout => {
+                self.events.body_failed(error, correlation)?;
+                crate::l7::rest::LiveRequestFailure::ClientTimeout {
+                    delivery: self.delivery.clone(),
+                }
+            }
+            BodyRunError::Client { .. } => {
+                return self
+                    .events
+                    .body_failed(error, correlation)
+                    .map(|_| unreachable!());
             }
         };
-        self.events.body_failed(error)?;
         Err(miette::Report::new(failure))
     }
 
     /// Record that the middleware stages were cancelled for `reason`.
-    pub(crate) fn cancelled(&mut self, reason: &str) {
+    pub(crate) fn cancelled(
+        &mut self,
+        reason: &str,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) {
         self.events.emit(
             false,
             &format!("middleware_cancelled: {reason}"),
             None,
-            HttpStageDiagnostics::default(),
+            HttpStageDiagnostics {
+                failure_kind: Some(HttpRequestFailureKind::Cancelled),
+                ..Default::default()
+            },
+            correlation,
         );
     }
 }
@@ -1539,7 +1829,6 @@ pub(super) fn request_middleware_events(
     denial: Option<&openshell_supervisor_middleware::MiddlewareDenial>,
     diagnostics: &HttpStageDiagnostics,
 ) -> Vec<openshell_ocsf::OcsfEvent> {
-    let applied = diagnostics.applied();
     let req = crate::l7::provider::L7Request {
         action: action.to_string(),
         target: target.to_string(),
@@ -1551,13 +1840,14 @@ pub(super) fn request_middleware_events(
         ctx,
         &req,
         &openshell_supervisor_middleware::ChainOutcome {
+            failure_kind: diagnostics.failure_kind,
             allowed,
             reason: reason.to_string(),
             body: Vec::new(),
             header_mutations: Vec::new(),
             findings: diagnostics.findings.clone(),
             metadata: diagnostics.metadata.clone(),
-            applied,
+            applied: diagnostics.applied(),
             denial: denial.cloned(),
         },
     )
@@ -1594,9 +1884,10 @@ fn emit_mixed_protocol_denial(
     req: &crate::l7::provider::L7Request,
     chain: &[openshell_supervisor_middleware::DescribedChainEntry],
 ) {
-    for event in mixed_protocol_events(ctx, &req.action, &req.target, chain) {
-        egress_emit!(event);
-    }
+    crate::telemetry::emit_decision(
+        mixed_protocol_events(ctx, &req.action, &req.target, chain),
+        None,
+    );
 }
 
 pub(super) fn mixed_protocol_events(
@@ -1605,7 +1896,10 @@ pub(super) fn mixed_protocol_events(
     target: &str,
     chain: &[openshell_supervisor_middleware::DescribedChainEntry],
 ) -> Vec<openshell_ocsf::OcsfEvent> {
-    let mut diagnostics = HttpStageDiagnostics::default();
+    let mut diagnostics = HttpStageDiagnostics {
+        failure_kind: Some(HttpRequestFailureKind::InvalidResult),
+        ..Default::default()
+    };
     if let Some(entry) = chain.iter().find(|entry| {
         entry.http_hook_version() == Some(openshell_supervisor_middleware::HttpHookVersion::Current)
     }) {
@@ -1614,6 +1908,7 @@ pub(super) fn mixed_protocol_events(
             .push(openshell_supervisor_middleware::HttpStageInvocation {
                 config_name: entry.config_name().to_string(),
                 implementation: entry.implementation().to_string(),
+                failure_kind: Some(HttpRequestFailureKind::InvalidResult),
                 outcome: openshell_supervisor_middleware::HttpStageOutcome::FailClosed,
                 input_bytes: 0,
                 output_bytes: None,
@@ -1649,8 +1944,11 @@ pub async fn send_middleware_rejection_response<C: AsyncRead + AsyncWrite + Unpi
     denial: Option<&openshell_supervisor_middleware::MiddlewareDenial>,
     failure: Option<&MiddlewareFailureDetail>,
     redacted_target: &str,
+    request_id: Option<&str>,
 ) -> Result<()> {
-    let context = Some(crate::l7::rest::DenyResponseContext::from_l7_context(ctx));
+    let context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx);
+    let context = request_id.map_or(context, |request_id| context.with_request_id(request_id));
+    let context = Some(context);
     if let Some(denial) = denial {
         crate::l7::rest::send_middleware_deny_response(
             req,
@@ -1684,13 +1982,16 @@ pub async fn send_middleware_admission_exhausted_response<
     client: &mut C,
     ctx: &L7EvalContext,
     redacted_target: &str,
+    request_id: Option<&str>,
 ) -> Result<()> {
+    let context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx);
+    let context = request_id.map_or(context, |request_id| context.with_request_id(request_id));
     crate::l7::rest::send_middleware_unavailable_response(
         req,
         &ctx.policy_name,
         client,
         Some(redacted_target),
-        Some(crate::l7::rest::DenyResponseContext::from_l7_context(ctx)),
+        Some(context),
     )
     .await?;
     close_after_early_response(client).await
@@ -1703,7 +2004,15 @@ pub async fn send_request_timeout_response<C: AsyncRead + AsyncWrite + Unpin>(
     client: &mut C,
     ctx: &L7EvalContext,
     redacted_target: &str,
+    correlation: Option<&super::correlation::RequestCorrelation>,
 ) -> Result<()> {
+    if let Some(correlation) = correlation {
+        correlation.record_rejection(
+            408,
+            super::correlation::HttpOutcome::PlatformError,
+            Some("request_timeout"),
+        );
+    }
     let req = crate::l7::provider::L7Request {
         action: action.to_string(),
         target: redacted_target.to_string(),
@@ -1711,12 +2020,16 @@ pub async fn send_request_timeout_response<C: AsyncRead + AsyncWrite + Unpin>(
         raw_header: Vec::new(),
         body_length: crate::l7::provider::BodyLength::None,
     };
+    let context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx);
+    let context = correlation.map_or(context, |correlation| {
+        context.with_request_id(correlation.request_id())
+    });
     crate::l7::rest::send_request_timeout_response(
         &req,
         &ctx.policy_name,
         client,
         Some(redacted_target),
-        Some(crate::l7::rest::DenyResponseContext::from_l7_context(ctx)),
+        Some(context),
     )
     .await?;
     close_after_early_response(client).await
@@ -1933,8 +2246,8 @@ fn safe_middleware_headers(headers: &[u8]) -> Result<SafeMiddlewareHeaders> {
     })
 }
 
-pub fn middleware_network_input(ctx: &L7EvalContext) -> crate::opa::NetworkInput {
-    crate::opa::NetworkInput {
+pub fn middleware_network_input(ctx: &L7EvalContext) -> crate::policy_types::NetworkInput {
+    crate::policy_types::NetworkInput {
         host: ctx.host.clone(),
         port: ctx.port,
         binary_path: PathBuf::from(&ctx.binary_path),
@@ -1977,6 +2290,8 @@ pub(super) fn middleware_events(
             .http_request(HttpRequest::new(&req.action, ctx.ocsf_url(&req.target)))
             .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
             .firewall_rule(&ctx.policy_name, "middleware")
+            .unmapped("http_event_kind", "middleware_invocation")
+            .unmapped("middleware_phase", "request")
             .unmapped("transformed", invocation.transformed)
             .unmapped("failed", invocation.failed)
             .message(format!(
@@ -2056,6 +2371,7 @@ pub(super) fn middleware_events(
 
 /// Emit the OCSF events describing a middleware chain outcome through the
 /// tracing pipeline.
+#[cfg(test)]
 fn emit_middleware_events(
     ctx: &L7EvalContext,
     req: &crate::l7::provider::L7Request,
@@ -2090,6 +2406,7 @@ mod trace_tests {
         findings: Vec<NamespacedFinding>,
     ) -> ChainOutcome {
         ChainOutcome {
+            failure_kind: None,
             allowed,
             reason: reason.to_string(),
             body: vec![],
@@ -2132,6 +2449,7 @@ mod trace_tests {
                         stage_disabled: false,
                         reason_code: None,
                     }],
+                    WebSocketMiddlewarePhase::Message,
                 );
             })
             .await;
@@ -2142,6 +2460,58 @@ mod trace_tests {
                 })
                 .unwrap();
             assert_eq!(finding["action_id"].as_u64(), action_id, "{outcome:?}");
+            assert_ne!(
+                finding["unmapped"]["http_event_kind"],
+                "middleware_invocation"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_invocation_records_are_explicitly_tagged_by_phase() {
+        use openshell_supervisor_middleware::{WebSocketInvocation, WebSocketInvocationOutcome};
+
+        let (events, _) = exported("warn", || {
+            let invocation = WebSocketInvocation {
+                config_name: "guard".into(),
+                implementation: "test/guard".into(),
+                outcome: WebSocketInvocationOutcome::Allow,
+                sequence: None,
+                original_size: 0,
+                replacement_size: None,
+                transformed: false,
+                failed: false,
+                stage_disabled: false,
+                reason_code: None,
+            };
+            for phase in [
+                WebSocketMiddlewarePhase::Preflight,
+                WebSocketMiddlewarePhase::SessionStart,
+                WebSocketMiddlewarePhase::Message,
+            ] {
+                emit_websocket_invocations(
+                    &L7EvalContext::default(),
+                    std::slice::from_ref(&invocation),
+                    phase,
+                );
+            }
+        })
+        .await;
+
+        assert_eq!(events.len(), 3);
+        for (event, phase) in events.iter().zip([
+            "websocket_preflight",
+            "websocket_session_start",
+            "websocket_message",
+        ]) {
+            assert_eq!(event["class_uid"], 4001);
+            assert_eq!(
+                event["unmapped"]["http_event_kind"],
+                "middleware_invocation"
+            );
+            assert_eq!(event["unmapped"]["middleware_phase"], phase);
+            assert_eq!(event["action"], "Allowed");
+            assert_eq!(event["status"], "Success");
         }
     }
 
@@ -2161,6 +2531,35 @@ mod trace_tests {
             assert_eq!(finding["class_uid"], 2004);
             assert_eq!(finding["action_id"], 2, "{reason}");
         }
+    }
+
+    #[test]
+    fn request_invocation_records_are_explicitly_tagged() {
+        let events = middleware_events(
+            &L7EvalContext::default(),
+            &request(),
+            &outcome(
+                true,
+                "",
+                vec![MiddlewareInvocation {
+                    failure_kind: None,
+                    name: "redact".into(),
+                    implementation: "test/redact".into(),
+                    decision: openshell_core::proto::Decision::Allow,
+                    transformed: true,
+                    failed: false,
+                }],
+                vec![],
+            ),
+        );
+        assert_eq!(events.len(), 1);
+        let event = events[0].to_json().unwrap();
+        assert_eq!(
+            event["unmapped"]["http_event_kind"],
+            "middleware_invocation"
+        );
+        assert_eq!(event["unmapped"]["middleware_phase"], "request");
+        assert_eq!(event["unmapped"]["transformed"], true);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2233,6 +2632,7 @@ mod trace_tests {
         for allowed in [true, false] {
             let (events, received) = exported("warn", || {
                 let invocation = MiddlewareInvocation {
+                    failure_kind: None,
                     name: "guard".to_string(),
                     implementation: "test/guard".to_string(),
                     decision: if allowed {
@@ -2287,6 +2687,67 @@ mod tests {
             raw_header: raw.as_bytes().to_vec(),
             body_length: crate::l7::provider::BodyLength::None,
         }
+    }
+
+    #[test]
+    fn request_body_keeps_its_terminal_cause_after_successful_preflight() {
+        use super::{BodyRunError, MiddlewareApplyResult, RequestBodyStream, RequestEvents};
+        use crate::policy_types::generation_guard_for;
+        use openshell_supervisor_middleware::{
+            HttpRequestFailureKind, HttpStageDiagnostics, HttpStageInvocation, HttpStageOutcome,
+        };
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        let request =
+            forwarded_request("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n\r\n");
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _) = tokio::sync::watch::channel(1);
+        let request_events = || RequestEvents {
+            context: L7EvalContext::default(),
+            action: request.action.clone(),
+            target: request.target.clone(),
+            preflight: Some(HttpStageDiagnostics {
+                invocations: vec![HttpStageInvocation {
+                    config_name: "guard".into(),
+                    implementation: "test/guard".into(),
+                    outcome: HttpStageOutcome::Duplex,
+                    input_bytes: 0,
+                    output_bytes: None,
+                    transformed: false,
+                    failed: false,
+                    failure_kind: None,
+                    reason_code: None,
+                    failure_reason: None,
+                }],
+                ..Default::default()
+            }),
+            terminal_kind: None,
+            span: None,
+        };
+        let mut body = RequestBodyStream {
+            delivery: crate::l7::request_delivery::RequestDelivery::default(),
+            reader: crate::l7::rest::RequestBodyReader::None,
+            session: None,
+            events: request_events(),
+            generation_guard: generation_guard_for(1, 1, &generation, &tx).unwrap(),
+            injected_headers: crate::l7::token_grant_injection::InjectedHeaders::default(),
+            forwarded_head: super::ForwardedRequestHead::new(&request),
+        };
+        body.cancelled("upstream_response", None);
+        assert_eq!(
+            body.events.terminal_kind,
+            Some(HttpRequestFailureKind::Cancelled)
+        );
+
+        let mut events = request_events();
+        assert!(matches!(
+            events.body_failed(BodyRunError::ClientTimeout, None),
+            Ok(MiddlewareApplyResult::RequestTimeout)
+        ));
+        assert_eq!(
+            events.terminal_kind,
+            Some(HttpRequestFailureKind::RequestBodyTimeout)
+        );
     }
 
     fn header_pairs(headers: &[openshell_core::proto::HttpHeader]) -> Vec<(&str, &str)> {
@@ -2605,14 +3066,19 @@ mod tests {
                 Some(&denial),
                 None,
                 "/v1/messages",
+                Some("00000000-0000-4000-8000-000000000010"),
             ),
             read
         );
         sent.expect("send denial");
         let response = String::from_utf8(response).expect("UTF-8 response");
+        assert!(
+            response.contains("x-openshell-request-id: 00000000-0000-4000-8000-000000000010\r\n")
+        );
         let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response");
         let body: serde_json::Value = serde_json::from_str(body).expect("JSON response");
         assert_eq!(body["error"], "middleware_denied");
+        assert!(body.get("request_id").is_none());
         assert_eq!(body["middleware"], "prototype-content-guard");
         assert_eq!(body["reason_code"], "content_match");
         assert!(body.get("rule_missing").is_none());
@@ -2713,14 +3179,19 @@ mod tests {
                 None,
                 Some(&failure),
                 "/v1/messages",
+                Some("00000000-0000-4000-8000-000000000011"),
             ),
             read
         );
         sent.expect("send failure");
         let response = String::from_utf8(response).expect("UTF-8 response");
+        assert!(
+            response.contains("x-openshell-request-id: 00000000-0000-4000-8000-000000000011\r\n")
+        );
         let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response");
         let body: serde_json::Value = serde_json::from_str(body).expect("JSON response");
         assert_eq!(body["error"], "middleware_failed");
+        assert!(body.get("request_id").is_none());
         assert_eq!(
             body["detail"],
             "Request could not be processed by configured middleware"
@@ -2765,7 +3236,15 @@ mod tests {
             response
         };
         let (sent, response) = tokio::join!(
-            send_middleware_rejection_response(&req, &mut server, &ctx, None, None, "/upload"),
+            send_middleware_rejection_response(
+                &req,
+                &mut server,
+                &ctx,
+                None,
+                None,
+                "/upload",
+                None
+            ),
             upload
         );
         sent.expect("send failure");
@@ -2917,6 +3396,63 @@ mod tests {
             assert!(
                 safe_middleware_headers(headers).is_err(),
                 "middleware must reject malformed header fields"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_cause_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn body_read_preserves_generation_and_client_errors() {
+        use crate::policy_types::{StalePolicyGeneration, generation_guard_for};
+        use std::sync::atomic::AtomicU64;
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _) = tokio::sync::watch::channel(1);
+        let guard = generation_guard_for(1, 1, &generation, &tx).unwrap();
+        generation.store(2, Ordering::Release);
+
+        // A successful read reaches the stale-policy check. EOF fails before it.
+        for (mut client, expected_kind, expected_message) in [
+            (
+                b"x".as_slice(),
+                HttpRequestFailureKind::StalePolicyGeneration,
+                "policy generation is stale [captured_generation:1 current_generation:2]",
+            ),
+            (
+                b"".as_slice(),
+                HttpRequestFailureKind::Io,
+                "connection closed before the request body ended",
+            ),
+        ] {
+            let mut reader = crate::l7::rest::RequestBodyReader::Fixed {
+                buffered: Vec::new(),
+                position: 0,
+                remaining: 1,
+            };
+            let (input, _receiver) = mpsc::channel(1);
+            let Err(failure @ BodyRunError::Client { kind, .. }) =
+                feed_request_body(&mut reader, &mut client, &guard, 1, None, input).await
+            else {
+                panic!("expected a body read failure");
+            };
+            assert_eq!(kind, expected_kind);
+            let mut events = RequestEvents {
+                context: L7EvalContext::default(),
+                action: "POST".into(),
+                target: "/".into(),
+                preflight: Some(HttpStageDiagnostics::default()),
+                terminal_kind: None,
+                span: None,
+            };
+            let error = events.body_failed(failure, None).err().unwrap();
+            assert_eq!(error.to_string(), expected_message);
+            assert_eq!(
+                error.is::<StalePolicyGeneration>(),
+                kind == HttpRequestFailureKind::StalePolicyGeneration
             );
         }
     }

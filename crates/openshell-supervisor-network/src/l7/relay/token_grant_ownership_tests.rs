@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::l7::token_grant_injection::{TokenGrantRequest, TokenGrantResolver};
-use crate::opa::{NetworkInput, OpaEngine};
+use crate::opa::OpaEngine;
+use crate::policy_types::NetworkInput;
 use crate::token_grant::test_support::{CacheAcquisition, CachedTokenGrantResolver};
 use openshell_core::proto::{
     ProviderCredentialTokenGrant, ProviderCredentialTokenGrantType, ProviderProfileCredential,
@@ -31,6 +32,7 @@ use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tracing::instrument::WithSubscriber as _;
 
 const POLICY: &str = include_str!("../../../data/sandbox-policy.rego");
 const HOST: &str = "api.example.test";
@@ -47,6 +49,7 @@ struct GrantCall {
 struct ScriptedResolver {
     calls: Mutex<Vec<GrantCall>>,
     fail_once: AtomicBool,
+    reject_once: AtomicBool,
     hold_once: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -79,6 +82,12 @@ impl TokenGrantResolver for ScriptedResolver {
                     TokenGrantStage::TokenEndpoint,
                 ));
             }
+            if self.reject_once.swap(false, Ordering::SeqCst) {
+                return Err(TokenGrantFailure::new(
+                    TokenGrantFailureKind::WorkloadIdentityRejected,
+                    TokenGrantStage::WorkloadIdentity,
+                ));
+            }
             Ok(format!("inert-{}", request.audience))
         })
     }
@@ -104,7 +113,6 @@ struct Route<'a> {
     method: &'a str,
     binary: &'a str,
     enforcement: &'a str,
-    deny_path: Option<&'a str>,
     body_rewrite: bool,
     protocol: &'a str,
 }
@@ -116,7 +124,6 @@ fn route<'a>(name: &'a str, path: &'a str) -> Route<'a> {
         method: "GET",
         binary: "/usr/bin/curl",
         enforcement: "enforce",
-        deny_path: None,
         body_rewrite: false,
         protocol: "rest",
     }
@@ -186,10 +193,6 @@ impl Fixture {
                 if route.protocol == "mcp" {
                     endpoint["mcp"] = serde_json::json!({"versions": ["2025-11-25"]});
                 }
-                // An explicit empty deny_rules list is invalid authored policy.
-                if let Some(path) = route.deny_path {
-                    endpoint["deny_rules"] = serde_json::json!([{"method": "GET", "path": path}]);
-                }
                 if route.body_rewrite {
                     endpoint["request_body_credential_rewrite"] = true.into();
                 }
@@ -246,11 +249,7 @@ impl Fixture {
     }
 
     fn grant_key(&self, path: &str, owner: &str) -> String {
-        let snapshot = self.state.snapshot();
-        format!(
-            "{HOST}\t{PORT}\t{path}\trev:{}\tinstallation:{}\t{owner}:access_token",
-            snapshot.revision, snapshot.installation_id
-        )
+        self.state.snapshot().scoped_key(&key(path, owner))
     }
 
     fn reload_policy(&mut self) {
@@ -279,7 +278,7 @@ impl Fixture {
         body_pending: Option<Arc<Notify>>,
     ) -> Connection {
         let configs = self.configs.clone();
-        let middleware_engine = self.engine.clone();
+        let middleware_engine = PolicyEngine::from(self.engine.clone());
         let engine = self
             .engine
             .clone_engine_for_tunnel(self.generation)
@@ -304,17 +303,20 @@ impl Fixture {
             notified: false,
         };
         let (mut relay_upstream, upstream) = tokio::io::duplex(16 * 1024);
-        let relay = tokio::spawn(async move {
-            crate::proxy::relay_inspected_http_stream_for_test(
-                &mut client,
-                &mut relay_upstream,
-                configs,
-                engine,
-                &middleware_engine,
-                &ctx,
-            )
-            .await
-        });
+        let relay = tokio::spawn(
+            async move {
+                crate::proxy::relay_inspected_http_stream_for_test(
+                    &mut client,
+                    &mut relay_upstream,
+                    configs,
+                    engine,
+                    &middleware_engine,
+                    &ctx,
+                )
+                .await
+            }
+            .with_current_subscriber(),
+        );
         Connection {
             app,
             relay,
@@ -1004,6 +1006,155 @@ async fn failure_then_reconnect(route_selection: bool) {
 }
 
 #[tokio::test]
+async fn token_grant_stage_describes_preparation_outcome() {
+    use super::correlation_dispatch_tests::capture_request_spans;
+    use crate::test_support::request_tracing::span_attribute;
+
+    for (fail, reject, expected) in [
+        (
+            false,
+            false,
+            [
+                ("openshell.credential.preparation", Some("prepared")),
+                ("openshell.credential.mechanism", Some("token_grant")),
+                ("openshell.credential.placement", Some("header")),
+                ("openshell.request.failure_reason", None),
+                ("openshell.credential.failure_code", None),
+                ("openshell.credential.failure_stage", None),
+            ],
+        ),
+        (
+            true,
+            false,
+            [
+                ("openshell.credential.preparation", Some("failed")),
+                ("openshell.credential.mechanism", None),
+                ("openshell.credential.placement", None),
+                (
+                    "openshell.request.failure_reason",
+                    Some("token_grant_failed"),
+                ),
+                ("openshell.credential.failure_code", Some("unavailable")),
+                ("openshell.credential.failure_stage", Some("token_endpoint")),
+            ],
+        ),
+        (
+            false,
+            true,
+            [
+                ("openshell.credential.preparation", Some("refused")),
+                ("openshell.credential.mechanism", None),
+                ("openshell.credential.placement", None),
+                (
+                    "openshell.request.failure_reason",
+                    Some("token_grant_refused"),
+                ),
+                (
+                    "openshell.credential.failure_code",
+                    Some("workload_identity_rejected"),
+                ),
+                (
+                    "openshell.credential.failure_stage",
+                    Some("workload_identity"),
+                ),
+            ],
+        ),
+    ] {
+        let evidence = capture_request_spans(true, async {
+            let fixture = Fixture::new(&[route("a", "/a/**")], &[("/a/**", "a", "aud-a")], 1);
+            fixture.resolver.fail_once.store(fail, Ordering::SeqCst);
+            fixture.resolver.reject_once.store(reject, Ordering::SeqCst);
+            let mut connection = fixture.connect();
+            let response = connection.exchange("GET", "/a/item", true).await;
+            connection.finish().await;
+            response
+        })
+        .await;
+        let stage = evidence
+            .spans
+            .iter()
+            .find(|span| span.name == "openshell.credential.prepare")
+            .expect("credential preparation stage");
+        for (name, value) in expected {
+            assert_eq!(
+                span_attribute(stage, name).map(|value| value.as_str().into_owned()),
+                value.map(str::to_owned),
+                "{name} (fail={fail}, reject={reject})"
+            );
+        }
+        assert_eq!(
+            matches!(stage.status, opentelemetry::trace::Status::Error { .. }),
+            fail || reject
+        );
+        assert!(!format!("{stage:?}").contains("inert-"), "{stage:?}");
+    }
+}
+
+#[tokio::test]
+async fn token_grant_refusal_never_creates_a_denial_only_span() {
+    use super::correlation_dispatch_tests::capture_request_spans;
+
+    for sampled in [true, false] {
+        let evidence = capture_request_spans(sampled, async {
+            let fixture = Fixture::new(&[route("a", "/a/**")], &[("/a/**", "a", "aud-a")], 1);
+            fixture.resolver.fail_once.store(true, Ordering::SeqCst);
+            let mut connection = fixture.connect();
+            let response = connection.exchange("GET", "/a/item", true).await;
+            assert!(connection.observes_eof().await);
+            let capture = connection.finish().await;
+            assert_eq!(capture.bytes_seen, 0);
+            response
+        })
+        .await;
+        evidence.assert_no_deny_span(sampled);
+        assert!(evidence.output.starts_with("HTTP/1.1 502"));
+        if sampled {
+            assert_eq!(
+                evidence
+                    .spans
+                    .iter()
+                    .filter(|span| span.name == "openshell.credential.prepare")
+                    .count(),
+                1
+            );
+            assert!(
+                evidence
+                    .spans
+                    .iter()
+                    .all(|span| span.name != "openshell.upstream.send")
+            );
+        }
+        let records: Vec<_> = evidence
+            .events
+            .iter()
+            .filter(|event| event["class_uid"] == 4002)
+            .collect();
+        assert_eq!(records.len(), 2, "{:?}", evidence.events);
+        assert_eq!(records[0]["action"], "Allowed");
+        assert!(
+            records[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("L7_REQUEST allow ")
+        );
+        assert_eq!(records[1]["action"], "Denied");
+        assert!(
+            records[1]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Token grant failed ")
+        );
+        for record in records {
+            assert!(record.get("http_response").is_none());
+            assert_eq!(
+                record["metadata"]["correlation_uid"],
+                crate::test_support::response_request_id(evidence.output.as_bytes())
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn single_endpoint_recovers_after_one_grant_failure() {
     failure_then_reconnect(false).await;
 }
@@ -1338,7 +1489,7 @@ fn jsonrpc_batch_requires_one_owner_to_admit_every_member() {
         assert!(
             evaluate_l7_request(&engine, &ctx, &info)
                 .expect("batch admission")
-                .0
+                .allowed
         );
         let owners =
             admitted_token_grant_owners(&engine, &ctx, &info).expect("batch owner admission");
@@ -1418,6 +1569,7 @@ async fn transformed_jsonrpc_body_selects_final_operation_owner() {
             &info,
             "request-final-body",
             None,
+            None,
         ),
     )
     .await
@@ -1431,11 +1583,7 @@ async fn transformed_jsonrpc_body_selects_final_operation_owner() {
         std::str::from_utf8(&injected.raw_header).expect("injected HTTP request"),
         "aud-transformed",
     );
-    let snapshot = state.snapshot();
-    let expected_key = format!(
-        "{HOST}\t{PORT}\t/api/**\trev:{}\tinstallation:{}\ttransformed:access_token",
-        snapshot.revision, snapshot.installation_id
-    );
+    let expected_key = state.snapshot().scoped_key(&key("/api/**", "transformed"));
     resolver.assert_calls(&[(&expected_key, "aud-transformed")]);
 }
 

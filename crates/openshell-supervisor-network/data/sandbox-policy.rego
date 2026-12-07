@@ -231,22 +231,45 @@ _policy_allowed_l7_endpoints(policy) := [ep |
 	some ep
 	ep := policy.endpoints[_]
 	endpoint_matches_l7_request(ep, input.network, input.request)
+	endpoint_uses_selected_request_protocol(ep)
 	request_allowed_for_endpoint(input.request, ep)
 ]
 
-# Forwarding and credential selection share endpoint admission. A deny rule
-# on any matching endpoint removes every otherwise admitted endpoint.
-_admitted_l7_endpoints := {ep |
+# HTTP authorization uses the same parser selection as the relay. A sibling
+# endpoint can contribute an allow only when it uses the selected protocol;
+# all matching endpoints of that protocol retain additive allow semantics.
+# The native selector shares config parsing and path ranking with Rust.
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""))
+
+endpoint_uses_selected_request_protocol(endpoint) if {
+	object.get(input.request, "command", "") == ""
+	lower(endpoint.protocol) == _selected_l7_request_protocol
+}
+
+# SQL commands do not use HTTP request-path routing.
+endpoint_uses_selected_request_protocol(_) if {
+	command := object.get(input.request, "command", "")
+	command != ""
+}
+
+# Policies that allow this request. A deny rule on any matching endpoint
+# empties it.
+request_allowing_policies := sort({name |
 	some name
 	policy := data.network_policies[name]
 	binary_allowed(policy, input.exec)
-	eps := _policy_allowed_l7_endpoints(policy)
-	ep := eps[_]
+	count(_policy_allowed_l7_endpoints(policy)) > 0
 	not deny_request
-}
+})
 
 allow_request if {
-	count(_admitted_l7_endpoints) > 0
+	count(request_allowing_policies) > 0
+}
+
+# Forwarding and credential selection share endpoint admission.
+_admitted_l7_endpoints := {ep |
+	some name in request_allowing_policies
+	ep := _policy_allowed_l7_endpoints(data.network_policies[name])[_]
 }
 
 # Credentials require the admission of their own endpoint. A sibling endpoint's
@@ -287,9 +310,30 @@ deny_request if {
 	_policy_denies_l7(policy)
 }
 
-# --- L7 deny rule matching: REST method + path + query ---
+# Policies whose authored deny rules match this request. A fail-closed denial
+# that no deny rule matched names no policy.
+request_denying_policies := sort({name |
+	some name
+	policy := data.network_policies[name]
+	endpoint_allowed(policy, input.network)
+	binary_allowed(policy, input.exec)
+	_policy_deny_rule_matches_l7(policy)
+})
+
+_policy_deny_rule_matches_l7(policy) if {
+	some ep
+	ep := policy.endpoints[_]
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	request_matches_deny_rule(input.request, ep)
+}
 
 request_denied_for_endpoint(request, endpoint) if {
+	request_matches_deny_rule(request, endpoint)
+}
+
+# --- L7 deny rule matching: REST method + path + query ---
+
+request_matches_deny_rule(request, endpoint) if {
 	not jsonrpc_family_endpoint(endpoint)
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
@@ -301,7 +345,7 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: SQL command ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
 	deny_rule.command
@@ -310,7 +354,7 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: JSON-RPC method ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	jsonrpc_family_endpoint(endpoint)
 	request.method == "POST"
 	some deny_rule
@@ -327,7 +371,7 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: GraphQL operation ---
 
-request_denied_for_endpoint(request, endpoint) if {
+request_matches_deny_rule(request, endpoint) if {
 	graphql_request_has_operations(request)
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]

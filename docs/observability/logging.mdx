@@ -136,8 +136,10 @@ OCSF NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:git
 An L7 read-only policy denying a POST:
 
 ```text
-OCSF HTTP:POST [MED] DENIED POST https://api.github.com/user/repos [policy:github_api engine:opa]
+OCSF HTTP:POST [MED] DENIED POST https://api.github.com/user/repos [policy:- engine:opa]
 ```
+
+A request policy decision names the policy that decided that request, which can differ from the policy that allowed its connection: the policy that allowed the request, or the policy whose deny rule blocked it. It shows `policy:-` when no allow or deny rule decided the request, as in the read-only example above, or when several policies decided it. The JSON record lists the deciding policies in `unmapped.matched_policies`. Connection records, and records from other request controls such as middleware and credential binding, name the policy that allowed the connection. In a Cedar sandbox, request decisions name the deciding Cedar policies.
 
 A connection denied because no policy matched:
 
@@ -195,7 +197,13 @@ OCSF SSH:OPEN [INFO] ALLOWED
 A process launched inside the sandbox:
 
 ```text
-OCSF PROC:LAUNCH [INFO] sleep(49)
+OCSF PROC:LAUNCH [INFO] /usr/bin/sleep(49)
+```
+
+The same process exiting with status 3:
+
+```text
+OCSF PROC:TERMINATE [INFO] /usr/bin/sleep(49) [exit:3]
 ```
 
 A policy reload after a settings change:
@@ -219,6 +227,7 @@ Common reason phrases emitted by the sandbox include:
 | `resolves to always-blocked address` | An outbound policy endpoint resolved to loopback, link-local, or unspecified. Network policy cannot authorize these destinations, even when they appear in `allowed_ips`; sandbox-local loopback connections do not use this policy path. |
 | `resolves to <ip> which is not in allowed_ips, connection rejected` | The destination resolved to an IP outside the policy's `allowed_ips` allowlist. |
 | `DNS resolution failed for <host>:<port>` | The proxy could not resolve the destination. |
+| `transparent_tcp_mapping_denied` | A transparent connection could not use its synthetic DNS mapping, including an expired mapping whose refresh failed. Check the supervisor diagnostic for the cause; adding an allow rule does not repair a failed DNS refresh. |
 | `port <n> is a blocked control-plane port, connection rejected` | The destination port matches a control-plane port (etcd, Kubernetes API, kubelet) and is always blocked. |
 | `request-target contains an encoded '/' (%2F)` | The L7 HTTP parser rejected an encoded slash. Configure `allow_encoded_slash: true` on a REST endpoint when the upstream requires encoded slashes. |
 | `l7 deny` | An L7 policy rule denied the request. |

@@ -11,8 +11,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::l7::request_delivery::{RequestDelivery, RequestDeliveryState};
 use futures::FutureExt as _;
-use openshell_supervisor_middleware::{HttpBodyOutput, HttpPipelineFinish};
+use openshell_supervisor_middleware::{HttpBodyOutput, HttpPipelineFinish, HttpRequestFailureKind};
 
 use super::*;
 
@@ -541,28 +542,40 @@ fn commit_live_head(
 pub enum LiveRequestFailure {
     /// Request middleware rejected or failed the body.
     #[error("{reason}")]
+    #[diagnostic(help("local upstream delivery: {delivery:?}"))]
     Middleware {
+        #[source]
+        kind: Option<HttpRequestFailureKind>,
+        delivery: RequestDelivery,
         reason: String,
         denial: Option<openshell_supervisor_middleware::MiddlewareDenial>,
         failure: Option<openshell_supervisor_middleware::MiddlewareFailureDetail>,
     },
     /// The sandbox stopped sending the request body.
     #[error("request body client progress timeout")]
-    ClientTimeout,
+    #[diagnostic(help("local upstream delivery: {delivery:?}"))]
+    ClientTimeout { delivery: RequestDelivery },
 }
 
 /// The upstream stopped accepting the request body. It may have answered
 /// before it stopped reading, for example with 413.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
-#[error("upstream stopped accepting the request body: {detail}")]
+#[error("{detail}")]
+#[diagnostic(help("local upstream delivery: {delivery:?}"))]
 pub struct UpstreamWriteFailed {
+    #[source]
+    kind: HttpRequestFailureKind,
     detail: String,
+    delivery: RequestDeliveryState,
 }
 
 /// Upstream write half that records whether a write failed.
 struct UpstreamWrites<'a, W> {
     inner: &'a mut W,
     failed: &'a AtomicBool,
+    correlation: Option<&'a RequestCorrelation>,
+    request_span: Option<tracing::Span>,
+    delivery: &'a RequestDelivery,
 }
 
 impl<W> UpstreamWrites<'_, W> {
@@ -584,7 +597,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for UpstreamWrites<'_, W> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let result = std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf);
+        if !buf.is_empty() {
+            this.delivery.start();
+        }
+        let span = this.request_span.get_or_insert_with(|| {
+            this.correlation
+                .map_or_else(tracing::Span::none, |correlation| {
+                    correlation.stage(RequestStage::UpstreamSend)
+                })
+        });
+        let result = span.in_scope(|| std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf));
         this.record(result)
     }
 
@@ -593,7 +615,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for UpstreamWrites<'_, W> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let result = std::pin::Pin::new(&mut *this.inner).poll_flush(cx);
+        let result = if let Some(span) = &this.request_span {
+            span.in_scope(|| std::pin::Pin::new(&mut *this.inner).poll_flush(cx))
+        } else {
+            std::pin::Pin::new(&mut *this.inner).poll_flush(cx)
+        };
         this.record(result)
     }
 
@@ -664,6 +690,7 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let correlation = response_options.correlation;
     let head = &req.raw_header[..request_header_end(&req.raw_header)];
     let (mut client_reader, client_writer) = tokio::io::split(&mut *client);
     let mut client_writer = ResponseCommit {
@@ -677,14 +704,28 @@ where
         &mut client_reader,
         &mut upstream_writer,
         options,
+        correlation,
     ));
-    let mut response = Box::pin(relay_response(
-        &req.action,
-        &mut upstream_reader,
-        &mut client_writer,
-        response_options,
-        response_middleware,
-    ));
+    let mut response = Box::pin(async {
+        let response = relay_response(
+            &req.action,
+            &mut upstream_reader,
+            &mut client_writer,
+            response_options,
+            response_middleware,
+        );
+        if let Some(correlation) = correlation {
+            Box::pin(correlation.run_stage(
+                RequestStage::Response,
+                HttpOutcome::UpstreamError,
+                "response_failed",
+                response,
+            ))
+            .await
+        } else {
+            response.await
+        }
+    });
 
     tokio::select! {
         biased;
@@ -721,14 +762,14 @@ where
                 }
                 return Err(error);
             }
-            upstream_writer.flush().await.into_diagnostic()?;
+            flush_live_upload(&mut upstream_writer, &body.delivery).await?;
             response.await
         }
         responded = response.as_mut() => {
             drop(response);
             // Dropping the upload cancels every request middleware stage.
             drop(upload);
-            body.cancelled("upstream_response");
+            body.cancelled("upstream_response", correlation);
             let _ = upstream_writer.shutdown().await;
             match responded? {
                 RelayOutcome::Reusable => finish_response(&mut client_writer, true).await,
@@ -755,25 +796,58 @@ async fn upload_live_request<C, U>(
     client: &mut C,
     upstream: &mut U,
     options: RelayRequestOptions<'_>,
+    correlation: Option<&RequestCorrelation>,
 ) -> Result<()>
 where
     C: AsyncRead + Unpin,
     U: AsyncWrite + Unpin,
 {
     let failed = AtomicBool::new(false);
+    let delivery = body.delivery.clone();
     let mut upstream = UpstreamWrites {
         inner: upstream,
         failed: &failed,
+        correlation,
+        request_span: None,
+        delivery: &delivery,
     };
-    let uploaded = upload_live_body(head, body, client, &mut upstream, options, &failed).await;
+    let uploaded = upload_live_body(
+        head,
+        body,
+        client,
+        &mut upstream,
+        options,
+        &failed,
+        correlation,
+    )
+    .await;
     match uploaded {
         Err(error) if failed.load(Ordering::Acquire) => {
             Err(miette::Report::new(UpstreamWriteFailed {
-                detail: error.to_string(),
+                kind: HttpRequestFailureKind::Io,
+                detail: format!("upstream stopped accepting the request body: {error}"),
+                delivery: delivery.state(),
             }))
         }
         uploaded => uploaded,
     }
+}
+
+// Keep the final flush after the upload wins the race against the response.
+async fn flush_live_upload<U: AsyncWrite + Unpin>(
+    upstream: &mut U,
+    delivery: &RequestDelivery,
+) -> Result<()> {
+    upstream
+        .flush()
+        .await
+        .map_err(|error| UpstreamWriteFailed {
+            kind: HttpRequestFailureKind::Io,
+            detail: error.to_string(),
+            delivery: delivery.state(),
+        })?;
+    delivery.complete();
+    Ok(())
 }
 
 async fn upload_live_body<C, U>(
@@ -783,6 +857,7 @@ async fn upload_live_body<C, U>(
     upstream: &mut U,
     options: RelayRequestOptions<'_>,
     upstream_failed: &AtomicBool,
+    correlation: Option<&RequestCorrelation>,
 ) -> Result<()>
 where
     C: AsyncRead + Unpin,
@@ -793,7 +868,7 @@ where
     // Chunked input may end with trailers, which only chunked output carries.
     let input_chunked = body.input_is_chunked();
     let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
-    let run = body.run_to(client, sender, upstream_failed);
+    let run = body.run_to(client, sender, upstream_failed, correlation);
     let upstream_for_write = &mut *upstream;
     let write = async move {
         let mut scanner = options
@@ -826,9 +901,10 @@ where
                         head = require_identity_response_coding(&head)
                             .map_err(LiveWriteError::Failed)?;
                     }
-                    let head = rewrite_http_header_block(&head, options.resolver)
-                        .map_err(|error| LiveWriteError::Failed(miette::Report::new(error)))?
-                        .rewritten;
+                    let head =
+                        rewrite_credential_header_block(&head, options.resolver, correlation)
+                            .map_err(|error| LiveWriteError::Failed(miette::Report::new(error)))?
+                            .rewritten;
                     fixed_length = Some(output_body_bytes.is_some());
                     remaining = output_body_bytes.unwrap_or_default();
                     if output_body_bytes == Some(0) {
@@ -961,18 +1037,73 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_writes_record_a_failed_write() {
-        let (mut upstream, peer) = tokio::io::duplex(16);
-        drop(peer);
-        let failed = AtomicBool::new(false);
-        let mut writes = UpstreamWrites {
-            inner: &mut upstream,
-            failed: &failed,
-        };
-        writes
-            .write_all(b"body")
-            .await
-            .expect_err("the upstream closed");
-        assert!(failed.load(Ordering::Acquire));
+        for write_prefix in [false, true] {
+            let (mut upstream, mut peer) = tokio::io::duplex(2);
+            let failed = AtomicBool::new(false);
+            let delivery = RequestDelivery::default();
+            let mut writes = UpstreamWrites {
+                inner: &mut upstream,
+                failed: &failed,
+                correlation: None,
+                request_span: None,
+                delivery: &delivery,
+            };
+            assert_eq!(delivery.state(), RequestDeliveryState::NotStarted);
+            let mut write = std::pin::pin!(writes.write_all(b"POST / HTTP/1.1\r\n\r\n"));
+            if write_prefix {
+                assert!(write.as_mut().now_or_never().is_none());
+                let mut prefix = [0; 2];
+                peer.read_exact(&mut prefix)
+                    .now_or_never()
+                    .expect("the first two bytes are ready")
+                    .unwrap();
+                assert_eq!(&prefix, b"PO");
+            }
+            drop(peer);
+            write.await.expect_err("the upstream closed");
+            assert!(failed.load(Ordering::Acquire));
+            assert_eq!(delivery.state(), RequestDeliveryState::Started);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_delivery_completes_only_after_the_buffered_writer_flushes() {
+        for close_before_flush in [true, false] {
+            let (upstream, peer) = tokio::io::duplex(32);
+            let mut upstream = tokio::io::BufWriter::new(upstream);
+            let delivery = RequestDelivery::default();
+            let failed = AtomicBool::new(false);
+            // The body runner can time out while an output frame is still queued.
+            let failure = LiveRequestFailure::ClientTimeout {
+                delivery: delivery.clone(),
+            };
+            let mut writes = UpstreamWrites {
+                inner: &mut upstream,
+                failed: &failed,
+                correlation: None,
+                request_span: None,
+                delivery: &delivery,
+            };
+            writes.write_all(b"queued head").await.unwrap();
+            assert_eq!(
+                miette::Diagnostic::help(&failure).unwrap().to_string(),
+                "local upstream delivery: Started"
+            );
+
+            if close_before_flush {
+                drop(peer);
+                let error = flush_live_upload(&mut upstream, &delivery)
+                    .await
+                    .unwrap_err();
+                let error = error.downcast_ref::<UpstreamWriteFailed>().unwrap();
+                assert_eq!(error.kind, HttpRequestFailureKind::Io);
+                assert_eq!(error.delivery, RequestDeliveryState::Started);
+                assert_eq!(delivery.state(), RequestDeliveryState::Started);
+            } else {
+                flush_live_upload(&mut upstream, &delivery).await.unwrap();
+                assert_eq!(delivery.state(), RequestDeliveryState::Completed);
+            }
+        }
     }
 
     #[tokio::test]
