@@ -9,7 +9,6 @@
 //! | `OPENSHELL_TEST_KUBECONFIG` | A kubeconfig file whose current context is the cluster the gateway runs in |
 //! | `OPENSHELL_TEST_KUBE_NAMESPACE` | The namespace of the gateway's Helm release, where it creates sandboxes |
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
-//! | `OPENSHELL_TEST_GATEWAY_REPLICAS` | How many gateway replicas a high-availability environment runs |
 //! | `OPENSHELL_TEST_KUBE_CHART` | The Helm chart the release was installed from, for tests that upgrade it |
 //! | `OPENSHELL_TEST_KILL_CONTAINER` | An executable that SIGKILLs a container by ID, for [`shared_supervisor::kill_abruptly`] |
 //!
@@ -39,7 +38,9 @@ mod steps;
 mod workload;
 
 pub use steps::Steps;
-pub use workload::{GATEWAY_REPLICAS_ENV, ROLLOUT_TIMEOUT, gateway_replicas};
+pub use workload::{
+    GATEWAY_CONTAINER, GatewayWorkload, ROLLOUT_TIMEOUT, WorkloadKind, wait_until_serving,
+};
 
 pub use k8s_openapi;
 pub use kube;
@@ -359,4 +360,26 @@ pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
         .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
         .map(String::as_str)
         .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
+}
+
+/// `text` without ANSI escape sequences, such as the gateway's console
+/// styling.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

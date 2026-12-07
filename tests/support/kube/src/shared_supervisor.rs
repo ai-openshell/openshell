@@ -14,15 +14,16 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use host_server_support::{TEST_HOST, allow_host};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{DeleteParams, ListParams, LogParams};
+use kube::api::{DeleteParams, ListParams};
 use testkit::policy::{Access, Endpoint as _};
 use testkit::sdk::raw::proto;
 use testkit::{Error, Poll, Result, Sandbox, poll_until, with_deadline};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::{Cluster, KubeResultExt as _};
+use crate::{Cluster, KubeResultExt as _, strip_ansi};
 
 pub const KILL_CONTAINER_ENV: &str = "OPENSHELL_TEST_KILL_CONTAINER";
 pub const SUPERVISOR_COMPONENT: &str = "app.kubernetes.io/component=supervisor";
@@ -33,10 +34,6 @@ const WORKLOAD_SELECTOR: &str = "openshell.ai/boundary-role=workload";
 /// lives only in its memory every second. A restarted process would start
 /// counting from one again.
 pub const COUNTER_MAIN: &str = "echo $$ > /tmp/ha-main.pid; i=0; while true; do i=$((i+1)); echo $i > /tmp/ha-counter; sleep 1; done";
-/// Gateway Pods of the release: the chart's selector labels name the gateway
-/// `openshell`, while the supervisor and certgen Pods carry their own names.
-pub const GATEWAY_SELECTOR: &str = "app.kubernetes.io/name=openshell";
-pub const GATEWAY_CONTAINER: &str = "openshell-gateway";
 pub const SUPERVISOR_CONTAINER: &str = "supervisor";
 /// What the gateway logs when it moves an instance to another member.
 pub const TAKEOVER: &str = "taking over a shared sandbox instance from a failed supervisor";
@@ -65,8 +62,6 @@ const MEMBERSHIP_RECORD_BOUND: Duration = Duration::from_secs(2);
 pub const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on one policy-mediated network probe from a sandbox.
 pub const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
-/// Bound on reading one Pod's logs.
-const LOGS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on the environment's kill executable.
 const KILL_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -171,6 +166,27 @@ pub async fn generation(cluster: &Cluster, name: &str) -> Result<Generation> {
     })
 }
 
+/// The release's shared supervisor Deployment.
+pub async fn supervisor_deployment(cluster: &Cluster) -> Result<Deployment> {
+    let list = cluster
+        .api::<Deployment>()
+        .list(&ListParams::default().labels(SUPERVISOR_COMPONENT))
+        .await
+        .kube_context("list shared supervisor Deployments")?;
+    let names = list
+        .items
+        .iter()
+        .map(|deployment| deployment.metadata.name.clone())
+        .collect::<Vec<_>>();
+    <[Deployment; 1]>::try_from(list.items)
+        .map(|[deployment]| deployment)
+        .map_err(|_| {
+            Error::msg(format!(
+                "expected one shared supervisor Deployment: {names:?}"
+            ))
+        })
+}
+
 /// The release's shared supervisor Pods.
 pub async fn supervisor_pod_items(cluster: &Cluster) -> Result<Vec<Pod>> {
     Ok(cluster
@@ -196,28 +212,6 @@ pub async fn supervisor_pods(cluster: &Cluster) -> Result<Vec<String>> {
         })
         .filter_map(|pod| pod.metadata.name)
         .collect())
-}
-
-/// `text` without ANSI escape sequences, such as the gateway's console
-/// styling.
-pub fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Whether `text` holds `phrase` followed by exactly `value` as a whole
@@ -271,16 +265,12 @@ pub fn is_takeover(line: &str, route: &str, from: &str, cause: &str) -> bool {
         && names(&line, "cause=", cause)
 }
 
-/// The logs of `container` in `pod`, or `None` when they can't be read in
-/// time, such as from a Pod that is going away.
-async fn container_logs(cluster: &Cluster, pod: &str, container: &str) -> Option<String> {
-    let params = LogParams {
-        container: Some(container.to_string()),
-        ..LogParams::default()
-    };
-    tokio::time::timeout(LOGS_TIMEOUT, cluster.api::<Pod>().logs(pod, &params))
+/// The supervisor logs of `pod`, or `None` when they can't be read, such as
+/// from a Pod that is going away.
+async fn supervisor_logs(cluster: &Cluster, pod: &str) -> Option<String> {
+    cluster
+        .pod_logs(cluster.namespace(), pod, Some(SUPERVISOR_CONTAINER))
         .await
-        .ok()?
         .ok()
 }
 
@@ -288,7 +278,7 @@ async fn container_logs(cluster: &Cluster, pod: &str, container: &str) -> Option
 /// each running member logged about it last.
 pub async fn owner_of(cluster: &Cluster, route: &str) -> Result<Option<String>> {
     for pod in supervisor_pods(cluster).await? {
-        let Some(logs) = container_logs(cluster, &pod, SUPERVISOR_CONTAINER).await else {
+        let Some(logs) = supervisor_logs(cluster, &pod).await else {
             continue;
         };
         if supervises(&logs, route) {
@@ -300,7 +290,7 @@ pub async fn owner_of(cluster: &Cluster, route: &str) -> Result<Option<String>> 
 
 /// The latest attach or detach line `pod`'s supervisor logged, if any.
 async fn attachment(cluster: &Cluster, pod: &str) -> Option<String> {
-    container_logs(cluster, pod, SUPERVISOR_CONTAINER)
+    supervisor_logs(cluster, pod)
         .await?
         .lines()
         .rev()
@@ -526,51 +516,14 @@ pub async fn try_call_host(sandbox: &Sandbox, port: u16) -> Result<String> {
         .to_string())
 }
 
-/// Gateway log lines that mention `route`, from every gateway Pod, without
-/// the styling the gateway's console format puts between field names, `=`,
-/// and values.
+/// Gateway log lines that mention `route`.
 pub async fn gateway_log_lines(cluster: &Cluster, route: &str) -> Result<Vec<String>> {
-    Ok(gateway_logs(cluster)
+    Ok(cluster
+        .gateway_logs()
         .await?
         .into_iter()
         .filter(|line| line.contains(route))
         .collect())
-}
-
-/// Every gateway log line, from every gateway Pod, without the console
-/// format's styling.
-pub async fn gateway_logs(cluster: &Cluster) -> Result<Vec<String>> {
-    let pods = cluster
-        .api::<Pod>()
-        .list(&ListParams::default().labels(GATEWAY_SELECTOR))
-        .await
-        .kube_context("list gateway Pods")?
-        .items
-        .into_iter()
-        .filter_map(|pod| pod.metadata.name)
-        .collect::<Vec<_>>();
-    testkit::ensure!(!pods.is_empty(), "no gateway Pods match {GATEWAY_SELECTOR}");
-    let params = LogParams {
-        container: Some(GATEWAY_CONTAINER.to_string()),
-        ..LogParams::default()
-    };
-    let mut lines = Vec::new();
-    for pod in pods {
-        let logs = with_deadline(
-            &format!("read the logs of gateway Pod {pod}"),
-            Duration::from_mins(2),
-            async {
-                cluster
-                    .api::<Pod>()
-                    .logs(&pod, &params)
-                    .await
-                    .kube_context(format!("read the logs of gateway Pod {pod}"))
-            },
-        )
-        .await?;
-        lines.extend(logs.lines().map(strip_ansi));
-    }
-    Ok(lines)
 }
 
 /// Create a sandbox named `cx.name(suffix)` whose main process counts in

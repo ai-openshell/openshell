@@ -16,10 +16,9 @@
 use std::time::Duration;
 
 use kube_support::k8s_openapi::api::core::v1::{Pod, Secret};
-use kube_support::kube::api::{DynamicObject, ListParams, LogParams};
-use kube_support::shared_supervisor::gateway_logs;
-use kube_support::{Cluster, KubeResultExt as _, Steps};
-use testkit::{Context, Error, Poll, Result, Sandbox, poll_until, with_deadline};
+use kube_support::kube::api::{DynamicObject, ListParams};
+use kube_support::{Cluster, KubeResultExt as _, Steps, wait_until_serving};
+use testkit::{Context, Error, Poll, Result, Sandbox, poll_until};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -97,7 +96,7 @@ async fn ready_spare(cluster: &Cluster, excluding: Option<&str>) -> Result<Dynam
         Duration::from_secs(2),
         async || {
             let resources = warm_objects(cluster).await?;
-            let logs = gateway_logs(cluster).await?;
+            let logs = cluster.gateway_logs().await?;
             for resource in &resources {
                 let claimed = resource
                     .metadata
@@ -151,19 +150,8 @@ async fn pod_with_uid(cluster: &Cluster, namespace: &str, uid: &str) -> Result<O
 }
 
 async fn pod_logs(cluster: &Cluster, namespace: &str, pod: &Pod) -> Result<String> {
-    let name = pod.metadata.name.clone().unwrap_or_default();
-    with_deadline(
-        &format!("read the logs of {namespace}/{name}"),
-        Duration::from_mins(1),
-        async {
-            cluster
-                .api_in::<Pod>(namespace)
-                .logs(&name, &LogParams::default())
-                .await
-                .kube_context(format!("read the logs of {namespace}/{name}"))
-        },
-    )
-    .await
+    let name = pod.metadata.name.as_deref().unwrap_or_default();
+    cluster.pod_logs(namespace, name, None).await
 }
 
 fn first_container_status(
@@ -181,20 +169,7 @@ fn first_container_status(
 /// cold start.
 async fn restart_gateway(cx: &Context, cluster: &Cluster) -> Result {
     cluster.restart_gateway().await?;
-    poll_until(
-        "the gateway to recover with its persisted records",
-        Duration::from_mins(1),
-        Duration::from_secs(1),
-        async || {
-            let output = cx.cli(["sandbox", "list"]).await?;
-            Ok(if output.exit_code == 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending(output.output())
-            })
-        },
-    )
-    .await?;
+    wait_until_serving(cx).await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
     Ok(())
 }
@@ -301,7 +276,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             Duration::from_millis(200),
             async || {
                 Ok(
-                    if gateway_logs(&cluster).await?.iter().any(|line| {
+                    if cluster.gateway_logs().await?.iter().any(|line| {
                         line.contains(&session)
                             && line.contains("dedicated supervisor registration pending")
                     }) {
@@ -340,7 +315,8 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             .is_some_and(|state| state.running.is_some());
         if !running {
             let logs = pod_logs(&cluster, &workspace_namespace, &supervisor).await?;
-            let gateway = gateway_logs(&cluster)
+            let gateway = cluster
+                .gateway_logs()
                 .await?
                 .into_iter()
                 .filter(|line| {
@@ -429,7 +405,7 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
             "claim must not update the mounted Secret {name}: {version:?} became {:?}",
             secret.metadata.resource_version
         );
-        let logs = gateway_logs(&cluster).await?;
+        let logs = cluster.gateway_logs().await?;
         let pending = logs
             .iter()
             .filter(|line| {

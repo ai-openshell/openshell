@@ -11,8 +11,7 @@
 //! again; and a sandbox on another member keeps running and answering
 //! throughout, under the same owner.
 //!
-//! The pool sits behind `OPENSHELL_TEST_GATEWAY_REPLICAS` gateway replicas
-//! sharing a database. Every pool sandbox's session runs on the replica
+//! The pool sits behind two or more gateway replicas sharing a database. Every pool sandbox's session runs on the replica
 //! serving its supervisor at start and after a gateway crash, a gateway
 //! rolling restart, and a supervisor crash; exec reaches every sandbox after
 //! each step. Supervisors that restart, and those of a gateway that stops,
@@ -27,13 +26,13 @@ use std::time::Duration;
 
 use futures::{AsyncBufReadExt as _, StreamExt as _};
 use kube_support::k8s_openapi::api::core::v1::{Pod, Secret, Service};
-use kube_support::kube::api::{DeleteParams, ListParams, LogParams};
+use kube_support::kube::api::{DeleteParams, LogParams};
 use kube_support::shared_supervisor::{
-    EXEC_PROBE_TIMEOUT, GATEWAY_SELECTOR, HostEndpoint, SUPERVISOR_CONTAINER, counts_past, create,
-    gateway_log_lines, generation, is_takeover, kill_abruptly, main_process, owner_of, policy,
+    EXEC_PROBE_TIMEOUT, HostEndpoint, SUPERVISOR_CONTAINER, counts_past, create, gateway_log_lines,
+    generation, is_takeover, kill_abruptly, main_process, owner_of, policy, supervisor_deployment,
     supervisor_pods, try_call_host, wait_for_owner, wait_until_attached,
 };
-use kube_support::{Cluster, KubeResultExt as _, Steps, gateway_replicas};
+use kube_support::{Cluster, KubeResultExt as _, Steps, WorkloadKind};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions as _, Row as _};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
@@ -512,23 +511,20 @@ async fn assert_exec(step: &str, sandboxes: &[Sandbox]) -> Result {
 /// Names of the live gateway Pods.
 async fn gateway_pods(cluster: &Cluster) -> Result<Vec<String>> {
     Ok(cluster
-        .api::<Pod>()
-        .list(&ListParams::default().labels(GATEWAY_SELECTOR))
-        .await
-        .kube_context("list gateway Pods")?
-        .items
+        .gateway_pods()
+        .await?
         .into_iter()
-        .filter(|pod| pod.metadata.deletion_timestamp.is_none())
         .filter_map(|pod| pod.metadata.name)
         .collect())
 }
 
+/// The gateway runs two or more replicas, all of them up.
 async fn require_gateway_replicas(cluster: &Cluster) -> Result {
-    let replicas = gateway_replicas()?;
+    let replicas = cluster.gateway_workload().await?.replicas;
     let pods = gateway_pods(cluster).await?;
     testkit::ensure!(
-        pods.len() == replicas,
-        "the environment runs {replicas} gateway replicas: {pods:?}"
+        replicas >= 2 && usize::try_from(replicas).is_ok_and(|replicas| pods.len() == replicas),
+        "the environment runs {replicas} gateway replicas, at least two: {pods:?}"
     );
     Ok(())
 }
@@ -542,8 +538,12 @@ async fn delete_pod(cluster: &Cluster, pod: &str, params: &DeleteParams) -> Resu
     Ok(())
 }
 
-fn supervisor_deployment(cluster: &Cluster) -> String {
-    format!("{}-supervisor", cluster.release())
+async fn wait_for_supervisor_rollout(cluster: &Cluster) -> Result {
+    let deployment = supervisor_deployment(cluster).await?;
+    let name = deployment.metadata.name.unwrap_or_default();
+    cluster
+        .wait_for_rollout(WorkloadKind::Deployment, &name)
+        .await
 }
 
 /// Wait until every live supervisor streams to a live gateway and no gateway
@@ -614,15 +614,12 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
         wait_until_attached(&cluster, &replaced).await?;
         steps.done("replacement supervisors attach");
     }
-    cluster
-        .wait_for_rollout(&supervisor_deployment(&cluster))
-        .await?;
+    wait_for_supervisor_rollout(&cluster).await?;
     assert_spread(&cluster, "supervisor restarts").await?;
     steps.done("supervisors spread after their restarts");
 
     // A stopping gateway hands its supervisors to the others the same way.
-    cluster.restart_deployment(cluster.release()).await?;
-    cluster.wait_for_rollout(cluster.release()).await?;
+    cluster.restart_gateway().await?;
     steps.done("gateway rolling restart");
     assert_spread(&cluster, "gateway rolling restart").await?;
     steps.done("supervisors spread after the gateway restart");
@@ -662,15 +659,14 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
     let force = DeleteParams::default().grace_period(0);
     let crashed = vec![branches[0].supervisor_gateway.clone()];
     delete_pod(&cluster, &crashed[0], &force).await?;
-    cluster.wait_for_rollout(cluster.release()).await?;
+    cluster.wait_for_gateway_rollout().await?;
     steps.done("gateway crash and rollout");
     assert_tree(&cluster, "gateway crash", &routes, &crashed).await?;
     assert_exec("gateway crash", &sandboxes).await?;
     steps.done("sessions checked after the gateway crash");
 
     let restarted = gateway_pods(&cluster).await?;
-    cluster.restart_deployment(cluster.release()).await?;
-    cluster.wait_for_rollout(cluster.release()).await?;
+    cluster.restart_gateway().await?;
     steps.done("gateway rolling restart");
     let branches = assert_tree(&cluster, "gateway rolling restart", &routes, &restarted).await?;
     assert_exec("gateway rolling restart", &sandboxes).await?;
@@ -678,9 +674,7 @@ async fn pool_sessions_follow_their_supervisors_gateway(cx: &mut Context) -> Res
 
     let crashed = vec![branches[0].member.clone()];
     delete_pod(&cluster, &crashed[0], &force).await?;
-    cluster
-        .wait_for_rollout(&supervisor_deployment(&cluster))
-        .await?;
+    wait_for_supervisor_rollout(&cluster).await?;
     steps.done("supervisor crash and rollout");
     assert_tree(&cluster, "supervisor crash", &routes, &crashed).await?;
     assert_exec("supervisor crash", &sandboxes).await?;

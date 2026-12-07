@@ -24,16 +24,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures::future::join_all;
-use kube_support::k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
-use kube_support::k8s_openapi::api::core::v1::Pod;
-use kube_support::kube::api::ListParams;
 use kube_support::shared_supervisor::{
-    GATEWAY_SELECTOR, Generation, HostEndpoint, MainProcess, SUPERVISOR_COMPONENT, TAKEOVER,
-    counts_past, create, gateway_log_lines, generation, is_takeover, main_process, owner_of,
-    policy, supervisor_pod_items, supervisor_pods, try_call_host, wait_for_owner,
-    wait_until_attached,
+    Generation, HostEndpoint, MainProcess, TAKEOVER, counts_past, create, gateway_log_lines,
+    generation, is_takeover, main_process, owner_of, policy, supervisor_deployment,
+    supervisor_pod_items, supervisor_pods, try_call_host, wait_for_owner, wait_until_attached,
 };
-use kube_support::{CHART_ENV, Cluster, KUBECONFIG_ENV, KubeResultExt as _};
+use kube_support::{CHART_ENV, Cluster, KUBECONFIG_ENV};
 use testkit::sdk::raw::proto;
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until};
 use tokio::time::Instant;
@@ -64,99 +60,21 @@ const STAYING_OUTAGE: Duration = Duration::from_secs(30);
 const MOVING_OUTAGE: Duration = Duration::from_mins(1);
 const POOL_MEMBER_ENV: &str = "OPENSHELL_SUPERVISOR_POOL_MEMBER_ID";
 
-/// The release's shared supervisor Deployment.
-async fn supervisor_deployment(cluster: &Cluster) -> Result<Deployment> {
-    let list = cluster
-        .api::<Deployment>()
-        .list(&ListParams::default().labels(SUPERVISOR_COMPONENT))
-        .await
-        .kube_context("list shared supervisor Deployments")?;
-    let names = list
-        .items
-        .iter()
-        .map(|deployment| deployment.metadata.name.clone())
-        .collect::<Vec<_>>();
-    let [deployment] = <[Deployment; 1]>::try_from(list.items).map_err(|_| {
-        Error::msg(format!(
-            "expected one shared supervisor Deployment: {names:?}"
-        ))
-    })?;
-    Ok(deployment)
-}
-
-/// What scaling the pool must leave alone: the gateway workloads (their
+/// What scaling the pool must leave alone: the gateway workload (its
 /// generation and config checksum), the gateway Pods (UID and restarts), and
 /// the supervisor Pod template.
 #[derive(Debug, PartialEq)]
 struct Untouched {
-    gateway_workloads: Vec<(String, i64, String)>,
+    gateway_workload: (String, i64, String),
     gateway_pods: Vec<(String, String, i32)>,
     supervisor_template: serde_json::Value,
 }
 
 async fn untouched(cluster: &Cluster) -> Result<Untouched> {
-    let selector = format!("{GATEWAY_SELECTOR},app.kubernetes.io/component!=supervisor");
-    let params = ListParams::default().labels(&selector);
-    let checksum = |annotations: Option<&BTreeMap<String, String>>| {
-        annotations
-            .and_then(|annotations| annotations.get("checksum/gateway-config"))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut gateway_workloads = cluster
-        .api::<Deployment>()
-        .list(&params)
-        .await
-        .kube_context("list gateway Deployments")?
-        .items
-        .into_iter()
-        .map(|workload| {
-            (
-                format!("Deployment/{}", workload.metadata.name.unwrap_or_default()),
-                workload.metadata.generation.unwrap_or(-1),
-                checksum(
-                    workload
-                        .spec
-                        .as_ref()
-                        .and_then(|spec| spec.template.metadata.as_ref())
-                        .and_then(|metadata| metadata.annotations.as_ref()),
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-    gateway_workloads.extend(
-        cluster
-            .api::<StatefulSet>()
-            .list(&params)
-            .await
-            .kube_context("list gateway StatefulSets")?
-            .items
-            .into_iter()
-            .map(|workload| {
-                (
-                    format!("StatefulSet/{}", workload.metadata.name.unwrap_or_default()),
-                    workload.metadata.generation.unwrap_or(-1),
-                    checksum(
-                        workload
-                            .spec
-                            .as_ref()
-                            .and_then(|spec| spec.template.metadata.as_ref())
-                            .and_then(|metadata| metadata.annotations.as_ref()),
-                    ),
-                )
-            }),
-    );
-    gateway_workloads.sort();
-    testkit::ensure!(
-        !gateway_workloads.is_empty(),
-        "no gateway workload matches {selector}"
-    );
-    let mut gateway_pods = cluster
-        .api::<Pod>()
-        .list(&ListParams::default().labels(GATEWAY_SELECTOR))
-        .await
-        .kube_context("list gateway Pods")?
-        .items
+    let workload = cluster.gateway_workload().await?;
+    let gateway_pods = cluster
+        .gateway_pods()
+        .await?
         .into_iter()
         .map(|pod| {
             (
@@ -171,10 +89,10 @@ async fn untouched(cluster: &Cluster) -> Result<Untouched> {
             )
         })
         .collect::<Vec<_>>();
-    gateway_pods.sort();
     testkit::ensure!(
         !gateway_pods.is_empty(),
-        "no gateway Pods match {GATEWAY_SELECTOR}"
+        "no gateway Pods match {}",
+        cluster.gateway_selector()
     );
     let template = supervisor_deployment(cluster)
         .await?
@@ -182,7 +100,15 @@ async fn untouched(cluster: &Cluster) -> Result<Untouched> {
         .map(|spec| spec.template)
         .unwrap_or_default();
     Ok(Untouched {
-        gateway_workloads,
+        gateway_workload: (
+            format!("{:?}/{}", workload.kind, workload.name),
+            workload.generation,
+            workload
+                .template_annotations
+                .get("checksum/gateway-config")
+                .cloned()
+                .unwrap_or_default(),
+        ),
         gateway_pods,
         supervisor_template: serde_json::to_value(template)
             .map_err(|error| Error::msg(format!("serialize the supervisor template: {error}")))?,

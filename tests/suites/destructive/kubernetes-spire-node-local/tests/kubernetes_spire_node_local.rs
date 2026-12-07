@@ -15,17 +15,15 @@
 //! it runs only against a disposable gateway.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
-use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::{Pod, Service};
 use kube_support::k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube_support::kube::Api;
-use kube_support::kube::api::{DeleteParams, ListParams, Patch, PatchParams};
-use kube_support::shared_supervisor::{GATEWAY_SELECTOR, supervisor_pods, wait_until_attached};
+use kube_support::kube::api::{DeleteParams, Patch, PatchParams};
+use kube_support::shared_supervisor::{supervisor_pods, wait_until_attached};
 use kube_support::spire::{Setup, Spire, node_of};
-use kube_support::{Cluster, KubeResultExt as _};
-use testkit::{Context, Error, Poll, Result, poll_until};
+use kube_support::{Cluster, KubeResultExt as _, WorkloadKind, wait_until_serving};
+use testkit::{Context, Error, Result, ResultExt as _};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -39,19 +37,14 @@ const FIELD_MANAGER: &str = "openshell-e2e";
 /// The one running gateway Pod.
 async fn gateway_pod(cluster: &Cluster) -> Result<Pod> {
     let pods: Vec<Pod> = cluster
-        .api::<Pod>()
-        .list(&ListParams::default().labels(GATEWAY_SELECTOR))
-        .await
-        .kube_context("list gateway Pods")?
-        .items
+        .gateway_pods()
+        .await?
         .into_iter()
         .filter(|pod| {
-            pod.metadata.deletion_timestamp.is_none()
-                && pod
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.phase.as_deref())
-                    == Some("Running")
+            pod.status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                == Some("Running")
         })
         .collect();
     let [pod] = <[Pod; 1]>::try_from(pods).map_err(|pods| {
@@ -98,27 +91,9 @@ async fn restrict_broker_to_node(cluster: &Cluster, ip: &str) -> Result {
     Ok(())
 }
 
-/// Wait until the CLI reaches the relocated gateway and every supervisor is
-/// attached to it again.
-async fn wait_for_gateway(cx: &Context, cluster: &Cluster) -> Result {
-    poll_until(
-        "the CLI to reach the relocated gateway",
-        Duration::from_mins(2),
-        Duration::from_secs(1),
-        async || {
-            Ok(match cx.cli(["sandbox", "list"]).await {
-                Ok(output) if output.exit_code == 0 => Poll::Ready(()),
-                Ok(output) => Poll::Pending(output.stderr),
-                Err(error) => Poll::Pending(error.to_string()),
-            })
-        },
-    )
-    .await?;
-    wait_until_attached(cluster, &supervisor_pods(cluster).await?).await
-}
-
-/// Pin the gateway Deployment to `node` and wait until it runs there.
-async fn relocate_gateway(cx: &Context, cluster: &Cluster, deployment: &str, node: &str) -> Result {
+/// Pin the gateway to `node`, wait until it runs there, the CLI reaches it,
+/// and every supervisor is attached to it again.
+async fn relocate_gateway(cx: &Context, cluster: &Cluster, node: &str) -> Result {
     if node_of(&gateway_pod(cluster).await?) == node {
         return Ok(());
     }
@@ -126,16 +101,15 @@ async fn relocate_gateway(cx: &Context, cluster: &Cluster, deployment: &str, nod
         "nodeSelector": {"kubernetes.io/hostname": node},
     }}}});
     cluster
-        .api::<Deployment>()
-        .patch(deployment, &PatchParams::default(), &Patch::Merge(patch))
+        .patch_gateway(patch)
         .await
-        .kube_context(format!("pin Deployment {deployment} to {node}"))?;
-    cluster.wait_for_rollout(deployment).await?;
-    wait_for_gateway(cx, cluster).await
+        .context(format!("pin the gateway to {node}"))?;
+    wait_until_serving(cx).await?;
+    wait_until_attached(cluster, &supervisor_pods(cluster).await?).await
 }
 
 /// Put the gateway back on any node and lift the Broker restriction.
-async fn restore(cluster: &Cluster, deployment: &str) -> Result {
+async fn restore(cluster: &Cluster) -> Result {
     match cluster
         .api::<NetworkPolicy>()
         .delete(POLICY, &DeleteParams::default())
@@ -153,11 +127,9 @@ async fn restore(cluster: &Cluster, deployment: &str) -> Result {
         "nodeSelector": {"kubernetes.io/hostname": null},
     }}}});
     cluster
-        .api::<Deployment>()
-        .patch(deployment, &PatchParams::default(), &Patch::Merge(patch))
+        .patch_gateway(patch)
         .await
-        .kube_context(format!("unpin Deployment {deployment}"))?;
-    cluster.wait_for_rollout(deployment).await
+        .context("unpin the gateway")
 }
 
 /// With no Broker Service, a registered sandbox acquires its identity
@@ -183,25 +155,21 @@ async fn node_local_broker_follows_the_gateway_across_nodes(cx: &mut Context) ->
         "node-local relocation needs {} Broker nodes, found {nodes:?}",
         spire.min_agents().max(2)
     );
-    let deployment = cluster.release().to_string();
-    cluster
-        .api::<Deployment>()
-        .get(&deployment)
-        .await
-        .kube_context(format!(
-            "node-local relocation requires an external-database gateway Deployment {deployment}"
-        ))?;
+    let workload = cluster.gateway_workload().await?;
+    testkit::ensure!(
+        workload.kind == WorkloadKind::Deployment,
+        "node-local relocation requires an external-database gateway Deployment, not {workload:?}"
+    );
 
     let setup = Setup::start(cx).await?;
     let sandbox = setup.registered_sandbox(cx, "spn").await?;
-    let (cleanup, owned) = (cluster.clone(), deployment.clone());
-    cx.on_cleanup(
-        format!("restore gateway Deployment {deployment}"),
-        async move || restore(&cleanup, &owned).await,
-    );
+    let cleanup = cluster.clone();
+    cx.on_cleanup("restore the gateway's placement", async move || {
+        restore(&cleanup).await
+    });
 
     for node in &nodes {
-        relocate_gateway(cx, &cluster, &deployment, node).await?;
+        relocate_gateway(cx, &cluster, node).await?;
         let gateway = gateway_pod(&cluster).await?;
         testkit::ensure!(
             node_of(&gateway) == node,

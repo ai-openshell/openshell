@@ -25,13 +25,13 @@ use kube_support::k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube_support::kube::api::{ListParams, Patch, PatchParams};
 use kube_support::shared_supervisor::{
     counts_past, gateway_log_lines, generation, is_takeover, kill_abruptly, main_process, owner_of,
-    strip_ansi, wait_for_owner,
+    wait_for_owner,
 };
 use kube_support::spire::{
     BrokerProbe, Setup, Spire, assert_no_spiffe_access, assert_sandbox_holds_no_spiffe_material,
     call_until, claims, node_of,
 };
-use kube_support::{Cluster, KubeResultExt as _};
+use kube_support::{Cluster, KubeResultExt as _, strip_ansi};
 use testkit::{Context, Error, Poll, Result, poll_until};
 
 fn main() -> std::process::ExitCode {

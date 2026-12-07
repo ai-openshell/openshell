@@ -4,8 +4,8 @@
 //! gateway while the replicas scale up and down, restart one at a time, and
 //! roll during a file transfer.
 //!
-//! The environment runs `OPENSHELL_TEST_GATEWAY_REPLICAS` gateway replicas
-//! sharing a database. The tests change the gateway's replica count and
+//! The environment runs two or more gateway replicas sharing a database. The
+//! tests change the gateway's replica count and
 //! delete its Pods, so they run only against a disposable gateway, one at a
 //! time; the first scales the gateway back when it finishes, even on failure.
 
@@ -13,11 +13,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use kube_support::KubeResultExt as _;
-use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::Pod;
-use kube_support::kube::api::{DeleteParams, ListParams, Patch, PatchParams};
-use kube_support::{Cluster, Steps, gateway_replicas};
+use kube_support::kube::api::DeleteParams;
+use kube_support::{Cluster, GATEWAY_CONTAINER, KubeResultExt as _, Steps};
 use sha2::{Digest, Sha256};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, Sandbox, poll_until, with_deadline};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,10 +24,8 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-const GATEWAY_CONTAINER: &str = "openshell-gateway";
 const HA_SYNC_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 const HA_SYNC_TIMEOUT: Duration = Duration::from_mins(10);
-const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(3);
 const PODS_TIMEOUT: Duration = Duration::from_mins(4);
 const POD_DELETE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -40,8 +36,8 @@ const POD_DELETE_TIMEOUT: Duration = Duration::from_secs(90);
 #[testkit::test]
 async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
-    let replicas = gateway_replicas()?;
     let cluster = Cluster::from_env().await?;
+    let replicas = gateway_replicas(&cluster).await?;
     let mut steps = Steps::start();
 
     let mut pods = wait_for_gateway_pods(&cluster, replicas)
@@ -56,10 +52,10 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
     let restore = cluster.clone();
     cx.on_cleanup(
         format!("scale the gateway back to {replicas} replicas"),
-        async move || scale_gateway(&restore, replicas).await,
+        async move || restore.scale_gateway(replicas).await,
     );
 
-    scale_gateway(&cluster, replicas + 1).await?;
+    cluster.scale_gateway(replicas + 1).await?;
     pods = wait_for_gateway_pods(&cluster, replicas + 1).await?;
     steps.done("gateway scaled up");
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-up").await?;
@@ -70,7 +66,7 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
         .await?;
     steps.done("checked after scaling up");
 
-    scale_gateway(&cluster, replicas).await?;
+    cluster.scale_gateway(replicas).await?;
     pods = wait_for_gateway_pods(&cluster, replicas).await?;
     steps.done("gateway scaled down");
     assert_exec_through_all_pods(cx, &pods, sandbox.name(), "scale-down").await?;
@@ -115,12 +111,9 @@ async fn sandbox_exec_rebalances_across_gateway_scale_and_rollout(cx: &mut Conte
 #[testkit::test]
 async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
-    let replicas = gateway_replicas()?;
     let cluster = Cluster::from_env().await?;
+    let replicas = gateway_replicas(&cluster).await?;
 
-    scale_gateway(&cluster, replicas)
-        .await
-        .context(format!("run the gateway with {replicas} replicas"))?;
     wait_for_gateway_pods(&cluster, replicas).await?;
 
     let sandbox = cx
@@ -200,51 +193,15 @@ async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Resul
     Ok(())
 }
 
-/// The gateway's Pods select on the chart's selector labels.
-fn gateway_selector(cluster: &Cluster) -> String {
-    format!(
-        "app.kubernetes.io/name=openshell,app.kubernetes.io/instance={}",
-        cluster.release()
-    )
-}
-
-/// Scale the gateway Deployment to `replicas` and wait for the rollout.
-async fn scale_gateway(cluster: &Cluster, replicas: usize) -> Result {
-    let api = cluster.api::<Deployment>();
-    let name = cluster.release();
-    api.patch(
-        name,
-        &PatchParams::default(),
-        &Patch::Merge(serde_json::json!({ "spec": { "replicas": replicas } })),
-    )
-    .await
-    .kube_context(format!("scale gateway Deployment {name} to {replicas}"))?;
-    let want = i32::try_from(replicas).map_err(|error| Error::msg(error.to_string()))?;
-    // A plain loop, not poll_until: this also runs as a cleanup hook, whose
-    // future must be Send.
-    let started = tokio::time::Instant::now();
-    loop {
-        let deployment = api
-            .get(name)
-            .await
-            .kube_context(format!("get gateway Deployment {name}"))?;
-        let status = deployment.status.unwrap_or_default();
-        let observed = status.observed_generation >= deployment.metadata.generation;
-        let counts = [
-            status.replicas,
-            status.updated_replicas,
-            status.ready_replicas,
-            status.available_replicas,
-        ];
-        if observed && counts.iter().all(|count| *count == Some(want)) {
-            return Ok(());
-        }
-        testkit::ensure!(
-            started.elapsed() < ROLLOUT_TIMEOUT,
-            "gateway Deployment {name} did not roll out {replicas} replicas within {ROLLOUT_TIMEOUT:?}: observed={observed} replicas/updated/ready/available={counts:?}"
-        );
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+/// The gateway's replica count. A high-availability gateway runs two or
+/// more.
+async fn gateway_replicas(cluster: &Cluster) -> Result<i32> {
+    let replicas = cluster.gateway_workload().await?.replicas;
+    testkit::ensure!(
+        replicas >= 2,
+        "the gateway runs {replicas} replicas; a high-availability gateway runs at least two"
+    );
+    Ok(replicas)
 }
 
 #[derive(Clone, Debug)]
@@ -255,15 +212,10 @@ struct GatewayPod {
 }
 
 async fn gateway_pods(cluster: &Cluster) -> Result<Vec<GatewayPod>> {
-    let list = cluster
-        .api::<Pod>()
-        .list(&ListParams::default().labels(&gateway_selector(cluster)))
-        .await
-        .kube_context("list gateway Pods")?;
-    let mut pods = list
-        .items
+    Ok(cluster
+        .gateway_pods()
+        .await?
         .into_iter()
-        .filter(|pod| pod.metadata.deletion_timestamp.is_none())
         .filter_map(|pod| {
             let name = pod.metadata.name.clone()?;
             let status = pod.status.as_ref();
@@ -294,13 +246,11 @@ async fn gateway_pods(cluster: &Cluster) -> Result<Vec<GatewayPod>> {
                 address: ip.zip(port).map(SocketAddr::from),
             })
         })
-        .collect::<Vec<_>>();
-    pods.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(pods)
+        .collect())
 }
 
 /// Wait until exactly `expected` gateway Pods are Ready.
-async fn wait_for_gateway_pods(cluster: &Cluster, expected: usize) -> Result<Vec<GatewayPod>> {
+async fn wait_for_gateway_pods(cluster: &Cluster, expected: i32) -> Result<Vec<GatewayPod>> {
     poll_until(
         &format!("{expected} ready gateway Pods"),
         PODS_TIMEOUT,
@@ -308,7 +258,9 @@ async fn wait_for_gateway_pods(cluster: &Cluster, expected: usize) -> Result<Vec
         async || {
             let pods = gateway_pods(cluster).await?;
             Ok(
-                if pods.len() == expected && pods.iter().all(|pod| pod.ready) {
+                if pods.len() == usize::try_from(expected).unwrap_or(0)
+                    && pods.iter().all(|pod| pod.ready)
+                {
                     Poll::Ready(pods)
                 } else {
                     Poll::Pending(format!(
@@ -350,7 +302,7 @@ async fn delete_gateway_pod(cluster: &Cluster, name: &str) -> Result {
     .await
 }
 
-async fn roll_gateway_pods(cluster: &Cluster, pods: Vec<GatewayPod>, expected: usize) -> Result {
+async fn roll_gateway_pods(cluster: &Cluster, pods: Vec<GatewayPod>, expected: i32) -> Result {
     for pod in pods {
         delete_gateway_pod(cluster, &pod.name).await?;
         wait_for_gateway_pods(cluster, expected).await?;
@@ -490,7 +442,7 @@ async fn assert_exec_through_all_pods(
 async fn run_cli_during_gateway_pod_roll(
     cx: &Context,
     cluster: &Cluster,
-    replicas: usize,
+    replicas: i32,
     args: &[&str],
     operation: &str,
 ) -> Result {

@@ -276,7 +276,6 @@ let
         fixtures = [ "postgres" ];
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
-        testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
       })
       # A two-member shared supervisor pool behind the HA gateway. The shared
       # supervisor requires gateway TLS.
@@ -288,7 +287,6 @@ let
           (chartValues "values-supervisor-ha.yaml")
         ];
         tls = true;
-        testEnv.OPENSHELL_TEST_GATEWAY_REPLICAS = "3";
       })
       # A one-member shared supervisor pool that tests scale with Helm.
       (k3sInstaller {
