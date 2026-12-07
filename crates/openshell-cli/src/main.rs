@@ -2293,6 +2293,7 @@ enum PolicyCommands {
         /// Add or merge an endpoint: host:port[:access[:protocol[:enforcement[:options]]]].
         /// Options include allowed-ip=..., allow-encoded-slash, credential
         /// rewrite flags, and allow-uninspected-credentials.
+        /// IPv6 hosts may be bracketed, such as `[2001:db8::10]:443`.
         #[arg(long = "add-endpoint")]
         add_endpoints: Vec<String>,
 

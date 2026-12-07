@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv6Addr;
 
 use miette::{Result, miette};
 use openshell_core::proto::policy_merge_operation;
@@ -349,24 +350,25 @@ struct ParsedL7RuleSpec {
 }
 
 fn parse_l7_rule_spec(flag: &str, spec: &str) -> Result<ParsedL7RuleSpec> {
-    // Only the first three colons delimit fields; request paths may contain
-    // literal colons and must survive both preview and RPC unchanged.
-    let segments = spec.splitn(4, ':').collect::<Vec<_>>();
-    if segments.len() != 4 {
+    // Only the first three colons after the host delimit fields; request paths
+    // may contain literal colons and must survive both preview and RPC unchanged.
+    let (host, rest) = split_host(flag, "host:port[,port...]:METHOD:path_glob", spec)?;
+    let segments = rest.splitn(3, ':').collect::<Vec<_>>();
+    if segments.len() != 3 {
         return Err(miette!(
             "{flag} expects host:port[,port...]:METHOD:path_glob, got '{spec}'"
         ));
     }
 
-    let host = parse_host(flag, spec, segments[0])?.to_ascii_lowercase();
-    let mut ports = segments[1]
+    let host = host.to_ascii_lowercase();
+    let mut ports = segments[0]
         .split(',')
         .map(|port| parse_port(flag, spec, port))
         .collect::<Result<Vec<_>>>()?;
     // Equivalent port declarations must group into the same endpoint update.
     ports.sort_unstable();
     ports.dedup();
-    let method = segments[2].trim();
+    let method = segments[1].trim();
     if method.is_empty() {
         return Err(miette!("{flag} has an empty METHOD segment in '{spec}'"));
     }
@@ -376,7 +378,7 @@ fn parse_l7_rule_spec(flag: &str, spec: &str) -> Result<ParsedL7RuleSpec> {
         ));
     }
 
-    let path = segments[3].trim();
+    let path = segments[2].trim();
     if path.is_empty() {
         return Err(miette!("{flag} has an empty path segment in '{spec}'"));
     }
@@ -395,39 +397,35 @@ fn parse_l7_rule_spec(flag: &str, spec: &str) -> Result<ParsedL7RuleSpec> {
 }
 
 fn parse_remove_endpoint_spec(spec: &str) -> Result<(String, u32)> {
-    let parts = spec.split(':').collect::<Vec<_>>();
-    if parts.len() != 2 {
+    let (host, port) = split_host("--remove-endpoint", "host:port", spec)?;
+    if port.contains(':') {
         return Err(miette!("--remove-endpoint expects host:port, got '{spec}'"));
     }
 
-    Ok((
-        parse_host("--remove-endpoint", spec, parts[0])?,
-        parse_port("--remove-endpoint", spec, parts[1])?,
-    ))
+    Ok((host, parse_port("--remove-endpoint", spec, port)?))
 }
 
 fn parse_add_endpoint_spec(spec: &str) -> Result<NetworkEndpoint> {
-    let parts = spec.split(':').collect::<Vec<_>>();
-    if !(2..=6).contains(&parts.len()) {
-        return Err(miette!(
-            "--add-endpoint expects host:port[:access[:protocol[:enforcement[:options]]]], got '{spec}'"
-        ));
-    }
+    let (host, rest) = split_host(
+        "--add-endpoint",
+        "host:port[:access[:protocol[:enforcement[:options]]]]",
+        spec,
+    )?;
+    // The options segment is last and may hold colons, such as an IPv6 `allowed-ip`.
+    let parts = rest.splitn(5, ':').collect::<Vec<_>>();
+    let port = parse_port("--add-endpoint", spec, parts[0])?;
 
-    let host = parse_host("--add-endpoint", spec, parts[0])?;
-    let port = parse_port("--add-endpoint", spec, parts[1])?;
+    let access = parts.get(1).copied().unwrap_or("").trim();
+    let protocol = parts.get(2).copied().unwrap_or("").trim();
+    let enforcement = parts.get(3).copied().unwrap_or("").trim();
+    let options = parts.get(4).copied().unwrap_or("").trim();
 
-    let access = parts.get(2).copied().unwrap_or("").trim();
-    let protocol = parts.get(3).copied().unwrap_or("").trim();
-    let enforcement = parts.get(4).copied().unwrap_or("").trim();
-    let options = parts.get(5).copied().unwrap_or("").trim();
-
-    if parts.len() == 3 && access.is_empty() {
+    if parts.len() == 2 && access.is_empty() {
         return Err(miette!(
             "--add-endpoint has an empty access segment in '{spec}'; omit it entirely if you do not need access or protocol fields"
         ));
     }
-    if parts.len() == 6 && options.is_empty() {
+    if parts.len() == 5 && options.is_empty() {
         return Err(miette!(
             "--add-endpoint has an empty options segment in '{spec}'; omit it entirely if you do not need endpoint options"
         ));
@@ -541,6 +539,36 @@ fn parse_allowed_ip_value(spec: &str, value: &str) -> Result<String> {
     Ok(allowed_ip.to_string())
 }
 
+/// Split `host:rest` from the front of an endpoint spec. IPv6 hosts are
+/// accepted bracketed (`[2001:db8::10]:443`) or bare (`2001:db8::10:443`); the
+/// returned host never carries brackets.
+fn split_host<'a>(flag: &str, usage: &str, spec: &'a str) -> Result<(String, &'a str)> {
+    let missing_port = || miette!("{flag} expects {usage}, got '{spec}'");
+    if let Some(bracketed) = spec.strip_prefix('[') {
+        let (host, rest) = bracketed.split_once(']').ok_or_else(missing_port)?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(miette!(
+                "{flag} host in brackets must be an IPv6 address, got '{host}' in '{spec}'"
+            ));
+        }
+        let rest = rest.strip_prefix(':').ok_or_else(missing_port)?;
+        return Ok((host.to_string(), rest));
+    }
+    // A port list follows the host, and no later segment is purely numeric, so
+    // the last colon that ends a valid IPv6 address before a port list is it.
+    let bare_ipv6 = spec.rmatch_indices(':').find_map(|(index, _)| {
+        let rest = &spec[index + 1..];
+        let port_list = rest.split(':').next().unwrap_or_default();
+        let is_ports =
+            !port_list.is_empty() && port_list.chars().all(|c| c.is_ascii_digit() || c == ',');
+        (is_ports && spec[..index].parse::<Ipv6Addr>().is_ok()).then_some((&spec[..index], rest))
+    });
+    let (host, rest) = bare_ipv6
+        .or_else(|| spec.split_once(':'))
+        .ok_or_else(missing_port)?;
+    Ok((parse_host(flag, spec, host)?, rest))
+}
+
 fn parse_host(flag: &str, spec: &str, host: &str) -> Result<String> {
     let host = host.trim();
     if host.is_empty() {
@@ -588,7 +616,8 @@ fn dedup_strings(values: &[String]) -> Vec<String> {
 mod tests {
     use super::{
         PolicyUpdatePlan, build_policy_update_plan as build_policy_update_plan_with_options,
-        parse_allowed_ip_value,
+        parse_add_endpoint_spec, parse_allowed_ip_value, parse_l7_rule_spec,
+        parse_remove_endpoint_spec,
     };
     use openshell_core::proto::policy_merge_operation::Operation;
     use openshell_policy::{L7BinaryScope, PolicyMergeOp};
@@ -928,6 +957,61 @@ mod tests {
             panic!("expected add-rule preview");
         };
         assert_eq!(rule.endpoints[0].allowed_ips, vec!["192.168.0.0/16"]);
+    }
+
+    #[test]
+    fn parse_add_endpoint_accepts_ipv6_allowed_ip() {
+        for ip in ["2001:db8::/32", "fd00::1"] {
+            let endpoint = parse_add_endpoint_spec(&format!(
+                "api.example.com:443:read-write:rest:enforce:allowed-ip={ip}"
+            ))
+            .expect("IPv6 allowed-ip should parse");
+            assert_eq!(endpoint.allowed_ips, vec![ip]);
+        }
+    }
+
+    #[test]
+    fn parse_endpoint_specs_accept_ipv6_hosts() {
+        for host in ["[2001:db8::10]", "2001:db8::10"] {
+            let endpoint = parse_add_endpoint_spec(&format!(
+                "{host}:443:read-only:rest:enforce:allowed-ip=fd00::1"
+            ))
+            .expect("IPv6 host should parse");
+            assert_eq!(endpoint.host, "2001:db8::10");
+            assert_eq!(endpoint.port, 443);
+            assert_eq!(endpoint.protocol, "rest");
+            assert_eq!(endpoint.allowed_ips, vec!["fd00::1"]);
+
+            let (remove_host, port) = parse_remove_endpoint_spec(&format!("{host}:443"))
+                .expect("IPv6 remove host should parse");
+            assert_eq!((remove_host.as_str(), port), ("2001:db8::10", 443));
+
+            let rule = parse_l7_rule_spec("--add-allow", &format!("{host}:443,8443:get:/v1/a:b"))
+                .expect("IPv6 L7 host should parse");
+            assert_eq!(rule.host, "2001:db8::10");
+            assert_eq!(rule.ports, vec![443, 8443]);
+            assert_eq!(
+                (rule.method.as_str(), rule.path.as_str()),
+                ("GET", "/v1/a:b")
+            );
+        }
+        assert_eq!(
+            parse_remove_endpoint_spec("::1:80").expect("loopback should parse"),
+            ("::1".to_string(), 80)
+        );
+    }
+
+    #[test]
+    fn parse_endpoint_specs_reject_bad_ipv6_hosts() {
+        for spec in [
+            "[example.com]:443",
+            "[2001:db8::10:443",
+            "[2001:db8::10]443",
+        ] {
+            assert!(parse_remove_endpoint_spec(spec).is_err(), "{spec}");
+        }
+        assert!(parse_remove_endpoint_spec("2001:db8::10").is_err());
+        assert!(parse_remove_endpoint_spec("example.com:443:80").is_err());
     }
 
     #[test]
