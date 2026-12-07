@@ -205,7 +205,12 @@ AGENT_DIR="$(cd "$AGENT_DIR" && pwd)"
 MANIFEST_FILE="$AGENT_DIR/agent.yaml"
 [[ -f "$MANIFEST_FILE" ]] || fail "missing agent manifest: $MANIFEST_FILE"
 
-require_cmd ruby
+require_cmd yq
+require_cmd uv
+
+launcher_data() {
+    uv run --no-project python "$SCRIPT_DIR/launcher.py" "$@"
+}
 require_cmd "$OPENSHELL_BIN"
 
 CONFIG_FILE="$(mktemp "${TMPDIR:-/tmp}/openshell-agent-config.XXXXXX")"
@@ -214,153 +219,8 @@ cleanup_config() {
 }
 trap cleanup_config EXIT
 
-ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
-    ${AGENT_OPTIONS[@]+"${AGENT_OPTIONS[@]}"} >"$CONFIG_FILE" <<'RUBY'
-manifest = YAML.load_file(ARGV[0]) || {}
-harness = ARGV[1].to_s.empty? ? manifest.dig("harness", "default").to_s : ARGV[1].to_s
-supported = manifest.dig("harness", "supported") || {}
-abort "unsupported harness: #{harness} (supported: #{supported.keys.join(', ')})" unless supported.key?(harness)
-
-def sh(value)
-  Shellwords.escape(value.to_s)
-end
-
-def emit(name, value)
-  puts "#{name}=#{sh(value)}"
-end
-
-def emit_array(name, values)
-  puts "#{name}=(#{values.map { |value| sh(value) }.join(' ')})"
-end
-
-harness_config = supported[harness] || {}
-emit "AGENT_ID", manifest.fetch("id")
-emit "AGENT_PAYLOAD_VERSION", manifest.fetch("payload_version", 1)
-emit "AGENT_DISPLAY_NAME", manifest.fetch("display_name", manifest.fetch("id"))
-emit "HARNESS", harness
-emit "HARNESS_MODEL", harness_config.fetch("model", "")
-emit "HARNESS_REASONING", harness_config.fetch("reasoning", "")
-emit "SANDBOX_NAME_PREFIX", manifest.dig("sandbox", "name_prefix") || manifest.fetch("id")
-emit "SANDBOX_FROM_DEFAULT", manifest.dig("sandbox", "from") || "agent://."
-emit "GATEWAY_DEFAULT", manifest.dig("sandbox", "gateway") || "docker-dev"
-emit "PROMPT_TEMPLATE", manifest.fetch("prompt_template")
-emit_array "PROFILE_PATHS", manifest.fetch("profile_paths", [])
-
-runtime = manifest.fetch("runtime", {})
-emit "RUNTIME_MODE", runtime.fetch("mode", "once")
-
-# Runtime options are launch inputs: the manifest declares each option's
-# allowed values and default, and the sandbox receives the chosen value as
-# OPENSHELL_AGENT_OPTION_<NAME> for the {{OPTION_<NAME>}} prompt variable.
-declared_options = runtime.fetch("options", {})
-abort "runtime.options must be a mapping" unless declared_options.is_a?(Hash)
-chosen_options = {}
-ARGV.drop(2).each do |pair|
-  name, value = pair.split("=", 2)
-  abort "invalid --option '#{pair}': expected NAME=VALUE" if value.nil? || name.to_s.empty?
-  unless declared_options.key?(name)
-    abort "unknown option '#{name}' (declared: #{declared_options.keys.join(', ')})"
-  end
-  chosen_options[name] = value
-end
-def validate_option(name, spec, value)
-  values = Array(spec.fetch("values", [])).map(&:to_s)
-  minimum = spec["min_integer"]
-  return if values.include?(value)
-  return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
-
-  supported = values.dup
-  supported << "integer >= #{minimum}" if minimum
-  abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
-end
-resolved_options = declared_options.to_h do |name, spec|
-  abort "invalid option name '#{name}': expected [a-z][a-z0-9_]*" unless name.to_s.match?(/\A[a-z][a-z0-9_]*\z/)
-  value = chosen_options.fetch(name, spec.fetch("default").to_s)
-  if spec.key?("min_integer") && !spec["min_integer"].is_a?(Integer)
-    abort "min_integer for option '#{name}' must be an integer"
-  end
-  validate_option(name, spec, value)
-  [name, value]
-end
-emit_array "OPTION_ENV_ARGS", resolved_options.map { |name, value| "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}" }
-emit "RUNTIME_POLL_INTERVAL_SECONDS", runtime.fetch("poll_interval_seconds", 900)
-emit "RUNTIME_MAX_TRANSIENT_FAILURES", runtime.fetch("max_transient_failures", 5)
-
-settings = manifest.fetch("settings", [])
-emit "SETTING_COUNT", settings.length
-settings.each_with_index do |setting, index|
-  emit "SETTING_#{index}_KEY", setting.fetch("key")
-  emit "SETTING_#{index}_VALUE", setting.fetch("value")
-end
-
-# A provider with "option: {NAME: VALUE}" is used only when every named
-# runtime option has that value.
-providers = manifest.fetch("providers", []).select do |provider|
-  when_options = provider.fetch("option", {})
-  when_options.each do |name, value|
-    abort "provider #{provider.fetch('id')} uses undeclared option '#{name}'" unless declared_options.key?(name)
-    validate_option(name, declared_options[name], value.to_s)
-  end
-  (provider["harness"].nil? || provider["harness"] == harness) &&
-    when_options.all? { |name, value| resolved_options[name] == value.to_s }
-end
-emit "PROVIDER_COUNT", providers.length
-providers.each_with_index do |provider, index|
-  emit "PROVIDER_#{index}_ID", provider.fetch("id")
-  emit "PROVIDER_#{index}_NAME", provider.fetch("name")
-  emit "PROVIDER_#{index}_PROFILE", provider.fetch("profile")
-  emit "PROVIDER_#{index}_CREDENTIAL_MODE", provider.fetch("credential_mode", "explicit")
-  credentials = provider.fetch("credentials", [])
-  emit "PROVIDER_#{index}_CREDENTIAL_COUNT", credentials.length
-  credentials.each_with_index do |credential, credential_index|
-    source = credential.fetch("source", {})
-    prefix = "PROVIDER_#{index}_CREDENTIAL_#{credential_index}"
-    emit "#{prefix}_ENV", credential.fetch("env")
-    emit "#{prefix}_EXPORT", credential.fetch("export", true)
-    emit "#{prefix}_KIND", source.fetch("kind", "value")
-    emit "#{prefix}_COMMAND", source.fetch("command", "")
-    emit "#{prefix}_PATH", source.fetch("path", "")
-    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
-    emit "#{prefix}_QUERY", source.fetch("query", "")
-    emit "#{prefix}_VALUE", source.fetch("value", "")
-  end
-
-  refresh = provider["refresh"] || {}
-  emit "PROVIDER_#{index}_REFRESH_ENABLED", refresh.empty? ? "false" : "true"
-  emit "PROVIDER_#{index}_REFRESH_CREDENTIAL_KEY", refresh.fetch("credential_key", "")
-  emit "PROVIDER_#{index}_REFRESH_STRATEGY", refresh.fetch("strategy", "")
-  materials = refresh.fetch("materials", [])
-  emit "PROVIDER_#{index}_REFRESH_MATERIAL_COUNT", materials.length
-  materials.each_with_index do |material, material_index|
-    source = material.fetch("source", {})
-    prefix = "PROVIDER_#{index}_REFRESH_MATERIAL_#{material_index}"
-    emit "#{prefix}_NAME", material.fetch("name")
-    emit "#{prefix}_SECRET", material.fetch("secret", false)
-    emit "#{prefix}_KIND", source.fetch("kind", material.key?("value") ? "value" : "")
-    emit "#{prefix}_COMMAND", source.fetch("command", "")
-    emit "#{prefix}_PATH", source.fetch("path", "")
-    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
-    emit "#{prefix}_QUERY", source.fetch("query", "")
-    emit "#{prefix}_VALUE", material.fetch("value", source.fetch("value", ""))
-  end
-end
-
-uploads = []
-manifest.fetch("skills", []).each do |skill|
-  uploads << [skill.fetch("source"), skill.fetch("destination")]
-end
-manifest.fetch("subagents", []).each do |subagent|
-  uploads << [subagent.fetch("source"), subagent.fetch("destination")]
-end
-manifest.fetch("resources", []).each do |resource|
-  uploads << [resource.fetch("source"), resource.fetch("destination")]
-end
-emit "UPLOAD_COUNT", uploads.length
-uploads.each_with_index do |(source, destination), index|
-  emit "UPLOAD_#{index}_SOURCE", source
-  emit "UPLOAD_#{index}_DESTINATION", destination
-end
-RUBY
+launcher_data config "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
+    ${AGENT_OPTIONS[@]+"${AGENT_OPTIONS[@]}"} >"$CONFIG_FILE"
 
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
@@ -432,12 +292,7 @@ import_provider_profile() {
 
         update_dir="$(mktemp -d "${TMPDIR:-/tmp}/openshell-provider-profile-XXXXXX")"
         update_file="$update_dir/profile.yaml"
-        ruby -ryaml - "$profile_file" "$resource_version" "$update_file" <<'RUBY'
-profile_file, resource_version, update_file = ARGV
-profile = YAML.load_file(profile_file) || {}
-profile["resource_version"] = Integer(resource_version, 10)
-File.write(update_file, YAML.dump(profile))
-RUBY
+        launcher_data profile-update "$profile_file" "$resource_version" "$update_file"
         if openshell_cmd profile update "$profile_id" \
             --file "$update_file" >/dev/null; then
             rm -f "$update_file"
@@ -457,49 +312,7 @@ RUBY
 
 resolve_profile_file() {
     local profile_id="$1"
-    ruby -ryaml - "$MANIFEST_FILE" "$ROOT_DIR" "$AGENT_DIR" "$profile_id" <<'RUBY'
-manifest_path, root_dir, agent_dir, profile_id = ARGV
-manifest = YAML.load_file(manifest_path) || {}
-
-def resolve(path, root_dir, agent_dir)
-  case path.to_s
-  when /^repo:\/\// then File.expand_path(path.delete_prefix("repo://"), root_dir)
-  when /^agent:\/\// then File.expand_path(path.delete_prefix("agent://"), agent_dir)
-  when /^\// then path
-  else File.expand_path(path, agent_dir)
-  end
-end
-
-selected = nil
-manifest.fetch("profile_paths", []).each do |raw_path|
-  dir = resolve(raw_path, root_dir, agent_dir)
-  next unless File.directory?(dir)
-
-  ids = {}
-  Dir.glob(File.join(dir, "*.{yaml,yml}")).sort.each do |file|
-    data = YAML.load_file(file) || {}
-    id = data["id"]
-    next if id.nil? || id.to_s.empty?
-    if ids.key?(id)
-      abort "duplicate provider profile id '#{id}' in #{dir}: #{ids[id]} and #{file}"
-    end
-    ids[id] = file
-  rescue Psych::SyntaxError => error
-    abort "invalid provider profile YAML #{file}: #{error.message}"
-  end
-
-  match = ids[profile_id]
-  next unless match
-  if selected
-    warn "warning: provider profile #{profile_id} in #{match} is shadowed by #{selected}"
-  else
-    selected = match
-  end
-end
-
-abort "provider profile not found in profile_paths: #{profile_id}" unless selected
-puts selected
-RUBY
+    launcher_data profile-file "$MANIFEST_FILE" "$ROOT_DIR" "$AGENT_DIR" "$profile_id"
 }
 
 resolve_source_value() {
@@ -523,14 +336,7 @@ resolve_source_value() {
             local expanded_path
             expanded_path="$(expand_home_path "$path_value")"
             [[ -f "$expanded_path" ]] || fail "missing credential file: $expanded_path"
-            ruby -rjson - "$expanded_path" "$query_value" <<'RUBY'
-path, query = ARGV
-value = JSON.parse(File.read(path))
-query.split(".").each do |part|
-  value = value.fetch(part)
-end
-print value.to_s
-RUBY
+            launcher_data json-get "$expanded_path" "$query_value"
             ;;
         file)
             local expanded_path
@@ -686,7 +492,7 @@ source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
 
 mkdir -p "$PAYLOAD_DIR"
-ruby -rjson -e 'puts JSON.generate({protocol: 1, agent_id: ARGV[0], payload_version: ARGV[1].to_i})' \
+launcher_data metadata \
     "$AGENT_ID" "$AGENT_PAYLOAD_VERSION" > "$PAYLOAD_DIR/tooling.json"
 cp -R "$SCRIPT_DIR/runtime" "$PAYLOAD_DIR/runtime"
 chmod +x "$PAYLOAD_DIR/runtime"/*.sh
@@ -713,40 +519,7 @@ PROMPT_TEMPLATE_PATH="$(resolve_manifest_path "$PROMPT_TEMPLATE")"
 [[ -f "$PROMPT_TEMPLATE_PATH" ]] || fail "missing prompt template: $PROMPT_TEMPLATE_PATH"
 # Compile tooling references only. Task, harness, and supervision settings are
 # launch inputs, never image contents (including Docker build context/layers).
-ruby -ryaml -rshellwords - "$PROMPT_TEMPLATE_PATH" "$PAYLOAD_DIR/agent-prompt.md" "$MANIFEST_FILE" "$PAYLOAD_IMAGE_DIR" <<'RUBY'
-template_path, output_path, manifest_path, payload_image_dir = ARGV
-manifest = YAML.load_file(manifest_path) || {}
-subagents = manifest.fetch("subagents", [])
-
-subagent_command = lambda do |id|
-  "bash #{Shellwords.escape(File.join(payload_image_dir, "runtime/subagent.sh"))} #{Shellwords.escape(id)} < task.md"
-end
-
-values = {
-  "PAYLOAD_VERSION" => manifest.fetch("payload_version", 1).to_s,
-}
-runtime_variables = %w[HARNESS RUN_MODE POLL_INTERVAL_SECONDS USER_PROMPT]
-runtime_variable = lambda { |key| runtime_variables.include?(key) || key.start_with?("OPTION_") }
-
-subagents.each do |subagent|
-  next unless subagent.key?("expose_as")
-
-  expose_as = subagent.fetch("expose_as")
-  unless expose_as.match?(/\A[A-Z][A-Z0-9_]*\z/)
-    abort "invalid subagent expose_as '#{expose_as}': expected [A-Z][A-Z0-9_]*"
-  end
-  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variable.call(expose_as)
-
-  values[expose_as] = subagent_command.call(subagent.fetch("id"))
-end
-
-template = File.read(template_path)
-rendered = template.gsub(/\{\{([A-Z0-9_]+)\}\}/) do
-  key = Regexp.last_match(1)
-  runtime_variable.call(key) ? Regexp.last_match(0) : values.fetch(key)
-end
-File.write(output_path, rendered)
-RUBY
+launcher_data prompt "$PROMPT_TEMPLATE_PATH" "$PAYLOAD_DIR/agent-prompt.md" "$MANIFEST_FILE" "$PAYLOAD_IMAGE_DIR"
 
 prepare_immutable_sandbox_source() {
     local source="$1"
@@ -796,20 +569,7 @@ prepare_immutable_sandbox_source() {
     [[ -f "$build_dockerfile" ]] || fail "failed to stage Dockerfile: $rel_dockerfile"
     [[ ! -L "$build_dockerfile" ]] || fail "staged Dockerfile must not be a symlink: $rel_dockerfile"
 
-    ruby - "$build_dockerfile" "$PAYLOAD_IMAGE_DIR" <<'RUBY'
-dockerfile_path, payload_image_dir = ARGV
-lines = File.readlines(dockerfile_path)
-final_stage_start = lines.rindex { |line| line.strip.start_with?("FROM ") } || 0
-final_user = lines[final_stage_start..].reverse.find { |line| line.strip.start_with?("USER ") }&.strip
-File.open(dockerfile_path, "a") do |file|
-  file.puts
-  file.puts "USER root"
-  file.puts "COPY openshell-agent-payload/ #{payload_image_dir}/"
-  file.puts "RUN chmod -R a+rX #{payload_image_dir}"
-  file.puts "RUN chmod -R a-w #{payload_image_dir}"
-  file.puts final_user if final_user
-end
-RUBY
+    launcher_data dockerfile "$build_dockerfile" "$PAYLOAD_IMAGE_DIR"
 
     local image_tag="${PUBLISH_IMAGE:-openshell/agent-${AGENT_ID}:$(date +%s)-$$}"
     log "Building sandbox image '$image_tag' with $CONTAINER_ENGINE."
@@ -856,6 +616,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         prefix="PROVIDER_${provider_index}_CREDENTIAL_${credential_index}"
         env_var="${prefix}_ENV"
         export_var="${prefix}_EXPORT"
+        required_var="${prefix}_REQUIRED"
         kind_var="${prefix}_KIND"
         command_var="${prefix}_COMMAND"
         path_var="${prefix}_PATH"
@@ -864,7 +625,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         path_env_var="${prefix}_PATH_ENV"
         credential_env="${!env_var}"
         credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
-        [[ -n "$credential_value" ]] || fail "empty credential value: $provider_name/$credential_env"
+        if [[ -z "$credential_value" ]]; then
+            [[ "${!required_var}" == false ]] && continue
+            fail "empty credential value: $provider_name/$credential_env"
+        fi
         if [[ "${!export_var}" == "true" ]]; then
             export "$credential_env=$credential_value"
         fi
@@ -914,6 +678,7 @@ done
 
 HARNESS_ENV_ARGS=(
     "OPENSHELL_AGENT_ID=$AGENT_ID"
+    "OPENSHELL_AGENT_CLASSIFIER_CONFIG=$CLASSIFIER_CONFIG_JSON"
     "OPENSHELL_AGENT_HARNESS=$HARNESS"
     "OPENSHELL_AGENT_RUN_MODE=$RUN_MODE"
     "OPENSHELL_AGENT_POLL_INTERVAL_SECONDS=$POLL_INTERVAL_SECONDS"

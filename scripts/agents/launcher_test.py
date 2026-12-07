@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression cases for launcher validation, quoting and profile resolution."""
+
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import launcher
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def manifest(self, extra=None):
+        path = self.directory / "agent.yaml"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "fixture",
+                    "harness": {"default": "test", "supported": {"test": {}}},
+                    "prompt_template": "prompt.md",
+                    **(extra or {}),
+                }
+            )
+        )
+        return path
+
+    def test_shell_values_preserve_literals_without_execution(self):
+        marker = self.directory / "executed"
+        value = f"quote' $(touch {marker}) `touch {marker}`\nsecond line"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            launcher.emit("VALUE", value)
+        script = self.directory / "config.sh"
+        script.write_text(output.getvalue())
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; printf "%s" "$VALUE"', "bash", str(script)],
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.stdout, value)
+        self.assertFalse(marker.exists())
+
+    def test_option_types_and_provider_selection(self):
+        path = self.manifest(
+            {
+                "runtime": {
+                    "options": {
+                        "enabled": {"values": [True, False], "default": False},
+                        "count": {"min_integer": 0, "default": 1},
+                    }
+                },
+                "providers": [
+                    {
+                        "id": "chosen",
+                        "name": "chosen",
+                        "profile": "test",
+                        "harness": None,
+                        "option": {"enabled": True},
+                    }
+                ],
+            }
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            launcher.manifest_config(path, "", "enabled=true", "count=2")
+        self.assertIn("PROVIDER_COUNT=1", output.getvalue())
+        with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
+            launcher.manifest_config(path, "", "count=-1")
+
+    def test_duplicate_profile_ids_fail_and_search_order_is_preserved(self):
+        first = self.directory / "first"
+        second = self.directory / "second"
+        first.mkdir()
+        second.mkdir()
+        for directory in (first, second):
+            (directory / "profile.yaml").write_text("id: shared\n")
+        path = self.manifest({"profile_paths": ["first", "second"]})
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            launcher.profile_file(path, self.directory, self.directory, "shared")
+        self.assertEqual(output.getvalue().strip(), str(first / "profile.yaml"))
+        self.assertIn("shadowed", errors.getvalue())
+        (first / "duplicate.yml").write_text("id: shared\n")
+        with self.assertRaisesRegex(ValueError, "duplicate provider profile"):
+            launcher.profile_file(path, self.directory, self.directory, "shared")
+
+    def test_prompt_keeps_runtime_placeholders_and_rejects_collisions(self):
+        template, destination = (
+            self.directory / "prompt.md",
+            self.directory / "rendered.md",
+        )
+        template.write_text("{{PAYLOAD_VERSION}} {{USER_PROMPT}} {{REVIEWER}}")
+        manifest = self.manifest(
+            {"subagents": [{"id": "reviewer", "expose_as": "REVIEWER"}]}
+        )
+        launcher.render_prompt(template, destination, manifest, "/payload")
+        self.assertIn("{{USER_PROMPT}}", destination.read_text())
+        self.assertIn(
+            "bash /payload/runtime/subagent.sh reviewer < task.md",
+            destination.read_text(),
+        )
+        manifest = self.manifest(
+            {"subagents": [{"id": "reviewer", "expose_as": "USER_PROMPT"}]}
+        )
+        with self.assertRaisesRegex(ValueError, "already defined"):
+            launcher.render_prompt(template, destination, manifest, "/payload")

@@ -8,11 +8,7 @@
 prepare_agent_image_transport() {
     local gateway_info
     gateway_info="$("$OPENSHELL_BIN" --gateway "$GATEWAY" gateway info --output json)" || fail "failed to inspect gateway '$GATEWAY'"
-    GATEWAY_DRIVER="$(printf '%s' "$gateway_info" | ruby -rjson -e '
-      drivers = JSON.parse(STDIN.read).fetch("compute_drivers", []).map { |d| d.fetch("name").downcase }
-      abort "gateway must report exactly one compute driver" unless drivers.length == 1
-      puts drivers.first
-    ')" || fail "gateway '$GATEWAY' did not report exactly one compute driver"
+    GATEWAY_DRIVER="$(printf '%s' "$gateway_info" | uv run --no-project python "$ROOT_DIR/scripts/agents/launcher.py" driver)" || fail "gateway '$GATEWAY' did not report exactly one compute driver"
     case "$GATEWAY_DRIVER" in
         docker|podman|kubernetes) ;;
         *) fail "unsupported agent compute driver: $GATEWAY_DRIVER" ;;
@@ -34,10 +30,7 @@ prepare_agent_image_transport() {
         local context
         context="$(kubectl config current-context)" || fail "cannot determine Kubernetes context"
         [[ "$context" == "k3d-$K3D_CLUSTER" ]] || fail "selected kube context '$context' does not match k3d cluster '$K3D_CLUSTER'"
-        k3d cluster list -o json | ruby -rjson -e '
-          cluster = JSON.parse(STDIN.read).find { |c| c.fetch("name") == ARGV.fetch(0) }
-          abort "selected local k3d cluster is not running" unless cluster && cluster.fetch("serversRunning", 0) > 0
-        ' "$K3D_CLUSTER" || fail "cannot use local k3d cluster '$K3D_CLUSTER'"
+        k3d cluster list -o json | uv run --no-project python "$ROOT_DIR/scripts/agents/launcher.py" cluster "$K3D_CLUSTER" || fail "cannot use local k3d cluster '$K3D_CLUSTER'"
         IMAGE_MODE=k3d
         set_agent_build_engine docker
     elif [[ -n "$PUBLISH_IMAGE" ]]; then
@@ -98,17 +91,7 @@ deliver_agent_image() {
                 return
             fi
             ce push "$image_tag" || fail "image push failed"
-            SANDBOX_FROM="$(ce image inspect "$image_tag" --format '{{json .RepoDigests}}' | ruby -rjson -e '
-              digests = JSON.parse(STDIN.read) || []
-              normalize = lambda do |repository|
-                # Docker omits its default registry in RepoDigests.
-                repository = repository.sub(/\A(?:docker\.io|index\.docker\.io)\//, "")
-                repository.include?("/") ? repository : "library/#{repository}"
-              end
-              digest = digests.find { |d| normalize.call(d.split("@", 2).first) == normalize.call(ARGV.fetch(0)) && d.match?(/@sha256:[a-f0-9]{64}\z/) }
-              abort "push did not produce a matching repository digest" unless digest
-              puts "#{ARGV.fetch(0)}@#{digest.split("@", 2).last}"
-            ' "$repository")" || fail "cannot resolve published image digest; refusing mutable-tag launch"
+            SANDBOX_FROM="$(ce image inspect "$image_tag" --format '{{json .RepoDigests}}' | uv run --no-project python "$ROOT_DIR/scripts/agents/launcher.py" digest "$repository")" || fail "cannot resolve published image digest; refusing mutable-tag launch"
             ;;
         engine) SANDBOX_FROM="$image_tag" ;;
         *) fail "invalid image delivery mode: $IMAGE_MODE" ;;

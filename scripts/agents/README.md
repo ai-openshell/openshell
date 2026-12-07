@@ -238,3 +238,25 @@ Run it through the generic launcher:
   --gateway docker-dev \
   "Run gator on PR 1536 and keep watching until it closes or merges."
 ```
+
+### Optional launch credentials
+
+Manifest credentials default to `required: true`. Set `required: false` on a
+credential to skip an empty host value, for example when a provider accepts
+either an API key or an OAuth token. Nonempty optional values are exported and
+passed just like required credentials. Provider profiles declare their own
+credential requirements; the agent wrapper must check that an acceptable
+combination is available before launch. See the [labeler](../../.agents/agents/labeler/README.md).
+
+The `labeler` harness adapter runs deterministic Python orchestration once. Its
+JSON assignment carries runner arguments; the classifier inside that runner
+uses a manifest-selected classifier adapter. The standard supervisor records its result marker.
+
+The host launcher requires `yq` v4 and `uv`. `yq` converts YAML into JSON;
+`launcher.py` uses Python's standard library for validation, shell quoting,
+prompt rendering and image metadata. No Python YAML package is required.
+
+For deterministic agents with a classifier, the launcher forwards the manifest's
+`classifier` mapping as `OPENSHELL_AGENT_CLASSIFIER_CONFIG`. Providers with a
+`classifier_harness` selector are attached only for that classifier harness.
+This selection is independent of the outer runtime's `harness` configuration.

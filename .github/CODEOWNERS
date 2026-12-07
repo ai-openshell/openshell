@@ -45,3 +45,4 @@
 
 # Auditable SBOM check
 /tasks/scripts/verify-image-sbom.sh @ai-openshell/maintainers
+/scripts/agents/runtime/harnesses/labeler/ @ai-openshell/maintainers

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+id: labeler
+payload_version: 2
+display_name: Labeler
+sandbox:
+  name_prefix: lbl
+  from: agent://.
+  gateway: tools
+harness:
+  default: labeler
+  supported:
+    labeler: {}
+classifier:
+  harness: claude-code
+  model: claude-sonnet-4-5-20250929
+runtime:
+  mode: once
+profile_paths: [providers]
+providers:
+  - id: github
+    name: github-labeler
+    profile: github-labeler
+    credentials:
+      - env: GITHUB_TOKEN
+        source:
+          kind: host_command
+          command: gh auth token
+  - id: claude
+    classifier_harness: claude-code
+    name: claude-labeler
+    profile: claude-labeler
+    credentials:
+      - env: ANTHROPIC_API_KEY
+        required: false
+        source:
+          kind: host_command
+          command: printf '%s' "${ANTHROPIC_API_KEY:-}"
+      - env: CLAUDE_CODE_OAUTH_TOKEN
+        required: false
+        source:
+          kind: host_command
+          command: printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}"
+prompt_template: prompts/task.json
+resources:
+  - id: maintainer-parser
+    source: repo://tasks/scripts/check_maintainer_approval.py
+    destination: shared/check_maintainer_approval.py
+  - id: stale-closure
+    source: repo://tasks/scripts/stale_closure.py
+    destination: shared/stale_closure.py

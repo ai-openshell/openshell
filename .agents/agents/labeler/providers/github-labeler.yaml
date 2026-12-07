@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+id: github-labeler
+display_name: GitHub Labeler
+description: Repository reads and issue or pull request label mutations
+category: source_control
+credentials:
+  - name: token
+    env_vars: [GITHUB_TOKEN, GH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: api.github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: {method: GET, path: /user}
+      - allow: {method: GET, path: "/repos/{ai-openshell,NVIDIA}/{openshell,OpenShell}"}
+      - allow: {method: GET, path: "/repos/{ai-openshell,NVIDIA}/{openshell,OpenShell}/**"}
+  - host: api.github.com
+    port: 443
+    path: /graphql
+    protocol: graphql
+    enforcement: enforce
+    rules:
+      - allow: {operation_type: query}
+      - allow:
+          operation_type: mutation
+          fields: [addLabelsToLabelable, removeLabelsFromLabelable]
+binaries: [/usr/bin/gh, /usr/local/bin/gh]

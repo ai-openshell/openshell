@@ -40,10 +40,10 @@ For an authorized one-item application:
 uv run --no-project python .agents/agents/labeler/bin/reconciliation.py apply \
   --snapshot "$packet_dir/manifest.json" --result "$packet_dir/result.json" \
   --trusted-actor "$label_actor" --executor "$label_actor" \
-  --expected-preview "$packet_dir/preview.json" --human --output "$packet_dir/applied.json"
+  --human --output "$packet_dir/applied.json"
 ```
 
-`--expected-preview` binds exact requests and the configured executor; observed event actors must match. Apply verifies additions before removals, then checks final labels, events and fresh evidence. Stale inputs require preparation and classification again; report partial or uncertain writes without blind replay.
+Observed event actors must match the configured executor. Apply verifies additions before removals, then checks final labels, events and fresh evidence. Stale inputs require preparation and classification again; report partial or uncertain writes without blind replay.
 
 Use POSIX and one coordinated executor per item. Local `flock` does not coordinate machines; GitHub writes are non-atomic.
 

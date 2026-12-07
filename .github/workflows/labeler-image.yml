@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish labeler image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OPENSHELL_WORKSPACE: factory
+      OPENSHELL_OIDC_CLIENT_SECRET: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-labeler-gateway
+        with:
+          version: ${{ vars.LABELER_CLI_VERSION }}
+          issuer: ${{ vars.TOOLS_OIDC_ISSUER }}
+      - uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
+      - uses: ./.github/actions/setup-buildx
+      - name: Build and publish immutable tooling
+        run: |
+          scripts/agents/run.sh --agent labeler --build-only \
+            --publish-image "quay.io/ai-openshell/labeler:${GITHUB_SHA}"
+          image=$(docker image inspect "quay.io/ai-openshell/labeler:${GITHUB_SHA}" --format '{{index .RepoDigests 0}}')
+          printf 'Launch image: `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
