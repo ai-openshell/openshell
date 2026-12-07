@@ -445,6 +445,7 @@ where
             if let Err(error) = crate::l7::mcp::validate_request_metadata(request, &info) {
                 reject_mcp_protocol_version(
                     error,
+                    &config.mcp_versions,
                     request,
                     &info,
                     client,
@@ -462,6 +463,7 @@ where
         Err(error) => {
             reject_mcp_protocol_version(
                 error,
+                &config.mcp_versions,
                 request,
                 &info,
                 client,
@@ -476,10 +478,77 @@ where
     }
 }
 
+/// Deliver a refusal of an MCP JSON-RPC message in-protocol: a JSON-RPC error
+/// on HTTP 200 for requests, an empty HTTP 202 for notifications.
+async fn send_mcp_refusal<W>(
+    answer: crate::l7::mcp::McpRefusalAnswer,
+    client: &mut W,
+    ctx: &L7EvalContext,
+    correlation: Option<&RequestCorrelation>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let request_id = correlation.map(RequestCorrelation::request_id);
+    match answer {
+        crate::l7::mcp::McpRefusalAnswer::Error(body) => {
+            let status = "200 OK";
+            if let Some(request_id) = request_id {
+                crate::l7::rest::send_json_response_with_request_id(
+                    &ctx.policy_name,
+                    body,
+                    client,
+                    status,
+                    request_id,
+                )
+                .await
+            } else {
+                crate::l7::rest::send_json_response(&ctx.policy_name, body, client, status).await
+            }
+        }
+        crate::l7::mcp::McpRefusalAnswer::Accepted => {
+            crate::l7::rest::send_accepted_response(&ctx.policy_name, client, request_id).await
+        }
+    }
+}
+
+/// Answer an L7 policy refusal on an `mcp` endpoint in-protocol. Returns
+/// `false` when the request is not a JSON-RPC POST, so the caller keeps its
+/// HTTP deny response.
+async fn send_mcp_policy_refusal<W>(
+    config: &L7EndpointConfig,
+    req: &crate::l7::provider::L7Request,
+    reason: &str,
+    client: &mut W,
+    ctx: &L7EvalContext,
+    correlation: &RequestCorrelation,
+) -> Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    if config.protocol != L7Protocol::Mcp {
+        return Ok(false);
+    }
+    let Some(answer) =
+        crate::l7::mcp::refusal_answer(req, crate::l7::mcp::JSONRPC_METHOD_NOT_FOUND, reason, None)
+    else {
+        return Ok(false);
+    };
+    // A 401/403 reads as an authorization challenge to MCP clients.
+    correlation.record_response_status(match answer {
+        crate::l7::mcp::McpRefusalAnswer::Accepted => 202,
+        crate::l7::mcp::McpRefusalAnswer::Error(_) => 200,
+    });
+    correlation.record_outcome(HttpOutcome::Denied);
+    send_mcp_refusal(answer, client, ctx, Some(correlation)).await?;
+    Ok(true)
+}
+
 /// Emit the same transport or policy rejection at initial and final inspection.
 #[allow(clippy::too_many_arguments)]
 async fn reject_mcp_protocol_version<W>(
     error: crate::l7::mcp::McpProtocolVersionError,
+    supported_versions: &[openshell_core::mcp::McpProtocolVersion],
     request: &crate::l7::provider::L7Request,
     info: &crate::l7::jsonrpc::JsonRpcRequestInfo,
     client: &mut W,
@@ -497,6 +566,20 @@ where
         observer.observe(EndpointResult::PolicyDenied);
     }
     let reason = error.rejection_detail(request);
+    // A 401/403 reads as an authorization challenge to MCP clients, so a
+    // revision refusal of a JSON-RPC message is answered in-protocol.
+    let mcp_refusal_answer = match error {
+        crate::l7::mcp::McpProtocolVersionError::NotAllowed(_) => {
+            let supported: Vec<&str> = supported_versions.iter().map(|v| v.as_str()).collect();
+            crate::l7::mcp::refusal_answer(
+                request,
+                crate::l7::mcp::JSONRPC_INVALID_REQUEST,
+                &reason,
+                Some(&serde_json::json!({ "supportedVersions": supported })),
+            )
+        }
+        _ => None,
+    };
     let summary = l7_protocol_log_summary(None, Some(info));
     let event = build_l7_request_event(
         ctx,
@@ -514,7 +597,13 @@ where
             | crate::l7::mcp::McpProtocolVersionError::UnsupportedHeaderValue
             | crate::l7::mcp::McpProtocolVersionError::InvalidRequestMetadata => 400,
             crate::l7::mcp::McpProtocolVersionError::MethodNotAllowed => 405,
-            crate::l7::mcp::McpProtocolVersionError::NotAllowed(_) => 403,
+            crate::l7::mcp::McpProtocolVersionError::NotAllowed(_) => {
+                match mcp_refusal_answer.as_ref() {
+                    Some(crate::l7::mcp::McpRefusalAnswer::Accepted) => 202,
+                    Some(crate::l7::mcp::McpRefusalAnswer::Error(_)) => 200,
+                    None => 403,
+                }
+            }
         };
         correlation.record_rejection(status, HttpOutcome::Denied, None);
         correlation.emit(event);
@@ -529,6 +618,9 @@ where
         | crate::l7::mcp::McpProtocolVersionError::MethodNotAllowed => "l7_parse_rejection",
     };
     emit_activity(ctx, true, deny_group);
+    if let Some(answer) = mcp_refusal_answer {
+        return send_mcp_refusal(answer, client, ctx, correlation).await;
+    }
     let body = serde_json::json!({
         "error": error.response_code(),
         "detail": reason,
@@ -2257,6 +2349,12 @@ where
             if let Some(observer) = observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
+            if send_mcp_policy_refusal(config, &req, &reason, client, ctx, &correlation)
+                .await
+                .map_err(&capture_error)?
+            {
+                return Ok(());
+            }
             {
                 correlation.record_response_status(403);
                 correlation.record_outcome(HttpOutcome::Denied);
@@ -3611,8 +3709,12 @@ where
             if let Some(observer) = observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
-            correlation.record_response_status(403);
-            correlation.record_outcome(HttpOutcome::Denied);
+            if send_mcp_policy_refusal(config, &req, &reason, client, ctx, &correlation)
+                .await
+                .map_err(&capture_error)?
+            {
+                return Ok(());
+            }
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
                     &req,
@@ -12562,7 +12664,12 @@ network_policies:
                     } else {
                         r#"{"jsonrpc":"2.0","id":2,"method":"status.set"}"#
                     },
-                    "403 Forbidden",
+                    // An `mcp` refusal is a JSON-RPC error, checked below.
+                    if protocol == "mcp" {
+                        "200 OK"
+                    } else {
+                        "403 Forbidden"
+                    },
                 ),
                 ("/public", "{}", "200 OK"),
             ] {
@@ -12649,6 +12756,13 @@ network_policies:
                     "{protocol} {path}: {}",
                     String::from_utf8_lossy(&response)
                 );
+                if protocol == "mcp" && path == "/services/catalog" {
+                    assert!(
+                        String::from_utf8_lossy(&response).contains("-32601"),
+                        "mcp refusal must be a JSON-RPC error: {}",
+                        String::from_utf8_lossy(&response)
+                    );
+                }
                 drop(app);
                 tokio::time::timeout(std::time::Duration::from_secs(5), relay)
                     .await
@@ -12658,7 +12772,7 @@ network_policies:
                 let received = server.await.unwrap();
                 assert_eq!(
                     received.is_empty(),
-                    expected == "403 Forbidden",
+                    path == "/services/catalog",
                     "{protocol} {path}: denied calls must not reach upstream"
                 );
             }
@@ -14232,7 +14346,7 @@ network_policies:
                         "{response}"
                     );
                     assert_eq!(
-                        response.contains("403 Forbidden"),
+                        response.contains("403 Forbidden") || response.contains("\"error\""),
                         !second_allowed,
                         "{response}"
                     );
@@ -15774,7 +15888,8 @@ network_policies:
                     } else if should_forward {
                         "204 No Content"
                     } else {
-                        "403 Forbidden"
+                        // MCP refusals are JSON-RPC errors, not HTTP 403.
+                        "200 OK"
                     };
                     assert!(
                         response.starts_with(&format!("HTTP/1.1 {status}")),
@@ -15879,14 +15994,14 @@ network_policies:
                     serde_json::json!({"name":"blocked"}),
                     "tools/call",
                     Some("blocked"),
-                    "403 Forbidden",
+                    "200 OK",
                 ),
                 (
                     "vendor/unlisted",
                     serde_json::json!({}),
                     "vendor/unlisted",
                     None,
-                    "403 Forbidden",
+                    "200 OK",
                 ),
             ] {
                 let mut headers =
@@ -16094,21 +16209,21 @@ network_policies:
             ),
             (
                 "MCP-Protocol-Version: 2025-06-18\r\n",
-                "403 Forbidden",
-                "mcp_protocol_version_not_allowed",
+                "200 OK",
+                "-32600",
                 "selected MCP revision 2025-06-18 from MCP-Protocol-Version",
             ),
             (
                 "",
-                "403 Forbidden",
-                "mcp_protocol_version_not_allowed",
+                "200 OK",
+                "-32600",
                 "missing MCP-Protocol-Version header fallback; send the client/server revision explicitly",
             ),
         ] {
             let (response, forwarded) = run_rejected_mcp_request(
                 false,
                 headers,
-                br#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#,
+                br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
             )
             .await;
             assert!(
@@ -16142,7 +16257,7 @@ network_policies:
     }
 
     const MCP_VERSION_DENIALS: &[(&str, &str, &str)] = &[
-        ("", "403 Forbidden", "mcp_protocol_version_not_allowed"),
+        ("", "200 OK", "-32600"),
         (
             "MCP-Protocol-Version: \r\n",
             "400 Bad Request",
@@ -16158,16 +16273,8 @@ network_policies:
             "400 Bad Request",
             "unsupported_mcp_protocol_version",
         ),
-        (
-            "MCP-Protocol-Version: 2026-07-28\r\n",
-            "403 Forbidden",
-            "mcp_protocol_version_not_allowed",
-        ),
-        (
-            "MCP-Protocol-Version: 2025-06-18\r\n",
-            "403 Forbidden",
-            "mcp_protocol_version_not_allowed",
-        ),
+        ("MCP-Protocol-Version: 2026-07-28\r\n", "200 OK", "-32600"),
+        ("MCP-Protocol-Version: 2025-06-18\r\n", "200 OK", "-32600"),
     ];
 
     #[tokio::test]
@@ -16295,7 +16402,7 @@ network_policies:
                     let mut receiver = install_mcp_test_observation(&mut config, &mut ctx).await;
                     let (mut app, mut client) = tokio::io::duplex(8192);
                     let (mut upstream, mut server) = tokio::io::duplex(8192);
-                    let body = br#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+                    let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
                     let request = format!(
                         "POST /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\n{version_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -16682,18 +16789,163 @@ network_policies:
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8(response).expect("UTF-8 response");
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
-        assert!(
-            response.contains("mcp_protocol_version_not_allowed"),
-            "{response}"
-        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(
             response.contains(&format!("x-openshell-request-id: {REQUEST_ID}\r\n")),
             "{response}"
         );
         let response_body: serde_json::Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(response_body["id"], 2);
+        assert_eq!(response_body["error"]["code"], -32600);
         assert!(response_body.get("request_id").is_none());
+    }
+
+    /// Send one POST through the `mcp` relay and return the raw response plus
+    /// the OCSF event messages emitted for it.
+    async fn mcp_refusal_exchange(protocol_version: &str, body: &str) -> (String, Vec<String>) {
+        let (config, engine, ctx) = mcp_test_relay_context();
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_jsonrpc(
+                &config,
+                &engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\nMCP-Protocol-Version: {protocol_version}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        app.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.read_to_end(&mut response),
+        )
+        .await
+        .expect("refusal should reach the client")
+        .unwrap();
+        relay.await.unwrap().unwrap();
+        let mut forwarded = Vec::new();
+        drop(app);
+        upstream.read_to_end(&mut forwarded).await.unwrap();
+        assert!(
+            forwarded.is_empty(),
+            "a refused message must not reach upstream"
+        );
+        let messages = capture
+            .json_events()
+            .iter()
+            .filter_map(|event| event["message"].as_str().map(str::to_owned))
+            .collect();
+        (String::from_utf8(response).unwrap(), messages)
+    }
+
+    fn assert_not_an_authorization_challenge(response: &str) {
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK")
+                || response.starts_with("HTTP/1.1 202 Accepted"),
+            "{response}"
+        );
+        assert!(!response.contains("policy_denied"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn mcp_revision_refusal_of_a_request_is_a_jsonrpc_error() {
+        let (response, messages) = mcp_refusal_exchange(
+            "2026-07-28",
+            r#"{"jsonrpc":"2.0","id":7,"method":"server/discover"}"#,
+        )
+        .await;
+        assert_not_an_authorization_challenge(&response);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["error"]["code"], -32600);
+        assert_eq!(
+            body["error"]["data"]["supportedVersions"],
+            serde_json::json!(["2025-11-25"])
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.starts_with("L7_REQUEST deny POST")
+                    && message.contains(
+                        "reason=MCP protocol version 2026-07-28 is not allowed by endpoint policy"
+                    )),
+            "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_revision_refusal_of_a_notification_is_accepted_without_a_body() {
+        let (response, messages) = mcp_refusal_exchange(
+            "2026-07-28",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .await;
+        assert_not_an_authorization_challenge(&response);
+        assert!(response.starts_with("HTTP/1.1 202 Accepted"), "{response}");
+        assert!(
+            response.to_ascii_lowercase().contains("content-length: 0"),
+            "{response}"
+        );
+        assert!(response.ends_with("\r\n\r\n"), "{response}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.starts_with("L7_REQUEST deny POST")
+                    && message.contains("is not allowed by endpoint policy")),
+            "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_method_refusal_of_a_request_is_a_jsonrpc_error() {
+        let (response, messages) = mcp_refusal_exchange(
+            "2025-11-25",
+            r#"{"jsonrpc":"2.0","id":"abc","method":"tools/list"}"#,
+        )
+        .await;
+        assert_not_an_authorization_challenge(&response);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["id"], "abc");
+        assert_eq!(body["error"]["code"], -32601);
+        assert!(
+            messages.iter().any(
+                |message| message.starts_with("JSONRPC_L7_REQUEST decision=deny")
+                    && message.contains("reason=MCP core method is not permitted by policy")
+            ),
+            "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_method_refusal_of_a_notification_is_accepted_without_a_body() {
+        let (response, messages) = mcp_refusal_exchange(
+            "2025-11-25",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        )
+        .await;
+        assert_not_an_authorization_challenge(&response);
+        assert!(response.starts_with("HTTP/1.1 202 Accepted"), "{response}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.starts_with("JSONRPC_L7_REQUEST decision=deny")),
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]
