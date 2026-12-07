@@ -19,6 +19,7 @@ use crate::accept_errors::{
     RESOURCE_ERROR_BACKOFF, ResourceBackoffLogger, is_peer_reset, is_pending_network_error,
     is_transient_resource_error,
 };
+use crate::linux::process_mediation_error::{ProcessMediationError, report_mediation_error};
 use crate::linux::seccomp_notify::{Notification, NotificationListener};
 use crate::linux::socket_registry::{
     InetFamily, InetKind, SocketIdentity, SocketMetadata, SocketRegistry, SocketState,
@@ -325,23 +326,14 @@ impl NetworkBroker {
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
-                            if crate::linux::process_mediation_report::is_process_syscall(
-                                i64::from(notification.syscall),
-                            ) {
-                                crate::linux::process_mediation_report::report(
-                                    notification,
-                                    &error,
-                                );
-                            } else {
-                                tracing::warn!(
-                                    tid = notification.tid,
-                                    syscall = notification.syscall,
-                                    %error,
-                                    "sandbox network notification denied (tid={}, syscall={}): {error}",
-                                    notification.tid,
-                                    notification.syscall
-                                );
-                            }
+                            tracing::warn!(
+                                tid = notification.tid,
+                                syscall = notification.syscall,
+                                %error,
+                                "sandbox network notification denied (tid={}, syscall={}): {error}",
+                                notification.tid,
+                                notification.syscall
+                            );
                             let _ =
                                 listener.respond_errno(notification.id, error_to_errno(&error));
                         }
@@ -710,26 +702,29 @@ fn dispatch_notification(
         return queues.provider_files.handle_open(&listener, notification);
     }
     if matches!(syscall, libc::SYS_kill | libc::SYS_rt_sigqueueinfo) {
-        return crate::linux::process_signal::mediate_process_signal(
+        let result = crate::linux::process_signal::mediate_process_signal(
             &listener,
             notification,
             std::process::id(),
             &queues.workload_frozen,
         );
+        return answer_process_call(&listener, notification, result);
     }
     if matches!(
         syscall,
         libc::SYS_tkill | libc::SYS_tgkill | libc::SYS_rt_tgsigqueueinfo
     ) {
-        return crate::linux::process_signal::mediate_thread_signal(
+        let result = crate::linux::process_signal::mediate_thread_signal(
             &listener,
             notification,
             std::process::id(),
             &queues.workload_frozen,
         );
+        return answer_process_call(&listener, notification, result);
     }
     if crate::linux::process_sched::is_mediated(syscall) {
-        return crate::linux::process_sched::mediate_process_sched(&listener, notification);
+        let result = crate::linux::process_sched::mediate_process_sched(&listener, notification);
+        return answer_process_call(&listener, notification, result);
     }
     if syscall == libc::SYS_socket {
         return create_socket(
@@ -765,6 +760,27 @@ fn dispatch_notification(
         return listener.respond_continue(notification.id);
     }
     Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+/// Answer a refused signal or scheduling call, then report it.
+///
+/// The workload gets its errno first so the `/proc` reads and the event do not
+/// delay it or any other pending notification.
+fn answer_process_call(
+    listener: &NotificationListener,
+    notification: Notification,
+    result: Result<(), ProcessMediationError>,
+) -> io::Result<()> {
+    if let Err(error) = result {
+        let errno = match &error {
+            ProcessMediationError::Denied => libc::EPERM,
+            ProcessMediationError::Failed(error) => error_to_errno(error),
+        };
+        let respond = listener.respond_errno(notification.id, errno);
+        report_mediation_error(notification, &error);
+        return respond;
+    }
+    Ok(())
 }
 
 /// Options the workload may never set, decided from scalar syscall arguments

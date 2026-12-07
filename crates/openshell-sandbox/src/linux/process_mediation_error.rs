@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reports a refused signal or scheduling syscall.
+//! Outcome of a refused signal or scheduling syscall.
 //!
-//! The broker mediates these calls next to network ones, but their errors are
-//! mostly the errno the kernel would return natively. Only EPERM is a decision
-//! about the workload: it warns and emits an OCSF event.
+//! The broker mediates these calls next to network ones. A mediator returns
+//! [`ProcessMediationError::Denied`] only for its own refusals. Errors from the
+//! kernel, such as ESRCH or an EPERM from `pidfd_send_signal`, are
+//! [`ProcessMediationError::Failed`] and are not a decision about the workload.
 
 use std::io;
 
@@ -12,24 +13,42 @@ use crate::linux::proc_status::thread_group_id;
 use crate::linux::process_sched;
 use crate::linux::seccomp_notify::{Notification, scalar_int};
 
-/// Whether the broker decides this syscall as a signal or scheduling call.
-pub(crate) fn is_process_syscall(syscall: i64) -> bool {
-    matches!(
-        syscall,
-        libc::SYS_kill
-            | libc::SYS_rt_sigqueueinfo
-            | libc::SYS_tkill
-            | libc::SYS_tgkill
-            | libc::SYS_rt_tgsigqueueinfo
-    ) || process_sched::is_mediated(syscall)
+/// Why the broker did not complete a signal or scheduling syscall.
+#[derive(Debug)]
+pub enum ProcessMediationError {
+    /// The broker refused the call. The workload sees EPERM.
+    Denied,
+    /// The call failed with this error, which the workload also sees.
+    Failed(io::Error),
+}
+
+impl ProcessMediationError {
+    /// A failure with this errno.
+    pub fn errno(errno: i32) -> Self {
+        Self::Failed(io::Error::from_raw_os_error(errno))
+    }
+
+    /// The errno the workload sees.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::Denied => Some(libc::EPERM),
+            Self::Failed(error) => error.raw_os_error(),
+        }
+    }
+}
+
+impl From<io::Error> for ProcessMediationError {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 /// Report the error that answered one signal or scheduling notification.
-pub(crate) fn report(notification: Notification, error: &io::Error) {
+pub(crate) fn report_mediation_error(notification: Notification, error: &ProcessMediationError) {
     let syscall = syscall_name(i64::from(notification.syscall));
     let tid = notification.tid;
-    match error.raw_os_error() {
-        Some(libc::EPERM) => {
+    match error {
+        ProcessMediationError::Denied => {
             tracing::warn!(
                 tid,
                 syscall,
@@ -37,10 +56,15 @@ pub(crate) fn report(notification: Notification, error: &io::Error) {
             );
             emit_denial(notification, syscall);
         }
-        Some(libc::ESRCH | libc::EINVAL | libc::EFAULT) => {
+        ProcessMediationError::Failed(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ESRCH | libc::EINVAL | libc::EFAULT | libc::EPERM)
+            ) =>
+        {
             tracing::debug!(tid, syscall, %error, "sandbox process syscall failed as it would natively");
         }
-        _ => {
+        ProcessMediationError::Failed(error) => {
             tracing::warn!(tid, syscall, %error, "sandbox process mediation failed (tid={tid}, syscall={syscall}): {error}");
         }
     }
@@ -108,49 +132,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn eperm_emits_a_process_event_naming_syscall_caller_and_target() {
+    fn denial_events(syscall: i64, args: [u64; 6]) -> Vec<serde_json::Value> {
         let capture = openshell_ocsf::test_support::OcsfCapture::default();
         let _guard = capture.install();
-        let target = u64::from(std::process::id());
-
-        report(
-            notification(libc::SYS_setpriority, [0, target, 0, 0, 0, 0]),
-            &io::Error::from_raw_os_error(libc::EPERM),
-        );
-
-        let events = capture.json_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["class_uid"], 1007);
-        assert_eq!(events[0]["severity_id"], 3);
-        assert_eq!(events[0]["action_id"], 2);
-        assert_eq!(events[0]["actor"]["process"]["pid"], target);
-        assert_eq!(events[0]["process"]["pid"], target);
-        assert_eq!(
-            events[0]["message"],
-            format!("setpriority denied for target {target}")
-        );
+        report_mediation_error(notification(syscall, args), &ProcessMediationError::Denied);
+        capture.json_events()
     }
 
     #[test]
-    fn native_errors_emit_no_event() {
+    fn denial_names_syscall_caller_and_target() {
+        let target = u64::from(std::process::id());
+
+        // Each syscall carries its target in a different argument position.
+        for (syscall, name, args) in [
+            (
+                libc::SYS_setpriority,
+                "setpriority",
+                [0, target, 0, 0, 0, 0],
+            ),
+            (libc::SYS_kill, "kill", [target, 9, 0, 0, 0, 0]),
+            (libc::SYS_tgkill, "tgkill", [target, 1, 9, 0, 0, 0]),
+        ] {
+            let events = denial_events(syscall, args);
+
+            assert_eq!(events.len(), 1, "{name}");
+            assert_eq!(events[0]["class_uid"], 1007);
+            assert_eq!(events[0]["severity_id"], 3);
+            assert_eq!(events[0]["action_id"], 2);
+            assert_eq!(events[0]["actor"]["process"]["pid"], target);
+            assert_eq!(events[0]["process"]["pid"], target);
+            assert_eq!(
+                events[0]["message"],
+                format!("{name} denied for target {target}")
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_errors_emit_no_event() {
         let capture = openshell_ocsf::test_support::OcsfCapture::default();
         let _guard = capture.install();
 
-        for errno in [libc::ESRCH, libc::EINVAL, libc::EFAULT, libc::ENOSYS] {
-            report(
+        // A kernel EPERM, for example from a signal to a task with other
+        // credentials, is not a broker decision.
+        for errno in [
+            libc::ESRCH,
+            libc::EINVAL,
+            libc::EFAULT,
+            libc::EPERM,
+            libc::ENOSYS,
+        ] {
+            report_mediation_error(
                 notification(libc::SYS_kill, [4_000_000, 0, 0, 0, 0, 0]),
-                &io::Error::from_raw_os_error(errno),
+                &ProcessMediationError::errno(errno),
             );
         }
 
         assert!(capture.events().is_empty());
-    }
-
-    #[test]
-    fn classifies_signal_and_scheduling_syscalls_only() {
-        assert!(is_process_syscall(libc::SYS_kill));
-        assert!(is_process_syscall(libc::SYS_prlimit64));
-        assert!(!is_process_syscall(libc::SYS_connect));
     }
 }
