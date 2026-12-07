@@ -23,10 +23,9 @@ use std::time::Duration;
 use kube_support::k8s_openapi::api::core::v1::{Pod, Service};
 use kube_support::k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube_support::kube::api::{ListParams, Patch, PatchParams};
-use kube_support::{Cluster, KubeResultExt as _, strip_ansi};
+use kube_support::{Cluster, KubeResultExt as _, Steps};
 use shared_supervisor_support::{
-    counts_past, gateway_log_lines, generation, is_takeover, kill_abruptly, main_process, owner_of,
-    supervisor_pods, wait_for_owner,
+    counts_past, generation, kill_abruptly, main_process, supervisor_pods, wait_for_owner,
 };
 use spire_support::{
     BrokerProbe, Setup, Spire, assert_no_spiffe_access, assert_sandbox_holds_no_spiffe_material,
@@ -42,12 +41,6 @@ fn main() -> std::process::ExitCode {
 const BROKER_SERVICE: &str = "spire-broker";
 /// The label that narrows the Broker Service to one agent.
 const TARGET_LABEL: &str = "openshell.ai/broker-target";
-/// Bound on the takeover: membership expiry, a reconciliation pass, and the
-/// replacement's startup.
-const RECOVERY_DEADLINE: Duration = Duration::from_mins(3);
-/// An abruptly lost member is taken over only once its record expires (15 s
-/// TTL, refreshed every 2 s). A move this late cannot come from a leave.
-const EXPIRY_EVIDENCE: Duration = Duration::from_secs(10);
 
 /// Narrow the Broker Service to agent `pod` and wait until it is the
 /// Service's only endpoint.
@@ -172,7 +165,6 @@ async fn every_broker_agent_issues_a_registered_sandbox_its_identity(cx: &mut Co
 /// obtains a new provider token, and the gateway rejects the previous
 /// owner's still-unexpired bearer.
 #[testkit::test]
-#[allow(clippy::too_many_lines)]
 async fn supervisor_failover_fences_the_lost_owners_broker_bearer(cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
     let setup = Setup::start(cx).await?;
@@ -196,42 +188,17 @@ async fn supervisor_failover_fences_the_lost_owners_broker_bearer(cx: &mut Conte
         .map_err(|code| Error::msg(format!("warm the broker's credential cache: {code:?}")))?;
     let cache_expires = tokio::time::Instant::now() + lifetime;
     let exchange_count = setup.tokens.exchanges().len();
-    let killed_at = tokio::time::Instant::now();
+    let mut steps = Steps::start();
     let killed = kill_abruptly(cluster, &owner).await?;
-    eprintln!("SPIFFE supervisor {owner} killed: {killed}");
+    steps.done(&format!("supervisor {owner} killed: {killed}"));
 
-    let replacement = poll_until(
-        &format!("another member to admit {}", sandbox.name()),
-        RECOVERY_DEADLINE,
-        Duration::from_millis(500),
-        async || {
-            Ok(match owner_of(cluster, &before.route).await? {
-                Some(member) if member != owner => Poll::Ready(member),
-                member => Poll::Pending(format!("owner {member:?}")),
-            })
-        },
-    )
-    .await?;
-    testkit::ensure!(
-        killed_at.elapsed() >= EXPIRY_EVIDENCE,
-        "takeover must wait for membership expiry, but {replacement} took over after {:?}",
-        killed_at.elapsed()
-    );
-    let logs = gateway_log_lines(cluster, &before.route).await?;
-    let term = logs
-        .iter()
-        .find(|line| is_takeover(line, &before.route, &owner, "expired"))
-        .and_then(|line| {
-            strip_ansi(line)
-                .split_whitespace()
-                .find_map(|field| field.strip_prefix("term=")?.parse::<u64>().ok())
-        })
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "the gateway records no replacement epoch for {owner}:\n{}",
-                logs.join("\n")
-            ))
-        })?;
+    let failover = killed.failover(cluster, &before.route).await?;
+    let (replacement, term) = (failover.replacement, failover.takeover.term);
+    steps.done(&format!(
+        "{replacement} admits {} {:?} after the kill, term {term}",
+        sandbox.name(),
+        failover.after
+    ));
     testkit::ensure!(
         term > probe.epoch,
         "takeover must advance the credential epoch past {}, got {term}",
@@ -291,9 +258,9 @@ async fn supervisor_failover_fences_the_lost_owners_broker_bearer(cx: &mut Conte
         .await?;
     assert_no_spiffe_access(&pod)?;
     assert_sandbox_holds_no_spiffe_material(&sandbox).await?;
-    eprintln!(
-        "SPIFFE takeover preserved {id}: owner {owner} -> {replacement}, epoch {} -> {term}",
+    steps.done(&format!(
+        "takeover preserved {id}: owner {owner} -> {replacement}, epoch {} -> {term}",
         probe.epoch
-    );
+    ));
     Ok(())
 }

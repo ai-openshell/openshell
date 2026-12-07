@@ -26,8 +26,8 @@ use std::time::Duration;
 use futures::future::join_all;
 use kube_support::{CHART_ENV, Cluster, KUBECONFIG_ENV};
 use shared_supervisor_support::{
-    Generation, MainProcess, Placed, TAKEOVER, call_host, counts_past, create,
-    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation, is_takeover,
+    Generation, MainProcess, Placed, TAKEOVER, Takeover, call_host, counts_past, create,
+    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation,
     main_process, members, owner_of, policy, reached_host, start_host, supervisor_deployment,
     wait_for_owner, wait_until_attached, wait_until_counting,
 };
@@ -533,7 +533,8 @@ async fn scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running(
         testkit::ensure!(
             takeover
                 .iter()
-                .any(|line| is_takeover(line, route, &leaver, "leaving")),
+                .filter_map(|line| Takeover::parse(line))
+                .any(|takeover| takeover.is(route, &leaver, "leaving")),
             "no gateway handed {route} over from {leaver} as a leaving member: {takeover:?}"
         );
     }

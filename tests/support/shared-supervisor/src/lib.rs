@@ -14,6 +14,8 @@ use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use host_server_support::{HttpRecorder, TEST_HOST, allow_host};
 use kube_support::k8s_openapi::api::apps::v1::Deployment;
 use kube_support::k8s_openapi::api::core::v1::Pod;
@@ -63,12 +65,23 @@ pub const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
 /// Bound on the environment's kill executable.
 const KILL_TIMEOUT: Duration = Duration::from_mins(1);
+/// Bound on a takeover after a kill: membership expiry, a reconciliation
+/// pass, the replacement's startup, and the CLI's own retries.
+pub const RECOVERY_DEADLINE: Duration = Duration::from_mins(3);
+/// A member that announces it is leaving is drained within a reconciliation
+/// pass (2 s); an abruptly lost member is taken over only once its record
+/// expires (15 s TTL, refreshed every 2 s). A move this late cannot come from
+/// a leave.
+const EXPIRY_EVIDENCE: Duration = Duration::from_secs(10);
 
 /// How [`kill_abruptly`] killed a supervisor container.
 #[derive(Debug)]
 pub struct Killed {
+    pub pod: String,
     pub container: String,
     pub hook: String,
+    /// When the kill started.
+    pub at: Instant,
 }
 
 impl fmt::Display for Killed {
@@ -78,6 +91,92 @@ impl fmt::Display for Killed {
             "SIGKILL of container {} by {}",
             self.container, self.hook
         )
+    }
+}
+
+impl Killed {
+    /// Wait until another member supervises `route`, which the killed one
+    /// owned, and check that the move was a takeover from an expired member:
+    /// a gateway logged it with cause `expired`, and it came no sooner than
+    /// the member's record could expire.
+    pub async fn failover(&self, cluster: &Cluster, route: &str) -> Result<Failover> {
+        let (replacement, after) = poll_until(
+            &format!("another member to admit {route}"),
+            RECOVERY_DEADLINE,
+            Duration::from_millis(500),
+            async || {
+                Ok(match owner_of(cluster, route).await? {
+                    Some(owner) if owner != self.pod => Poll::Ready((owner, self.at.elapsed())),
+                    owner => Poll::Pending(format!("owner {owner:?}")),
+                })
+            },
+        )
+        .await?;
+        let lines = gateway_log_lines(cluster, route).await?;
+        let takeover = lines
+            .iter()
+            .filter_map(|line| Takeover::parse(line))
+            .find(|takeover| takeover.is(route, &self.pod, "expired"))
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "no gateway took {route} over from {} because its record expired: {lines:#?}",
+                    self.pod
+                ))
+            })?;
+        testkit::ensure!(
+            after >= EXPIRY_EVIDENCE,
+            "{route} moved to {replacement} {after:?} after the kill, sooner than its member's record could expire"
+        );
+        Ok(Failover {
+            replacement,
+            after,
+            takeover,
+        })
+    }
+}
+
+/// A route that moved to another member after its owner was killed.
+#[derive(Debug)]
+pub struct Failover {
+    /// The member that supervises the route now.
+    pub replacement: String,
+    /// How long after the kill it did.
+    pub after: Duration,
+    pub takeover: Takeover,
+}
+
+/// What a gateway logged when it moved a route to another member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Takeover {
+    pub route: String,
+    pub from: String,
+    pub to: String,
+    pub term: u64,
+    pub cause: String,
+}
+
+impl Takeover {
+    /// Parse a gateway takeover line, with the gateway's styling removed.
+    pub fn parse(line: &str) -> Option<Self> {
+        let line = strip_ansi(line);
+        let (_, fields) = line.split_once(TAKEOVER)?;
+        let fields = fields
+            .split_whitespace()
+            .filter_map(|field| field.split_once('='))
+            .collect::<BTreeMap<_, _>>();
+        let field = |key: &str| fields.get(key).map(|value| (*value).to_string());
+        Some(Self {
+            route: field("route")?,
+            from: field("from")?,
+            to: field("to")?,
+            term: field("term")?.parse().ok()?,
+            cause: field("cause")?,
+        })
+    }
+
+    /// Whether this moved `route` from member `from` for `cause`.
+    pub fn is(&self, route: &str, from: &str, cause: &str) -> bool {
+        self.route == route && self.from == from && self.cause == cause
     }
 }
 
@@ -105,6 +204,7 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
             ))
         })?;
     let what = format!("{hook} {container} for supervisor {pod}");
+    let at = Instant::now();
     let output = with_deadline(&what, KILL_TIMEOUT, async {
         tokio::process::Command::new(&hook)
             .arg(&container)
@@ -126,7 +226,12 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
         .delete(pod, &DeleteParams::default().grace_period(0))
         .await
         .kube_context(format!("force-delete supervisor Pod {pod}"))?;
-    Ok(Killed { container, hook })
+    Ok(Killed {
+        pod: pod.to_string(),
+        container,
+        hook,
+        at,
+    })
 }
 
 /// Identity of a sandbox's running generation as Kubernetes records it.
@@ -280,16 +385,6 @@ pub fn supervises(logs: &str, route: &str) -> bool {
         .rev()
         .find_map(|line| ownership_event(line, route))
         .unwrap_or(false)
-}
-
-/// Whether a gateway log line records moving `route` from member `from`
-/// for `cause`, with the gateway's styling removed.
-pub fn is_takeover(line: &str, route: &str, from: &str, cause: &str) -> bool {
-    let line = strip_ansi(line);
-    line.contains(TAKEOVER)
-        && names(&line, "route=", route)
-        && names(&line, "from=", from)
-        && names(&line, "cause=", cause)
 }
 
 /// The supervisor logs of `pod`, or `None` when they can't be read, such as
@@ -658,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn a_styled_takeover_line_matches_its_route_member_and_cause() {
+    fn a_styled_takeover_line_parses_to_its_fields() {
         let line = styled_takeover(
             ROUTE,
             "openshell-supervisor-abc-1",
@@ -666,35 +761,29 @@ mod tests {
             "leaving",
         );
         assert!(!line.contains("cause=leaving"), "the fixture is styled");
-        assert!(is_takeover(
-            &line,
-            ROUTE,
-            "openshell-supervisor-abc-1",
-            "leaving"
-        ));
-        assert!(!is_takeover(
-            &line,
-            ROUTE,
-            "openshell-supervisor-abc-1",
-            "expired"
-        ));
-        assert!(!is_takeover(
-            &line,
-            ROUTE,
-            "openshell-supervisor-abc-2",
-            "leaving"
-        ));
-        assert!(!is_takeover(
-            &line,
-            ROUTE,
-            "openshell-supervisor-abc",
-            "leaving"
-        ));
-        assert!(!is_takeover(
-            &line,
-            "rt-other",
-            "openshell-supervisor-abc-1",
-            "leaving"
-        ));
+        let takeover = Takeover::parse(&line).unwrap();
+        assert_eq!(
+            takeover,
+            Takeover {
+                route: ROUTE.to_string(),
+                from: "openshell-supervisor-abc-1".to_string(),
+                to: "openshell-supervisor-abc-2".to_string(),
+                term: 2,
+                cause: "leaving".to_string(),
+            }
+        );
+        assert!(takeover.is(ROUTE, "openshell-supervisor-abc-1", "leaving"));
+        assert!(!takeover.is(ROUTE, "openshell-supervisor-abc-1", "expired"));
+        assert!(!takeover.is(ROUTE, "openshell-supervisor-abc-2", "leaving"));
+        assert!(!takeover.is(ROUTE, "openshell-supervisor-abc", "leaving"));
+        assert!(!takeover.is("rt-other", "openshell-supervisor-abc-1", "leaving"));
+    }
+
+    #[test]
+    fn other_lines_are_not_takeovers() {
+        assert_eq!(
+            Takeover::parse(&supervisor_line(&format!("{ADMITTED} {ROUTE}"))),
+            None
+        );
     }
 }

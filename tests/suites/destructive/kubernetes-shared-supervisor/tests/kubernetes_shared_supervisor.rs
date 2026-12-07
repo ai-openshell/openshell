@@ -29,10 +29,10 @@ use kube_support::k8s_openapi::api::core::v1::{Pod, Secret, Service};
 use kube_support::kube::api::{DeleteParams, LogParams};
 use kube_support::{Cluster, KubeResultExt as _, Steps, WorkloadKind};
 use shared_supervisor_support::{
-    EXEC_PROBE_TIMEOUT, Placed, SUPERVISOR_CONTAINER, counts_past, create,
-    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation, is_takeover,
-    kill_abruptly, main_process, owner_of, policy, start_host, supervisor_deployment,
-    supervisor_pods, wait_for_owner, wait_until_attached,
+    EXEC_PROBE_TIMEOUT, Placed, RECOVERY_DEADLINE, SUPERVISOR_CONTAINER, counts_past, create,
+    create_on_member_other_than, expect_host_reachable, generation, kill_abruptly, main_process,
+    policy, start_host, supervisor_deployment, supervisor_pods, wait_for_owner,
+    wait_until_attached,
 };
 use sqlx::Row as _;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -42,14 +42,6 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-/// Bound on the takeover: membership expiry, a reconciliation pass, the
-/// replacement's startup, and the CLI's own retries.
-const RECOVERY_DEADLINE: Duration = Duration::from_mins(3);
-/// A member that announces it is leaving is drained within a reconciliation
-/// pass (2 s); an abruptly lost member is taken over only once its record
-/// expires (15 s TTL, refreshed every 2 s). A move this late cannot come from
-/// a leave.
-const EXPIRY_EVIDENCE: Duration = Duration::from_secs(10);
 /// What a supervisor logs as it begins to leave the pool.
 const LEAVING: &str = "pool member is leaving";
 
@@ -170,7 +162,6 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     // The owner is lost abruptly: its supervisor is killed without a chance
     // to announce that it is leaving or to hand anything over.
     let victim_logs = FollowedLogs::start(&cluster, &first_owner, &first_generation.route).await?;
-    let killed_at = tokio::time::Instant::now();
     let killed = kill_abruptly(&cluster, &first_owner).await?;
     steps.done(&format!("supervisor {first_owner} killed: {killed}"));
 
@@ -184,23 +175,15 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
         .context("the surviving member's workload keeps running")?;
 
     // The route moves only once the lost member's record expires, which a
-    // leaving member would not wait for.
-    let moved_after = poll_until(
-        &format!("another member to admit {}", first.name()),
-        RECOVERY_DEADLINE,
-        Duration::from_millis(500),
-        async || {
-            Ok(match owner_of(&cluster, &first_generation.route).await? {
-                Some(owner) if owner != first_owner => Poll::Ready(killed_at.elapsed()),
-                owner => Poll::Pending(format!("owner {owner:?}")),
-            })
-        },
-    )
-    .await?;
-    steps.done(&format!("another member admits {}", first.name()));
-    // The cause is the member's failure, not a leave: the lost supervisor
-    // logged nothing about leaving before it died, a gateway took the route
-    // over from it, and the move waited for its record to expire.
+    // leaving member would not wait for, and a gateway names that cause.
+    let failover = killed.failover(&cluster, &first_generation.route).await?;
+    steps.done(&format!(
+        "{} admits {} {:?} after the kill",
+        failover.replacement,
+        first.name(),
+        failover.after
+    ));
+    // Nor did the lost supervisor log anything about leaving before it died.
     let victim_lines = victim_logs.ended(&first_owner).await?;
     let left = victim_lines
         .iter()
@@ -209,24 +192,6 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     testkit::ensure!(
         left.is_empty(),
         "{first_owner} announced that it was leaving, so the kill ({killed}) was not abrupt: {left:?}"
-    );
-    // The gateway names the cause it saw: the member had no live record,
-    // not a leaving flag or a restarted process.
-    let takeover = gateway_log_lines(&cluster, &first_generation.route).await?;
-    testkit::ensure!(
-        takeover.iter().any(|line| is_takeover(
-            line,
-            &first_generation.route,
-            &first_owner,
-            "expired"
-        )),
-        "no gateway took {} over from {first_owner} because its record expired: {takeover:?}",
-        first_generation.route
-    );
-    testkit::ensure!(
-        moved_after >= EXPIRY_EVIDENCE,
-        "{} moved {moved_after:?} after the kill, sooner than its member's record could expire",
-        first.name()
     );
 
     // The lost owner's sandbox comes back through its new owner.
