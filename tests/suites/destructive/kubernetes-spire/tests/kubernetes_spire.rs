@@ -26,7 +26,7 @@ use kube_support::kube::api::{ListParams, Patch, PatchParams};
 use kube_support::{Cluster, KubeResultExt as _, strip_ansi};
 use shared_supervisor_support::{
     counts_past, gateway_log_lines, generation, is_takeover, kill_abruptly, main_process, owner_of,
-    wait_for_owner,
+    supervisor_pods, wait_for_owner,
 };
 use spire_support::{
     BrokerProbe, Setup, Spire, assert_no_spiffe_access, assert_sandbox_holds_no_spiffe_material,
@@ -177,6 +177,11 @@ async fn supervisor_failover_fences_the_lost_owners_broker_bearer(cx: &mut Conte
     testkit::require_disposable_gateway()?;
     let setup = Setup::start(cx).await?;
     let cluster = &setup.cluster;
+    let members = supervisor_pods(cluster).await?;
+    testkit::ensure!(
+        members.len() >= 2,
+        "failover needs two supervisor members, found {members:?}"
+    );
     let sandbox = setup.registered_sandbox(cx, "spf").await?;
     let id = sandbox.id().to_string();
     let saw = Setup::saw(&sandbox);

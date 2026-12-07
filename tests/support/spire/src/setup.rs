@@ -31,10 +31,6 @@ impl Setup {
         let cluster = Cluster::from_env().await?;
         let spire = Spire::from_env()?;
         let members = supervisor_pods(&cluster).await?;
-        testkit::ensure!(
-            members.len() >= 2,
-            "SPIFFE failover needs two supervisor members, found {members:?}"
-        );
         wait_until_attached(&cluster, &members).await?;
         let stored_token = format!("stored-{}", cx.run_id());
         let tokens = TokenService::start(stored_token.clone()).await?;
