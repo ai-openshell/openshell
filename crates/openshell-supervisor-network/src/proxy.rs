@@ -6573,6 +6573,7 @@ async fn handle_forward_proxy_inner(
             },
             |reason| crate::l7::L7Decision::deny(reason, Vec::new()),
         );
+        let force_deny = force_deny || l7_decision.hard;
         let crate::l7::L7Decision {
             allowed,
             ref reason,

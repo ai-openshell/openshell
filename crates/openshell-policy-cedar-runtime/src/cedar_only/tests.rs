@@ -2185,7 +2185,7 @@ fn query_params_reach_cedar_decoded() {
 }
 
 #[test]
-fn query_over_the_combination_cap_is_denied_with_a_reason() {
+fn query_over_the_combination_cap_is_a_hard_denial_with_a_reason() {
     let engine = CedarOnlyEngine::from_policy_str(QUERY_POLICY).expect("policy parses");
     let tunnel = engine.l7_handle(engine.current_generation());
     let values: Vec<String> = (0..=openshell_policy_cedar::MAX_QUERY_COMBINATIONS)
@@ -2193,12 +2193,24 @@ fn query_over_the_combination_cap_is_denied_with_a_reason() {
         .collect();
     let values: Vec<&str> = values.iter().map(String::as_str).collect();
     let L7Decision {
-        allowed, reason, ..
+        allowed,
+        reason,
+        hard,
+        ..
     } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values)]))
         .expect("an over-cap query is a decision, not an error");
     assert!(!allowed);
+    // Blocked under audit too, not forwarded as a policy denial would be.
+    assert!(hard);
     assert!(reason.contains("value combinations"), "{reason}");
+    // It admits no token-grant owner either.
+    assert!(
+        tunnel
+            .admitted_token_grant_owners(&ctx(), &with_query(&[("tag", &values)]))
+            .expect("owners")
+            .is_empty()
+    );
     let L7Decision { allowed, .. } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values[1..])]))
         .unwrap();

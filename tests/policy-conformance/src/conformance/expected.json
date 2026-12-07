@@ -1227,7 +1227,7 @@
   "opa.rs L7_TEST_DATA query_api": {
     "0: opa.rs::l7_query_glob_allows_matching_duplicate_values / request": "allow",
     "10: query_api/repeated values over the combination cap / request": {
-      "cedar": "deny",
+      "cedar": "hard deny",
       "yaml": "allow"
     },
     "1: opa.rs::l7_query_glob_denies_on_mismatched_duplicate_value / request": "deny",

@@ -127,6 +127,10 @@ pub struct L7Decision {
     /// Sorted policies that decided the request: those that allowed it, or
     /// those whose deny rules matched. Empty when no policy decided it.
     pub matched_policies: Vec<String>,
+    /// The request is refused in every enforcement mode, as a malformed
+    /// request is: under audit it is blocked, not forwarded. Set only by
+    /// [`Self::hard_deny`].
+    pub hard: bool,
 }
 
 impl L7Decision {
@@ -136,6 +140,7 @@ impl L7Decision {
             allowed: true,
             reason: String::new(),
             matched_policies: sorted(matched_policies),
+            hard: false,
         }
     }
 
@@ -145,6 +150,17 @@ impl L7Decision {
             allowed: false,
             reason: reason.into(),
             matched_policies: sorted(matched_policies),
+            hard: false,
+        }
+    }
+
+    /// A denial the engine requires in every enforcement mode, such as a
+    /// request it cannot evaluate within its limits.
+    #[must_use]
+    pub fn hard_deny(reason: impl Into<String>) -> Self {
+        Self {
+            hard: true,
+            ..Self::deny(reason, Vec::new())
         }
     }
 

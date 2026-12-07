@@ -318,7 +318,9 @@ impl CedarL7TunnelEngine {
     /// `staged_audit` asks for it.
     ///
     /// A query with too many value combinations to evaluate, or a request
-    /// field over the engine's length cap, is denied with that reason.
+    /// field over the engine's length cap, is a hard denial with that reason:
+    /// networking blocks it in both enforcement modes, as it blocks a
+    /// malformed request, rather than forwarding it on an audit path.
     fn evaluate_one(
         cedar: &CedarEngine,
         ctx: &crate::L7PolicyContext,
@@ -332,7 +334,7 @@ impl CedarL7TunnelEngine {
                 error @ (CedarEngineError::TooManyQueryCombinations { .. }
                 | CedarEngineError::RequestFieldTooLong { .. }),
             ) => {
-                return Ok(L7Decision::deny(error.to_string(), Vec::new()));
+                return Ok(L7Decision::hard_deny(error.to_string()));
             }
             Err(error) => return Err(miette::miette!("{error}")),
         };
