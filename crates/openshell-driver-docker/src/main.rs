@@ -7,9 +7,13 @@ use std::path::PathBuf;
 use clap::Parser;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
+use openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
+use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_driver_docker::{ComputeDriverService, DockerComputeConfig, DockerComputeDriver};
 use tracing::info;
+
+mod serve;
 
 #[derive(Debug, Parser)]
 #[command(name = "openshell-driver-docker", version = VERSION)]
@@ -44,8 +48,8 @@ struct Args {
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
 
-    #[arg(long, env = "OPENSHELL_OTLP_ENDPOINT")]
-    otlp_endpoint: Option<String>,
+    #[command(flatten)]
+    otlp: SupervisorOtlpArgs,
 
     #[arg(long, env = "OPENSHELL_GATEWAY_NAME")]
     gateway_name: Option<String>,
@@ -53,17 +57,27 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(code) = serve::dispatch().await {
+        std::process::exit(code);
+    }
     let args = Args::parse();
     let _tracing = openshell_otel::install_driver_tracing(
         openshell_driver_docker::otel_tracing::TRACING,
         openshell_otel::DriverTracingConfig {
-            endpoint: args.otlp_endpoint.as_deref(),
+            endpoint: args.otlp.endpoint.as_deref(),
+            protocol: args.otlp.protocol.into(),
+            ca_file: args.otlp.ca_file.as_deref(),
+            cert_file: args.otlp.cert_file.as_deref(),
+            key_file: args.otlp.key_file.as_deref(),
             gateway_name: args.gateway_name.as_deref(),
             service_version: VERSION,
             log_level: &args.log_level,
+            ansi: openshell_core::color::stdout_ansi(),
         },
     );
+    args.otlp.warn_deprecated();
 
+    let supervisor_otlp = args.otlp.supervisor_otlp();
     let config_source = std::fs::read_to_string(&args.config).into_diagnostic()?;
     let mut docker_config: DockerComputeConfig =
         toml::from_str(&config_source).into_diagnostic()?;
@@ -77,8 +91,9 @@ async fn main() -> Result<()> {
     if let Some(image) = args.supervisor_image {
         docker_config.supervisor_image = Some(image);
     }
-    docker_config.supervisor_otlp_endpoint = args.otlp_endpoint.clone();
-    let driver = DockerComputeDriver::new(args.gateway_bind, &args.log_level, &docker_config)
+    docker_config.supervisor_otlp = supervisor_otlp;
+    docker_config.supervisor_gateway_name = args.gateway_name.clone();
+    let driver = DockerComputeDriver::new(args.gateway_bind, &args.log_level, &docker_config, None)
         .await
         .into_diagnostic()?;
 
@@ -87,9 +102,11 @@ async fn main() -> Result<()> {
     let _cleanup =
         openshell_core::external_driver_socket::SocketCleanup::new(args.bind_socket.clone());
     info!(socket = %args.bind_socket.display(), "Starting Docker compute driver");
+    let service = ComputeDriverService::new(driver);
     tonic::transport::Server::builder()
         .layer(openshell_otel::compute_driver_rpc_layer())
-        .add_service(ComputeDriverServer::new(ComputeDriverService::new(driver)))
+        .add_service(ComputeDriverServer::new(service.clone()))
+        .add_service(ComputeDriverConfigurationUpdatesServer::new(service))
         .serve_with_incoming_shutdown(
             openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
             shutdown_signal(),

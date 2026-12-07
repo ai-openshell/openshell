@@ -9,7 +9,10 @@ use std::num::{NonZeroI64, NonZeroU64};
 use std::path::PathBuf;
 use tracing::info;
 
+mod serve;
+
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
+use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_core::{AppArmorProfile, ImagePullPolicy, VERSION};
 use openshell_driver_podman::config::{DEFAULT_NETWORK_NAME, DEFAULT_PODMAN_STOP_TIMEOUT_SECS};
 use openshell_driver_podman::{ComputeDriverService, PodmanComputeConfig, PodmanComputeDriver};
@@ -39,8 +42,8 @@ struct Args {
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
 
-    #[arg(long, env = "OPENSHELL_OTLP_ENDPOINT")]
-    otlp_endpoint: Option<String>,
+    #[command(flatten)]
+    otlp: SupervisorOtlpArgs,
 
     #[arg(long, env = "OPENSHELL_GATEWAY_NAME")]
     gateway_name: Option<String>,
@@ -174,6 +177,22 @@ struct Args {
     #[arg(long, env = "OPENSHELL_SANDBOX_PROXY_CA_BUNDLE")]
     sandbox_proxy_ca_bundle: Option<String>,
 
+    /// Path (on the gateway host) to a PEM CA bundle trusted for direct
+    /// (non-proxied), policy-inspected HTTPS egress to destinations signed by
+    /// a private CA. Unlike `--sandbox-proxy-ca-bundle`, this applies
+    /// regardless of whether a corporate proxy is configured. Bind-mounted
+    /// read-only into the supervisor container.
+    #[arg(long, env = "OPENSHELL_SANDBOX_ADDITIONAL_CA_BUNDLE")]
+    sandbox_additional_ca_bundle: Option<String>,
+    /// AAAA handling for the supervisor's mediated policy DNS: `auto`,
+    /// `enabled` or `disabled`.
+    #[arg(long, env = "OPENSHELL_SANDBOX_POLICY_DNS_IPV6_EGRESS")]
+    sandbox_policy_dns_ipv6_egress: Option<openshell_core::PolicyDnsIpv6Egress>,
+
+    /// NAT64 prefixes (RFC 6052 CIDRs) of the sandbox network.
+    #[arg(long, env = "OPENSHELL_SANDBOX_NAT64_PREFIXES", value_delimiter = ',')]
+    sandbox_nat64_prefixes: Vec<String>,
+
     /// User namespace mode for sandbox containers (e.g. `auto`).
     /// When unset, containers use the default user namespace.
     #[arg(long, env = "OPENSHELL_PODMAN_USERNS")]
@@ -196,56 +215,75 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(code) = serve::dispatch().await {
+        std::process::exit(code);
+    }
     let args = Args::parse();
     let _tracing = openshell_otel::install_driver_tracing(
         openshell_driver_podman::otel_tracing::TRACING,
         openshell_otel::DriverTracingConfig {
-            endpoint: args.otlp_endpoint.as_deref(),
+            endpoint: args.otlp.endpoint.as_deref(),
+            protocol: args.otlp.protocol.into(),
+            ca_file: args.otlp.ca_file.as_deref(),
+            cert_file: args.otlp.cert_file.as_deref(),
+            key_file: args.otlp.key_file.as_deref(),
             gateway_name: args.gateway_name.as_deref(),
             service_version: VERSION,
             log_level: &args.log_level,
+            ansi: openshell_core::color::stdout_ansi(),
         },
     );
+    args.otlp.warn_deprecated();
 
-    let driver = PodmanComputeDriver::new(PodmanComputeConfig {
-        allow_driver_config: args.admission_config_json.allow_driver_config,
-        resource_admission: args.admission_config_json.resource_admission.clone(),
-        socket_path: args.podman_socket,
-        default_image: args.sandbox_image.unwrap_or_default(),
-        image_pull_policy: args.sandbox_image_pull_policy,
-        grpc_endpoint: args.grpc_endpoint.unwrap_or_default(),
-        supervisor_otlp_endpoint: args.otlp_endpoint.clone(),
-        gateway_port: args.gateway_port,
-        host_gateway_ip: args
-            .host_gateway_ip
-            .unwrap_or_else(PodmanComputeConfig::default_host_gateway_ip),
-        ssh_socket_path: args.sandbox_ssh_socket_path,
-        network_name: args.network_name,
-        stop_timeout_secs: args.stop_timeout,
-        sandbox_runtime_image: args
-            .sandbox_runtime_image
-            .unwrap_or_else(openshell_core::config::default_sandbox_runtime_image),
-        supervisor_image: args
-            .supervisor_image
-            .unwrap_or_else(openshell_core::config::default_supervisor_image),
-        guest_tls_ca: args.podman_tls_ca,
-        guest_tls_cert: args.podman_tls_cert,
-        guest_tls_key: args.podman_tls_key,
-        provider_spiffe_workload_api_socket: args.provider_spiffe_workload_api_socket,
-        app_armor_profile: args.app_armor_profile,
-        sandbox_pids_limit: args.sandbox_pids_limit,
-        health_check_interval_secs: args.health_check_interval_secs,
-        https_proxy: args.sandbox_https_proxy,
-        no_proxy: args.sandbox_no_proxy,
-        proxy_auth_file: args.sandbox_proxy_auth_file,
-        proxy_auth_allow_insecure: args.sandbox_proxy_auth_allow_insecure,
-        proxy_connect_by_hostname: args.sandbox_proxy_connect_by_hostname,
-        proxy_ca_bundle: args.sandbox_proxy_ca_bundle,
-        userns: args.userns,
-        uidmap: args.uidmap,
-        gidmap: args.gidmap,
-        enable_bind_mounts: args.enable_bind_mounts,
-    })
+    let supervisor_otlp = args.otlp.supervisor_otlp();
+    // External drivers have no gateway-local staged artifact. Do not accept
+    // a path or silently emulate destination-CA delivery outside the gateway.
+    let driver = PodmanComputeDriver::new(
+        PodmanComputeConfig {
+            allow_driver_config: args.admission_config_json.allow_driver_config,
+            resource_admission: args.admission_config_json.resource_admission.clone(),
+            socket_path: args.podman_socket,
+            default_image: args.sandbox_image.unwrap_or_default(),
+            image_pull_policy: args.sandbox_image_pull_policy,
+            grpc_endpoint: args.grpc_endpoint.unwrap_or_default(),
+            supervisor_otlp,
+            supervisor_gateway_name: args.gateway_name.clone(),
+            gateway_port: args.gateway_port,
+            host_gateway_ip: args
+                .host_gateway_ip
+                .unwrap_or_else(PodmanComputeConfig::default_host_gateway_ip),
+            ssh_socket_path: args.sandbox_ssh_socket_path,
+            network_name: args.network_name,
+            stop_timeout_secs: args.stop_timeout,
+            sandbox_runtime_image: args
+                .sandbox_runtime_image
+                .unwrap_or_else(openshell_core::config::default_sandbox_runtime_image),
+            supervisor_image: args
+                .supervisor_image
+                .unwrap_or_else(openshell_core::config::default_supervisor_image),
+            guest_tls_ca: args.podman_tls_ca,
+            guest_tls_cert: args.podman_tls_cert,
+            guest_tls_key: args.podman_tls_key,
+            provider_spiffe_workload_api_socket: args.provider_spiffe_workload_api_socket,
+            app_armor_profile: args.app_armor_profile,
+            sandbox_pids_limit: args.sandbox_pids_limit,
+            health_check_interval_secs: args.health_check_interval_secs,
+            https_proxy: args.sandbox_https_proxy,
+            no_proxy: args.sandbox_no_proxy,
+            proxy_auth_file: args.sandbox_proxy_auth_file,
+            proxy_auth_allow_insecure: args.sandbox_proxy_auth_allow_insecure,
+            proxy_connect_by_hostname: args.sandbox_proxy_connect_by_hostname,
+            proxy_ca_bundle: args.sandbox_proxy_ca_bundle,
+            additional_ca_bundle: args.sandbox_additional_ca_bundle,
+            policy_dns_ipv6_egress: args.sandbox_policy_dns_ipv6_egress,
+            nat64_prefixes: args.sandbox_nat64_prefixes,
+            userns: args.userns,
+            uidmap: args.uidmap,
+            gidmap: args.gidmap,
+            enable_bind_mounts: args.enable_bind_mounts,
+        },
+        None,
+    )
     .await
     .into_diagnostic()?;
 
@@ -335,7 +373,7 @@ mod tests {
         .expect("OTLP configuration should be accepted");
 
         assert_eq!(
-            args.otlp_endpoint.as_deref(),
+            args.otlp.endpoint.as_deref(),
             Some("http://collector.internal:4317")
         );
         assert_eq!(args.gateway_name.as_deref(), Some("production-us-west"));

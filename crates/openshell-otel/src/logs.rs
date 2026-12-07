@@ -1,19 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP/gRPC log export support.
+//! OTLP log export support.
 
 use opentelemetry_otlp::LogExporter;
 
-use crate::{OtlpTarget, SetupError};
+use crate::{OtlpTarget, Protocol, SetupError};
 
 impl OtlpTarget {
     /// Build a log exporter for this target. Callers attach
     /// [`Self::resource`] to it.
     pub fn log_exporter(&self) -> Result<LogExporter, SetupError> {
-        Ok(self
-            .configure(LogExporter::builder().with_tonic())
-            .build()?)
+        self.check_tls()?;
+        match self.protocol {
+            Protocol::Grpc => Ok(self
+                .configure(LogExporter::builder().with_tonic())
+                .build()?),
+            Protocol::HttpProtobuf => Ok(self
+                .configure_http(
+                    LogExporter::builder().with_http(),
+                    "v1/logs",
+                    "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
+                )?
+                .build()?),
+        }
     }
 }
 
