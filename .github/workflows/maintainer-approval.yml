@@ -11,8 +11,7 @@ permissions: {}
 
 jobs:
   review-event:
-    # The trusted publisher consumes the workflow_run event. No runner is needed.
     if: ${{ false }}
     runs-on: ubuntu-latest
     steps:
-      - run: 'true'
+      - run: echo "Review received for maintainer approval evaluation"
