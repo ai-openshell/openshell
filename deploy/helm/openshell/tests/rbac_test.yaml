@@ -169,11 +169,21 @@ tests:
             apiGroups: [""]
             resources: ["secrets"]
             verbs: ["create", "delete"]
+      # The workspace PVC, and the one shared image-cache PVC per workload
+      # image reference (patched once with the "prepared" stamp).
       - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["persistentvolumeclaims"]
+            verbs: ["create", "get", "delete", "patch"]
+      # The image prep Job that turns a sandbox's own OCI image into the
+      # read-only ext4 filesystem the guest mounts.
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["batch"]
+            resources: ["jobs"]
             verbs: ["create", "get", "delete"]
       - contains:
           path: rules

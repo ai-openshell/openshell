@@ -48,9 +48,19 @@ rules:
     resources: ["secrets"]
     verbs: ["create", "delete"]
   # The per-sandbox workspace PVC: created once, read by exact name on
-  # teardown, deleted by exact name with a UID precondition.
+  # teardown, deleted by exact name with a UID precondition. The one
+  # shared read-only image-cache PVC per workload image reference is
+  # created the same way, and patched once (the "prepared" stamp that is
+  # the cache hit).
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "delete", "patch"]
+  # The image prep Job: created once per workload image reference, read by
+  # exact name for its Complete/Failed conditions, deleted with the cache
+  # (and by its own ttlSecondsAfterFinished). It is the only workload that
+  # runs a sandbox's own image, and it never gets a ServiceAccount token.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
     verbs: ["create", "get", "delete"]
   # The egress fence, the namespace-wide launcher isolation floor, and
   # the control-ingress policy: created, verified by exact name (get),
