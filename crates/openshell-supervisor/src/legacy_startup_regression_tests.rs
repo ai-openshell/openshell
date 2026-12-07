@@ -297,6 +297,7 @@ async fn config_push_regression_legacy_gateway_never_observes_ready_before_workl
         container_image_uid: None,
         openshell_endpoint: Some(endpoint),
         gateway_home: None,
+        accepted_gateway: None,
         policy_rules: None,
         policy_data: None,
         ssh_socket_path: None,

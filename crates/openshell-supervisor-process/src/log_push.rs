@@ -11,7 +11,7 @@ use openshell_core::grpc_client::{CachedOpenShellClient, GatewayEndpoint};
 use openshell_core::proto::{PushSandboxLogsRequest, SandboxLogLine};
 use std::cell::RefCell;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
@@ -161,19 +161,24 @@ pub const LOG_PUSH_QUEUE_LINES: usize = 1024;
 pub fn spawn_log_push_task(
     gateway: GatewayEndpoint,
     sandbox_id: String,
+    parent: Option<watch::Receiver<Option<String>>>,
 ) -> (mpsc::Sender<SandboxLogLine>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<SandboxLogLine>(LOG_PUSH_QUEUE_LINES);
-    (tx, start_log_push(gateway, sandbox_id, rx))
+    (tx, start_log_push(gateway, sandbox_id, rx, parent))
 }
 
 /// Push lines from a queue created before the caller's runtime, with the
 /// owning sandbox's gateway credentials.
+///
+/// Lines go to the sandbox's parent gateway, the endpoint `parent` holds,
+/// once known, and to `gateway` before that.
 pub fn start_log_push(
     gateway: GatewayEndpoint,
     sandbox_id: String,
     lines: mpsc::Receiver<SandboxLogLine>,
+    parent: Option<watch::Receiver<Option<String>>>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run_push_loop(gateway, sandbox_id, lines))
+    tokio::spawn(run_push_loop(gateway, sandbox_id, lines, parent))
 }
 
 /// Maximum backoff delay between reconnection attempts.
@@ -187,6 +192,7 @@ async fn run_push_loop(
     gateway: GatewayEndpoint,
     sandbox_id: String,
     mut rx: mpsc::Receiver<SandboxLogLine>,
+    mut parent: Option<watch::Receiver<Option<String>>>,
 ) {
     let mut batch = Vec::with_capacity(LOG_PUSH_BATCH_LINES);
     let mut backoff = INITIAL_BACKOFF;
@@ -197,7 +203,11 @@ async fn run_push_loop(
         attempt += 1;
 
         // --- Connect ---
-        let client = match CachedOpenShellClient::connect(&gateway).await {
+        let target = parent
+            .as_mut()
+            .and_then(|parent| parent.borrow_and_update().clone())
+            .map_or_else(|| gateway.clone(), |url| gateway.with_url(url));
+        let client = match CachedOpenShellClient::connect(&target).await {
             Ok(c) => {
                 if attempt > 1 {
                     eprintln!("openshell: log push reconnected (attempt {attempt})");
@@ -294,6 +304,20 @@ async fn run_push_loop(
                     // The gRPC streaming call ended (server closed / error).
                     fatal_auth = rpc_done.unwrap_or(false);
                     break true;
+                }
+                changed = async {
+                    match parent.as_mut() {
+                        Some(parent) => parent.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        parent = None;
+                        continue;
+                    }
+                    // Lines already queued on this stream still reach the old
+                    // gateway, which forwards them to the parent.
+                    break false;
                 }
             }
         };

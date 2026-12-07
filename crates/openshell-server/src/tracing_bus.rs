@@ -4,12 +4,12 @@
 //! Capture openshell-server tracing logs for streaming over gRPC.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use openshell_core::proto::{SandboxLogLine, SandboxStreamEvent};
 use openshell_ocsf::OCSF_TARGET;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
@@ -23,6 +23,33 @@ pub struct TracingLogBus {
     inner: Arc<Mutex<Inner>>,
     pub(crate) platform_event_bus: PlatformEventBus,
     seq: SeqAllocator,
+    router: Router,
+}
+
+/// Queue that takes every published event once [`TracingLogBus::route_to`]
+/// runs, so the router can buffer it on the sandbox's log home.
+pub type RoutedEvents = mpsc::Sender<(String, SandboxStreamEvent)>;
+
+/// Shared by both buses, so either routes once one is installed.
+type Router = Arc<OnceLock<RoutedEvents>>;
+
+/// `event` back when no router is installed and this bus buffers it itself.
+fn route(
+    router: &Router,
+    sandbox_id: &str,
+    event: SandboxStreamEvent,
+) -> Option<SandboxStreamEvent> {
+    let Some(router) = router.get() else {
+        return Some(event);
+    };
+    // Tracing callers cannot wait, so a full queue drops the event.
+    if router.try_send((sandbox_id.to_string(), event)).is_err() {
+        crate::gateway_metrics::record_log_events_dropped(
+            crate::gateway_metrics::LogEventDrop::QueueFull,
+            1,
+        );
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -291,12 +318,34 @@ impl TracingLogBus {
         // One allocator, shared with the platform event bus so both draw from
         // a single per-sandbox cursor space.
         let seq = SeqAllocator::default();
+        let router = Router::default();
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 per_id: HashMap::new(),
             })),
-            platform_event_bus: PlatformEventBus::new(seq.clone()),
+            platform_event_bus: PlatformEventBus::new(seq.clone(), router.clone()),
             seq,
+            router,
+        }
+    }
+
+    /// Send every event published from now on, on either bus, to `router`
+    /// instead of buffering it. The router hands back the ones this replica
+    /// keeps through [`Self::publish_here`]. Only the first call takes effect.
+    pub fn route_to(&self, router: RoutedEvents) {
+        let _ = self.router.set(router);
+    }
+
+    /// Buffer an event on this replica, on the bus its payload belongs to,
+    /// bypassing the router.
+    pub fn publish_here(&self, sandbox_id: &str, event: SandboxStreamEvent) {
+        if matches!(
+            event.payload,
+            Some(openshell_core::proto::sandbox_stream_event::Payload::Log(_))
+        ) {
+            self.publish_locally(sandbox_id, event, Self::DEFAULT_TAIL);
+        } else {
+            self.platform_event_bus.publish_locally(sandbox_id, event);
         }
     }
 
@@ -496,7 +545,13 @@ impl TracingLogBus {
     /// Default tail buffer capacity (lines per sandbox).
     const DEFAULT_TAIL: usize = 2000;
 
-    fn publish(&self, sandbox_id: &str, mut event: SandboxStreamEvent, tail_cap: usize) {
+    fn publish(&self, sandbox_id: &str, event: SandboxStreamEvent, tail_cap: usize) {
+        if let Some(event) = route(&self.router, sandbox_id, event) {
+            self.publish_locally(sandbox_id, event, tail_cap);
+        }
+    }
+
+    fn publish_locally(&self, sandbox_id: &str, mut event: SandboxStreamEvent, tail_cap: usize) {
         // Hold the cursor space across the tail insert so a teardown cannot
         // reset the counter between allocation and insertion. Lock order is
         // allocator -> bus map, matching `remove` and `close`.
@@ -1100,6 +1155,32 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_router_takes_every_publish_until_published_here() {
+        let bus = TracingLogBus::new();
+        let (router_tx, mut router_rx) = mpsc::channel(8);
+        bus.route_to(router_tx);
+        let sandbox_id = "sb-routed";
+        bus.publish_external(make_log_event(sandbox_id, "line"));
+        bus.platform_event_bus.publish(
+            sandbox_id,
+            SandboxStreamEvent {
+                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
+                    openshell_core::proto::PlatformEvent::default(),
+                )),
+                cursor: String::new(),
+            },
+        );
+        assert!(bus.tail(sandbox_id, 10).is_empty());
+        assert!(bus.platform_event_bus.tail(sandbox_id, 10).is_empty());
+
+        while let Ok((id, event)) = router_rx.try_recv() {
+            bus.publish_here(&id, event);
+        }
+        assert_eq!(bus.tail(sandbox_id, 10).len(), 1);
+        assert_eq!(bus.platform_event_bus.tail(sandbox_id, 10).len(), 1);
+    }
+
+    #[test]
     fn publish_after_close_drops_without_recreating_buffers() {
         // The issue's leak: late publishers used to re-create the buffers a
         // deleted sandbox's cleanup had just freed, and nothing ever freed them
@@ -1323,7 +1404,7 @@ mod tests {
 
     #[test]
     fn platform_event_bus_remove_cleans_up() {
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         let sandbox_id = "sb-4";
 
         let mut rx = bus.subscribe(sandbox_id);
@@ -1348,7 +1429,7 @@ mod tests {
 
     #[test]
     fn platform_event_bus_subscribe_after_remove_creates_fresh_channel() {
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         let sandbox_id = "sb-5";
 
         let _old_rx = bus.subscribe(sandbox_id);
@@ -1366,7 +1447,7 @@ mod tests {
 
     #[test]
     fn platform_event_bus_remove_nonexistent_is_noop() {
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         // Should not panic
         bus.remove("nonexistent");
     }
@@ -1375,7 +1456,7 @@ mod tests {
     fn platform_event_bus_tail_returns_buffered_events() {
         use openshell_core::proto::{PlatformEvent, sandbox_stream_event};
 
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         let sandbox_id = "sb-6";
 
         // Publish some events
@@ -1420,14 +1501,14 @@ mod tests {
 
     #[test]
     fn platform_event_bus_tail_empty_sandbox() {
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         let events = bus.tail("nonexistent", 10);
         assert!(events.is_empty());
     }
 
     #[test]
     fn platform_event_bus_remove_clears_tail() {
-        let bus = PlatformEventBus::new(SeqAllocator::default());
+        let bus = PlatformEventBus::new(SeqAllocator::default(), Router::default());
         let sandbox_id = "sb-7";
 
         let evt = SandboxStreamEvent {
@@ -1449,6 +1530,7 @@ mod tests {
 pub(crate) struct PlatformEventBus {
     inner: Arc<Mutex<Inner>>,
     seq: SeqAllocator,
+    router: Router,
 }
 
 impl PlatformEventBus {
@@ -1458,12 +1540,13 @@ impl PlatformEventBus {
 
     /// Build a platform event bus sharing `seq` with its owning `TracingLogBus`
     /// so both stamp cursors from the same per-sandbox sequence.
-    fn new(seq: SeqAllocator) -> Self {
+    fn new(seq: SeqAllocator, router: Router) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 per_id: HashMap::new(),
             })),
             seq,
+            router,
         }
     }
 
@@ -1483,7 +1566,13 @@ impl PlatformEventBus {
             .subscribe()
     }
 
-    pub(crate) fn publish(&self, sandbox_id: &str, mut event: SandboxStreamEvent) {
+    pub(crate) fn publish(&self, sandbox_id: &str, event: SandboxStreamEvent) {
+        if let Some(event) = route(&self.router, sandbox_id, event) {
+            self.publish_locally(sandbox_id, event);
+        }
+    }
+
+    fn publish_locally(&self, sandbox_id: &str, mut event: SandboxStreamEvent) {
         // Hold the cursor space across the tail insert (same allocator -> map
         // lock order as `TracingLogBus::publish`), so teardown cannot reset the
         // counter underneath an in-flight publish.

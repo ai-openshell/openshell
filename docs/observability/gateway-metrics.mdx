@@ -197,6 +197,7 @@ that owns a sandbox's supervisor session:
 |---|---|---|---|
 | `openshell_server_routed_request_attempts_total` | Counter | `operation`, `route`, `relay_kind`, `outcome`, `grpc_code` | Local relay setup and outbound peer attempts, counted once when they finish or are cancelled. Each retry counts separately. |
 | `openshell_server_peer_request_duration_seconds` | Histogram | `operation`, `outcome` | Latency of outbound peer requests only (`route="peer"`). For relays, until the owner's supervisor claimed the relay. |
+| `openshell_server_sandbox_log_events_dropped_total` | Counter | `reason` | Sandbox log lines and platform events dropped on their way to the replica that keeps the sandbox's logs. `reason="queue_full"` means this replica produced them faster than it could forward them; `reason="forward_failed"` means that replica did not accept them. |
 
 Mutation locks:
 
