@@ -106,11 +106,11 @@ jobs:
           if [ "${UPGRADE_SOURCE}" = "true" ]; then
             selection+=(--upgrade-source)
           fi
-          # Listing rows needs only the runner binary, not the VM and build
-          # tools the wrapped runner brings. Retry dependency preparation,
-          # then list the rows once.
-          nix build --no-link .#openshell-test-runner-unwrapped || nix build --no-link .#openshell-test-runner-unwrapped
-          matrix=$(nix run .#openshell-test-runner-unwrapped -- matrix \
+          # openshell-test-matrix is the runner without the VM tools, which
+          # listing rows doesn't need. Retry dependency preparation, then list
+          # the rows once.
+          nix build --no-link .#openshell-test-matrix || nix build --no-link .#openshell-test-matrix
+          matrix=$(nix run .#openshell-test-matrix -- matrix \
             --file tests/suites/ci-matrix.yaml "${selection[@]}")
           echo "$matrix"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
