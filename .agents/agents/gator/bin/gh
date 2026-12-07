@@ -348,36 +348,76 @@ guard_gator_approval_checks() {
 
 guard_gator_selected_suites() {
     local repo="$1" commit="$2" pull="$3"
-    local selected pages
+    # Keep this mapping aligned with workflow/job names; gh_guard_test checks it.
+    local catalog='[
+        {"labels":["test:e2e","test:e2e:continuity"],"workflow":"branch-e2e.yml","job":"Core E2E result"},
+        {"labels":["test:e2e-kubernetes"],"workflow":"branch-e2e.yml","job":"Kubernetes HA E2E result"},
+        {"labels":["test:e2e-kubernetes"],"workflow":"branch-e2e.yml","job":"Kubernetes Credential Drivers E2E result"},
+        {"labels":["test:e2e:continuity"],"workflow":"branch-e2e.yml","job":"continuity-integration / E2E suites result"},
+        {"labels":["test:windows"],"workflow":"windows-msvc.yml","job":"PR lint and test (x64)"},
+        {"labels":["test:windows"],"workflow":"windows-msvc.yml","job":"PR lint and test (arm64)"}
+    ]'
+    local selected workflows workflow pages runs run jobs result job found
     selected="$(jq -ce '
         [.labels[]?.name] as $labels |
-        [
-            (if any($labels[]; . == "test:e2e" or . == "test:e2e:continuity")
-             then "Core E2E result" else empty end),
-            (if $labels | index("test:e2e-kubernetes")
-             then "Kubernetes HA E2E result", "Kubernetes Credential Drivers E2E result" else empty end),
-            (if $labels | index("test:e2e:continuity")
-             then "continuity-integration / E2E suites result" else empty end),
-            (if $labels | index("test:windows")
-             then "PR lint and test (x64)", "PR lint and test (arm64)" else empty end)
-        ]
-    ' <<< "$pull")" || return 21
+        $catalog | map(select(any(.labels[]; . as $label | $labels | index($label))))
+    ' --argjson catalog "$catalog" <<< "$pull")" || return 21
     [[ "$selected" != "[]" ]] || return 0
 
-    # Suite result jobs enforce their applicable upstream jobs. Unlike the
-    # synthetic E2E status, a skipped result is not evidence of test execution.
-    pages="$("$REAL_GH" api "repos/$repo/commits/$commit/check-runs?per_page=100" --paginate --slurp)" || return 21
-    if ! jq -e --arg head "$commit" --argjson selected "$selected" '
-        [ .[].check_runs[] |
-          select(.app.id == 15368 and .head_sha == $head) ]
-        | group_by(.name) | map(max_by(.id)) as $checks
-        | all($selected[]; . as $name |
-            any($checks[]; .name == $name and
-                .status == "completed" and .conclusion == "success"))
-    ' <<< "$pages" >/dev/null; then
-        echo "openshell-agent: Gator approval requires successful current-head results for every selected test suite" >&2
-        return 23
-    fi
+    workflows="$(jq -r '[.[].workflow] | unique[]' <<< "$selected")" || return 21
+    while IFS= read -r workflow; do
+        # Check runs default to latest-by-name, hiding older applicable runs.
+        # Enumerate workflow executions on this head instead, including history.
+        pages="$("$REAL_GH" api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$commit&event=pull_request&per_page=100" --paginate --slurp)" || return 21
+        runs="$(jq -ce --arg head "$commit" --arg path ".github/workflows/$workflow" '
+            [.[].workflow_runs[] | select(.head_sha == $head and .event == "pull_request" and .path == $path)]
+            | sort_by(.id) | reverse
+        ' <<< "$pages")" || return 21
+        local required_jobs
+        required_jobs="$(jq -r --arg workflow "$workflow" '.[] | select(.workflow == $workflow) | .job' <<< "$selected")" || return 21
+        # Inspect each run once, retaining per-suite latest-applicable results.
+        found='{}'
+        while IFS= read -r run; do
+            [[ -n "$run" ]] || continue
+            local run_id
+            run_id="$(jq -er '.id | numbers' <<< "$run")" || return 21
+            pages="$("$REAL_GH" api "repos/$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" --paginate --slurp)" || return 21
+            jobs="$(jq -ce '[.[].jobs[]]' <<< "$pages")" || return 21
+            while IFS= read -r job; do
+                [[ "$(jq -r --arg job "$job" 'has($job)' <<< "$found")" == false ]] || continue
+                result="$(jq -er --arg job "$job" --arg workflow "$workflow" --argjson run "$run" '
+                    def success: .status == "completed" and .conclusion == "success";
+                    def skipped: .status == "completed" and .conclusion == "skipped";
+                    . as $jobs |
+                    ([.[] | select(.name == $job)] | max_by(.id)) as $check |
+                    if ($run | .status == "completed" and (.conclusion | IN("success", "skipped"))) and
+                       (($workflow == "windows-msvc.yml" and length > 0 and all(.[]; skipped)) or
+                        ($workflow == "branch-e2e.yml" and
+                         any(.[]; .name == "Resolve PR metadata" and success) and
+                         (($check != null and ($check | skipped)) or
+                          any(.[]; .name == "version" and skipped))))
+                    then "not_applicable"
+                    elif $check == null then "missing result"
+                    elif ($check | success) then "success"
+                    else ($check.status + "/" + ($check.conclusion // "pending"))
+                    end
+                ' <<< "$jobs")" || return 21
+                [[ "$result" != not_applicable ]] || continue
+                if [[ "$result" != success ]]; then
+                    echo "openshell-agent: selected suite '$job' in $workflow run $run_id: $result on $commit; approval withheld" >&2
+                    return 23
+                fi
+                found="$(jq -c --arg job "$job" '.[$job] = true' <<< "$found")" || return 21
+            done <<< "$required_jobs"
+            [[ "$(jq 'length' <<< "$found")" == "$(jq -r --arg workflow "$workflow" '[.[] | select(.workflow == $workflow)] | length' <<< "$selected")" ]] && break
+        done < <(jq -c '.[]' <<< "$runs")
+        while IFS= read -r job; do
+            if [[ "$(jq -r --arg job "$job" 'has($job)' <<< "$found")" != true ]]; then
+                echo "openshell-agent: selected suite '$job' in $workflow: no successful applicable run on $commit; approval withheld" >&2
+                return 23
+            fi
+        done <<< "$required_jobs"
+    done <<< "$workflows"
 }
 
 guard_gator_approval() {

@@ -9,6 +9,30 @@ GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
 
+# Fail locally if CI renames a job used by the approval guard.
+ruby -rjson -ryaml -e '
+  script = File.read(ARGV.fetch(0))
+  catalog = JSON.parse(script.match(/local catalog='\''(\[.*?\])'\''/m)[1])
+  root = ARGV.fetch(1)
+  catalog.each do |suite|
+    path = File.join(root, ".github/workflows", suite.fetch("workflow"))
+    workflow = YAML.load_file(path, aliases: true)
+    names = workflow.fetch("jobs").flat_map do |id, job|
+      if job["uses"]&.start_with?("./.github/workflows/")
+        called = YAML.load_file(File.join(root, job.fetch("uses")), aliases: true)
+        called.fetch("jobs").map { |key, value| "#{id} / #{value.fetch("name", key)}" }
+      elsif job.dig("strategy", "matrix", "include")
+        job.dig("strategy", "matrix", "include").map do |entry|
+          job.fetch("name", id).gsub("${{ matrix.arch }}", entry.fetch("arch", ""))
+        end
+      else
+        [job.fetch("name", id)]
+      end
+    end
+    abort "Approval suite mapping drift: #{suite}" unless names.include?(suite.fetch("job"))
+  end
+' "$WRAPPER" "$(cd "$GATOR_DIR/../../.." && pwd)"
+
 assert_status() {
     local expected="$1"
     local actual="$2"
@@ -381,13 +405,29 @@ case "$*" in
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
             --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" --argjson labels "$labels" \
             '{state:"open",draft:$draft,user:{login:$author},labels:($labels | map({name:.})),head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
-    *'/commits/'*'/check-runs?per_page=100 --paginate --slurp')
+    *'/actions/workflows/'*'/runs?'*)
         [[ "${APPROVAL_SUITE_LOOKUP_FAIL:-false}" != true ]] || exit 1
+        workflow="${2#*/actions/workflows/}"
+        workflow="${workflow%%/*}"
+        jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" --arg workflow "${APPROVAL_SUITE_WORKFLOW:-$workflow}" \
+            --arg event "${APPROVAL_SUITE_EVENT:-pull_request}" \
+            --arg history "${APPROVAL_SUITE_HISTORY:-none}" '
+            {id:100,head_sha:$head,event:$event,path:(".github/workflows/" + $workflow),
+             status:"completed",conclusion:"success"} as $run |
+            [{workflow_runs: (if $history == "none" then [] else [$run + {id:200}] end)},
+             {workflow_runs:[$run]}]' ;;
+    *'/actions/runs/'*'/jobs?filter=latest&per_page=100 --paginate --slurp')
+        run_id="${2#*/actions/runs/}"
+        run_id="${run_id%%/*}"
+        windows=false
+        if [[ "$(grep '/actions/workflows/' "$APPROVAL_LOG" | tail -n 1)" == *windows-msvc.yml* ]]; then
+            windows=true
+        fi
         jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" \
             --arg conclusion "${APPROVAL_SUITE_CONCLUSION:-success}" \
             --arg status "${APPROVAL_SUITE_STATUS:-completed}" \
             --arg omit "${APPROVAL_SUITE_OMIT:-}" \
-            --argjson app "${APPROVAL_SUITE_APP:-15368}" \
+            --arg history "${APPROVAL_SUITE_HISTORY:-none}" --arg run "$run_id" --argjson windows "$windows" \
             --argjson duplicate "${APPROVAL_SUITE_NEW_FAILURE:-false}" '
             [
                 "Core E2E result",
@@ -397,11 +437,27 @@ case "$*" in
                 "PR lint and test (x64)",
                 "PR lint and test (arm64)"
             ] | map(select(. != $omit) | {
-                id:1,name:.,head_sha:$head,app:{id:$app},status:$status,conclusion:$conclusion
+                id:1,name:.,head_sha:$head,status:$status,conclusion:$conclusion
             }) |
             if $duplicate then . + [.[0] + {id:2,conclusion:"failure"}] else . end |
+            if $run == "200" then
+                if $history == "noop" then map(.conclusion = "skipped" | .status = "completed")
+                elif $history == "failed" then map(.conclusion = "failure")
+                elif $history == "pending" then map(.status = "queued" | .conclusion = null)
+                elif $history == "missing" then []
+                else . end
+            else . end |
+            . + [
+                {id:3,name:"Resolve PR metadata",status:"completed",conclusion:"success"},
+                {id:4,name:"version",status:"completed",
+                 conclusion:(if $run == "200" and $history == "noop" then "skipped" else "success" end)}
+            ] |
+            if $run == "200" and $history == "noop" and $windows then
+                # Windows no-op jobs retain their unexpanded matrix name.
+                [{id:1,name:"PR lint and test (${{ matrix.arch }})",status:"completed",conclusion:"skipped"}]
+            else . end |
             # Split results across pages to exercise pagination.
-            [{check_runs:.[0:2]}, {check_runs:.[2:]}]' ;;
+            [{jobs:.[0:2]}, {jobs:.[2:]}]' ;;
     *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
     'api repos/ai-openshell/openshell/rules/branches/main')
@@ -465,7 +521,8 @@ APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
         APPROVAL_SUITE_STATUS=queued \
         APPROVAL_SUITE_STATUS=in_progress \
         APPROVAL_SUITE_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-        APPROVAL_SUITE_APP=42 \
+        APPROVAL_SUITE_WORKFLOW=unrelated.yml \
+        APPROVAL_SUITE_EVENT=push \
         APPROVAL_SUITE_LOOKUP_FAIL=true \
         APPROVAL_SUITE_NEW_FAILURE=true \
         'APPROVAL_SUITE_OMIT=Core E2E result' \
@@ -478,6 +535,18 @@ APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
             echo "FAIL: selected suites approved with $condition" >&2
             exit 1
         fi
+        if [[ "$condition" == APPROVAL_SUITE_OMIT=* ]]; then
+            grep -Fq "selected suite '${condition#*=}' in " "$approval_dir/err"
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+    APPROVAL_SUITE_HISTORY=noop approve app maint-one "$head77"
+    for history in failed pending missing; do
+        if APPROVAL_SUITE_HISTORY="$history" approve app maint-one "$head77"; then
+            echo "FAIL: older passing coverage hid newer applicable $history run" >&2
+            exit 1
+        fi
+        grep -Fq "selected suite '" "$approval_dir/err"
         if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
     done
     # Only selected results are required; unrelated suites may be skipped.
