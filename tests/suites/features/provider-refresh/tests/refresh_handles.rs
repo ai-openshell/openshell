@@ -25,7 +25,11 @@ fn main() -> std::process::ExitCode {
 
 const TOKEN_ENV: &str = "REFRESH_E2E_ACCESS_TOKEN";
 const BOOTSTRAP_TOKEN: &str = "bootstrap-token";
-const ROTATIONS: usize = 12;
+// A polling supervisor picks up each rotation on its next poll, about 10s
+// later. More rotations than the supervisor retains credential generations
+// are covered by `stable_handle_survives_twelve_rotations_and_state_reconstruction`
+// in openshell-core.
+const ROTATIONS: usize = 2;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The main process keeps the environment it started with. It checks that
@@ -63,7 +67,7 @@ fn probe(resource_url: &str) -> String {
 }
 
 /// One long-running process keeps its original environment while the
-/// gateway rotates the credential 12 times, each rotation invalidating the
+/// gateway rotates the credential twice, each rotation invalidating the
 /// last token. The process still reaches the resource with the newest token.
 /// Reconfiguring the refresh revokes the process's handle, and a new process
 /// gets a working one.
