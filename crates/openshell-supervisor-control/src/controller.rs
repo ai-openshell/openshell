@@ -394,6 +394,8 @@ struct Inner {
     supervisor_account: Mutex<Option<HostAccount>>,
     /// Set by [`SupervisorHostController::bind_members_to_nodes`].
     members_bound_to_nodes: AtomicBool,
+    /// This replica holds the gateway's reconciler lease.
+    reconciler_leader: AtomicBool,
 }
 
 /// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
@@ -459,8 +461,20 @@ impl SupervisorHostController {
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
                 members_bound_to_nodes: AtomicBool::new(false),
+                reconciler_leader: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn set_reconciler_leader(&self, leader: bool) {
+        self.inner
+            .reconciler_leader
+            .store(leader, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_reconciler_leader(&self) -> bool {
+        self.inner.reconciler_leader.load(Ordering::Relaxed)
     }
 
     /// Size the pool and each member by `limits` instead of the defaults.

@@ -37,27 +37,18 @@ pub struct WarmPoolEntry {
     pub auth_epoch: Option<CredentialEpoch>,
 }
 
-/// Revision-controlled inventory policy, independent of runtime compatibility.
+/// Bounded pool journal, written only by the reconciler lease holder.
+///
+/// Claims on every replica act on the same physical identities. Unknown
+/// fields are ignored so journals written by earlier gateways stay readable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WarmPoolPolicy {
-    pub target_size: u32,
-    pub max_size: u32,
-    pub max_age_secs: u64,
-    pub preparation_timeout_secs: u64,
-}
-
-/// Bounded pool journal. Every replica acts on the same physical identities.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WarmPoolState {
-    /// Operator-incremented revision fences older gateway configurations.
-    pub revision: u64,
-    /// Effective runtime preparation and public trust digest.
+    /// Effective runtime preparation and public trust digest. A different
+    /// digest retires every unclaimed entry.
     pub fingerprint: String,
-    /// Older journals acquire a policy on their next authorized revision.
+    /// The template is gone. Never cleared; the journal is deleted once empty.
     #[serde(default)]
-    pub policy: Option<WarmPoolPolicy>,
+    pub draining: bool,
     pub entries: Vec<WarmPoolEntry>,
 }
 
