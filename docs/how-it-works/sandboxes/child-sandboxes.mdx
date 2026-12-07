@@ -43,7 +43,7 @@ openshell sandbox create --name lead --from codex-agent:local --provider openai 
 openshell sandbox create --name reviewer --parent lead --from claude-agent:local --provider anthropic
 ```
 
-`sandbox list` adds a `PARENT` column when the page holds a child. A sandbox without a parent shows `-`, and a child whose parent no longer exists shows `deleted (<id>)`. List one parent's children with `--parent`:
+`sandbox list` adds a `PARENT` column when the page holds a child. A sandbox without a parent shows `-`, and a child whose parent no longer exists shows `deleted (<id>)`. [Delete a Parent](#delete-a-parent) explains how a parent can go missing. List one parent's children with `--parent`:
 
 ```shell
 openshell sandbox list --parent lead
@@ -82,7 +82,7 @@ A child counts until its delete finishes. If the gateway still refuses the paren
 
 A child's results live only inside the child, so this keeps one command from deleting work nobody has collected.
 
-If a child's parent record is gone, for example after a failure, the child keeps its last policy and loses all its providers. The gateway does not start it again after a restart. Delete it.
+A child's parent can go missing in two ways: the parent was deleted while child sandboxes were turned off, or by a gateway version without child sandboxes. Such a child keeps its last policy and loses all its providers. The gateway does not start it again after a restart. Delete it.
 
 ## MCP Tools
 
