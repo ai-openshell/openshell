@@ -14,7 +14,7 @@ OpenShell produces three kinds of observability signals: traces, metrics, and OC
 |---|---|---|
 | Traces | Gateway, compute drivers, sandbox supervisors | OTLP collector |
 | Agent traces | Agents, relayed by sandbox supervisors | OTLP collector |
-| Metrics | Gateway | Prometheus scrape |
+| Metrics | Gateway | Prometheus scrape, optional OTLP push |
 | OCSF events, shorthand | Gateway, sandbox supervisors | Gateway console, `openshell logs`, supervisor log file |
 | OCSF events, JSONL | Gateway, sandbox supervisors | Local file |
 | OCSF events, OTLP | Gateway, sandbox supervisors | OTLP collector |
@@ -68,6 +68,9 @@ While the relay is on, every workload process gets `OTEL_EXPORTER_OTLP_ENDPOINT`
 
 The gateway serves Prometheus metrics for API requests, readiness, gateway interceptors, OCSF output, and multi-replica capacity, on a listener separate from its API. Use them to alert on saturation and to choose autoscaling signals.
 
+To push these metrics to an OTLP collector independently of the scrape
+listener, refer to [OTLP Metrics](/how-it-works/gateways/configuration#otlp-metrics).
+
 To enable the listener, set `metrics_bind_address` in `gateway.toml`:
 
 ```toml
@@ -86,7 +89,7 @@ OCSF events record security-relevant activity, such as network and HTTP policy d
 Shorthand logs are always on. Each event appears as a one-line summary in the gateway console, in the sandbox log stream that `openshell logs` and the TUI read, and in the supervisor's log file. For example, this policy denial is the event a sandbox produces when `curl https://github.com` runs without a network policy that allows `github.com`:
 
 ```text
-[1791996125.789] [sandbox] [OCSF ] [ocsf] NET:OPEN [MED] DENIED /usr/bin/curl(2187) -> github.com:443 [reason:transparent_tcp_policy_denied]
+[1791996125.789] [sandbox] [OCSF ] [ocsf] NET:OPEN [MED] DENIED /usr/bin/curl(2187) -> github.com:443 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]
 ```
 
 To read the format, refer to [Sandbox Logging](/observability/logging). To find logs for each compute driver, refer to [Accessing Logs](/observability/accessing-logs).

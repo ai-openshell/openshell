@@ -150,7 +150,7 @@ async fn request_trace_capture_accepts_rpc_grandchildren() {
 struct Fixture {
     config: L7EndpointConfig,
     tunnel_engine: TunnelPolicyEngine,
-    middleware_engine: OpaEngine,
+    middleware_engine: Arc<OpaEngine>,
     ctx: L7EvalContext,
 }
 
@@ -175,8 +175,18 @@ struct Exchange {
     forwarded: Vec<u8>,
 }
 
+/// Policy generation the fixtures decide under. Two reloads move it past the
+/// initial generation, so a decision that reports a zero default cannot pass.
+const FIXTURE_GENERATION: &str = "2";
+
 fn fixture(data: &str, host: &str, policy_name: &str) -> Fixture {
-    let middleware_engine = OpaEngine::from_strings(POLICY, data).expect("valid test policy");
+    let middleware_engine =
+        Arc::new(OpaEngine::from_strings(POLICY, data).expect("valid test policy"));
+    for _ in 0..2 {
+        middleware_engine
+            .reload(POLICY, data)
+            .expect("reload test policy");
+    }
     let input = NetworkInput {
         host: host.into(),
         port: 8000,
@@ -282,7 +292,7 @@ async fn run_exchange(
                     &mut relay_upstream,
                     vec![config],
                     tunnel_engine,
-                    &middleware_engine,
+                    &crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine)),
                     &ctx,
                 )
                 .await;
@@ -368,13 +378,23 @@ fn assert_control_records<'a>(
     exchange.events[..expected.len()].iter().collect()
 }
 
+/// `generation` is the expected `firewall_rule.version`; `None` for a
+/// rejection made before policy evaluation, which must omit it.
 fn assert_policy_record<'a>(
     exchange: &'a TracedOperation<Exchange>,
     engine_type: &str,
     action: &str,
     path: &str,
+    generation: Option<&str>,
 ) -> &'a serde_json::Value {
     let event = assert_control_records(exchange, &[(engine_type, action)], &[], path)[0];
+    assert_eq!(
+        event["firewall_rule"]
+            .get("version")
+            .and_then(|v| v.as_str()),
+        generation,
+        "{event}"
+    );
     assert_eq!(event["unmapped"]["http_event_kind"], "decision");
     assert!(event.get("status").is_none());
     assert!(
@@ -549,6 +569,7 @@ async fn inspected_allow_creates_only_the_stages_that_run() {
             }
         }
         let records = assert_control_records(&evidence, &[("l7", "Allowed")], &[], "/item");
+        assert_eq!(records[0]["firewall_rule"]["version"], FIXTURE_GENERATION);
         assert!(records[0].get("status").is_none());
         assert!(
             records[0]["message"]
@@ -760,6 +781,7 @@ async fn inspected_keep_alive_requests_have_distinct_receipts_without_tracing() 
     let subscriber = tracing_subscriber::registry().with(capture.clone());
     let (mut app, mut relay_client) = tokio::io::duplex(8192);
     let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+    let policy_engine = crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine));
     let exchange = async {
         tokio::join!(
             crate::proxy::relay_inspected_http_stream_for_test(
@@ -767,7 +789,7 @@ async fn inspected_keep_alive_requests_have_distinct_receipts_without_tracing() 
                 &mut relay_upstream,
                 vec![config],
                 tunnel_engine,
-                &middleware_engine,
+                &policy_engine,
                 &ctx,
             ),
             async {
@@ -846,12 +868,14 @@ async fn keep_alive_parse_rejection_does_not_reuse_the_completed_request_scope()
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (mut app, mut relay_client) = tokio::io::duplex(8192);
             let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+            let policy_engine =
+                crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine));
             let mut relay = Box::pin(crate::proxy::relay_inspected_http_stream_for_test(
                 &mut relay_client,
                 &mut relay_upstream,
                 vec![config],
                 tunnel_engine,
-                &middleware_engine,
+                &policy_engine,
                 &ctx,
             ));
             app.write_all(b"GET /item HTTP/1.1\r\nHost: rest.example.test:8000\r\n\r\n")
@@ -925,12 +949,13 @@ async fn reload_inspected_relay(at: ReloadAt) -> Option<String> {
     } = rest_fixture("GET", false);
     let (mut app, mut relay_client) = tokio::io::duplex(8192);
     let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+    let policy_engine = crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine));
     let mut relay = Box::pin(crate::proxy::relay_inspected_http_stream_for_test(
         &mut relay_client,
         &mut relay_upstream,
         vec![config],
         tunnel_engine,
-        &middleware_engine,
+        &policy_engine,
         &ctx,
     ));
     let mut receipt = None;
@@ -1073,12 +1098,14 @@ async fn oversized_response_header_keeps_request_attribution_after_dispatch_retu
         } = rest_fixture("GET", false);
         let (mut app, mut relay_client) = tokio::io::duplex(32 * 1024);
         let (mut relay_upstream, mut upstream) = tokio::io::duplex(32 * 1024);
+        let policy_engine =
+            crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine));
         let mut relay = Box::pin(crate::proxy::relay_inspected_http_stream_for_test(
             &mut relay_client,
             &mut relay_upstream,
             vec![config],
             tunnel_engine,
-            &middleware_engine,
+            &policy_engine,
             &ctx,
         ));
         app.write_all(b"GET /item HTTP/1.1\r\nHost: rest.example.test:8000\r\n\r\n")
@@ -1177,7 +1204,13 @@ async fn production_single_mcp_allow_correlates_record_and_response_receipt() {
             .starts_with(b"POST /mcp HTTP/1.1\r\n")
     );
     assert!(exchange.output.response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_policy_record(&exchange, "l7-mcp", "Allowed", "/mcp");
+    assert_policy_record(
+        &exchange,
+        "l7-mcp",
+        "Allowed",
+        "/mcp",
+        Some(FIXTURE_GENERATION),
+    );
 }
 
 #[tokio::test]
@@ -1205,7 +1238,8 @@ async fn production_single_mcp_invalid_version_correlates_denial_and_receipt() {
         String::from_utf8_lossy(&exchange.output.response)
             .contains("unsupported_mcp_protocol_version")
     );
-    assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp");
+    // A protocol version rejection happens before policy evaluation.
+    assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp", None);
 }
 
 #[tokio::test]
@@ -1229,7 +1263,13 @@ async fn production_single_mcp_policy_deny_correlates_record_and_receipt() {
             .response
             .starts_with(b"HTTP/1.1 403 Forbidden\r\n")
     );
-    let event = assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp");
+    let event = assert_policy_record(
+        &exchange,
+        "l7-mcp",
+        "Denied",
+        "/mcp",
+        Some(FIXTURE_GENERATION),
+    );
     assert!(
         event["message"]
             .as_str()
@@ -1275,5 +1315,11 @@ network_policies:
             .starts_with(b"POST /graphql HTTP/1.1\r\n")
     );
     assert!(exchange.output.response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_policy_record(&exchange, "l7-graphql", "Allowed", "/graphql");
+    assert_policy_record(
+        &exchange,
+        "l7-graphql",
+        "Allowed",
+        "/graphql",
+        Some(FIXTURE_GENERATION),
+    );
 }

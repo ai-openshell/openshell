@@ -134,6 +134,16 @@ pub struct ObjectRecord {
     pub resource_version: u64,
 }
 
+/// Identifies one persisted object revision, including replacement of its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStamp {
+    pub id: String,
+    pub resource_version: u64,
+}
+
+/// Keep version observations below both backends' bind-parameter limits.
+const OBJECT_STAMPS_BATCH_SIZE: usize = 256;
+
 /// Stable position in the global object-listing order.
 ///
 /// Keyset consumers must use the matching store method for the total
@@ -425,15 +435,29 @@ impl Store {
 
     /// Independent of the mutation locks: creation already holds its sandbox
     /// mutation guard when it provisions a supervisor's durable SSH identity.
+    ///
+    /// On `PostgreSQL` it takes the legacy
+    /// [`mutation_lock::SSH_IDENTITY_LOCK_KEY`] shared and then the sandbox's
+    /// [`mutation_lock::sandbox_ssh_identity_lock_key`] exclusively, in that
+    /// order on one data-pool connection. Steps for different sandboxes run at
+    /// once, and gateways from earlier releases, which hold the legacy key
+    /// exclusively, still exclude every one of them.
     pub(crate) async fn acquire_ssh_identity_mutation_guard(
         &self,
+        sandbox_id: &str,
     ) -> PersistenceResult<SshIdentityMutationGuard> {
         lock_order::check(lock_order::Lock::SshIdentity);
         match self {
             Self::Postgres(store) => Ok(SshIdentityMutationGuard {
                 _postgres: Some(
                     store
-                        .acquire_data_pool_lock(mutation_lock::SSH_IDENTITY_LOCK_KEY)
+                        .acquire_data_pool_locks(&[
+                            (mutation_lock::SSH_IDENTITY_LOCK_KEY, LockMode::Shared),
+                            (
+                                mutation_lock::sandbox_ssh_identity_lock_key(sandbox_id),
+                                LockMode::Exclusive,
+                            ),
+                        ])
                         .await?,
                 ),
                 _order: lock_order::hold(lock_order::Lock::SshIdentity),
@@ -462,7 +486,11 @@ impl Store {
         let key = i64::from_be_bytes(hash[..8].try_into().expect("eight digest bytes"));
         match self {
             Self::Postgres(store) => Ok(RefreshMutationGuard {
-                _postgres: Some(store.acquire_data_pool_lock(key).await?),
+                _postgres: Some(
+                    store
+                        .acquire_data_pool_locks(&[(key, LockMode::Exclusive)])
+                        .await?,
+                ),
             }),
             Self::Sqlite(_) => Ok(RefreshMutationGuard { _postgres: None }),
         }
@@ -532,8 +560,9 @@ impl Store {
             {
                 return Err(CoreError::config(format!(
                     "database_max_connections (--db-max-connections, OPENSHELL_DB_MAX_CONNECTIONS) \
-                     is {configured}, but PostgreSQL needs at least {}: the SSH identity lock \
-                     keeps one data connection while it queries the pool",
+                     is {configured}, but PostgreSQL needs at least {}: an SSH identity or \
+                     provider-refresh lock holder keeps one data connection for its lock and \
+                     queries the pool on another",
                     postgres::MIN_MAX_CONNECTIONS
                 )));
             }
@@ -902,6 +931,22 @@ impl Store {
         store_dispatch_traced!(self.get_by_name(object_type, workspace, name))
     }
 
+    /// Read only row identities and versions for the requested names. Missing
+    /// names are omitted; a failed batch fails the entire observation.
+    #[tracing::instrument(
+        name = "store", level = "debug", skip_all,
+        fields(otel.name = "store.object_stamps", otel.status_code = tracing::field::Empty,
+            object_type = %object_type, workspace = %workspace)
+    )]
+    pub(crate) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<HashMap<String, ObjectStamp>> {
+        store_dispatch_traced!(self.object_stamps(object_type, workspace, names))
+    }
+
     /// Delete an object by id.
     #[tracing::instrument(
         name = "store",
@@ -1082,6 +1127,15 @@ impl Store {
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
         store_dispatch_traced!(self.list_by_type_after(object_type, after, limit))
+    }
+
+    pub(crate) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit))
     }
 
     /// Return one keyset page for an explicit query shape.
