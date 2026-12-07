@@ -1113,14 +1113,17 @@ impl DockerComputeDriver {
             resource_capabilities: Some(ResourceCapabilities {
                 cpu: Some(CpuResourceCapabilities {
                     limit_supported: true,
+                    ..Default::default()
                 }),
                 memory: Some(MemoryResourceCapabilities {
                     limit_supported: true,
+                    ..Default::default()
                 }),
                 gpu: Some(GpuResourceCapabilities {
                     default_selection_supported: self.config.gpu.cdi_supported,
                     count_selection_supported: self.config.gpu.cdi_supported,
                 }),
+                ..Default::default()
             }),
             rootfs_tar_staging_dir: String::new(),
             rootfs_tar_max_bytes: 0,
