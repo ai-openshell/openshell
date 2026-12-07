@@ -216,7 +216,7 @@ async fn limit_changes_keep_compatible_spares_and_runtime_changes_replace_them()
     pool.max_size = 3;
     pool.max_age_secs += 60;
     let report = driver.reconcile_warm_pool(&pool).await.unwrap();
-    assert!(!report.suspended);
+    assert!(!report.paused);
     assert_eq!(report.retiring, 0);
     assert_eq!(sessions(&state), original);
 
@@ -224,7 +224,7 @@ async fn limit_changes_keep_compatible_spares_and_runtime_changes_replace_them()
     upgraded.config.sandbox_runtime_image = "runtime:v2".into();
     permit_next_attempt(&state);
     let report = upgraded.reconcile_warm_pool(&pool).await.unwrap();
-    assert!(!report.suspended);
+    assert!(!report.paused);
     assert_eq!(report.retiring, 2);
     for _ in 0..3 {
         permit_next_attempt(&state);

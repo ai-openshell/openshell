@@ -1092,7 +1092,7 @@ async fn warm_runtime_resources_on_kubernetes() {
         // Updating inventory limits preserves the same physical runtime.
         pool.max_age_secs += 60;
         let report = driver.reconcile_warm_pool(&pool).await?;
-        assert!(!report.suspended);
+        assert!(!report.paused);
         assert_eq!(report.retiring, 0);
         assert_eq!(
             driver.warm_runtime_inventory(&pool.workspace).await?,
@@ -2068,7 +2068,7 @@ async fn runtime_change_replaces_unclaimed_spares_and_refills() {
     let mut pool = pool_config();
     pool.spec.template.as_mut().unwrap().image = "workload-image:v2".into();
     permit_next_attempt(&state);
-    assert!(!driver.reconcile_warm_pool(&pool).await.unwrap().suspended);
+    assert!(!driver.reconcile_warm_pool(&pool).await.unwrap().paused);
     assert_ne!(journal().fingerprint, original);
     assert!(journal().entries.iter().all(|entry| entry.retiring));
     // A spare built from the old runtime can no longer be claimed.
@@ -2164,7 +2164,7 @@ async fn revoked_operator_workspace_drains_recorded_spares() {
     };
     clear_backoff();
     let report = driver.reconcile_warm_pool(&pool).await.unwrap();
-    assert!(report.suspended);
+    assert!(report.paused);
     assert_eq!(state.lock().unwrap().preparations.len(), spares.len());
     for spare in spares {
         assert!(
@@ -2314,7 +2314,7 @@ async fn pool_replicas_provision_one_inventory_then_drain_without_refill() {
     );
     // Raising the target again refills without any operator action.
     let report = driver.reconcile_warm_pool(&pool_config()).await.unwrap();
-    assert!(!report.suspended);
+    assert!(!report.paused);
     assert_eq!(report.attempted, 2);
 }
 

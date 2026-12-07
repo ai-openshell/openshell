@@ -336,7 +336,7 @@ record how creates use it:
 | `openshell_warm_pool_claim_duration_seconds` | Histogram | `outcome` | Time each eligible attempt spent selecting, claiming, and arbitrating launch ownership, including recovery or the cold-launch fence. This is not sandbox startup latency. |
 | `openshell_warm_pool_observation_incomplete` | Gauge | None | 1 when journal contention omitted a pool from the lease holder's last spare-count observation; otherwise 0. |
 | `openshell_warm_pool_spares` | Gauge | `state` | Unclaimed spares across all template pools after the last reconcile pass. `state` is `ready`, `pending`, or `retiring`. |
-| `openshell_warm_pool_suspended_pools` | Gauge | None | Pools the lease holder cannot refill because it cannot read their runtime trust or namespace. |
+| `openshell_warm_pool_paused_pools` | Gauge | None | Pools the lease holder has stopped refilling because it cannot read their runtime trust or namespace. Recorded cleanup continues. |
 
 Only the gateway replica holding the reconciler lease reconciles pools; other
 replicas report zero spares. Use `sum` across pods for the gauges and the

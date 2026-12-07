@@ -59,7 +59,7 @@ pub mod metrics {
     pub const CLAIM_DURATION_SECONDS: &str = "openshell_warm_pool_claim_duration_seconds";
     pub const OBSERVATION_INCOMPLETE: &str = "openshell_warm_pool_observation_incomplete";
     pub const SPARES: &str = "openshell_warm_pool_spares";
-    pub const SUSPENDED_POOLS: &str = "openshell_warm_pool_suspended_pools";
+    pub const PAUSED_POOLS: &str = "openshell_warm_pool_paused_pools";
     pub const LABEL_OUTCOME: &str = "outcome";
     pub const LABEL_STATE: &str = "state";
     pub const OUTCOME_WARM: &str = "warm";
