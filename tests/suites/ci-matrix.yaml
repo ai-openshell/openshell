@@ -8,15 +8,17 @@
 #     --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
-#   `external_driver` and `upgrade_package` (upgrade from the latest release
-#   of that package) rows need inputs not every caller builds, so they run
-#   only when the caller asks for them.
+#   `external_driver: true` runs the compute driver as an external service,
+#   and `upgrade_package: deb` upgrades from the latest released deb. Rows
+#   with either need inputs not every caller builds, so they run only when
+#   the caller asks for them.
 # - suites: what a row runs. `path` is a Cargo workspace under tests/suites/
 #   and `package` one package in it. `disruption`, `test_threads` and
 #   `test_timeout_secs` are passed to the runner. The name is the suite's part
 #   of the check name.
 # - rows: a suite, a tmachine environment and a tmachine installer
-#   (tests/tmachine/config.nix).
+#   (tests/tmachine/config.nix). Keep them grouped by compute driver and
+#   sorted by environment, installer and suite.
 #
 # To add a suite, add its entry and its rows. `run --matrix` reads only the
 # suite, so it can run one in any environment. The workflow, not this file,

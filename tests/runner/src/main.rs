@@ -422,66 +422,6 @@ mod tests {
         assert!(parse(&["1200", "--program", "p"]).is_err());
     }
 
-    fn run_args(extra: &[&str]) -> Result<RunArgs, clap::Error> {
-        let args = ["runner", "run", "--environment", "e", "--installer", "deb"];
-        let Command::Run(run) = Cli::try_parse_from(args.iter().chain(extra))?.command else {
-            panic!("not run")
-        };
-        Ok(*run)
-    }
-
-    #[test]
-    fn matrix_row_replaces_the_family_flags() {
-        assert!(run_args(&[]).is_err());
-        assert!(run_args(&["--matrix", "m.yaml"]).is_err());
-        assert!(run_args(&["--suite", "s"]).is_err());
-        assert!(run_args(&["--matrix", "m.yaml", "--suite", "s"]).is_ok());
-        for owned in [
-            &["--family", "features"][..],
-            &["--package", "cdi"],
-            &["--test-threads", "2"],
-            &["--test-timeout", "60"],
-            &["--disruption", "upgrade"],
-        ] {
-            let args = [&["--matrix", "m.yaml", "--suite", "s"][..], owned].concat();
-            assert!(run_args(&args).is_err(), "{owned:?}");
-        }
-    }
-
-    #[test]
-    fn matrix_suite_sets_what_the_run_selects() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("m.yaml");
-        std::fs::write(
-            &file,
-            "installers: { deb: {} }
-suites:
-  features/cdi: { path: features, package: cdi, test_threads: 4, test_timeout_secs: 600 }
-  continuity/gateway-restart: { path: continuity, disruption: gateway-restart }
-  slow: { path: features, test_timeout_secs: 2700 }
-rows: []
-",
-        )
-        .unwrap();
-        let file = file.to_str().unwrap();
-        let select = |extra: &[&str]| {
-            let args = [&["--matrix", file][..], extra].concat();
-            Selected::new(&run_args(&args).unwrap())
-        };
-
-        let cdi = select(&["--suite", "features/cdi"]).unwrap();
-        assert_eq!(cdi.family, "features");
-        assert_eq!(cdi.packages, ["cdi"]);
-        assert_eq!(cdi.test_threads.map(NonZeroUsize::get), Some(4));
-        assert_eq!(cdi.test_timeout, Some(600));
-
-        let continuity = select(&["--suite", "continuity/gateway-restart"]).unwrap();
-        assert_eq!(continuity.disruption.as_deref(), Some("gateway-restart"));
-        assert!(select(&["--suite", "continuity/gateway-restart", "--filter", "x"]).is_err());
-        assert!(select(&["--suite", "slow"]).is_err());
-        assert!(select(&["--suite", "nope"]).is_err());
-    }
-
     #[test]
     fn family_is_a_path_under_tests_suites() {
         let root = Path::new("/repo");

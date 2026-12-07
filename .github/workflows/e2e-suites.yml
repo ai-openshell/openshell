@@ -6,10 +6,11 @@
 # and an installer. `openshell-test-runner matrix` lists the rows, and
 # `openshell-test-runner run --matrix` builds the row's tests, boots the
 # environment, runs them inside it and checks the results. With `prebuilt`,
-# the rows run what the caller built once for the run instead: conformance rows the static `openshell-conformance`, the other
-# rows their family's test bundle. The `family` input selects the rows of one
-# family, including the workspaces under it (drivers selects drivers/docker
-# and drivers/podman); leave it empty to run every row.
+# the rows run what the caller built once for the run instead: conformance
+# rows the static `openshell-conformance`, the other rows their family's test
+# bundle. The `family` input selects the rows of one family, including the
+# workspaces under it (drivers selects drivers/docker and drivers/podman);
+# leave it empty to run every row.
 
 name: E2E Suites
 
