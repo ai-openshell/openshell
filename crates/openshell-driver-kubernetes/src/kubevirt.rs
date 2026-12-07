@@ -25,13 +25,21 @@
 //!   virt-launcher pod; the per-sandbox fence adds only the supervisor
 //!   allowance), both owner-referenced to the `VirtualMachine`,
 //! - one workspace `PersistentVolumeClaim` mounted by the guest init at
-//!   `/sandbox` (mirrors the pod path's PVC-backed workspace), and a
-//!   dedicated supervisor Pod with its per-sandbox Service when the
-//!   dedicated topology is configured.
+//!   `/sandbox` (mirrors the pod path's PVC-backed workspace), one shared
+//!   read-only image disk per workload image reference, and a dedicated
+//!   supervisor Pod with its per-sandbox Service when the dedicated topology
+//!   is configured.
 //!
-//! What the mode does not support: GPU, operator workspace mode,
-//! live-migration/VMI-replacement semantics, and arbitrary OCI sandbox
-//! images as VM disks (the guest image is a purpose-built containerDisk).
+//! The guest has two disk layers with different owners: the operator's
+//! `guest_image` containerDisk (kernel, initramfs, guest init and the
+//! `openshell-sandbox` boundary) and the sandbox's own OCI image, which the
+//! driver materializes into a read-only ext4 filesystem (see
+//! [`crate::driver::kubevirt_image`]) and the guest stacks a per-boot writable
+//! overlay on. A request's `template.image` therefore selects the workload's
+//! userland, never the binaries that enforce the boundary.
+//!
+//! What the mode does not support: GPU, operator workspace mode, and
+//! live-migration/VMI-replacement semantics.
 
 use std::collections::BTreeMap;
 
@@ -66,8 +74,14 @@ const KUBEVIRT_RUN_STRATEGY: &str = "Once";
 /// (see `e2e/kubevirt/` for the image build).
 const KUBEVIRT_GUEST_KERNEL_PATH: &str = "/boot/vmlinuz-virt";
 const KUBEVIRT_GUEST_INITRD_PATH: &str = "/boot/initramfs-virt";
-const KUBEVIRT_KERNEL_ARGS: &str =
-    "console=ttyS0 root=/dev/vda rw rootfstype=ext4 modules=ext4 init=/opt/openshell/init";
+/// Kernel arguments for direct kernel boot.
+///
+/// The initramfs carries the boot init (which assembles the overlay root from
+/// the image disk and the writable disk), the guest init and the boundary
+/// binary, so no `root=` is needed and nothing in the guest boots from the
+/// workload's image: the workload image only becomes the overlay's lower
+/// layer.
+const KUBEVIRT_KERNEL_ARGS: &str = "console=ttyS0 rdinit=/init";
 
 /// Condition reason set on `Ready=False` while the VM is booting. Matches the
 /// gateway's transient-reason vocabulary so the sandbox stays `Provisioning`
@@ -77,6 +91,8 @@ const REASON_VM_NOT_READY: &str = "Starting";
 /// Non-transient condition reason: the gateway's phase mapper maps this to
 /// the public `Error` phase rather than leaving the sandbox provisioning.
 const REASON_VM_FAILED: &str = "VMFailed";
+/// Non-transient reason for a workload image the prep Job could not build.
+const REASON_IMAGE_PREP_FAILED: &str = "ImagePrepFailed";
 
 /// Non-transient condition reason for a dedicated generation whose
 /// supervisor Pod is gone (`restartPolicy: Never`): without a supervisor
@@ -367,6 +383,9 @@ pub struct KubeVirtSandboxParams<'a> {
     pub kube_name: &'a str,
     /// The launch generation scoping the bootstrap Secret's name.
     pub generation: &'a str,
+    /// The per-reference cache PVC holding the ext4 filesystem built from the
+    /// sandbox's own OCI image (see `kubevirt_image`).
+    pub image_disk_pvc: &'a str,
 }
 
 /// The `KubeVirt` domain resources mapped from a sandbox's typed
@@ -597,15 +616,26 @@ pub fn render_volumes(
     kube_name: &str,
     generation: &str,
     kubevirt: &crate::config::KubeVirtConfig,
+    image_disk_pvc: &str,
 ) -> Vec<serde_json::Value> {
-    let mut container_disk = serde_json::json!({
-        "image": kubevirt.guest_image,
-    });
-    if !kubevirt.guest_image_pull_policy.is_empty() {
-        container_disk["imagePullPolicy"] = serde_json::json!(kubevirt.guest_image_pull_policy);
-    }
     let mut volumes = vec![
-        serde_json::json!({"name": "rootdisk", "containerDisk": container_disk}),
+        // The workload image disk: an ordinary filesystem PVC holding the
+        // ext4 the driver's prep Job built from the sandbox's own OCI image.
+        // It reaches the guest as a read-only virtio-fs share below, never as
+        // a raw block disk, so the guest loop-mounts a filesystem the driver
+        // formatted rather than a device the workload could have supplied.
+        serde_json::json!({
+            "name": "imagedisk",
+            "persistentVolumeClaim": {"claimName": image_disk_pvc}
+        }),
+        // The writable overlay upper: an emptyDisk is a fresh, sparse disk
+        // per boot, so the workload's writes to its root filesystem are
+        // discarded when the VM stops (the per-boot wipe #5925 requires) and
+        // never touch the read-only image disk.
+        serde_json::json!({
+            "name": "writable",
+            "emptyDisk": {"capacity": kubevirt.writable_disk_size}
+        }),
         serde_json::json!({
             "name": "cloudinit",
             "cloudInitNoCloud": {
@@ -640,15 +670,28 @@ pub fn render_virtual_machine(params: &KubeVirtSandboxParams<'_>) -> DynamicObje
         container_disk["imagePullPolicy"] = serde_json::json!(kubevirt.guest_image_pull_policy);
     }
 
+    // Device order is the disk order: the writable overlay disk is
+    // `/dev/vda`, the bootstrap ISO `/dev/vdb` (the guest init mounts both by
+    // those names).
     let disks = vec![
-        serde_json::json!({"name": "rootdisk", "disk": {"bus": "virtio"}}),
+        serde_json::json!({"name": "writable", "disk": {"bus": "virtio"}}),
         serde_json::json!({"name": "cloudinit", "disk": {"bus": "virtio"}}),
     ];
-    let volumes = render_volumes(params.kube_name, params.generation, &params.config.kubevirt);
-    // The workspace PVC is a filesystem volume (the cluster's default
-    // storage class provisions filesystem PVCs), which KubeVirt shares
-    // with the guest via virtio-fs rather than as a block disk.
-    let mut filesystems = Vec::new();
+    let volumes = render_volumes(
+        params.kube_name,
+        params.generation,
+        &params.config.kubevirt,
+        params.image_disk_pvc,
+    );
+    // Both PVCs are filesystem volumes (the cluster's default storage class
+    // provisions filesystem PVCs), which KubeVirt shares with the guest via
+    // virtio-fs rather than as block disks: the workspace at `/sandbox`, and
+    // the prepared workload image at `/image` (mounted read-only, then
+    // loop-mounted read-only as the root overlay's lower layer).
+    let mut filesystems = vec![serde_json::json!({
+        "name": "imagedisk",
+        "virtiofs": {}
+    })];
     if kubevirt.workspace_pvc {
         filesystems.push(serde_json::json!({
             "name": "workspace",
@@ -933,7 +976,7 @@ pub fn workspace_pvc_name(kube_name: &str) -> String {
 /// [`sandbox_from_vm_object_with_vmi`]); this convenience wrapper exists for
 /// callers with only a VM object at hand.
 #[cfg(test)]
-fn sandbox_from_vm_object(
+pub(crate) fn sandbox_from_vm_object(
     namespace: &str,
     obj: DynamicObject,
 ) -> Result<(String, Sandbox), String> {
@@ -1079,7 +1122,37 @@ fn vm_status_from_object(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
 
-    let terminal = terminal_vm_failure(printable, vmi_phase, ready)
+    // A failed workload-image prep is terminal: no retry, no reboot, and no
+    // guest can appear, so the sandbox must surface as Error rather than
+    // provisioning forever (the Job's own deadline bounds a slow pull, and a
+    // failed Job is not something the guest can recover from).
+    let image_prep_state = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| {
+            annotations.get(crate::driver::kubevirt_image::IMAGE_PREP_STATE_ANNOTATION)
+        })
+        .cloned();
+    let image_prep_failure = image_prep_state
+        .as_deref()
+        .and_then(|state| {
+            state.strip_prefix(crate::driver::kubevirt_image::IMAGE_PREP_STATE_FAILED)
+        })
+        .map(|message| message.trim_start_matches(|c: char| c == ':' || c.is_whitespace()))
+        .map(|message| {
+            format!(
+                "the workload image could not be prepared{}",
+                if message.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {message}")
+                }
+            )
+        });
+    let terminal = image_prep_failure
+        .clone()
+        .or_else(|| terminal_vm_failure(printable, vmi_phase, ready))
         .or_else(|| {
             // L4: an image-pull backoff that has persisted past the threshold
             // is terminal — the pull is effectively permanent, and the gateway
@@ -1147,7 +1220,11 @@ fn vm_status_from_object(
             "False"
         }
         .to_string(),
-        reason: if terminal.is_some() {
+        reason: if image_prep_failure.is_some() {
+            // Distinct from the generic VMFailed: the VM never ran, and the
+            // operator's fix is the image, not the guest.
+            REASON_IMAGE_PREP_FAILED.to_string()
+        } else if terminal.is_some() {
             REASON_VM_FAILED.to_string()
         } else if supervisor_failed.is_some() {
             REASON_SUPERVISOR_FAILED.to_string()
@@ -1209,6 +1286,21 @@ fn vm_status_from_object(
                     .map(|millis| millis / 1000)
                     .map_or_else(|_| restored_at.to_string(), |seconds| seconds.to_string())
             ),
+            transition_time: None,
+        });
+    }
+    // The workload image disk is shared per reference, so its prep can
+    // outlive one create's Halted window; the condition is what tells an
+    // operator (and the CLI) why a sandbox is not provisioning yet.
+    if image_prep_state.as_deref()
+        == Some(crate::driver::kubevirt_image::IMAGE_PREP_STATE_PREPARING)
+    {
+        conditions.push(DriverCondition {
+            r#type: "ImagePreparing".to_string(),
+            status: "True".to_string(),
+            reason: "ImagePreparing".to_string(),
+            message: "the workload image is being unpacked into a read-only ext4 disk                       (prep Job) before the guest can boot"
+                .to_string(),
             transition_time: None,
         });
     }
@@ -1425,9 +1517,11 @@ mod tests {
             kubevirt: crate::KubeVirtConfig {
                 guest_image: "openshell/sandbox-vm:test".to_string(),
                 guest_image_pull_policy: "IfNotPresent".to_string(),
+                image_prep_image: "openshell/kubevirt-image-prep:test".to_string(),
                 cpu_cores: 2,
                 memory: "2Gi".to_string(),
                 workspace_pvc: true,
+                ..Default::default()
             },
             shared_supervisor: Some(crate::SharedSupervisorConfig {
                 service_name: "openshell-supervisor".to_string(),
@@ -1449,6 +1543,7 @@ mod tests {
             namespace: "openshell-e2e-ns",
             kube_name: "default--demo",
             generation: "1",
+            image_disk_pvc: "os-image-0123456789ab",
         }
     }
 
@@ -1482,8 +1577,10 @@ mod tests {
         let kernel_args = domain["firmware"]["kernelBoot"]["kernelArgs"]
             .as_str()
             .expect("kernel args");
-        assert!(kernel_args.contains("root=/dev/vda"));
-        assert!(kernel_args.contains("init=/opt/openshell/init"));
+        // The initramfs carries the boot init, so the kernel never mounts a
+        // root device: the boot init builds the overlay root itself.
+        assert_eq!(kernel_args, "console=ttyS0 rdinit=/init");
+        assert!(!kernel_args.contains("root="));
 
         let volumes = vm.data["spec"]["template"]["spec"]["volumes"]
             .as_array()
@@ -1492,15 +1589,35 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["rootdisk", "cloudinit", "workspace"]);
         assert_eq!(
-            volumes[1]["cloudInitNoCloud"]["secretRef"]["name"],
+            names,
+            vec!["imagedisk", "writable", "cloudinit", "workspace"]
+        );
+        // The workload image disk is a read-only virtio-fs share of a
+        // filesystem claim: never a raw disk, so the guest mounts a
+        // filesystem the driver's prep Job made.
+        assert_eq!(
+            volumes[0]["persistentVolumeClaim"]["claimName"],
+            "os-image-0123456789ab"
+        );
+        // The writable upper is a fresh emptyDisk per boot (the per-boot
+        // wipe), sized by config.
+        assert_eq!(volumes[1]["emptyDisk"]["capacity"], "4Gi");
+        assert_eq!(
+            volumes[2]["cloudInitNoCloud"]["secretRef"]["name"],
             "default--demo-boot-1"
         );
         assert_eq!(
-            volumes[2]["persistentVolumeClaim"]["claimName"],
+            volumes[3]["persistentVolumeClaim"]["claimName"],
             "default--demo-workspace"
         );
+
+        // Disk order is device order: /dev/vda is the writable upper the
+        // guest formats, /dev/vdb the bootstrap ISO.
+        let disks = domain["devices"]["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0]["name"], "writable");
+        assert_eq!(disks[1]["name"], "cloudinit");
 
         // The template labels carry the boundary pair and workload role:
         // KubeVirt propagates them to the VMI and virt-launcher pod, where
@@ -1519,8 +1636,9 @@ mod tests {
         let filesystems = vm.data["spec"]["template"]["spec"]["domain"]["devices"]["filesystems"]
             .as_array()
             .unwrap();
-        assert_eq!(filesystems.len(), 1);
-        assert_eq!(filesystems[0]["name"], "workspace");
+        assert_eq!(filesystems.len(), 2);
+        assert_eq!(filesystems[0]["name"], "imagedisk");
+        assert_eq!(filesystems[1]["name"], "workspace");
     }
 
     #[test]
@@ -1545,12 +1663,14 @@ mod tests {
         let volumes = vm.data["spec"]["template"]["spec"]["volumes"]
             .as_array()
             .unwrap();
-        assert_eq!(volumes.len(), 2);
+        // The image disk and the writable upper are not optional: without
+        // them the guest has no root filesystem.
+        assert_eq!(volumes.len(), 3);
         assert_eq!(
             vm.data["spec"]["template"]["spec"]["domain"]["devices"]["filesystems"]
                 .as_array()
                 .map(Vec::len),
-            Some(0)
+            Some(1)
         );
     }
 
@@ -1822,9 +1942,11 @@ mod kubevirt_review_tests {
             kubevirt: crate::KubeVirtConfig {
                 guest_image: "openshell/sandbox-vm:test".to_string(),
                 guest_image_pull_policy: "IfNotPresent".to_string(),
+                image_prep_image: "openshell/kubevirt-image-prep:test".to_string(),
                 cpu_cores: 2,
                 memory: "2Gi".to_string(),
                 workspace_pvc: true,
+                ..Default::default()
             },
             shared_supervisor: Some(crate::SharedSupervisorConfig {
                 service_name: "openshell-supervisor".to_string(),
@@ -1846,6 +1968,7 @@ mod kubevirt_review_tests {
             namespace: "openshell-e2e-ns",
             kube_name: "default--demo",
             generation: "1",
+            image_disk_pvc: "os-image-0123456789ab",
         }
     }
 
