@@ -2,14 +2,15 @@
 
 # The E2E suites CI runs, and where. `openshell-test-runner matrix` turns this
 # file into the jobs of .github/workflows/e2e-suites.yml, one per row, and
-# `openshell-test-runner run --matrix` runs one row the way CI does:
+# `openshell-test-runner run --matrix` runs a suite the way CI does:
 #
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 #     --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
-#   `external_driver` and `upgrade_source` rows need inputs not every caller
-#   builds, so they run only when the caller asks for them.
+#   `external_driver` and `upgrade_package` (upgrade from the latest release
+#   of that package) rows need inputs not every caller builds, so they run
+#   only when the caller asks for them.
 # - suites: what a row runs. `path` is a Cargo workspace under tests/suites/
 #   and `package` one package in it. `disruption`, `test_threads` and
 #   `test_timeout_secs` are passed to the runner. The name is the suite's part
@@ -17,20 +18,21 @@
 # - rows: a suite, a tmachine environment and a tmachine installer
 #   (tests/tmachine/config.nix).
 #
-# To add a suite, add its entry and its rows. The workflow, not this file,
+# To add a suite, add its entry and its rows. `run --matrix` reads only the
+# suite, so it can run one in any environment. The workflow, not this file,
 # picks the machine CI runs on.
 
 installers:
   deb:                        {}
   deb-external-docker-driver: { external_driver: true }
-  deb-upgrade-source:         { upgrade_source: true, upgrade_package: deb }
+  deb-upgrade-source:         { upgrade_package: deb }
   rpm:                        {}
-  rpm-upgrade-source:         { upgrade_source: true, upgrade_package: rpm }
+  rpm-upgrade-source:         { upgrade_package: rpm }
   k3s:                        {}
   k3s-ha:                     {}
 
 suites:
-  conformance:                        { path: conformance, package: conformance, test_threads: 4 }
+  conformance:                        { path: conformance, test_threads: 4 }
   continuity/gateway-restart:         { path: continuity, disruption: gateway-restart }
   continuity/upgrade:                 { path: continuity, disruption: upgrade }
   drivers/docker:                     { path: drivers/docker }

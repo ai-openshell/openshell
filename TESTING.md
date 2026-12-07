@@ -72,7 +72,7 @@ nix run .#openshell-test-runner -- run \
   --family drivers/podman
 ```
 
-To run a row of the CI matrix the way CI does, name it instead:
+To run a suite with the settings CI uses, name it in the CI matrix instead:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
@@ -359,8 +359,8 @@ out of every environment until it's fixed.
 **CI.** `tests/suites/ci-matrix.yaml` names each suite (its workspace and
 package, and options such as `test_threads`) and lists the rows: a suite, an
 environment and an installer. `.github/workflows/e2e-suites.yml` runs one job
-per row: `openshell-test-runner matrix` lists them, rejecting unknown or unused
-names, and each job runs `run --matrix`. The workflow, not the file, picks the
+per row: `openshell-test-runner matrix` lists them, rejecting undefined names,
+and each job runs `run --matrix`. The workflow, not the file, picks the
 machine. Branch E2E calls it once per family when the `test:e2e` label is set,
 and a failure fails the Core E2E result. Release Dev and Release Qualification
 run the conformance and feature families. To run a suite in another

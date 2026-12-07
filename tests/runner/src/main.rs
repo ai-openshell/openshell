@@ -38,8 +38,8 @@ enum Command {
     /// Boot a tmachine environment with OpenShell installed, run a test
     /// family in it, and check the results.
     Run(Box<RunArgs>),
-    /// Print the rows of a matrix file as the jobs of a GitHub Actions
-    /// matrix.
+    /// Print the rows of a matrix file as the JSON a GitHub Actions job's
+    /// `strategy.matrix` reads.
     Matrix(MatrixArgs),
 }
 
@@ -72,12 +72,11 @@ struct RunArgs {
     /// The tmachine installer that installs OpenShell, e.g. `deb`.
     #[arg(long)]
     installer: String,
-    /// Run the row of this matrix file, such as `tests/suites/ci-matrix.yaml`,
-    /// that names `--suite`, `--environment` and `--installer`. The file sets
-    /// the family, package, disruption, test threads and test timeout.
+    /// Take the family, package, disruption, test threads and test timeout
+    /// from `--suite` in this matrix file, such as `tests/suites/ci-matrix.yaml`.
     #[arg(long, value_name = "FILE", requires = "suite")]
     matrix: Option<PathBuf>,
-    /// The row's suite, a name under `suites` in the `--matrix` file.
+    /// A name under `suites` in the `--matrix` file, e.g. `features/cdi`.
     #[arg(long, requires = "matrix")]
     suite: Option<String>,
     /// The test family: the path of a workspace under `tests/suites/`, e.g.
@@ -147,12 +146,6 @@ struct MatrixArgs {
     /// The matrix file, such as `tests/suites/ci-matrix.yaml`.
     #[arg(long, value_name = "FILE")]
     file: PathBuf,
-    /// The output format. `github` is the JSON a job's `strategy.matrix` reads.
-    #[arg(long, value_enum)]
-    format: Format,
-    /// The Rust target the suites' bundles are built for, which names them.
-    #[arg(long, value_name = "TRIPLE")]
-    target: String,
     /// Only the suites whose path is this workspace or under it, e.g.
     /// `drivers` for `drivers/docker` and `drivers/podman`.
     #[arg(long)]
@@ -163,11 +156,6 @@ struct MatrixArgs {
     /// Include the rows whose installer upgrades from a released package.
     #[arg(long)]
     upgrade_source: bool,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Format {
-    Github,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -215,10 +203,8 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
         external_drivers: args.external_drivers,
         upgrade_source: args.upgrade_source,
     };
-    let jobs = matrix.jobs(&select, &args.target)?;
-    match args.format {
-        Format::Github => println!("{}", matrix::github(&jobs)?),
-    }
+    let jobs = matrix.jobs(&select)?;
+    println!("{}", serde_json::json!({ "include": jobs }));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -243,24 +229,24 @@ impl Selected {
             });
         };
         let matrix = matrix::Matrix::load(file)?;
-        let row = matrix.find(suite, &args.environment, &args.installer)?;
-        // A prebuilt program is the whole suite, built without a package or a
-        // per-test timeout, so the row's are left out.
-        let program = args.program.is_some();
+        let suite = matrix.suite(suite)?;
+        // The flags' own checks, which clap can't apply to the file's values.
         ensure!(
-            row.disruption.is_none() || (args.filter.is_empty() && !program),
-            "suite {suite} applies a disruption, which runs every scenario: drop --filter and --program"
+            suite.disruption.is_none() || args.filter.is_empty(),
+            "a disruption runs every scenario, so it can't take --filter"
         );
+        if let Some(secs) = suite.test_timeout_secs {
+            ensure!(
+                secs < execute::RUN_TIMEOUT.as_secs(),
+                "test_timeout_secs must be shorter than the run's limit"
+            );
+        }
         Ok(Self {
-            family: row.path.clone(),
-            packages: if program {
-                Vec::new()
-            } else {
-                row.package.iter().cloned().collect()
-            },
-            disruption: row.disruption.clone(),
-            test_threads: row.test_threads,
-            test_timeout: row.test_timeout_secs.filter(|_| !program),
+            family: suite.path.clone(),
+            packages: suite.package.iter().cloned().collect(),
+            disruption: suite.disruption.clone(),
+            test_threads: suite.test_threads,
+            test_timeout: suite.test_timeout_secs,
         })
     }
 }
@@ -334,13 +320,6 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
 /// `tests/suites/` such as `drivers/podman`. Each part of the path must be a
 /// plain name, so it can't be absolute or leave `tests/suites/`.
 fn family_workspace(root: &Path, family: &str) -> Result<PathBuf> {
-    check_family(family)?;
-    Ok(root.join("tests/suites").join(family))
-}
-
-/// Check that `family` is a relative path of plain names, so it can't be
-/// absolute or leave `tests/suites/`.
-fn check_family(family: &str) -> Result<()> {
     let plain = |part: &str| {
         !part.is_empty()
             && part
@@ -351,7 +330,7 @@ fn check_family(family: &str) -> Result<()> {
         family.split('/').all(plain),
         "--family must be the path of a workspace under tests/suites/, such as conformance or drivers/podman, got {family:?}"
     );
-    Ok(())
+    Ok(root.join("tests/suites").join(family))
 }
 
 /// On GitHub Actions, show `message` as an error on the run's summary page.
@@ -470,18 +449,17 @@ mod tests {
     }
 
     #[test]
-    fn matrix_row_sets_what_the_run_selects() {
+    fn matrix_suite_sets_what_the_run_selects() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("m.yaml");
         std::fs::write(
             &file,
             "installers: { deb: {} }
 suites:
-  conformance: { path: conformance, package: conformance, test_threads: 4, test_timeout_secs: 600 }
+  features/cdi: { path: features, package: cdi, test_threads: 4, test_timeout_secs: 600 }
   continuity/gateway-restart: { path: continuity, disruption: gateway-restart }
-rows:
-  - { suite: conformance, environment: e, installer: deb }
-  - { suite: continuity/gateway-restart, environment: e, installer: deb }
+  slow: { path: features, test_timeout_secs: 2700 }
+rows: []
 ",
         )
         .unwrap();
@@ -491,25 +469,17 @@ rows:
             Selected::new(&run_args(&args).unwrap())
         };
 
-        let built = select(&["--suite", "conformance"]).unwrap();
-        assert_eq!(built.family, "conformance");
-        assert_eq!(built.packages, ["conformance"]);
-        assert_eq!(built.test_threads.map(NonZeroUsize::get), Some(4));
-        assert_eq!(built.test_timeout, Some(600));
-
-        // A prebuilt program has no packages and no per-test timeout.
-        let program = select(&["--suite", "conformance", "--program", "p"]).unwrap();
-        assert!(program.packages.is_empty());
-        assert_eq!(program.test_timeout, None);
-        assert_eq!(program.test_threads.map(NonZeroUsize::get), Some(4));
+        let cdi = select(&["--suite", "features/cdi"]).unwrap();
+        assert_eq!(cdi.family, "features");
+        assert_eq!(cdi.packages, ["cdi"]);
+        assert_eq!(cdi.test_threads.map(NonZeroUsize::get), Some(4));
+        assert_eq!(cdi.test_timeout, Some(600));
 
         let continuity = select(&["--suite", "continuity/gateway-restart"]).unwrap();
         assert_eq!(continuity.disruption.as_deref(), Some("gateway-restart"));
-        for extra in [&["--filter", "x"][..], &["--program", "p"]] {
-            let args = [&["--suite", "continuity/gateway-restart"][..], extra].concat();
-            assert!(select(&args).is_err(), "{extra:?}");
-        }
-        assert!(select(&["--suite", "features/cdi"]).is_err());
+        assert!(select(&["--suite", "continuity/gateway-restart", "--filter", "x"]).is_err());
+        assert!(select(&["--suite", "slow"]).is_err());
+        assert!(select(&["--suite", "nope"]).is_err());
     }
 
     #[test]

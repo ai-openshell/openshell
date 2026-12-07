@@ -4,15 +4,16 @@
 //! installer, read from a file such as `tests/suites/ci-matrix.yaml`.
 //!
 //! `matrix` prints the rows as the jobs of a GitHub Actions matrix, and
-//! `run --matrix` runs one row. The file is checked when it is read, so a
-//! mistyped name fails before any job starts. Whether an environment or an
-//! installer exists is left to `run`, which knows the tmachine configuration.
+//! `run --matrix` takes a suite's settings from the file. Names a row uses
+//! must be defined, so a typo fails before any job starts. Whether an
+//! environment or an installer exists is left to `run`, which knows the
+//! tmachine configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// A matrix file.
@@ -31,19 +32,17 @@ struct Installer {
     /// The installer runs a compute driver as an external service, which needs
     /// inputs that only some callers build.
     external_driver: bool,
-    /// The installer upgrades from a released package, which the job downloads.
-    upgrade_source: bool,
-    /// The package format of that release, such as `deb`.
+    /// The installer upgrades from the latest release of this package, such
+    /// as `deb`, which the job downloads.
     upgrade_package: Option<String>,
 }
 
-/// What a row runs.
+/// What a row runs: the runner's `run` flags of the same names.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
     /// The workspace under `tests/suites/`, the runner's `--family`.
     pub path: String,
-    /// One package of the workspace [default: every package].
     pub package: Option<String>,
     pub disruption: Option<String>,
     pub test_threads: Option<NonZeroUsize>,
@@ -58,7 +57,7 @@ struct Row {
     installer: String,
 }
 
-/// The rows `select` keeps.
+/// The rows `jobs` keeps.
 pub struct Select<'a> {
     /// Only suites whose path is this workspace or under it.
     pub family: Option<&'a str>,
@@ -77,9 +76,9 @@ pub struct Job<'a> {
     installer: &'a str,
     /// The suffix of the results artifact's name.
     artifact: String,
-    /// The prebuilt bundle artifact of the suite's workspace.
+    /// The prebuilt bundle artifact of the suite's workspace, without the
+    /// target the workflow builds it for.
     bundle: String,
-    upgrade_source: bool,
     upgrade_package: Option<&'a str>,
 }
 
@@ -92,82 +91,37 @@ impl Matrix {
 
     fn parse(yaml: &str) -> Result<Self> {
         let matrix: Self = serde_saphyr::from_str(yaml)?;
-        matrix.check()?;
-        Ok(matrix)
-    }
-
-    fn check(&self) -> Result<()> {
-        for (name, installer) in &self.installers {
-            ensure!(
-                installer.upgrade_source == installer.upgrade_package.is_some(),
-                "installer {name}: upgrade_source and upgrade_package go together"
-            );
-        }
-        for (name, suite) in &self.suites {
-            crate::check_family(&suite.path).with_context(|| format!("suite {name}: path"))?;
-            if let Some(disruption) = &suite.disruption {
-                crate::disruption::find(disruption).with_context(|| format!("suite {name}"))?;
-            }
-            if let Some(secs) = suite.test_timeout_secs {
-                ensure!(
-                    (1..crate::execute::RUN_TIMEOUT.as_secs()).contains(&secs),
-                    "suite {name}: test_timeout_secs must be shorter than the run's {} second limit",
-                    crate::execute::RUN_TIMEOUT.as_secs()
-                );
-            }
-        }
         let mut seen = BTreeSet::new();
-        for row in &self.rows {
+        for row in &matrix.rows {
             let at = format!(
                 "row {{ suite: {}, environment: {}, installer: {} }}",
                 row.suite, row.environment, row.installer
             );
             ensure!(
-                self.suites.contains_key(&row.suite),
+                matrix.suites.contains_key(&row.suite),
                 "{at}: no suite {} under suites",
                 row.suite
             );
             ensure!(
-                self.installers.contains_key(&row.installer),
+                matrix.installers.contains_key(&row.installer),
                 "{at}: no installer {} under installers",
                 row.installer
             );
             ensure!(seen.insert(row), "{at} is listed twice");
         }
-        // An entry no row uses is most likely a row that was forgotten.
-        for name in self.installers.keys() {
-            ensure!(
-                self.rows.iter().any(|row| &row.installer == name),
-                "installer {name}: no row uses it"
-            );
-        }
-        for name in self.suites.keys() {
-            ensure!(
-                self.rows.iter().any(|row| &row.suite == name),
-                "suite {name}: no row uses it"
-            );
-        }
-        Ok(())
+        Ok(matrix)
     }
 
-    /// The suite of the row `suite`, `environment`, `installer`.
-    pub fn find(&self, suite: &str, environment: &str, installer: &str) -> Result<&Suite> {
-        if !self
-            .rows
-            .iter()
-            .any(|r| r.suite == suite && r.environment == environment && r.installer == installer)
-        {
-            bail!(
-                "no row {{ suite: {suite}, environment: {environment}, installer: {installer} }}"
-            );
-        }
-        Ok(&self.suites[suite])
+    /// The suite called `name`.
+    pub fn suite(&self, name: &str) -> Result<&Suite> {
+        self.suites
+            .get(name)
+            .with_context(|| format!("no suite {name} under suites"))
     }
 
-    /// The jobs of the rows `select` keeps, in the file's order, with bundles
-    /// built for `target`. Selecting nothing is an error, as it is most likely
-    /// a mistyped family.
-    pub fn jobs(&self, select: &Select, target: &str) -> Result<Vec<Job<'_>>> {
+    /// The jobs of the rows `select` keeps, in the file's order. Keeping none
+    /// is an error, as it is most likely a mistyped family.
+    pub fn jobs(&self, select: &Select) -> Result<Vec<Job<'_>>> {
         let jobs: Vec<_> = self
             .rows
             .iter()
@@ -179,7 +133,7 @@ impl Matrix {
                 });
                 let wanted = in_family
                     && (!installer.external_driver || select.external_drivers)
-                    && (!installer.upgrade_source || select.upgrade_source);
+                    && (installer.upgrade_package.is_none() || select.upgrade_source);
                 wanted.then(|| Job {
                     suite: &row.suite,
                     family: &suite.path,
@@ -187,30 +141,18 @@ impl Matrix {
                     installer: &row.installer,
                     artifact: format!("{}-{}-{}", row.suite, row.environment, row.installer)
                         .replace('/', "-"),
-                    bundle: format!(
-                        "openshell-e2e-bundle-{}-{target}",
-                        suite.path.replace('/', "-")
-                    ),
-                    upgrade_source: installer.upgrade_source,
+                    bundle: format!("openshell-e2e-bundle-{}", suite.path.replace('/', "-")),
                     upgrade_package: installer.upgrade_package.as_deref(),
                 })
             })
             .collect();
-        if jobs.is_empty() {
-            bail!(
-                "no rows match family {:?}",
-                select.family.unwrap_or_default()
-            );
-        }
+        ensure!(
+            !jobs.is_empty(),
+            "no rows match family {:?}",
+            select.family.unwrap_or_default()
+        );
         Ok(jobs)
     }
-}
-
-/// The matrix GitHub Actions reads from `strategy.matrix`.
-pub fn github(jobs: &[Job]) -> Result<String> {
-    Ok(serde_json::to_string(
-        &serde_json::json!({ "include": jobs }),
-    )?)
 }
 
 #[cfg(test)]
@@ -221,9 +163,9 @@ mod tests {
 installers:
   deb: {}
   deb-external-docker-driver: { external_driver: true }
-  deb-upgrade-source: { upgrade_source: true, upgrade_package: deb }
+  deb-upgrade-source: { upgrade_package: deb }
 suites:
-  conformance: { path: conformance, package: conformance, test_threads: 4 }
+  conformance: { path: conformance, test_threads: 4 }
   drivers/docker: { path: drivers/docker }
   features/cdi: { path: features, package: cdi }
   continuity/upgrade: { path: continuity, disruption: upgrade }
@@ -243,35 +185,30 @@ rows:
 
     fn suites(select: &Select) -> Vec<String> {
         let matrix = Matrix::parse(FILE).unwrap();
-        let jobs = matrix.jobs(select, "x86_64-unknown-linux-musl").unwrap();
+        let jobs = matrix.jobs(select).unwrap();
         jobs.iter()
             .map(|job| format!("{} {}", job.suite, job.installer))
             .collect()
     }
 
     #[test]
-    fn prints_what_the_workflow_needs() {
+    fn lists_what_the_workflow_needs() {
         let matrix = Matrix::parse(FILE).unwrap();
-        let jobs = matrix.jobs(&ALL, "x86_64-unknown-linux-musl").unwrap();
-        let json: serde_json::Value = serde_json::from_str(&github(&jobs).unwrap()).unwrap();
+        let jobs = serde_json::to_value(matrix.jobs(&ALL).unwrap()).unwrap();
         assert_eq!(
-            json["include"][3],
+            jobs[3],
             serde_json::json!({
                 "suite": "features/cdi",
                 "family": "features",
                 "environment": "ubuntu-docker-rootful-cdi",
                 "installer": "deb",
                 "artifact": "features-cdi-ubuntu-docker-rootful-cdi-deb",
-                "bundle": "openshell-e2e-bundle-features-x86_64-unknown-linux-musl",
-                "upgrade_source": false,
+                "bundle": "openshell-e2e-bundle-features",
                 "upgrade_package": null,
             })
         );
-        assert_eq!(json["include"][4]["upgrade_package"], "deb");
-        assert_eq!(
-            json["include"][2]["bundle"],
-            "openshell-e2e-bundle-drivers-docker-x86_64-unknown-linux-musl"
-        );
+        assert_eq!(jobs[2]["bundle"], "openshell-e2e-bundle-drivers-docker");
+        assert_eq!(jobs[4]["upgrade_package"], "deb");
     }
 
     #[test]
@@ -290,11 +227,6 @@ rows:
             ..none
         };
         assert_eq!(suites(&drivers), ["drivers/docker deb"]);
-        let features = Select {
-            family: Some("features"),
-            ..ALL
-        };
-        assert_eq!(suites(&features), ["features/cdi deb"]);
         let continuity = Select {
             family: Some("continuity"),
             ..ALL
@@ -303,29 +235,11 @@ rows:
             suites(&continuity),
             ["continuity/upgrade deb-upgrade-source"]
         );
-
-        let matrix = Matrix::parse(FILE).unwrap();
         let typo = Select {
             family: Some("driver"),
             ..ALL
         };
-        assert!(matrix.jobs(&typo, "t").is_err());
-    }
-
-    #[test]
-    fn finds_a_row() {
-        let matrix = Matrix::parse(FILE).unwrap();
-        let suite = matrix
-            .find("features/cdi", "ubuntu-docker-rootful-cdi", "deb")
-            .unwrap();
-        assert_eq!(
-            (suite.path.as_str(), suite.package.as_deref()),
-            ("features", Some("cdi"))
-        );
-        let err = matrix
-            .find("features/cdi", "ubuntu-docker-rootful", "deb")
-            .unwrap_err();
-        assert!(err.to_string().contains("no row"), "{err}");
+        assert!(Matrix::parse(FILE).unwrap().jobs(&typo).is_err());
     }
 
     #[test]
@@ -342,40 +256,17 @@ rows:
                 "no suite features/cdx",
             ),
             (
-                "disruption: upgrade",
-                "disruption: upgarde",
-                "unknown disruption",
-            ),
-            (
-                "{ path: drivers/docker }",
-                "{ path: ../docker }",
-                "--family",
-            ),
-            (
                 "upgrade_package: deb",
                 "upgrade_pakage: deb",
                 "upgrade_pakage",
             ),
-            (
-                "{ upgrade_source: true, upgrade_package: deb }",
-                "{ upgrade_source: true }",
-                "go together",
-            ),
             ("test_threads: 4", "test_threads: 0", ""),
-            (
-                "test_threads: 4",
-                "test_timeout_secs: 2700",
-                "test_timeout_secs",
-            ),
         ];
         for (from, to, message) in cases {
             assert_eq!(FILE.matches(from).count(), 1, "{from}");
             let err = Matrix::parse(&FILE.replace(from, to)).unwrap_err();
             assert!(format!("{err:#}").contains(message), "{to}: {err:#}");
         }
-        let unused = FILE.replace("  deb: {}\n", "  deb: {}\n  rpm: {}\n");
-        let err = Matrix::parse(&unused).unwrap_err();
-        assert!(err.to_string().contains("rpm: no row"), "{err}");
         let twice = format!(
             "{FILE}  - {{ suite: features/cdi, environment: ubuntu-docker-rootful-cdi, installer: deb }}\n"
         );
