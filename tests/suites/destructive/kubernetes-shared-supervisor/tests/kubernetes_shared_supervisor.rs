@@ -32,7 +32,7 @@ use shared_supervisor_support::{
     EXEC_PROBE_TIMEOUT, Placed, RECOVERY_DEADLINE, SUPERVISOR_CONTAINER, counts_past, create,
     create_on_member_other_than, expect_host_reachable, generation, kill_abruptly, main_process,
     policy, start_host, supervisor_deployment, supervisor_pods, wait_for_owner,
-    wait_until_attached,
+    wait_until_attached, wait_until_counting,
 };
 use sqlx::Row as _;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -195,18 +195,7 @@ async fn losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them(
     );
 
     // The lost owner's sandbox comes back through its new owner.
-    let after = poll_until(
-        &format!("{} to be recovered", first.name()),
-        RECOVERY_DEADLINE,
-        Duration::from_secs(2),
-        async || {
-            Ok(match main_process(&first).await {
-                Ok(after) => Poll::Ready(after),
-                Err(error) => Poll::Pending(error.to_string()),
-            })
-        },
-    )
-    .await?;
+    let after = wait_until_counting(&first, RECOVERY_DEADLINE).await?;
     steps.done(&format!("{} recovered", first.name()));
 
     // Same Pod, same generation, same process: the workload was adopted, not

@@ -63,6 +63,8 @@ const MEMBERSHIP_RECORD_BOUND: Duration = Duration::from_secs(2);
 pub const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on one policy-mediated network probe from a sandbox.
 pub const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
+/// Bound on a new sandbox's main process starting to count.
+pub const COUNTING_TIMEOUT: Duration = Duration::from_mins(2);
 /// Bound on the environment's kill executable.
 const KILL_TIMEOUT: Duration = Duration::from_mins(1);
 /// Bound on a takeover after a kill: membership expiry, a reconciliation
@@ -533,11 +535,12 @@ pub async fn counts_past(sandbox: &Sandbox, previous: &MainProcess) -> Result<Ma
     .await
 }
 
-/// Wait until `sandbox`'s main process answers a probe.
-pub async fn wait_until_counting(sandbox: &Sandbox) -> Result<MainProcess> {
+/// Wait until `sandbox`'s main process answers a probe, for at most
+/// `timeout`.
+pub async fn wait_until_counting(sandbox: &Sandbox, timeout: Duration) -> Result<MainProcess> {
     poll_until(
-        &format!("{} to start counting", sandbox.name()),
-        Duration::from_mins(2),
+        &format!("{}'s main process to answer", sandbox.name()),
+        timeout,
         Duration::from_secs(2),
         async || {
             Ok(match main_process(sandbox).await {
@@ -614,7 +617,7 @@ pub async fn create(cx: &Context, suffix: &str, policy: proto::SandboxPolicy) ->
         .command(["sh", "-c", COUNTER_MAIN])
         .create_ready()
         .await?;
-    wait_until_counting(&sandbox).await?;
+    wait_until_counting(&sandbox, COUNTING_TIMEOUT).await?;
     Ok(sandbox)
 }
 

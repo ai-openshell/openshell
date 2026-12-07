@@ -26,8 +26,8 @@ use std::time::Duration;
 use futures::future::join_all;
 use kube_support::{CHART_ENV, Cluster, KUBECONFIG_ENV};
 use shared_supervisor_support::{
-    Generation, MainProcess, Placed, TAKEOVER, Takeover, call_host, counts_past, create,
-    create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation,
+    COUNTING_TIMEOUT, Generation, MainProcess, Placed, TAKEOVER, Takeover, call_host, counts_past,
+    create, create_on_member_other_than, expect_host_reachable, gateway_log_lines, generation,
     main_process, members, owner_of, policy, reached_host, start_host, supervisor_deployment,
     wait_for_owner, wait_until_attached, wait_until_counting,
 };
@@ -326,7 +326,7 @@ impl Tracked {
     }
 
     async fn new(sandbox: Sandbox, generation: Generation) -> Result<Self> {
-        let baseline = wait_until_counting(&sandbox).await?;
+        let baseline = wait_until_counting(&sandbox, COUNTING_TIMEOUT).await?;
         Ok(Self {
             sandbox,
             generation,

@@ -174,12 +174,6 @@ fn ready_spares(metrics: &str) -> f64 {
         .sum()
 }
 
-/// Restart the gateway and wait until the CLI reaches it again.
-async fn restart_gateway(cx: &Context, cluster: &Cluster) -> Result {
-    cluster.restart_gateway().await?;
-    wait_until_serving(cx).await
-}
-
 /// Wait until every gateway replica's pool pass counts a ready spare: its
 /// supervisor has reconnected, so a one-shot create claims it instead of
 /// falling back to a cold start.
@@ -328,7 +322,8 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         None
     };
 
-    restart_gateway(cx, &cluster).await?;
+    cluster.restart_gateway().await?;
+    wait_until_serving(cx).await?;
     steps.done("gateway restart with an unclaimed spare");
     // Diagnose any lost spare before a cold fallback hides the recovery
     // failure.
@@ -474,7 +469,8 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         "the pool must refill with a new spare, not {:?}",
         spare.metadata.uid
     );
-    restart_gateway(cx, &cluster).await?;
+    cluster.restart_gateway().await?;
+    wait_until_serving(cx).await?;
     let now = generation(&cluster, sandbox.name()).await?;
     testkit::ensure!(
         now == claimed,

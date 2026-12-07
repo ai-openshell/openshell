@@ -2,7 +2,7 @@
 
 use kube_support::Cluster;
 use shared_supervisor_support::{
-    COUNTER_MAIN, supervisor_pods, wait_until_attached, wait_until_counting,
+    COUNTER_MAIN, COUNTING_TIMEOUT, supervisor_pods, wait_until_attached, wait_until_counting,
 };
 use testkit::{Context, Result, Sandbox};
 
@@ -61,7 +61,7 @@ impl Setup {
             .command(["sh", "-c", COUNTER_MAIN])
             .create_ready()
             .await?;
-        wait_until_counting(&sandbox).await?;
+        wait_until_counting(&sandbox, COUNTING_TIMEOUT).await?;
         Ok(sandbox)
     }
 
