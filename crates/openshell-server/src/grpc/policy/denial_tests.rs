@@ -111,28 +111,96 @@ fn forbids(source: &str) -> usize {
     source.matches("forbid (").count()
 }
 
+/// Stores `policy` as the sandbox's first revision, as startup does.
+async fn add_first_revision(state: &Arc<ServerState>, id: &str, policy: &ProtoSandboxPolicy) {
+    state
+        .store
+        .put_policy_revision(
+            &format!("{id}-v1"),
+            id,
+            "default",
+            1,
+            &policy.encode_to_vec(),
+            &deterministic_policy_hash(policy),
+        )
+        .await
+        .expect("store first revision");
+}
+
 #[tokio::test]
-async fn a_denial_is_composed_into_the_delivered_policy_without_a_revision() {
+async fn a_denial_is_composed_into_the_delivered_policy() {
     let state = test_server_state().await;
     add_sandbox(&state, "sb-1", "dev", cedar(SANDBOX_GITHUB)).await;
     let before = delivered(&state, "sb-1", "dev").await;
 
-    let response = update(
+    update(
         &state,
         "dev",
         vec![deny("API.GitHub.com", 443, Some("/usr/bin/gh"))],
     )
     .await
     .expect("denial accepted");
-    assert_eq!(response.version, before.version);
 
     let after = delivered(&state, "sb-1", "dev").await;
     let source = after.policy.as_ref().expect("policy").cedar_source();
     assert_eq!(forbids(source), 2, "{source}");
     assert!(source.contains("api.github.com:443"), "{source}");
     assert!(source.contains("/usr/bin/gh"), "{source}");
-    assert_eq!(after.version, before.version);
     assert_ne!(after.policy_hash, before.policy_hash);
+}
+
+#[tokio::test]
+async fn a_denial_writes_a_revision_of_the_unchanged_policy() {
+    let state = test_server_state().await;
+    let policy = cedar(SANDBOX_GITHUB);
+    add_sandbox(&state, "sb-1", "dev", policy.clone()).await;
+    add_first_revision(&state, "sb-1", &policy).await;
+    let first = state
+        .store
+        .get_latest_policy("sb-1")
+        .await
+        .unwrap()
+        .expect("first revision");
+
+    let response = handle_update_config(
+        &state,
+        operator(Request::new(UpdateConfigRequest {
+            sandbox: "dev".to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            merge_operations: vec![deny("api.github.com", 443, None)],
+            annotations: HashMap::from([("ticket".to_string(), "SEC-42".to_string())]),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect("denial accepted")
+    .into_inner();
+
+    // As a YAML merge does, the change writes the next revision and carries
+    // the caller's provenance; the sandbox's own policy text is unchanged.
+    assert_eq!(response.version, 2);
+    let latest = state
+        .store
+        .get_latest_policy("sb-1")
+        .await
+        .unwrap()
+        .expect("second revision");
+    assert_eq!(latest.version, 2);
+    assert_eq!(latest.policy_hash, first.policy_hash);
+    assert_eq!(
+        latest.provenance.get("ticket").map(String::as_str),
+        Some("SEC-42")
+    );
+    assert_eq!(
+        response.annotations.get("ticket").map(String::as_str),
+        Some("SEC-42")
+    );
+
+    // The sandbox is told to load version 2, whose composed policy holds the
+    // denial.
+    let config = delivered(&state, "sb-1", "dev").await;
+    assert_eq!(config.version, 2);
+    assert_eq!(forbids(config.policy.expect("policy").cedar_source()), 2);
 }
 
 #[tokio::test]
@@ -155,6 +223,8 @@ async fn the_same_denial_twice_is_stored_once() {
     .expect("again");
     let second = delivered(&state, "sb-1", "dev").await;
     assert_eq!(first.policy_hash, second.policy_hash);
+    // Nothing changed, so no revision was written.
+    assert_eq!(first.version, second.version);
     assert_eq!(
         forbids(second.policy.as_ref().expect("policy").cedar_source()),
         2
@@ -270,6 +340,15 @@ async fn a_cedar_sandbox_rejects_other_operations() {
         .policy
         .expect("policy");
     assert_eq!(forbids(policy.cedar_source()), 0);
+    // No revision was written either.
+    assert!(
+        state
+            .store
+            .get_latest_policy("sb-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -286,12 +365,7 @@ async fn a_denial_that_cannot_be_stated_exactly_is_refused() {
         let error = update(&state, "dev", vec![operation])
             .await
             .expect_err("refused");
-        assert_eq!(
-            error.code(),
-            Code::InvalidArgument,
-            "{}",
-            error.message()
-        );
+        assert_eq!(error.code(), Code::InvalidArgument, "{}", error.message());
         assert!(
             !error.message().contains("workspace"),
             "{}",

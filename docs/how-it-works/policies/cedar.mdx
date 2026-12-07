@@ -70,7 +70,7 @@ Deny a Cedar sandbox's connections to an endpoint without editing its policy by 
 
 Set `binary_path` to deny only that binary and the processes it launches. A denial overrides every grant that would allow the request: the sandbox's own, a host glob, a provider's, and the gateway-wide policy's. YAML's `remove_endpoint` operation only removes the grant it names, so other grants of the same endpoint keep working.
 
-The gateway keeps denials apart from the sandbox's policy revisions, so they do not change its policy version. `openshell policy set` keeps them, and deleting the sandbox deletes them. The host must be a literal name or address, and a sandbox holds at most 256 denials.
+The gateway stores denials apart from the sandbox's policy text and composes them into the policy it delivers. Like other incremental updates, a change writes a new policy revision with the request's annotations, so it appears in `openshell policy list` and you can wait for the sandbox to load it. `openshell policy set` keeps denials, and deleting the sandbox deletes them. The host must be a literal name or address, and a sandbox holds at most 256 denials.
 
 ## Policy Model
 

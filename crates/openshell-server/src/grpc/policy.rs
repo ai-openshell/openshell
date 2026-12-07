@@ -4915,36 +4915,42 @@ async fn handle_update_config_inner(
                 &req.annotations,
             )
             .await?;
-            response_annotations = persist_update_config_annotations(
-                state,
-                &sandbox_id,
-                req.expected_resource_version,
-                &req.annotations,
-                &response_annotations,
-            )
-            .await?;
-            let latest = state
-                .store
-                .get_latest_policy(&sandbox_id)
+            // As a YAML merge does, a change writes a revision, so the
+            // sandbox's history, load status, and provenance record it. The
+            // sandbox's own policy is unchanged; the denials live apart.
+            let (version, hash) = if added.is_empty() {
+                response_annotations = persist_update_config_annotations(
+                    state,
+                    &sandbox_id,
+                    req.expected_resource_version,
+                    &req.annotations,
+                    &response_annotations,
+                )
+                .await?;
+                current_policy_version_and_hash(state.store.as_ref(), &sandbox).await?
+            } else {
+                let context = AtomicPolicyWriteContext {
+                    expected_resource_version: req.expected_resource_version,
+                    provenance: &req.annotations,
+                    annotations: &req.annotations,
+                };
+                match write_unchanged_policy_revision(
+                    state.store.as_ref(),
+                    &sandbox,
+                    &workspace,
+                    &context,
+                )
                 .await
-                .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
-            // The sandbox's own revision is unchanged. Without history, its
-            // spec policy is projected as version 1, as delivery does.
-            let (version, hash) = match latest.as_ref() {
-                Some(record) => (
-                    u32::try_from(record.version).unwrap_or(0),
-                    record.policy_hash.clone(),
-                ),
-                None => match sandbox.spec.as_ref().and_then(|spec| spec.policy.clone()) {
-                    Some(policy) => (
-                        1,
-                        deterministic_policy_hash(&validate_and_canonicalize_stored_policy(
-                            policy,
-                            STORED_POLICY_SOURCE_SPEC,
-                        )?),
-                    ),
-                    None => (0, String::new()),
-                },
+                {
+                    Ok((version, hash, updated)) => {
+                        response_annotations = sandbox_metadata_annotations(&updated);
+                        (u32::try_from(version).unwrap_or(0), hash)
+                    }
+                    Err(error) => {
+                        denials::remove_denials(state.store.as_ref(), &added).await;
+                        return Err(error);
+                    }
+                }
             };
             for denial in &denials {
                 emit_gateway_policy_audit_log(
@@ -4962,10 +4968,11 @@ async fn handle_update_config_inner(
             info!(
                 sandbox_id = %sandbox_id,
                 requested = denials.len(),
-                added,
+                added = added.len(),
+                version,
                 "UpdateConfig: stored network denials"
             );
-            if added > 0 {
+            if !added.is_empty() {
                 state.sandbox_watch_bus.notify(&sandbox_id);
                 publish_sandbox_config_update(state, &sandbox_id);
             }
@@ -7979,6 +7986,102 @@ fn parse_proto_l7_target(
 
 /// Rejects merge operations on a Cedar policy, which has no YAML rules to
 /// merge into.
+/// The sandbox's current policy version and hash, as delivery reports them:
+/// the latest revision, or the spec policy projected as version 1.
+async fn current_policy_version_and_hash(
+    store: &Store,
+    sandbox: &Sandbox,
+) -> Result<(u32, String), Status> {
+    let latest = store
+        .get_latest_policy(sandbox.object_id())
+        .await
+        .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
+    Ok(match latest {
+        Some(record) => (
+            u32::try_from(record.version).unwrap_or(0),
+            record.policy_hash,
+        ),
+        None => match sandbox.spec.as_ref().and_then(|spec| spec.policy.clone()) {
+            Some(policy) => (
+                1,
+                deterministic_policy_hash(&validate_and_canonicalize_stored_policy(
+                    policy,
+                    STORED_POLICY_SOURCE_SPEC,
+                )?),
+            ),
+            None => (0, String::new()),
+        },
+    })
+}
+
+/// Writes a revision of the sandbox's own policy, unchanged, to record a
+/// change to a layer kept apart from it, such as its denials. The revision
+/// carries the change's provenance and moves the version the supervisor
+/// loads, as any revision does. Versions follow the YAML merge path: the
+/// first revision of a sandbox without history is version 1.
+async fn write_unchanged_policy_revision(
+    store: &Store,
+    sandbox: &Sandbox,
+    workspace: &str,
+    context: &AtomicPolicyWriteContext<'_>,
+) -> Result<(i64, String, Sandbox), Status> {
+    let sandbox_id = sandbox.object_id();
+    for attempt in 1..=MERGE_RETRY_LIMIT {
+        let latest = store
+            .get_latest_policy(sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
+        let own = match latest.as_ref() {
+            Some(record) => canonical_policy_record_identity(record)?.0,
+            None => validate_and_canonicalize_stored_policy(
+                sandbox
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.policy.clone())
+                    .ok_or_else(|| Status::failed_precondition("sandbox has no policy"))?,
+                STORED_POLICY_SOURCE_SPEC,
+            )?,
+        };
+        let hash = deterministic_policy_hash(&own);
+        let version = latest.as_ref().map_or(1, |record| record.version + 1);
+        let write = store
+            .put_policy_revision_atomic(&AtomicPolicyRevisionWrite {
+                id: uuid::Uuid::new_v4().to_string(),
+                sandbox_id: sandbox_id.to_string(),
+                workspace: workspace.to_string(),
+                version,
+                policy_payload: own.encode_to_vec(),
+                policy_hash: hash.clone(),
+                provenance: context.provenance.clone(),
+                expected_resource_version: context.expected_resource_version,
+                annotations: context.annotations.clone(),
+                backfill_policy: None,
+            })
+            .await;
+        match write {
+            Ok(updated) => return Ok((version, hash, updated)),
+            Err(e) if e.is_unique_violation_on("objects_version_uq") => {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    attempt,
+                    conflicting_version = version,
+                    "write_unchanged_policy_revision: version conflict, retrying"
+                );
+                tokio::task::yield_now().await;
+            }
+            Err(e) => {
+                return Err(super::persistence_error_to_status(
+                    e,
+                    "persist policy revision",
+                ));
+            }
+        }
+    }
+    Err(Status::aborted(format!(
+        "write_unchanged_policy_revision: gave up after {MERGE_RETRY_LIMIT} version conflict retries"
+    )))
+}
+
 fn require_mergeable_policy(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
     if !policy.is_cedar() {
         return Ok(());
