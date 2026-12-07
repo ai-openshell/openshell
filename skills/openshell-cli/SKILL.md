@@ -37,6 +37,7 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 - [Manage gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview)
 - [Manage sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview)
 - [Child sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/child-sandboxes)
+- [MCP tools](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/mcp-tools)
 - [Manage providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview)
 - [Profiles](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles)
 - [Sandbox policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview)
