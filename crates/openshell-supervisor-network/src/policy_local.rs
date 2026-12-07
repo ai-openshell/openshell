@@ -297,7 +297,13 @@ pub async fn handle_forward_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let body = read_request_body(initial_request, client, MAX_POLICY_LOCAL_BODY_BYTES).await?;
+    let body = read_request_body(
+        POLICY_LOCAL_HOST,
+        initial_request,
+        client,
+        MAX_POLICY_LOCAL_BODY_BYTES,
+    )
+    .await?;
     let (status, payload) = route_request(ctx, method, path, &body).await;
     write_json_response(client, status, payload).await
 }
@@ -1378,10 +1384,13 @@ fn network_endpoint_from_json(
 /// The body length a request declares in `Content-Length`, when it can be read.
 pub(crate) fn declared_body_len(initial_request: &[u8]) -> Option<usize> {
     let header_end = find_header_end(initial_request)?;
-    parse_content_length(&initial_request[..header_end]).ok()
+    parse_content_length("", &initial_request[..header_end]).ok()
 }
 
+/// Read the body of a request to `host`, a sandbox-local name, which the
+/// errors name.
 pub(crate) async fn read_request_body<S>(
+    host: &str,
     initial_request: &[u8],
     client: &mut S,
     max_body_bytes: usize,
@@ -1392,10 +1401,10 @@ where
     let Some(header_end) = find_header_end(initial_request) else {
         return Ok(Vec::new());
     };
-    let content_length = parse_content_length(&initial_request[..header_end])?;
+    let content_length = parse_content_length(host, &initial_request[..header_end])?;
     if content_length > max_body_bytes {
         return Err(miette::miette!(
-            "sandbox-local request body exceeds {max_body_bytes} bytes"
+            "{host} request body exceeds {max_body_bytes} bytes"
         ));
     }
 
@@ -1409,7 +1418,7 @@ where
             let mut chunk = vec![0u8; remaining.min(8192)];
             let n = client.read(&mut chunk).await.into_diagnostic()?;
             if n == 0 {
-                return Err(miette::miette!("sandbox-local request body ended early"));
+                return Err(miette::miette!("{host} request body ended early"));
             }
             body.extend_from_slice(&chunk[..n]);
         }
@@ -1417,12 +1426,12 @@ where
     };
     tokio::time::timeout(POLICY_LOCAL_BODY_READ_TIMEOUT, read_loop)
         .await
-        .map_err(|_| miette::miette!("sandbox-local request body read timed out"))??;
+        .map_err(|_| miette::miette!("{host} request body read timed out"))??;
 
     Ok(body)
 }
 
-fn parse_content_length(headers: &[u8]) -> Result<usize> {
+fn parse_content_length(host: &str, headers: &[u8]) -> Result<usize> {
     let headers = String::from_utf8_lossy(headers);
     for line in headers.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':')
@@ -1432,7 +1441,7 @@ fn parse_content_length(headers: &[u8]) -> Result<usize> {
                 .trim()
                 .parse::<usize>()
                 .into_diagnostic()
-                .map_err(|_| miette::miette!("invalid sandbox-local Content-Length"));
+                .map_err(|_| miette::miette!("invalid {host} Content-Length"));
         }
     }
     Ok(0)

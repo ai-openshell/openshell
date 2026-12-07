@@ -2986,11 +2986,12 @@ async fn handle_mediated_connection(
     if policy_local_transparent {
         // policy.local and openshell.local share one address; only the Host
         // header tells them apart, and it is checked on every request.
-        if method != "CONNECT"
+        // The switch first: with child sandboxes off, no header is read.
+        if let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+            && method != "CONNECT"
             && target.starts_with('/')
             && crate::gateway_mcp_door::request_host(&buf[..used])
                 .is_some_and(|host| crate::gateway_mcp_door::is_door_host(&host))
-            && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
         {
             return crate::gateway_mcp_door::handle(ctx, method, target, &buf[..used], &mut client)
                 .await;
@@ -10188,10 +10189,21 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     /// [`staged_sandbox_local_request`] in a sandbox whose gateway has child
-    /// sandboxes on (`door_on`) or off.
+    /// sandboxes on (`door_on`) or off, and no gateway connection.
     async fn staged_sandbox_local_request_with_door(
         destination: SocketAddr,
         request: &[u8],
+        door_on: bool,
+    ) -> String {
+        staged_sandbox_local_request_through(destination, request, None, door_on).await
+    }
+
+    /// [`staged_sandbox_local_request`] in a sandbox with this `gateway`,
+    /// which has child sandboxes on (`door_on`) or off.
+    async fn staged_sandbox_local_request_through(
+        destination: SocketAddr,
+        request: &[u8],
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
         door_on: bool,
     ) -> String {
         let engine = Arc::new(
@@ -10251,7 +10263,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 version: 1,
                 ..Default::default()
             }),
-            None,
+            gateway,
             Some("test-sandbox".to_string()),
             proposals.clone(),
             workspace_rx,
@@ -10313,10 +10325,18 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     /// A sandbox-local context with no gateway, whose gateway has child
     /// sandboxes on (`door_on`) or off.
     fn door_context(door_on: bool) -> Arc<PolicyLocalContext> {
+        door_context_through(None, door_on)
+    }
+
+    /// [`door_context`] with a connection to `gateway`.
+    fn door_context_through(
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> Arc<PolicyLocalContext> {
         let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
         let context = Arc::new(PolicyLocalContext::new(
             None,
-            None,
+            gateway,
             None,
             AgentProposals::new(false),
             workspace_rx,
@@ -10454,6 +10474,47 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
         assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
         assert!(!off.contains("no gateway connection"), "{off}");
+    }
+
+    /// A request the door supports reaches the gateway with its body intact
+    /// on both request paths.
+    #[tokio::test]
+    async fn a_door_request_body_reaches_the_gateway_intact_on_both_request_paths() {
+        const BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        const REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let fake_gateway = || crate::gateway_mcp_door::tests::fake_gateway(REPLY.into());
+
+        let (gateway, seen) = fake_gateway().await;
+        let proxied = proxied_request(
+            Some(door_context_through(Some(gateway), true)),
+            format!(
+                "POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 200 "), "{proxied}");
+        assert!(proxied.ends_with(REPLY), "{proxied}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+
+        let (gateway, seen) = fake_gateway().await;
+        let staged = staged_sandbox_local_request_through(
+            sandbox_local_destination(),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+            Some(gateway),
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
+        assert!(staged.ends_with(REPLY), "{staged}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
     }
 
     /// The door reads a body by its declared length. A chunked body would

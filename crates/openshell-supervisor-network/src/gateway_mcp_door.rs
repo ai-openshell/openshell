@@ -38,7 +38,11 @@ const JSON: &str = "application/json";
 
 /// Whether `host` (a Host header or proxy target, with optional `:80`) names the door.
 pub fn is_door_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case(DOOR_HOST) || host.eq_ignore_ascii_case("openshell.local:80")
+    let name = host.strip_suffix(":80").unwrap_or(host);
+    // A fully qualified name ends in a dot. The explicit proxy path strips
+    // it before it asks, so a Host header is read the same way.
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.eq_ignore_ascii_case(DOOR_HOST)
 }
 
 /// The single Host header of a raw HTTP request, when there is exactly one.
@@ -135,8 +139,13 @@ where
         )
         .await;
     };
-    let body =
-        crate::policy_local::read_request_body(initial_request, client, MAX_REQUEST_BYTES).await?;
+    let body = crate::policy_local::read_request_body(
+        DOOR_HOST,
+        initial_request,
+        client,
+        MAX_REQUEST_BYTES,
+    )
+    .await?;
     let Some(gateway) = ctx.gateway() else {
         return refuse(
             client,
@@ -460,7 +469,7 @@ fn build_door_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use openshell_core::grpc_client::{GatewayCredentials, GatewayEndpoint};
     use std::sync::{Arc, Mutex};
@@ -495,6 +504,8 @@ mod tests {
     fn only_openshell_local_on_port_80_is_the_door() {
         assert!(is_door_host("openshell.local"));
         assert!(is_door_host("OpenShell.Local:80"));
+        assert!(is_door_host("openshell.local."));
+        assert!(is_door_host("openshell.local.:80"));
         assert!(!is_door_host("policy.local"));
         assert!(!is_door_host("openshell.local:8080"));
         assert!(!is_door_host("attacker.example"));
@@ -565,10 +576,10 @@ mod tests {
         }
     }
 
-    type Seen = Arc<Mutex<Option<(http::HeaderMap, Bytes)>>>;
+    pub type Seen = Arc<Mutex<Option<(http::HeaderMap, Bytes)>>>;
 
     /// A plaintext HTTP/2 server that records one request and answers with `reply`.
-    async fn fake_gateway(reply: Vec<u8>) -> (GatewayEndpoint, Seen) {
+    pub async fn fake_gateway(reply: Vec<u8>) -> (GatewayEndpoint, Seen) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let seen: Seen = Arc::default();
