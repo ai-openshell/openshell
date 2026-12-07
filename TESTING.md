@@ -339,8 +339,8 @@ is one. CI rows can opt in with `test_threads`.
 
 The runner terminates a test after two minutes, or after 15 minutes for
 `--program`. `--test-timeout <secs>` sets the limit (below the run's 45-minute
-limit) for a built or `--bundle` run, and CI rows set it with
-`test_timeout_secs`. The limit applies to every test in the row, so a
+limit) for a built or `--bundle` run, and CI suites set it with
+`test_timeout`. The limit applies to every test in the row, so a
 row runs at its slowest test's limit: put slow tests in rows of their own.
 Keep it above the test's own step timeouts, so those report first.
 
@@ -356,11 +356,12 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 
-**CI.** `tests/suites/ci-matrix.yaml` names each suite (its workspace and
-package, and options such as `test_threads`) and lists the rows: a suite, an
-environment and an installer. `.github/workflows/e2e-suites.yml` runs one job
-per row: `openshell-test-runner matrix` lists them, rejecting undefined names,
-and each job runs `run --matrix`. The workflow, not the file, picks the
+**CI.** `tests/suites/ci-matrix.yaml` names each suite by the `run` flags it
+takes (`family`, `package`, `test_threads` and so on) and lists the rows: a
+suite, an environment and an installer. `.github/workflows/e2e-suites.yml`
+runs one job per row: `openshell-test-runner matrix` lists them, rejecting
+undefined names and flags `run` would refuse, and each job runs
+`run --matrix`. The workflow, not the file, picks the
 machine. Branch E2E calls it once per family when the `test:e2e` label is set,
 and a failure fails the Core E2E result. Release Dev and Release Qualification
 run the conformance and feature families. To run a suite in another
@@ -383,7 +384,7 @@ suite, with a name that says what the suite tests.
    `uv run tasks/scripts/check_cargo_lockfile_alignment.py --fix`. `cargo fmt`
    and `cargo clippy` already cover every package in the workspace.
 4. In `tests/suites/ci-matrix.yaml`, add
-   `features/<name>: { path: features, package: <name> }` under `suites` and
+   `features/<name>: { family: features, package: <name> }` under `suites` and
    a row for each environment it runs in.
 
 If the feature only needs the gateway, run the suite in an existing

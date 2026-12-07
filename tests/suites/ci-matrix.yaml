@@ -12,10 +12,9 @@
 #   and `upgrade_package: deb` upgrades from the latest released deb. Rows
 #   with either need inputs not every caller builds, so they run only when
 #   the caller asks for them.
-# - suites: what a row runs. `path` is a Cargo workspace under tests/suites/
-#   and `package` one package in it. `disruption`, `test_threads` and
-#   `test_timeout_secs` are passed to the runner. The name is the suite's part
-#   of the check name.
+# - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
+#   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
+#   `test_timeout`. The name is the suite's part of the check name.
 # - rows: a suite, a tmachine environment and a tmachine installer
 #   (tests/tmachine/config.nix). Keep them grouped by compute driver and
 #   sorted by environment, installer and suite.
@@ -34,30 +33,30 @@ installers:
   k3s-ha:                     {}
 
 suites:
-  conformance:                        { path: conformance, test_threads: 4 }
-  continuity/gateway-restart:         { path: continuity, disruption: gateway-restart }
-  continuity/upgrade:                 { path: continuity, disruption: upgrade }
-  drivers/docker:                     { path: drivers/docker }
-  drivers/podman:                     { path: drivers/podman }
-  features/cdi:                       { path: features, package: cdi }
-  features/connect-ssh-supervision:   { path: features, package: connect-ssh-supervision }
-  features/corporate-proxy:           { path: features, package: corporate-proxy }
-  features/driver-config:             { path: features, package: driver-config }
-  features/gateway-mtls:              { path: features, package: gateway-mtls }
-  features/host-gateway:              { path: features, package: host-gateway }
-  features/keycloak-provider-refresh: { path: features, package: keycloak-provider-refresh }
-  features/middleware-http-hooks:     { path: features, package: middleware-http-hooks }
-  features/oci-image:                 { path: features, package: oci-image }
-  features/ocsf:                      { path: features, package: ocsf }
-  features/oidc-auth:                 { path: features, package: oidc-auth }
-  features/otlp-relay:                { path: features, package: otlp-relay }
-  features/otlp-relay-inactive:       { path: features, package: otlp-relay-inactive }
-  features/policy-dns-ipv6:           { path: features, package: policy-dns-ipv6 }
-  features/provider-token-exchange:   { path: features, package: provider-token-exchange }
-  features/resource-limits:           { path: features, package: resource-limits }
-  features/routable-host-ip:          { path: features, package: routable-host-ip }
-  features/service-exposure:          { path: features, package: service-exposure }
-  features/transparent-tcp:           { path: features, package: transparent-tcp }
+  conformance:                        { family: conformance, test_threads: 4 }
+  continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
+  continuity/upgrade:                 { family: continuity, disruption: upgrade }
+  drivers/docker:                     { family: drivers/docker }
+  drivers/podman:                     { family: drivers/podman }
+  features/cdi:                       { family: features, package: cdi }
+  features/connect-ssh-supervision:   { family: features, package: connect-ssh-supervision }
+  features/corporate-proxy:           { family: features, package: corporate-proxy }
+  features/driver-config:             { family: features, package: driver-config }
+  features/gateway-mtls:              { family: features, package: gateway-mtls }
+  features/host-gateway:              { family: features, package: host-gateway }
+  features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
+  features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
+  features/oci-image:                 { family: features, package: oci-image }
+  features/ocsf:                      { family: features, package: ocsf }
+  features/oidc-auth:                 { family: features, package: oidc-auth }
+  features/otlp-relay:                { family: features, package: otlp-relay }
+  features/otlp-relay-inactive:       { family: features, package: otlp-relay-inactive }
+  features/policy-dns-ipv6:           { family: features, package: policy-dns-ipv6 }
+  features/provider-token-exchange:   { family: features, package: provider-token-exchange }
+  features/resource-limits:           { family: features, package: resource-limits }
+  features/routable-host-ip:          { family: features, package: routable-host-ip }
+  features/service-exposure:          { family: features, package: service-exposure }
+  features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
   # Docker.

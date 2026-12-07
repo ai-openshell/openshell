@@ -4,13 +4,12 @@
 //! installer, read from a file such as `tests/suites/ci-matrix.yaml`.
 //!
 //! `matrix` prints the rows as the jobs of a GitHub Actions matrix, and
-//! `run --matrix` takes a suite's settings from the file. Names a row uses
-//! must be defined, so a typo fails before any job starts. Whether an
-//! environment or an installer exists is left to `run`, which knows the
+//! `run --matrix` runs a suite. A suite is a set of `run` flags, which the
+//! runner parses as it parses typed ones, so both get the same checks. Whether
+//! an environment or an installer exists is left to `run`, which knows the
 //! tmachine configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -37,16 +36,34 @@ struct Installer {
     upgrade_package: Option<String>,
 }
 
-/// What a row runs: the runner's `run` flags of the same names.
+/// What a row runs: the `run` flags of the same names.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
-    /// The workspace under `tests/suites/`, the runner's `--family`.
-    pub path: String,
-    pub package: Option<String>,
-    pub disruption: Option<String>,
-    pub test_threads: Option<NonZeroUsize>,
-    pub test_timeout_secs: Option<u64>,
+    family: String,
+    package: Option<String>,
+    disruption: Option<String>,
+    test_threads: Option<u64>,
+    test_timeout: Option<u64>,
+}
+
+impl Suite {
+    /// The suite as `run` flags.
+    pub fn flags(&self) -> Vec<String> {
+        let mut flags = vec!["--family".to_string(), self.family.clone()];
+        let options = [
+            ("--package", self.package.clone()),
+            ("--disruption", self.disruption.clone()),
+            ("--test-threads", self.test_threads.map(|n| n.to_string())),
+            ("--test-timeout", self.test_timeout.map(|n| n.to_string())),
+        ];
+        for (flag, value) in options {
+            if let Some(value) = value {
+                flags.extend([flag.to_string(), value]);
+            }
+        }
+        flags
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,6 +129,10 @@ impl Matrix {
         Ok(matrix)
     }
 
+    pub fn suites(&self) -> impl Iterator<Item = (&String, &Suite)> {
+        self.suites.iter()
+    }
+
     /// The suite called `name`.
     pub fn suite(&self, name: &str) -> Result<&Suite> {
         self.suites
@@ -129,19 +150,19 @@ impl Matrix {
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
                 let in_family = select.family.is_none_or(|family| {
-                    suite.path == family || suite.path.starts_with(&format!("{family}/"))
+                    suite.family == family || suite.family.starts_with(&format!("{family}/"))
                 });
                 let wanted = in_family
                     && (!installer.external_driver || select.external_drivers)
                     && (installer.upgrade_package.is_none() || select.upgrade_source);
                 wanted.then(|| Job {
                     suite: &row.suite,
-                    family: &suite.path,
+                    family: &suite.family,
                     environment: &row.environment,
                     installer: &row.installer,
                     artifact: format!("{}-{}-{}", row.suite, row.environment, row.installer)
                         .replace('/', "-"),
-                    bundle: format!("openshell-e2e-bundle-{}", suite.path.replace('/', "-")),
+                    bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
                     upgrade_package: installer.upgrade_package.as_deref(),
                 })
             })
@@ -152,20 +173,5 @@ impl Matrix {
             select.family.unwrap_or_default()
         );
         Ok(jobs)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The repository's matrix file reads. Branch Checks runs this; the Nix
-    /// build, which sees only the runner's sources, skips it.
-    #[test]
-    fn the_ci_matrix_is_valid() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../suites/ci-matrix.yaml");
-        if path.exists() {
-            Matrix::load(&path).unwrap();
-        }
     }
 }

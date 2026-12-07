@@ -205,6 +205,7 @@
           tmachine-config = testMachines.config;
           tmachine-unwrapped = testMachines.unwrapped;
           openshell-test-runner = testMachines.testRunner;
+          openshell-test-runner-unwrapped = testMachines.testRunnerUnwrapped;
         };
 
         devShells = {

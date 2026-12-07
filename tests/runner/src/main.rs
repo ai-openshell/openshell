@@ -8,6 +8,7 @@
 //! provides the guest cross-compilation toolchain, QEMU, Ansible, and the
 //! tmachine configuration.
 
+use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -72,8 +73,9 @@ struct RunArgs {
     /// The tmachine installer that installs OpenShell, e.g. `deb`.
     #[arg(long)]
     installer: String,
-    /// Take the family, package, disruption, test threads and test timeout
-    /// from `--suite` in this matrix file, such as `tests/suites/ci-matrix.yaml`.
+    /// Run `--suite` from this matrix file, such as
+    /// `tests/suites/ci-matrix.yaml`: its family, package, disruption, test
+    /// threads and test timeout, as if they were given as flags.
     #[arg(long, value_name = "FILE", requires = "suite")]
     matrix: Option<PathBuf>,
     /// A name under `suites` in the `--matrix` file, e.g. `features/cdi`.
@@ -129,9 +131,10 @@ struct RunArgs {
     #[arg(
         long,
         value_name = "NAME",
+        value_parser = disruption::find,
         conflicts_with_all = ["filter", "program", "matrix"]
     )]
-    disruption: Option<String>,
+    disruption: Option<&'static disruption::Disruption>,
     /// Keep the VM running after the tests until Enter is pressed.
     #[arg(long)]
     keep: bool,
@@ -198,6 +201,7 @@ async fn build(args: BuildArgs) -> Result<ExitCode> {
 
 fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     let matrix = matrix::Matrix::load(&args.file)?;
+    check_suites(&matrix)?;
     let select = matrix::Select {
         family: args.family.as_deref(),
         external_drivers: args.external_drivers,
@@ -208,65 +212,69 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `run` runs: from its flags, or from a row of a matrix file.
-struct Selected {
-    family: String,
-    packages: Vec<String>,
-    disruption: Option<String>,
-    test_threads: Option<NonZeroUsize>,
-    test_timeout: Option<u64>,
+/// Check every suite's flags, so a bad value fails before any job starts.
+fn check_suites(matrix: &matrix::Matrix) -> Result<()> {
+    for (name, suite) in matrix.suites() {
+        let argv = ["runner", "run", "--environment", "-", "--installer", "-"]
+            .map(String::from)
+            .into_iter()
+            .chain(suite.flags());
+        parse_run(argv).with_context(|| format!("suite {name}"))?;
+    }
+    Ok(())
 }
 
-impl Selected {
-    fn new(args: &RunArgs) -> Result<Self> {
-        let (Some(file), Some(suite)) = (&args.matrix, &args.suite) else {
-            return Ok(Self {
-                family: args.family.clone().context("--family is required")?,
-                packages: args.packages.clone(),
-                disruption: args.disruption.clone(),
-                test_threads: args.test_threads,
-                test_timeout: args.test_timeout,
-            });
-        };
-        let matrix = matrix::Matrix::load(file)?;
-        let suite = matrix.suite(suite)?;
-        // The flags' own checks, which clap can't apply to the file's values.
-        ensure!(
-            suite.disruption.is_none() || args.filter.is_empty(),
-            "a disruption runs every scenario, so it can't take --filter"
-        );
-        if let Some(secs) = suite.test_timeout_secs {
-            ensure!(
-                secs < execute::RUN_TIMEOUT.as_secs(),
-                "test_timeout_secs must be shorter than the run's limit"
-            );
+/// `argv`, a `run` command line, with the `--matrix` suite's flags in place
+/// of `--matrix` and `--suite`, parsed again so they get the checks typed
+/// flags get.
+fn with_suite(
+    argv: impl IntoIterator<Item = OsString>,
+    file: &Path,
+    name: &str,
+) -> Result<RunArgs> {
+    let matrix = matrix::Matrix::load(file)?;
+    let flags = matrix.suite(name)?.flags();
+    let mut argv = argv.into_iter();
+    let mut kept = Vec::new();
+    while let Some(arg) = argv.next() {
+        match arg.to_str() {
+            Some("--matrix" | "--suite") => {
+                argv.next();
+            }
+            Some(arg) if arg.starts_with("--matrix=") || arg.starts_with("--suite=") => {}
+            _ => kept.push(arg),
         }
-        Ok(Self {
-            family: suite.path.clone(),
-            packages: suite.package.iter().cloned().collect(),
-            disruption: suite.disruption.clone(),
-            test_threads: suite.test_threads,
-            test_timeout: suite.test_timeout_secs,
-        })
+    }
+    kept.extend(flags.into_iter().map(OsString::from));
+    parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))
+}
+
+fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Result<RunArgs> {
+    // Keep clap's first line, without its usage and help hint.
+    let cli = Cli::try_parse_from(argv).map_err(|error| {
+        let message = error.to_string();
+        let line = message.lines().next().unwrap_or_default();
+        anyhow::anyhow!("{}", line.trim_start_matches("error: "))
+    })?;
+    match cli.command {
+        Command::Run(args) => Ok(*args),
+        _ => unreachable!("the command line is a run"),
     }
 }
 
 async fn run(args: RunArgs) -> Result<ExitCode> {
+    let args = match (&args.matrix, &args.suite) {
+        (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
+        _ => args,
+    };
     let root = repo_root()?;
-    let Selected {
-        family,
-        packages,
-        disruption,
-        test_threads,
-        test_timeout,
-    } = Selected::new(&args)?;
-    let (family, packages) = (&family, &packages);
+    let family = args.family.as_deref().context("--family is required")?;
+    let packages = &args.packages;
     family_workspace(&root, family)?;
     // Absolute, because `load_tmachine` changes the working directory.
     let results = std::path::absolute(&args.results)
         .with_context(|| format!("resolve {}", args.results.display()))?;
 
-    let disruption = disruption.as_deref().map(disruption::find).transpose()?;
     let mut filters = args.filter.clone();
     let bundle = if let Some(program) = &args.program {
         eprintln!("==> using the prebuilt {}", program.display());
@@ -280,7 +288,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         // The builds block, so they run off the runtime thread to keep the
         // signal handlers responsive.
         tokio::task::spawn_blocking({
-            let (root, family, packages) = (root.clone(), family.clone(), packages.clone());
+            let (root, family, packages) = (root.clone(), family.to_string(), packages.clone());
             move || bundle::build_temp(&root, &family, &packages)
         })
         .await
@@ -296,11 +304,11 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
             gateway: &args.gateway,
             bundle: &bundle,
             filters: &filters,
-            test_threads,
-            test_timeout: test_timeout.and_then(NonZeroU64::new),
+            test_threads: args.test_threads,
+            test_timeout: args.test_timeout.and_then(NonZeroU64::new),
             results: &results,
             keep: args.keep,
-            disruption,
+            disruption: args.disruption,
         },
     )
     .await;
@@ -420,6 +428,19 @@ mod tests {
             assert!(parse(&[bad]).is_err(), "{bad}");
         }
         assert!(parse(&["1200", "--program", "p"]).is_err());
+    }
+
+    /// The repository's matrix file reads and every suite's flags parse.
+    /// Branch Checks runs this; the Nix build, which sees only the runner's
+    /// sources, skips it.
+    #[test]
+    fn the_ci_matrix_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../suites/ci-matrix.yaml");
+        if path.exists()
+            && let Err(error) = matrix::Matrix::load(&path).and_then(|m| check_suites(&m))
+        {
+            panic!("{error:#}");
+        }
     }
 
     #[test]
