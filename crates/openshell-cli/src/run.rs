@@ -2233,18 +2233,20 @@ where
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
-            if matches!(
-                condition.r#type.as_str(),
-                "ConfigurationReady" | "DesiredConfigurationReady"
-            ) && condition.status.eq_ignore_ascii_case("false")
-            {
-                println!(
-                    "  {} {}: {}",
-                    "Configuration:".dimmed(),
-                    condition.reason,
-                    condition.message
-                );
+            if !condition.status.eq_ignore_ascii_case("false") {
+                continue;
             }
+            let label = match condition.r#type.as_str() {
+                "Ready" => "Ready:",
+                "ConfigurationReady" | "DesiredConfigurationReady" => "Configuration:",
+                _ => continue,
+            };
+            println!(
+                "  {} {}: {}",
+                label.dimmed(),
+                condition.reason,
+                condition.message
+            );
         }
     }
     if let Some(exit_code) = sandbox.status.as_ref().and_then(|status| status.exit_code) {

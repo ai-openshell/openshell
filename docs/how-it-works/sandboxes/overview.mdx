@@ -50,6 +50,11 @@ replacement starts a new supervisor and main process. It retains the sandbox
 identity and configuration; filesystem persistence follows the compute driver's stop and
 start behavior. It does not restore process memory or terminal history.
 
+On Kubernetes, the restart policy also applies when the workload container
+stops before the supervisor reports a result, such as when it exceeds its
+memory limit. OpenShell treats that stop as a failure and records the exit code
+and cause, such as `OOMKilled`, in the `Ready` condition.
+
 Detached commands have no attachment grace period. When the command exits,
 OpenShell records its terminal phase immediately. For a foreground command,
 the create request declares one expected SSH attachment. OpenShell retains the
