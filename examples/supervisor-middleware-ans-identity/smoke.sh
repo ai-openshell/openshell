@@ -9,9 +9,9 @@ set -euo pipefail
 # sandboxes, and asserts the identity guarantees described in README.md.
 
 ANS_OPENSHELL_REPO="${ANS_OPENSHELL_REPO:-https://github.com/agentnameservice/ans-openshell.git}"
-# The commit is the pin. It is the v0.1.2 release. Git tags can be moved, so
+# The commit is the pin. It is the v0.2.0 release. Git tags can be moved, so
 # the tag is named here only for readers.
-ANS_OPENSHELL_COMMIT="${ANS_OPENSHELL_COMMIT:-e964b815d50c00dab925b10d1a155166479ffb7a}"
+ANS_OPENSHELL_COMMIT="${ANS_OPENSHELL_COMMIT:-fe5aff24c6968a60f97e2ae9b5630dc48c3b680a}"
 
 usage() {
   cat <<USAGE
@@ -58,7 +58,7 @@ if [[ ! "$ANS_OPENSHELL_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
   exit 2
 fi
 
-for cmd in git go docker curl jq tar; do
+for cmd in git go docker curl jq ps tar; do
   command -v "$cmd" >/dev/null 2>&1 || {
     echo "missing required command: $cmd" >&2
     exit 1

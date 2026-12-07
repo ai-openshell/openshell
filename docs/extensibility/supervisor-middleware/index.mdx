@@ -20,7 +20,7 @@ A network policy decides whether an agent can call an API. Use middleware when y
 
 The [content guard example](https://github.com/ai-openshell/openshell/tree/main/examples/supervisor-middleware-content-guard) shows a complete middleware service that performs checks like these.
 
-Middleware can also add headers to a request. The [ANS identity example](https://github.com/ai-openshell/openshell/tree/main/examples/supervisor-middleware-ans-identity) runs an external service that signs each allowed request with an agent identity while the signing key stays outside the sandbox. It uses the legacy HTTP hooks and is verified against OpenShell v0.1.7.
+Middleware can also add headers to a request. The [ANS identity example](https://github.com/ai-openshell/openshell/tree/main/examples/supervisor-middleware-ans-identity) runs an external HTTP hook service that signs each allowed request with an agent identity while the signing key stays outside the sandbox.
 
 ## How Middleware Processes Traffic
 
