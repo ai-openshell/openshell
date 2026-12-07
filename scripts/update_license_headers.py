@@ -76,6 +76,8 @@ EXCLUDE_DIRS: set[str] = {
     ".git",
     ".cache",
     "python/openshell/_proto",
+    # Vendored Kubernetes CRI API; keeps its upstream license header.
+    "crates/openshell-driver-cri/proto",
 }
 
 # Individual filenames to skip.
