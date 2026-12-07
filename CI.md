@@ -243,9 +243,8 @@ The `OpenShell / E2E` required status is evaluated from the `Core E2E result` jo
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
-names one disruption:
-`gateway-restart` restarts the gateway, and `upgrade` installs the candidate package
-over the latest published release: the Debian package on Ubuntu and Docker, and the
+names one disruption: `gateway-restart` restarts the gateway, and `upgrade`
+installs the candidate package over the latest published release: the Debian package on Ubuntu and Docker, and the
 RPM packages on Fedora and Podman. Each upgrade row downloads that release's
 packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
 that `select` resolves once, so a failed download affects only that row. Callers run
@@ -280,9 +279,8 @@ JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 The conformance lanes run the `conformance` crate in `tests/suites/conformance`
 through `.github/workflows/e2e-suites.yml`, in the environments that
 `tests/suites/ci-matrix.yaml` lists. To run one suite in one environment from
-a checkout, build the
-candidate inputs (see [TESTING.md](TESTING.md)) and narrow the tests with a
-nextest filterset:
+a checkout, build the candidate inputs (see [TESTING.md](TESTING.md)) and
+narrow the tests with a nextest filterset:
 
 ```shell
 nix run .#openshell-test-runner -- run \
