@@ -414,7 +414,7 @@ fn validate_memory_quantity(value: &str) -> Result<String> {
 
 async fn finalize_sandbox_create_session(
     server: &str,
-    sandbox_name: &str,
+    sandbox: &Sandbox,
     persist: bool,
     session_result: Result<i32>,
     workspace: &str,
@@ -425,8 +425,8 @@ async fn finalize_sandbox_create_session(
         return session_result;
     }
 
-    let names = [sandbox_name.to_string()];
-    if let Err(err) = sandbox_delete(server, &names, false, workspace, tls, gateway).await {
+    let sandbox_name = sandbox.object_name();
+    if let Err(err) = delete_ephemeral_sandbox(server, sandbox, workspace, tls, gateway).await {
         if let Ok(exit_code) = session_result.as_ref() {
             return Err(miette::miette!(
                 "sandbox command exited with status {exit_code}, but ephemeral cleanup failed: {err}"
@@ -436,6 +436,38 @@ async fn finalize_sandbox_create_session(
     }
 
     session_result
+}
+
+/// Delete the sandbox this command created, never a same-name replacement.
+///
+/// A replacement means the created sandbox is already gone, so cleanup has
+/// nothing left to do.
+async fn delete_ephemeral_sandbox(
+    server: &str,
+    sandbox: &Sandbox,
+    workspace: &str,
+    tls: &TlsOptions,
+    gateway: &str,
+) -> Result<()> {
+    let name = sandbox.object_name();
+    let expected_sandbox_id = Some(sandbox.object_id())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            miette::miette!("created sandbox is missing its ID; refusing unsafe cleanup")
+        })?;
+    let mut client = grpc_client(server, tls).await?;
+    match delete_sandbox_entry(
+        &mut client,
+        workspace,
+        gateway,
+        name,
+        Some(expected_sandbox_id),
+    )
+    .await
+    {
+        SandboxDeleteEntry::Deleted | SandboxDeleteEntry::Replaced => Ok(()),
+        SandboxDeleteEntry::Failed => aggregate_delete_failures("sandbox", &[name.to_string()]),
+    }
 }
 
 /// Configuration for creating a sandbox via the CLI.
@@ -1711,7 +1743,7 @@ pub async fn sandbox_create(
 
             finalize_sandbox_create_session(
                 &effective_server,
-                &sandbox_name,
+                &sandbox,
                 persist,
                 connect_result,
                 workspace,
@@ -1737,7 +1769,7 @@ pub async fn sandbox_create(
             .await;
             finalize_sandbox_create_session(
                 &effective_server,
-                &sandbox_name,
+                &sandbox,
                 persist,
                 connect_result,
                 workspace,
@@ -1776,7 +1808,7 @@ pub async fn sandbox_create(
             );
             finalize_sandbox_create_session(
                 &effective_server,
-                &sandbox_name,
+                &sandbox,
                 persist
                     || last_sandbox
                         .status
@@ -4528,37 +4560,195 @@ fn labels_display(labels: &HashMap<String, String>) -> String {
     pairs.join(", ")
 }
 
-/// Delete a sandbox by name, or all sandboxes when `all` is true.
-pub async fn sandbox_delete(
+/// Result of deleting one named sandbox.
+#[derive(Debug, PartialEq, Eq)]
+enum SandboxDeleteEntry {
+    /// Deleted, deletion accepted, or already absent.
+    Deleted,
+    /// The name now identifies a different sandbox than the expected ID, so
+    /// nothing was deleted.
+    Replaced,
+    Failed,
+}
+
+/// Delete one named sandbox and report the outcome on the terminal.
+///
+/// Conditional deletion stops only forwards owned by the expected sandbox ID,
+/// after the gateway accepts the deletion or reports the sandbox already gone.
+async fn delete_sandbox_entry(
+    client: &mut GrpcClient,
+    workspace: &str,
+    gateway: &str,
+    name: &str,
+    expected_sandbox_id: Option<&str>,
+) -> SandboxDeleteEntry {
+    let stop_forwards = || {
+        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, expected_sandbox_id) {
+            for port in stopped {
+                eprintln!(
+                    "{} Stopped forward of port {port} for sandbox {name}",
+                    "✓".green().bold(),
+                );
+            }
+        }
+    };
+    // Stop any background port forwards for this sandbox before deleting.
+    if expected_sandbox_id.is_none() {
+        stop_forwards();
+    }
+
+    let response = match client
+        .delete_sandbox(DeleteSandboxRequest {
+            request_id: String::new(),
+            allow_missing: true,
+            expected_sandbox_id: expected_sandbox_id.map(str::to_string),
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(status) if is_sandbox_identity_mismatch(&status) => {
+            eprintln!(
+                "{} Sandbox {name} now refers to a different sandbox; it was not deleted",
+                "!".red().bold()
+            );
+            return SandboxDeleteEntry::Replaced;
+        }
+        Err(status) => {
+            eprintln!(
+                "{} Failed to delete sandbox {name}: {status}",
+                "!".red().bold()
+            );
+            return SandboxDeleteEntry::Failed;
+        }
+    };
+
+    match response.into_inner().outcome() {
+        DeletionOutcome::Completed => println!("{} Deleted sandbox {name}", "✓".green().bold()),
+        DeletionOutcome::Accepted => println!(
+            "{} Sandbox {name} deletion accepted; cleanup is pending",
+            "✓".green().bold()
+        ),
+        DeletionOutcome::AlreadyAbsent => {
+            println!("{} Sandbox {name} already deleted", "✓".green().bold());
+        }
+        DeletionOutcome::Unspecified => {
+            eprintln!(
+                "{} Unsupported deletion outcome for sandbox {name}",
+                "!".red().bold()
+            );
+            return SandboxDeleteEntry::Failed;
+        }
+    }
+    if expected_sandbox_id.is_some() {
+        stop_forwards();
+    }
+    clear_last_sandbox_if_matches(gateway, workspace, name);
+    SandboxDeleteEntry::Deleted
+}
+
+fn is_sandbox_identity_mismatch(status: &Status) -> bool {
+    use openshell_core::rpc_error::StatusExt;
+    status.code() == Code::Aborted
+        && status
+            .get_error_details()
+            .error_info()
+            .is_some_and(|info| info.reason == "SANDBOX_IDENTITY_MISMATCH")
+}
+
+/// List every sandbox in one workspace.
+async fn list_workspace_sandboxes(
+    client: &mut GrpcClient,
+    workspace: &str,
+) -> Result<Vec<Sandbox>> {
+    let mut page_token = String::new();
+    let mut sandboxes = Vec::new();
+    loop {
+        let response = client
+            .list_sandboxes(ListSandboxesRequest {
+                page_size: 1000,
+                page_token,
+                label_selector: String::new(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+            .into_diagnostic()?
+            .into_inner();
+        sandboxes.extend(response.sandboxes);
+        if response.next_page_token.is_empty() {
+            return Ok(sandboxes);
+        }
+        page_token = response.next_page_token;
+    }
+}
+
+/// Delete the sandbox with an immutable ID.
+///
+/// The gateway addresses deletion by name, so this looks up the name that
+/// currently has `sandbox_id` and sends a delete conditioned on that ID. If the
+/// sandbox is deleted or replaced between the lookup and the delete, the
+/// gateway refuses, and the sandbox with this ID is already gone.
+pub async fn sandbox_delete_by_id(
     server: &str,
-    names: &[String],
-    all: bool,
+    sandbox_id: &str,
     workspace: &str,
     tls: &TlsOptions,
     gateway: &str,
 ) -> Result<()> {
+    if sandbox_id.trim().is_empty() {
+        return Err(miette::miette!("--id must not be empty"));
+    }
+    let mut client = grpc_client(server, tls).await?;
+    let Some(sandbox) = list_workspace_sandboxes(&mut client, workspace)
+        .await?
+        .into_iter()
+        .find(|sandbox| sandbox.object_id() == sandbox_id)
+    else {
+        println!(
+            "{} Sandbox {sandbox_id} already deleted",
+            "✓".green().bold()
+        );
+        return Ok(());
+    };
+    let name = sandbox.object_name();
+    match delete_sandbox_entry(&mut client, workspace, gateway, name, Some(sandbox_id)).await {
+        SandboxDeleteEntry::Deleted => Ok(()),
+        SandboxDeleteEntry::Replaced => {
+            println!(
+                "{} Sandbox {sandbox_id} already deleted",
+                "✓".green().bold()
+            );
+            Ok(())
+        }
+        SandboxDeleteEntry::Failed => aggregate_delete_failures("sandbox", &[name.to_string()]),
+    }
+}
+
+/// Delete a sandbox by name, or all sandboxes when `all` is true.
+///
+/// With `expected_sandbox_id`, the single named sandbox is deleted only if it
+/// still has that ID, so a same-name replacement is never deleted.
+pub async fn sandbox_delete(
+    server: &str,
+    names: &[String],
+    all: bool,
+    expected_sandbox_id: Option<&str>,
+    workspace: &str,
+    tls: &TlsOptions,
+    gateway: &str,
+) -> Result<()> {
+    if expected_sandbox_id.is_some() && (all || names.len() != 1) {
+        return Err(miette::miette!(
+            "--expected-id requires exactly one sandbox name"
+        ));
+    }
     let mut client = grpc_client(server, tls).await?;
 
     let names_to_delete: Vec<String> = if all {
-        let mut page_token = String::new();
-        let mut sandboxes = Vec::new();
-        loop {
-            let response = client
-                .list_sandboxes(ListSandboxesRequest {
-                    page_size: 1000,
-                    page_token,
-                    label_selector: String::new(),
-                    workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
-                })
-                .await
-                .into_diagnostic()?
-                .into_inner();
-            sandboxes.extend(response.sandboxes);
-            if response.next_page_token.is_empty() {
-                break;
-            }
-            page_token = response.next_page_token;
-        }
+        let sandboxes = list_workspace_sandboxes(&mut client, workspace).await?;
         if sandboxes.is_empty() {
             println!("No sandboxes to delete.");
             return Ok(());
@@ -4573,57 +4763,11 @@ pub async fn sandbox_delete(
 
     let mut failures = Vec::new();
     for name in &names_to_delete {
-        // Stop any background port forwards for this sandbox before deleting.
-        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
-            for port in stopped {
-                eprintln!(
-                    "{} Stopped forward of port {port} for sandbox {name}",
-                    "✓".green().bold(),
-                );
-            }
-        }
-
-        let response = match client
-            .delete_sandbox(DeleteSandboxRequest {
-                request_id: String::new(),
-                allow_missing: true,
-                name: name.clone(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(
-                    workspace.to_string(),
-                )),
-            })
-            .await
+        if delete_sandbox_entry(&mut client, workspace, gateway, name, expected_sandbox_id).await
+            != SandboxDeleteEntry::Deleted
         {
-            Ok(response) => response,
-            Err(status) => {
-                eprintln!(
-                    "{} Failed to delete sandbox {name}: {status}",
-                    "!".red().bold()
-                );
-                failures.push(name.clone());
-                continue;
-            }
-        };
-
-        match response.into_inner().outcome() {
-            DeletionOutcome::Completed => println!("{} Deleted sandbox {name}", "✓".green().bold()),
-            DeletionOutcome::Accepted => println!(
-                "{} Sandbox {name} deletion accepted; cleanup is pending",
-                "✓".green().bold()
-            ),
-            DeletionOutcome::AlreadyAbsent => {
-                println!("{} Sandbox {name} already deleted", "✓".green().bold());
-            }
-            DeletionOutcome::Unspecified => {
-                eprintln!(
-                    "{} Unsupported deletion outcome for sandbox {name}",
-                    "!".red().bold()
-                );
-                failures.push(name.clone());
-                continue;
-            }
+            failures.push(name.clone());
         }
-        clear_last_sandbox_if_matches(gateway, workspace, name);
     }
 
     aggregate_delete_failures("sandbox", &failures)
@@ -4636,7 +4780,7 @@ pub async fn sandbox_stop(
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
-    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, None) {
         for port in stopped {
             eprintln!(
                 "{} Stopped forward of port {port} for sandbox {name}",
@@ -4719,7 +4863,7 @@ pub async fn sandbox_suspend(
         .sandbox
         .ok_or_else(|| miette!("gateway returned no sandbox after suspend"))?;
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Suspended).await?;
-    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+    if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name, None) {
         for port in stopped {
             eprintln!(
                 "{} Stopped forward of port {port} for sandbox {name}",

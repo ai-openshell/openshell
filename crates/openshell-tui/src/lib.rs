@@ -24,7 +24,7 @@ use openshell_bootstrap::list_gateways_with_source;
 use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_core::proto::open_shell_client::OpenShellClient;
-use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
+use openshell_core::proto::{DeleteSandboxRequest, SandboxPhase, SandboxRestartPolicy};
 use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -170,9 +170,8 @@ pub async fn run_with_gateway_insecure(
                     app.pending_log_fetch = false;
                     spawn_log_stream(&mut app, events.sender());
                 }
-                if app.pending_sandbox_delete {
-                    app.pending_sandbox_delete = false;
-                    handle_sandbox_delete(&mut app, events.sender()).await;
+                if let Some(request) = app.pending_sandbox_delete.take() {
+                    handle_sandbox_delete(&mut app, request, events.sender()).await;
                 }
                 if app.pending_create_sandbox {
                     app.pending_create_sandbox = false;
@@ -831,36 +830,38 @@ fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
     }
 }
 
-/// Delete the currently selected sandbox.
-async fn handle_sandbox_delete(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
-    let sandbox_name = match app.selected_sandbox_name() {
-        Some(n) => n.to_string(),
-        None => return,
-    };
+fn sandbox_delete_workspace(request: &DeleteSandboxRequest) -> &str {
+    use openshell_core::proto::{WorkspaceSelector, workspace_selector::Selection};
 
-    // Stop any active port forwards before deleting (mirrors CLI behavior).
-    let workspace = app.selected_sandbox_workspace();
-    if let Ok(stopped) =
-        openshell_core::forward::stop_forwards_for_sandbox(&workspace, &sandbox_name)
-        && !stopped.is_empty()
-    {
-        let ports: Vec<String> = stopped.iter().map(ToString::to_string).collect();
-        app.status_text = format!(
-            "stopped port forwards [{}] for sandbox {sandbox_name}",
-            ports.join(", ")
-        );
-    }
-
-    let req = openshell_core::proto::DeleteSandboxRequest {
-        workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
-        request_id: String::new(),
-        allow_missing: true,
-        name: sandbox_name,
+    let Some(WorkspaceSelector {
+        selection: Some(Selection::Workspace(workspace)),
+    }) = &request.workspace_scope
+    else {
+        unreachable!("sandbox delete confirmation always names a workspace");
     };
-    match app.client.delete_sandbox(req).await {
+    workspace
+}
+
+/// Delete the sandbox captured when the confirmation opened.
+async fn handle_sandbox_delete(
+    app: &mut App,
+    request: DeleteSandboxRequest,
+    tx: mpsc::UnboundedSender<Event>,
+) {
+    let sandbox_name = &request.name;
+
+    match app.client.delete_sandbox(request.clone()).await {
         Ok(response) => {
             use openshell_core::proto::DeletionOutcome;
-            app.status_text = match response.into_inner().outcome() {
+            let outcome = response.into_inner().outcome();
+            if outcome != DeletionOutcome::Unspecified {
+                let _ = openshell_core::forward::stop_forwards_for_sandbox(
+                    sandbox_delete_workspace(&request),
+                    sandbox_name,
+                    request.expected_sandbox_id.as_deref(),
+                );
+            }
+            app.status_text = match outcome {
                 DeletionOutcome::Completed => "sandbox deleted".into(),
                 DeletionOutcome::Accepted => "sandbox deletion accepted; cleanup is pending".into(),
                 DeletionOutcome::AlreadyAbsent => "sandbox already deleted".into(),
@@ -874,12 +875,30 @@ async fn handle_sandbox_delete(app: &mut App, tx: mpsc::UnboundedSender<Event>) 
             app.cancel_list_refresh();
             spawn_list_refresh(app, tx);
         }
+        Err(e) if is_sandbox_identity_mismatch(&e) => {
+            app.status_text = format!(
+                "delete refused: {sandbox_name} now refers to a different sandbox; list refreshed"
+            );
+            app.screen = Screen::Dashboard;
+            app.focus = Focus::Sandboxes;
+            app.cancel_list_refresh();
+            spawn_list_refresh(app, tx);
+        }
         Err(e) => {
             app.status_text = format!("delete failed: {}", e.message());
             app.screen = Screen::Dashboard;
             app.focus = Focus::Sandboxes;
         }
     }
+}
+
+fn is_sandbox_identity_mismatch(status: &tonic::Status) -> bool {
+    use openshell_core::rpc_error::StatusExt;
+    status.code() == Code::Aborted
+        && status
+            .get_error_details()
+            .error_info()
+            .is_some_and(|info| info.reason == "SANDBOX_IDENTITY_MISMATCH")
 }
 
 // ---------------------------------------------------------------------------

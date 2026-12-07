@@ -111,6 +111,10 @@ pub(super) trait Mutation: Message + Default + Send + Sync + 'static {
     // Streaming producers, not returned stream handles, confirm completion.
     const DEFERRED: bool = false;
     fn request_id(&self) -> &str;
+    /// Validate caller-owned fields before dispatch or replay.
+    fn validate_intercepted(&self, _effective: &Self) -> Result<(), Status> {
+        Ok(())
+    }
     /// Name-addressed targets must keep their identity unless an interceptor
     /// actually changes the selector, not merely another request field.
     fn target_selector(&self) -> Option<(&str, &WorkspaceSelector)> {
@@ -146,6 +150,9 @@ pub(super) async fn run<M: Mutation>(
         .map(|original| M::decode(original.0.as_slice()))
         .transpose()
         .map_err(|_| Status::internal("decode original mutation request"))?;
+    if let Some(original) = original.as_ref() {
+        original.validate_intercepted(request.get_ref())?;
+    }
     let original = original.as_ref().unwrap_or_else(|| request.get_ref());
     if original.request_id() != request.get_ref().request_id() {
         return Err(rpc_error::invalid_argument(
