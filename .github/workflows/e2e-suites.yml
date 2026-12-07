@@ -152,6 +152,7 @@ jobs:
             {"environment":"ubuntu-k3s","installer":"k3s-shared-supervisor-ha","family":"destructive","package":"kubernetes-shared-supervisor","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-k3s","installer":"k3s-shared-supervisor-scaling","family":"destructive","package":"kubernetes-shared-supervisor-scaling","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-k3s","installer":"k3s-spire","family":"destructive","package":"kubernetes-spire","runner":"ubuntu-24.04","test_threads":1},
+            {"environment":"ubuntu-k3s","installer":"k3s-spire-node-local","family":"destructive","package":"kubernetes-spire-node-local","runner":"ubuntu-24.04","test_threads":1},
             {"environment":"ubuntu-k3s","installer":"k3s-warm-pool","family":"destructive","package":"kubernetes-warm-pool","runner":"ubuntu-24.04","test_threads":1,"test_timeout_secs":300},
             {"environment":"ubuntu-k3s","installer":"k3s-warm-pool-shared-supervisor","family":"destructive","package":"kubernetes-warm-pool","runner":"ubuntu-24.04","test_threads":1,"test_timeout_secs":300},
             {"environment":"ubuntu-docker-rootful","installer":"deb","family":"drivers/docker","runner":"ubuntu-24.04"},

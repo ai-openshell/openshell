@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, features and drivers tests an environment can't pass yet.
+# Conformance, features, drivers and destructive tests an environment can't pass yet.
 # CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
@@ -50,3 +50,10 @@
   issue: https://github.com/ai-openshell/openshell/issues/5795
   environments:
     - fedora-podman-rootless-corporate-proxy/rpm
+
+# Moving the gateway between nodes needs a cluster with two nodes or more, and
+# the tmachine k3s environments run one.
+- test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-spire-node-local

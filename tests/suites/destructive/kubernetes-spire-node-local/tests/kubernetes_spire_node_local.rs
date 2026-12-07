@@ -9,7 +9,7 @@
 //! current node, and again after the local agent is replaced.
 //!
 //! Relocation needs two nodes or more. The tmachine k3s environments run one
-//! node, so no CI row runs this test yet (#6249).
+//! node, so `tests/suites/unsupported.yaml` skips it in CI (#6249).
 //!
 //! The test moves the gateway between nodes and replaces SPIRE agents, so
 //! it runs only against a disposable gateway.
