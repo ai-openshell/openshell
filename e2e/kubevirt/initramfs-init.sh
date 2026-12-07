@@ -5,27 +5,31 @@
 # OpenShell KubeVirt initramfs init (boot stage).
 #
 # This script is packed into the initramfs (e2e/kubevirt/build-guest-image.sh)
-# and runs as PID 1 BEFORE the real root is mounted. It assembles the root
-# filesystem and execs the guest init, which continues as PID 1.
+# and runs as PID 1 BEFORE any root filesystem exists. It assembles the
+# workload's root filesystem from two disks the driver attached, then execs the
+# guest init, which continues as PID 1.
 #
 # Boot plan:
 #
-#   /dev/vda  containerDisk ext4 carrying the rootfs. The containerDisk is
-#             read-only at the device level (KubeVirt containerDisks are
-#             read-only volumes), so the base image can never be modified
-#             in place — every boot reads the image as built.
-#   overlay   tmpfs upper + work over the read-only lower: the workload
-#             gets a writable / in RAM, and every boot starts fresh from
-#             the image. Nothing in the guest is a trust anchor: the guest
-#             is untrusted as soon as a workload executes, so persisted
-#             guest state has no security value and stale mutated state
-#             would only poison later boots of the same sandbox.
-#   /run/     the guest init and the boundary binary are bind-mounted from
-#   openshell the image lower (inode-pinned, read-only) so the boundary
-#             always starts from image bytes, but this is a freshness
-#             measure, not a trust boundary: root in the guest can unmount
-#             or bypass anything in-guest. The real boundary is outside
-#             the guest (the fence, the supervisor's policy, the VM).
+#   /dev/vda  the writable overlay upper. KubeVirt's `emptyDisk`: a fresh,
+#             blank, sparse disk per boot, discarded when the VM stops — the
+#             per-boot wipe. It is formatted here (mke2fs from the initramfs),
+#             so the workload's writes to its root filesystem never reach the
+#             image disk and never survive a stop.
+#   /dev/vdb  the bootstrap config disk (cloudInitNoCloud ISO rendered from the
+#             driver's bootstrap Secret); the guest init mounts it.
+#   imagedisk a read-only virtio-fs share of the driver-prepared PVC: the ext4
+#             filesystem the prep Job built from the sandbox's own OCI image.
+#             It is loop-mounted read-only and used as the overlay's lower
+#             layer, so the workload's root userland is exactly its image,
+#             while nothing the image contains is used to boot.
+#   workspace a virtio-fs share of the per-sandbox PVC, mounted at /sandbox by
+#             the guest init.
+#
+# Everything this script needs comes from the initramfs — busybox, the module
+# tree, mke2fs, the guest init and the openshell-sandbox boundary — so the
+# guest boots the operator's bytes and the workload's image only ever arrives
+# as a data disk.
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -45,56 +49,64 @@ mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
-# The stock initramfs's kmod modprobe resolves the module tree: the
-# virtio block device carrying the rootfs.
-modprobe virtio_blk 2>/dev/null || true
-modprobe virtio_net 2>/dev/null || true
-modprobe overlay 2>/dev/null || true
-[ -e /dev/vda ] \
-    || fatal "/dev/vda missing (virtio_blk did not load?)"
+# Every module the guest needs must be loaded HERE: after switch_root the
+# guest's root is the workload image, which has no module tree for this
+# kernel, so nothing can be modprobed later.
+for module in virtio_blk virtio_net virtiofs overlay ext4 loop isofs; do
+    modprobe "${module}" 2>/dev/null || true
+done
 
-# Mount the containerDisk rootfs read-only (containerDisks are read-only
-# volumes; noload skips journal replay on the pristine image).
+[ -b /dev/vda ] || fatal "/dev/vda (writable disk) missing (virtio_blk did not load?)"
+[ -b /dev/vdb ] || fatal "/dev/vdb (bootstrap config disk) missing"
+
+# The writable disk: formatted on every boot, so the workload's root is fresh
+# from its image each time (no journal: the disk is thrown away with the VM).
+mkdir -p /upper
+mke2fs -q -F -t ext4 -O ^has_journal -E lazy_itable_init=1 /dev/vda \
+    || fatal "formatting the writable disk failed"
+mount -t ext4 /dev/vda /upper || fatal "mounting the writable disk failed"
+mkdir -p /upper/upper /upper/work
+
+# The workload image disk: a read-only virtio-fs share carrying the ext4 the
+# driver's prep Job built. Loop-mounted read-only, it is the overlay's lower
+# layer; the guest never sees a raw device the workload could have written.
+mkdir -p /image
+mount -t virtiofs -o ro imagedisk /image || fatal "mounting the image disk share failed"
+[ -f /image/rootfs.ext4 ] || fatal "image disk share has no rootfs.ext4"
+LOOP_DEVICE="$(losetup -f 2>/dev/null)" || true
+[ -n "${LOOP_DEVICE}" ] || fatal "no free loop device for the image disk"
+losetup -r "${LOOP_DEVICE}" /image/rootfs.ext4 || fatal "attaching the image disk failed"
 mkdir -p /lower
-mount -t ext4 -o ro,noload /dev/vda /lower \
-    || fatal "mounting the guest rootfs failed"
+mount -t ext4 -o ro,noload "${LOOP_DEVICE}" /lower || fatal "mounting the image filesystem failed"
 
-# The writable root: a tmpfs-backed overlay over the read-only lower.
-# NOTE: upper/work are created AFTER the tmpfs is mounted on /ovl — the
-# pre-mount mkdir is hidden by the tmpfs, so the overlay's upperdir and
-# workdir must exist inside it.
-mkdir -p /ovl/upper /ovl/work /sysroot
-mount -t tmpfs -o mode=0755,nosuid tmpfs /ovl
-mkdir -p /ovl/upper /ovl/work
+mkdir -p /sysroot
 mount -t overlay overlay \
-    -o "lowerdir=/lower,upperdir=/ovl/upper,workdir=/ovl/work" /sysroot \
+    -o "lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work" /sysroot \
     || fatal "overlayfs mount failed"
 
-# Bind paths: pin the guest init and boundary binaries from the image
-# lower into the new root so the boundary starts from image bytes (the
-# workload may shadow /opt/openshell/init and
-# /usr/local/bin/openshell-sandbox in the overlay; /run/openshell/* keep
-# resolving to the pinned inodes until the workload tears them down —
-# a freshness measure, not a trust boundary).
+# The operator's binaries and the guest init must not come from the workload
+# image: they are staged from the initramfs into a fresh tmpfs inside the new
+# root. This is a freshness measure (the workload is unprivileged and cannot
+# write these root-owned paths), not a trust boundary.
+mkdir -p /sysroot/run
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /sysroot/run
 mkdir -p /sysroot/run/openshell
-# A bind mount needs an existing target file; the bound inode is what
-# resolves afterwards.
-touch /sysroot/run/openshell/init /sysroot/run/openshell/openshell-sandbox
-mount --bind /lower/opt/openshell/init /sysroot/run/openshell/init \
-    || fatal "bind-mounting the guest init failed"
-mount --bind /lower/usr/local/bin/openshell-sandbox \
+cp /opt/openshell/init /sysroot/run/openshell/init
+cp /usr/local/bin/openshell-sandbox /sysroot/run/openshell/openshell-sandbox
+cp /usr/local/bin/idmap-mount /sysroot/run/openshell/idmap-mount
+mkdir -p /sysroot/.openshell
+chmod 0755 /sysroot/run/openshell
+chmod 0755 /sysroot/run/openshell/init \
     /sysroot/run/openshell/openshell-sandbox \
-    || fatal "bind-mounting the boundary binary failed"
+    /sysroot/run/openshell/idmap-mount
 
-# The overlay holds references to the lower and /ovl superblocks; moving
-# both mounts into the new root keeps them alive across switch_root (which
-# otherwise frees the initramfs).
-mkdir -p /sysroot/run/lower /sysroot/run/ovl
-mount --move /lower /sysroot/run/lower || fatal "moving the lower mount failed"
-mount --move /ovl /sysroot/run/ovl || fatal "moving the overlay tmpfs failed"
+# The mounts above hold references the overlay and the guest init need; moving
+# them into the new root keeps them alive across switch_root (which otherwise
+# frees the initramfs and everything mounted from it).
+mkdir -p /sysroot/run/lower /sysroot/run/upper /sysroot/run/image
+mount --move /lower /sysroot/run/lower || fatal "moving the image mount failed"
+mount --move /upper /sysroot/run/upper || fatal "moving the writable mount failed"
+mount --move /image /sysroot/run/image || fatal "moving the image share failed"
 
-# /dev, /proc, /sys move with switch_root's -c or land via the guest init's
-# own mounts; busybox switch_root moves them when they are mounted at the
-# standard paths.
-echo "[boot-init] switching to the overlay root"
+echo "[boot-init] switching to the workload image root (lower: loop ${LOOP_DEVICE})"
 exec switch_root /sysroot /run/openshell/init

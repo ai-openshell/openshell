@@ -4,21 +4,24 @@
 
 # KubeVirt guest init for OpenShell sandboxes.
 #
-# Runs as PID 1 (kernel arg init=/opt/openshell/init inside the purpose-built
-# containerDisk from e2e/kubevirt/build-guest-image.sh). Modeled on the libkrun
-# init (crates/openshell-driver-vm/scripts/openshell-vm-sandbox-init.sh) but
-# for KubeVirt hardware:
+# Runs as PID 1 after the initramfs's boot init (e2e/kubevirt/initramfs-init.sh)
+# has assembled the overlay root and switch_root'ed into it. The root is:
 #
-#   /dev/vda  rootfs      (containerDisk, read-only at the device level;
-#                          the initramfs mounts the read-only lower and
-#                          stacks a tmpfs overlay as the writable root —
-#                          in-session writes are RAM and every boot starts
-#                          fresh from the image)
+#   lower  /run/lower  the ext4 filesystem built from the sandbox's own OCI
+#                      image by the driver's prep Job, loop-mounted read-only
+#                      (nothing in it is trusted to boot anything)
+#   upper  /run/upper  the per-boot KubeVirt emptyDisk, formatted by the boot
+#                      init: the workload's writes are discarded on stop
+#
+# and the operator's bytes — this init and the openshell-sandbox boundary —
+# arrive from the initramfs in /run/openshell, not from the image.
+#
+# Other devices:
+#
 #   /dev/vdb  config disk (cloudInitNoCloud ISO rendered from the driver's
 #                          bootstrap Secret; shell-sourceable user-data)
-#   workspace  virtio-fs share backed by the per-sandbox PVC (filesystem
-#              PVCs are not exposed as block disks by KubeVirt), mounted at
-#              /sandbox and seeded from the image on first boot
+#   workspace  virtio-fs share backed by the per-sandbox PVC, mounted at
+#              /sandbox and seeded from the image's /sandbox on first boot
 #
 # After setup it runs the static openshell-sandbox boundary as a child
 # process; PID 1 stays the init so it can power off the guest when the
@@ -38,6 +41,12 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export TERM=xterm
 
+# The workload identity is the payload's (see render_guest_payload): the
+# boundary and the workspace ownership agree on one value, and the workload
+# image needs no matching account.
+WORKLOAD_UID=0
+WORKLOAD_GID=0
+
 BOOT_START=$(date +%s 2>/dev/null || echo 0)
 ts() {
     now=$(date +%s 2>/dev/null || echo 0)
@@ -56,10 +65,8 @@ mount_fs() {
     [ -e /dev/ptmx ] || ln -sf pts/ptmx /dev/ptmx
     mount -t tmpfs tmpfs /run 2>/dev/null || true
     mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-    # On the verified boot the root is the tmpfs overlay (already rw).
-    # On the legacy plain boot the initramfs mounted the containerDisk
-    # read-only and the remount makes it writable for the VMI's lifetime.
-    mount -o remount,rw / 2>/dev/null || true
+    # The root is the overlay (lower: the workload image read-only, upper: the
+    # writable emptyDisk), so it is already rw.
 }
 
 configure_network() {
@@ -172,25 +179,24 @@ mount_workspace() {
     # on-disk fsGroup translate into each other, then seed as the
     # workload user (root is unmapped through the idmap).
     share_gid="$(stat -c %g /sandbox 2>/dev/null || echo 0)"
-    if [ -x /usr/local/bin/idmap-mount ] \
-        && [ "${share_gid}" != "0" ] && [ "${share_gid}" != "10001" ] \
-        && /usr/local/bin/idmap-mount /sandbox "${share_gid}" 10001; then
-        ts "workspace idmapped (on-disk id ${share_gid} <-> guest 10001)"
-        if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            su -s /bin/sh sandbox -c \
-                'cp -a /sandbox-seed/. /sandbox/ && touch /sandbox/.openshell-seeded' \
-                2>/dev/null || true
-        fi
-        # Adopt files left by pre-idmap generations (created as other ids).
-        su -s /bin/sh sandbox -c 'chown -R 10001:10001 /sandbox' 2>/dev/null || true
+    if [ -x /run/openshell/idmap-mount ] \
+        && [ "${share_gid}" != "0" ] && [ "${share_gid}" != "${WORKLOAD_GID}" ] \
+        && /run/openshell/idmap-mount /sandbox "${share_gid}" "${WORKLOAD_GID}"; then
+        ts "workspace idmapped (on-disk id ${share_gid} <-> guest ${WORKLOAD_GID})"
     else
-        ts "WARNING: workspace idmap unavailable; writes as the workload uid will fail"
-        if [ ! -f /sandbox/.openshell-seeded ] && [ -d /sandbox-seed ]; then
-            cp -a /sandbox-seed/. /sandbox/ 2>/dev/null || true
-            touch /sandbox/.openshell-seeded 2>/dev/null || true
-        fi
-        chown -R 10001:10001 /sandbox 2>/dev/null || true
+        ts "WARNING: workspace idmap unavailable; writes as the workload uid may fail"
     fi
+    # The workspace is seeded from the workload image's own /sandbox (the pod
+    # path seeds from the image the same way), as root: the workload image
+    # need not carry an account at all — the boundary drops to the numeric
+    # identity the payload names.
+    if [ ! -f /sandbox/.openshell-seeded ]; then
+        if [ -d /run/lower/sandbox ] && [ -n "$(ls -A /run/lower/sandbox 2>/dev/null)" ]; then
+            cp -a /run/lower/sandbox/. /sandbox/ 2>/dev/null || true
+        fi
+        touch /sandbox/.openshell-seeded 2>/dev/null || true
+    fi
+    chown -R "${WORKLOAD_UID}:${WORKLOAD_GID}" /sandbox 2>/dev/null || true
     ts "workspace PVC mounted (virtio-fs)"
 }
 
@@ -212,6 +218,16 @@ main() {
         return 1
     fi
     read_bootstrap_config
+    # The payload carries the workload identity; capture it before staging
+    # (L1: staging unsets these variables). The workspace ownership, the
+    # boundary config's ResolvedWorkloadIdentity and the launch arguments all
+    # come from this one value, so there is no second source of truth.
+    WORKLOAD_UID="${OPENSHELL_WORKLOAD_UID:-0}"
+    WORKLOAD_GID="${OPENSHELL_WORKLOAD_GID:-0}"
+    if [ "${WORKLOAD_UID}" = "0" ] || [ "${WORKLOAD_GID}" = "0" ]; then
+        ts "FATAL: the guest workload identity must be nonzero; payload identity ${WORKLOAD_UID}:${WORKLOAD_GID} is invalid"
+        return 1
+    fi
     mount_workspace
     ts "starting openshell-sandbox"
     # Stage the boundary bootstrap artifacts from the cloud-init payload
@@ -219,18 +235,9 @@ main() {
     # BoundaryConfig, mode 0600, then launch the boundary. The boundary
     # deletes its config and TLS material after loading them.
     if [ -n "${OPENSHELL_BOUNDARY_CONFIG_B64:-}" ]; then
-        # L1: capture the workload identity from the payload BEFORE
-        # staging unsets it; the same values drive both the chown in
-        # staging and the launch arguments. They come from the same
-        # ResolvedWorkloadIdentity the boundary config carries
-        # (render_guest_payload), so there is no second source of truth.
         local launch_uid launch_gid
-        launch_uid="${OPENSHELL_WORKLOAD_UID}"
-        launch_gid="${OPENSHELL_WORKLOAD_GID}"
-        if [ -z "${launch_uid}" ] || [ -z "${launch_gid}" ]; then
-            ts "FATAL: payload is missing the workload identity"
-            return 1
-        fi
+        launch_uid="${WORKLOAD_UID}"
+        launch_gid="${WORKLOAD_GID}"
         stage_boundary_bootstrap
         # G2: assert the environment is clean before launching the child.
         # The boundary inherits PID 1's env; any B64 or token var here
@@ -242,26 +249,20 @@ main() {
         ts "environment verified clean (no B64 or token vars)"
         # Run the boundary as a child (not exec) so PID 1 can power off on
         # exit (see the wait + poweroff below). The guest boots OpenShell's
-        # capability-free boundary: the workload runs as the guest image's
-        # unprivileged account and keeps the full in-guest posture
-        # (capability drop, no_new_privs, Landlock, seccomp) on top of the
-        # per-sandbox egress fence. A zero identity is never a valid guest
-        # payload — PID 1 is the only root process in the guest.
-        if [ "${launch_uid}" = "0" ] || [ "${launch_gid}" = "0" ]; then
-            ts "FATAL: the guest workload identity must be nonzero; payload identity ${launch_uid}:${launch_gid} is invalid"
+        # capability-free boundary: the workload runs as the payload's
+        # unprivileged identity — whatever account (if any) its own image
+        # carries — and keeps the full in-guest posture (capability drop,
+        # no_new_privs, Landlock, seccomp) on top of the per-sandbox egress
+        # fence. PID 1 is the only root process in the guest.
+        #
+        # The boundary always comes from the operator's boot image (staged in
+        # /run/openshell by the boot init), never from the workload image.
+        BOUNDARY_BIN=/run/openshell/openshell-sandbox
+        [ -x "${BOUNDARY_BIN}" ] || {
+            ts "FATAL: no boundary binary staged at ${BOUNDARY_BIN}"
             return 1
-        fi
-        # The boundary binary comes from the initramfs bind path when
-        # staged (the initramfs pins the image inode at
-        # /run/openshell/openshell-sandbox); otherwise the rootfs copy is
-        # used. The pin is a freshness measure (the boundary starts from
-        # image bytes), not a trust boundary — a root workload can unmount
-        # anything in-guest.
-        BOUNDARY_BIN=/usr/local/bin/openshell-sandbox
-        if [ -x /run/openshell/openshell-sandbox ]; then
-            BOUNDARY_BIN=/run/openshell/openshell-sandbox
-            ts "boundary from the verified trusted path (${BOUNDARY_BIN})"
-        fi
+        }
+        ts "boundary from the boot image (${BOUNDARY_BIN})"
         ts "launching capability-free boundary as ${launch_uid}:${launch_gid}"
         # shellcheck disable=SC2086
         "${BOUNDARY_BIN}" launch-capability-free \
