@@ -6571,6 +6571,7 @@ impl ComputeRuntime {
             // stays terminal.
             let recovering_from_container_restart = connected
                 && current_phase == SandboxPhase::Error
+                && fresh_instance_may_recover_error(&current)
                 && current.status.as_ref().is_some_and(|status| {
                     !status.main_process_instance_id.is_empty()
                         && Some(status.main_process_instance_id.as_str()) != instance_id
@@ -7674,6 +7675,31 @@ fn is_failed_main_process_result(sandbox: &Sandbox) -> bool {
                         && condition.status.eq_ignore_ascii_case("false")
                         && condition.reason == "MainProcessFailed"
                 })
+        })
+}
+
+/// Whether a fresh supervisor instance may adopt an errored sandbox. The error
+/// must record a runtime exit rather than an infrastructure failure, and a
+/// retained main-process result is discarded only when the restart policy
+/// would have replaced that process.
+fn fresh_instance_may_recover_error(sandbox: &Sandbox) -> bool {
+    let Some(status) = sandbox.status.as_ref() else {
+        return false;
+    };
+    let runtime_exit = status.conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status.eq_ignore_ascii_case("false")
+            && matches!(
+                condition.reason.as_str(),
+                "MainProcessFailed" | "ContainerExited" | "ContainerRuntimeRestart"
+            )
+    });
+    runtime_exit
+        && status.exit_code.is_none_or(|exit_code| {
+            sandbox
+                .spec
+                .as_ref()
+                .is_some_and(|spec| should_restart_main_process(spec.restart_policy, exit_code))
         })
 }
 
@@ -17799,6 +17825,10 @@ mod tests {
     async fn container_restart_fresh_supervisor_restores_ready_from_main_process_error() {
         let runtime = test_runtime(Arc::new(TestDriver::default())).await;
         let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Error);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: SandboxRestartPolicy::OnFailure as i32,
+            ..Default::default()
+        });
         sandbox.status = Some(SandboxStatus {
             phase: SandboxPhase::Error as i32,
             main_process_instance_id: "instance-1".into(),
@@ -17902,6 +17932,123 @@ mod tests {
             .unwrap();
         assert_eq!(stored.phase(), SandboxPhase::Completed as i32);
         assert_eq!(stored.status.unwrap().exit_code, Some(0));
+    }
+
+    fn errored_sandbox(
+        reason: &str,
+        exit_code: Option<i32>,
+        policy: SandboxRestartPolicy,
+    ) -> Sandbox {
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Error);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: policy as i32,
+            ..Default::default()
+        });
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Error as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code,
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: reason.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        sandbox
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_keeps_failed_result_without_restart_policy() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "MainProcessFailed",
+                Some(143),
+                SandboxRestartPolicy::Never,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        let status = stored.status.unwrap();
+        assert_eq!(status.exit_code, Some(143));
+        assert_eq!(status.main_process_instance_id, "instance-1");
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_recovers_runtime_restart_without_result() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "ContainerRuntimeRestart",
+                None,
+                SandboxRestartPolicy::Never,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Ready as i32);
+        assert_eq!(
+            stored.status.unwrap().main_process_instance_id,
+            "instance-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_does_not_recover_infrastructure_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "StartFailed",
+                None,
+                SandboxRestartPolicy::Always,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            stored.status.unwrap().main_process_instance_id,
+            "instance-1"
+        );
     }
 
     #[tokio::test]
