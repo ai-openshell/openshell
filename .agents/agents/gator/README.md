@@ -156,14 +156,9 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 
 ## GitHub workflow approval
 
-Gator reviews new commits while test dispatch or CI is blocked. Required CI and
-applicable test suites must pass on the current head before PR approval or
-all-clear; skipped suites do not count as passing coverage. The App approval
-guard verifies current-head GitHub Actions results for label-selected suites
-separately from branch-required checks. Completed no-op label runs do not replace
-applicable suite results; failures identify the expected job and workflow.
-Reruns use attempt recency and retain each job's latest effective result,
-including passes from jobs omitted by a partial rerun.
+Gator reviews and approves code while test dispatch or CI is blocked. Code
+approval does not mean CI passed or the PR can merge. GitHub enforces required
+checks and CODEOWNER reviews; Gator reports CI status separately.
 
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
@@ -174,7 +169,7 @@ approval. Merging, reruns, and dispatch require separate authorization.
 Selecting `--option github=app` enables guarded PR approval without extra
 instructions in the launch prompt. Gator approves the reviewed head of a
 maintainer-authored PR. Its `gh` wrapper checks for a clean exact-head App
-review, resolved feedback, and passing required CI before submitting. The
+review and resolved feedback before submitting, independently of CI. The
 `OpenShell / Maintainer Approval` check independently verifies the App review,
 author, head, and provenance of every PR commit. Required CI and CODEOWNER
 reviews still apply. The PR author merges in GitHub.

@@ -9,30 +9,6 @@ GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
 
-# Fail locally if CI renames a job used by the approval guard.
-ruby -rjson -ryaml -e '
-  script = File.read(ARGV.fetch(0))
-  catalog = JSON.parse(script.match(/local catalog='\''(\[.*?\])'\''/m)[1])
-  root = ARGV.fetch(1)
-  catalog.each do |suite|
-    path = File.join(root, ".github/workflows", suite.fetch("workflow"))
-    workflow = YAML.load_file(path, aliases: true)
-    names = workflow.fetch("jobs").flat_map do |id, job|
-      if job["uses"]&.start_with?("./.github/workflows/")
-        called = YAML.load_file(File.join(root, job.fetch("uses")), aliases: true)
-        called.fetch("jobs").map { |key, value| "#{id} / #{value.fetch("name", key)}" }
-      elsif job.dig("strategy", "matrix", "include")
-        job.dig("strategy", "matrix", "include").map do |entry|
-          job.fetch("name", id).gsub("${{ matrix.arch }}", entry.fetch("arch", ""))
-        end
-      else
-        [job.fetch("name", id)]
-      end
-    end
-    abort "Approval suite mapping drift: #{suite}" unless names.include?(suite.fetch("job"))
-  end
-' "$WRAPPER" "$(cd "$GATOR_DIR/../../.." && pwd)"
-
 assert_status() {
     local expected="$1"
     local actual="$2"
@@ -397,93 +373,9 @@ review_fixture() {
 }
 case "$*" in
     'api repos/ai-openshell/openshell/pulls/77')
-        labels="${APPROVAL_LABELS:-[]}"
-        if [[ "${APPROVAL_LABEL_RACE:-false}" == true ]] &&
-            [[ "$(grep -Fxc 'api repos/ai-openshell/openshell/pulls/77' "$APPROVAL_LOG")" -gt 1 ]]; then
-            labels='["test:e2e-kubernetes"]'
-        fi
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
-            --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" --argjson labels "$labels" \
-            '{state:"open",draft:$draft,user:{login:$author},labels:($labels | map({name:.})),head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
-    *'/actions/workflows/'*'/runs?'*)
-        [[ "${APPROVAL_SUITE_LOOKUP_FAIL:-false}" != true ]] || exit 1
-        workflow="${2#*/actions/workflows/}"
-        workflow="${workflow%%/*}"
-        jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" --arg workflow "${APPROVAL_SUITE_WORKFLOW:-$workflow}" \
-            --arg event "${APPROVAL_SUITE_EVENT:-pull_request}" \
-            --arg history "${APPROVAL_SUITE_HISTORY:-none}" \
-            --arg partial "${APPROVAL_SUITE_PARTIAL_JOB:-}" '
-            {id:100,head_sha:$head,event:$event,path:(".github/workflows/" + $workflow),
-             run_attempt:1,created_at:"2026-12-01T00:00:00Z",run_started_at:"2026-12-01T00:00:00Z",
-             updated_at:"2026-12-01T00:05:00Z",status:"completed",conclusion:"success"} as $run |
-            [{workflow_runs: (if $history == "none" then [] else
-                [$run + {id:200,run_started_at:"2026-12-02T00:00:00Z",updated_at:"2026-12-02T00:05:00Z"}] end)},
-             {workflow_runs:[$run + (
-                if ($history | startswith("rerun-")) or $partial != "" then
-                    {run_attempt:2,run_started_at:(if $history == "rerun-queued" then "2026-12-01T00:00:00Z" else "2026-12-03T00:00:00Z" end),
-                     updated_at:"2026-12-03T00:00:00Z",
-                     status:(if $history == "rerun-pending" then "in_progress" elif $history == "rerun-queued" then "queued" else "completed" end),
-                     conclusion:(if $history == "rerun-failed" then "failure" else null end)}
-                else {} end)]}]' ;;
-    *'/actions/runs/'*'/jobs?filter=all&per_page=100 --paginate --slurp')
-        run_id="${2#*/actions/runs/}"
-        run_id="${run_id%%/*}"
-        windows=false
-        if [[ "$(grep '/actions/workflows/' "$APPROVAL_LOG" | tail -n 1)" == *windows-msvc.yml* ]]; then
-            windows=true
-        fi
-        jq -n --arg head "${APPROVAL_SUITE_HEAD:-$head}" \
-            --arg conclusion "${APPROVAL_SUITE_CONCLUSION:-success}" \
-            --arg status "${APPROVAL_SUITE_STATUS:-completed}" \
-            --arg omit "${APPROVAL_SUITE_OMIT:-}" \
-            --arg history "${APPROVAL_SUITE_HISTORY:-none}" --arg run "$run_id" --argjson windows "$windows" \
-            --arg partial "${APPROVAL_SUITE_PARTIAL_JOB:-}" \
-            --arg replacement "${APPROVAL_SUITE_REPLACEMENT:-success}" \
-            --argjson duplicate "${APPROVAL_SUITE_NEW_FAILURE:-false}" '
-            [
-                "Core E2E result",
-                "Kubernetes HA E2E result",
-                "Kubernetes Credential Drivers E2E result",
-                "continuity-integration / E2E suites result",
-                "PR lint and test (x64)",
-                "PR lint and test (arm64)"
-            ] | map(select(. != $omit) | {
-                id:1,run_attempt:1,name:.,head_sha:$head,status:$status,conclusion:$conclusion,
-                started_at:(if $run == "200" then "2026-12-02T00:00:00Z" else "2026-12-01T00:00:00Z" end)
-            }) |
-            if $duplicate then . + [.[0] + {id:2,conclusion:"failure"}] else . end |
-            if $run == "100" and $history == "rerun-failed" then
-                . + map(.id = 10 | .run_attempt = 2 | .conclusion = "failure" | .started_at = "2026-12-03T00:00:00Z")
-            elif $run == "100" and $history == "rerun-pending" then
-                . + map(.id = 10 | .run_attempt = 2 | .status = "queued" | .conclusion = null | .started_at = null)
-            else . end |
-            if $partial != "" and $run == "100" then
-                map(if .name == $partial then .conclusion = "failure" else . end) +
-                [{id:20,run_attempt:2,name:$partial,status:(if $replacement == "pending" then "queued" else "completed" end),
-                  conclusion:(if $replacement == "pending" then null else $replacement end),
-                  started_at:(if $replacement == "pending" then null else "2026-12-03T00:00:00Z" end)}]
-            else . end |
-            if $history == "partial-newer-pass" and $run == "100" then
-                map(if .name == "PR lint and test (x64)" then .conclusion = "failure" else . end)
-            else . end |
-            if $run == "200" then
-                if $history == "noop" then map(.conclusion = "skipped" | .status = "completed")
-                elif $history == "failed" then map(.conclusion = "failure")
-                elif $history == "pending" then map(.status = "queued" | .conclusion = null)
-                elif $history == "missing" then []
-                else . end
-            else . end |
-            . + [
-                {id:3,name:"Resolve PR metadata",status:"completed",conclusion:"success"},
-                {id:4,name:"version",status:"completed",
-                 conclusion:(if $run == "200" and $history == "noop" then "skipped" else "success" end)}
-            ] |
-            if $run == "200" and $history == "noop" and $windows then
-                # Windows no-op jobs retain their unexpanded matrix name.
-                [{id:1,name:"PR lint and test (${{ matrix.arch }})",status:"completed",conclusion:"skipped"}]
-            else . end |
-            # Split results across pages to exercise pagination.
-            [{jobs:.[0:2]}, {jobs:.[2:]}]' ;;
+            --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" \
+            '{state:"open",draft:$draft,user:{login:$author},labels:[{name:"test:e2e-kubernetes"}],head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
     *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
     'api repos/ai-openshell/openshell/rules/branches/main')
@@ -493,9 +385,9 @@ case "$*" in
                 {context:$name,integration_id:$integration}, {context:"CI",integration_id:15368}
             ]}}]' ;;
     'api repos/ai-openshell/openshell/rules/branches/release%2Fnext') printf '[]\n' ;;
-    'pr checks 77 --repo ai-openshell/openshell --required --json name,bucket')
-        jq -n --arg bucket "${APPROVAL_CI_BUCKET:-pass}" '
-            if $bucket == "missing" then [] else [{name:"CI",bucket:$bucket}] end' ;;
+    'pr checks '*|*'/actions/'*|*'/check-runs'*)
+        echo 'Code approval must not query CI execution state' >&2
+        exit 90 ;;
     'api graphql --paginate '*)
         jq -n --arg head "$head" --arg decision "${APPROVAL_REVIEW_DECISION:-REVIEW_REQUIRED}" \
             --argjson open "${APPROVAL_OPEN_THREAD:-false}" \
@@ -533,88 +425,18 @@ approve() {
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
+    echo 'FAIL: code approval depended on CI execution state' >&2
+    exit 1
+fi
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
-(
-    export APPROVAL_NEXT_STATE=gator:blocked
-    export APPROVAL_BLOCKED_REASON=test_dispatch_required
-    export APPROVAL_LABELS='["test:e2e","test:e2e-kubernetes","test:e2e:continuity","test:windows"]'
-    approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
-    for condition in \
-        APPROVAL_SUITE_CONCLUSION=skipped \
-        APPROVAL_SUITE_CONCLUSION=failure \
-        APPROVAL_SUITE_CONCLUSION=cancelled \
-        APPROVAL_SUITE_STATUS=queued \
-        APPROVAL_SUITE_STATUS=in_progress \
-        APPROVAL_SUITE_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-        APPROVAL_SUITE_WORKFLOW=unrelated.yml \
-        APPROVAL_SUITE_EVENT=push \
-        APPROVAL_SUITE_LOOKUP_FAIL=true \
-        APPROVAL_SUITE_NEW_FAILURE=true \
-        'APPROVAL_SUITE_OMIT=Core E2E result' \
-        'APPROVAL_SUITE_OMIT=Kubernetes HA E2E result' \
-        'APPROVAL_SUITE_OMIT=Kubernetes Credential Drivers E2E result' \
-        'APPROVAL_SUITE_OMIT=continuity-integration / E2E suites result' \
-        'APPROVAL_SUITE_OMIT=PR lint and test (x64)' \
-        'APPROVAL_SUITE_OMIT=PR lint and test (arm64)'; do
-        if (export "$condition"; approve app maint-one "$head77"); then
-            echo "FAIL: selected suites approved with $condition" >&2
-            exit 1
-        fi
-        if [[ "$condition" == APPROVAL_SUITE_OMIT=* ]]; then
-            grep -Fq "selected suite '${condition#*=}' in " "$approval_dir/err"
-        fi
-        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
-    done
-    APPROVAL_SUITE_HISTORY=noop approve app maint-one "$head77"
-    for history in failed pending missing rerun-failed rerun-pending rerun-queued; do
-        if APPROVAL_SUITE_HISTORY="$history" approve app maint-one "$head77"; then
-            echo "FAIL: older passing coverage hid newer applicable $history run" >&2
-            exit 1
-        fi
-        grep -Fq "selected suite '" "$approval_dir/err"
-        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
-    done
-    # Preserve untouched passes across a partial rerun, regardless of suite.
-    for spec in 'test:windows|PR lint and test (arm64)' 'test:e2e-kubernetes|Kubernetes HA E2E result'; do
-        (
-            export APPROVAL_LABELS="[\"${spec%%|*}\"]"
-            export APPROVAL_SUITE_PARTIAL_JOB="${spec#*|}"
-            approve app maint-one "$head77"
-            for replacement in failure pending; do
-                if APPROVAL_SUITE_REPLACEMENT="$replacement" approve app maint-one "$head77"; then
-                    echo "FAIL: partial rerun ignored $replacement replacement" >&2
-                    exit 1
-                fi
-                if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
-            done
-        )
-    done
-    APPROVAL_LABELS='["test:windows"]' APPROVAL_SUITE_PARTIAL_JOB='PR lint and test (arm64)' \
-        APPROVAL_SUITE_HISTORY=partial-newer-pass approve app maint-one "$head77"
-    # Only selected results are required; unrelated suites may be skipped.
-    for labels in '["test:e2e"]' '["test:e2e-kubernetes"]' '["test:e2e:continuity"]' '["test:windows"]'; do
-        APPROVAL_LABELS="$labels" approve app maint-one "$head77"
-    done
-    APPROVAL_LABELS='["test:windows"]' APPROVAL_SUITE_OMIT='Kubernetes HA E2E result' \
-        approve app maint-one "$head77"
-    APPROVAL_LABELS='[]' APPROVAL_SUITE_CONCLUSION=skipped APPROVAL_CI_BUCKET=skipping \
-        approve app maint-one "$head77"
-    if APPROVAL_LABELS='[]' APPROVAL_LABEL_RACE=true approve app maint-one "$head77"; then
-        echo 'FAIL: approved after selected test labels changed' >&2
-        exit 1
-    fi
-    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
-)
 (
     export APPROVAL_NEXT_STATE=gator:blocked
     export APPROVAL_BLOCKED_REASON='`test_dispatch_required`'
     export APPROVAL_FINDINGS=$'Blocking findings:\n- None.\n\nCarried findings:\n- None.'
     approve app maint-one "$head77"
     for condition in \
-        APPROVAL_CI_BUCKET=pending \
-        APPROVAL_CI_BUCKET=fail \
-        APPROVAL_CI_BUCKET=missing \
         APPROVAL_BLOCKED_REASON=merge_conflicts \
         APPROVAL_BLOCKED_REASON= \
         APPROVAL_MAINTAINER_DECISION=yes \
@@ -646,10 +468,7 @@ for condition in \
     APPROVAL_REVIEW_AUTHOR=43 \
     APPROVAL_NEXT_STATE=gator:in-review \
     APPROVAL_OPEN_THREAD=true \
-    APPROVAL_REVIEW_DECISION=CHANGES_REQUESTED \
-    APPROVAL_CI_BUCKET=pending \
-    APPROVAL_CI_BUCKET=fail \
-    APPROVAL_CI_BUCKET=missing; do
+    APPROVAL_REVIEW_DECISION=CHANGES_REQUESTED; do
     export "$condition"
     if approve app maint-one "$head77"; then
         echo "FAIL: approval allowed for $condition" >&2
@@ -669,8 +488,7 @@ for condition in \
     APPROVAL_RESOLVER=gator-review-bot[bot] \
     APPROVAL_CARRIED_RESOLVER= \
     APPROVAL_THREAD_AUTHOR=43 \
-    APPROVAL_MAINTAINER_DECISION='yes — scope decision' \
-    APPROVAL_CI_BUCKET=pending; do
+    APPROVAL_MAINTAINER_DECISION='yes — scope decision'; do
     if (export "$condition"; approve app maint-one "$head77"); then
         echo "FAIL: same-head approval allowed for $condition" >&2
         exit 1

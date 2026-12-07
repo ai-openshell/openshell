@@ -485,7 +485,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 28
+   abort unless manifest.fetch("payload_version") == 29
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -510,11 +510,11 @@ rg -Fq 'Do not defer reviewing new commits until workflow approval clears.' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'Pending test dispatch or workflow approval need not clear for this first review.' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
-rg -Fq 'test suites have actually passed on the current head.' \
+rg -Fq 'Gator approval means code review is clear; GitHub enforces CI merge requirements.' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
-rg -Fq 'or a green summary for skipped runtime suites' \
+rg -Fq 'never describe skipped suites as passing test coverage or a code approval as' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
-rg -Fq 'not code review. Review new commits and trusted feedback while CI is pending' \
+rg -Fq 'Gator approves code; GitHub enforces CI and merge requirements.' \
     "$GATOR_DIR/prompts/gator.md"
 # Keep security routing consistent across the gate, top-level prompt, and
 # independent reviewer; PR-owned regressions must remain actionable reviews.
