@@ -470,6 +470,7 @@ struct Cli {
     /// Gateway name to operate on (resolved from stored metadata).
     #[arg(
         long,
+        visible_alias = "gw",
         short = 'g',
         global = true,
         env = "OPENSHELL_GATEWAY",
@@ -500,6 +501,7 @@ struct Cli {
     /// Workspace scope for resource operations.
     #[arg(
         long,
+        visible_alias = "ws",
         global = true,
         env = "OPENSHELL_WORKSPACE",
         default_value = "default",
@@ -1919,7 +1921,7 @@ enum SandboxCommands {
 
         /// Destination path in the sandbox (defaults to its working directory).
         ///
-        /// For an unfiltered single-file upload, an existing directory or a
+        /// For a single-file upload, an existing directory or a
         /// trailing slash places the file inside that directory. A missing
         /// nested path without a trailing slash renames the file.
         dest: Option<String>,
@@ -4643,6 +4645,35 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::fs;
+
+    #[test]
+    fn gateway_and_workspace_flag_aliases_parse() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+            "sandbox",
+            "list",
+        ])
+        .expect("aliases should parse before the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+        ])
+        .expect("aliases should parse after the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+    }
 
     #[test]
     fn policy_update_parses_explicit_l7_scope_and_endpoint_path() {

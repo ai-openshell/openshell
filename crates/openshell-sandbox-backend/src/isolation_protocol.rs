@@ -20,6 +20,8 @@ pub const SUSPEND_RESUME_CAPABILITY: &str = "openshell.sandbox.suspend-resume";
 /// runtime advertises this; an older runtime keeps rejecting replacement
 /// supervisors.
 pub const SUPERVISOR_TAKEOVER_CAPABILITY: &str = "openshell.sandbox.supervisor-takeover";
+/// Optional: the runtime serves `ReadProcessEvents`.
+pub const PROCESS_EVENTS_CAPABILITY: &str = "openshell.sandbox.process-events";
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 
 /// The built-in runtime supports fresh launches and supervisor takeover;
@@ -34,6 +36,7 @@ pub fn metadata(implementation: &str) -> PeerMetadata {
         supported_capabilities: vec![
             SANDBOX_PROTOCOL_CAPABILITY.to_string(),
             SUPERVISOR_TAKEOVER_CAPABILITY.to_string(),
+            PROCESS_EVENTS_CAPABILITY.to_string(),
         ],
         required_capabilities: required,
     }
@@ -81,6 +84,7 @@ pub fn supports_suspend_resume(peer: &PeerMetadata) -> bool {
 pub fn validate_open(
     request: &OpenBoundaryRequest,
     config: &BoundaryConfig,
+    principal: &crate::sandbox_auth::SandboxProtocolPrincipal,
 ) -> Result<(), tonic::Status> {
     if request.backend_name != crate::BACKEND_NAME
         || request.session_id != config.session_id.to_string()
@@ -92,7 +96,9 @@ pub fn validate_open(
     let descriptor: SandboxRuntimeDescriptor =
         serde_json::from_slice(&request.driver_descriptor)
             .map_err(|_| tonic::Status::invalid_argument("invalid OpenShell runtime descriptor"))?;
-    if !crate::boundary_protocol::descriptor_matches_config(&descriptor, config) {
+    if descriptor.boundary_id != principal.session().sandbox_id.as_str()
+        || !crate::boundary_protocol::descriptor_matches_config(&descriptor, config)
+    {
         return Err(tonic::Status::permission_denied(
             "driver descriptor does not match provisioned boundary",
         ));

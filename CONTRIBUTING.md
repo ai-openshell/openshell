@@ -59,7 +59,9 @@ Do not start substantial issue-backed work until a maintainer has accepted the i
 
 Use agents and the repository skills as needed to understand the affected code, evaluate tradeoffs, implement the smallest coherent change, and verify it. The pull request should explain what changed and how it was tested; it should not substitute an agent transcript for the contributor's understanding.
 
-Every pull request must be approved by someone listed in [MAINTAINERS.md](MAINTAINERS.md) before it can merge. This is enforced by the `OpenShell / Maintainer Approval` status check, which turns green once one of those reviewers approves. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
+The `OpenShell / Maintainer Approval` check accepts an approval from someone listed in [MAINTAINERS.md](MAINTAINERS.md). It also accepts a Gator App approval on the current head of a maintainer-authored pull request if every commit is authored by a listed maintainer and verified as signed by a maintainer or by GitHub when made on the web. The commits can come from different maintainers. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
+
+On a new head, the required check waits for a review submission or dismissal.
 
 Pull requests that touch the enforcement machinery or reviewer routing — anything under `.github/workflows/`, `.github/actions/`, `MAINTAINERS.md`, `REVIEWERS.md`, `.github/CODEOWNERS`, or the enforcement and reviewer-routing scripts in `tasks/scripts/` — additionally require a code owner's approval, listed in [.github/CODEOWNERS](.github/CODEOWNERS). The status check reads its inputs from `main`, but a workflow triggered by a review runs the pull request's own copy of the workflow file, so GitHub's native code owner requirement is what keeps a change from disabling the gate that would have blocked it.
 
@@ -393,6 +395,24 @@ its machine-local daemon starts, but the correct workspace root differs for
 each worktree. Cache reuse therefore depends on the compiler inputs: outputs
 that embed absolute paths, including Rust dependencies in some builds, can
 still miss across worktrees.
+
+### Updating the Rust toolchain
+
+`rust-toolchain.toml` is the only place to set the Rust version by hand. Mise
+reads it, so `mise.toml` carries no separate pin. To update the toolchain:
+
+1. Change `channel` in `rust-toolchain.toml`.
+2. Run `mise lock` to refresh `mise.lock`.
+3. Run `nix flake update rust-overlay` to move `flake.lock` to a revision that
+   provides the release. A new release can take a day or more to appear there.
+4. Run `mise run rust:lint` and fix new diagnostics in the same change. Use the
+   mise toolchain, which CI uses; the Nix shell's clippy can differ.
+5. Keep `rust-version` in `Cargo.toml` at or below the new toolchain, and raise
+   it only when the code needs a newer standard library.
+
+Downstream repositories that pin an OpenShell revision, such as
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop), take the new
+toolchain when they update that pin.
 
 ## Container Image Base Overrides
 
