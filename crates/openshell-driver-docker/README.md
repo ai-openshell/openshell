@@ -140,8 +140,7 @@ restart, including when external resource admission is disabled. Stop retains
 the data. Explicit sandbox deletion removes the owned workspace volume and
 reports removal failures. Startup orphan cleanup retains workspace volumes
 without a workload; an interrupted create requires explicit recovery/removal.
-This option advertises the optional workload update capability. The gateway's
-separate `enable_sandbox_updates` setting must also be enabled to accept updates.
+This option enables the driver's image-only update capability.
 
 Persistence ownership comes from `workspace-storage.json` in the protected
 per-sandbox driver directory, bound into the private bootstrap and runtime
