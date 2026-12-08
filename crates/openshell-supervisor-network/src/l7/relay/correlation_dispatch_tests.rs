@@ -581,6 +581,55 @@ async fn inspected_allow_creates_only_the_stages_that_run() {
 }
 
 #[tokio::test]
+async fn inspected_http_records_policy_and_inspection_latency() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+
+    let allowed = Box::pin(run_exchange(
+        rest_fixture("POST", false),
+        request("rest.example.test", "/item", "", "{}"),
+        Some(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    ))
+    .await;
+    assert!(allowed.response.starts_with(b"HTTP/1.1 200 "));
+
+    let denied = Box::pin(run_exchange(
+        rest_fixture("GET", false),
+        request("rest.example.test", "/item", "", "{}"),
+        None,
+    ))
+    .await;
+    assert!(denied.response.starts_with(b"HTTP/1.1 403 "));
+    assert!(denied.forwarded.is_empty());
+
+    let rendered = recorder.handle().render();
+    for (metric, label) in [
+        ("policy_evaluation", None),
+        ("request_inspection", Some("inspection_type=\"rest\"")),
+    ] {
+        let name = format!("openshell_supervisor_{metric}_duration_seconds_count{{");
+        let series: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with(&name))
+            .collect();
+        assert_eq!(series.len(), 2, "{rendered}");
+        for result in ["result=\"success\"", "result=\"deny\""] {
+            assert!(
+                series.iter().any(|line| line.contains(result)
+                    && line.contains("scope=\"request\"")
+                    && label.is_none_or(|label| line.contains(label))
+                    && line.ends_with(" 1")),
+                "{name} {result}: {rendered}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn request_middleware_block_never_creates_a_denial_only_span() {
     for (sampled, service_registered) in [(true, false), (false, false), (true, true)] {
         let fixture = rest_fixture("POST", true);

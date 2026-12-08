@@ -18,6 +18,7 @@ use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
 use crate::l7::correlation::{HttpOutcome, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::tls::ProxyTlsState;
+use crate::metrics::{self, Outcome, Route, Timer};
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::ResolvedEndpointStore;
 #[cfg(any(test, feature = "test-support"))]
@@ -1082,7 +1083,7 @@ pub(crate) fn connect_destination_outcome_for_test(
     input: &crate::policy_types::NetworkInput,
     addresses: &[IpAddr],
 ) -> String {
-    let Ok(authorization) = engine.authorize_egress(input) else {
+    let Ok(authorization) = metrics::authorize_egress(engine, input) else {
         return "deny".to_string();
     };
     if matches!(authorization.action, NetworkAction::Deny { .. }) {
@@ -4111,7 +4112,7 @@ fn authorize_egress_intent_inner(
         cmdline_paths: cmdline_paths.clone(),
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent: intent.clone(),
             action: authorization.action.clone(),
@@ -4159,7 +4160,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
         cmdline_paths: vec![],
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -4305,7 +4306,7 @@ fn authorize_supplied_identity_with_denial_inner(
         ancestors: ancestor_paths.clone(),
         cmdline_paths: identity.cmdline_paths.clone(),
     };
-    let decision = match engine.authorize_egress(&input) {
+    let decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -5050,30 +5051,32 @@ async fn dial_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                if cfg.connect_by_hostname() {
-                    upstream_proxy::connect_via(
-                        endpoint,
-                        raw_host_lc,
-                        port,
-                        upstream_proxy::ConnectTarget::Hostname,
-                    )
-                    .await
-                } else {
-                    // Try every validated address in order, matching the
-                    // fallback the direct path's `TcpStream::connect` does.
-                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
-                }
+                metrics::connect(Route::Proxy, async {
+                    if cfg.connect_by_hostname() {
+                        upstream_proxy::connect_via(
+                            endpoint,
+                            raw_host_lc,
+                            port,
+                            upstream_proxy::ConnectTarget::Hostname,
+                        )
+                        .await
+                    } else {
+                        // Try every validated address in order, as on the direct path.
+                        upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                    }
+                })
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
+}
+
+async fn dial_direct(addrs: &[SocketAddr]) -> std::io::Result<upstream_proxy::PrefixedStream> {
+    metrics::connect(Route::Direct, connect_tcp_nodelay_best_effort(addrs))
+        .await
+        .map(upstream_proxy::PrefixedStream::without_prefix)
 }
 
 /// Dial a policy-DNS-correlated transparent TCP destination.
@@ -5092,18 +5095,16 @@ async fn dial_transparent_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                metrics::connect(
+                    Route::Proxy,
+                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs),
+                )
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
 }
 
 /// Resolve a host:port using the supervisor resolver, then reject if any
@@ -6445,6 +6446,7 @@ async fn handle_forward_proxy_inner(
             None,
             Some(&forward_generation_guard),
         );
+        correlation.inspection(|timer| timer.select_inspector(l7_config.config.protocol));
         // `canonicalize_options` was built before the matching config was
         // known, so `allow_encoded_slash` was taken permissively across every
         // config on this route. Re-check it against the config that actually
@@ -6869,6 +6871,7 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::resolve_span(&connect_span)
     };
+    correlation.inspection(Timer::pause);
     let resolved = validate_destination(DestinationRequest {
         host: &raw_host,
         port,
@@ -6877,6 +6880,7 @@ async fn handle_forward_proxy_inner(
     })
     .instrument(resolve_span.clone())
     .await;
+    correlation.inspection(Timer::resume);
     if inspected {
         if resolved.is_err() {
             egress::mark_error(&resolve_span);
@@ -7423,7 +7427,11 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::dial_span(&connect_span)
     };
-    let dial_result = connector.connect().instrument(dial_span.clone()).await;
+    correlation.inspection(Timer::pause);
+    let dial_result = metrics::connect(Route::Direct, connector.connect())
+        .instrument(dial_span.clone())
+        .await;
+    correlation.inspection(Timer::resume);
     let mut upstream = match dial_result {
         Ok(s) => {
             if inspected {
@@ -7434,6 +7442,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             egress::mark_error(&dial_span);
             if inspected {
+                correlation.inspection(|timer| timer.finish(Outcome::from_io(&e)));
                 dial_span.record(
                     "openshell.request.failure_reason",
                     "upstream_connect_failed",
@@ -13298,6 +13307,12 @@ network_policies:
 
     #[tokio::test]
     async fn dial_upstream_preserves_trailing_dot_in_hostname_connect() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
         // Fake upstream proxy: capture the request line, then 200.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
@@ -13337,6 +13352,13 @@ network_policies:
             request.starts_with("CONNECT api.example.com.:443 HTTP/1.1\r\n"),
             "proxy must receive the absolute FQDN: {request}"
         );
+        let rendered = recorder.handle().render();
+        assert!(rendered.lines().any(|line| {
+            line.starts_with("openshell_supervisor_upstream_connect_duration_seconds_count{")
+                && line.contains("route=\"proxy\"")
+                && line.contains("result=\"success\"")
+                && line.ends_with(" 1")
+        }));
     }
 
     #[test]

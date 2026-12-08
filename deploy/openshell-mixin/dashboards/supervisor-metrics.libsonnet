@@ -2,9 +2,9 @@
 
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 local source = '${metrics}';
-local series(id, title, description, x, y, unit, targets) =
+local series(id, title, description, x, y, unit, targets, w=12) =
   g.panel.timeSeries.new(title)
-  + g.panel.timeSeries.panelOptions.withGridPos(h=7, w=12, x=x, y=y)
+  + g.panel.timeSeries.panelOptions.withGridPos(h=7, w=w, x=x, y=y)
   + g.panel.timeSeries.panelOptions.withDescription(description)
   + g.panel.timeSeries.queryOptions.withDatasource('prometheus', source)
   + g.panel.timeSeries.queryOptions.withTargets([
@@ -112,5 +112,41 @@ local series(id, title, description, x, y, unit, targets) =
                  legend: '{{' + q.metricsClusterLabel + '}} · {{' + q.metricsInstanceLabel + '}}',
                },
              ]),
+      g.panel.row.new('Supervisor egress latency') + {
+        id: 35,
+        collapsed: false,
+        gridPos: { x: 0, y: y + 22, w: 24, h: 1 },
+        panels: [],
+      },
+      series(36,
+             'Policy evaluation p95',
+             'Egress policy evaluation time by scope and result.',
+             0,
+             y + 23,
+             's',
+             [
+               { expr: 'histogram_quantile(0.95, sum by (le, scope, result) (' + rate('policy_evaluation_duration_seconds_bucket') + '))', legend: '{{scope}} · {{result}}' },
+             ],
+             w=8),
+      series(37,
+             'Request inspection p95',
+             'Local processing time for inspected HTTP requests and WebSocket messages before forwarding.',
+             8,
+             y + 23,
+             's',
+             [
+               { expr: 'histogram_quantile(0.95, sum by (le, scope, inspection_type, result) (' + rate('request_inspection_duration_seconds_bucket') + '))', legend: '{{scope}} · {{inspection_type}} · {{result}}' },
+             ],
+             w=8),
+      series(38,
+             'Upstream connect p95',
+             'Time to establish a new direct or proxied upstream connection.',
+             16,
+             y + 23,
+             's',
+             [
+               { expr: 'histogram_quantile(0.95, sum by (le, route, result) (' + rate('upstream_connect_duration_seconds_bucket') + '))', legend: '{{route}} · {{result}}' },
+             ],
+             w=8),
     ],
 }

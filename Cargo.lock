@@ -5949,6 +5949,8 @@ dependencies = [
  "http 1.4.0",
  "ipnet",
  "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
  "miette",
  "nix 0.29.0",
  "noyalib",

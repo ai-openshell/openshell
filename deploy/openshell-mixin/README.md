@@ -102,7 +102,7 @@ Branch Checks runs `mise run monitoring:check` when files in `deploy/openshell-m
 Users validate queries and visual behavior against their own collection pipeline and Grafana version:
 
 1. Confirm cluster and instance selectors populate from the intended deployment.
-2. Generate representative gateway and sandbox activity, then check readiness, request rates, and latency. Expose a sandbox service and confirm the supervisor inventory and discovery panels show its registration and acknowledgement.
+2. Generate representative gateway and sandbox activity, then check readiness, request rates, and latency. Use egress traffic to populate the supervisor policy evaluation, inspection, and upstream connect panels. Expose a sandbox service and confirm its registration and acknowledgement in the supervisor inventory and discovery panels.
 3. Confirm operational logs and gateway/supervisor OCSF events appear with the expected metadata filters.
 4. If traces are enabled, open a gateway trace from the trace table and confirm the cluster matches.
 5. Investigate query errors and missing data before treating a panel as evidence of health. Exercise failure paths separately; an empty error series does not prove those paths work.

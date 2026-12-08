@@ -144,6 +144,11 @@ impl RequestScope {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
         {
+            match reason {
+                "policy_reloaded" => trace.inspection.finish(crate::metrics::Outcome::Cancelled),
+                "request_timeout" => trace.inspection.finish(crate::metrics::Outcome::Timeout),
+                _ => {}
+            }
             trace.record_outcome(outcome);
             trace.record_failure_reason(reason);
         }
@@ -314,6 +319,18 @@ impl RequestCorrelation {
             .map_or_else(tracing::Span::none, |trace| trace.stage(stage))
     }
 
+    pub(crate) fn inspection(&self, update: impl FnOnce(&mut crate::metrics::Timer)) {
+        if let Some(trace) = self
+            .scope
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            update(&mut trace.inspection);
+        }
+    }
+
     /// Record a stage's actual result without exporting its potentially
     /// sensitive error value or changing cancellation behavior.
     pub(crate) fn run_stage<T, E>(
@@ -430,6 +447,14 @@ impl RequestCorrelation {
         outcome: HttpOutcome,
         reason: Option<&'static str>,
     ) {
+        if outcome == HttpOutcome::PlatformError {
+            let result = if matches!(status, 408 | 504) {
+                crate::metrics::Outcome::Timeout
+            } else {
+                crate::metrics::Outcome::Error
+            };
+            self.inspection(|timer| timer.finish(result));
+        }
         self.record_outcome(outcome);
         self.record_response_status(status);
         if let Some(reason) = reason {

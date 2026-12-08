@@ -318,8 +318,22 @@ class MixinTest(unittest.TestCase):
         )
         self.assertIn('job="openshell-supervisor"', supervisor)
         self.assertIn('job="openshell-gateway"', variables["instance"]["definition"])
-        panels = [panel for panel in health["panels"] if 29 <= panel["id"] <= 34]
-        self.assertEqual(len(panels), 6)
+        panels = [
+            panel
+            for panel in health["panels"]
+            if 29 <= panel["id"] <= 38 and panel["type"] == "timeseries"
+        ]
+        self.assertEqual(len(panels), 9)
+        for panel_id, name in (
+            (36, "policy_evaluation"),
+            (37, "request_inspection"),
+            (38, "upstream_connect"),
+        ):
+            panel = next(panel for panel in panels if panel["id"] == panel_id)
+            self.assertIn(
+                f"openshell_supervisor_{name}_duration_seconds_bucket",
+                panel["targets"][0]["expr"],
+            )
         discovery = next(panel for panel in panels if panel["id"] == 32)
         supervisor_target, gateway_target = discovery["targets"]
         self.assertIn(

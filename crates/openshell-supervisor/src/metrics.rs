@@ -5,10 +5,11 @@
 use std::net::SocketAddr;
 
 use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::sandbox_env::OtlpProtocol;
 use openshell_otel::{OtlpExportConfig, OtlpRecorder, OtlpTarget, SdkMeterProvider, ServiceName};
+use openshell_supervisor_network::metrics::{LATENCY_HISTOGRAMS, describe_latency_histograms};
 use openshell_supervisor_process::installation_metrics;
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
 use tokio::net::TcpListener;
@@ -22,6 +23,10 @@ const ADDITIONS: &str = "openshell_supervisor_app_listener_service_additions_tot
 const UPDATES: &str = "openshell_supervisor_app_listener_service_updates_total";
 const REMOVALS: &str = "openshell_supervisor_app_listener_service_removals_total";
 const FAILURES: &str = "openshell_supervisor_app_listener_service_registration_failures_total";
+const EGRESS_LATENCY_BUCKETS_SECONDS: [f64; 17] = [
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+    5.0, 10.0, 15.0,
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum RemovalReason {
@@ -87,6 +92,7 @@ fn describe_and_initialize() {
         counter!(FAILURES, "reason" => reason.metric_label()).increment(0);
     }
     installation_metrics::describe_and_initialize();
+    describe_latency_histograms();
 }
 
 pub(crate) fn record_install(additions: u32, updates: u32) {
@@ -156,10 +162,18 @@ impl Exporters {
         let builder = listener
             .as_ref()
             .map(|_| {
-                openshell_otel::configure_prometheus_histograms(
+                let builder = openshell_otel::configure_prometheus_histograms(
                     PrometheusBuilder::new(),
                     &[installation_metrics::REPORT_DURATION],
-                )
+                )?;
+                LATENCY_HISTOGRAMS
+                    .iter()
+                    .try_fold(builder, |builder, name| {
+                        builder.set_buckets_for_metric(
+                            Matcher::Full((*name).to_owned()),
+                            &EGRESS_LATENCY_BUCKETS_SECONDS,
+                        )
+                    })
             })
             .transpose()
             .into_diagnostic()?;
@@ -172,9 +186,13 @@ impl Exporters {
                 }
             }
         });
-        let recorder = otlp
-            .as_ref()
-            .map(|provider| OtlpRecorder::new(provider.meter(SERVICE_NAME)));
+        let recorder = otlp.as_ref().map(|provider| {
+            OtlpRecorder::with_histogram_buckets(
+                provider.meter(SERVICE_NAME),
+                &LATENCY_HISTOGRAMS,
+                &EGRESS_LATENCY_BUCKETS_SECONDS,
+            )
+        });
         let handle =
             openshell_otel::install_metrics_recorder(builder, recorder).into_diagnostic()?;
         if handle.is_some() || otlp.is_some() {
@@ -294,6 +312,9 @@ mod tests {
                     change_registered(3.0);
                     let duration = installation_metrics::REPORT_DURATION;
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "accepted").record(0.05);
+                    for metric in LATENCY_HISTOGRAMS {
+                        ::metrics::histogram!(metric, "result" => "success").record(0.0002);
+                    }
 
                     if let Some(address) = address {
                         let text = scrape(address).await;
@@ -303,6 +324,9 @@ mod tests {
                         assert!(text.contains(&format!("{FAILURES}{{reason=\"invalid_route\"}} 0\n")));
                         assert!(text.contains(&format!("# TYPE {duration} histogram")));
                         assert!(text.lines().any(|line| line.starts_with(&format!("{duration}_count{{")) && line.ends_with(" 1")));
+                        for metric in LATENCY_HISTOGRAMS {
+                            assert!(text.lines().any(|line| line.starts_with(&format!("{metric}_bucket{{")) && line.contains("le=\"0.00025\"") && line.ends_with(" 1")));
+                        }
                     }
                     if let Some(provider) = &exporters.otlp {
                         let provider = provider.clone();
@@ -331,6 +355,12 @@ mod tests {
                         let point = &histogram.data_points[0];
                         assert_eq!(point.count, 1);
                         assert_eq!(point.explicit_bounds, openshell_otel::LATENCY_BUCKETS_SECONDS);
+                        for metric in LATENCY_HISTOGRAMS {
+                            let Data::Histogram(histogram) = find(metric) else { panic!("{metric} histogram") };
+                            let point = &histogram.data_points[0];
+                            assert_eq!(point.count, 1);
+                            assert_eq!(point.explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
+                        }
                     }
                     exporters.shutdown().await;
                 }).await;

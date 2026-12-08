@@ -78,10 +78,21 @@ pub struct OtlpRecorder {
 
 impl OtlpRecorder {
     pub fn new(meter: otel::Meter) -> Self {
+        Self::with_histogram_buckets(meter, &[], &[])
+    }
+
+    /// Use explicit boundaries for the supplied histogram names.
+    pub fn with_histogram_buckets(
+        meter: otel::Meter,
+        histograms: &'static [&'static str],
+        boundaries: &'static [f64],
+    ) -> Self {
         let descriptions = Arc::new(Descriptions::default());
         let instruments = Registry::new(Instruments {
             meter,
             descriptions: Arc::clone(&descriptions),
+            histograms,
+            boundaries,
         });
         Self {
             instruments,
@@ -129,6 +140,8 @@ impl Recorder for OtlpRecorder {
 struct Instruments {
     meter: otel::Meter,
     descriptions: Arc<Descriptions>,
+    histograms: &'static [&'static str],
+    boundaries: &'static [f64],
 }
 
 impl Instruments {
@@ -188,7 +201,9 @@ impl Storage<Key> for Instruments {
             .f64_histogram(key.name_shared().into_inner())
             .with_description(description)
             .with_unit(unit);
-        if key.name().ends_with("_seconds") {
+        if self.histograms.contains(&key.name()) {
+            builder = builder.with_boundaries(self.boundaries.to_vec());
+        } else if key.name().ends_with("_seconds") {
             builder = builder.with_boundaries(LATENCY_BUCKETS_SECONDS.to_vec());
         }
         Arc::new(HistogramSeries {

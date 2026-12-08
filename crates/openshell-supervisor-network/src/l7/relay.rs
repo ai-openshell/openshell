@@ -25,6 +25,7 @@ use crate::l7::rest::WebSocketExtensionMode;
 use crate::l7::{
     EndpointObserver, EnforcementMode, L7Decision, L7EndpointConfig, L7Protocol, L7RequestInfo,
 };
+use crate::metrics::{self, Scope};
 // Test fixtures in child modules build the engine their tunnels pin to.
 #[cfg(test)]
 use crate::policy_engine::PolicyEngine;
@@ -1750,6 +1751,7 @@ where
                 .map_err(&capture_error)?;
             return Ok(());
         };
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
             config,
@@ -2760,6 +2762,7 @@ where
             }
         };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let capture_error = |error| correlation.capture_error(error);
         if !request_authority_matches_endpoint(&req, ctx) {
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
@@ -3343,6 +3346,7 @@ where
         let req = parsed.request;
         let jsonrpc_info = parsed.info;
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let capture_error = |error| correlation.capture_error(error);
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
@@ -3726,6 +3730,7 @@ where
                 }
             };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let capture_error = |error| correlation.capture_error(error);
 
         if !request_authority_matches_endpoint(&req, ctx) {
@@ -4165,6 +4170,27 @@ pub fn evaluate_l7_request(
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
 ) -> Result<L7Decision> {
+    evaluate_l7_in_scope(Scope::Request, engine, ctx, request)
+}
+
+pub(crate) fn evaluate_l7_in_scope(
+    scope: Scope,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<L7Decision> {
+    metrics::evaluate(
+        scope,
+        || evaluate_l7_request_inner(engine, ctx, request),
+        |decision| decision.allowed,
+    )
+}
+
+fn evaluate_l7_request_inner(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<L7Decision> {
     if let Some(jsonrpc) = &request.jsonrpc
         && jsonrpc.is_batch
         && !jsonrpc.calls.is_empty()
@@ -4235,6 +4261,19 @@ fn evaluate_jsonrpc_calls(
 }
 
 fn evaluate_jsonrpc_l7_request_for_log(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+    jsonrpc: &crate::l7::jsonrpc::JsonRpcRequestInfo,
+) -> Result<JsonRpcEvaluation> {
+    metrics::evaluate(
+        Scope::Request,
+        || evaluate_jsonrpc_l7_request_for_log_inner(engine, ctx, request, jsonrpc),
+        |evaluation| evaluation.decision.allowed,
+    )
+}
+
+fn evaluate_jsonrpc_l7_request_for_log_inner(
     engine: &TunnelPolicyEngine,
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
