@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use openshell_core::proto::compute::v1::SupervisorAppEndpoint;
 use openshell_supervisor_control::{AppListenerEndpoint, proto::HostHello};
 use tonic::Status;
 
@@ -9,6 +8,14 @@ use super::{
     owner_object_id,
 };
 use crate::{ServerState, persistence::Store};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationAttachment {
+    pub host: String,
+    pub port: u32,
+    pub pool_route: String,
+    pub ownership_epoch: u64,
+}
 
 pub async fn register(
     state: &ServerState,
@@ -46,7 +53,7 @@ pub async fn register(
         std::time::Duration::from_secs(5),
         state
             .compute
-            .supervisor_host_app_endpoint(&member.member_id, &member.runtime_address),
+            .supervisor_app_endpoint(&member.member_id, &member.runtime_address),
     )
     .await
     .map_err(|_| Status::deadline_exceeded("supervisor listener registration timed out"))??
@@ -64,11 +71,7 @@ pub async fn register(
     }))
 }
 
-pub async fn endpoint(
-    store: &Store,
-    route: &str,
-    runtime_identity: &str,
-) -> Result<Option<SupervisorAppEndpoint>, Status> {
+pub async fn endpoint(store: &Store, route: &str) -> Result<Option<ApplicationAttachment>, Status> {
     let Some(owner) = store
         .get(OWNER_OBJECT_TYPE, &owner_object_id(route))
         .await
@@ -90,10 +93,9 @@ pub async fn endpoint(
     if member.process_id != owner.process_id {
         return Ok(None);
     }
-    Ok(member.app_endpoint.map(|endpoint| SupervisorAppEndpoint {
+    Ok(member.app_endpoint.map(|endpoint| ApplicationAttachment {
         host: endpoint.host,
         port: endpoint.port,
-        runtime_identity: runtime_identity.to_string(),
         pool_route: route.to_string(),
         ownership_epoch: owner.auth_epoch,
     }))

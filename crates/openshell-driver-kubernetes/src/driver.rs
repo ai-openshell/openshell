@@ -1134,7 +1134,7 @@ pub struct KubernetesComputeDriver {
     watch_client: Client,
     sandbox_api_version: Arc<OnceCell<&'static str>>,
     lifecycle_gates: Arc<LifecycleGates>,
-    app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex,
+
     config: KubernetesComputeConfig,
     /// Gateway-normalized destination trust available only to this in-process
     /// driver. The external driver protocol deliberately has no transport for
@@ -1184,7 +1184,7 @@ impl KubernetesComputeDriver {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -1358,7 +1358,7 @@ impl KubernetesComputeDriver {
             watch_client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle,
             operator_allowlist,
@@ -1368,30 +1368,6 @@ impl KubernetesComputeDriver {
 
         if driver.workspace_mode() == WorkspaceMode::Shared {
             driver.backfill_gateway_id_labels().await?;
-        }
-
-        if driver.config.sandbox_runtime.app_listener.common.enabled {
-            let api = driver
-                .supported_sandbox_api_for_lookup(driver.watch_client.clone())
-                .await
-                .map_err(KubernetesDriverError::Message)?;
-            let metadata_api = if driver.config.is_multi_namespace() {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::all_with(
-                    driver.watch_client.clone(),
-                    &api.resource,
-                )
-            } else {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::namespaced_with(
-                    driver.watch_client.clone(),
-                    &driver.config.namespace,
-                    &api.resource,
-                )
-            };
-            driver.app_endpoint_index.start(
-                metadata_api,
-                driver.openshell_sandbox_selector(),
-                shutdown_rx.clone(),
-            );
         }
 
         driver.spawn_warm_pool_reconciler(shutdown_rx);
@@ -2356,12 +2332,12 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    pub async fn supervisor_host_app_endpoint(
+    pub async fn supervisor_app_endpoint(
         &self,
         member_id: &str,
         runtime_address: &str,
     ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorHostAppEndpoint>,
+        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
         KubernetesDriverError,
     > {
         if !self.config.sandbox_runtime.app_listener.common.enabled {
@@ -2445,139 +2421,9 @@ impl KubernetesComputeDriver {
             return Ok(None);
         };
         Ok(Some(
-            openshell_core::proto::compute::v1::SupervisorHostAppEndpoint {
-                host,
-                port: app_port,
-            },
-        ))
-    }
-
-    async fn app_endpoint_sandbox(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<Option<DynamicObject>, KubernetesDriverError> {
-        let Some(locator) = self.app_endpoint_index.lookup(sandbox_id) else {
-            return Ok(None);
-        };
-        let api = self
-            .supported_agent_sandbox_api(self.client.clone(), &locator.namespace)
-            .await
-            .map_err(KubernetesDriverError::Message)?;
-        let Some(object) = api
-            .api
-            .get_opt(&locator.name)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?
-        else {
-            return Ok(None);
-        };
-        // The watch provides a locator only. A fresh GET and the original UID
-        // pin are required on every resolution; never cache serving authority.
-        if !locator.matches(&object.metadata, sandbox_id, &self.config.gateway_id)
-            || self.app_endpoint_index.lookup(sandbox_id).as_ref() != Some(&locator)
-        {
-            return Ok(None);
-        }
-        Ok(Some(object))
-    }
-
-    /// Resolve only a unique, live driver-owned supervisor. Multi-member pool
-    /// resolution must use the HA assignment/member API rather than guess.
-    pub async fn supervisor_app_endpoint(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
-        KubernetesDriverError,
-    > {
-        if !self.config.sandbox_runtime.app_listener.common.enabled {
-            return Ok(None);
-        }
-        let Some(object) = self.app_endpoint_sandbox(sandbox_id).await? else {
-            return Ok(None);
-        };
-        let namespace = object.metadata.namespace.as_deref().ok_or_else(|| {
-            KubernetesDriverError::Precondition("sandbox namespace missing".into())
-        })?;
-        let uid = object
-            .metadata
-            .uid
-            .as_deref()
-            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox UID missing".into()))?;
-        let placement = supervisor_placement(&object)?;
-        if !matches!(placement, SupervisorPlacement::Dedicated) {
-            return Ok(None);
-        }
-        let selector =
-            format!("openshell.ai/sandbox-id={sandbox_id},openshell.ai/component=supervisor");
-        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace)
-            .list(&ListParams::default().labels(&selector))
-            .await
-            .map_err(KubernetesDriverError::from_kube)?
-            .items;
-        // Includes terminating members in the ambiguity check; never guess a
-        // replacement's ownership during a rollout.
-        let [pod]: [Pod; 1] = match pods.try_into() {
-            Ok(pods) => pods,
-            Err(_) => return Ok(None),
-        };
-        if pod.metadata.deletion_timestamp.is_some() {
-            return Ok(None);
-        }
-        let app_port = i32::from(self.config.sandbox_runtime.app_listener.common.port);
-        if !pod
-            .spec
-            .as_ref()
-            .and_then(|spec| {
-                spec.containers
-                    .iter()
-                    .find(|container| container.name == "supervisor")
-            })
-            .is_some_and(|container| {
-                container.ports.as_ref().is_some_and(|ports| {
-                    ports.iter().any(|port| {
-                        port.name.as_deref() == Some("app") && port.container_port == app_port
-                    })
-                }) && container.env.as_ref().is_some_and(|env| {
-                    env.iter().any(|entry| {
-                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
-                            && entry.value.as_deref() == Some("true")
-                    })
-                })
-            })
-        {
-            return Ok(None);
-        }
-        let Some(pod_uid) = pod.metadata.uid.as_deref() else {
-            return Ok(None);
-        };
-        if !pod
-            .metadata
-            .owner_references
-            .as_ref()
-            .is_some_and(|owners| owners.iter().any(|o| o.uid == uid && o.kind == "Sandbox"))
-        {
-            return Ok(None);
-        }
-        let Some(status) = pod.status else {
-            return Ok(None);
-        };
-        if status.phase.as_deref() != Some("Running") {
-            return Ok(None);
-        }
-        let Some(host) = status
-            .pod_ip
-            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
             openshell_core::proto::compute::v1::SupervisorAppEndpoint {
                 host,
-                port: u32::from(self.config.sandbox_runtime.app_listener.common.port),
-                runtime_identity: kubernetes_runtime_identity(namespace, uid, pod_uid),
-                pool_route: String::new(),
-                ownership_epoch: 0,
+                port: app_port,
             },
         ))
     }
@@ -9903,7 +9749,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -11171,7 +11017,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -11266,7 +11112,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -14045,7 +13891,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -14353,7 +14199,7 @@ mod tests {
                 watch_client: client,
                 sandbox_api_version: Arc::new(OnceCell::new()),
                 lifecycle_gates: Arc::default(),
-                app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
                 config: managed_config(&[]),
                 network_trust_bundle: None,
                 operator_allowlist: None,

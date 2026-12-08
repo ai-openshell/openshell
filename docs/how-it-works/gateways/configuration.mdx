@@ -2563,8 +2563,11 @@ On Kubernetes, provide a TLS Secret with `tls.crt` and `tls.key` matching
 `*.services.example.com` in each supervisor namespace, and allow your ingress
 clients to reach the app port through NetworkPolicy. The driver mounts the Secret
 only in supervisor containers. Restart supervisors after changing certificates.
-Dedicated and shared supervisors expose the app listener directly on their Pod
-IPs. Route application traffic to the supervisor owning the sandbox, using the
+Service discovery uses shared supervisors (`supervisor_topology = "gateway"`).
+Each supervisor registers its app listener once per host process; later service
+installation reports use the gateway's assignment and attachment records without
+looking up each Kubernetes Sandbox resource. The listener is exposed directly
+on the supervisor's Pod IP. Route application traffic to the owning supervisor using the
 configured app port. The driver creates no Kubernetes Service for application
 traffic; ingress integrations manage any routing resources they need.
 Existing supervisor processes retain their startup listener configuration until

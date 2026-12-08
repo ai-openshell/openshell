@@ -620,23 +620,12 @@ impl ComputeDriver for FakeComputeDriver {
 
 #[tonic::async_trait]
 impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for FakeComputeDriver {
-    async fn resolve_supervisor_host_app_endpoint(
-        &self,
-        _request: Request<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointRequest>,
-    ) -> Result<Response<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointResponse>, Status> {
-        Err(Status::unimplemented("host endpoint resolution unsupported"))
-    }
-
     async fn resolve_supervisor_app_endpoint(
         &self,
         request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
+    ) -> Result<Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
         self.record_traceparent(request.metadata());
-        Err(Status::unimplemented(
-            "supervisor application endpoint resolution is not supported",
-        ))
+        Err(Status::unimplemented("host endpoint resolution unsupported"))
     }
+
 }

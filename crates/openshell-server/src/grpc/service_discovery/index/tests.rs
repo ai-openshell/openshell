@@ -33,7 +33,7 @@ async fn workspace_indexes_retain_only_referenced_authority() {
             .len(),
         1
     );
-    assert_eq!(populated.authority.records.len(), 1);
+    assert_eq!(populated.authority.records.len(), 4);
     assert!(
         populated
             .authority
@@ -390,6 +390,10 @@ async fn second_sandbox(state: &Arc<ServerState>) {
     let meta = sandbox.metadata.as_mut().unwrap();
     meta.id = "second".into();
     meta.name = "other".into();
+    meta.annotations
+        .remove(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION);
+    let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+    identity.write(&mut meta.annotations);
     state.store.put_message(&sandbox).await.unwrap();
     let mut endpoint = state
         .store
@@ -405,22 +409,25 @@ async fn second_sandbox(state: &Arc<ServerState>) {
     endpoint.sandbox = "other".into();
     state.store.put_message(&endpoint).await.unwrap();
     let owner = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-        .publish(
+        .publish_term(
             "second",
             "second-session",
             "second-instance",
             1,
+            Some(identity.auth_epoch),
             "replica",
             "local://replica",
         )
         .await
         .unwrap();
+    let pool_route =
+        crate::grpc::service_advertisement::test_support::shared_assignment(state, &sandbox).await;
     let config = crate::grpc::policy::build_sandbox_config_snapshot(state, &sandbox)
         .await
         .unwrap();
     let report = SupervisorServiceAdvertisement {
         service_domain: state.config.supervisor_app_listener.domain(),
-        pool_route: String::new(),
+        pool_route,
         configuration_instance_id: config.configuration_instance_id,
         config_revision: config.config_revision,
         routes: config.service_routes,
@@ -540,7 +547,7 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
 }
 
 #[tokio::test]
-async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
+async fn driver_endpoint_changes_do_not_replace_a_registered_process_address() {
     let (mut state, owner, mut report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
     let first = snapshot(&state, "default").await.unwrap();
@@ -548,8 +555,6 @@ async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
         openshell_core::proto::compute::v1::SupervisorAppEndpoint {
             host: "10.0.0.99".into(),
             port: 9443,
-            runtime_identity: "runtime-a".into(),
-            ..Default::default()
         },
     ));
     let inner = Arc::get_mut(&mut state).unwrap();
@@ -561,8 +566,8 @@ async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
     accept(&state, &owner, &report).await.unwrap();
     let next = snapshot(&state, "default").await.unwrap();
     assert_eq!(next.routes.len(), 1);
-    assert_eq!(next.routes[0].endpoint.as_ref().unwrap().host, "10.0.0.99");
-    assert_ne!(
+    assert_eq!(next.routes[0].endpoint.as_ref().unwrap().host, "10.0.0.7");
+    assert_eq!(
         next.routes[0].installation_version,
         first.routes[0].installation_version
     );

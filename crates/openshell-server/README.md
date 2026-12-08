@@ -415,12 +415,12 @@ Supervisors send complete installed-route snapshots on their authenticated sandb
 session when the attachment/configuration changes and after reconnecting. They
 retry an unacknowledged report; acknowledged installations need no periodic
 renewal. The gateway checks declarations, configuration-instance and runtime
-identity, current session ownership, and the trusted driver-resolved app endpoint
+identity, current session ownership, and the registered app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
 The private `ComputeDriverAppEndpoints` extension resolves application endpoints
 separately from ordinary `GetSandbox` observation. A shared host registers its
-listener through `ResolveSupervisorHostAppEndpoint` before its assignment stream
+listener through `ResolveSupervisorAppEndpoint` before its assignment stream
 is accepted. The gateway persists the driver-validated address with the member's
 process identity and reuses it on reconnects from that process. A replacement
 process must register again. Registration failure prevents a new host session;
@@ -433,34 +433,42 @@ assignment, its ownership term, the host's acknowledged attachment, and the
 registered listener without resolving the Kubernetes Sandbox resource. Runtime
 and ingress addresses are separate facts. Kubernetes currently validates the
 listener against the supervisor Pod and Service during host registration.
-Dedicated supervisors continue to use `ResolveSupervisorAppEndpoint` per
-installation. Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint
-prevents a new installation. In-process factories register the extension with
+The endpoint RPC accepts a member ID and runtime address, and returns the
+trusted listener's host and port with those coordinates echoed. Assignment and
+sandbox authority are established by the gateway. Unsupported drivers return
+`UNIMPLEMENTED`; an absent endpoint prevents registration.
+In-process factories register the extension with
 `ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
 it on their existing endpoint. Supervisors cannot supply backend addresses.
 
 ```mermaid
-sequenceDiagram
-    participant H as Shared supervisor
-    participant G as Gateway
-    participant D as Compute driver
-    participant K as Kubernetes API
-    participant S as Gateway store
-    participant C as Discovery consumer
-    H->>G: Authenticated host hello (member, process)
-    G->>S: Read registration for this process
-    opt Process has no matching registration
-        G->>D: ResolveSupervisorHostAppEndpoint
-        D->>K: Validate supervisor Pod and Service
-        D-->>G: Trusted listener address
+flowchart TB
+    subgraph Control[Control plane]
+        Host[Shared supervisor host]
+        Gateway[Gateway]
+        Driver[Kubernetes compute driver]
+        Kube[Kubernetes API: supervisor Pod and Service]
+        Store[(Gateway DB: registrations, assignments and installations)]
+        Consumer[Discovery consumer]
+        Host -->|Authenticated host attach and installation reports| Gateway
+        Gateway -->|Desired assignments and service configuration| Host
+        Gateway -->|ResolveSupervisorAppEndpoint: member ID and runtime address, at registration| Driver
+        Driver -->|Validate listener infrastructure| Kube
+        Driver -->|Trusted listener host and port| Gateway
+        Gateway <-->|Bind host process and validate attachment evidence| Store
+        Gateway -->|ServiceDiscovery snapshots and watch| Consumer
     end
-    G->>S: Persist member and listener binding
-    G-->>H: Desired sandbox assignments
-    H->>G: Observed attachment and installed routes (assignment handle)
-    G->>S: Check assignment, generation, owner and listener; store installation
-    C->>G: WatchServiceRoutes
-    G->>S: Join declarations and accepted installations
-    G-->>C: Application hostname and supervisor listener
+    subgraph Data[Data plane]
+        Client[Application client]
+        Proxy[Ingress proxy]
+        Listener[Supervisor app listener]
+        Service[Sandbox service]
+        Client -->|Application HTTPS| Proxy
+        Proxy -->|TLS with service hostname as SNI| Listener
+        Listener -->|Sandbox Protocol loopback connector| Service
+    end
+    Consumer -.->|Configure hostname to registered listener mapping| Proxy
+    Host -.->|Same supervisor process| Listener
 ```
 
 Discovery can rebuild its materialized view from persisted installation and

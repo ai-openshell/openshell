@@ -1961,7 +1961,8 @@ withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
 Shared hosts register their app endpoint against the supervisor Pod and Service
-when a new process attaches. Reconnects of that process reuse its persisted
+through `ResolveSupervisorAppEndpoint(member_id, runtime_address)` when a new
+process attaches. Reconnects of that process reuse its persisted
 registration. Installation reports then validate against gateway assignment and
 attachment records without looking up individual Kubernetes Sandbox resources.
 For a host that cannot attach, check the Pod's app port, listener environment,

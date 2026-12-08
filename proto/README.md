@@ -94,22 +94,21 @@ identifies the service being exposed.
 
 `compute_driver.proto` is the internal gateway/driver contract. Ordinary
 `GetSandbox` observation does not resolve application routing endpoints.
-The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` service
-returns the current trusted supervisor listener
-and its runtime/ownership binding for advertisement validation. Drivers without
-support return `UNIMPLEMENTED`; a successful response with no endpoint means no
-safe endpoint is currently available. Neither result authorizes publication.
-The gateway owns installation validation and the public discovery API.
-The baseline `ComputeDriver` service and generated server trait stay unchanged.
+The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` RPC accepts
+a shared supervisor member ID and runtime address, and returns those coordinates
+with a trusted application listener's host and port. The runtime address locates
+the host for driver validation; it is not the ingress listener. Drivers without
+support return `UNIMPLEMENTED`; an absent endpoint prevents registration.
 
-Shared hosts use `ResolveSupervisorHostAppEndpoint` when their authenticated host
-process first attaches. Its response binds a member and runtime address to a
-separate ingress listener; it does not establish ownership of any sandbox.
-The gateway persists that registration with the process's pool membership and
-validates subsequent installation reports against durable assignments and
-attachment observations. Reconnects reuse the registration; process replacement
-requires fresh driver validation. Dedicated supervisors retain the sandbox-level
-resolver.
+The gateway calls this RPC during authenticated host attachment, persists the
+listener binding with the host process, and reuses it across reconnects while
+the member retains assignments. Installation reports name a pool assignment;
+the gateway validates sandbox generation, ownership, declarations, and observed
+attachment against its durable records. Neither sandbox identity nor ownership
+evidence comes from the endpoint RPC. Replacement processes register again.
+This experimental internal contract is version-locked with the gateway and
+driver. The baseline `ComputeDriver` service and the public discovery API retain
+their existing shape.
 
 ## Supervisor host protocol
 
