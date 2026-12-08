@@ -91,7 +91,7 @@ const OTLP_ONLY_BUCKETED_HISTOGRAMS: &[&str] = &[
     "openshell_supervisor_config_queue_wait_seconds",
 ];
 
-pub(crate) const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
+pub const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
     (&BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
     (OTLP_ONLY_BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
 ];
@@ -296,7 +296,9 @@ pub fn install_global_recorder(
             configure_exporter(PrometheusBuilder::new()).map(PrometheusBuilder::build_recorder)
         })
         .transpose()?;
-    let handle = prometheus.as_ref().map(|recorder| recorder.handle());
+    let handle = prometheus
+        .as_ref()
+        .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
     match (prometheus, otlp) {
         (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
             FanoutBuilder::default()

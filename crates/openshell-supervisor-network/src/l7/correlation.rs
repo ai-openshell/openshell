@@ -78,7 +78,7 @@ fn in_request_scope<T>(scope: &Arc<RequestScope>, operation: impl FnOnce() -> T)
     }
 }
 
-pub(crate) fn record_policy_reload() {
+pub fn record_policy_reload() {
     if let Some(scope) = current_request().filter(|scope| scope.inspected) {
         scope.finish_inspection(Outcome::Cancelled);
         scope.record_failure(HttpOutcome::PlatformError, "policy_reloaded");

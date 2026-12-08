@@ -200,7 +200,9 @@ impl Exporters {
         let otlp_recorder = otlp
             .as_ref()
             .map(|provider| OtlpRecorder::new(provider.meter(SERVICE_NAME), HISTOGRAM_BUCKETS));
-        let handle = prometheus.as_ref().map(|recorder| recorder.handle());
+        let handle = prometheus
+            .as_ref()
+            .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
         match (prometheus, otlp_recorder) {
             (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
                 FanoutBuilder::default()
@@ -211,7 +213,7 @@ impl Exporters {
             .map_err(|_| metrics::SetRecorderError(()))
             .into_diagnostic()?,
             (Some(prometheus), None) => {
-                metrics::set_global_recorder(prometheus).into_diagnostic()?
+                metrics::set_global_recorder(prometheus).into_diagnostic()?;
             }
             (None, Some(otlp)) => metrics::set_global_recorder(otlp).into_diagnostic()?,
             (None, None) => {}
