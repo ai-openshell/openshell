@@ -3532,7 +3532,7 @@ message GatewayMessage {
     RelayClose relay_close = 5;
     SessionRedirect session_redirect = 6;
     ConfigUpdate config_update = 7;
-    ServiceRouteLease service_route_lease = 8;
+    ServiceRouteLease service_route_lease = 8 [deprecated = true];
     ServiceAdvertisementAck service_advertisement_ack = 9;
   }
 }
@@ -4550,6 +4550,8 @@ message EndpointFailure {
 // snapshots without making serving authority depend on periodic renewal.
 // Expiry is measured from gateway issuance, never report receipt.
 message ServiceRouteLease {
+  option deprecated = true;
+
   uint64 sequence = 1;
   google.protobuf.Duration duration = 2;
   // Absolute deadline prevents a queued challenge extending serving authority

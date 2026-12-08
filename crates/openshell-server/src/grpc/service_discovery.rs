@@ -6,8 +6,6 @@
 #[cfg(test)]
 mod freshness_tests;
 mod index;
-#[cfg(test)]
-mod index_tests;
 
 use std::sync::Arc;
 use std::time::Duration;

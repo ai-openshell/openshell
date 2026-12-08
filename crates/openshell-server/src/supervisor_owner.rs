@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
 
 pub const OWNER_TTL: Duration = Duration::from_secs(45);
 

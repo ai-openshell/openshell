@@ -48,6 +48,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// gateway replica before dialing another address.
 const GATEWAY_HOME_WAIT: Duration = Duration::from_secs(5);
 const CONFIG_APPLY_TIMEOUT: Duration = Duration::from_mins(1);
+const INSTALLATION_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const INSTALLATION_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// A stream-delivered configuration update awaiting application by the
 /// supervisor runtime, including a session's bootstrap. The response travels
@@ -467,6 +469,8 @@ struct InstallationReports {
     last_snapshot: Option<openshell_core::proto::SupervisorServiceAdvertisement>,
     pending: Option<openshell_core::proto::SupervisorServiceAdvertisement>,
     sequence: u64,
+    retry_at: tokio::time::Instant,
+    retry_delay: Duration,
 }
 
 impl InstallationReports {
@@ -476,6 +480,8 @@ impl InstallationReports {
             last_snapshot: None,
             pending: None,
             sequence: 0,
+            retry_at: tokio::time::Instant::now(),
+            retry_delay: INSTALLATION_RETRY_INITIAL,
         }
     }
 
@@ -490,8 +496,17 @@ impl InstallationReports {
             report.lease_sequence = self.sequence;
             self.pending = Some(report);
             self.last_snapshot = Some(snapshot);
+            self.retry_at = tokio::time::Instant::now();
+            self.retry_delay = INSTALLATION_RETRY_INITIAL;
         }
         Ok(())
+    }
+
+    fn next_report(&mut self) -> Option<openshell_core::proto::SupervisorServiceAdvertisement> {
+        let report = self.pending.clone()?;
+        self.retry_at = tokio::time::Instant::now() + self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(INSTALLATION_RETRY_MAX);
+        Some(report)
     }
 
     fn acknowledge(&mut self, sequence: u64) {
@@ -848,10 +863,10 @@ async fn run_single_session(
     if let Some(reports) = installations.as_mut() {
         reports.refresh()?;
     }
-    let mut installation_retry = tokio::time::interval(Duration::from_secs(2));
-    installation_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
+        let retry_at = installations
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |r| r.retry_at);
         tokio::select! {
             peer_endpoint = home_moved(home.as_mut(), target.url()) => {
                 return Ok(SessionOutcome::HomeMoved { peer_endpoint });
@@ -907,13 +922,9 @@ async fn run_single_session(
                 if let Some(reports) = installations.as_mut() {
                     reports.refresh()?;
                 }
-                if let Some(report) = installations.as_ref().and_then(|r| r.pending.clone()) {
-                    tx.send(SupervisorMessage { payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)) })
-                        .await.map_err(|_| "outbound channel closed")?;
-                }
             }
-            _ = installation_retry.tick(), if installations.as_ref().is_some_and(|r| r.pending.is_some()) => {
-                if let Some(report) = installations.as_ref().and_then(|r| r.pending.clone()) {
+            () = tokio::time::sleep_until(retry_at), if installations.as_ref().is_some_and(|r| r.pending.is_some()) => {
+                if let Some(report) = installations.as_mut().and_then(InstallationReports::next_report) {
                     tx.send(SupervisorMessage { payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)) })
                         .await.map_err(|_| "outbound channel closed")?;
                 }
@@ -2152,6 +2163,44 @@ mod ocsf_event_tests {
 #[cfg(test)]
 mod installation_report_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_reports_back_off_and_new_installations_send_immediately() {
+        let snapshot = Arc::new(std::sync::Mutex::new(
+            openshell_core::proto::SupervisorServiceAdvertisement::default(),
+        ));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+        );
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            assert_eq!(reports.next_report().unwrap().lease_sequence, 1);
+            assert_eq!(
+                reports.retry_at - tokio::time::Instant::now(),
+                Duration::from_secs(seconds)
+            );
+            tokio::time::sleep_until(reports.retry_at).await;
+        }
+        let backed_off_until = reports.retry_at;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, backed_off_until);
+        snapshot.lock().unwrap().config_revision = 2;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        reports.acknowledge(1);
+        assert_eq!(reports.next_report().unwrap().lease_sequence, 2);
+        assert_eq!(
+            reports.retry_at - tokio::time::Instant::now(),
+            INSTALLATION_RETRY_INITIAL
+        );
+        reports.acknowledge(2);
+        assert!(reports.next_report().is_none());
+    }
 
     #[test]
     fn acknowledgement_stops_retries_and_cannot_acknowledge_a_newer_snapshot() {

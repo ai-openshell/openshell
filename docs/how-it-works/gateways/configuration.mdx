@@ -2527,6 +2527,7 @@ and concurrent backend relays for each sandbox and defaults to 64. Both must be
 positive, and the per-sandbox budget cannot exceed the listener budget. Size
 these budgets with CPU, memory, and socket capacity when increasing shared
 supervisor load. The Helm chart and Kubernetes driver pass them to supervisors.
+An explicit zero is rejected at startup; Helm does not replace it with a default.
 
 `base_url = "https://<domain>"` replaces `domain`. Remove the old key when
 updating an existing app-listener configuration.

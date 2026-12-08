@@ -109,9 +109,9 @@ spec:
             - name: OPENSHELL_APP_LISTENER_ENABLED
               value: "true"
             - name: OPENSHELL_APP_MAX_CONNECTIONS
-              value: {{ get $app "max_connections" | default 1024 | quote }}
+              value: {{ if hasKey $app "max_connections" }}{{ get $app "max_connections" | quote }}{{ else }}"1024"{{ end }}
             - name: OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX
-              value: {{ get $app "max_connections_per_sandbox" | default 64 | quote }}
+              value: {{ if hasKey $app "max_connections_per_sandbox" }}{{ get $app "max_connections_per_sandbox" | quote }}{{ else }}"64"{{ end }}
             - name: OPENSHELL_APP_LISTEN_ADDRESS
               value: {{ printf "%s:%v" $listenHost $appPort | quote }}
             - name: OPENSHELL_APP_BASE_URL

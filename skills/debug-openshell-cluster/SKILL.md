@@ -1933,7 +1933,9 @@ Inspect supervisor OCSF events beginning `App listener service routes rejected`
 for the reason and configuration revision. Installation snapshots are sent on
 change and reconnect and retried until acknowledged. `service installation
 acceptance timed out; supervisor will retry` does not expire an earlier accepted
-attachment. Endpoint resolution still comes from the trusted compute driver;
+attachment. Unacknowledged reports retry with exponential backoff from two to
+30 seconds; a changed installation is sent immediately and resets the backoff.
+Endpoint resolution still comes from the trusted compute driver;
 new acceptance checks live member authority, current session and declarations.
 No application backend address is accepted from the supervisor.
 
@@ -2086,4 +2088,5 @@ Size supervisor app-listener connection budgets using
 `max_connections_per_sandbox` (default 64). The Kubernetes driver and Helm chart
 pass both budgets to supervisors. Keep the per-sandbox budget positive and at
 most the listener-wide budget, and provide CPU, memory, and socket capacity for
-higher budgets.
+higher budgets. An explicit zero is passed through and rejected at startup,
+rather than silently replaced by a Helm default.

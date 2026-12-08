@@ -16,7 +16,7 @@ use tonic::Status;
 
 use crate::ServerState;
 use crate::compute::{COMPUTE_RUNTIME_IDENTITY_ANNOTATION, MutationScope};
-use crate::persistence::{ObjectCursor, ObjectRecord, WriteCondition, current_time_ms};
+use crate::persistence::{ObjectCursor, ObjectRecord, ObjectType, WriteCondition, current_time_ms};
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
 
 pub const OBJECT_TYPE: &str = "supervisor_service_installation";
@@ -349,7 +349,7 @@ pub(super) async fn current_sandbox_from(
     // replacement process is, even before its first installation arrives.
     if let Some(owner) = reader
         .record(
-            "supervisor_session_owner",
+            crate::supervisor_owner::OWNER_OBJECT_TYPE,
             &format!("supervisor-owner:{}", record.sandbox_id),
         )
         .await
@@ -362,7 +362,7 @@ pub(super) async fn current_sandbox_from(
         }
     }
     let Some(sandbox) = reader
-        .record("sandbox", &record.sandbox_id)
+        .record(Sandbox::object_type(), &record.sandbox_id)
         .await
         .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
     else {

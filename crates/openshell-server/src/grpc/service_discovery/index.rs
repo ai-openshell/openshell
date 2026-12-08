@@ -9,16 +9,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use openshell_core::proto::{SandboxStatus, ServiceEndpoint};
 
 use super::*;
+use crate::persistence::ObjectType;
 use crate::persistence::object_view::{ObjectReader, ObjectView};
 
 #[cfg(test)]
 mod tests;
-
-const WORKSPACE_TYPES: &[&str] = &[
-    "supervisor_service_installation",
-    "sandbox",
-    "service_endpoint",
-];
 
 const RECOVERY_REFRESH: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -246,13 +241,17 @@ impl Index {
             .synchronize(
                 &state.store,
                 workspace,
-                WORKSPACE_TYPES,
+                &[
+                    OBJECT_TYPE,
+                    Sandbox::object_type(),
+                    ServiceEndpoint::object_type(),
+                ],
                 state.discovery.max_workspace_cache_bytes,
             )
             .await
             .map_err(storage_status)?;
         for changed in changes {
-            if changed.object_type == "sandbox"
+            if changed.object_type == Sandbox::object_type()
                 && let Some(record) = self.view.records.get_mut(&changed.id)
             {
                 let sandbox = crate::persistence::decode_record::<Sandbox>(record.clone())
@@ -278,11 +277,16 @@ impl Index {
                     .view
                     .records
                     .get(&installation.sandbox_id)
-                    .is_some_and(|r| r.object_type == "sandbox" && r.workspace == workspace)
+                    .is_some_and(|r| {
+                        r.object_type == Sandbox::object_type() && r.workspace == workspace
+                    })
             {
                 continue;
             }
-            authority_names.insert(("supervisor_session_owner", installation.sandbox_id.clone()));
+            authority_names.insert((
+                crate::supervisor_owner::OWNER_OBJECT_TYPE,
+                installation.sandbox_id.clone(),
+            ));
             if !installation.pool_route.is_empty() {
                 authority_names.extend(crate::supervisor_pool::app_endpoint_authority_names(
                     &installation.pool_route,
@@ -305,7 +309,7 @@ impl Index {
             .view
             .records
             .values()
-            .filter(|r| r.object_type == "sandbox" && r.workspace == workspace)
+            .filter(|r| r.object_type == Sandbox::object_type() && r.workspace == workspace)
             .map(|r| {
                 crate::persistence::decode_record::<Sandbox>(r.clone())
                     .map(|sandbox| sandbox.object_name().to_string())
@@ -313,11 +317,10 @@ impl Index {
             })
             .collect::<Result<HashSet<_>, _>>()?;
         let mut declarations: HashMap<String, Vec<ServiceEndpoint>> = HashMap::new();
-        for record in self
-            .view
-            .records
-            .values()
-            .filter(|r| r.object_type == "service_endpoint" && r.workspace == workspace)
+        for record in
+            self.view.records.values().filter(|r| {
+                r.object_type == ServiceEndpoint::object_type() && r.workspace == workspace
+            })
         {
             let labels: HashMap<String, String> =
                 serde_json::from_str(record.labels.as_deref().unwrap_or("{}"))

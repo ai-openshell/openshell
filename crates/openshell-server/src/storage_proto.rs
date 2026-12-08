@@ -253,8 +253,9 @@ mod tests {
     // endpoint records omit it and continue to use HTTP/1.1.
     // Installation acknowledgements and peer discovery invalidation extend
     // control protocols without changing durable schemas or discovery fields.
+    // The unused legacy lease message and envelope field are deprecated.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "7dba95c08b536f21596ef753bd8b931b1381cee2a35819346ad0043c0aff848e";
+        "41ef224a19f0fb935a3f21ac681f7552161b82512010a6acec14146029980ae1";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
