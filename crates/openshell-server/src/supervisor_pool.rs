@@ -569,7 +569,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub async fn app_endpoint_current(
     store: &Store,
     sandbox: &Sandbox,
-    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    endpoint: &app_registration::ApplicationAttachment,
 ) -> Result<bool, PersistenceError> {
     app_endpoint_current_from(store, sandbox, endpoint).await
 }
@@ -577,7 +577,7 @@ pub async fn app_endpoint_current(
 pub async fn app_endpoint_current_from(
     store: &impl crate::persistence::object_view::ObjectReader,
     sandbox: &Sandbox,
-    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    endpoint: &app_registration::ApplicationAttachment,
 ) -> Result<bool, PersistenceError> {
     app_endpoint_authority_from(store, sandbox, endpoint, true).await
 }
@@ -587,7 +587,7 @@ pub async fn app_endpoint_current_from(
 pub async fn app_endpoint_attached_from(
     store: &impl crate::persistence::object_view::ObjectReader,
     sandbox: &Sandbox,
-    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    endpoint: &app_registration::ApplicationAttachment,
 ) -> Result<bool, PersistenceError> {
     app_endpoint_authority_from(store, sandbox, endpoint, false).await
 }
@@ -595,7 +595,7 @@ pub async fn app_endpoint_attached_from(
 async fn app_endpoint_authority_from(
     store: &impl crate::persistence::object_view::ObjectReader,
     sandbox: &Sandbox,
-    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    endpoint: &app_registration::ApplicationAttachment,
     require_live_member: bool,
 ) -> Result<bool, PersistenceError> {
     let Some(metadata) = &sandbox.metadata else {
@@ -6161,12 +6161,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut endpoint = openshell_core::proto::compute::v1::SupervisorAppEndpoint {
+        let mut endpoint = app_registration::ApplicationAttachment {
             host: "10.0.0.1".into(),
             port: 9443,
             pool_route: route.clone(),
             ownership_epoch: 1,
-            ..Default::default()
         };
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
