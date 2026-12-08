@@ -109,13 +109,7 @@ fn syscall_name(syscall: i64) -> &'static str {
         libc::SYS_tkill => "tkill",
         libc::SYS_tgkill => "tgkill",
         libc::SYS_rt_tgsigqueueinfo => "rt_tgsigqueueinfo",
-        libc::SYS_prlimit64 => "prlimit64",
-        libc::SYS_sched_setaffinity => "sched_setaffinity",
-        libc::SYS_sched_setattr => "sched_setattr",
-        libc::SYS_sched_setparam => "sched_setparam",
-        libc::SYS_sched_setscheduler => "sched_setscheduler",
-        libc::SYS_setpriority => "setpriority",
-        _ => "unknown",
+        _ => process_sched::mediated_syscall(syscall).map_or("unknown", |mediated| mediated.name),
     }
 }
 

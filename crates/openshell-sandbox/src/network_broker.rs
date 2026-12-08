@@ -772,10 +772,7 @@ fn answer_process_call(
     result: Result<(), ProcessMediationError>,
 ) -> io::Result<()> {
     if let Err(error) = result {
-        let errno = match &error {
-            ProcessMediationError::Denied => libc::EPERM,
-            ProcessMediationError::Failed(error) => error_to_errno(error),
-        };
+        let errno = raw_to_errno(error.raw_os_error());
         let respond = listener.respond_errno(notification.id, errno);
         report_mediation_error(notification, &error);
         return respond;
@@ -1918,7 +1915,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn error_to_errno(error: &io::Error) -> i32 {
-    error.raw_os_error().unwrap_or(libc::EACCES).max(1)
+    raw_to_errno(error.raw_os_error())
+}
+
+fn raw_to_errno(raw: Option<i32>) -> i32 {
+    raw.unwrap_or(libc::EACCES).max(1)
 }
 
 #[cfg(test)]

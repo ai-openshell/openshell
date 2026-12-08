@@ -53,6 +53,8 @@ const PRIO_USER: u32 = 2;
 pub(crate) struct MediatedSyscall {
     /// Native syscall number.
     pub(crate) number: i64,
+    /// Syscall name for audit events.
+    pub(crate) name: &'static str,
     /// Argument that carries the target PID.
     pub(crate) pid_argument: u8,
     /// `(argument, value)` that must also hold before a zero PID names only
@@ -61,9 +63,10 @@ pub(crate) struct MediatedSyscall {
 }
 
 impl MediatedSyscall {
-    const fn new(number: i64, pid_argument: u8) -> Self {
+    const fn new(number: i64, name: &'static str, pid_argument: u8) -> Self {
         Self {
             number,
+            name,
             pid_argument,
             selector: None,
         }
@@ -99,13 +102,14 @@ impl MediatedSyscall {
 /// allows a caller-only call before the broker sees it. A future broker-side
 /// limit on self-directed calls has to drop that path for its entry too.
 pub(crate) const MEDIATED_PROCESS_SCHED_SYSCALLS: &[MediatedSyscall] = &[
-    MediatedSyscall::new(libc::SYS_prlimit64, 0),
-    MediatedSyscall::new(libc::SYS_sched_setaffinity, 0),
-    MediatedSyscall::new(libc::SYS_sched_setattr, 0),
-    MediatedSyscall::new(libc::SYS_sched_setparam, 0),
-    MediatedSyscall::new(libc::SYS_sched_setscheduler, 0),
+    MediatedSyscall::new(libc::SYS_prlimit64, "prlimit64", 0),
+    MediatedSyscall::new(libc::SYS_sched_setaffinity, "sched_setaffinity", 0),
+    MediatedSyscall::new(libc::SYS_sched_setattr, "sched_setattr", 0),
+    MediatedSyscall::new(libc::SYS_sched_setparam, "sched_setparam", 0),
+    MediatedSyscall::new(libc::SYS_sched_setscheduler, "sched_setscheduler", 0),
     MediatedSyscall {
         number: libc::SYS_setpriority,
+        name: "setpriority",
         pid_argument: 1,
         selector: Some((0, PRIO_PROCESS)),
     },
