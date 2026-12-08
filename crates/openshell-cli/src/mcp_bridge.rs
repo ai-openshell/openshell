@@ -6,7 +6,7 @@
 //! Stdout carries MCP messages only, one JSON-RPC message per line; the
 //! client reads every line as one. Everything else goes to stderr.
 
-use openshell_bootstrap::oidc_token::{load_oidc_token, store_oidc_token};
+use openshell_bootstrap::oidc_token::{OidcTokenBundle, load_oidc_token, store_oidc_token};
 use openshell_sdk::{OpenShellClient, Refresh, RefreshError, RefreshedToken};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -15,6 +15,70 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest message the bridge forwards: the gateway's own limit for `/mcp`.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Most bytes of one input line the bridge keeps in memory. A line over the
+/// gateway's limit but within this one is still parsed, to answer it with its
+/// own id. The rest of a longer line is read and dropped.
+const MAX_LINE_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+
+const TOO_LARGE: &str = "message is larger than the 1 MiB the gateway accepts";
+
+/// One line of input.
+enum Line {
+    /// The whole line, without its line ending.
+    Whole(Vec<u8>),
+    /// A line longer than [`MAX_LINE_BYTES`]; its bytes were dropped.
+    Cut,
+}
+
+/// Read the next line of `input` without its line ending, or `None` at the
+/// end of input. Memory stays bounded however long the line is.
+async fn read_line<R>(input: &mut R) -> std::io::Result<Option<Line>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut cut = false;
+    let mut read_any = false;
+    loop {
+        let available = input.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        read_any = true;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk = &available[..newline.unwrap_or(available.len())];
+        // One byte over the limit is kept, for the `\r` of a `\r\n` ending.
+        let room = (MAX_LINE_BYTES + 1).saturating_sub(line.len());
+        cut |= chunk.len() > room;
+        line.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let used = chunk.len() + usize::from(newline.is_some());
+        input.consume(used);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if !read_any {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(if cut || line.len() > MAX_LINE_BYTES {
+        Line::Cut
+    } else {
+        Line::Whole(line)
+    }))
+}
+
+/// The id a reply to `message` carries, or `None` for a notification, which
+/// gets no reply. A message that is not a JSON object, such as a batch, is
+/// not a notification: its error is answered with a null id.
+fn reply_id(message: &Value) -> Option<Value> {
+    match message {
+        Value::Object(request) => request.get("id").cloned(),
+        _ => Some(Value::Null),
+    }
+}
 
 /// What the gateway answered to one forwarded message.
 pub struct Sent {
@@ -36,31 +100,25 @@ where
 {
     let output = Arc::new(tokio::sync::Mutex::new(output));
     let mut input = input;
-    let mut raw = Vec::new();
     let mut calls = tokio::task::JoinSet::new();
-    loop {
-        raw.clear();
-        if input.read_until(b'\n', &mut raw).await? == 0 {
-            break;
-        }
+    while let Some(line) = read_line(&mut input).await? {
         // Forget the calls that have answered, so a bridge that runs for
         // days does not keep one entry per call.
         while calls.try_join_next().is_some() {}
-        if raw.len() > MAX_MESSAGE_BYTES {
+        let too_large = match &line {
+            // Too long to read for its id, so the reply carries none.
+            Line::Cut => Some(Some(rpc_error(&Value::Null, -32600, TOO_LARGE))),
             // Answer with the request's own id, so the client can match the
             // refusal. A notification has none and gets no reply.
-            let reply = serde_json::from_slice::<Value>(&raw).map_or_else(
-                |_| Some(rpc_error(&Value::Null, -32700, "parse error")),
-                |message| {
-                    message.get("id").map(|id| {
-                        rpc_error(
-                            id,
-                            -32600,
-                            "message is larger than the 1 MiB the gateway accepts",
-                        )
-                    })
-                },
-            );
+            Line::Whole(raw) if raw.len() > MAX_MESSAGE_BYTES => {
+                Some(serde_json::from_slice::<Value>(raw).map_or_else(
+                    |_| Some(rpc_error(&Value::Null, -32700, "parse error")),
+                    |message| reply_id(&message).map(|id| rpc_error(&id, -32600, TOO_LARGE)),
+                ))
+            }
+            Line::Whole(_) => None,
+        };
+        if let Some(reply) = too_large {
             if let Some(reply) = reply {
                 let mut output = output.lock().await;
                 let _ = output.write_all(format!("{reply}\n").as_bytes()).await;
@@ -68,12 +126,12 @@ where
             }
             continue;
         }
+        let Line::Whole(raw) = line else {
+            continue;
+        };
         // A line that is not UTF-8 cannot be JSON: answer it as a parse
         // error, as for any other bad line, and keep reading.
-        let line = String::from_utf8(raw.clone()).map_or_else(
-            |_| "\u{fffd}".to_string(),
-            |line| line.trim_end_matches(['\r', '\n']).to_string(),
-        );
+        let line = String::from_utf8(raw).unwrap_or_else(|_| "\u{fffd}".to_string());
         if line.trim().is_empty() {
             continue;
         }
@@ -103,7 +161,7 @@ where
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Some(rpc_error(&Value::Null, -32700, "parse error"));
     };
-    let id = message.get("id").cloned();
+    let id = reply_id(&message);
     let error = |message: String| id.as_ref().map(|id| rpc_error(id, -32000, &message));
     match send(line.as_bytes().to_vec()).await {
         // Re-encode the reply so it is one line whatever the gateway sent.
@@ -202,6 +260,17 @@ pub struct StoredOidcRefresher {
     pub audience: Option<String>,
     pub scopes: Option<String>,
     pub insecure: bool,
+    /// The access token the client last got from here, or started with.
+    pub in_use: std::sync::Mutex<Option<String>>,
+}
+
+/// Whether the stored login is one to adopt as it is: still valid, and not
+/// the token the client already has. That is a login the user made after the
+/// bridge started. It needs no renewal, which could fail for a login that has
+/// no refresh token or whose client secret is not in the bridge's environment.
+fn is_newer_login(stored: &OidcTokenBundle, in_use: Option<&str>) -> bool {
+    !openshell_bootstrap::oidc_token::is_token_expired(stored)
+        && in_use != Some(stored.access_token.as_str())
 }
 
 #[async_trait::async_trait]
@@ -213,17 +282,32 @@ impl Refresh for StoredOidcRefresher {
                 self.gateway_name
             ))
         })?;
-        let refreshed = crate::oidc_auth::oidc_renew_token(
-            &bundle,
-            self.audience.as_deref(),
-            self.scopes.as_deref(),
-            self.insecure,
-        )
-        .await
-        .map_err(|error| RefreshError::Transient(error.to_string()))?;
-        if let Err(error) = store_oidc_token(&self.gateway_name, &refreshed) {
-            tracing::warn!("could not store the refreshed login: {error}");
-        }
+        let in_use = self
+            .in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let refreshed = if is_newer_login(&bundle, in_use.as_deref()) {
+            bundle
+        } else {
+            let refreshed = crate::oidc_auth::oidc_renew_token(
+                &bundle,
+                self.audience.as_deref(),
+                self.scopes.as_deref(),
+                self.insecure,
+            )
+            .await
+            .map_err(|error| RefreshError::Transient(error.to_string()))?;
+            if let Err(error) = store_oidc_token(&self.gateway_name, &refreshed) {
+                tracing::warn!("could not store the refreshed login: {error}");
+            }
+            refreshed
+        };
+        *self
+            .in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(refreshed.access_token.clone());
         let token = RefreshedToken::new(refreshed.access_token);
         Ok(match refreshed.expires_at {
             Some(expires_at) => token.with_expires_at(expires_at),
@@ -317,6 +401,94 @@ mod tests {
         let next: Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(next["id"], 2);
         assert_eq!(next["result"], json!({}));
+    }
+
+    /// A message of exactly the gateway's limit is sent: its line ending does
+    /// not count toward the limit.
+    #[tokio::test]
+    async fn a_message_of_exactly_the_gateway_limit_is_sent() {
+        let frame = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":""}"#;
+        let padding = "x".repeat(MAX_MESSAGE_BYTES - frame.len());
+        let message = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":"{padding}"}}"#);
+        assert_eq!(message.len(), MAX_MESSAGE_BYTES);
+
+        for ending in ["\n", "\r\n"] {
+            let lines = bridge_lines(&format!("{message}{ending}"), gateway).await;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let reply: Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["result"], json!({}));
+        }
+    }
+
+    /// A line longer than the bridge keeps is dropped as it is read, answered
+    /// without an id, and the bridge keeps reading.
+    #[tokio::test]
+    async fn a_line_too_long_to_keep_is_answered_and_the_bridge_keeps_reading() {
+        let huge = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":"{}"}}"#,
+            "x".repeat(MAX_LINE_BYTES)
+        );
+        let input = format!("{huge}\n{}", r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+        let lines = bridge_lines(&input, gateway).await;
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let refused: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert!(refused["id"].is_null());
+        assert_eq!(refused["error"]["code"], -32600);
+        let next: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(next["id"], 2);
+    }
+
+    /// A batch has no id of its own. It still gets a reply when it is too
+    /// large or the gateway cannot be reached, so the client does not wait.
+    #[tokio::test]
+    async fn a_batch_that_cannot_be_sent_is_answered_without_an_id() {
+        let oversized = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"method":"ping","params":"{}"}}]"#,
+            "x".repeat(MAX_MESSAGE_BYTES)
+        );
+        // The test gateway cannot be reached for a message with no method.
+        let unsendable = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#;
+        let lines = bridge_lines(&format!("{oversized}\n{unsendable}"), gateway).await;
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let too_large: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert!(too_large["id"].is_null());
+        assert_eq!(too_large["error"]["code"], -32600);
+        let unreachable: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert!(unreachable["id"].is_null());
+        assert_eq!(unreachable["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn a_login_made_after_the_bridge_started_is_adopted_without_renewal() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stored = |access_token: &str, expires_at| OidcTokenBundle {
+            access_token: access_token.to_string(),
+            refresh_token: None,
+            expires_at,
+            issuer: "https://issuer.example".to_string(),
+            client_id: "openshell".to_string(),
+            client_credentials: false,
+        };
+
+        // A different token that is still valid is the user's newer login.
+        assert!(is_newer_login(
+            &stored("new", Some(now + 3600)),
+            Some("old")
+        ));
+        assert!(is_newer_login(&stored("new", None), Some("old")));
+        assert!(is_newer_login(&stored("new", Some(now + 3600)), None));
+        // The token already in use, or one that has expired, needs renewal.
+        assert!(!is_newer_login(
+            &stored("old", Some(now + 3600)),
+            Some("old")
+        ));
+        assert!(!is_newer_login(&stored("new", Some(now)), Some("old")));
     }
 
     #[test]

@@ -279,10 +279,16 @@ async fn mcp_client(
                     audience: meta.oidc_audience,
                     scopes: meta.oidc_scopes,
                     insecure: tls.gateway_insecure,
+                    in_use: std::sync::Mutex::new(tls.oidc_token.clone()),
                 });
             refresher
         });
-    openshell_cli::tls::sdk_client(&ctx.endpoint, &tls, refresher)
+    // When the stored login is the one in use, its expiry is known, so the
+    // client can refresh it before the gateway refuses it.
+    let expires_at = openshell_bootstrap::oidc_token::load_oidc_token(&ctx.name)
+        .filter(|stored| tls.oidc_token.as_deref() == Some(stored.access_token.as_str()))
+        .and_then(|stored| stored.expires_at);
+    openshell_cli::tls::sdk_client(&ctx.endpoint, &tls, refresher, expires_at)
         .await
         .map_err(|error| format!("cannot reach the gateway: {error}"))
 }
@@ -1617,7 +1623,7 @@ enum SandboxCommands {
         /// Experimental: create the sandbox as a child of this sandbox.
         /// The child uses the parent's policy, and `--provider` picks from
         /// the parent's providers (all of them when omitted).
-        #[arg(long, add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         parent: Option<String>,
 
         /// Sandbox source: a rootfs tar archive (`.tar`, `.tar.gz`, or `.tgz`)
@@ -1863,7 +1869,7 @@ enum SandboxCommands {
         selector: Option<String>,
 
         /// Experimental: list only the child sandboxes of this sandbox.
-        #[arg(long, conflicts_with = "all_workspaces", add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        #[arg(long, conflicts_with = "all_workspaces", value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         parent: Option<String>,
 
         /// Output format.
@@ -7289,6 +7295,19 @@ mod tests {
         ])
         .expect_err("--parent needs a single workspace");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn an_empty_parent_is_refused_when_the_command_is_parsed() {
+        for command in ["list", "create"] {
+            let err = Cli::try_parse_from(["openshell", "sandbox", command, "--parent", ""])
+                .expect_err("an empty --parent names no sandbox");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{command}"
+            );
+        }
     }
 
     #[test]
