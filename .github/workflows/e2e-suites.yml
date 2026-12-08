@@ -135,10 +135,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    # The workflow, not the matrix file, picks the machine. Only amd64 for now:
-    # CI has no arm64 runner with KVM for tmachine, and the caller only builds
-    # amd64 inputs.
+    # The workflow, not the matrix file, picks the machine and the target of
+    # the prebuilt tests. Only amd64 for now: CI has no arm64 runner with KVM
+    # for tmachine, and the caller only builds amd64 inputs.
     runs-on: ubuntu-24.04
+    env:
+      PREBUILT_TARGET: x86_64-unknown-linux-musl
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -210,14 +212,14 @@ jobs:
         if: inputs.prebuilt && matrix.family == 'conformance'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: openshell-conformance-x86_64-unknown-linux-musl
+          name: openshell-conformance-${{ env.PREBUILT_TARGET }}
           path: artifacts/prebuilt-conformance
 
       - name: Download prebuilt test bundle
         if: inputs.prebuilt && matrix.family != 'conformance'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.bundle }}-x86_64-unknown-linux-musl
+          name: ${{ matrix.bundle }}-${{ env.PREBUILT_TARGET }}
           path: artifacts/prebuilt-bundle
 
       - name: Run the suites in this environment
