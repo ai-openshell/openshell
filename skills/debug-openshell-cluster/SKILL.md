@@ -966,8 +966,10 @@ kill "${pf_pid}"
 
 For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=true`
 and allow your scraper to reach the `metrics` Pod port (9090 by default) through
-NetworkPolicy. The chart sets `OPENSHELL_METRICS_PORT` and the listener uses the
-IP address from `--runtime-listen`. For direct OTLP export, set
+NetworkPolicy. Set `supervisor.metrics.port` to change both the listener and
+the advertised Pod port. The listener uses the IP address from
+`--runtime-listen`. The chart reserves `OPENSHELL_METRICS_PORT` and
+`OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`. For direct OTLP export, set
 `OPENSHELL_OTLP_METRICS_ENDPOINT` with `supervisor.extraEnv`. The OTLP
 `service.instance.id` defaults to the Pod UID. Provide collector TLS files in
 the supervisor container and reference them through

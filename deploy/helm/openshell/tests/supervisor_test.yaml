@@ -143,6 +143,34 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor.metrics.port must be an integer between 1024 and 65535
+  - it: rejects an extra environment override of the metrics port
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+      supervisor:
+        metrics:
+          enabled: true
+        extraEnv:
+          - name: OPENSHELL_METRICS_PORT
+            value: "9191"
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.extraEnv reserves OPENSHELL_METRICS_PORT. Configure scraping with supervisor.metrics.enabled and supervisor.metrics.port.
+  - it: rejects an extra environment bind address that would enable scraping
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+      supervisor:
+        extraEnv:
+          - name: OPENSHELL_METRICS_BIND_ADDRESS
+            value: "0.0.0.0:9191"
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.extraEnv reserves OPENSHELL_METRICS_BIND_ADDRESS. Configure scraping with supervisor.metrics.enabled and supervisor.metrics.port.
   - it: renders direct OTLP settings with Prometheus disabled
     template: templates/supervisor.yaml
     set:

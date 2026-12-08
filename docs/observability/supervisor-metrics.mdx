@@ -12,7 +12,7 @@ Each shared supervisor reports egress latency, app-listener inventory, registrat
 
 Prometheus scraping and OTLP export are independently opt-in. When launching a supervisor with `--mode=shared`, set `--metrics-port` or `OPENSHELL_METRICS_PORT` to serve `GET /metrics` on the `--runtime-listen` IP address. The default port is `0`, which disables scraping. Set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to override both the IP and port. For local collection, use `--metrics-bind-address 127.0.0.1:9090`.
 
-In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port.
+In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port. The chart reserves `OPENSHELL_METRICS_PORT` and `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`.
 
 ```yaml
 supervisor:

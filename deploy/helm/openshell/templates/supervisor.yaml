@@ -29,6 +29,9 @@
 {{- $gatewayTls := and (not .Values.server.disableTls) .Values.server.tls.clientTlsSecretName }}
 {{- $extraEnvNames := list }}
 {{- range .Values.supervisor.extraEnv }}
+{{- if has .name (list "OPENSHELL_METRICS_PORT" "OPENSHELL_METRICS_BIND_ADDRESS") }}
+{{- fail (printf "supervisor.extraEnv reserves %s. Configure scraping with supervisor.metrics.enabled and supervisor.metrics.port." .name) }}
+{{- end }}
 {{- $extraEnvNames = append $extraEnvNames .name }}
 {{- end }}
 # One supervisor process per replica hosts a sandbox instance for each sandbox
