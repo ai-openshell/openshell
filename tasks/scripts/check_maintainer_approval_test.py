@@ -264,7 +264,7 @@ def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> Non
     workflow = yaml.safe_load(
         (root / ".github/workflows/maintainer-approval.yml").read_text()
     )
-    step = workflow["jobs"]["evaluate"]["steps"][-1]
+    step = workflow["jobs"]["maintainer-approval"]["steps"][-1]
     (tmp_path / "MAINTAINERS.md").write_text(TABLE)
     (tmp_path / "reviews-api.json").write_text(json.dumps([[gator_review()]]))
     (tmp_path / "commit-pages-api.json").write_text(

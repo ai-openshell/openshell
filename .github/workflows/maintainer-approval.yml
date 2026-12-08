@@ -17,13 +17,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  evaluate:
-    name: Evaluate maintainer approval
-    outputs:
-      decision: ${{ steps.verify.outcome }}
+  maintainer-approval:
+    # This name is the required status check context. Changing it silently
+    # breaks the ruleset entry that gates merges on this job.
+    name: OpenShell / Maintainer Approval
     # Merge-group checks do not need to repeat the PR approval evaluation.
     if: >-
       github.event.repository.fork == false &&
@@ -47,8 +47,6 @@ jobs:
           persist-credentials: false
 
       - name: Verify maintainer or Gator approval
-        id: verify
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -73,8 +71,6 @@ jobs:
             'any(.[]; .state == "APPROVED" and .commit_id == $head and .user.type == "Bot")' \
             reviews.json >/dev/null; then
             # GraphQL exposes the signer and can page through the complete PR history.
-            # gh expands the GraphQL variables.
-            # shellcheck disable=SC2016
             if ! gh api graphql --paginate --slurp \
               -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" \
               -F number="$PR_NUMBER" -f query='
@@ -113,24 +109,3 @@ jobs:
             python3 tasks/scripts/check_maintainer_approval.py \
             --maintainers MAINTAINERS.md \
             --reviews reviews.json
-
-  maintainer-approval:
-    needs: evaluate
-    # A skipped job satisfies a required check. Give an unapproved push a
-    # different name so the required check still waits for a review.
-    name: >-
-      ${{ github.event_name == 'pull_request' &&
-          (needs.evaluate.result != 'success' || needs.evaluate.outputs.decision != 'success') &&
-          'Await maintainer review' || 'OpenShell / Maintainer Approval' }}
-    if: >-
-      always() && !github.event.repository.fork &&
-      github.event.pull_request.state == 'open' &&
-      (github.event_name == 'pull_request_review' ||
-       (needs.evaluate.result == 'success' && needs.evaluate.outputs.decision == 'success'))
-    runs-on: ubuntu-latest
-    steps:
-      - name: Report approval decision
-        env:
-          EVALUATION: ${{ needs.evaluate.result }}
-          DECISION: ${{ needs.evaluate.outputs.decision }}
-        run: test "$EVALUATION" = success && test "$DECISION" = success
