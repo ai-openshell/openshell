@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+pub mod app_registration;
 mod prepared;
 #[cfg(test)]
 mod prepared_tests;
@@ -188,6 +189,8 @@ struct MemberPayload {
     member_id: String,
     process_id: String,
     runtime_address: String,
+    #[serde(default)]
+    app_endpoint: Option<openshell_supervisor_control::AppListenerEndpoint>,
     #[serde(default)]
     leaving: bool,
     /// When the stream that wrote this record was accepted.
@@ -640,12 +643,9 @@ async fn app_endpoint_authority_from(
         if member.member_id != owner.member_id
             || member.process_id != owner.process_id
             || member.leaving
-            || member
-                .runtime_address
-                .parse::<std::net::SocketAddr>()
-                .ok()
-                .map(|a| a.ip())
-                != endpoint.host.parse::<std::net::IpAddr>().ok()
+            || member.app_endpoint.as_ref().is_none_or(|registered| {
+                registered.host != endpoint.host || registered.port != endpoint.port
+            })
         {
             return Ok(false);
         }
@@ -1195,6 +1195,7 @@ impl SupervisorPool {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
             runtime_address: member.runtime_address.clone(),
+            app_endpoint: member.app_endpoint.clone(),
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
@@ -1338,10 +1339,25 @@ impl SupervisorPool {
                 // Records of members that died without leaving would crowd
                 // live ones out of the listing limit.
                 if now_ms().saturating_sub(record.updated_at_ms) >= ttl_ms.saturating_mul(4) {
-                    let _ = self
-                        .store
-                        .delete_if(MEMBER_OBJECT_TYPE, &record.id, record.resource_version)
-                        .await;
+                    let registration_in_use = if let Ok(member) =
+                        serde_json::from_slice::<MemberPayload>(&record.payload)
+                        && member.app_endpoint.is_some()
+                    {
+                        !self
+                            .capacity(&member.member_id)
+                            .await?
+                            .payload
+                            .routes
+                            .is_empty()
+                    } else {
+                        false
+                    };
+                    if !registration_in_use {
+                        let _ = self
+                            .store
+                            .delete_if(MEMBER_OBJECT_TYPE, &record.id, record.resource_version)
+                            .await;
+                    }
                 }
                 continue;
             }
@@ -3790,6 +3806,10 @@ mod tests {
                 member_id: member_id.to_string(),
                 process_id: process_id.to_string(),
                 runtime_address: "10.0.0.1:5500".to_string(),
+                app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
+                    host: "10.0.0.1".into(),
+                    port: 9443,
+                }),
                 leaving,
                 connected_at_ms: now_ms(),
             })
@@ -5645,6 +5665,10 @@ mod tests {
             member_id: member_id.to_string(),
             process_id: process_id.to_string(),
             runtime_address: "10.0.0.1:5500".to_string(),
+            app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
+                host: "10.0.0.1".into(),
+                port: 9443,
+            }),
             leaving: false,
             connected_at_ms,
         }
@@ -5759,6 +5783,27 @@ mod tests {
         assert_eq!((owner.member_id.as_str(), owner.auth_epoch), ("m2", 2));
         stop_lost.send_replace(true);
         stop_peer.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn expired_members_keep_listener_registration_until_their_assignments_are_released() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let route = fixture.fill("m1", "p1", 1).await.remove(0);
+        let pool = fixture.timed_replica("gw-a", Duration::ZERO, TEST_REFRESH);
+        assert!(pool.live_members().await.unwrap().is_empty());
+        assert!(member_record(&fixture, "m1").await.app_endpoint.is_some());
+        let owner = pool.reload_owner(&route).await;
+        pool.remove_owner(&owner).await.unwrap();
+        assert!(pool.live_members().await.unwrap().is_empty());
+        assert!(
+            fixture
+                .store
+                .get(MEMBER_OBJECT_TYPE, &member_object_id("m1"))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// What `member`'s `process` reported of `route` under `auth_epoch`.

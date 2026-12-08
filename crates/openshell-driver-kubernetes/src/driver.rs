@@ -2356,6 +2356,102 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    pub async fn supervisor_host_app_endpoint(
+        &self,
+        member_id: &str,
+        runtime_address: &str,
+    ) -> Result<
+        Option<openshell_core::proto::compute::v1::SupervisorHostAppEndpoint>,
+        KubernetesDriverError,
+    > {
+        if !self.config.sandbox_runtime.app_listener.common.enabled {
+            return Ok(None);
+        }
+        let Some(shared) = &self.shared_supervisor else {
+            return Ok(None);
+        };
+        let runtime_address = runtime_address
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| {
+                KubernetesDriverError::Precondition("invalid supervisor runtime address".into())
+            })?;
+        let Some(pod) =
+            Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get_opt(member_id)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+        else {
+            return Ok(None);
+        };
+        let service =
+            Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get(&shared.config().service_name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        let Some(selector) = service
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.selector.as_ref())
+            .filter(|selector| !selector.is_empty())
+        else {
+            return Ok(None);
+        };
+        if !selector.iter().all(|(key, value)| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(key))
+                == Some(value)
+        }) || pod.metadata.deletion_timestamp.is_some()
+            || pod.metadata.uid.is_none()
+        {
+            return Ok(None);
+        }
+        let app_port = u32::from(self.config.sandbox_runtime.app_listener.common.port);
+        if !pod
+            .spec
+            .as_ref()
+            .and_then(|spec| {
+                spec.containers
+                    .iter()
+                    .find(|container| container.name == "supervisor")
+            })
+            .is_some_and(|container| {
+                container.ports.as_ref().is_some_and(|ports| {
+                    ports.iter().any(|port| {
+                        port.name.as_deref() == Some("app")
+                            && u32::try_from(port.container_port).ok() == Some(app_port)
+                    })
+                }) && container.env.as_ref().is_some_and(|env| {
+                    env.iter().any(|entry| {
+                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
+                            && entry.value.as_deref() == Some("true")
+                    })
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let Some(status) = pod
+            .status
+            .filter(|status| status.phase.as_deref() == Some("Running"))
+        else {
+            return Ok(None);
+        };
+        let Some(host) = status
+            .pod_ip
+            .filter(|host| host.parse::<std::net::IpAddr>().ok() == Some(runtime_address.ip()))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            openshell_core::proto::compute::v1::SupervisorHostAppEndpoint {
+                host,
+                port: app_port,
+            },
+        ))
+    }
+
     async fn app_endpoint_sandbox(
         &self,
         sandbox_id: &str,
@@ -2409,89 +2505,16 @@ impl KubernetesComputeDriver {
             .as_deref()
             .ok_or_else(|| KubernetesDriverError::Precondition("sandbox UID missing".into()))?;
         let placement = supervisor_placement(&object)?;
-        let mut pool_route = String::new();
-        let mut ownership_epoch = 0;
-        let mut member_address = None;
-        let pods = if let SupervisorPlacement::Shared { route } = &placement {
-            let Some(shared) = &self.shared_supervisor else {
-                return Ok(None);
-            };
-            let controller = shared.supervision().controller();
-            let Some(view) = controller.pool_view() else {
-                return Ok(None);
-            };
-            let Some(owner) = view
-                .owners
-                .get(route)
-                .filter(|_| view.desired.contains(route))
-            else {
-                return Ok(None);
-            };
-            let Some(member) = view.members.iter().find(|member| {
-                member.member_id == owner.member_id
-                    && member.process_id == owner.process_id
-                    && !member.leaving
-            }) else {
-                return Ok(None);
-            };
-            if !matches!(controller.observed(route),
-                openshell_supervisor_control::ObservedInstance::Reported(status)
-                    if status.sandbox_id == sandbox_id && status.ready
-                        && status.phase == openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32)
-            {
-                return Ok(None);
-            }
-            let address = member
-                .runtime_address
-                .parse::<std::net::SocketAddr>()
-                .map_err(|_| {
-                    KubernetesDriverError::Precondition(
-                        "pool member runtime address is not an IP endpoint".into(),
-                    )
-                })?;
-            let pod =
-                Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get_opt(&owner.member_id)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(pod) = pod else {
-                return Ok(None);
-            };
-            let service =
-                Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get(&shared.config().service_name)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(selector) = service
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.selector.as_ref())
-                .filter(|selector| !selector.is_empty())
-            else {
-                return Ok(None);
-            };
-            if !selector.iter().all(|(key, value)| {
-                pod.metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get(key))
-                    == Some(value)
-            }) {
-                return Ok(None);
-            }
-            pool_route = route.clone();
-            ownership_epoch = owner.auth_epoch;
-            member_address = Some(address.ip());
-            vec![pod]
-        } else {
-            let selector =
-                format!("openshell.ai/sandbox-id={sandbox_id},openshell.ai/component=supervisor");
-            Api::<Pod>::namespaced(self.client.clone(), namespace)
-                .list(&ListParams::default().labels(&selector))
-                .await
-                .map_err(KubernetesDriverError::from_kube)?
-                .items
-        };
+        if !matches!(placement, SupervisorPlacement::Dedicated) {
+            return Ok(None);
+        }
+        let selector =
+            format!("openshell.ai/sandbox-id={sandbox_id},openshell.ai/component=supervisor");
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace)
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(KubernetesDriverError::from_kube)?
+            .items;
         // Includes terminating members in the ambiguity check; never guess a
         // replacement's ownership during a rollout.
         let [pod]: [Pod; 1] = match pods.try_into() {
@@ -2528,12 +2551,11 @@ impl KubernetesComputeDriver {
         let Some(pod_uid) = pod.metadata.uid.as_deref() else {
             return Ok(None);
         };
-        if matches!(placement, SupervisorPlacement::Dedicated)
-            && !pod
-                .metadata
-                .owner_references
-                .as_ref()
-                .is_some_and(|owners| owners.iter().any(|o| o.uid == uid && o.kind == "Sandbox"))
+        if !pod
+            .metadata
+            .owner_references
+            .as_ref()
+            .is_some_and(|owners| owners.iter().any(|o| o.uid == uid && o.kind == "Sandbox"))
         {
             return Ok(None);
         }
@@ -2549,22 +2571,13 @@ impl KubernetesComputeDriver {
         else {
             return Ok(None);
         };
-        if member_address
-            .is_some_and(|address| host.parse::<std::net::IpAddr>().ok() != Some(address))
-        {
-            return Ok(None);
-        }
-        let component = match placement {
-            SupervisorPlacement::Dedicated => pod_uid.to_string(),
-            SupervisorPlacement::Shared { route } => route,
-        };
         Ok(Some(
             openshell_core::proto::compute::v1::SupervisorAppEndpoint {
                 host,
                 port: u32::from(self.config.sandbox_runtime.app_listener.common.port),
-                runtime_identity: kubernetes_runtime_identity(namespace, uid, &component),
-                pool_route,
-                ownership_epoch,
+                runtime_identity: kubernetes_runtime_identity(namespace, uid, pod_uid),
+                pool_route: String::new(),
+                ownership_epoch: 0,
             },
         ))
     }

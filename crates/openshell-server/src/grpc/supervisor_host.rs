@@ -146,10 +146,16 @@ impl SupervisorHost for SupervisorHostService {
         }
         let state = self.state.clone();
         let (member_id, outbound) = controller
-            .attach(
+            .attach_with_app_endpoint(
                 identity,
                 request.into_inner(),
                 |member_id, accepts_redirect| host_home(&state, member_id, accepts_redirect),
+                |hello| {
+                    let state = &state;
+                    async move {
+                        crate::supervisor_pool::app_registration::register(state, &hello).await
+                    }
+                },
             )
             .await?;
         let handoff = futures::stream::once(async move {

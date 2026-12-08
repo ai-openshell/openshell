@@ -420,6 +420,7 @@ async fn second_sandbox(state: &Arc<ServerState>) {
         .unwrap();
     let report = SupervisorServiceAdvertisement {
         service_domain: state.config.supervisor_app_listener.domain(),
+        pool_route: String::new(),
         configuration_instance_id: config.configuration_instance_id,
         config_revision: config.config_revision,
         routes: config.service_routes,

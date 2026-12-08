@@ -1002,10 +1002,11 @@ impl SharedHost {
         crate::sandbox_instance_host::prepare_private_dir(&trust_dir).map_err(failure)?;
         let ssh_socket = dir.join("ssh.sock");
         let config = crate::SandboxInstanceConfig {
-            app_router: self
-                .app_listener
-                .as_ref()
-                .map(crate::app_listener::HostHandle::router),
+            app_router: self.app_listener.as_ref().map(|listener| {
+                listener
+                    .router()
+                    .with_pool_route(registration.route.clone())
+            }),
             command: main_process.command,
             workdir: registration.workdir,
             timeout_secs: 0,

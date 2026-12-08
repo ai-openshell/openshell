@@ -102,6 +102,15 @@ safe endpoint is currently available. Neither result authorizes publication.
 The gateway owns installation validation and the public discovery API.
 The baseline `ComputeDriver` service and generated server trait stay unchanged.
 
+Shared hosts use `ResolveSupervisorHostAppEndpoint` when their authenticated host
+process first attaches. Its response binds a member and runtime address to a
+separate ingress listener; it does not establish ownership of any sandbox.
+The gateway persists that registration with the process's pool membership and
+validates subsequent installation reports against durable assignments and
+attachment observations. Reconnects reuse the registration; process replacement
+requires fresh driver validation. Dedicated supervisors retain the sandbox-level
+resolver.
+
 ## Supervisor host protocol
 
 [`supervisor_host.proto`](supervisor_host.proto) is the private stream between

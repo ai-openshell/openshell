@@ -418,12 +418,56 @@ renewal. The gateway checks declarations, configuration-instance and runtime
 identity, current session ownership, and the trusted driver-resolved app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
-The private `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension
-resolves application endpoints separately from ordinary `GetSandbox` observation.
-Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint prevents a new
-installation. In-process factories register the extension with
+The private `ComputeDriverAppEndpoints` extension resolves application endpoints
+separately from ordinary `GetSandbox` observation. A shared host registers its
+listener through `ResolveSupervisorHostAppEndpoint` before its assignment stream
+is accepted. The gateway persists the driver-validated address with the member's
+process identity and reuses it on reconnects from that process. A replacement
+process must register again. Registration failure prevents a new host session;
+it does not withdraw an already accepted installation.
+Expired membership records retain their registration while assignments still
+charge that member; unused records remain eligible for normal pool cleanup.
+
+Shared installation reports name their pool assignment. The gateway joins that
+assignment, its ownership term, the host's acknowledged attachment, and the
+registered listener without resolving the Kubernetes Sandbox resource. Runtime
+and ingress addresses are separate facts. Kubernetes currently validates the
+listener against the supervisor Pod and Service during host registration.
+Dedicated supervisors continue to use `ResolveSupervisorAppEndpoint` per
+installation. Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint
+prevents a new installation. In-process factories register the extension with
 `ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
 it on their existing endpoint. Supervisors cannot supply backend addresses.
+
+```mermaid
+sequenceDiagram
+    participant H as Shared supervisor
+    participant G as Gateway
+    participant D as Compute driver
+    participant K as Kubernetes API
+    participant S as Gateway store
+    participant C as Discovery consumer
+    H->>G: Authenticated host hello (member, process)
+    G->>S: Read registration for this process
+    opt Process has no matching registration
+        G->>D: ResolveSupervisorHostAppEndpoint
+        D->>K: Validate supervisor Pod and Service
+        D-->>G: Trusted listener address
+    end
+    G->>S: Persist member and listener binding
+    G-->>H: Desired sandbox assignments
+    H->>G: Observed attachment and installed routes (assignment handle)
+    G->>S: Check assignment, generation, owner and listener; store installation
+    C->>G: WatchServiceRoutes
+    G->>S: Join declarations and accepted installations
+    G-->>C: Application hostname and supervisor listener
+```
+
+Discovery can rebuild its materialized view from persisted installation and
+assignment evidence. Direct Kubernetes resource deletion continues through the
+driver's normal lifecycle reconciliation; it does not independently revoke a
+supervisor's routes. A full supervisor snapshot resync after lost installation
+evidence is not implemented by endpoint registration.
 
 Records use the generic `service-installation:` key without changing sandbox
 protobufs. Their lifetime follows the sandbox attachment and ownership generation,

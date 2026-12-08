@@ -116,6 +116,11 @@ pub mod rpc {
         method: "ResolveSupervisorAppEndpoint",
         operation: "openshell.compute.v1.ComputeDriverAppEndpoints/ResolveSupervisorAppEndpoint",
     };
+    pub const RESOLVE_SUPERVISOR_HOST_APP_ENDPOINT: ComputeDriverRpc = ComputeDriverRpc {
+        service: "openshell.compute.v1.ComputeDriverAppEndpoints",
+        method: "ResolveSupervisorHostAppEndpoint",
+        operation: "openshell.compute.v1.ComputeDriverAppEndpoints/ResolveSupervisorHostAppEndpoint",
+    };
     pub const LIST_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
         "ListSandboxes",
         "openshell.compute.v1.ComputeDriver/ListSandboxes",
@@ -207,6 +212,7 @@ pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
         Some("UpdateSandboxConfiguration") => Some(rpc::UPDATE_SANDBOX_CONFIGURATION),
         Some("GetSandbox") => Some(rpc::GET_SANDBOX),
         Some("ResolveSupervisorAppEndpoint") => Some(rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT),
+        Some("ResolveSupervisorHostAppEndpoint") => Some(rpc::RESOLVE_SUPERVISOR_HOST_APP_ENDPOINT),
         Some("ListSandboxes") => Some(rpc::LIST_SANDBOXES),
         Some("StopSandbox") => Some(rpc::STOP_SANDBOX),
         Some("StartSandbox") => Some(rpc::START_SANDBOX),
@@ -332,6 +338,7 @@ mod tests {
             rpc::UPDATE_SANDBOX_CONFIGURATION,
             rpc::GET_SANDBOX,
             rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT,
+            rpc::RESOLVE_SUPERVISOR_HOST_APP_ENDPOINT,
             rpc::LIST_SANDBOXES,
             rpc::STOP_SANDBOX,
             rpc::START_SANDBOX,

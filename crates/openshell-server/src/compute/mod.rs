@@ -1342,6 +1342,13 @@ impl ComputeDriver for RemoteComputeDriver {
 
 #[tonic::async_trait]
 impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for RemoteComputeDriver {
+    async fn resolve_supervisor_host_app_endpoint(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointRequest>,
+    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointResponse>, Status> {
+        self.app_endpoints_client.clone().resolve_supervisor_host_app_endpoint(request).await
+    }
+
     async fn resolve_supervisor_app_endpoint(
         &self,
         request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
@@ -7532,6 +7539,39 @@ impl ComputeRuntime {
     }
 
     /// Resolve app endpoints independently of ordinary sandbox observation.
+    pub(crate) async fn supervisor_host_app_endpoint(
+        &self,
+        member_id: &str,
+        runtime_address: &str,
+    ) -> Result<Option<openshell_core::proto::compute::v1::SupervisorHostAppEndpoint>, Status> {
+        let Some(resolver) = self.app_endpoint_resolver.clone() else {
+            return Ok(None);
+        };
+        let request = openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointRequest {
+            member_id: member_id.to_string(),
+            runtime_address: runtime_address.to_string(),
+        };
+        let response = self
+            .driver
+            .call(
+                openshell_otel::rpc::RESOLVE_SUPERVISOR_HOST_APP_ENDPOINT,
+                None,
+                |_driver| async move {
+                    resolver
+                        .resolve_supervisor_host_app_endpoint(Request::new(request))
+                        .await
+                },
+            )
+            .await?
+            .into_inner();
+        if response.member_id != member_id || response.runtime_address != runtime_address {
+            return Err(Status::failed_precondition(
+                "driver returned a different supervisor host",
+            ));
+        }
+        Ok(response.endpoint)
+    }
+
     pub(crate) async fn supervisor_app_endpoint(
         &self,
         sandbox: &Sandbox,
@@ -9427,6 +9467,17 @@ impl ComputeDriver for NoopTestDriver {
 #[cfg(any(test, feature = "test-support"))]
 #[tonic::async_trait]
 impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for NoopTestDriver {
+    async fn resolve_supervisor_host_app_endpoint(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointRequest>,
+    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointResponse>, Status> {
+        let request = request.into_inner();
+        Ok(tonic::Response::new(openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointResponse {
+            member_id: request.member_id, runtime_address: request.runtime_address,
+            endpoint: self.app_endpoint.as_ref().map(|endpoint| openshell_core::proto::compute::v1::SupervisorHostAppEndpoint { host: endpoint.host.clone(), port: endpoint.port }),
+        }))
+    }
+
     async fn resolve_supervisor_app_endpoint(
         &self,
         request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
@@ -10322,6 +10373,13 @@ mod tests {
 
     #[tonic::async_trait]
     impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for TestDriver {
+        async fn resolve_supervisor_host_app_endpoint(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointRequest>,
+        ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorHostAppEndpointResponse>, Status> {
+            Err(Status::unimplemented("host endpoint resolution unsupported"))
+        }
+
         async fn resolve_supervisor_app_endpoint(
             &self,
             _request: Request<

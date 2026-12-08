@@ -220,11 +220,18 @@ pub struct ConnectedMember {
     pub member_id: String,
     pub process_id: String,
     pub runtime_address: String,
+    pub app_endpoint: Option<AppListenerEndpoint>,
     /// The member reported that it is leaving.
     pub leaving: bool,
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
     /// member supersedes an older one on another gateway replica.
     pub connected_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppListenerEndpoint {
+    pub host: String,
+    pub port: u32,
 }
 
 struct Assigned {
@@ -302,6 +309,7 @@ struct HostSession {
     instance_id: String,
     connection_epoch: u64,
     member: PoolMember,
+    app_endpoint: Option<AppListenerEndpoint>,
     superseded: watch::Sender<bool>,
     /// Highest snapshot revision sent on this stream; acks beyond it are
     /// impossible and rejected.
@@ -796,6 +804,7 @@ impl SupervisorHostController {
                 member_id: session.member.member_id.clone(),
                 process_id: session.instance_id.clone(),
                 runtime_address: session.member.runtime_address.clone(),
+                app_endpoint: session.app_endpoint.clone(),
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
             })
@@ -902,8 +911,21 @@ impl SupervisorHostController {
     pub async fn attach(
         &self,
         identity: HostIdentity,
+        inbound: Streaming<HostMessage>,
+        home: impl FnOnce(&str, bool) -> Option<String>,
+    ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
+        self.attach_with_app_endpoint(identity, inbound, home, |_| async { Ok(None) })
+            .await
+    }
+
+    pub async fn attach_with_app_endpoint<
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+    >(
+        &self,
+        identity: HostIdentity,
         mut inbound: Streaming<HostMessage>,
         home: impl FnOnce(&str, bool) -> Option<String>,
+        register: impl FnOnce(HostHello) -> F,
     ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
         let hello = match tokio::time::timeout(HELLO_TIMEOUT, inbound.next()).await {
             Ok(Some(Ok(HostMessage {
@@ -947,7 +969,14 @@ impl SupervisorHostController {
         }
         let heartbeat = POOL_HEARTBEAT_INTERVAL;
         let expires_at = identity.expires_at;
-        let (session_id, superseded) = self.begin_session(identity, &hello)?;
+        let app_endpoint = register(hello.clone()).await?;
+        if credential_remaining(expires_at).is_zero() {
+            return Err(Status::unauthenticated(
+                "supervisor token expired during registration",
+            ));
+        }
+        let (session_id, superseded) =
+            self.begin_registered_session(identity, &hello, app_endpoint)?;
         let peer_endpoint = lock(&self.inner.peer_endpoint).clone();
         tx.send(Ok(HostGatewayMessage {
             payload: Some(host_gateway_message::Payload::Accepted(HostAccepted {
@@ -976,10 +1005,20 @@ impl SupervisorHostController {
     /// hello that names no member is refused. A hello from the current host
     /// process with a connection epoch that is not newer is a delayed or
     /// replayed connection and is refused.
+    #[cfg(test)]
     fn begin_session(
         &self,
         identity: HostIdentity,
         hello: &HostHello,
+    ) -> Result<(u64, watch::Receiver<bool>), Status> {
+        self.begin_registered_session(identity, hello, None)
+    }
+
+    fn begin_registered_session(
+        &self,
+        identity: HostIdentity,
+        hello: &HostHello,
+        app_endpoint: Option<AppListenerEndpoint>,
     ) -> Result<(u64, watch::Receiver<bool>), Status> {
         let member = hello
             .member
@@ -1034,6 +1073,7 @@ impl SupervisorHostController {
                 instance_id: hello.instance_id.clone(),
                 connection_epoch: hello.connection_epoch,
                 member,
+                app_endpoint,
                 superseded,
                 sent_revision: 0,
                 status: None,
@@ -1508,6 +1548,34 @@ mod tests {
             controller.assign(assignment("rt-one-too-many", b"x")),
             Ok(())
         );
+    }
+
+    #[test]
+    fn listener_registration_belongs_to_the_accepted_host_process() {
+        let controller = SupervisorHostController::new();
+        let endpoint = AppListenerEndpoint {
+            host: "10.0.0.7".into(),
+            port: 9443,
+        };
+        let (previous, _) = controller
+            .begin_registered_session(
+                identity(),
+                &member_hello("host", "process-a", 1),
+                Some(endpoint.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            controller.connected_members()[0].app_endpoint,
+            Some(endpoint)
+        );
+        controller
+            .begin_registered_session(identity(), &member_hello("host", "process-b", 1), None)
+            .unwrap();
+        controller.end_session(previous);
+        let members = controller.connected_members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].process_id, "process-b");
+        assert!(members[0].app_endpoint.is_none());
     }
 
     #[test]
