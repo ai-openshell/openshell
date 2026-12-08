@@ -144,15 +144,28 @@ pub fn prepare_capability_free_baseline() -> Result<PreparedRuleset> {
     prepare_capability_free_baseline_at(Path::new("/"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaselineAccess {
+    Full,
+    ReadOnly,
+}
+
+enum BaselineParent {
+    Root,
+    Run,
+    RunOpenshell,
+}
+
 fn prepare_capability_free_baseline_at(root: &Path) -> Result<PreparedRuleset> {
     // Unlike optional filesystem policy, self-protection must cover pathname
     // truncation as well as opens. Never silently downgrade this ABI requirement.
     require_abi()?;
     let abi = ABI::V3;
-    let access = AccessFs::from_all(abi);
+    let full_access = AccessFs::from_all(abi);
+    let read_only_access = AccessFs::from_read(abi);
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(access)
+        .handle_access(full_access)
         .into_diagnostic()?
         .create()
         .into_diagnostic()?;
@@ -161,9 +174,13 @@ fn prepare_capability_free_baseline_at(root: &Path) -> Result<PreparedRuleset> {
     // dropped before the next root entry is opened. Images can contain
     // thousands of root entries while the boundary has a 1,024-FD limit.
     for entry in capability_free_baseline_entries(root)? {
-        let (_, fd) = entry?;
+        let (_, fd, baseline_access) = entry?;
         usable_entries += 1;
-        let allowed = access_for_path_fd(&fd, access, abi)?;
+        let requested = match baseline_access {
+            BaselineAccess::Full => full_access,
+            BaselineAccess::ReadOnly => read_only_access,
+        };
+        let allowed = access_for_path_fd(&fd, requested, abi)?;
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, allowed))
             .into_diagnostic()?;
@@ -181,9 +198,12 @@ fn prepare_capability_free_baseline_at(root: &Path) -> Result<PreparedRuleset> {
 
 fn capability_free_baseline_entries(
     root: &Path,
-) -> Result<impl Iterator<Item = Result<(PathBuf, OwnedFd)>>> {
+) -> Result<impl Iterator<Item = Result<(PathBuf, OwnedFd, BaselineAccess)>>> {
     use rustix::fs::{Mode, OFlags, open, openat};
     const PRIVATE_ROOT: &str = ".openshell";
+    const RUN_DIR: &str = "run";
+    const OPENSHELL_SUBDIR: &str = "openshell";
+    const PROVIDERS_SUBDIR: &str = "providers";
 
     let root_fd = open(
         root,
@@ -211,38 +231,149 @@ fn capability_free_baseline_entries(
             ));
         }
     };
-    let mut entries = Vec::new();
+
+    // When `/run/openshell/providers` is present, confine `/run`,
+    // `/run/openshell`, and `/run/openshell/providers` to read-only in the
+    // mandatory baseline while preserving full access to sibling entries under
+    // `/run` and `/run/openshell`. Because the baseline is stacked beneath user
+    // policies, workloads can read live provider-file updates written by the
+    // broker while never being able to write, rename, unlink, or truncate them
+    // (or swap out `/run/openshell`).
+    let mut run_fd: Option<OwnedFd> = None;
+    let mut run_openshell_fd: Option<OwnedFd> = None;
+    let mut confine_providers = false;
+    match openat(
+        &root_fd,
+        RUN_DIR,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(candidate_run_fd) => {
+            match openat(
+                &candidate_run_fd,
+                OPENSHELL_SUBDIR,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(candidate_openshell_fd) => {
+                    match openat(
+                        &candidate_openshell_fd,
+                        PROVIDERS_SUBDIR,
+                        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(_providers_fd) => {
+                            confine_providers = true;
+                            run_fd = Some(candidate_run_fd);
+                            run_openshell_fd = Some(candidate_openshell_fd);
+                        }
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(error) => {
+                            return Err(miette::miette!(
+                                "provider files root must be a real directory: {error}"
+                            ));
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => {
+                    return Err(miette::miette!(
+                        "/run/openshell must be a real directory: {error}"
+                    ));
+                }
+            }
+        }
+        Err(
+            rustix::io::Errno::NOENT
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::LOOP
+            | rustix::io::Errno::ACCESS,
+        ) => {}
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+
+    let mut entries: Vec<(BaselineParent, PathBuf, OsString, BaselineAccess)> = Vec::new();
     for entry in std::fs::read_dir(root).into_diagnostic()? {
         let entry = entry.into_diagnostic()?;
-        if entry.file_name() == PRIVATE_ROOT {
+        let name = entry.file_name();
+        if name == PRIVATE_ROOT {
             continue;
         }
-        entries.push((entry.path(), entry.file_name()));
-    }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(entries.into_iter().filter_map(move |(path, file_name)| {
-        // Open relative to the pinned root and classify this exact descriptor.
-        // O_PATH|O_NOFOLLOW opens a symlink itself, never its target. A root
-        // alias to `/` or `/.openshell` therefore cannot broaden the allowlist.
-        let fd = match openat(
-            &root_fd,
-            file_name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => return None,
-            Err(error) => return Some(Err(error).into_diagnostic()),
-        };
-        let stat = match rustix::fs::fstat(&fd) {
-            Ok(stat) => stat,
-            Err(error) => return Some(Err(error).into_diagnostic()),
-        };
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Symlink {
-            return None;
+        if confine_providers && name == RUN_DIR {
+            entries.push((
+                BaselineParent::Root,
+                entry.path(),
+                name,
+                BaselineAccess::ReadOnly,
+            ));
+            for run_child in std::fs::read_dir(entry.path()).into_diagnostic()? {
+                let run_child = run_child.into_diagnostic()?;
+                let child_name = run_child.file_name();
+                if child_name == OPENSHELL_SUBDIR {
+                    for openshell_child in std::fs::read_dir(run_child.path()).into_diagnostic()? {
+                        let openshell_child = openshell_child.into_diagnostic()?;
+                        let openshell_child_name = openshell_child.file_name();
+                        if openshell_child_name == PROVIDERS_SUBDIR {
+                            continue;
+                        }
+                        entries.push((
+                            BaselineParent::RunOpenshell,
+                            openshell_child.path(),
+                            openshell_child_name,
+                            BaselineAccess::Full,
+                        ));
+                    }
+                    continue;
+                }
+                entries.push((
+                    BaselineParent::Run,
+                    run_child.path(),
+                    child_name,
+                    BaselineAccess::Full,
+                ));
+            }
+            continue;
         }
-        Some(Ok((path, fd)))
-    }))
+        entries.push((
+            BaselineParent::Root,
+            entry.path(),
+            name,
+            BaselineAccess::Full,
+        ));
+    }
+    entries.sort_by(|left, right| left.1.cmp(&right.1));
+    Ok(entries
+        .into_iter()
+        .filter_map(move |(parent, path, file_name, access)| {
+            let parent_fd = match parent {
+                BaselineParent::Root => &root_fd,
+                BaselineParent::Run => run_fd.as_ref().expect("run_fd pinned"),
+                BaselineParent::RunOpenshell => {
+                    run_openshell_fd.as_ref().expect("run_openshell_fd pinned")
+                }
+            };
+            // Open relative to the pinned parent and classify this exact descriptor.
+            // O_PATH|O_NOFOLLOW opens a symlink itself, never its target. A root
+            // alias to `/` or `/.openshell` therefore cannot broaden the allowlist.
+            let fd = match openat(
+                parent_fd,
+                file_name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS) => return None,
+                Err(error) => return Some(Err(error).into_diagnostic()),
+            };
+            let stat = match rustix::fs::fstat(&fd) {
+                Ok(stat) => stat,
+                Err(error) => return Some(Err(error).into_diagnostic()),
+            };
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Symlink {
+                return None;
+            }
+            Some(Ok((path, fd, access)))
+        }))
 }
 
 fn prepare_with_path_open_mode(
@@ -1173,6 +1304,98 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(std::fs::read(private.join("secret")).unwrap(), b"protected");
+    }
+
+    #[test]
+    fn capability_free_baseline_confines_provider_files_read_only_even_with_rw_user_policy() {
+        if !matches!(probe_availability(), LandlockAvailability::Available { abi } if abi >= 3) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let providers = root.path().join("run/openshell/providers");
+        let sibling = root.path().join("run/other");
+        std::fs::create_dir_all(providers.join("acme")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(providers.join("acme/token"), b"v1").unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (updated_tx, updated_rx) = std::sync::mpsc::channel();
+        let path = root.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            assert!(matches!(
+                enforce(prepare_capability_free_baseline_at(&path).unwrap()).unwrap(),
+                LandlockOutcome::Enforced
+            ));
+            // Stack a user policy that explicitly grants read-write on `/run`:
+            // the mandatory baseline must still keep `/run/openshell/providers`
+            // read-only.
+            let policy = hard_requirement_policy(Vec::new(), vec![path.join("run")]);
+            assert!(matches!(
+                enforce(prepare_current_user(&policy, None).unwrap().unwrap()).unwrap(),
+                LandlockOutcome::Enforced
+            ));
+
+            assert_eq!(
+                std::fs::read(path.join("run/openshell/providers/acme/token")).unwrap(),
+                b"v1"
+            );
+            // Sibling directories under /run remain writable.
+            std::fs::write(path.join("run/other/ok"), b"yes").unwrap();
+
+            // Mutations under /run/openshell/providers and swaps of /run/openshell fail.
+            for attempt in [
+                std::fs::write(path.join("run/openshell/providers/acme/token"), b"tampered"),
+                std::fs::write(path.join("run/openshell/providers/acme/evil"), b"new"),
+                std::fs::remove_file(path.join("run/openshell/providers/acme/token")),
+                std::fs::rename(path.join("run/openshell"), path.join("run/swapped")),
+                std::fs::rename(
+                    path.join("run/openshell/providers"),
+                    path.join("run/openshell/swapped"),
+                ),
+            ] {
+                assert_eq!(
+                    attempt.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+
+            // Signal the unrestricted broker thread to rotate and add a new
+            // provider file, then verify live visibility.
+            ready_tx.send(()).unwrap();
+            updated_rx.recv().unwrap();
+            assert_eq!(
+                std::fs::read(path.join("run/openshell/providers/acme/token")).unwrap(),
+                b"v2"
+            );
+            assert_eq!(
+                std::fs::read(path.join("run/openshell/providers/beta/key")).unwrap(),
+                b"live"
+            );
+            assert_eq!(
+                std::fs::write(path.join("run/openshell/providers/beta/key"), b"nope")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        });
+
+        ready_rx.recv().unwrap();
+        std::fs::write(providers.join("acme/token"), b"v2").unwrap();
+        std::fs::create_dir_all(providers.join("beta")).unwrap();
+        std::fs::write(providers.join("beta/key"), b"live").unwrap();
+        updated_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        // Symlink redirect at /run/openshell/providers must fail closed.
+        let redirect_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(redirect_root.path().join("run/openshell")).unwrap();
+        std::fs::create_dir_all(redirect_root.path().join("target")).unwrap();
+        std::os::unix::fs::symlink(
+            redirect_root.path().join("target"),
+            redirect_root.path().join("run/openshell/providers"),
+        )
+        .unwrap();
+        assert!(capability_free_baseline_entries(redirect_root.path()).is_err());
     }
     fn tailored_access(path: &Path, requested_access: BitFlags<AccessFs>) -> BitFlags<AccessFs> {
         let path_fd = PathFd::new(path).unwrap();

@@ -381,9 +381,9 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
 /// `sendto()` retains the audited cBPF fast path. `accept`/`accept4` run
 /// natively: the broker binds every INET socket to loopback before injecting
 /// it, and accepted sockets inherit their listener's binding. `setsockopt`
-/// allows the [`SETSOCKOPT_FAST_PATH`] pairs in the filter. Every `open`,
-/// `openat`, and `openat2` notifies: the broker serves provider files by
-/// descriptor injection.
+/// allows the [`SETSOCKOPT_FAST_PATH`] pairs in the filter. `O_RDONLY` `open`
+/// and `openat` calls run natively in the kernel via a BPF fast path; write
+/// opens and `openat2` notify for `/proc/*/comm` thread-name writes.
 pub fn install_workload_listener() -> io::Result<NotificationListener> {
     install_rules(&workload_filter_rules())
 }
@@ -420,7 +420,6 @@ fn workload_filter_rules() -> Vec<FilterRule> {
             .iter()
             .map(|mediated| mediated.number),
     );
-    syscalls.extend(crate::provider_files::metadata_confinement_syscalls());
     #[cfg(target_arch = "x86_64")]
     syscalls.push(libc::SYS_open);
     syscalls
@@ -1440,13 +1439,6 @@ mod tests {
             evaluate(&program, libc::SYS_openat2, [0, 0x1000, 0x2000, 24, 0, 0]),
             SECCOMP_RET_USER_NOTIF
         );
-        for syscall in crate::provider_files::metadata_confinement_syscalls() {
-            assert_eq!(
-                evaluate(&program, syscall, [0; 6]),
-                SECCOMP_RET_USER_NOTIF,
-                "metadata confinement syscall {syscall}"
-            );
-        }
     }
 
     #[test]

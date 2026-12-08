@@ -7875,7 +7875,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
         }),
         serde_json::json!({
             "name": SANDBOX_PROVIDER_FILES_VOLUME_NAME,
-            "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}
+            "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}
         }),
     ]);
 

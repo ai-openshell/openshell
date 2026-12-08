@@ -214,7 +214,6 @@ fn register_dns_socket(
 
 #[derive(Clone)]
 struct NotificationQueues {
-    provider_files: crate::provider_files::ProviderFiles,
     workload_frozen: Arc<AtomicBool>,
     protected_control_port: Option<u16>,
     identity_resolver: ProcfsIdentityResolver,
@@ -341,7 +340,6 @@ impl NetworkBroker {
         let registry = Arc::new(Mutex::new(SocketRegistry::new(1, SOCKET_CAPACITY)?));
         let workload_frozen = Arc::new(AtomicBool::new(false));
         let queues = NotificationQueues {
-            provider_files: provider_files.clone(),
             workload_frozen: workload_frozen.clone(),
             protected_control_port,
             identity_resolver: ProcfsIdentityResolver::for_pid_namespace(),
@@ -775,11 +773,6 @@ fn dispatch_notification(
     #[cfg(target_arch = "x86_64")]
     if syscall == libc::SYS_open {
         return crate::provider_files::ProviderFiles::handle_open(listener, notification);
-    }
-    if crate::provider_files::is_metadata_confinement_syscall(syscall) {
-        return queues
-            .provider_files
-            .handle_metadata_mutation(listener, notification);
     }
     if matches!(syscall, libc::SYS_kill | libc::SYS_rt_sigqueueinfo) {
         return crate::linux::process_signal::mediate_process_signal(
@@ -2486,7 +2479,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_files_are_materialized_confined_and_replaced() {
+    fn provider_files_are_materialized_and_replaced() {
         use std::os::unix::fs::MetadataExt as _;
 
         let (launcher, listener) =
@@ -2497,14 +2490,9 @@ mod tests {
         let broker =
             NetworkBroker::start_for_test_with_provider_root(listener, provider_root.clone())
                 .expect("start broker");
-        broker.provider_files().initialize_if_present().unwrap();
 
         let virtual_path = "/run/openshell/providers/acme/client.toml".to_string();
         let disk_path = provider_root.join("acme/client.toml");
-        let symlink_path = temp.path().join("link-to-client.toml");
-        std::os::unix::fs::symlink(&disk_path, &symlink_path).unwrap();
-        let ordinary_path = temp.path().join("ordinary.txt");
-        std::fs::write(&ordinary_path, "ordinary").unwrap();
 
         broker
             .provider_files()
@@ -2531,13 +2519,9 @@ mod tests {
             .unwrap()
             .expect("open old version");
 
-        // DAC rejects writes, unlinks, and renames; broker rejects chmod*/setxattr*
-        // on protected inodes (including via fd and symlink) while allowing chmod
-        // on ordinary workload files.
-        let confinement = launcher
+        let mode_and_write = launcher
             .execute({
                 let disk_path = disk_path.clone();
-                let provider_root = provider_root.clone();
                 move || -> Result<(), String> {
                     let write_err = std::fs::OpenOptions::new()
                         .write(true)
@@ -2546,73 +2530,15 @@ mod tests {
                     if write_err.raw_os_error() != Some(libc::EACCES) {
                         return Err(format!("expected EACCES on write open, got {write_err}"));
                     }
-                    let unlink_err = std::fs::remove_file(&disk_path)
-                        .expect_err("provider file cannot be unlinked");
-                    if unlink_err.raw_os_error() != Some(libc::EACCES) {
-                        return Err(format!("expected EACCES on unlink, got {unlink_err}"));
-                    }
-
                     let file = std::fs::File::open(&disk_path).map_err(|e| e.to_string())?;
                     if file.metadata().map_err(|e| e.to_string())?.mode() & 0o7777 != 0o400 {
                         return Err("provider file mode must be 0400".into());
-                    }
-                    if rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600))
-                        != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err("fchmod on provider file was not rejected with EPERM".into());
-                    }
-                    if rustix::fs::chmod(&disk_path, rustix::fs::Mode::from_bits_truncate(0o600))
-                        != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err("chmod on provider file was not rejected with EPERM".into());
-                    }
-                    if rustix::fs::chmod(&symlink_path, rustix::fs::Mode::from_bits_truncate(0o600))
-                        != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err(
-                            "chmod via symlink to provider file was not rejected with EPERM".into(),
-                        );
-                    }
-                    if rustix::fs::chmod(
-                        disk_path.parent().unwrap(),
-                        rustix::fs::Mode::from_bits_truncate(0o700),
-                    ) != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err("chmod on provider dir was not rejected with EPERM".into());
-                    }
-                    if rustix::fs::chmod(
-                        &provider_root,
-                        rustix::fs::Mode::from_bits_truncate(0o700),
-                    ) != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err("chmod on provider root was not rejected with EPERM".into());
-                    }
-                    if rustix::fs::setxattr(
-                        &disk_path,
-                        "user.openshell_test",
-                        b"x",
-                        rustix::fs::XattrFlags::empty(),
-                    ) != Err(rustix::io::Errno::PERM)
-                    {
-                        return Err("setxattr on provider file was not rejected with EPERM".into());
-                    }
-
-                    // Normal workload chmod still works through the broker.
-                    rustix::fs::chmod(&ordinary_path, rustix::fs::Mode::from_bits_truncate(0o640))
-                        .map_err(|e| format!("chmod on ordinary file failed: {e}"))?;
-                    if std::fs::metadata(&ordinary_path)
-                        .map_err(|e| e.to_string())?
-                        .mode()
-                        & 0o7777
-                        != 0o640
-                    {
-                        return Err("ordinary chmod did not update mode".into());
                     }
                     Ok(())
                 }
             })
             .unwrap();
-        confinement.unwrap();
+        mode_and_write.unwrap();
 
         broker
             .provider_files()
@@ -2634,8 +2560,6 @@ mod tests {
         broker.provider_files().replace(HashMap::new()).unwrap();
         let detached = launcher.execute(move || std::fs::read(disk_path)).unwrap();
         assert_eq!(detached.unwrap_err().raw_os_error(), Some(libc::ENOENT));
-
-        rustix::fs::chmod(&provider_root, rustix::fs::Mode::from_bits_truncate(0o700)).unwrap();
     }
 
     /// `openat2` with the given `open_how` fields.

@@ -397,8 +397,9 @@ Common findings:
 - Provider files are missing or stale in a sandbox: the sandbox runtime
   materializes provider files beneath `/run/openshell/providers` on the
   workload container's `openshell-provider-files` memory-backed `emptyDir`
-  mount (`0400` files inside `0500` directories). Verify the pod mounts
-  `openshell-provider-files` at `/run/openshell/providers` and check provider
+  mount (`0400` files, confined read-only for the workload by the mandatory
+  Landlock baseline). Verify the pod mounts `openshell-provider-files` at
+  `/run/openshell/providers` and check provider
   attachment / update delivery in the supervisor logs.
 - Sandbox startup reports an `isolation control contract` failure: inspect the supervisor and sandbox-runtime image versions and update them together. An older runtime or incompatible isolation capability set fails before workload startup. See the published Sandbox Runtimes documentation for trusted image override precedence.
 - The sandbox fails its enforcement probe: inspect the sandbox log for the exact nested seccomp user-notification, task-memory, Landlock, loopback DNS, or socket-injection check that failed. A runtime may return `ENOSYS` for `process_vm_readv` and `process_vm_writev` while satisfying the production parent-to-workload-child task-memory probe through `/proc/<pid>/mem`; only failure of both backends is fatal. Do not add capabilities or switch to an unconfined seccomp profile; use a runtime whose default profile permits the unprivileged probe.

@@ -45,25 +45,24 @@ probe exercises both sides.
 
 ## Provider files
 
-Provider files are materialized beneath `/run/openshell/providers` on a
-memory-backed mount owned by the sandbox runtime (`0400` files inside `0500`
-directories). Read-only `open` and `openat` calls run natively in the kernel
-via a BPF fast path (`SECCOMP_RET_ALLOW`), while write opens continue to notify
-only for `/proc/*/comm` thread-name writes.
+Provider files are materialized as `0400` regular files beneath
+`/run/openshell/providers` on a driver-provisioned memory-backed mount.
+Read-only `open` and `openat` calls run natively in the kernel via a BPF fast
+path (`SECCOMP_RET_ALLOW`), while write opens continue to notify only for
+`/proc/*/comm` thread-name writes.
 
-The runtime mutates `/run/openshell/providers` exclusively through pinned
-directory descriptors (`O_DIRECTORY | O_NOFOLLOW`), writing changed files to a
-short-lived temporary file, locking the mode to `0400`, and atomically swapping
-it into place with `renameat`. Files whose bytes did not change keep their
-inode. Open workload descriptors continue reading the unlinked inode across
-updates, and detached files return `ENOENT` on subsequent opens.
+The runtime mutates `/run/openshell/providers` through pinned directory
+descriptors (`O_DIRECTORY | O_NOFOLLOW`), writing changed files to a
+short-lived `0400` temporary file and atomically swapping it into place with
+`renameat`. Files whose bytes did not change keep their inode. Open workload
+descriptors continue reading the unlinked inode across updates, and detached
+files return `ENOENT` on subsequent opens.
 
-In unprivileged mode, kernel DAC (`0400`/`0500` with `CapDrop: ALL`) blocks
-workload writes, truncates, unlinks, renames, and execution inside
-`/run/openshell/providers`, while the broker intercepts `chmod*` and
-`setxattr*` without `SECCOMP_USER_NOTIF_FLAG_CONTINUE` and rejects any call
-whose target `(st_dev, st_ino)` matches a protected provider directory or file
-(or resolves beneath `/.openshell`).
+Read-only confinement for the workload is enforced by the mandatory
+capability-free Landlock baseline (`sandbox::linux::landlock`), which keeps
+`/run`, `/run/openshell`, and `/run/openshell/providers` read-only beneath any
+user filesystem policy while `openshell-sandbox` itself remains unrestricted to
+apply live updates.
 
 A boundary configured with `RuntimeInitiatedTlsTcp` binds no listener. It dials
 only the driver-provided supervisor addresses, which must be concrete,
