@@ -9,6 +9,7 @@ mod legacy_time_wire;
 pub mod lock_order;
 mod mutation_admission;
 pub mod mutation_lock;
+pub mod object_view;
 mod postgres;
 #[cfg(test)]
 mod refresh_lock_tests;
@@ -82,6 +83,8 @@ pub enum PersistenceError {
     /// was never sent.
     #[error("database unavailable: {0}")]
     Unavailable(String),
+    #[error("object view cache budget exceeded")]
+    ViewCapacity,
 }
 
 impl PersistenceError {

@@ -3011,7 +3011,17 @@ pub(super) async fn handle_delete_sandbox(
     state: &Arc<ServerState>,
     request: Request<DeleteSandboxRequest>,
 ) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_delete_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     let outcome = match &result {
         Ok(_) => TelemetryOutcome::Success,
         _ => TelemetryOutcome::Failure,
@@ -3164,7 +3174,17 @@ pub(super) async fn handle_stop_sandbox(
     state: &Arc<ServerState>,
     request: Request<StopSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_stop_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Stop,
@@ -3207,7 +3227,17 @@ pub(super) async fn handle_start_sandbox(
     state: &Arc<ServerState>,
     request: Request<StartSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_start_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Start,
@@ -3267,7 +3297,17 @@ pub(super) async fn handle_suspend_sandbox(
     state: &Arc<ServerState>,
     request: Request<SuspendSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_suspend_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Suspend,
@@ -3310,7 +3350,17 @@ pub(super) async fn handle_resume_sandbox(
     state: &Arc<ServerState>,
     request: Request<ResumeSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_resume_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Resume,
