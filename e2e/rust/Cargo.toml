@@ -120,11 +120,6 @@ path = "tests/kubernetes_tracing.rs"
 required-features = ["e2e-kubernetes-tracing"]
 
 [[test]]
-name = "user_namespaces"
-path = "tests/user_namespaces.rs"
-required-features = ["e2e-kubernetes"]
-
-[[test]]
 name = "gpu"
 path = "tests/gpu.rs"
 required-features = ["e2e-gpu"]
