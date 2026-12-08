@@ -1890,7 +1890,10 @@ startup. It also applies read-only effective-config checks for driver selection
 and configuration, sockets, rate limits, TLS, interceptors, and supervisor
 middleware. If the file omits the selector, preflight validates configured tables
 for auto-detectable drivers without running socket or process-based detection
-probes. Arguments after `--` validate the effective daemon invocation,
+probes. It skips a table whose driver binary is not installed and prints
+`note: skipping the <driver> compute driver in preflight`; an installed driver
+with an invalid table still fails, and so does a driver selected explicitly with
+`compute_driver` whose binary is missing. Arguments after `--` validate the effective daemon invocation,
 including its command-line overrides. Preflight preserves every failed file. Do
 not advise users to delete or rewrite it automatically; back it up and follow the
 manual schema-v2 migration in the Gateway Configuration reference.

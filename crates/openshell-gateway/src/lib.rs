@@ -401,6 +401,13 @@ impl openshell_server::ComputeDriverFactory for DockerFactory {
         docker::DOCKER.validate(&docker_launch_plan(context)?)
     }
 
+    fn is_installed(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<bool> {
+        docker::DOCKER.is_installed(&context.driver_table()?, context.driver_dir())
+    }
+
     async fn build(
         &self,
         context: openshell_server::ComputeDriverBuildContext<'_>,
@@ -462,6 +469,13 @@ impl openshell_server::ComputeDriverFactory for PodmanFactory {
     ) -> openshell_core::Result<()> {
         self.admission_policy(context)?;
         podman::PODMAN.validate(&podman_launch_plan(context)?)
+    }
+
+    fn is_installed(
+        &self,
+        context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<bool> {
+        podman::PODMAN.is_installed(&context.driver_table()?, context.driver_dir())
     }
 
     async fn build(

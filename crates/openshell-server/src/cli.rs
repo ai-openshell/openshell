@@ -1420,8 +1420,29 @@ fn run_effective_config_preflight(
             // side effects, so validate every configured table that could be
             // auto-selected. This fails closed without deserializing unrelated
             // opt-in or remote driver tables.
+            let mut validated = 0_usize;
+            let mut skipped = 0_usize;
             for driver_name in compute_drivers.auto_detectable_driver_names() {
                 if !semantic_file.openshell.drivers.contains_key(driver_name) {
+                    continue;
+                }
+                // Runtime detection skips a driver that is not installed, so a
+                // shared config naming one must not fail preflight. Check this
+                // before any candidate-specific normalization or validation,
+                // which would otherwise reject settings for a skipped driver. A
+                // present binary with an invalid table still fails below.
+                if !crate::auto_detect_candidate_installed(
+                    compute_drivers,
+                    driver_name,
+                    run.name.trim(),
+                    SocketAddr::new(run.bind_address, run.port),
+                    &run.log_level,
+                    driver_startup,
+                )? {
+                    eprintln!(
+                        "note: skipping the {driver_name} compute driver in preflight: its driver binary is not installed"
+                    );
+                    skipped += 1;
                     continue;
                 }
                 // Detection-free preflight checks each candidate independently;
@@ -1439,6 +1460,7 @@ fn run_effective_config_preflight(
                     ..driver_startup
                 };
                 validate_preflight_isolation_backend(&candidate_file, driver_name)?;
+                validated += 1;
                 crate::validate_compute_driver_config(
                     compute_drivers,
                     driver_name,
@@ -1448,6 +1470,13 @@ fn run_effective_config_preflight(
                     candidate_startup,
                     true,
                 )?;
+            }
+            if skipped > 0 && validated == 0 {
+                // Startup also detects candidates that have no table, so this
+                // is not an error, but the operator should know.
+                eprintln!(
+                    "note: no configured auto-detect compute driver is installed; startup auto-detects another driver or fails unless compute_driver is set"
+                );
             }
         }
         Ok(selected_driver)
@@ -4751,6 +4780,149 @@ require_client_auth = true
                 }
             }
         }
+    }
+
+    #[derive(Clone)]
+    struct InstallCheckFactory {
+        installed: Result<bool, &'static str>,
+        validation_fails: bool,
+        validations: std::sync::Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ComputeDriverFactory for InstallCheckFactory {
+        fn supports_config_preflight(&self) -> bool {
+            true
+        }
+
+        fn is_installed(
+            &self,
+            _context: crate::ComputeDriverConfigContext<'_>,
+        ) -> openshell_core::Result<bool> {
+            self.installed.map_err(openshell_core::Error::config)
+        }
+
+        fn validate_config(
+            &self,
+            _context: crate::ComputeDriverConfigContext<'_>,
+        ) -> openshell_core::Result<()> {
+            self.validations.fetch_add(1, Ordering::SeqCst);
+            if self.validation_fails {
+                return Err(openshell_core::Error::config("driver validation failed"));
+            }
+            Ok(())
+        }
+
+        async fn build(
+            &self,
+            _context: crate::ComputeDriverBuildContext<'_>,
+        ) -> openshell_core::Result<crate::ComputeDriverInstance> {
+            unreachable!("preflight must not build the driver")
+        }
+    }
+
+    /// Run package preflight for a registry holding one auto-detect `podman`
+    /// driver and a config with a `podman` table whose legacy CA bundle path is
+    /// empty. Candidate normalization rejects that, so preflight only passes
+    /// when it skips the candidate first.
+    fn preflight_install_check(
+        factory: &InstallCheckFactory,
+        compute_driver: &str,
+    ) -> (miette::Result<()>, usize) {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let _state = EnvVarGuard::set(
+            "XDG_STATE_HOME",
+            root.path().join("state").to_str().unwrap(),
+        );
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", root.path().to_str().unwrap());
+        let _legacy = EnvVarGuard::remove("OPENSHELL_DRIVERS");
+        let _driver = EnvVarGuard::remove("OPENSHELL_COMPUTE_DRIVER");
+        let config_path = root.path().join("gateway.toml");
+        std::fs::write(&config_path, format!(
+            "[openshell]\nversion = 2\n[openshell.gateway]\n{compute_driver}\n[openshell.drivers.podman]\nadditional_ca_bundle = ''\n"
+        )).unwrap();
+        let mut registry = crate::ComputeDriverRegistry::new();
+        registry
+            .install(
+                crate::ComputeDriverRegistration::new(
+                    "podman",
+                    100,
+                    Some(detect_registered_local),
+                    factory.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let argv = [
+            "openshell-gateway",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--db-url",
+            "sqlite::memory:",
+            "--disable-tls",
+        ];
+        let (run, matches) = parse_with_args(&argv);
+        let result =
+            super::run_effective_config_preflight(None, None, run, &matches, &registry).map(|_| ());
+        (result, factory.validations.load(Ordering::SeqCst))
+    }
+
+    fn install_check_factory(
+        installed: Result<bool, &'static str>,
+        validation_fails: bool,
+    ) -> InstallCheckFactory {
+        InstallCheckFactory {
+            installed,
+            validation_fails,
+            validations: std::sync::Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[test]
+    fn preflight_skips_uninstalled_candidate_before_normalization_and_validation() {
+        let factory = install_check_factory(Ok(false), true);
+        let (result, validations) = preflight_install_check(&factory, "");
+        result.expect("an uninstalled candidate must not fail preflight");
+        assert_eq!(validations, 0);
+    }
+
+    #[test]
+    fn preflight_validates_installed_candidate() {
+        // The same config fails once the candidate is installed, which shows
+        // the skip above is what avoided the legacy CA bundle rejection.
+        let factory = install_check_factory(Ok(true), false);
+        let (result, validations) = preflight_install_check(&factory, "");
+        assert!(
+            result.is_err(),
+            "the empty legacy CA bundle path must be rejected"
+        );
+        assert_eq!(validations, 0);
+    }
+
+    #[test]
+    fn preflight_fails_for_installed_candidate_with_invalid_table() {
+        let factory = install_check_factory(Ok(true), true);
+        let (result, _) = preflight_install_check(&factory, "");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn preflight_fails_closed_when_the_install_check_errors() {
+        let factory = install_check_factory(Err("cannot resolve driver_dir"), false);
+        let (result, validations) = preflight_install_check(&factory, "");
+        assert!(result.is_err());
+        assert_eq!(validations, 0);
+    }
+
+    #[test]
+    fn preflight_validates_explicit_selection_even_when_uninstalled() {
+        let factory = install_check_factory(Ok(false), true);
+        let (result, validations) = preflight_install_check(&factory, "compute_driver = 'podman'");
+        assert!(result.is_err());
+        assert_eq!(validations, 1);
     }
 
     #[test]

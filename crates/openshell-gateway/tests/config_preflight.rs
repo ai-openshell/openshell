@@ -57,6 +57,26 @@ impl Fixture {
         )).expect("gateway configuration");
     }
 
+    /// A shared config with Docker and Podman tables and no VM table.
+    fn write_docker_podman_config(&self) {
+        let driver_dir = toml::Value::try_from(&self.tools).expect("serialize driver directory");
+        fs::write(&self.config, format!(
+            "[openshell]\nversion = 2\n[openshell.gateway]\ndisable_tls = true\ndriver_dir = {driver_dir}\n[openshell.drivers.docker]\n[openshell.drivers.podman]\n"
+        )).expect("gateway configuration");
+    }
+
+    fn driver_script(&self, name: &str, accept_table: bool) {
+        let verdict = if accept_table {
+            "test \"$1\" = preflight"
+        } else {
+            "echo 'unknown field' >&2\nexit 3"
+        };
+        self.tool(
+            &format!("openshell-driver-{name}"),
+            &format!("while read -r _; do :; done\n{verdict}"),
+        );
+    }
+
     fn tool(&self, name: &str, body: &str) {
         // Write and close a temporary file, then rename it into place. A
         // script another test's fork could still hold open for writing fails
@@ -298,4 +318,19 @@ async fn unrelated_driver_does_not_require_vm_tools() {
     let output = fixture.run(&["--compute-driver", "docker"]).await;
     assert!(output.status.success(), "{}", combined(&output));
     assert!(!combined(&output).contains("VM host tool"));
+}
+
+#[tokio::test]
+async fn installed_auto_detect_driver_with_invalid_table_still_fails() {
+    let fixture = Fixture::new();
+    fixture.write_docker_podman_config();
+    fixture.driver_script("docker", true);
+    fixture.driver_script("podman", false);
+    let output = fixture.run(&[]).await;
+    assert!(!output.status.success(), "{}", combined(&output));
+    assert!(
+        combined(&output).contains("unknown field"),
+        "{}",
+        combined(&output)
+    );
 }
