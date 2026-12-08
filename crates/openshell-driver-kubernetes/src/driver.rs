@@ -10358,10 +10358,12 @@ mod tests {
             "the VM must not boot before its root filesystem exists"
         );
         assert_eq!(
-            vm["metadata"]["annotations"]["openshell.ai/kubevirt-image-prep-state"], "preparing"
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-image-prep-state"],
+            "preparing"
         );
         assert_eq!(
-            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image"], "ubuntu:24.04"
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image"],
+            "ubuntu:24.04"
         );
         assert_eq!(
             vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image-disk"],
@@ -10410,11 +10412,7 @@ mod tests {
                 "status": {"conditions": [{"type": "Complete", "status": "True"}]}
             }),
         );
-        kubevirt_image::reconcile_kubevirt_image_prep(
-            driver.client(),
-            "openshell-e2e-ns",
-        )
-        .await;
+        kubevirt_image::reconcile_kubevirt_image_prep(driver.client(), "openshell-e2e-ns").await;
         let released = state.object(MOCK_VM_PATH).expect("the VM is stored");
         assert_eq!(
             released["spec"]["runStrategy"], "Once",
@@ -10469,13 +10467,12 @@ mod tests {
                 }]}
             }),
         );
-        kubevirt_image::reconcile_kubevirt_image_prep(
-            driver.client(),
-            "openshell-e2e-ns",
-        )
-        .await;
+        kubevirt_image::reconcile_kubevirt_image_prep(driver.client(), "openshell-e2e-ns").await;
         let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
-        assert_eq!(vm["spec"]["runStrategy"], "Halted", "a failed prep never boots");
+        assert_eq!(
+            vm["spec"]["runStrategy"], "Halted",
+            "a failed prep never boots"
+        );
         let mut with_status = vm;
         with_status["status"] = serde_json::json!({"ready": false, "printableStatus": "Stopped"});
         let (_, sandbox) = crate::kubevirt::sandbox_from_vm_object(
