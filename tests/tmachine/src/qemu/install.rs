@@ -58,6 +58,10 @@ pub(super) async fn install_rooted(
         &installer.stage.playbooks[..],
     ]
     .concat();
+    if playbooks.is_empty() {
+        return Ok(setup_disk);
+    }
+
     let mut raw_inputs = environment.install.inputs.clone();
     raw_inputs.extend(installer.stage.inputs.clone());
 
@@ -78,9 +82,6 @@ pub(super) async fn install_rooted(
         let path_str = path_to_utf8(rooted.path(), name)?;
         held_roots.push(rooted);
         staged_inputs.insert(name.clone(), SpecInput::StorePath { value: path_str });
-    }
-    if playbooks.is_empty() && staged_inputs.is_empty() {
-        return Ok(setup_disk);
     }
 
     let backing = path_to_utf8(setup_disk.path(), "setup disk")?;
@@ -139,6 +140,7 @@ async fn build_install_layer_with(
         .current_dir(repo_root)
         .arg("build")
         .arg("--impure")
+        .arg("-L")
         .arg("--out-link")
         .arg(&boot_root_link)
         .arg("--print-out-paths")
@@ -169,9 +171,18 @@ async fn prepare_inputs(
     inputs: &BTreeMap<String, PathBuf>,
     held_roots: &mut Vec<RootedPath>,
 ) -> Result<BTreeMap<String, SpecInput>> {
+    prepare_inputs_with_store_prefix(nix_bin, inputs, Path::new("/nix/store"), held_roots).await
+}
+
+async fn prepare_inputs_with_store_prefix(
+    nix_bin: &Path,
+    inputs: &BTreeMap<String, PathBuf>,
+    store_prefix: &Path,
+    held_roots: &mut Vec<RootedPath>,
+) -> Result<BTreeMap<String, SpecInput>> {
     let mut staged = BTreeMap::new();
     for (name, path) in inputs {
-        let entry = if path.starts_with("/nix/store/") {
+        let entry = if path.starts_with(store_prefix) {
             let rooted = pin_store_path(nix_bin, path)
                 .await
                 .with_context(|| format!("pin Nix store input {name:?} from {}", path.display()))?;
@@ -181,9 +192,22 @@ async fn prepare_inputs(
         } else if path.exists() {
             let canonical = std::fs::canonicalize(path)
                 .with_context(|| format!("resolve input {name:?} from {}", path.display()))?;
-            SpecInput::LocalPath {
-                value: path_to_utf8(&canonical, name)?,
-                name: format!("tmachine-local-input-{}", sanitize_store_name(name)),
+            if canonical.starts_with(store_prefix) {
+                let rooted = pin_store_path(nix_bin, &canonical).await.with_context(|| {
+                    format!(
+                        "pin Nix store input {name:?} resolved from {} ({})",
+                        path.display(),
+                        canonical.display()
+                    )
+                })?;
+                let value = path_to_utf8(rooted.path(), name)?;
+                held_roots.push(rooted);
+                SpecInput::StorePath { value }
+            } else {
+                SpecInput::LocalPath {
+                    value: path_to_utf8(&canonical, name)?,
+                    name: format!("tmachine-local-input-{}", sanitize_store_name(name)),
+                }
             }
         } else if looks_like_file_path(path) {
             bail!(
@@ -367,6 +391,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn prepare_inputs_pins_symlink_to_nix_store_without_recopying() {
+        let dir = tempdir().unwrap();
+        let store_prefix = dir.path().join("fake-nix-store");
+        std::fs::create_dir_all(&store_prefix).unwrap();
+        let canonical_prefix = std::fs::canonicalize(&store_prefix).unwrap();
+
+        let store_obj = canonical_prefix.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-artifact.tar");
+        std::fs::write(&store_obj, b"tar").unwrap();
+
+        let local_link = dir.path().join("result-artifact.tar");
+        std::os::unix::fs::symlink(&store_obj, &local_link).unwrap();
+
+        let nix_stub = dir.path().join("nix-pin-stub");
+        write_executable(
+            &nix_stub,
+            "#!/bin/sh\nset -eu\n# args: build --out-link <link> --print-out-paths <store_path>\nln -s \"$5\" \"$3\"\nprintf '%s\\n' \"$5\"\n",
+        );
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("openshell_image".to_string(), local_link);
+
+        let mut held_roots = Vec::new();
+        let staged = prepare_inputs_with_store_prefix(
+            &nix_stub,
+            &inputs,
+            &canonical_prefix,
+            &mut held_roots,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(held_roots.len(), 1);
+        assert_eq!(
+            staged.get("openshell_image"),
+            Some(&SpecInput::StorePath {
+                value: store_obj.to_str().unwrap().to_string(),
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn prepare_inputs_fails_fast_on_missing_file_path() {
         let dir = tempdir().unwrap();
         let nix_stub = dir.path().join("nix-stub");
@@ -403,7 +468,7 @@ mod tests {
         write_executable(
             &nix_stub,
             &format!(
-                "#!/bin/sh\nset -eu\n# args: build --impure --out-link <link> --print-out-paths --expr <expr>\nprintf '%s' \"$7\" > '{}'\nln -s '{}' \"$4\"\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\nset -eu\n# args: build --impure -L --out-link <link> --print-out-paths --expr <expr>\nprintf '%s' \"$8\" > '{}'\nln -s '{}' \"$5\"\nprintf '%s\\n' '{}'\n",
                 captured_expr.display(),
                 built_disk.display(),
                 built_disk.display(),

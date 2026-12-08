@@ -236,18 +236,32 @@ jobs:
           PUSH_CACHIX: ${{ secrets.CACHIX_AUTH_TOKEN != '' }}
         run: |
           set -euo pipefail
-          has_layers=$(nix eval --impure --raw --expr \
-            'let f = builtins.getFlake ("git+file://" + toString ./.); lp = f.legacyPackages or {}; sys = builtins.currentSystem; in if builtins.hasAttr sys lp && builtins.hasAttr "tmachine-layers" (builtins.getAttr sys lp) then "yes" else "no"')
-          if [[ "${has_layers}" == "yes" ]]; then
-            installables=(".#tmachine-layers.${ENVIRONMENT}")
-            while IFS= read -r attr; do
-              [[ -n "${attr}" ]] && installables+=(".#tmachine-inputs.${attr}")
-            done < <(nix eval --impure --raw --expr \
-              'let f = builtins.getFlake ("git+file://" + toString ./.); lp = builtins.getAttr builtins.currentSystem f.legacyPackages; in if lp ? tmachine-row-inputs then builtins.concatStringsSep "\n" (lp.tmachine-row-inputs (builtins.getEnv "ENVIRONMENT") (builtins.getEnv "INSTALLER")) else ""')
-            paths=$(nix build --no-link --print-out-paths "${installables[@]}" ||
-              nix build --no-link --print-out-paths "${installables[@]}")
+          installables_raw=$(nix eval --impure --raw --expr '
+            let
+              f = builtins.getFlake ("git+file://" + toString ./.);
+              lp = f.legacyPackages or {};
+              sys = builtins.currentSystem;
+              env = builtins.getEnv "ENVIRONMENT";
+              inst = builtins.getEnv "INSTALLER";
+              sysLp = if builtins.hasAttr sys lp then builtins.getAttr sys lp else {};
+              inputs = if sysLp ? tmachine-row-inputs then sysLp.tmachine-row-inputs env inst else [];
+            in
+            if sysLp ? tmachine-layers then
+              builtins.concatStringsSep "\n" ([ (".#tmachine-layers." + env) ] ++ map (a: ".#tmachine-inputs." + a) inputs)
+            else
+              ""
+          ')
+          if [[ -n "${installables_raw}" ]]; then
+            installables=()
+            while IFS= read -r item; do
+              [[ -n "${item}" ]] && installables+=("${item}")
+            done <<< "${installables_raw}"
+            paths=$(nix build -L --no-link --print-out-paths "${installables[@]}" ||
+              nix build -L --no-link --print-out-paths "${installables[@]}")
             if [[ "${PUSH_CACHIX}" == "true" ]]; then
-              printf '%s\n' "${paths}" | cachix push openshell
+              printf '%s\n' "${paths}" | cachix push openshell ||
+                printf '%s\n' "${paths}" | cachix push openshell ||
+                echo "::warning::Cachix push failed; continuing."
             fi
           else
             echo "Candidate revision does not expose .#tmachine-layers; skipping Nix layer prebuild."

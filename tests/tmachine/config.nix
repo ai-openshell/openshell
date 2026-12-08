@@ -75,7 +75,7 @@ let
         );
       };
     in
-    images.mkSetupLayer {
+    images.mkLayer {
       name = "tmachine-setup-${name}.qcow2";
       inherit
         backing
@@ -450,11 +450,9 @@ let
     name = "openshell-test-runner";
     runtimeInputs = [
       qemu
-      pkgs.ansible
       pkgs.cargo-nextest
       pkgs.coreutils
       pkgs.git
-      pkgs.sshpass
       rustToolchain
     ];
     runtimeEnv =
@@ -463,8 +461,6 @@ let
         TMACHINE_CONFIG = "${config}";
       };
     text = ''
-      root=$(git rev-parse --show-toplevel)
-      export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
       exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
     '';
   };

@@ -89,8 +89,8 @@ let
         mv image.qcow2 "$out"
       '';
 
-  # Boots QEMU for a setup layer, discovers the atomically bound SSH port over
-  # QMP, runs the playbooks, and powers off cleanly with a hard timeout.
+  # Boots QEMU for a setup or install layer, discovers the atomically bound SSH
+  # port over QMP, runs the playbooks, and powers off cleanly with a hard timeout.
   runSetupLayer = pkgs.writeText "run-setup-layer.py" ''
     import json
     import os
@@ -270,26 +270,6 @@ let
         mv image.qcow2 "$out"
       '';
 
-  mkSetupLayer =
-    {
-      name,
-      backing,
-      baseImage,
-      src,
-      playbooks,
-      inputs,
-    }:
-    mkLayer {
-      inherit
-        name
-        backing
-        baseImage
-        src
-        playbooks
-        inputs
-        ;
-    };
-
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
     url = "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
@@ -325,7 +305,6 @@ in
     ubuntu
     fedora
     mkLayer
-    mkSetupLayer
     ;
   cloudImages = {
     ubuntu = ubuntuCloudImage;
