@@ -20,8 +20,8 @@ use crate::auth::workspace_authz::{
 use crate::compute::{MutationScope, SandboxDeletePreconditions};
 use crate::pagination::Pagination;
 use crate::persistence::{
-    ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store, WriteCondition,
-    generate_name,
+    AtomicWrite, ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store,
+    WriteCondition, generate_name,
 };
 use crate::policy_store::PolicyStoreExt;
 use crate::tracing_bus::CursoredEvent;
@@ -52,7 +52,9 @@ use openshell_core::proto::{
 use openshell_core::telemetry::{
     LifecycleOperation, LifecycleResource, SandboxTemplateSource, TelemetryOutcome,
 };
-use openshell_core::{GetResourceVersion, ObjectId, ObjectName, ObjectWorkspace};
+use openshell_core::{
+    GetResourceVersion, ObjectId, ObjectName, ObjectWorkspace, SetResourceVersion,
+};
 use prost::Message;
 use prost_types::{Struct, Value, value::Kind};
 use std::collections::{HashMap, HashSet};
@@ -1169,44 +1171,224 @@ pub async fn sync_all_children(state: &Arc<ServerState>) -> Result<(), Status> {
     Ok(())
 }
 
-/// Detach `provider` from each of `children`, which the caller found under
-/// the workspace lock while detaching it from their parent `parent_id`.
-async fn detach_from_children(
-    state: &Arc<ServerState>,
+/// One provider detach from a parent and its children, read but not written.
+struct ProviderDetachPlan {
+    writes: Vec<AtomicWrite>,
+    /// The parent as it will be stored, its mutation id, and whether it
+    /// named the provider.
+    parent: (Sandbox, String, bool),
+    /// Each child that will change, as it will be stored, with its mutation
+    /// id. `writes` holds the parent's write first, then these in order.
+    children: Vec<(Sandbox, String)>,
+}
+
+/// Read the parent and `children` and plan one write that detaches
+/// `provider` from all of them.
+///
+/// Every write is conditional on the version read here. So a child is left
+/// out because of the state this plan saw, and a change to any of the records
+/// before the write, such as a delete that starts on a child, fails the whole
+/// group and changes nothing.
+async fn plan_provider_detach(
+    state: &ServerState,
     parent_id: &str,
+    expected_resource_version: u64,
     children: &[String],
     provider: &str,
-) -> Result<(), Status> {
-    // A delete takes no mutation lock, so a child can start or finish being
-    // deleted meanwhile. Either way it needs no change, and its record must
-    // not be rewritten under its delete.
-    let gone =
-        |child: Option<Sandbox>| child.is_none_or(|child| crate::compute::is_being_deleted(&child));
-    for child_id in children {
-        let read_child = || async {
+) -> Result<ProviderDetachPlan, Status> {
+    let read = |id: &str| {
+        let id = id.to_string();
+        async move {
             state
                 .store
-                .get_message::<Sandbox>(child_id)
+                .get_message::<Sandbox>(&id)
                 .await
-                .map_err(|e| Status::internal(format!("fetch child sandbox failed: {e}")))
+                .map_err(|e| super::persistence_error_to_status(e, "fetch sandbox"))
+        }
+    };
+    let update = |sandbox: &Sandbox, version: u64| AtomicWrite::Update {
+        object_type: Sandbox::object_type().to_string(),
+        id: sandbox.object_id().to_string(),
+        payload: sandbox.encode_to_vec(),
+        expected_version: version,
+    };
+
+    let current = read(parent_id)
+        .await?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let parent_version = current.get_resource_version();
+    if expected_resource_version != 0 && expected_resource_version != parent_version {
+        return Err(super::persistence_error_to_status(
+            crate::persistence::PersistenceError::Conflict {
+                current_resource_version: Some(parent_version),
+            },
+            "detach sandbox provider",
+        ));
+    }
+    let mut parent = current;
+    let parent_mutation = uuid::Uuid::new_v4().to_string();
+    let detached = remove_provider(&mut parent, provider, &parent_mutation);
+    let mut writes = vec![update(&parent, parent_version)];
+
+    let mut changed = Vec::new();
+    for child_id in children {
+        // A child that is gone, being deleted, or no longer this parent's
+        // needs no change, and a record under its delete is not rewritten.
+        let Some(mut child) = read(child_id).await? else {
+            continue;
         };
-        if gone(read_child().await?) {
+        let is_live_child = child
+            .parent
+            .as_ref()
+            .is_some_and(|link| link.id == parent_id)
+            && !crate::compute::is_being_deleted(&child);
+        if !is_live_child {
             continue;
         }
-        if let Err(error) = detach_provider_locked(state, child_id, 0, provider).await {
-            if gone(read_child().await?) {
-                continue;
+        let version = child.get_resource_version();
+        let mutation = uuid::Uuid::new_v4().to_string();
+        if remove_provider(&mut child, provider, &mutation) {
+            writes.push(update(&child, version));
+            changed.push((child, mutation));
+        }
+    }
+    Ok(ProviderDetachPlan {
+        writes,
+        parent: (parent, parent_mutation, detached),
+        children: changed,
+    })
+}
+
+/// Write a planned detach: the parent and its children change together or
+/// not at all. Returns the plan with the stored resource versions.
+async fn commit_provider_detach(
+    state: &ServerState,
+    mut plan: ProviderDetachPlan,
+) -> PersistenceResult<ProviderDetachPlan> {
+    let results = state.store.write_atomically(&plan.writes).await?;
+    let mut versions = results
+        .into_iter()
+        .map(|result| result.map_or(0, |written| written.resource_version));
+    plan.parent
+        .0
+        .set_resource_version(versions.next().unwrap_or_default());
+    for ((child, _), version) in plan.children.iter_mut().zip(versions) {
+        child.set_resource_version(version);
+    }
+    Ok(plan)
+}
+
+/// Detach `provider` from a parent and from `children`, which the caller
+/// found under the workspace lock, in one write.
+async fn detach_from_parent_and_children(
+    state: &Arc<ServerState>,
+    parent_id: &str,
+    expected_resource_version: u64,
+    children: &[String],
+    provider: &str,
+) -> Result<
+    (
+        Sandbox,
+        bool,
+        openshell_core::proto::ProviderMutationReceipt,
+    ),
+    Status,
+> {
+    let mut attempt = 0;
+    let plan = loop {
+        attempt += 1;
+        let plan = plan_provider_detach(
+            state,
+            parent_id,
+            expected_resource_version,
+            children,
+            provider,
+        )
+        .await?;
+        match commit_provider_detach(state, plan).await {
+            Ok(plan) => break plan,
+            // A record changed since it was read: a status write, or a delete
+            // that started on a child. Nothing was written. Read again: a
+            // request whose version is now stale is refused, and a child that
+            // is now being deleted is left out.
+            Err(crate::persistence::PersistenceError::Conflict { .. })
+                if attempt < SANDBOX_CAS_RETRY_LIMIT => {}
+            Err(error) => {
+                return Err(super::persistence_error_to_status(
+                    error,
+                    "detach sandbox provider",
+                ));
             }
-            return Err(error);
+        }
+    };
+
+    // Deliveries and readiness records follow the committed write.
+    for (child, mutation) in &plan.children {
+        if let Err(error) = after_provider_detach(state, child, provider, mutation, true).await {
+            warn!(
+                parent_id,
+                child_id = child.object_id(),
+                error = %error,
+                "failed to record a child sandbox's provider detach"
+            );
         }
         info!(
             parent_id,
-            child_id,
+            child_id = child.object_id(),
             provider_name = provider,
             "detached a provider its parent is losing from child sandbox"
         );
     }
-    Ok(())
+    let (parent, mutation, detached) = plan.parent;
+    let receipt = after_provider_detach(state, &parent, provider, &mutation, detached).await?;
+    Ok((parent, detached, receipt))
+}
+
+/// Remove `provider` from a sandbox's record, as a detach does: a change
+/// starts a new attachment epoch, which makes its supervisor drop the
+/// credential. Returns whether the sandbox named the provider.
+fn remove_provider(sandbox: &mut Sandbox, provider: &str, mutation_id: &str) -> bool {
+    let Some(ref mut spec) = sandbox.spec else {
+        // Spec should always exist post-creation.
+        return false;
+    };
+    if spec.provider_attachment_epoch.is_empty() {
+        spec.provider_attachment_epoch = mutation_id.to_string();
+    }
+    let before_len = spec.providers.len();
+    spec.providers.retain(|name| name != provider);
+    if spec.providers.len() == before_len {
+        return false;
+    }
+    spec.provider_attachment_epoch = mutation_id.to_string();
+    // Only dedupe after making a change
+    dedupe_provider_names(&mut spec.providers);
+    crate::compute::provisioning_deadline::attachments_changed(sandbox, current_time_ms());
+    true
+}
+
+/// What follows a stored detach: push the change to the sandbox and record
+/// the readiness receipt.
+async fn after_provider_detach(
+    state: &Arc<ServerState>,
+    sandbox: &Sandbox,
+    provider: &str,
+    mutation_id: &str,
+    detached: bool,
+) -> Result<openshell_core::proto::ProviderMutationReceipt, Status> {
+    if detached {
+        crate::config_delivery::publish_sandbox(state, sandbox.object_id());
+        state.sandbox_watch_bus.notify(sandbox.object_id());
+    }
+    super::provider_readiness::record_provider_mutation(
+        state,
+        sandbox,
+        provider,
+        ProviderMutationKind::Detach,
+        None,
+        mutation_id,
+    )
+    .await
 }
 
 /// The ids of `parent_id`'s children whose records name `provider`, found by
@@ -2856,8 +3038,8 @@ pub(super) async fn handle_detach_sandbox_provider(
         // workspace lock excludes every guarded sandbox mutation in the
         // workspace (create, provider attach and detach, policy and settings
         // writes), so the parent's and the children's provider lists change
-        // as one. Lifecycle paths such as delete take only a local lock and
-        // are handled below.
+        // as one. Lifecycle paths such as delete take only a local lock; the
+        // write below is conditional on each record's version for them.
         drop(mutation_guard);
         let workspace_key = if workspace.is_empty() {
             super::workspace::DEFAULT_WORKSPACE_NAME
@@ -2892,43 +3074,28 @@ pub(super) async fn handle_detach_sandbox_provider(
     )
     .await?;
 
-    // Children first: once the parent's record changes, no child names the
-    // provider. A request whose version is already stale changes nothing:
-    // the parent's own detach below refuses it. A status write that lands on
-    // the parent between this check and that detach can still abort the call
-    // after the children changed; the caller retries, and until then the
-    // children have lost the provider while the parent still has it.
     // A detach that reaches no child reads and writes what it did without
-    // child sandboxes.
-    if !holders.is_empty() {
-        let version_is_current = request.expected_resource_version == 0
-            || state
-                .store
-                .get_message::<Sandbox>(&sandbox_id)
-                .await
-                .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
-                .is_some_and(|current| {
-                    current.get_resource_version() == request.expected_resource_version
-                });
-        if version_is_current {
-            // Boxed: this path would otherwise make every detach's future large.
-            Box::pin(detach_from_children(
-                state,
-                &sandbox_id,
-                &holders,
-                &request.provider,
-            ))
-            .await?;
-        }
-    }
-
-    let (sandbox, detached, receipt) = detach_provider_locked(
-        state,
-        &sandbox_id,
-        request.expected_resource_version,
-        &request.provider,
-    )
-    .await?;
+    // child sandboxes. Otherwise the parent and its children change in one
+    // write, so a refused or failed detach leaves every attachment as it was.
+    let (sandbox, detached, receipt) = if holders.is_empty() {
+        detach_provider_locked(
+            state,
+            &sandbox_id,
+            request.expected_resource_version,
+            &request.provider,
+        )
+        .await?
+    } else {
+        // Boxed: this path would otherwise make every detach's future large.
+        Box::pin(detach_from_parent_and_children(
+            state,
+            &sandbox_id,
+            request.expected_resource_version,
+            &holders,
+            &request.provider,
+        ))
+        .await?
+    };
     drop(mutation_guard);
 
     info!(
@@ -2961,49 +3128,21 @@ async fn detach_provider_locked(
     ),
     Status,
 > {
-    let provider_name = provider.to_string();
     let detached = Arc::new(AtomicBool::new(false));
     let detached_clone = detached.clone();
     let mutation_id = uuid::Uuid::new_v4().to_string();
 
     let sandbox = update_sandbox_cas(state, sandbox_id, expected_resource_version, |sandbox| {
-        detached_clone.store(false, Ordering::Relaxed);
-        let Some(ref mut spec) = sandbox.spec else {
-            // Spec should always exist post-creation; if missing, fail CAS to surface error
-            return;
-        };
-
-        if spec.provider_attachment_epoch.is_empty() {
-            spec.provider_attachment_epoch.clone_from(&mutation_id);
-        }
-
-        let before_len = spec.providers.len();
-        spec.providers.retain(|name| name != &provider_name);
-        if spec.providers.len() != before_len {
-            spec.provider_attachment_epoch.clone_from(&mutation_id);
-            detached_clone.store(true, Ordering::Relaxed);
-            // Only dedupe after making a change
-            dedupe_provider_names(&mut spec.providers);
-            crate::compute::provisioning_deadline::attachments_changed(sandbox, current_time_ms());
-        }
+        detached_clone.store(
+            remove_provider(sandbox, provider, &mutation_id),
+            Ordering::Relaxed,
+        );
     })
     .await
     .map_err(|e| super::persistence_error_to_status(e, "detach sandbox provider"))?;
 
     let detached = detached.load(Ordering::Relaxed);
-    if detached {
-        crate::config_delivery::publish_sandbox(state, sandbox_id);
-        state.sandbox_watch_bus.notify(sandbox_id);
-    }
-    let receipt = super::provider_readiness::record_provider_mutation(
-        state,
-        &sandbox,
-        provider,
-        ProviderMutationKind::Detach,
-        None,
-        &mutation_id,
-    )
-    .await?;
+    let receipt = after_provider_detach(state, &sandbox, provider, &mutation_id, detached).await?;
     Ok((sandbox, detached, receipt))
 }
 
@@ -11511,6 +11650,100 @@ mod tests {
         assert_eq!(after.spec.as_ref().unwrap().providers, vec!["work-github"]);
         // And it is served nothing its parent lost.
         assert!(delivered_variables(&state, &after).await.is_empty());
+    }
+
+    /// The parent and every child that names the provider change in one
+    /// write. A child that does not name it is not written.
+    #[tokio::test]
+    async fn a_detach_from_a_parent_changes_the_parent_and_its_children_together() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let second_id = create_child(&state, "worker2", "lead")
+            .await
+            .object_id()
+            .to_string();
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let without_id = put_parent_record(&state, "worker3", &[], Some(link), false).await;
+        let untouched = sandbox_record(&state, &without_id)
+            .await
+            .get_resource_version();
+
+        detach_from_lead(&state, "work-github").await;
+
+        for id in [&lead_id, &worker_id, &second_id] {
+            assert!(sandbox_spec(&state, id).await.providers.is_empty());
+        }
+        assert_eq!(
+            sandbox_record(&state, &without_id)
+                .await
+                .get_resource_version(),
+            untouched
+        );
+    }
+
+    /// A child's delete that starts after the detach read the child, and
+    /// before it writes, fails the whole write: no attachment changes, and the
+    /// child's record keeps the version its delete left, which the delete's
+    /// recovery checks. The detach then leaves that child out.
+    #[tokio::test]
+    async fn a_delete_that_starts_during_a_detach_keeps_its_record_and_fails_the_write() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let lead_version = sandbox_record(&state, &lead_id)
+            .await
+            .get_resource_version();
+
+        let plan = plan_provider_detach(
+            &state,
+            &lead_id,
+            0,
+            std::slice::from_ref(&worker_id),
+            "work-github",
+        )
+        .await
+        .unwrap();
+        // As a delete does: a version-checked write of the `Deleting` phase.
+        let planned_version = sandbox_record(&state, &worker_id)
+            .await
+            .get_resource_version();
+        let deleting = state
+            .store
+            .update_message_cas::<Sandbox, _>(&worker_id, planned_version, |sandbox| {
+                sandbox.set_phase(SandboxPhase::Deleting as i32);
+            })
+            .await
+            .unwrap();
+        assert_ne!(deleting.get_resource_version(), planned_version);
+
+        let refused = commit_provider_detach(&state, plan).await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::persistence::PersistenceError::Conflict { .. })
+            ),
+            "the write must fail as a whole"
+        );
+        let lead = sandbox_record(&state, &lead_id).await;
+        assert_eq!(lead.get_resource_version(), lead_version);
+        assert_eq!(lead.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(
+            after.get_resource_version(),
+            deleting.get_resource_version()
+        );
+        assert_eq!(after.spec.as_ref().unwrap().providers, vec!["work-github"]);
+
+        // Read again, the detach leaves the child that is being deleted out.
+        detach_from_lead(&state, "work-github").await;
+        assert!(sandbox_spec(&state, &lead_id).await.providers.is_empty());
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(
+            after.get_resource_version(),
+            deleting.get_resource_version()
+        );
     }
 
     #[tokio::test]

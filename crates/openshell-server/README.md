@@ -574,7 +574,9 @@ across replicas. A parent's delete takes the same key and is refused while a
 child exists or is still being deleted. A parent's policy commit copies the new
 revision into every child; the same pass runs at startup and every 30 seconds.
 Detaching a provider from a parent removes it from its children in the same
-step, under the workspace key, so a later attach does not return it to them.
+store write, under the workspace key, so a later attach does not return it to
+them and a refused detach changes none of them. Each record is written at the
+version that was read, so a child whose delete has started is left alone.
 Configuration, readiness and provider token requests all treat a child's
 provider as attached only while its parent has it.
 
