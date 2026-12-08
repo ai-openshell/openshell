@@ -420,14 +420,12 @@ async fn second_sandbox(state: &Arc<ServerState>) {
         )
         .await
         .unwrap();
-    let pool_route =
-        crate::grpc::service_advertisement::test_support::shared_assignment(state, &sandbox).await;
+    crate::grpc::service_advertisement::test_support::shared_assignment(state, &sandbox).await;
     let config = crate::grpc::policy::build_sandbox_config_snapshot(state, &sandbox)
         .await
         .unwrap();
     let report = SupervisorServiceAdvertisement {
         service_domain: state.config.supervisor_app_listener.domain(),
-        pool_route,
         configuration_instance_id: config.configuration_instance_id,
         config_revision: config.config_revision,
         routes: config.service_routes,

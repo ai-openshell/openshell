@@ -139,13 +139,9 @@ async fn current_endpoint(
     state: &ServerState,
     sandbox: &Sandbox,
     owner: &OwnerGuard,
-    pool_route: &str,
 ) -> Result<Option<crate::supervisor_pool::app_registration::ApplicationAttachment>, Status> {
-    if pool_route.is_empty() {
-        return Ok(None);
-    }
     let endpoint =
-        crate::supervisor_pool::app_registration::endpoint(&state.store, pool_route).await?;
+        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?;
     let Some(endpoint) = endpoint else {
         return Ok(None);
     };
@@ -255,7 +251,7 @@ pub async fn accept(
         }
         let declared = super::service::configured_app_routes(state, &sandbox).await?;
         validate_routes(report, &declared)?;
-        let endpoint = current_endpoint(state, &sandbox, owner, &report.pool_route)
+        let endpoint = current_endpoint(state, &sandbox, owner)
             .await?
             .ok_or_else(|| {
                 Status::failed_precondition("trusted supervisor app endpoint unavailable")
@@ -766,6 +762,7 @@ mod tests {
             "supervisor_instance_assignment",
             "supervisor_instance_owner",
             "supervisor_instance_report",
+            "supervisor_application_assignment",
         ] {
             for row in writer.store.list_by_type(kind, 1000, 0).await.unwrap() {
                 store
@@ -1064,6 +1061,13 @@ pub mod test_support {
             "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
             "workspace": sandbox.object_workspace(), "phase": "published", "writer": "writer", "material_handle": []
         })).await;
+        let binding_id = crate::supervisor_pool::app_assignment::object_id(
+            sandbox.object_id(),
+            identity.runtime_generation.as_str(),
+        );
+        put_authority(state, crate::supervisor_pool::app_assignment::OBJECT_TYPE, &binding_id, &binding_id, serde_json::json!({
+            "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(), "route": route
+        })).await;
         put_authority(state, "supervisor_instance_owner", &format!("supervisor-instance-owner:{route}"), &route, serde_json::json!({
             "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
             "member_id": "host", "process_id": "host-process", "auth_epoch": identity.auth_epoch.get(), "phase": "granted"
@@ -1141,7 +1145,7 @@ pub mod test_support {
         let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
         identity.write(&mut sandbox.metadata.as_mut().unwrap().annotations);
         state.store.put_message(&sandbox).await.unwrap();
-        let pool_route = shared_assignment(&state, &sandbox).await;
+        shared_assignment(&state, &sandbox).await;
         let endpoint = ServiceEndpoint {
             metadata: Some(ObjectMeta {
                 id: "endpoint".into(),
@@ -1181,7 +1185,6 @@ pub mod test_support {
         );
         let report = SupervisorServiceAdvertisement {
             service_domain: "services.example.com".into(),
-            pool_route,
             lease_sequence: 1,
             configuration_instance_id: config.configuration_instance_id,
             config_revision: config.config_revision,

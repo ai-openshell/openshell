@@ -102,10 +102,11 @@ support return `UNIMPLEMENTED`; an absent endpoint prevents registration.
 
 The gateway calls this RPC during authenticated host attachment, persists the
 listener binding with the host process, and reuses it across reconnects while
-the member retains assignments. Installation reports name a pool assignment;
-the gateway validates sandbox generation, ownership, declarations, and observed
-attachment against its durable records. Neither sandbox identity nor ownership
-evidence comes from the endpoint RPC. Replacement processes register again.
+the member retains assignments. The authenticated sandbox identity and runtime
+generation select a durable gateway assignment lookup. Installation reports
+carry only their installed configuration; the gateway supplies the assignment
+and validates ownership, declarations, and observed attachment. Neither sandbox
+identity nor ownership evidence comes from the endpoint RPC. Replacement processes register again.
 This experimental internal contract is version-locked with the gateway and
 driver. The baseline `ComputeDriver` service and the public discovery API retain
 their existing shape.

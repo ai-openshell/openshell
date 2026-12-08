@@ -213,22 +213,40 @@ async fn same_host_process_reconnect_reuses_registration_but_replacement_revalid
 
 #[tokio::test]
 async fn shared_reports_require_a_registered_assignment() {
-    let (state, owner, mut report, probe) = fixture().await;
-    let assignment = report.pool_route.clone();
+    let (state, owner, report, probe) = fixture().await;
     assert_eq!(
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
     register_host(&state).await;
-    for route in ["unassigned-route", ""] {
-        report.pool_route = route.into();
-        assert_eq!(
-            accept(&state, &owner, &report).await.unwrap_err().code(),
-            tonic::Code::FailedPrecondition
-        );
-    }
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>("sandbox")
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::read(
+        &sandbox.metadata.as_ref().unwrap().annotations,
+    )
+    .unwrap();
+    let binding_id = crate::supervisor_pool::app_assignment::object_id(
+        "sandbox",
+        identity.runtime_generation.as_str(),
+    );
+    state
+        .store
+        .delete(
+            crate::supervisor_pool::app_assignment::OBJECT_TYPE,
+            &binding_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        accept(&state, &owner, &report).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-    report.pool_route = assignment;
+    register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
     let row = state
         .store

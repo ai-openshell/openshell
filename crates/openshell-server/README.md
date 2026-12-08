@@ -428,9 +428,13 @@ it does not withdraw an already accepted installation.
 Expired membership records retain their registration while assignments still
 charge that member; unused records remain eligible for normal pool cleanup.
 
-Shared installation reports name their pool assignment. The gateway joins that
-assignment, its ownership term, the host's acknowledged attachment, and the
-registered listener without resolving the Kubernetes Sandbox resource. Runtime
+The gateway resolves the assignment from the authenticated sandbox's immutable
+ID and runtime generation. A durable `supervisor_application_assignment` lookup
+is published and withdrawn atomically with the assignment, including warm
+activation. Installation reports contain their installed configuration without
+an assignment handle. The gateway joins the derived assignment, its ownership
+term, the host's acknowledged attachment, and the registered listener without
+resolving the Kubernetes Sandbox resource. Runtime
 and ingress addresses are separate facts. Kubernetes currently validates the
 listener against the supervisor Pod and Service during host registration.
 The endpoint RPC accepts a member ID and runtime address, and returns the
@@ -448,14 +452,14 @@ flowchart TB
         Gateway[Gateway]
         Driver[Kubernetes compute driver]
         Kube[Kubernetes API: supervisor Pod and Service]
-        Store[(Gateway DB: registrations, assignments and installations)]
+        Store[(Gateway DB: registrations, generation-scoped assignments and installations)]
         Consumer[Discovery consumer]
         Host -->|Authenticated host attach and installation reports| Gateway
         Gateway -->|Desired assignments and service configuration| Host
         Gateway -->|ResolveSupervisorAppEndpoint: member ID and runtime address, at registration| Driver
         Driver -->|Validate listener infrastructure| Kube
         Driver -->|Trusted listener host and port| Gateway
-        Gateway <-->|Bind host process and validate attachment evidence| Store
+        Gateway <-->|Resolve sandbox ID and generation and validate attachment evidence| Store
         Gateway -->|ServiceDiscovery snapshots and watch| Consumer
     end
     subgraph Data[Data plane]
