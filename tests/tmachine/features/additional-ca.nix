@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# A CA that sandboxes trust for egress, whose key tests use to sign their
-# TLS servers' certificates.
+# A gateway trusting an additional destination CA whose key the tests read,
+# for the additional-ca suite and the Docker driver suite in ai-openshell/desktop.
 { dockerBases, podmanBases, ... }:
 {
   bases = dockerBases ++ podmanBases;
