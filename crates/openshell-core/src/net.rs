@@ -21,6 +21,31 @@ use tokio::net::TcpStream;
 
 pub mod nat64;
 
+/// Normalize a TCP forward destination without DNS resolution.
+///
+/// Forward targets must be sandbox loopback addresses. `localhost` uses IPv4
+/// loopback consistently across clients and the gateway.
+///
+/// # Errors
+/// Returns an error for an empty host or a non-loopback destination.
+pub fn normalize_tcp_forward_host(host: &str) -> Result<String, &'static str> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("tcp target host is required");
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1".to_string());
+    }
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| "tcp target host must be loopback")?;
+    if ip.is_loopback() {
+        Ok(ip.to_string())
+    } else {
+        Err("tcp target host must be loopback")
+    }
+}
+
 /// Check if a hostname is a known cloud metadata hostname that resolves to an
 /// always-blocked metadata service.
 ///
@@ -382,6 +407,46 @@ pub fn connect_std_tcp_nodelay_best_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- normalize_tcp_forward_host --
+
+    #[test]
+    fn tcp_forward_host_normalizes_loopback_spellings() {
+        for (host, normalized) in [
+            (" LOCALHOST ", "127.0.0.1"),
+            ("127.2.3.4", "127.2.3.4"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+        ] {
+            assert_eq!(
+                normalize_tcp_forward_host(host),
+                Ok(normalized.to_string()),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_forward_host_rejects_empty_and_non_loopback_hosts() {
+        assert_eq!(
+            normalize_tcp_forward_host(" "),
+            Err("tcp target host is required")
+        );
+        // An IPv4-mapped loopback address, a zone identifier and a bracketed
+        // literal are not loopback IP addresses to the gateway either.
+        for host in [
+            "example.com",
+            "192.0.2.1",
+            "::ffff:127.0.0.1",
+            "::1%lo0",
+            "[::1]",
+        ] {
+            assert_eq!(
+                normalize_tcp_forward_host(host),
+                Err("tcp target host must be loopback"),
+                "{host:?}"
+            );
+        }
+    }
 
     // -- is_known_metadata_hostname --
 
