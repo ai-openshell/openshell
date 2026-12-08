@@ -20,6 +20,24 @@
 #   which is what this lane wants.
 version: 1
 
+# The workload image is now the guest's root filesystem, and Alpine is not
+# usr-merged: its binaries live in /bin and /sbin, which the network baseline
+# paths do not include. List them explicitly (a usr-merged image would not
+# need this).
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /bin
+    - /sbin
+    - /usr
+    - /lib
+    - /etc
+    - /proc
+    - /dev/urandom
+  read_write:
+    - /tmp
+    - /dev/null
+
 network_policies:
   l4_allowed:
     name: l4-allowed

@@ -293,6 +293,11 @@ main() {
             return 1
         }
         ts "boundary from the boot image (${BOUNDARY_BIN})"
+        # The init's staged PATH must not reach the workload: /run/openshell is
+        # outside the workload's Landlock exec policy (so applets there fail
+        # with EACCES) and the workload image's own PATH is what its tooling
+        # expects. Reset it to the image's conventional search path.
+        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         ts "launching capability-free boundary as ${launch_uid}:${launch_gid}"
         # shellcheck disable=SC2086
         "${BOUNDARY_BIN}" launch-capability-free \

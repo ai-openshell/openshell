@@ -36,6 +36,10 @@ OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
 SANDBOX_NAMESPACE="${OPENSHELL_KUBEVIRT_NAMESPACE:-kubevirt-sandboxes}"
 NAME="${OPENSHELL_KUBEVIRT_SPLIT_NAME:-kubevirt-split}"
 WORKLOAD_IMAGE="${OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE:-ubuntu:24.04}"
+# The lane needs one writable path that lives on the guest's *overlay* (not the
+# workspace PVC) to show where the workload's writes land and that they are
+# discarded on stop: split-policy.yaml grants /var/tmp read-write.
+SPLIT_POLICY="${ROOT}/e2e/kubevirt/split-policy.yaml"
 VM_SELECTOR="openshell.ai/sandbox-name=${NAME}"
 
 step() { echo; echo "=== $* ==="; }
@@ -96,10 +100,9 @@ kubectl delete vm -n "${SANDBOX_NAMESPACE}" -l "${VM_SELECTOR}" --wait=true \
     --ignore-not-found >/dev/null 2>&1 || true
 kubectl delete pod,svc,secret,pvc,netpol -n "${SANDBOX_NAMESPACE}" \
     -l "${VM_SELECTOR}" --ignore-not-found >/dev/null 2>&1 || true
-# No --policy: this lane is about the disk layout, and the image needs no
-# network access to prove it.
 "${OPENSHELL_CLI}" sandbox create --detach --name "${NAME}" \
     --from "${WORKLOAD_IMAGE}" \
+    --policy "${SPLIT_POLICY}" \
     -- /bin/sleep infinity || fail "sandbox create failed"
 wait_for_phase Ready
 SBX_ID="$(vm_jsonpath '{.items[0].metadata.labels.openshell\.ai/sandbox-id}')"
@@ -111,7 +114,7 @@ grep -q "^ID=ubuntu" "${WORKDIR}/os-release.log" \
     || fail "/etc/os-release is not the workload image's (expected ubuntu)"
 grep -qE '^VERSION_ID="?24\.04' "${WORKDIR}/os-release.log" \
     || fail "/etc/os-release is not ubuntu:24.04"
-exec_in_sandbox cat /.openshell-image | tee "${WORKDIR}/image.log"
+exec_in_sandbox cat /etc/openshell-image | tee "${WORKDIR}/image.log"
 grep -qx "reference=${WORKLOAD_IMAGE}" "${WORKDIR}/image.log" \
     || fail "the prepared filesystem does not record the requested reference"
 DIGEST="$(sed -n 's/^digest=sha256:\(.*\)$/\1/p' "${WORKDIR}/image.log")"
@@ -156,9 +159,13 @@ exec_in_sandbox sh -c 'mount | grep -q " /run/lower .*ro,"' \
     || fail "the image disk is not mounted read-only"
 
 step "4/6 the writable layer is per-boot and never the image disk"
-exec_in_sandbox sh -c 'echo root-write-ok > /root-write-marker && cat /root-write-marker' \
+# /var/tmp is granted read-write by split-policy.yaml and is on the guest's
+# root filesystem, i.e. the overlay's writable upper (the emptyDisk).
+exec_in_sandbox sh -c 'echo root-write-ok > /var/tmp/overlay-marker && cat /var/tmp/overlay-marker' \
     | grep -qx root-write-ok || fail "the workload cannot write its root filesystem"
-exec_in_sandbox sh -c 'test ! -e /run/lower/root-write-marker' \
+# The image disk is the overlay's lower layer, mounted read-only: the same
+# path must not appear there.
+exec_in_sandbox sh -c 'test ! -e /run/lower/var/tmp/overlay-marker' \
     || fail "a workload write reached the read-only image disk"
 echo "root writes land in the writable overlay, not the image disk"
 
@@ -168,7 +175,7 @@ step "5/6 NEGATIVE: the workload cannot change what boots"
 for target in \
     /run/openshell/openshell-sandbox \
     /run/openshell/init \
-    /run/lower/.openshell-image; do
+    /run/lower/etc/openshell-image; do
     if exec_in_sandbox sh -c "echo tampered > ${target}"; then
         fail "the workload replaced ${target}"
     fi
@@ -184,13 +191,19 @@ if exec_in_sandbox sh -c 'cp /run/openshell/openshell-sandbox /tmp/fake && chmod
     fail "the workload can copy the boundary and make it setuid"
 fi
 echo "no shadow boundary, no setuid escalation"
-# The image disk itself must be unmodifiable from inside the guest as well:
-# the loop device is attached read-only, so even writing the raw device fails.
-if exec_in_sandbox sh -c 'losetup -a 2>/dev/null | grep -q "rootfs.ext4" && \\
-    dd if=/dev/zero of=$(losetup -a | sed -n "s|^\(/dev/loop[0-9]*\):.*rootfs.ext4.*|\1|p" | head -1) bs=1 count=1'; then
-    fail "the image disk's loop device is writable from the guest"
+# The image disk is attached read-only at the device level, not only mounted
+# read-only: the kernel reports the loop device's read-only flag, and the block
+# device itself refuses writes.
+LOOP_NAME="$(exec_in_sandbox sh -c \
+    'losetup -a | sed -n "s|^/dev/\(loop[0-9]*\):.*rootfs.ext4.*|\1|p" | head -1')"
+[ -n "${LOOP_NAME}" ] || fail "the guest does not report the image disk's loop device"
+LOOP_RO="$(exec_in_sandbox cat "/sys/block/${LOOP_NAME}/ro" | tr -d '[:space:]')"
+[ "${LOOP_RO}" = "1" ] \
+    || fail "the kernel does not report /dev/${LOOP_NAME} as read-only (got '${LOOP_RO}')"
+if exec_in_sandbox sh -c "printf x > /dev/${LOOP_NAME}"; then
+    fail "the image disk's block device accepted a write from the workload"
 fi
-echo "the image disk is read-only at the device level too"
+echo "the image disk is attached read-only at the device level (/dev/${LOOP_NAME}, ro=1)"
 
 step "6/6 stop/start reuses the shared image disk and wipes the writable layer"
 BEFORE_UID="$(vm_jsonpath '{.items[0].metadata.uid}')"
@@ -205,14 +218,14 @@ wait_for_phase Ready
 AFTER_UID="$(vm_jsonpath '{.items[0].metadata.uid}')"
 [ "${BEFORE_UID}" = "${AFTER_UID}" ] || fail "the VirtualMachine was replaced across start"
 # The per-boot wipe: the marker written in step 4 must be gone.
-if exec_in_sandbox sh -c 'test -e /root-write-marker'; then
+if exec_in_sandbox sh -c 'test -e /var/tmp/overlay-marker'; then
     fail "the writable layer survived stop/start (the per-boot wipe is broken)"
 fi
 # The same cache PVC is still attached: the image was not re-prepared under a
 # different name.
 AFTER_PVC="$(vm_jsonpath '{.items[0].metadata.annotations.openshell\.ai/kubevirt-workload-image-disk}')"
 [ "${IMAGE_PVC}" = "${AFTER_PVC}" ] || fail "the workload image disk changed across start"
-exec_in_sandbox grep -qx "reference=${WORKLOAD_IMAGE}" /.openshell-image \
+exec_in_sandbox grep -qx "reference=${WORKLOAD_IMAGE}" /etc/openshell-image \
     || fail "the restarted guest is not on the same image disk"
 echo "same VM, same shared image disk; the writable layer was wiped"
 

@@ -95,7 +95,13 @@ mount -t overlay overlay \
 # root. This is a freshness measure (the workload is unprivileged and cannot
 # write these root-owned paths), not a trust boundary.
 mkdir -p /sysroot/run
-mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /sysroot/run
+# mode=1777, not 0755: the capability-free boundary runs as the workload's
+# unprivileged identity and creates its supervisor CA material under /run
+# (`/run/openshell-supervisor-ca`, the sandbox backend's fixed path). This is
+# the same mode a plain `mount -t tmpfs` on /run gives, which is how the
+# guest init mounted it before the boot init took over. The staged operator
+# paths inside stay root-owned, so the workload still cannot replace them.
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /sysroot/run
 mkdir -p /sysroot/run/openshell
 cp /opt/openshell/init /sysroot/run/openshell/init
 cp /usr/local/bin/openshell-sandbox /sysroot/run/openshell/openshell-sandbox
