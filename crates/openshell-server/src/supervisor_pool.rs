@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+pub mod app_assignment;
 pub mod app_registration;
 mod prepared;
 #[cfg(test)]
@@ -1511,6 +1512,15 @@ impl SupervisorPool {
             if let Some(admission) = &admission {
                 writes.push(admission.clone());
             }
+            if let Some(record) = admitting {
+                let payload = AssignmentPayload {
+                    phase: RecordPhase::Published,
+                    ..record.payload.clone()
+                };
+                if let Some(binding) = app_assignment::publish(&self.store, &payload).await? {
+                    writes.push(binding);
+                }
+            }
             #[cfg(test)]
             if admission.is_some() && lock(&self.hooks.fail_admission).take().is_some() {
                 return Err(PersistenceError::Database(
@@ -1985,18 +1995,26 @@ impl SupervisorPool {
             }
         }
         payload.phase = phase;
-        let published = self
-            .store
-            .put_if(
-                ASSIGNMENT_OBJECT_TYPE,
-                &id,
-                &payload.route,
-                "",
-                &encode(&payload)?,
-                None,
-                WriteCondition::MatchResourceVersion(reservation),
-            )
-            .await;
+        let published = async {
+            let mut writes = vec![AtomicWrite::Update {
+                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                id: id.clone(),
+                payload: serde_json::to_vec(&payload)
+                    .map_err(|error| PersistenceError::Encode(error.to_string()))?,
+                expected_version: reservation,
+            }];
+            if let Some(binding) = app_assignment::publish(&self.store, &payload).await? {
+                writes.push(binding);
+            }
+            self.store
+                .write_atomically(&writes)
+                .await?
+                .remove(0)
+                .ok_or_else(|| {
+                    PersistenceError::Encode("missing assignment publication result".into())
+                })
+        }
+        .await;
         match published {
             Ok(written) => {
                 let record = AssignmentRecord {
@@ -3868,18 +3886,20 @@ mod tests {
                 pool_id: None,
                 claim_operation_id: None,
             };
-            self.store
-                .put_if(
-                    ASSIGNMENT_OBJECT_TYPE,
-                    &assignment_object_id(route, &payload.writer),
-                    route,
-                    "",
-                    &serde_json::to_vec(&payload).unwrap(),
-                    None,
-                    WriteCondition::MustCreate,
-                )
+            let mut writes = vec![AtomicWrite::Create {
+                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                id: assignment_object_id(route, &payload.writer),
+                name: route.into(),
+                workspace: String::new(),
+                payload: serde_json::to_vec(&payload).unwrap(),
+            }];
+            if let Some(binding) = app_assignment::publish(&self.store, &payload)
                 .await
-                .unwrap();
+                .unwrap()
+            {
+                writes.push(binding);
+            }
+            self.store.write_atomically(&writes).await.unwrap();
         }
 
         /// The launch-term owner of `route`, written directly.
@@ -6181,6 +6201,146 @@ mod tests {
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn application_assignment_lookup_scopes_generations_and_survives_stale_withdrawal() {
+        let fixture = Fixture::new().await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .sandbox("sandbox-b", "generation-1", SandboxPhase::Ready)
+            .await;
+        let pool = fixture.replica("gw-a");
+        let first = pool
+            .record_assignment(&assignment("rt-first", "sandbox-a", "generation-1"))
+            .await
+            .unwrap();
+        pool.record_assignment(&assignment("rt-second", "sandbox-b", "generation-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            app_assignment::route(&fixture.store, "sandbox-a", "generation-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt-first")
+        );
+        assert!(
+            app_assignment::route(&fixture.store, "sandbox-a", "generation-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pool.retire_assignment(&first).await.unwrap();
+        assert!(
+            app_assignment::route(&fixture.store, "sandbox-a", "generation-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pool.record_assignment(&assignment("rt-replacement", "sandbox-a", "generation-2"))
+            .await
+            .unwrap();
+        assert!(pool.retire_assignment(&first).await.is_err());
+        assert_eq!(
+            app_assignment::route(&fixture.store, "sandbox-a", "generation-2")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt-replacement")
+        );
+        assert_eq!(
+            app_assignment::route(&fixture.store, "sandbox-b", "generation-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt-second")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_admission_does_not_publish_an_application_assignment_lookup() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .sandbox("sandbox", "generation-1", SandboxPhase::Ready)
+            .await;
+        let pool = fixture.replica("gw-a");
+        let recording = pool
+            .record_admitting(&assignment("rt-route", "sandbox", "generation-1"))
+            .await
+            .unwrap();
+        assert!(
+            app_assignment::route(&fixture.store, "sandbox", "generation-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fixture
+            .store
+            .delete(
+                ASSIGNMENT_OBJECT_TYPE,
+                &assignment_object_id("rt-route", &recording.record.payload.writer),
+            )
+            .await
+            .unwrap();
+        let owner = OwnerPayload {
+            route: "rt-route".into(),
+            sandbox_id: "sandbox".into(),
+            generation: "generation-1".into(),
+            member_id: "m1".into(),
+            process_id: "p1".into(),
+            auth_epoch: 1,
+            supervisor_instance_id: None,
+            gateway_token_id: None,
+            phase: OwnerPhase::Granted,
+            previous_member_id: None,
+        };
+        assert!(matches!(
+            pool.transition_admitting("rt-route", None, Some(&owner), Some(&recording.record))
+                .await
+                .unwrap(),
+            Transition::InstanceChanged
+        ));
+        assert!(
+            app_assignment::route(&fixture.store, "sandbox", "generation-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(pool.capacity("m1").await.unwrap().payload.routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_route_cannot_replace_a_generation_lookup() {
+        let fixture = Fixture::new().await;
+        fixture
+            .sandbox("sandbox", "generation-1", SandboxPhase::Ready)
+            .await;
+        let pool = fixture.replica("gw-a");
+        pool.record_assignment(&assignment("rt-first", "sandbox", "generation-1"))
+            .await
+            .unwrap();
+        assert!(
+            pool.record_assignment(&assignment("rt-other", "sandbox", "generation-1"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            app_assignment::route(&fixture.store, "sandbox", "generation-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt-first")
+        );
+        assert!(
+            pool.assignment("rt-other")
+                .await
+                .unwrap()
+                .is_none_or(|record| record.payload.phase != RecordPhase::Published)
         );
     }
 

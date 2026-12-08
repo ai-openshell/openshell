@@ -292,12 +292,6 @@ impl Routes {
                     SupervisorServiceAdvertisement::default()
                 } else {
                     SupervisorServiceAdvertisement {
-                        pool_route: routes
-                            .registration
-                            .as_ref()
-                            .map_or_else(String::new, |registration| {
-                                registration.router.pool_route.clone()
-                            }),
                         service_domain: routes
                             .registration
                             .as_ref()
@@ -589,7 +583,6 @@ pub struct BoundListener {
 /// between instances: TLS streams are handed to the owning instance runtime.
 #[derive(Clone, Default)]
 pub struct Router {
-    pool_route: String,
     domain: String,
     limits: Arc<AppListenerConfig>,
     registrations: Arc<Mutex<BTreeMap<String, mpsc::Sender<Accepted>>>>,
@@ -752,11 +745,6 @@ impl Drop for Handle {
 }
 
 impl Router {
-    pub(crate) fn with_pool_route(mut self, route: String) -> Self {
-        self.pool_route = route;
-        self
-    }
-
     pub(crate) fn instance(&self, sandbox: &str) -> Result<InstanceListener> {
         if !openshell_core::app_listener::valid_dns_label(sandbox) || sandbox.contains("--") {
             return Err(miette::miette!(
@@ -1342,21 +1330,6 @@ mod tests {
         assert!(
             source.snapshot().report.routes.is_empty(),
             "a stopped attachment cannot revive"
-        );
-    }
-
-    #[test]
-    fn shared_installation_reports_carry_the_assignment_handle() {
-        let dispatcher = Router::default().with_pool_route("runtime-assignment".into());
-        let instance = dispatcher.instance("sandbox-a").unwrap();
-        let routes = instance.routes;
-        routes
-            .sender
-            .send_modify(|snapshot| snapshot.installed = true);
-        routes.serving.store(true, Ordering::Release);
-        assert_eq!(
-            routes.installation_source().snapshot().pool_route,
-            "runtime-assignment"
         );
     }
 

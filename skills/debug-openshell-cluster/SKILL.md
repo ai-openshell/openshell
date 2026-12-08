@@ -1965,6 +1965,8 @@ through `ResolveSupervisorAppEndpoint(member_id, runtime_address)` when a new
 process attaches. Reconnects of that process reuse its persisted
 registration. Installation reports then validate against gateway assignment and
 attachment records without looking up individual Kubernetes Sandbox resources.
+The gateway selects the assignment through a durable lookup by immutable sandbox
+ID and runtime generation; the supervisor report supplies no assignment handle.
 For a host that cannot attach, check the Pod's app port, listener environment,
 runtime address and configured Service selector. Kubernetes API availability is
 required for a new process registration, not for each installed service.

@@ -71,9 +71,30 @@ pub async fn register(
     }))
 }
 
-pub async fn endpoint(store: &Store, route: &str) -> Result<Option<ApplicationAttachment>, Status> {
+pub async fn endpoint(
+    store: &Store,
+    sandbox: &openshell_core::proto::Sandbox,
+) -> Result<Option<ApplicationAttachment>, Status> {
+    use openshell_core::ObjectId as _;
+    let identity = sandbox
+        .metadata
+        .as_ref()
+        .and_then(|metadata| {
+            crate::auth::sandbox_session::PersistedSandboxIdentity::read(&metadata.annotations).ok()
+        })
+        .ok_or_else(|| Status::failed_precondition("sandbox attachment identity unavailable"))?;
+    let Some(route) = super::app_assignment::route(
+        store,
+        sandbox.object_id(),
+        identity.runtime_generation.as_str(),
+    )
+    .await
+    .map_err(|_| Status::unavailable("application assignment lookup unavailable"))?
+    else {
+        return Ok(None);
+    };
     let Some(owner) = store
-        .get(OWNER_OBJECT_TYPE, &owner_object_id(route))
+        .get(OWNER_OBJECT_TYPE, &owner_object_id(&route))
         .await
         .map_err(|_| Status::unavailable("supervisor assignment storage unavailable"))?
     else {
@@ -96,7 +117,7 @@ pub async fn endpoint(store: &Store, route: &str) -> Result<Option<ApplicationAt
     Ok(member.app_endpoint.map(|endpoint| ApplicationAttachment {
         host: endpoint.host,
         port: endpoint.port,
-        pool_route: route.to_string(),
+        pool_route: route,
         ownership_epoch: owner.auth_epoch,
     }))
 }
