@@ -2231,81 +2231,87 @@ pub(super) async fn handle_list_sandboxes(
 ) -> Result<Response<ListSandboxesResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let request = request.into_inner();
-    let (workspace, parent_id) =
-        if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
+    let (workspace, parent) = if let crate::auth::principal::Principal::Sandbox(caller) = &principal
+    {
+        ensure_child_sandboxes_enabled(state)?;
+        if !request.label_selector.is_empty() {
+            crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+        }
+        // A sandbox caller (only through `/mcp`) lists its own children, in
+        // its own workspace, whatever scope or parent the request names.
+        let caller = state
+            .store
+            .get_message::<Sandbox>(&caller.sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        (
+            Some(caller.object_workspace().to_string()),
+            Some(openshell_core::proto::SandboxParent {
+                name: caller.object_name().to_string(),
+                id: caller.object_id().to_string(),
+            }),
+        )
+    } else {
+        let scope = authorize_list_workspace_selector(
+            &state.store,
+            &state.admin_role,
+            &principal,
+            request.workspace_scope.as_ref(),
+            MinWorkspaceRole::User,
+        )
+        .await?;
+        // Authorization comes first, as without child sandboxes, so a
+        // caller with no access learns nothing from the checks below.
+        if !request.label_selector.is_empty() {
+            crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+        }
+        if !request.parent.is_empty() {
             ensure_child_sandboxes_enabled(state)?;
-            if !request.label_selector.is_empty() {
-                crate::grpc::validation::validate_label_selector(&request.label_selector)?;
-            }
-            // A sandbox caller (only through `/mcp`) lists its own children, in
-            // its own workspace, whatever scope or parent the request names.
-            let caller = state
-                .store
-                .get_message::<Sandbox>(&caller.sandbox_id)
-                .await
-                .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
-                .ok_or_else(|| Status::not_found("sandbox not found"))?;
-            (
-                Some(caller.object_workspace().to_string()),
-                Some(caller.object_id().to_string()),
-            )
+        }
+        let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
+            None
         } else {
-            let scope = authorize_list_workspace_selector(
-                &state.store,
-                &state.admin_role,
-                &principal,
-                request.workspace_scope.as_ref(),
-                MinWorkspaceRole::User,
-            )
-            .await?;
-            // Authorization comes first, as without child sandboxes, so a
-            // caller with no access learns nothing from the checks below.
-            if !request.label_selector.is_empty() {
-                crate::grpc::validation::validate_label_selector(&request.label_selector)?;
-            }
-            if !request.parent.is_empty() {
-                ensure_child_sandboxes_enabled(state)?;
-            }
-            let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-                None
-            } else {
-                let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-                    unreachable!("all-workspaces scope handled above")
-                };
-                let workspace =
-                    super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-                        .await?
-                        .name;
-                Some(workspace)
+            let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
+                unreachable!("all-workspaces scope handled above")
             };
-            // Names are unique only within a workspace, so the parent is resolved
-            // there, once, and filtered on by id.
-            let parent_id = if request.parent.is_empty() {
-                None
-            } else {
-                let Some(workspace) = workspace.as_deref() else {
-                    return Err(Status::invalid_argument(
-                        "a parent filter needs a single workspace",
-                    ));
-                };
-                let parent = state
-                    .store
-                    .get_message_by_name::<Sandbox>(workspace, &request.parent)
-                    .await
-                    .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
-                    .ok_or_else(|| {
-                        Status::not_found(format!("parent sandbox '{}' not found", request.parent))
-                    })?;
-                Some(parent.object_id().to_string())
-            };
-            (workspace, parent_id)
+            let workspace =
+                super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
+                    .await?
+                    .name;
+            Some(workspace)
         };
+        // Names are unique only within a workspace, so the parent is resolved
+        // there, once, and filtered on by id.
+        let parent = if request.parent.is_empty() {
+            None
+        } else {
+            let Some(workspace) = workspace.as_deref() else {
+                return Err(Status::invalid_argument(
+                    "a parent filter needs a single workspace",
+                ));
+            };
+            let parent = state
+                .store
+                .get_message_by_name::<Sandbox>(workspace, &request.parent)
+                .await
+                .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+                .ok_or_else(|| {
+                    Status::not_found(format!("parent sandbox '{}' not found", request.parent))
+                })?;
+            Some(openshell_core::proto::SandboxParent {
+                name: parent.object_name().to_string(),
+                id: parent.object_id().to_string(),
+            })
+        };
+        (workspace, parent)
+    };
     let scope_fingerprint = workspace.as_deref().unwrap_or("*");
     // The parent's id, not its name, so a token stops working if the parent
     // is deleted and a new sandbox takes its name.
     let mut fingerprint = vec![scope_fingerprint, request.label_selector.as_str()];
-    if let Some(parent_id) = parent_id.as_deref() {
-        fingerprint.push(parent_id);
+    if let Some(parent) = &parent {
+        fingerprint.push(&parent.id);
     }
     let pagination = Pagination::new(
         request.page_size,
@@ -2323,12 +2329,15 @@ pub(super) async fn handle_list_sandboxes(
             label_selector: selector,
         },
     };
-    if let Some(parent_id) = parent_id {
+    if let Some(parent) = parent {
         let (sandboxes, next_cursor) =
-            list_children_page(state, query, after, pagination.page_size(), &parent_id).await?;
+            list_children_page(state, query, after, pagination.page_size(), &parent.id).await?;
         return Ok(Response::new(ListSandboxesResponse {
             sandboxes,
             next_page_token: pagination.next_object_token(next_cursor.as_ref()),
+            // Tells the client the filter was applied: a gateway that
+            // predates child sandboxes ignores it and sets nothing here.
+            parent: Some(parent),
         }));
     }
     let page = state
@@ -2340,6 +2349,7 @@ pub(super) async fn handle_list_sandboxes(
     Ok(Response::new(ListSandboxesResponse {
         sandboxes: page.messages,
         next_page_token,
+        parent: None,
     }))
 }
 
@@ -9832,6 +9842,35 @@ mod tests {
         .unwrap()
         .into_inner();
         assert!(listed.sandboxes.is_empty());
+    }
+
+    /// A list by parent names the parent it listed, so a client can tell it
+    /// from the unfiltered list a gateway without child sandboxes returns.
+    #[tokio::test]
+    async fn a_list_by_parent_names_the_parent_it_listed() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+
+        // Also for a parent with no children: an empty page still says so.
+        let by_parent = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("lead", 100, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(by_parent.sandboxes.is_empty());
+        let parent = by_parent.parent.expect("the reply names the parent");
+        assert_eq!((parent.name.as_str(), parent.id), ("lead", lead_id));
+
+        let plain = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("", 100, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(plain.parent.is_none());
     }
 
     #[tokio::test]

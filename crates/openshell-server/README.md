@@ -566,6 +566,10 @@ off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
 sync, refuses a list by parent, and a delete or a provider detach takes no
 extra lock and reads nothing extra.
 
+A list by parent names that parent in its reply (`ListSandboxesResponse.parent`),
+which a gateway without child sandboxes cannot do, so the CLI uses it to
+tell a filtered list from an unfiltered one.
+
 A child records its parent's name and id, copies its parent's latest policy
 when it is created, and may use only providers its parent has. Creating a
 child, or attaching a provider to one, takes the parent's sandbox key with the

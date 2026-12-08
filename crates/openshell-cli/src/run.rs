@@ -3507,17 +3507,11 @@ pub async fn sandbox_list(
         .into_diagnostic()?;
 
     let response = response.into_inner();
+    if parent.is_some() {
+        ensure_parent_filter_was_applied(&response)?;
+    }
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
-    if let Some(parent) = parent {
-        ensure_parent_filter_was_applied(parent, &sandboxes)?;
-        if sandboxes.is_empty() {
-            // An empty page proves nothing: a gateway that ignores the
-            // filter also returns one for an empty workspace, or when the
-            // selector matches no sandbox.
-            ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
-        }
-    }
 
     if crate::output::print_paginated_output_collection(
         output,
@@ -3810,17 +3804,13 @@ fn parent_column_label(
     }
 }
 
-/// Check a list by parent against a gateway that predates child sandboxes.
-/// Such a gateway ignores the filter and returns the workspace's sandboxes,
-/// none of which is a child of `parent`.
-fn ensure_parent_filter_was_applied(parent: &str, sandboxes: &[Sandbox]) -> Result<()> {
-    let children_only = sandboxes.iter().all(|sandbox| {
-        sandbox
-            .parent
-            .as_ref()
-            .is_some_and(|link| link.name == parent)
-    });
-    if children_only {
+/// Check that a list by parent was filtered. A gateway that supports child
+/// sandboxes names the parent it listed in its reply. One that predates them
+/// ignores the filter, returns the workspace's sandboxes, and names none.
+fn ensure_parent_filter_was_applied(
+    response: &openshell_core::proto::ListSandboxesResponse,
+) -> Result<()> {
+    if response.parent.is_some() {
         return Ok(());
     }
     Err(miette::miette!(
@@ -3831,12 +3821,14 @@ fn ensure_parent_filter_was_applied(parent: &str, sandboxes: &[Sandbox]) -> Resu
 /// Check that the gateway knows about parents before a create names one. A
 /// gateway that predates child sandboxes ignores the field and would create
 /// an independent sandbox under the ordinary rules, so nothing is sent to it.
+/// A gateway that supports them also says here when the parent is missing,
+/// before anything is staged.
 async fn ensure_gateway_supports_parent(
     client: &mut GrpcClient,
     parent: &str,
     workspace: &str,
 ) -> Result<()> {
-    let children = client
+    let response = client
         .list_sandboxes(ListSandboxesRequest {
             page_size: 1,
             parent: parent.to_string(),
@@ -3844,29 +3836,15 @@ async fn ensure_gateway_supports_parent(
             ..Default::default()
         })
         .await
-        .into_diagnostic()?
-        .into_inner()
-        .sandboxes;
-    ensure_parent_filter_was_applied(parent, &children)?;
-    if children.is_empty() {
-        // An old gateway with an empty workspace also returns nothing. The
-        // parent has to exist either way, and on an old gateway it then
-        // shows up in the list above.
-        client
-            .get_sandbox(GetSandboxRequest {
-                name: parent.to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
-            })
-            .await
-            .map_err(|status| {
-                if status.code() == Code::NotFound {
-                    miette::miette!("parent sandbox '{parent}' not found")
-                } else {
-                    miette::miette!("failed to look up parent sandbox '{parent}': {status}")
-                }
-            })?;
-    }
-    Ok(())
+        .map_err(|status| {
+            if status.code() == Code::NotFound {
+                miette::miette!("parent sandbox '{parent}' not found")
+            } else {
+                miette::miette!("failed to look up parent sandbox '{parent}': {status}")
+            }
+        })?
+        .into_inner();
+    ensure_parent_filter_was_applied(&response)
 }
 
 /// PARENT column labels by parent id. A parent listed in the same response

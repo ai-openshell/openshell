@@ -1794,6 +1794,12 @@ message ListSandboxesResponse {
   repeated Sandbox sandboxes = 1;
   // Token for the next page. Empty when there are no subsequent pages.
   string next_page_token = 2;
+  // EXPERIMENTAL: The parent whose children this response lists, set when
+  // the request named a parent. A gateway that predates child sandboxes
+  // ignores the request's `parent` and leaves this unset, so a client can
+  // tell that the list was not filtered. This API and its behavior may
+  // change or be removed.
+  SandboxParent parent = 3;
 }
 
 // List providers attached to a sandbox response.

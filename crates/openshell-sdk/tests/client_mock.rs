@@ -646,6 +646,7 @@ impl OpenShell for TestOpenShell {
             return Ok(Response::new(proto::ListSandboxesResponse {
                 sandboxes,
                 next_page_token,
+                parent: None,
             }));
         }
         Ok(Response::new(proto::ListSandboxesResponse {
@@ -654,6 +655,7 @@ impl OpenShell for TestOpenShell {
                 sandbox_with_phase("beta", proto::SandboxPhase::Provisioning),
             ],
             next_page_token: String::new(),
+            parent: None,
         }))
     }
 
