@@ -520,7 +520,7 @@ mod linux {
         config: &BoundaryConfig,
         policy: &SandboxPolicyWire,
     ) -> Result<(), String> {
-        if !config.resource_claims.contains_key("vm.generation") {
+        if !openshell_sandbox_backend::boundary_protocol::is_vm_guest(&config.resource_claims) {
             return Ok(());
         }
         let identity = &config.workload_identity;

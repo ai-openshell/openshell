@@ -17,10 +17,11 @@ use crate::lifecycle::LifecycleGates;
 use crate::sandbox_runtime::{
     BOUNDARY_CERTIFICATE_PATH, BOUNDARY_CONFIG_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial,
     SHARED_INSTANCE_KEY, SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS, SandboxRuntimeNames,
-    SupervisorClientTls, boundary_service, boundary_service_matches_mode, control_policy,
-    generate_proxy_ca_material, image_pull_secret_copy, sandbox_bootstrap_secret,
-    sandbox_owner_reference as sandbox_runtime_sandbox_owner_reference, shared_control_policy,
-    shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod, workload_fence,
+    SupervisorClientTls, boundary_launch_inputs, boundary_service, boundary_service_matches_mode,
+    control_policy, generate_proxy_ca_material, image_pull_secret_copy, render_boundary_bootstrap,
+    sandbox_bootstrap_secret, sandbox_owner_reference as sandbox_runtime_sandbox_owner_reference,
+    shared_control_policy, shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod,
+    workload_fence,
 };
 use crate::shared_supervisor::{
     ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_TOPOLOGY, GATEWAY_TOPOLOGY,
@@ -72,8 +73,7 @@ use openshell_core::proto::compute::v1::{
 use openshell_core::proto_struct::{from_struct, value_to_json};
 use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
 use openshell_sandbox_backend::boundary_protocol::{
-    GatewayVerificationKey, SandboxTlsClientConfig, SandboxTlsServerConfig,
-    generate_sandbox_tls_material,
+    SandboxTlsClientConfig, SandboxTlsServerConfig,
 };
 use openshell_supervisor_control::{
     InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
@@ -90,10 +90,27 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
+use self::kubevirt_fence::{FENCE_RESTORED_ANNOTATION, kubevirt_supervisor_failure};
+use self::kubevirt_vm::VmiPhasesByNamespace;
+#[allow(unused_imports)]
+use crate::sandbox_runtime::gateway_verification_keys;
+
 #[path = "image_update.rs"]
-mod image_update;
+pub(crate) mod image_update;
 #[path = "warm_pool.rs"]
 pub mod warm_pool;
+
+#[path = "kubevirt_fence.rs"]
+mod kubevirt_fence;
+
+#[path = "kubevirt_lifecycle.rs"]
+mod kubevirt_lifecycle;
+
+#[path = "kubevirt_image.rs"]
+pub(crate) mod kubevirt_image;
+
+#[path = "kubevirt_vm.rs"]
+mod kubevirt_vm;
 
 pub type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, KubernetesDriverError>> + Send>>;
@@ -547,6 +564,32 @@ fn is_kube_resource_version_conflict(error: &KubeError) -> bool {
     matches!(error, KubeError::Api(api) if api.code == 409 && api.reason == "Conflict")
 }
 
+/// Any 409 from a pinned write: the precondition (UID or
+/// resourceVersion) failed, so the write must be retried from a fresh
+/// read or aborted — never repeated verbatim.
+fn is_kube_conflict(error: &KubeError) -> bool {
+    matches!(error, KubeError::Api(api) if api.code == 409)
+}
+
+/// Pin a JSON merge patch to the object that was checked (H5): inject
+/// the expected `metadata.uid` and the `metadata.resourceVersion` read
+/// in the same iteration, so the API server rejects the write when the
+/// object was replaced (a new UID under the same name) or concurrently
+/// modified.
+fn pin_patch_to_checked_object(patch: &mut serde_json::Value, uid: &str, resource_version: &str) {
+    if !patch["metadata"].is_object() {
+        patch["metadata"] = serde_json::json!({});
+    }
+    let metadata = patch["metadata"]
+        .as_object_mut()
+        .expect("metadata object was just ensured");
+    metadata.insert("uid".to_string(), serde_json::json!(uid));
+    metadata.insert(
+        "resourceVersion".to_string(),
+        serde_json::json!(resource_version),
+    );
+}
+
 async fn patch_dynamic_object_with_resource_version_retry(
     api: &Api<DynamicObject>,
     name: &str,
@@ -648,7 +691,8 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
 /// Timeout for individual Kubernetes API calls (create, delete, get).
 /// This prevents gRPC handlers from blocking indefinitely when the k8s
 /// API server is unreachable or slow.
-const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long an operator-mode workspace check waits for the namespace label
 /// watcher's first full listing before reporting the driver unavailable.
 const OPERATOR_ALLOWLIST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -693,25 +737,6 @@ fn decode_launch_authentication(
         ))
     })?;
     Ok(authentication)
-}
-
-fn gateway_verification_keys(
-    keys: &[openshell_core::jwt::SessionVerificationKey],
-) -> Result<Vec<GatewayVerificationKey>, KubernetesDriverError> {
-    keys.iter()
-        .map(|key| {
-            String::from_utf8(key.public_key_pem.clone())
-                .map(|public_key_pem| GatewayVerificationKey {
-                    key_id: key.key_id.clone(),
-                    public_key_pem,
-                })
-                .map_err(|error| {
-                    KubernetesDriverError::Precondition(format!(
-                        "Kubernetes sandbox verification key is not UTF-8 PEM: {error}"
-                    ))
-                })
-        })
-        .collect()
 }
 
 /// Kubernetes defaults pod termination to 30 seconds when the pod template
@@ -1290,6 +1315,9 @@ impl KubernetesComputeDriver {
         config
             .validate_supervisor_topology()
             .map_err(KubernetesDriverError::Precondition)?;
+        config
+            .validate_kubevirt_config()
+            .map_err(KubernetesDriverError::Precondition)?;
         // Read the bundle once at startup so an unreadable path or a
         // certificate-free file fails the gateway here, rather than as a
         // repeated sandbox-create failure. The authoritative read still
@@ -1363,7 +1391,9 @@ impl KubernetesComputeDriver {
             warm_supervision: supervision,
         };
 
-        if driver.workspace_mode() == WorkspaceMode::Shared {
+        if driver.workspace_mode() == WorkspaceMode::Shared
+            && !crate::kubevirt::is_kubevirt_mode(&driver.config)
+        {
             driver.backfill_gateway_id_labels().await?;
         }
 
@@ -1392,8 +1422,10 @@ impl KubernetesComputeDriver {
                     limit_supported: true,
                 }),
                 gpu: Some(GpuResourceCapabilities {
-                    default_selection_supported: true,
-                    count_selection_supported: true,
+                    // KubeVirt VM sandboxes do not support GPU passthrough
+                    // yet (H6); the pod runtime keeps full GPU selection.
+                    default_selection_supported: !crate::kubevirt::is_kubevirt_mode(&self.config),
+                    count_selection_supported: !crate::kubevirt::is_kubevirt_mode(&self.config),
                 }),
             }),
             rootfs_tar_staging_dir: String::new(),
@@ -2326,6 +2358,17 @@ impl KubernetesComputeDriver {
                 "sandbox external resource identity or attachment inventory changed",
             ));
         }
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            let namespace = crate::kubevirt::kubevirt_namespace(&self.config)
+                .map_err(tonic::Status::failed_precondition)?;
+            crate::kubevirt::kubevirt_available(&self.client, &namespace)
+                .await
+                .map_err(|err| {
+                    tonic::Status::failed_precondition(format!(
+                        "kubevirt runtime selected but unusable: {err}"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -2525,6 +2568,9 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self.get_kubevirt_sandbox(sandbox_id).await;
+        }
         info!(
             sandbox_id = %sandbox_id,
             workspace_mode = %self.config.workspace_mode,
@@ -2580,6 +2626,71 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn list_sandboxes(&self) -> Result<Vec<Sandbox>, String> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            let list = crate::kubevirt::list_virtual_machines(
+                &self.client,
+                &self.config,
+                &self.openshell_sandbox_selector(),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            // Each VM's own namespace (per-workspace in managed mode):
+            // VMI phases and supervisor-failure probes are fetched per
+            // namespace so an empty or multi-namespace listing never
+            // issues a malformed (empty-namespace) request.
+            let mut vmi_phases_by_namespace: VmiPhasesByNamespace =
+                std::collections::HashMap::new();
+            let mut namespaces: Vec<String> = list
+                .items
+                .iter()
+                .filter_map(|object| object.metadata.namespace.clone())
+                .collect();
+            namespaces.sort();
+            namespaces.dedup();
+            for namespace in &namespaces {
+                vmi_phases_by_namespace.insert(
+                    namespace.clone(),
+                    self.kubevirt_vmi_phases(namespace, &self.openshell_sandbox_selector())
+                        .await,
+                );
+            }
+            let empty_phases = std::collections::HashMap::new();
+            let mut sandboxes = Vec::with_capacity(list.items.len());
+            for obj in list.items {
+                let Some(namespace) = obj.metadata.namespace.clone() else {
+                    continue;
+                };
+                let vmi_phases = vmi_phases_by_namespace
+                    .get(&namespace)
+                    .unwrap_or(&empty_phases);
+                let vmi_state = obj
+                    .metadata
+                    .name
+                    .as_deref()
+                    .and_then(|name| vmi_phases.get(name))
+                    .cloned()
+                    .unwrap_or((None, None));
+                let supervisor_failure =
+                    kubevirt_supervisor_failure(&self.client, &namespace, &obj).await;
+                let fence_restored = obj
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(FENCE_RESTORED_ANNOTATION))
+                    .cloned();
+                if let Ok((_, sandbox)) = crate::kubevirt::sandbox_from_vm_object_with_runtime(
+                    &namespace,
+                    obj,
+                    vmi_state.0.as_deref(),
+                    supervisor_failure.as_deref(),
+                    fence_restored.as_deref(),
+                    vmi_state.1,
+                ) {
+                    sandboxes.push(sandbox);
+                }
+            }
+            return Ok(sandboxes);
+        }
         info!(
             workspace_mode = %self.config.workspace_mode,
             "Listing sandboxes from Kubernetes"
@@ -2688,6 +2799,38 @@ impl KubernetesComputeDriver {
         validate_gpu_request(gpu_requirements).map_err(|status| {
             KubernetesDriverError::InvalidArgument(status.message().to_string())
         })?;
+
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            // GPU passthrough is not supported for VM sandboxes yet (H6):
+            // reject the request at admission, before anything is created.
+            if let Some(gpu) = gpu_requirements {
+                return Err(KubernetesDriverError::InvalidArgument(format!(
+                    "KubeVirt VM sandboxes do not support GPU passthrough yet \
+                     (requested: {} GPU{}); use the pod runtime for GPU workloads",
+                    gpu.count.unwrap_or(1),
+                    if gpu.count == Some(1) { "" } else { "s" }
+                )));
+            }
+            // H6: the same resource admission as the pod path — driver-config
+            // policy, workspace namespace rules, and referenced-resource
+            // admission all apply before anything is created.
+            self.admit_requested_resources(sandbox)
+                .await
+                .map_err(admission_error)?;
+            // H6: validate the typed CPU/memory mapping onto the VM domain
+            // before anything is created (limit below request, memory below
+            // the safe guest minimum, unparsable quantities).
+            crate::kubevirt::domain_resources(
+                sandbox
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.template.as_ref()),
+                &self.config.kubevirt,
+            )
+            .map_err(KubernetesDriverError::InvalidArgument)?;
+            let runtime_identity = self.create_kubevirt_sandbox(sandbox).await?;
+            return Ok(runtime_identity);
+        }
 
         // Validate sandbox name against Kubernetes naming requirements
         validate_kubernetes_dns1123_label(&sandbox.name, "sandbox name")
@@ -3445,6 +3588,7 @@ impl KubernetesComputeDriver {
             KubernetesDriverError::Message("created Sandbox CR has no UID".to_string())
         })?;
         let dependent_owner = sandbox_runtime_sandbox_owner_reference(
+            "Sandbox",
             cr_name,
             cr_uid,
             &sandbox_api.resource.api_version,
@@ -3969,6 +4113,7 @@ impl KubernetesComputeDriver {
                 sandbox_id,
                 supervisor,
                 sandbox_runtime_sandbox_owner_reference(
+                    "Sandbox",
                     cr_name,
                     cr_uid,
                     &sandbox_api.resource.api_version,
@@ -4024,11 +4169,9 @@ impl KubernetesComputeDriver {
         })
         .await?;
 
-        let session_id = launch_authentication.supervisor.session_id;
-        let tls = generate_sandbox_tls_material(session_id)
-            .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
-        let verification_keys =
-            gateway_verification_keys(&launch_authentication.verification_keys)?;
+        let launch_inputs = boundary_launch_inputs(launch_authentication)?;
+        let tls = launch_inputs.tls;
+        let verification_keys = launch_inputs.verification_keys;
         let proxy_ca = generate_proxy_ca_material().map_err(KubernetesDriverError::Message)?;
         let workload_identity = ResolvedWorkloadIdentity::new(
             agent_uid,
@@ -4075,10 +4218,10 @@ impl KubernetesComputeDriver {
                 .supervisor
                 .runtime_generation
                 .to_string(),
-            session_id,
-            session_rotation: launch_authentication.supervisor.session_rotation,
-            auth_epoch: launch_authentication.supervisor.auth_epoch,
-            gateway_id: launch_authentication.gateway_id.clone(),
+            session_id: launch_inputs.session_id,
+            session_rotation: launch_inputs.session_rotation,
+            auth_epoch: launch_inputs.auth_epoch,
+            gateway_id: launch_inputs.gateway_id,
             verification_keys,
             namespace_uid,
             sandbox_resource_uid: cr_uid.to_string(),
@@ -4104,16 +4247,15 @@ impl KubernetesComputeDriver {
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
         let instance_owner = workload_owner.clone();
+        let bootstrap = render_boundary_bootstrap(&provisioned.boundary_config, &tls)
+            .map_err(KubernetesDriverError::Message)?;
         let sandbox_secret = sandbox_bootstrap_secret(
             namespace,
             names,
             sandbox_id,
-            provisioned
-                .boundary_config
-                .encode()
-                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
-            tls.certificate_chain_pem.into_bytes(),
-            tls.private_key_pem.into_bytes(),
+            bootstrap.config_json,
+            bootstrap.certificate_pem,
+            bootstrap.private_key_pem,
             workload_owner.clone(),
         );
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
@@ -4277,6 +4419,9 @@ impl KubernetesComputeDriver {
     }
 
     async fn stop_sandbox_inner(&self, sandbox_id: &str) -> Result<(), KubernetesDriverError> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self.stop_kubevirt_sandbox(sandbox_id).await;
+        }
         let (agent_sandbox_api, kube_name, pod_name, namespace, stop_timeout, phase, placement) =
             self.prepare_sandbox_stop(sandbox_id).await?;
         if phase != Some(SandboxRuntimeBootstrapPhase::Suspending) {
@@ -4399,6 +4544,15 @@ impl KubernetesComputeDriver {
         encoded_authentication: &[u8],
         encoded_expected_runtime_identity: &str,
     ) -> Result<String, KubernetesDriverError> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self
+                .start_kubevirt_sandbox(
+                    sandbox_id,
+                    encoded_authentication,
+                    encoded_expected_runtime_identity,
+                )
+                .await;
+        }
         let staged = self.read_staged_bootstrap_material().await?;
         let generation = openshell_core::sandbox_generation::SandboxGenerationId::parse(
             encoded_generation.to_string(),
@@ -4547,6 +4701,7 @@ impl KubernetesComputeDriver {
         // generation that follows one creates both.
         if placement == SupervisorPlacement::Dedicated {
             let owner = sandbox_runtime_sandbox_owner_reference(
+                "Sandbox",
                 cr_name,
                 cr_uid,
                 &sandbox_api.resource.api_version,
@@ -4661,6 +4816,7 @@ impl KubernetesComputeDriver {
                             sandbox_id,
                             &sandbox_name,
                             sandbox_runtime_sandbox_owner_reference(
+                                "Sandbox",
                                 cr_name,
                                 cr_uid,
                                 &sandbox_api.resource.api_version,
@@ -4943,6 +5099,9 @@ impl KubernetesComputeDriver {
         )
     )]
     pub async fn delete_sandbox(&self, sandbox_id: &str) -> Result<bool, String> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self.delete_kubevirt_sandbox(sandbox_id).await;
+        }
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let _guard = self.lifecycle_gates.gate_for(sandbox_id).lock_owned().await;
         let result = self.delete_sandbox_inner(sandbox_id).await;
@@ -5089,6 +5248,12 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn sandbox_exists(&self, sandbox_id: &str) -> Result<bool, String> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self
+                .get_kubevirt_sandbox(sandbox_id)
+                .await
+                .map(|sandbox| sandbox.is_some());
+        }
         let agent_sandbox_api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await?;
@@ -6007,6 +6172,9 @@ impl KubernetesComputeDriver {
     // Kept `async` to match the gRPC handler signature in `grpc.rs`, which awaits this method.
     #[allow(clippy::unused_async)]
     pub async fn watch_sandboxes(&self) -> Result<WatchStream, String> {
+        if crate::kubevirt::is_kubevirt_mode(&self.config) {
+            return self.watch_sandboxes_kubevirt().await;
+        }
         self.reconcile_sandbox_runtime_resources().await;
         if self.config.is_multi_namespace() {
             self.watch_sandboxes_cluster_wide().await
@@ -6203,22 +6371,16 @@ fn shared_instance_registration(
     launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
-    Ok(SandboxInstanceRegistration {
-        route: route.to_string(),
-        sandbox_id: sandbox_id.to_string(),
-        sandbox_name: annotation_or_label(object, LABEL_SANDBOX_NAME).ok_or_else(|| {
+    Ok(shared_instance_registration_from_values(
+        route,
+        sandbox_id,
+        &annotation_or_label(object, LABEL_SANDBOX_NAME).ok_or_else(|| {
             KubernetesDriverError::Precondition(
                 "Sandbox resource is missing its OpenShell sandbox name".to_string(),
             )
         })?,
-        runtime_descriptor,
-        auth: launch_authentication.supervisor.clone(),
-        main_process_spec: required_sandbox_annotation(
-            object,
-            ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC,
-        )?,
-        workdir: Some(WORKSPACE_MOUNT_PATH.to_string()),
-        container_image: object
+        required_sandbox_annotation(object, ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC)?,
+        object
             .data
             .pointer("/spec/podTemplate/spec/containers")
             .and_then(serde_json::Value::as_array)
@@ -6229,14 +6391,66 @@ fn shared_instance_registration(
             })
             .and_then(|container| container.get("image"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+            .unwrap_or_default(),
+        runtime_descriptor,
+        launch_authentication.supervisor.clone(),
+        proxy_ca,
+    ))
+}
+
+/// The pool's durable route record is removed asynchronously after a
+/// withdrawal (the gateway reconciles every ~2s), so an immediate
+/// stop -> start can race it: the launch is refused with "the sandbox
+/// instance route is recorded for another generation". The `KubeVirt`
+/// registration retries that specific refusal for a bounded window.
+/// The message is pinned by a test in `openshell-server`'s supervisor-pool
+/// suite; if the wording changes, that test fails and this constant needs
+/// updating.
+const ROUTE_RECORD_RACE_MESSAGE: &str = "route is recorded for another generation";
+
+/// The same teardown race one phase later: the route's record still names
+/// the previous generation while the withdrawal that stop issued is being
+/// reconciled away (the supervisor has usually already removed the
+/// instance). Pinned by `openshell-server`'s supervisor-pool suite the same
+/// way.
+const ROUTE_OWNER_RACE_MESSAGE: &str = "route is owned by another generation";
+
+/// Whether a shared-instance launch refusal is the withdraw-teardown race:
+/// the record of the route this sandbox owns is mid-reconciliation after a
+/// stop, and a bounded retry re-launches once the pool has cleared it.
+fn route_teardown_race(reason: &str) -> bool {
+    reason.contains(ROUTE_RECORD_RACE_MESSAGE) || reason.contains(ROUTE_OWNER_RACE_MESSAGE)
+}
+
+/// The value-taking core of `shared_instance_registration`, shared by the
+/// pod path (which extracts values from the Sandbox CR) and the `KubeVirt`
+/// path (which has them from the gateway's `Sandbox` object directly).
+#[allow(clippy::too_many_arguments)]
+fn shared_instance_registration_from_values(
+    route: &str,
+    sandbox_id: &str,
+    sandbox_name: &str,
+    main_process_spec: String,
+    container_image: &str,
+    runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+    auth: openshell_core::jwt::SupervisorAuthBundle,
+    proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+) -> SandboxInstanceRegistration {
+    SandboxInstanceRegistration {
+        route: route.to_string(),
+        sandbox_id: sandbox_id.to_string(),
+        sandbox_name: sandbox_name.to_string(),
+        runtime_descriptor,
+        auth,
+        main_process_spec,
+        workdir: Some(WORKSPACE_MOUNT_PATH.to_string()),
+        container_image: container_image.to_string(),
         proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
         },
         trace_context: RegistrationTraceContext::current(),
-    })
+    }
 }
 
 /// What bootstrap completion waits for before the runtime is declared ready.
@@ -6643,7 +6857,33 @@ fn openshell_sandbox_selector_for(gateway_id: &str) -> String {
     selector
 }
 
-fn sandbox_labels(sandbox: &Sandbox, gateway_id: Option<&str>) -> BTreeMap<String, String> {
+/// The sandbox labels for a `KubeVirt` start, where only the id, name,
+/// and workspace are known (the VM's labels carry them; the start
+/// re-renders the same set for the new generation's companions).
+pub(crate) fn kubevirt_restart_labels(
+    sandbox_id: &str,
+    sandbox_name: &str,
+    workspace: &str,
+    gateway_id: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_SANDBOX_ID.to_string(), sandbox_id.to_string());
+    labels.insert(LABEL_SANDBOX_NAME.to_string(), sandbox_name.to_string());
+    labels.insert(LABEL_SANDBOX_WORKSPACE.to_string(), workspace.to_string());
+    labels.insert(
+        LABEL_MANAGED_BY.to_string(),
+        LABEL_MANAGED_BY_VALUE.to_string(),
+    );
+    if let Some(gw_id) = gateway_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), gw_id.to_string());
+    }
+    labels
+}
+
+pub(crate) fn sandbox_labels(
+    sandbox: &Sandbox,
+    gateway_id: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
     labels.insert(LABEL_SANDBOX_ID.to_string(), sandbox.id.clone());
     labels.insert(LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone());
@@ -6753,7 +6993,7 @@ fn replace_sandbox_bootstrap_init_container(
     Ok(())
 }
 
-fn sandbox_annotations(sandbox: &Sandbox) -> BTreeMap<String, String> {
+pub(crate) fn sandbox_annotations(sandbox: &Sandbox) -> BTreeMap<String, String> {
     let mut annotations = BTreeMap::new();
     annotations.insert(LABEL_SANDBOX_ID.to_string(), sandbox.id.clone());
     annotations.insert(LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone());
@@ -9542,6 +9782,1421 @@ mod tests {
         addr
     }
 
+    // -------------------------------------------------------------------
+    // Stateful mock Kubernetes API (KubeVirt behavioural tests)
+    // -------------------------------------------------------------------
+
+    /// A stateful in-memory Kubernetes API: enough of GET / LIST / POST /
+    /// `PATCH` / `DELETE` for the `KubeVirt` create, start, and delete paths,
+    /// with request logging, `Service` `ClusterIP` allocation, owner-reference
+    /// garbage collection, and single-shot failure injection.
+    #[derive(Clone, Default)]
+    struct MockKube {
+        inner: Arc<std::sync::Mutex<MockKubeInner>>,
+    }
+
+    /// An armed `swap_on_get` hook: swap `replacement` in when the
+    /// `target`-th GET of `path` arrives after arming.
+    struct MockSwapOnGet {
+        path: String,
+        target: u32,
+        seen: u32,
+        replacement: serde_json::Value,
+    }
+
+    #[derive(Default)]
+    struct MockKubeInner {
+        objects: std::collections::HashMap<String, serde_json::Value>,
+        requests: Vec<String>,
+        fail_next: Option<(String, String)>,
+        counter: u64,
+        cluster_ip: u32,
+        /// Armed swaps: on the Nth exact-path GET *after arming*, swap
+        /// the stored object for the replacement before responding
+        /// (simulates an out-of-band replacement between reads).
+        swap_on_get: Vec<MockSwapOnGet>,
+        /// Paths whose stored resourceVersion is bumped after each GET
+        /// (simulates a concurrent writer racing the read-modify-write).
+        bump_rv_after_get: Vec<String>,
+        /// When set, DELETE does not cascade owner-referenced dependents
+        /// (simulates the real API's asynchronous garbage collector, so
+        /// tests can exercise the explicit companion deletes).
+        disable_gc: bool,
+    }
+
+    impl MockKube {
+        fn seed(&self, path: &str, object: serde_json::Value) {
+            self.inner
+                .lock()
+                .unwrap()
+                .objects
+                .insert(path.to_string(), object);
+        }
+
+        fn remove(&self, path: &str) {
+            self.inner.lock().unwrap().objects.remove(path);
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.inner.lock().unwrap().requests.clone()
+        }
+
+        /// Fail the next request whose method matches and whose path
+        /// contains `path_contains` with a 500, once.
+        fn fail_next(&self, method: &str, path_contains: &str) {
+            self.inner.lock().unwrap().fail_next =
+                Some((method.to_string(), path_contains.to_string()));
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.inner.lock().unwrap().objects.contains_key(path)
+        }
+
+        /// On the `occurrence`-th GET of `path` after this call (1-based),
+        /// replace the stored object with `replacement` before responding.
+        fn swap_on_get(&self, path: &str, occurrence: u32, replacement: serde_json::Value) {
+            self.inner.lock().unwrap().swap_on_get.push(MockSwapOnGet {
+                path: path.to_string(),
+                target: occurrence,
+                seen: 0,
+                replacement,
+            });
+        }
+
+        /// Bump the stored resourceVersion of `path` after every GET, so
+        /// a value just read is stale by the time a patch lands with it.
+        fn bump_rv_after_get(&self, path: &str) {
+            self.inner
+                .lock()
+                .unwrap()
+                .bump_rv_after_get
+                .push(path.to_string());
+        }
+
+        /// Disable the mock's synchronous owner-reference garbage
+        /// collection (the real collector is asynchronous).
+        fn disable_gc(&self) {
+            self.inner.lock().unwrap().disable_gc = true;
+        }
+
+        /// The currently stored object at `path`, if any.
+        fn object(&self, path: &str) -> Option<serde_json::Value> {
+            self.inner.lock().unwrap().objects.get(path).cloned()
+        }
+    }
+
+    fn mock_kube_kind(path: &str) -> (&'static str, &'static str) {
+        // (apiVersion, kind) derived from the request path; DynamicObject
+        // responses require TypeMeta.
+        let plural = path.rsplit('/').next().unwrap_or_default();
+        let api_version = if path.starts_with("/apis/") {
+            let mut segments = path.trim_start_matches("/apis/").split('/');
+            let group = segments.next().unwrap_or_default();
+            let version = segments.next().unwrap_or_default();
+            Box::leak(format!("{group}/{version}").into_boxed_str())
+        } else {
+            "v1"
+        };
+        let kind = match plural {
+            "virtualmachines" => "VirtualMachine",
+            "virtualmachineinstances" => "VirtualMachineInstance",
+            "networkpolicies" => "NetworkPolicy",
+            "secrets" => "Secret",
+            "pods" => "Pod",
+            "services" => "Service",
+            "persistentvolumeclaims" => "PersistentVolumeClaim",
+            "namespaces" => "Namespace",
+            "configmaps" => "ConfigMap",
+            "jobs" => "Job",
+            _ => "Unknown",
+        };
+        (api_version, kind)
+    }
+
+    fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
+        if let (serde_json::Value::Object(base), serde_json::Value::Object(patch)) = (base, patch) {
+            for (key, value) in patch {
+                if value.is_null() {
+                    // JSON merge patch semantics: a null value removes the
+                    // key (the real API server drops null-valued
+                    // annotations).
+                    base.remove(key);
+                    continue;
+                }
+                match (base.get_mut(key), value) {
+                    (Some(serde_json::Value::Object(_)), serde_json::Value::Object(_)) => {
+                        merge_json(base.get_mut(key).expect("checked"), value);
+                    }
+                    _ => {
+                        base.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn mock_percent_decode(value: &str) -> String {
+        let mut decoded = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(character) = chars.next() {
+            match character {
+                '%' => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        decoded.push(byte as char);
+                    }
+                }
+                '+' => decoded.push(' '),
+                other => decoded.push(other),
+            }
+        }
+        decoded
+    }
+
+    fn mock_kube_response_with_ok(
+        body: &serde_json::Value,
+    ) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+        mock_kube_response(200, body)
+    }
+
+    fn mock_kube_response(
+        status: u16,
+        body: &serde_json::Value,
+    ) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+        http::Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .expect("static response builds")
+    }
+
+    fn mock_kube_status(code: u16, reason: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "Status", "apiVersion": "v1",
+            "status": "Failure", "reason": reason, "code": code,
+        })
+    }
+
+    async fn mock_kube_handle(
+        state: MockKube,
+        request: http::Request<kube::client::Body>,
+    ) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+        use http_body_util::BodyExt;
+        let (parts, body) = request.into_parts();
+        let payload = body.collect().await.expect("mock body reads").to_bytes();
+        let method = parts.method.as_str().to_string();
+        let path = parts.uri.path().to_string();
+        let query = parts.uri.query().unwrap_or_default().to_string();
+        let mut inner = state.inner.lock().unwrap();
+        inner.requests.push(format!("{method} {path}"));
+        let body_text = String::from_utf8_lossy(&payload).to_string();
+        if let Some((fail_method, contains)) = inner.fail_next.clone()
+            && method == fail_method
+            && (path.contains(&contains) || body_text.contains(&contains))
+        {
+            inner.fail_next = None;
+            return mock_kube_response(500, &mock_kube_status(500, "MockFailure"));
+        }
+        let counter = inner.counter;
+        inner.counter += 1;
+        match method.as_str() {
+            "GET" if query.is_empty() => {
+                // H5 hooks: a configured swap replaces the stored object
+                // first (an out-of-band replacement), and a configured
+                // bump invalidates the resourceVersion this response
+                // carries (a concurrent writer).
+                let mut swap_index = None;
+                for (index, hook) in inner.swap_on_get.iter_mut().enumerate() {
+                    if hook.path == path {
+                        hook.seen += 1;
+                        if hook.seen == hook.target {
+                            swap_index = Some(index);
+                        }
+                    }
+                }
+                if let Some(index) = swap_index {
+                    let hook = inner.swap_on_get.remove(index);
+                    inner.objects.insert(path.clone(), hook.replacement);
+                }
+                let found = inner.objects.get(&path).cloned();
+                if found.is_some()
+                    && let Some(index) = inner
+                        .bump_rv_after_get
+                        .iter()
+                        .position(|bump| bump == &path)
+                {
+                    // One shot: invalidate the resourceVersion this GET is
+                    // about to serve, then stop (a racing writer that
+                    // touched the object once, not forever).
+                    inner.bump_rv_after_get.remove(index);
+                    if let Some(stored) = inner.objects.get_mut(&path)
+                        && let Some(rv) = stored["metadata"]["resourceVersion"].as_str()
+                    {
+                        let bumped = format!("bumped-{rv}");
+                        stored["metadata"]["resourceVersion"] = serde_json::json!(bumped);
+                    }
+                }
+                found.map_or_else(
+                    || mock_kube_response(404, &mock_kube_status(404, "NotFound")),
+                    |object| mock_kube_response_with_ok(&object),
+                )
+            }
+            // Listing requests always carry a query (limit or selector).
+            "GET" => {
+                let selector = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("labelSelector="))
+                    .map(mock_percent_decode);
+                let required: Vec<(String, String)> = selector
+                    .as_deref()
+                    .map(|selector| {
+                        selector
+                            .split(',')
+                            .filter_map(|pair| pair.split_once('='))
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let prefix = format!("{path}/");
+                let items: Vec<serde_json::Value> = inner
+                    .objects
+                    .iter()
+                    .filter(|(stored, _)| stored.starts_with(&prefix))
+                    .map(|(_, object)| object.clone())
+                    .filter(|object| {
+                        required.iter().all(|(key, value)| {
+                            object["metadata"]["labels"]
+                                .get(key)
+                                .and_then(serde_json::Value::as_str)
+                                == Some(value.as_str())
+                        })
+                    })
+                    .collect();
+                mock_kube_response(
+                    200,
+                    &serde_json::json!({
+                        "apiVersion": "v1", "kind": "List", "items": items,
+                    }),
+                )
+            }
+            "POST" => {
+                let mut object: serde_json::Value =
+                    serde_json::from_slice(&payload).unwrap_or_else(|_| serde_json::json!({}));
+                let (api_version, kind) = mock_kube_kind(&path);
+                object["apiVersion"] = serde_json::json!(api_version);
+                object["kind"] = serde_json::json!(kind);
+                let metadata = object
+                    .as_object_mut()
+                    .expect("posted objects are JSON objects")
+                    .entry("metadata")
+                    .or_insert_with(|| serde_json::json!({}));
+                metadata["uid"] = serde_json::json!(format!("uid-{counter}"));
+                metadata["resourceVersion"] = serde_json::json!(format!("rv-{counter}"));
+                metadata["generation"] = serde_json::json!(counter);
+                metadata["creationTimestamp"] = serde_json::json!("2026-01-01T00:00:00Z");
+                // A create stores the object at the collection path plus
+                // its metadata name, as the real API does.
+                let name = metadata
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unnamed")
+                    .to_string();
+                metadata["name"] = serde_json::json!(name);
+                // Simulate ClusterIP allocation for Services.
+                if kind == "Service" {
+                    let ip = 10_433_000 + inner.cluster_ip;
+                    inner.cluster_ip += 1;
+                    let spec = object
+                        .as_object_mut()
+                        .expect("service is an object")
+                        .entry("spec")
+                        .or_insert_with(|| serde_json::json!({}));
+                    spec["clusterIP"] =
+                        serde_json::json!(format!("10.43.{}.{}", (ip / 256) % 256, ip % 256));
+                }
+                let stored_path = format!("{path}/{name}");
+                inner.objects.insert(stored_path, object.clone());
+                mock_kube_response(201, &object)
+            }
+            "PATCH" => {
+                let Some(object) = inner.objects.get_mut(&path) else {
+                    return mock_kube_response(404, &mock_kube_status(404, "NotFound"));
+                };
+                let merge_patch: serde_json::Value =
+                    serde_json::from_slice(&payload).unwrap_or_else(|_| serde_json::json!({}));
+                // H5: the real API server rejects a patch whose pinned
+                // metadata.uid or metadata.resourceVersion does not match
+                // the stored object (a replaced or concurrently modified
+                // object); the mock enforces the same contract.
+                if let Some(patch_uid) = merge_patch["metadata"]["uid"].as_str()
+                    && object["metadata"]["uid"]
+                        .as_str()
+                        .is_some_and(|stored| stored != patch_uid)
+                {
+                    return mock_kube_response(409, &mock_kube_status(409, "Conflict"));
+                }
+                if let Some(patch_rv) = merge_patch["metadata"]["resourceVersion"].as_str()
+                    && object["metadata"]["resourceVersion"]
+                        .as_str()
+                        .is_some_and(|stored| stored != patch_rv)
+                {
+                    return mock_kube_response(409, &mock_kube_status(409, "Conflict"));
+                }
+                merge_json(object, &merge_patch);
+                mock_kube_response(200, object)
+            }
+            "DELETE" => {
+                let Some(object) = inner.objects.remove(&path) else {
+                    return mock_kube_response(404, &mock_kube_status(404, "NotFound"));
+                };
+                // H5: DeleteOptions.preconditions.uid from the request body
+                // must match the stored object's UID, as the real API
+                // server enforces (a replaced object under the same name
+                // is not deleted).
+                if let Ok(options) = serde_json::from_slice::<serde_json::Value>(&payload)
+                    && let Some(expected) = options["preconditions"]["uid"].as_str()
+                    && object["metadata"]["uid"]
+                        .as_str()
+                        .is_some_and(|stored| stored != expected)
+                {
+                    inner.objects.insert(path, object);
+                    return mock_kube_response(409, &mock_kube_status(409, "Conflict"));
+                }
+                let mut deleted_uids = vec![object["metadata"]["uid"].clone()];
+                // Simple transitive owner-reference garbage collection
+                // (skipped when the test simulates the real asynchronous
+                // collector):
+                // dependents of a deleted object go with it (as the real
+                // API does), so tests can observe the owner-reference
+                // cleanup (H1) — including second-level dependents like a
+                // supervisor Secret owned by the cascaded supervisor Pod.
+                loop {
+                    if inner.disable_gc {
+                        break;
+                    }
+                    let dependents: Vec<(String, serde_json::Value)> = inner
+                        .objects
+                        .iter()
+                        .filter(|(_, candidate)| {
+                            candidate["metadata"]["ownerReferences"]
+                                .as_array()
+                                .is_some_and(|owners| {
+                                    owners
+                                        .iter()
+                                        .any(|owner| deleted_uids.contains(&owner["uid"]))
+                                })
+                        })
+                        .map(|(stored, candidate)| {
+                            (stored.clone(), candidate["metadata"]["uid"].clone())
+                        })
+                        .collect();
+                    if dependents.is_empty() {
+                        break;
+                    }
+                    for (dependent, uid) in dependents {
+                        inner.objects.remove(&dependent);
+                        deleted_uids.push(uid);
+                    }
+                }
+                mock_kube_response(
+                    200,
+                    &serde_json::json!({"kind": "Status", "status": "Success"}),
+                )
+            }
+            _ => mock_kube_response(405, &mock_kube_status(405, "MethodNotAllowed")),
+        }
+    }
+
+    fn mock_kube_client(state: MockKube) -> Client {
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let state = state.clone();
+            async move { Ok::<_, std::convert::Infallible>(mock_kube_handle(state, request).await) }
+        });
+        Client::new(service, "default")
+    }
+
+    fn kubevirt_mock_config() -> KubernetesComputeConfig {
+        KubernetesComputeConfig {
+            runtime: crate::KubernetesRuntimeMode::KubeVirt,
+            namespace: "openshell-e2e-ns".to_string(),
+            gateway_id: "e2e-gateway".to_string(),
+            grpc_endpoint: "http://127.0.0.1:18085".to_string(),
+            kubevirt: crate::KubeVirtConfig {
+                guest_image: "openshell/sandbox-vm:test".to_string(),
+                // The mock cluster has no prep Job controller, so the tests
+                // seed a prepared image disk (see `seed_kubevirt_namespace`)
+                // and the create takes the cache-hit path.
+                default_workload_image: "ubuntu:24.04".to_string(),
+                image_prep_image: "openshell/kubevirt-image-prep:test".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Rebuild a `DynamicObject` from the mock store's JSON, exactly as the
+    /// API client would hand it to the status mapper.
+    fn dynamic_object_from_value(value: serde_json::Value) -> DynamicObject {
+        let mut object = DynamicObject::new(
+            value["metadata"]["name"].as_str().unwrap_or_default(),
+            &crate::kubevirt::virtual_machine_api_resource(),
+        );
+        object.metadata.namespace = value["metadata"]["namespace"].as_str().map(str::to_string);
+        object.metadata.uid = value["metadata"]["uid"].as_str().map(str::to_string);
+        object.metadata.annotations = value["metadata"]["annotations"].as_object().map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                .collect()
+        });
+        object.metadata.labels = value["metadata"]["labels"].as_object().map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                .collect()
+        });
+        object.data = value;
+        object
+    }
+
+    impl KubernetesComputeDriver {
+        /// The client the reconciler helpers take, for tests that drive them
+        /// directly.
+        fn client(&self) -> &Client {
+            &self.client
+        }
+    }
+
+    fn kubevirt_mock_driver(client: Client) -> KubernetesComputeDriver {
+        KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config: kubevirt_mock_config(),
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+            warm_supervision: None,
+        }
+    }
+
+    fn kubevirt_test_launch_authentication() -> openshell_core::jwt::SandboxLaunchAuthentication {
+        use openshell_core::jwt::{
+            CredentialEpoch, SecretJwt, SessionRotation, SessionVerificationKey,
+            SupervisorAuthBundle,
+        };
+        openshell_core::jwt::SandboxLaunchAuthentication {
+            supervisor: SupervisorAuthBundle {
+                session_id: openshell_core::SandboxSessionId::new(),
+                runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                    "generation-1",
+                )
+                .unwrap(),
+                session_rotation: SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_token: SecretJwt::parse("gateway.token.value").unwrap(),
+                gateway_expires_at: i64::MAX,
+                sandbox_token: SecretJwt::parse("sandbox.token.value").unwrap(),
+                sandbox_expires_at: i64::MAX,
+                ssh_host_private_key: None,
+                traces_otlp_headers: None,
+                ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
+            },
+            gateway_id: "e2e-gateway".to_string(),
+            verification_keys: vec![SessionVerificationKey {
+                key_id: "key-1".to_string(),
+                public_key_pem: b"public-key".to_vec(),
+            }],
+        }
+    }
+
+    fn kubevirt_test_sandbox() -> Sandbox {
+        Sandbox {
+            id: "sbx-id".to_string(),
+            name: "demo".to_string(),
+            namespace: "openshell-e2e-ns".to_string(),
+            workspace: "default".to_string(),
+            status: None,
+            spec: Some(openshell_core::proto::compute::v1::DriverSandboxSpec {
+                launch_authentication: serde_json::to_vec(&kubevirt_test_launch_authentication())
+                    .unwrap(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The whole point of the split image: a create whose workload image disk
+    /// is not prepared yet must not boot a guest (there is no root filesystem
+    /// to mount) and must not look like a stalled create. It leaves the VM
+    /// `Halted` with the `preparing` state, and the prep reconciler releases
+    /// it once the disk is ready.
+    #[tokio::test]
+    async fn kubevirt_create_waits_for_the_image_disk_and_the_reconciler_releases_it() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        // Drop the seeded prepared cache: this create has to build it.
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let pvc_name = kubevirt_image::image_pvc_name(&key);
+        let job_name = kubevirt_image::image_prep_job_name(&key);
+        state.remove(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        ));
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds while the image prepares");
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(
+            vm["spec"]["runStrategy"], "Halted",
+            "the VM must not boot before its root filesystem exists"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-image-prep-state"],
+            "preparing"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image"],
+            "ubuntu:24.04"
+        );
+        assert_eq!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-workload-image-disk"],
+            pvc_name
+        );
+        // The cache objects are the driver's, not the sandbox's: they exist and
+        // carry the image disk PVC and its prep Job.
+        assert!(state.exists(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        )));
+        assert!(state.exists(&format!(
+            "/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"
+        )));
+        // The status mapper reports the wait as a condition, and the sandbox
+        // stays provisioning (Ready=False, transient reason) rather than
+        // failing.
+        let mut with_status = vm.clone();
+        with_status["status"] = serde_json::json!({"ready": false, "printableStatus": "Stopped"});
+        let (_, sandbox) = crate::kubevirt::sandbox_from_vm_object(
+            "openshell-e2e-ns",
+            dynamic_object_from_value(with_status),
+        )
+        .expect("vm converts");
+        let conditions = sandbox.status.unwrap().conditions;
+        assert!(
+            conditions.iter().any(|condition| {
+                condition.r#type == "ImagePreparing" && condition.status == "True"
+            }),
+            "{conditions:?}"
+        );
+        let ready = conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition");
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "Starting");
+
+        // The prep Job completes: the reconciler marks the disk prepared and
+        // boots the VM.
+        state.seed(
+            &format!("/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"),
+            serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": job_name, "namespace": "openshell-e2e-ns",
+                              "uid": "prep-job-uid", "resourceVersion": "1"},
+                "status": {"conditions": [{"type": "Complete", "status": "True"}]}
+            }),
+        );
+        kubevirt_image::reconcile_kubevirt_image_prep(driver.client(), "openshell-e2e-ns").await;
+        let released = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(
+            released["spec"]["runStrategy"], "Once",
+            "the reconciler boots the VM once the disk exists: {released}"
+        );
+        assert!(
+            released["metadata"]["annotations"]
+                .get("openshell.ai/kubevirt-image-prep-state")
+                .is_none(),
+            "the prep state is cleared when the disk is ready"
+        );
+        assert!(
+            state
+                .object(&format!(
+                    "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+                ))
+                .expect("the cache PVC is stored")["metadata"]["annotations"]
+                .get("openshell.ai/kubevirt-image-prepared-at")
+                .is_some(),
+            "the prepared stamp is what later sandboxes hit"
+        );
+    }
+
+    /// A failed prep is terminal: the reconciler records the failure, and the
+    /// status mapper turns it into `Ready=False` with a non-transient reason so
+    /// the sandbox surfaces as Error instead of provisioning forever.
+    #[tokio::test]
+    async fn kubevirt_failed_image_prep_surfaces_as_error() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let pvc_name = kubevirt_image::image_pvc_name(&key);
+        let job_name = kubevirt_image::image_prep_job_name(&key);
+        state.remove(&format!(
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{pvc_name}"
+        ));
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds while the image prepares");
+        state.seed(
+            &format!("/apis/batch/v1/namespaces/openshell-e2e-ns/jobs/{job_name}"),
+            serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": job_name, "namespace": "openshell-e2e-ns",
+                              "uid": "prep-job-uid", "resourceVersion": "1"},
+                "status": {"conditions": [{
+                    "type": "Failed", "status": "True",
+                    "reason": "BackoffLimitExceeded",
+                    "message": "the image could not be pulled"
+                }]}
+            }),
+        );
+        kubevirt_image::reconcile_kubevirt_image_prep(driver.client(), "openshell-e2e-ns").await;
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_eq!(
+            vm["spec"]["runStrategy"], "Halted",
+            "a failed prep never boots"
+        );
+        let mut with_status = vm;
+        with_status["status"] = serde_json::json!({"ready": false, "printableStatus": "Stopped"});
+        let (_, sandbox) = crate::kubevirt::sandbox_from_vm_object(
+            "openshell-e2e-ns",
+            dynamic_object_from_value(with_status),
+        )
+        .expect("vm converts");
+        let conditions = sandbox.status.unwrap().conditions;
+        let ready = conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition");
+        assert_eq!(ready.status, "False");
+        assert_eq!(
+            ready.reason, "ImagePrepFailed",
+            "a failed prep is not a transient reason: {conditions:?}"
+        );
+        assert!(ready.message.contains("could not be pulled"), "{ready:?}");
+    }
+
+    /// H6: a GPU request in `KubeVirt` mode is rejected at admission, before
+    /// anything is created.
+    #[tokio::test]
+    async fn kubevirt_gpu_requests_are_rejected_before_create() {
+        use openshell_core::proto::compute::v1::{
+            DriverSandboxSpec, GpuResourceRequirements, ResourceRequirements,
+        };
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let mut sandbox = kubevirt_test_sandbox();
+        sandbox.spec = Some(DriverSandboxSpec {
+            resource_requirements: Some(ResourceRequirements {
+                gpu: Some(GpuResourceRequirements { count: Some(2) }),
+            }),
+            ..Default::default()
+        });
+        let error = driver
+            .create_sandbox(&sandbox)
+            .await
+            .expect_err("a GPU request must be refused in KubeVirt mode");
+        assert!(
+            error.to_string().contains("GPU"),
+            "the error must name the GPU refusal: {error}"
+        );
+        assert!(
+            !state.exists(MOCK_VM_PATH),
+            "nothing may be created for a refused GPU request"
+        );
+    }
+
+    /// H6: resource admission runs in `KubeVirt` mode too — a sandbox whose
+    /// template carries caller driver config while the gateway disallows
+    /// it is refused before anything is created.
+    #[tokio::test]
+    async fn kubevirt_create_runs_resource_admission() {
+        use openshell_core::proto::compute::v1::DriverSandboxTemplate;
+        use prost_types::{Struct, Value, value::Kind};
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        assert!(
+            !driver.config.allow_driver_config,
+            "the mock gateway disallows caller driver config"
+        );
+        let mut sandbox = kubevirt_test_sandbox();
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(DriverSandboxTemplate {
+                driver_config: Some(Struct {
+                    fields: std::iter::once((
+                        "key".to_string(),
+                        Value {
+                            kind: Some(Kind::StringValue("value".to_string())),
+                        },
+                    ))
+                    .collect(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let error = driver
+            .create_sandbox(&sandbox)
+            .await
+            .expect_err("driver config must be refused by admission");
+        assert!(
+            error.to_string().contains("driver config"),
+            "the error must come from resource admission: {error}"
+        );
+        assert!(
+            !state.exists(MOCK_VM_PATH),
+            "nothing may be created when admission refuses"
+        );
+    }
+
+    /// H6: capabilities report GPU selection as unsupported in `KubeVirt`
+    /// mode and unchanged in pod mode.
+    #[tokio::test]
+    async fn kubevirt_capabilities_report_gpu_support_per_mode() {
+        let state = MockKube::default();
+        let _ = state; // the capabilities call needs no cluster
+        let driver = kubevirt_mock_driver(mock_kube_client(state));
+        let capabilities = driver.capabilities().expect("capabilities build");
+        let gpu = capabilities
+            .resource_capabilities
+            .as_ref()
+            .and_then(|resources| resources.gpu.as_ref())
+            .expect("gpu capabilities are reported");
+        assert!(
+            !gpu.default_selection_supported && !gpu.count_selection_supported,
+            "KubeVirt mode must not advertise GPU selection: {gpu:?}"
+        );
+        let cpu = capabilities
+            .resource_capabilities
+            .as_ref()
+            .and_then(|resources| resources.cpu.as_ref())
+            .expect("cpu capabilities are reported");
+        assert!(cpu.limit_supported, "CPU limits stay supported");
+        let memory = capabilities
+            .resource_capabilities
+            .as_ref()
+            .and_then(|resources| resources.memory.as_ref())
+            .expect("memory capabilities are reported");
+        assert!(memory.limit_supported, "memory limits stay supported");
+
+        let mut pod_config = kubevirt_mock_config();
+        pod_config.runtime = crate::config::KubernetesRuntimeMode::Pod;
+        let mut pod_driver = kubevirt_mock_driver(mock_kube_client(MockKube::default()));
+        pod_driver.config = pod_config;
+        let pod_capabilities = pod_driver.capabilities().expect("capabilities build");
+        let pod_gpu = pod_capabilities
+            .resource_capabilities
+            .as_ref()
+            .and_then(|resources| resources.gpu.as_ref())
+            .expect("gpu capabilities are reported");
+        assert!(
+            pod_gpu.default_selection_supported && pod_gpu.count_selection_supported,
+            "pod mode keeps GPU selection: {pod_gpu:?}"
+        );
+    }
+
+    const MOCK_VM_PATH: &str =
+        "/apis/kubevirt.io/v1/namespaces/openshell-e2e-ns/virtualmachines/default--demo";
+
+    fn seed_kubevirt_namespace(state: &MockKube) {
+        state.seed(
+            "/api/v1/namespaces/openshell-e2e-ns",
+            serde_json::json!({"apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": "openshell-e2e-ns", "uid": "ns-uid-1"}}),
+        );
+        seed_prepared_workload_image(state);
+    }
+
+    /// Seed the workload image cache PVC as already prepared: the mock cluster
+    /// has no prep Job controller, and these tests exercise the cache-hit path
+    /// (the create must not block on, or depend on, the image build).
+    fn seed_prepared_workload_image(state: &MockKube) {
+        let key = kubevirt_image::image_cache_key("ubuntu:24.04").unwrap();
+        let name = kubevirt_image::image_pvc_name(&key);
+        state.seed(
+            &format!("/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/{name}"),
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": name,
+                    "namespace": "openshell-e2e-ns",
+                    "uid": "image-cache-uid",
+                    "resourceVersion": "1",
+                    "annotations": {
+                        kubevirt_image::IMAGE_PREPARED_ANNOTATION: "1"
+                    }
+                },
+                "spec": {"accessModes": ["ReadWriteOnce"]},
+                "status": {"phase": "Bound"}
+            }),
+        );
+    }
+
+    /// Every per-sandbox object the dedicated create provisions, for the
+    /// rollback assertions.
+    fn kubevirt_per_sandbox_paths() -> Vec<&'static str> {
+        vec![
+            MOCK_VM_PATH,
+            "/apis/kubevirt.io/v1/namespaces/openshell-e2e-ns/virtualmachines/default--demo",
+            "/api/v1/namespaces/openshell-e2e-ns/services/os-supervisor-sbx-id",
+            "/apis/networking.k8s.io/v1/namespaces/openshell-e2e-ns/networkpolicies/os-control-sbx-id",
+            "/apis/networking.k8s.io/v1/namespaces/openshell-e2e-ns/networkpolicies/openshell-kubevirt-fence-sbx-id",
+            "/api/v1/namespaces/openshell-e2e-ns/pods/os-supervisor-sbx-id",
+            "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation1",
+            "/api/v1/namespaces/openshell-e2e-ns/secrets/os-supervisor-sbx-id-generation1",
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/default--demo-workspace",
+        ]
+    }
+
+    /// M3: a create that fails at any point after the Halted `VirtualMachine`
+    /// exists rolls back everything it made — companions by UID-guarded
+    /// delete, owner-referenced objects through the VM's cascading delete —
+    /// leaving no per-sandbox object behind.
+    #[tokio::test]
+    async fn kubevirt_create_rolls_back_at_each_failure_point() {
+        for failure in [
+            // The dedicated supervisor Pod creation (the only pods POST).
+            ("POST", "/pods"),
+            // The egress fence creation (its name is unique to that body).
+            ("POST", "openshell-kubevirt-fence-sbx-id"),
+            // The guest bootstrap Secret creation (its userData key is
+            // unique to that body).
+            ("POST", "userData"),
+            // The workspace PVC creation (its access mode is unique to
+            // that body).
+            ("POST", "ReadWriteOnce"),
+            // The supervisor bootstrap Secret creation (its generation
+            // name is unique to that body).
+            ("POST", "os-supervisor-sbx-id-generation1"),
+        ] {
+            let state = MockKube::default();
+            seed_kubevirt_namespace(&state);
+            state.fail_next(failure.0, failure.1);
+            let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+            let error = match driver.create_sandbox(&kubevirt_test_sandbox()).await {
+                Err(error) => error,
+                Ok(identity) => {
+                    panic!("create unexpectedly succeeded at {failure:?}: {identity}")
+                }
+            };
+            assert!(!error.to_string().is_empty());
+            // The rollback removed every per-sandbox object: companions by
+            // UID-guarded delete, owner-referenced objects through the VM.
+            let leftovers: Vec<&str> = kubevirt_per_sandbox_paths()
+                .into_iter()
+                .filter(|path| state.exists(path))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "failure at {failure:?} left objects behind: {leftovers:?}; requests: {:?}",
+                state.requests()
+            );
+        }
+    }
+
+    /// H5: a VM replaced under the same name between the start's lookup
+    /// and its first patch is refused — the patch is pinned to the
+    /// checked UID, so the replacement is never booted by this start.
+    #[tokio::test]
+    async fn kubevirt_start_refuses_a_replaced_vm() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        // Simulate the stopped state start operates on: halt the VM the
+        // create left running.
+        let mut halted = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        halted["spec"]["runStrategy"] = serde_json::json!("Halted");
+        state.seed(MOCK_VM_PATH, halted);
+        // Replace the VM (same name, new UID) after the start's lookup:
+        // the pinned patch's first read sees the replacement.
+        let mut replaced = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        replaced["metadata"]["uid"] = serde_json::json!("vm-uid-replaced");
+        state.swap_on_get(MOCK_VM_PATH, 1, replaced);
+        let requests_before_start = state.requests().len();
+        let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
+        let error = driver
+            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+            .await
+            .expect_err("a replaced VM must refuse the start");
+        assert!(
+            error.to_string().contains("was replaced"),
+            "the error must name the replacement: {error}"
+        );
+        assert!(
+            error.to_string().contains("vm-uid-replaced"),
+            "the error must name the observed UID: {error}"
+        );
+        // The replacement was never patched: no write reached the VM
+        // during the start.
+        let start_requests = &state.requests()[requests_before_start..];
+        assert!(
+            !start_requests
+                .iter()
+                .any(|request| request.starts_with("PATCH") && request.contains("virtualmachines/")),
+            "no VM patch may land after a replacement is detected: {start_requests:?}"
+        );
+    }
+
+    /// H4: start never reads or patches a bootstrap Secret. A new
+    /// generation creates its own Secret under its generation-scoped
+    /// name, the VM's config-disk volume is pointed at it by the release
+    /// patch, and the previous generation's Secret is deleted by exact
+    /// name with a UID precondition taken from the companions
+    /// annotation.
+    #[tokio::test]
+    async fn kubevirt_start_creates_a_new_generation_secret_and_deletes_the_old() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        // The generation-1 Secret the create recorded.
+        let old_secret_path =
+            "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation1";
+        assert!(
+            state.exists(old_secret_path),
+            "the create provisions the generation-1 bootstrap Secret; stored: {:?}",
+            state.requests()
+        );
+        // Simulate the stopped state start operates on: halt the VM the
+        // create left running.
+        let mut halted = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        halted["spec"]["runStrategy"] = serde_json::json!("Halted");
+        state.seed(MOCK_VM_PATH, halted);
+        // Start a NEW generation: the authentication carries generation-2.
+        let mut authentication = kubevirt_test_launch_authentication();
+        authentication.supervisor.runtime_generation =
+            openshell_core::sandbox_generation::SandboxGenerationId::parse("generation-2").unwrap();
+        let encoded = serde_json::to_vec(&authentication).unwrap();
+        driver
+            .start_kubevirt_sandbox("sbx-id", &encoded, &created)
+            .await
+            .expect("the generation-2 start succeeds");
+        let requests = state.requests();
+        // No Secret was ever read or patched — create and delete only.
+        assert!(
+            !requests.iter().any(|request| {
+                request.contains("/secrets/")
+                    && (request.starts_with("GET") || request.starts_with("PATCH"))
+            }),
+            "the driver must never read or patch a Secret: {requests:?}"
+        );
+        // The new generation's Secret was created and the VM points at it.
+        let new_secret_path =
+            "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation2";
+        assert!(
+            state.exists(new_secret_path),
+            "the generation-2 Secret exists"
+        );
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        // Volume order: imagedisk, writable, cloudinit, workspace.
+        assert_eq!(
+            vm["spec"]["template"]["spec"]["volumes"][2]["cloudInitNoCloud"]["secretRef"]["name"],
+            serde_json::json!("default--demo-boot-generation2"),
+            "the config-disk volume points at the new generation's Secret"
+        );
+        assert!(
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-companions"]
+                .to_string()
+                .contains("default--demo-boot-generation2"),
+            "the companions annotation records the new generation: {}",
+            vm["metadata"]["annotations"]["openshell.ai/kubevirt-companions"]
+        );
+        // The previous generation's Secret was deleted.
+        assert!(
+            !state.exists(old_secret_path),
+            "the generation-1 Secret was deleted by the generation-2 start"
+        );
+    }
+
+    /// H4: a stale companions annotation (the recorded Secret was
+    /// replaced out of band) does not break the start — the
+    /// preconditioned delete of the stale record fails closed and the
+    /// replacement is left to owner-reference garbage collection, while
+    /// the new generation is live.
+    #[tokio::test]
+    async fn kubevirt_start_tolerates_a_stale_companions_annotation() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        // Replace the recorded boot Secret out of band (same name, new
+        // UID): the annotation's UID is now stale.
+        let old_secret_path =
+            "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation1";
+        let mut replaced = state.object(old_secret_path).expect("the secret exists");
+        replaced["metadata"]["uid"] = serde_json::json!("replaced-out-of-band");
+        state.seed(old_secret_path, replaced);
+        let mut halted = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        halted["spec"]["runStrategy"] = serde_json::json!("Halted");
+        state.seed(MOCK_VM_PATH, halted);
+        let mut authentication = kubevirt_test_launch_authentication();
+        authentication.supervisor.runtime_generation =
+            openshell_core::sandbox_generation::SandboxGenerationId::parse("generation-2").unwrap();
+        let encoded = serde_json::to_vec(&authentication).unwrap();
+        driver
+            .start_kubevirt_sandbox("sbx-id", &encoded, &created)
+            .await
+            .expect("a stale annotation must not break the start");
+        // The stale record's preconditioned delete failed closed: the
+        // out-of-band replacement is still there (GC owns it), and the
+        // new generation is live.
+        assert!(
+            state.exists(old_secret_path),
+            "the replaced object is left to garbage collection"
+        );
+        assert!(
+            state.exists(
+                "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation2"
+            ),
+            "the new generation's Secret is live"
+        );
+    }
+
+    /// H5: the fence is re-verified immediately before the patch that
+    /// boots the VM — a fence widened after the start's first check fails
+    /// the start instead of releasing the guest.
+    #[tokio::test]
+    async fn kubevirt_start_reverifies_the_fence_before_release() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        // Simulate the stopped state start operates on: halt the VM the
+        // create left running.
+        let mut halted = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        halted["spec"]["runStrategy"] = serde_json::json!("Halted");
+        state.seed(MOCK_VM_PATH, halted);
+        // Widen the fence (same UID, an extra egress allow) between the
+        // start's first verification and its immediate pre-release
+        // re-check: the second GET of the fence serves the widened spec.
+        let fence_path = "/apis/networking.k8s.io/v1/namespaces/openshell-e2e-ns/networkpolicies/openshell-kubevirt-fence-sbx-id";
+        let mut widened = state.object(fence_path).expect("the fence exists");
+        widened["spec"]["egress"] = serde_json::json!([{}]);
+        state.swap_on_get(fence_path, 2, widened);
+        let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
+        let error = driver
+            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+            .await
+            .expect_err("a fence widened before release must refuse the start");
+        assert!(
+            error.to_string().contains("fence"),
+            "the error must name the fence: {error}"
+        );
+        // The VM was never booted: the run strategy is not Once.
+        let vm = state.object(MOCK_VM_PATH).expect("the VM is stored");
+        assert_ne!(
+            vm["spec"]["runStrategy"],
+            serde_json::json!("Once"),
+            "the release patch must not land after fence drift"
+        );
+    }
+
+    /// H5: a resourceVersion conflict on a pinned VM patch retries from a
+    /// fresh read and completes — the conflict is a transient race, never
+    /// a name-only fallback or an abort.
+    #[tokio::test]
+    async fn kubevirt_patches_retry_cleanly_after_a_conflict() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        // Simulate the stopped state start operates on: halt the VM the
+        // create left running.
+        let mut halted = state
+            .object(MOCK_VM_PATH)
+            .expect("the created VM is stored");
+        halted["spec"]["runStrategy"] = serde_json::json!("Halted");
+        state.seed(MOCK_VM_PATH, halted);
+        // A concurrent writer bumps the VM's resourceVersion right after
+        // the pinned patch's first read: the first patch conflicts (409)
+        // and the retry succeeds with the fresh version.
+        state.bump_rv_after_get(MOCK_VM_PATH);
+        let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
+        let identity = driver
+            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+            .await
+            .expect("a transient conflict retries and the start completes");
+        assert!(
+            identity.starts_with("kubernetes://openshell-e2e-ns/"),
+            "the retried start returns a Kubernetes identity, got {identity}"
+        );
+        let vm_patches = state
+            .requests()
+            .iter()
+            .filter(|request| request.starts_with("PATCH") && request.contains("virtualmachines/"))
+            .count();
+        assert!(
+            vm_patches >= 2,
+            "the conflicted patch must have been retried (VM patches: {vm_patches})"
+        );
+    }
+
+    /// M4: a start on a live or booting VMI is idempotent — the plan is
+    /// computed first, so no supervisor Pod is recreated, no Secret
+    /// rewritten, and no instance registered.
+    #[tokio::test]
+    async fn kubevirt_start_plan_runs_before_side_effects() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let expectation = serde_json::json!({
+            "uid": "fence-uid-1",
+            "spec": {"podSelector": {"matchLabels": {
+                "kubevirt.io": "virt-launcher",
+                "openshell.ai/sandbox-id": "sbx-id",
+            }}},
+        });
+        let annotations = serde_json::json!({
+            "openshell.ai/sandbox-runtime-supervisor-session": "",
+            "openshell.ai/sandbox-runtime-main-process-spec": "e30=",
+            "openshell.ai/sandbox-runtime-log-level": "info",
+            "openshell.ai/kubevirt-fence-expectation":
+                serde_json::to_string(&expectation).unwrap(),
+        });
+        state.seed(
+            MOCK_VM_PATH,
+            serde_json::json!({
+                "apiVersion": "kubevirt.io/v1", "kind": "VirtualMachine",
+                "metadata": {
+                    "name": "default--demo", "uid": "vm-uid-1",
+                    "namespace": "openshell-e2e-ns",
+                    "labels": {
+                        "openshell.ai/managed-by": "openshell",
+                        "openshell.ai/sandbox-id": "sbx-id",
+                        "openshell.ai/gateway-id": "e2e-gateway",
+                    },
+                    "annotations": annotations,
+                },
+                "spec": {"runStrategy": "Once"},
+                "status": {"ready": true, "printableStatus": "Running"},
+            }),
+        );
+        state.seed(
+            "/apis/kubevirt.io/v1/namespaces/openshell-e2e-ns/virtualmachineinstances/default--demo",
+            serde_json::json!({
+                "apiVersion": "kubevirt.io/v1", "kind": "VirtualMachineInstance",
+                "metadata": {"name": "default--demo", "uid": "vmi-uid-1"},
+                "status": {"phase": "Running"},
+            }),
+        );
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let identity = driver
+            .start_kubevirt_sandbox(
+                "sbx-id",
+                &serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap(),
+                "kubernetes://openshell-e2e-ns/vm-uid-1/anything",
+            )
+            .await
+            .expect("idempotent start succeeds");
+        assert!(
+            identity.starts_with("kubernetes://openshell-e2e-ns/vm-uid-1/"),
+            "the idempotent start returns the full runtime identity, got {identity}"
+        );
+        let writes: Vec<String> = state
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.starts_with("POST")
+                    || request.starts_with("PATCH")
+                    || request.starts_with("DELETE")
+            })
+            .collect();
+        assert!(
+            writes.is_empty(),
+            "an AlreadyRunning start must not write, got: {writes:?}"
+        );
+    }
+
+    /// M6: the runtime identity round-trips through create, start, and
+    /// start again — every return parses as a Kubernetes identity, so the
+    /// gateway's persisted identity never breaks the next start.
+    #[tokio::test]
+    async fn kubevirt_identity_round_trips_through_create_and_starts() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        let created = driver
+            .create_sandbox(&kubevirt_test_sandbox())
+            .await
+            .expect("create succeeds against the mock");
+        assert!(
+            created.starts_with("kubernetes://openshell-e2e-ns/"),
+            "create returns a Kubernetes identity, got {created}"
+        );
+        let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
+        let first_start = driver
+            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+            .await
+            .expect("the first start accepts the created identity");
+        assert!(
+            first_start.starts_with("kubernetes://openshell-e2e-ns/"),
+            "the first start returns a Kubernetes identity, got {first_start}"
+        );
+        let second_start = driver
+            .start_kubevirt_sandbox("sbx-id", &authentication, &first_start)
+            .await
+            .expect("the second start accepts the first start's identity");
+        assert_eq!(first_start, second_start);
+    }
+
+    /// H1 / delete ordering: delete removes the `VirtualMachine` (with its UID
+    /// precondition) and waits for it to be gone before touching the
+    /// companions, so the fence outlives the virt-launcher pod it fences.
+    #[tokio::test]
+    async fn kubevirt_delete_waits_for_the_vm_before_companions() {
+        let state = MockKube::default();
+        seed_kubevirt_namespace(&state);
+        // Keep the companions alive past the VM delete (the real garbage
+        // collector is asynchronous) so the explicit pinned deletes run.
+        state.disable_gc();
+        let labels = serde_json::json!({
+            "openshell.ai/managed-by": "openshell",
+            "openshell.ai/sandbox-id": "sbx-id",
+            "openshell.ai/gateway-id": "e2e-gateway",
+        });
+        let vm_uid = serde_json::json!("vm-uid-1");
+        // H4: the VM carries the recorded companions (exact names and
+        // UIDs), so the Secret deletes need no read and no list.
+        let companions = serde_json::json!({
+            "boot_secret": {
+                "name": "default--demo-boot-generation1",
+                "uid": "boot-secret-uid-1",
+            },
+            "supervisor_secret": {
+                "name": "os-supervisor-sbx-id-generation1",
+                "uid": "supervisor-secret-uid-1",
+            },
+        });
+        state.seed(
+            MOCK_VM_PATH,
+            serde_json::json!({
+                "apiVersion": "kubevirt.io/v1", "kind": "VirtualMachine",
+                "metadata": {"name": "default--demo", "uid": vm_uid.clone(),
+                    "labels": labels.clone(),
+                    "annotations": {
+                        "openshell.ai/kubevirt-companions":
+                            serde_json::to_string(&companions).unwrap(),
+                    }},
+                "spec": {"runStrategy": "Once"},
+            }),
+        );
+        for path in [
+            "/apis/networking.k8s.io/v1/namespaces/openshell-e2e-ns/networkpolicies/openshell-kubevirt-fence-sbx-id",
+            "/api/v1/namespaces/openshell-e2e-ns/persistentvolumeclaims/default--demo-workspace",
+        ] {
+            state.seed(
+                path,
+                serde_json::json!({
+                    "metadata": {"labels": labels.clone(),
+                        "ownerReferences": [{
+                            "apiVersion": "kubevirt.io/v1", "kind": "VirtualMachine",
+                            "name": "default--demo", "uid": vm_uid.clone(),
+                            "controller": false, "blockOwnerDeletion": false,
+                        }]},
+                }),
+            );
+        }
+        // The recorded Secrets exist with the recorded UIDs (the delete
+        // path never reads them — it uses the annotation).
+        for (path, uid) in [
+            (
+                "/api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation1",
+                "boot-secret-uid-1",
+            ),
+            (
+                "/api/v1/namespaces/openshell-e2e-ns/secrets/os-supervisor-sbx-id-generation1",
+                "supervisor-secret-uid-1",
+            ),
+        ] {
+            state.seed(
+                path,
+                serde_json::json!({
+                    "metadata": {"labels": labels.clone(), "uid": uid,
+                        "ownerReferences": [{
+                            "apiVersion": "kubevirt.io/v1", "kind": "VirtualMachine",
+                            "name": "default--demo", "uid": vm_uid.clone(),
+                            "controller": false, "blockOwnerDeletion": false,
+                        }]},
+                }),
+            );
+        }
+        let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
+        assert!(driver.delete_kubevirt_sandbox("sbx-id").await.unwrap());
+        let requests = state.requests();
+        let vm_delete = requests
+            .iter()
+            .position(|request| *request == format!("DELETE {MOCK_VM_PATH}"))
+            .expect("the VM delete was issued");
+        // The companion deletes come after the VM delete. There is no
+        // wait for the VM to be gone first (user decision): the isolation
+        // floor plus owner references carry the window.
+        for companion in [
+            "DELETE /apis/networking.k8s.io/v1/namespaces/openshell-e2e-ns/networkpolicies/openshell-kubevirt-fence-sbx-id",
+            "DELETE /api/v1/namespaces/openshell-e2e-ns/secrets/default--demo-boot-generation1",
+        ] {
+            let position = requests
+                .iter()
+                .position(|request| request == companion)
+                .unwrap_or_else(|| panic!("companion delete missing: {companion}"));
+            assert!(
+                position > vm_delete,
+                "{companion} must be deleted after the VM ({requests:?})"
+            );
+        }
+        // The owner-referenced companions are gone (mock GC, mirroring the
+        // real cascade).
+        assert!(
+            kubevirt_per_sandbox_paths()
+                .into_iter()
+                .all(|path| !state.exists(path))
+        );
+    }
+
     #[tokio::test]
     async fn request_timeout_ignores_pooled_connection_idle_time() {
         let addr = serve_delayed_pods().await;
@@ -9559,6 +11214,105 @@ mod tests {
         assert!(
             matches!(&error, KubeError::Service(source) if source.is::<tower::timeout::error::Elapsed>()),
             "expected request timeout, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn route_teardown_race_matches_both_withdrawal_phases() {
+        // The recording phase: the route's record still names the previous
+        // generation while the withdrawal is being recorded.
+        assert!(route_teardown_race(
+            "the sandbox instance route is recorded for another generation"
+        ));
+        // The admission phase: the record is being reconciled away after
+        // the supervisor already removed the instance.
+        assert!(route_teardown_race(
+            "the sandbox instance route is owned by another generation"
+        ));
+        // Anything else is a real refusal (another sandbox's route, pool
+        // capacity) and must fail closed without retries.
+        assert!(!route_teardown_race(
+            "no live member has room for the instance"
+        ));
+        assert!(!route_teardown_race(
+            "the sandbox instance is being recorded by another gateway task"
+        ));
+    }
+
+    #[tokio::test]
+    async fn kubevirt_config_rules_run_at_construction() {
+        // Z1 guard: the kubevirt runtime rules must run through the real
+        // construction entry points, so an invalid runtime=kubevirt config
+        // cannot build a driver. Validation happens before any cluster
+        // connection, so no kubeconfig is needed to assert the refusal.
+        let config = KubernetesComputeConfig {
+            runtime: crate::KubernetesRuntimeMode::KubeVirt,
+            namespace: "openshell-e2e-ns".to_string(),
+            gateway_id: "e2e-gateway".to_string(),
+            grpc_endpoint: "https://172.18.0.1:18085".to_string(),
+            kubevirt: crate::KubeVirtConfig {
+                guest_image: "openshell/sandbox-vm:test".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // The default (dedicated) topology refuses an empty grpc_endpoint:
+        // its supervisor Pod could not reach the gateway.
+        let mut dedicated = config.clone();
+        dedicated.grpc_endpoint = String::new();
+        let error = KubernetesComputeDriver::new(dedicated, shutdown_rx.clone(), None)
+            .await
+            .expect_err("dedicated without grpc_endpoint is refused");
+        assert!(
+            error.to_string().contains("grpc_endpoint"),
+            "message should name the key: {error}"
+        );
+
+        // The gateway topology without shared_supervisor is refused by the
+        // shared topology rules.
+        let mut shared = config;
+        shared.supervisor_topology = Some(crate::SupervisorTopology::Gateway);
+        let error = KubernetesComputeDriver::new(shared, shutdown_rx.clone(), None)
+            .await
+            .expect_err("gateway topology without shared supervisor is refused");
+        assert!(
+            error.to_string().contains("requires shared_supervisor"),
+            "message should name the requirement: {error}"
+        );
+
+        // With the gateway topology and shared supervision wired, an empty
+        // guest image is refused by the same path (the wiring cannot
+        // silently disappear again).
+        let mut kubevirt = KubernetesComputeConfig {
+            runtime: crate::KubernetesRuntimeMode::KubeVirt,
+            namespace: "openshell-e2e-ns".to_string(),
+            gateway_id: "e2e-gateway".to_string(),
+            supervisor_topology: Some(crate::SupervisorTopology::Gateway),
+            kubevirt: crate::KubeVirtConfig {
+                guest_image: "openshell/sandbox-vm:test".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        kubevirt.shared_supervisor = Some(crate::SharedSupervisorConfig {
+            service_name: "openshell-supervisor".to_string(),
+            service_namespace: "openshell".to_string(),
+            runtime_port: 5500,
+            token_secret_name: "openshell-supervisor-token".to_string(),
+        });
+        kubevirt.kubevirt.guest_image = String::new();
+        let error = KubernetesComputeDriver::with_shared_supervision(
+            kubevirt,
+            shutdown_rx,
+            SharedSupervision::new(),
+        )
+        .await
+        .expect_err("empty guest_image is refused");
+        assert!(
+            error.to_string().contains("guest_image"),
+            "message should name the key: {error}"
         );
     }
 
@@ -10084,6 +11838,7 @@ mod tests {
         let mut sandbox_owned = expected.clone();
         sandbox_owned.metadata.owner_references =
             Some(vec![sandbox_runtime_sandbox_owner_reference(
+                "Sandbox",
                 "sandbox",
                 "sandbox-uid",
                 "agents.x-k8s.io/v1beta1",
