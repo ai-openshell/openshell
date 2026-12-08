@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Not part of the required CI gates: required-ci-gates.yml only evaluates Branch Checks, Branch E2E
+# Checks and Helm Lint, so this workflow reports on its own.
+name: Commit Trailers
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  commit-trailers:
+    name: Commit Trailers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Pinned to the commit of ai-openshell/workflows#5 until it merges; update it to the merged
+      # main commit.
+      - name: Check commits for AI-agent attribution
+        uses: ai-openshell/workflows/commit-trailers-check@e69790a061d2d2d23ebcc65a5d374ee56ae64a6b
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
