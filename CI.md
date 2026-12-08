@@ -34,9 +34,11 @@ workflow enforces it.
 `.github/workflows/conformance.yml` is the first implementation of this model.
 It downloads exact-revision binaries and OCI image artifacts, uses
 `nix run .#build-artifacts-test-archives` to package the test suite, and fans out
-`nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. The
-workflow caches prepared disks, while `tmachine` gives each test a fresh writable
-overlay. Release Dev currently calls the reusable workflow for these pairs:
+`nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. Each
+job prepares its disks from the Nix-built base image, and `tmachine` gives each
+test a fresh writable overlay. Prepared disks aren't saved to the Actions cache,
+because a full set is larger than the 10 GB pool (#6313). Release Dev currently
+calls the reusable workflow for these pairs:
 
 | Scenario | Testsuite |
 |---|---|
