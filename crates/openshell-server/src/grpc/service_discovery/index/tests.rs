@@ -648,6 +648,11 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
         "sandbox",
         "service_endpoint",
         "supervisor_session_owner",
+        "supervisor_pool_member",
+        "supervisor_instance_assignment",
+        "supervisor_instance_owner",
+        "supervisor_instance_report",
+        "supervisor_application_assignment",
         "provider_profile",
         OBJECT_TYPE,
     ] {
