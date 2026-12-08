@@ -204,6 +204,11 @@ spec:
             tcpSocket:
               port: health
           volumeMounts:
+            {{- if .Values.supervisor.otlpMetricsTlsSecretName }}
+            - name: otlp-metrics-tls
+              mountPath: /etc/openshell/otlp-metrics-tls
+              readOnly: true
+            {{- end }}
             {{- if get $app "enabled" }}
             - name: app-tls
               mountPath: /etc/openshell/app-tls
@@ -222,6 +227,11 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.supervisor.otlpMetricsTlsSecretName }}
+        - name: otlp-metrics-tls
+          secret:
+            secretName: {{ .Values.supervisor.otlpMetricsTlsSecretName | quote }}
+        {{- end }}
         {{- if get $app "enabled" }}
         - name: app-tls
           secret:

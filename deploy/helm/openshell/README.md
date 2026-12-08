@@ -846,6 +846,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.metrics.enabled | bool | `false` | Enable the Prometheus listener on shared supervisor Pods. |
 | supervisor.metrics.port | int | `9090` | Pod port for the supervisor's Prometheus listener. |
 | supervisor.network.additionalCaConfigMapName | string | `""` | Name of an operator-owned ConfigMap with a `ca.crt` key containing additional destination CA certificates for sandbox supervisors. Empty disables additional destination trust. |
+| supervisor.otlpMetricsTlsSecretName | string | `""` | Optional Secret mounted at /etc/openshell/otlp-metrics-tls for the shared supervisor's OTLP collector certificate files. |
 | supervisor.podDisruptionBudget.enabled | bool | `true` | Render a PodDisruptionBudget with maxUnavailable 1 for the shared supervisor, used only when gatewayConfig selects supervisor_topology = "gateway". Disable it only when maintenance must evict more than one supervisor Pod at a time, or evict a member while another is unavailable. |
 | supervisor.podSecurityContext.fsGroup | int | `65534` | fsGroup assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsGroup | int | `65534` | Primary GID assigned to the shared supervisor pod. |

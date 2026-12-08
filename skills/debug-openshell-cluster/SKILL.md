@@ -969,7 +969,11 @@ and allow your scraper to reach the `metrics` Pod port (9090 by default) through
 NetworkPolicy. The chart sets `OPENSHELL_METRICS_PORT` and the listener uses the
 IP address from `--runtime-listen`. For direct OTLP export, set
 `OPENSHELL_OTLP_METRICS_ENDPOINT` with `supervisor.extraEnv`. The OTLP
-`service.instance.id` defaults to the Pod UID. Port-forward a
+`service.instance.id` defaults to the Pod UID. Set
+`supervisor.otlpMetricsTlsSecretName` to mount collector TLS files at
+`/etc/openshell/otlp-metrics-tls`, and reference them through the
+`OPENSHELL_OTLP_METRICS_CA_FILE`, `OPENSHELL_OTLP_METRICS_CERT_FILE`, and
+`OPENSHELL_OTLP_METRICS_KEY_FILE` settings. Port-forward a
 shared supervisor Pod to inspect its `openshell_supervisor_app_listener_*`
 and `openshell_supervisor_service_discovery_*` series. A registered count above
 the advertised count indicates the supervisor is waiting for acknowledgement

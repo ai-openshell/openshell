@@ -80,6 +80,8 @@ supervisor:
     port: 9090
   # -- Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom.
   extraEnv: []
+  # -- Optional Secret mounted at /etc/openshell/otlp-metrics-tls for the shared supervisor's OTLP collector certificate files.
+  otlpMetricsTlsSecretName: ""
   # -- Shared supervisor pool members, used only when gatewayConfig selects
   # supervisor_topology = "gateway". The gateway always coordinates the shared
   # supervisor as a high-availability pool: when a member fails or leaves,

@@ -124,6 +124,7 @@ tests:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway
       supervisor:
+        otlpMetricsTlsSecretName: supervisor-collector-tls
         extraEnv:
           - name: OPENSHELL_OTLP_METRICS_ENDPOINT
             valueFrom:
@@ -135,6 +136,20 @@ tests:
           - name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
             value: shared-supervisor-1
     asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: otlp-metrics-tls
+            secret:
+              secretName: supervisor-collector-tls
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: otlp-metrics-tls
+            mountPath: /etc/openshell/otlp-metrics-tls
+            readOnly: true
+        documentIndex: 0
       - contains:
           path: spec.template.spec.containers[0].env
           content:

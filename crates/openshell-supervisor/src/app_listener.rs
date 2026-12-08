@@ -2172,6 +2172,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stopped_rejection_does_not_count_another_removal() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let f = fixture();
+        let routes = f.routes.clone();
+        let snapshot = installed(vec![f.route.clone()]);
+        routes.install(&snapshot);
+        drop(f.handle);
+        routes.reject(&snapshot, InstallRejection::Stopped);
+
+        let rendered = recorder.handle().render();
+        assert!(
+            rendered.lines().any(|line| line
+                == "openshell_supervisor_app_listener_service_removals_total{reason=\"teardown\"} 1"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("reason=\"installation_rejected\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered
+                .contains("openshell_supervisor_app_listener_service_registration_failures_total"),
+            "{rendered}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn installed_routes_survive_without_renewal_and_rejection_revokes_them() {
         let routes = Routes::default();

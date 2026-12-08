@@ -9,7 +9,6 @@ use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::layers::FanoutBuilder;
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_core::sandbox_env::OtlpProtocol;
 use openshell_otel::{
     CollectorTransport, OtlpExportConfig, OtlpRecorder, OtlpTarget, SdkMeterProvider, ServiceName,
 };
@@ -148,7 +147,7 @@ pub struct Exporters {
 }
 
 /// Direct OTLP export configuration for a shared supervisor.
-struct OtlpMetricsConfig<'a> {
+pub struct OtlpMetricsConfig<'a> {
     pub endpoint: &'a str,
     pub transport: CollectorTransport,
     pub gateway_name: Option<&'a str>,
@@ -159,20 +158,8 @@ impl Exporters {
     /// Start the independently configured exporters before launching instances.
     pub async fn start(
         bind_address: Option<SocketAddr>,
-        otlp_endpoint: Option<&str>,
-        protocol: OtlpProtocol,
-        gateway_name: Option<&str>,
-        instance_id: &str,
+        otlp_config: Option<&OtlpMetricsConfig<'_>>,
     ) -> Result<Self> {
-        let otlp_config = otlp_endpoint.map(|endpoint| OtlpMetricsConfig {
-            endpoint,
-            transport: CollectorTransport {
-                protocol: protocol.into(),
-                ..CollectorTransport::default()
-            },
-            gateway_name,
-            instance_id,
-        });
         let listener = if let Some(address) = bind_address {
             Some(
                 TcpListener::bind(address)
@@ -183,7 +170,7 @@ impl Exporters {
         } else {
             None
         };
-        Self::start_with_listener(listener, otlp_config.as_ref())
+        Self::start_with_listener(listener, otlp_config)
     }
 
     fn start_with_listener(
@@ -301,7 +288,7 @@ mod tests {
     use http_body_util::{BodyExt as _, Empty};
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
-    use openshell_otel_test_support::OtlpHttpTestServer;
+    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestServer, ServerTls, TestPki};
     use opentelemetry_proto::tonic::{
         collector::metrics::v1::ExportMetricsServiceRequest,
         common::v1::any_value,
@@ -326,6 +313,65 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_export_authenticates_to_a_private_collector() {
+        crate::test_environment::Environment::new()
+            .remove("OTEL_EXPORTER_OTLP_HEADERS")
+            .remove("OTEL_EXPORTER_OTLP_METRICS_HEADERS")
+            .set("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+            .run_async(async {
+                let pki = TestPki::generate();
+                let server_tls = ServerTls::mutual(&pki);
+                let directory = tempfile::tempdir().unwrap();
+                let ca = directory.path().join("ca.crt");
+                let cert = directory.path().join("tls.crt");
+                let key = directory.path().join("tls.key");
+                std::fs::write(&ca, &pki.ca_pem).unwrap();
+                std::fs::write(&cert, &pki.client.cert_pem).unwrap();
+                std::fs::write(&key, &pki.client.key_pem).unwrap();
+                let tls = openshell_otel::OtlpTls::from_files(Some(&ca), Some(&cert), Some(&key))
+                    .unwrap();
+
+                let grpc = OtlpTestServer::start_with_tls(&server_tls).await;
+                let mut http = OtlpHttpTestServer::start_with_tls(&server_tls).await;
+                for (endpoint, protocol) in [
+                    (grpc.endpoint(), openshell_otel::Protocol::Grpc),
+                    (http.endpoint(), openshell_otel::Protocol::HttpProtobuf),
+                ] {
+                    let provider = meter_provider(&OtlpMetricsConfig {
+                        endpoint,
+                        transport: CollectorTransport {
+                            protocol,
+                            headers: openshell_otel::parse_otlp_headers(
+                                "authorization=Bearer%20metrics",
+                            ),
+                            tls: tls.clone(),
+                        },
+                        gateway_name: None,
+                        instance_id: "test-member",
+                    })
+                    .unwrap();
+                    provider
+                        .meter(SERVICE_NAME)
+                        .u64_counter(ADDITIONS)
+                        .build()
+                        .add(1, &[]);
+                    tokio::task::spawn_blocking(move || {
+                        provider.force_flush().unwrap();
+                        provider.shutdown().unwrap();
+                    })
+                    .await
+                    .unwrap();
+                }
+                let received = grpc.shutdown().await;
+                assert_eq!(received.metric_authorizations[0], "Bearer metrics");
+                let request = http.next_export().await;
+                assert_eq!(request.headers["authorization"], "Bearer metrics");
+                assert_eq!(request.path, "/v1/metrics");
+            })
+            .await;
     }
 
     #[tokio::test]

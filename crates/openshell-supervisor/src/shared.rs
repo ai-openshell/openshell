@@ -20,6 +20,8 @@ pub fn run(args: crate::Args) -> Result<()> {
 #[cfg(unix)]
 fn run_platform(args: crate::Args) -> Result<()> {
     use miette::{IntoDiagnostic as _, WrapErr as _};
+    use openshell_otel::{CollectorTransport, OtlpTls, parse_otlp_headers};
+    use openshell_supervisor::metrics::OtlpMetricsConfig;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -69,11 +71,7 @@ from sandbox runtimes)",
     // The supervisor token travels only over TLS; the host verifies the
     // gateway the way every sandbox instance does, with `OPENSHELL_TLS_CA`
     // and `OPENSHELL_GATEWAY_TLS_SERVER_NAME`.
-    if !gateway_endpoint.starts_with("https://") {
-        return Err(miette::miette!(
-            "--gateway-endpoint must be https for --mode=shared"
-        ));
-    }
+    let gateway_authority = gateway_authority(&gateway_endpoint)?;
     if std::env::var_os(openshell_core::sandbox_env::TLS_CA).is_none() {
         return Err(miette::miette!(
             "{} is required for --mode=shared",
@@ -126,19 +124,42 @@ from sandbox runtimes)",
             token_file,
             limits,
         };
-        let metrics_instance_id = metrics_instance_id(
+        let instance_id = metrics_instance_id(
             args.otlp_metrics_instance_id,
-            &gateway_endpoint,
+            &gateway_authority,
             &pool.member_id,
         );
-        let metrics = openshell_supervisor::metrics::Exporters::start(
-            metrics_bind_address,
-            args.otlp_metrics_endpoint.as_deref(),
-            args.otlp_metrics_protocol,
-            args.gateway_name.as_deref(),
-            &metrics_instance_id,
-        )
-        .await?;
+        let otlp = args.otlp_metrics_endpoint.as_deref().and_then(|endpoint| {
+            let tls = match OtlpTls::from_files(
+                args.otlp_metrics_ca_file.as_deref(),
+                args.otlp_metrics_cert_file.as_deref(),
+                args.otlp_metrics_key_file.as_deref(),
+            ) {
+                Ok(tls) => tls,
+                Err(error) => {
+                    tracing::warn!(%error, "Supervisor OTLP metrics TLS could not be configured");
+                    return None;
+                }
+            };
+            Some(OtlpMetricsConfig {
+                endpoint,
+                transport: CollectorTransport {
+                    protocol: args.otlp_metrics_protocol.into(),
+                    headers: args
+                        .otlp_metrics_headers
+                        .as_ref()
+                        .map_or_else(http::HeaderMap::new, |headers| {
+                            parse_otlp_headers(headers.expose_secret())
+                        }),
+                    tls,
+                },
+                gateway_name: args.gateway_name.as_deref(),
+                instance_id: &instance_id,
+            })
+        });
+        let metrics =
+            openshell_supervisor::metrics::Exporters::start(metrics_bind_address, otlp.as_ref())
+                .await?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,
@@ -194,15 +215,33 @@ from sandbox runtimes)",
 }
 
 #[cfg(unix)]
+fn gateway_authority(endpoint: &str) -> Result<http::uri::Authority> {
+    use miette::{IntoDiagnostic as _, WrapErr as _};
+
+    let uri = endpoint
+        .parse::<http::Uri>()
+        .into_diagnostic()
+        .wrap_err("invalid --gateway-endpoint")?;
+    if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+        return Err(miette::miette!(
+            "--gateway-endpoint must be https for --mode=shared"
+        ));
+    }
+    uri.into_parts()
+        .authority
+        .filter(|authority| !authority.host().is_empty())
+        .ok_or_else(|| miette::miette!("--gateway-endpoint must include a host"))
+}
+
+#[cfg(unix)]
 fn metrics_instance_id(
     configured_id: Option<String>,
-    gateway_endpoint: &str,
+    gateway: &http::uri::Authority,
     member_id: &str,
 ) -> String {
     configured_id.unwrap_or_else(|| {
-        let endpoint = gateway_endpoint.parse::<http::Uri>().unwrap_or_default();
-        let host = endpoint.host().unwrap_or_default();
-        let port = endpoint.port_u16().unwrap_or(443);
+        let host = gateway.host();
+        let port = gateway.port_u16().unwrap_or(443);
         format!("{host}:{port}/{member_id}")
     })
 }
@@ -231,31 +270,35 @@ fn run_platform(_args: crate::Args) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::metrics_instance_id;
+    use super::{gateway_authority, metrics_instance_id};
 
     #[test]
     fn metrics_identity_is_stable_and_scoped_to_the_gateway() {
-        let id = metrics_instance_id(None, "https://gateway.example", "member-1");
+        let gateway = |value| gateway_authority(value).unwrap();
+        let id = metrics_instance_id(None, &gateway("https://gateway.example"), "member-1");
         assert_eq!(id, "gateway.example:443/member-1");
         assert_eq!(
             id,
-            metrics_instance_id(None, "https://gateway.example:443", "member-1")
+            metrics_instance_id(None, &gateway("https://gateway.example:443"), "member-1")
         );
         assert_ne!(
             id,
-            metrics_instance_id(None, "https://other-gateway.example", "member-1")
+            metrics_instance_id(None, &gateway("https://other-gateway.example"), "member-1")
         );
         assert_ne!(
             id,
-            metrics_instance_id(None, "https://gateway.example", "member-2")
+            metrics_instance_id(None, &gateway("https://gateway.example"), "member-2")
         );
         assert_eq!(
             metrics_instance_id(
                 Some("pod-uid".to_string()),
-                "https://gateway.example",
+                &gateway("https://gateway.example"),
                 "member-1",
             ),
             "pod-uid"
         );
+        assert!(gateway_authority("https://bad host").is_err());
+        assert!(gateway_authority("https://").is_err());
+        assert!(gateway_authority("http://gateway.example").is_err());
     }
 }

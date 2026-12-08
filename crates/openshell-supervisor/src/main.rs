@@ -207,16 +207,11 @@ struct Args {
     otlp_ocsf_protocol: OtlpProtocol,
 
     /// Shared supervisor Prometheus port on the --runtime-listen address. Set to 0 to disable.
-    #[arg(
-        long,
-        default_value_t = 0,
-        env = "OPENSHELL_METRICS_PORT",
-        conflicts_with = "metrics_bind_address"
-    )]
+    #[arg(long, default_value_t = 0, env = "OPENSHELL_METRICS_PORT")]
     metrics_port: u16,
 
     /// Explicit address for the shared supervisor's Prometheus /metrics listener.
-    #[arg(long)]
+    #[arg(long, env = "OPENSHELL_METRICS_BIND_ADDRESS")]
     metrics_bind_address: Option<std::net::SocketAddr>,
 
     /// OTLP collector endpoint for shared supervisor metrics.
@@ -226,6 +221,35 @@ struct Args {
     /// OTLP transport for shared supervisor metrics: `grpc` or `http/protobuf`.
     #[arg(long, env = "OPENSHELL_OTLP_METRICS_PROTOCOL", default_value_t)]
     otlp_metrics_protocol: OtlpProtocol,
+
+    /// Collector headers in OTLP key=value format.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_HEADERS",
+        hide_env_values = true,
+        value_parser = |value: &str| Ok::<_, std::convert::Infallible>(SecretOtlpHeaders::new(value.to_owned()))
+    )]
+    otlp_metrics_headers: Option<SecretOtlpHeaders>,
+
+    /// PEM CA certificates to trust for the OTLP metrics collector.
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_CA_FILE")]
+    otlp_metrics_ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for the OTLP metrics collector.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_CERT_FILE",
+        requires = "otlp_metrics_key_file"
+    )]
+    otlp_metrics_cert_file: Option<PathBuf>,
+
+    /// PEM client key for the OTLP metrics certificate.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_KEY_FILE",
+        requires = "otlp_metrics_cert_file"
+    )]
+    otlp_metrics_key_file: Option<PathBuf>,
 
     /// Stable service.instance.id for shared supervisor OTLP metrics.
     #[arg(
@@ -1318,6 +1342,7 @@ mod tests {
     fn shared_metrics_port_uses_runtime_listen_address() {
         test_environment::Environment::new()
             .set("OPENSHELL_METRICS_PORT", "9191")
+            .remove("OPENSHELL_METRICS_BIND_ADDRESS")
             .run(|| {
                 let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
                 let runtime_listen = "[::]:5500".parse().unwrap();
@@ -1336,6 +1361,7 @@ mod tests {
     fn shared_metrics_bind_address_can_use_a_separate_interface() {
         test_environment::Environment::new()
             .remove("OPENSHELL_METRICS_PORT")
+            .remove("OPENSHELL_METRICS_BIND_ADDRESS")
             .run(|| {
                 let runtime_listen = "0.0.0.0:5500".parse().unwrap();
                 let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
@@ -1352,15 +1378,50 @@ mod tests {
                     Some("127.0.0.1:9091".parse().unwrap())
                 );
 
-                let error = Args::try_parse_from([
+                let args = Args::try_parse_from([
                     "openshell-supervisor",
                     "--metrics-bind-address",
                     "127.0.0.1:9091",
                     "--metrics-port",
                     "9191",
                 ])
-                .unwrap_err();
-                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+                .unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9091".parse().unwrap())
+                );
+            });
+    }
+
+    #[test]
+    fn shared_metrics_bind_environment_overrides_the_helm_port() {
+        test_environment::Environment::new()
+            .set("OPENSHELL_METRICS_PORT", "9090")
+            .set("OPENSHELL_METRICS_BIND_ADDRESS", "127.0.0.1:9090")
+            .run(|| {
+                let runtime_listen = "0.0.0.0:5500".parse().unwrap();
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9090".parse().unwrap())
+                );
+            });
+    }
+
+    #[test]
+    fn shared_metrics_headers_are_redacted_in_debug_output() {
+        test_environment::Environment::new()
+            .set(
+                "OPENSHELL_OTLP_METRICS_HEADERS",
+                "authorization=Bearer%20test-value",
+            )
+            .run(|| {
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(
+                    args.otlp_metrics_headers.as_ref().unwrap().expose_secret(),
+                    "authorization=Bearer%20test-value"
+                );
+                assert!(!format!("{args:?}").contains("test-value"));
             });
     }
 
