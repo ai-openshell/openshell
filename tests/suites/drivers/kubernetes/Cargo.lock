@@ -3543,6 +3543,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shared-supervisor"
+version = "0.0.0"
+dependencies = [
+ "host-server-support",
+ "kube-support",
+ "openshell-testkit",
+ "sandbox-clients-support",
+ "shared-supervisor-support",
+ "tokio",
+]
+
+[[package]]
 name = "shared-supervisor-support"
 version = "0.0.0"
 dependencies = [

@@ -288,6 +288,12 @@ let
         ];
         tls = true;
       })
+      # A one-member shared supervisor pool behind one gateway.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor";
+        values = [ (chartValues "values-supervisor.yaml") ];
+        tls = true;
+      })
       # A one-member shared supervisor pool that tests scale with Helm.
       (k3sInstaller {
         name = "k3s-shared-supervisor-scaling";
