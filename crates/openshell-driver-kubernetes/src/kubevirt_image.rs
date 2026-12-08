@@ -1018,13 +1018,13 @@ mod tests {
     fn completed_job_is_complete() {
         let job = Job {
             status: Some(k8s_openapi::api::batch::v1::JobStatus {
-            conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
-                type_: "Complete".to_string(),
-                status: "True".to_string(),
+                conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
+                    type_: "Complete".to_string(),
+                    status: "True".to_string(),
+                    ..Default::default()
+                }]),
                 ..Default::default()
-            }]),
-            ..Default::default()
-        }),
+            }),
             ..Default::default()
         };
         assert_eq!(
@@ -1037,15 +1037,15 @@ mod tests {
     fn failed_job_surfaces_its_reason() {
         let job = Job {
             status: Some(k8s_openapi::api::batch::v1::JobStatus {
-            conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
-                type_: "Failed".to_string(),
-                status: "True".to_string(),
-                reason: Some("DeadlineExceeded".to_string()),
-                message: Some("Job was active longer than specified deadline".to_string()),
+                conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
+                    type_: "Failed".to_string(),
+                    status: "True".to_string(),
+                    reason: Some("DeadlineExceeded".to_string()),
+                    message: Some("Job was active longer than specified deadline".to_string()),
+                    ..Default::default()
+                }]),
                 ..Default::default()
-            }]),
-            ..Default::default()
-        }),
+            }),
             ..Default::default()
         };
         let Some(ImagePrepOutcome::Failed(failure)) = image_prep_job_outcome(&job) else {
@@ -1059,9 +1059,9 @@ mod tests {
     fn a_running_job_has_no_outcome_yet() {
         let job = Job {
             status: Some(k8s_openapi::api::batch::v1::JobStatus {
-            active: Some(1),
-            ..Default::default()
-        }),
+                active: Some(1),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert_eq!(image_prep_job_outcome(&job), None);
@@ -1072,9 +1072,9 @@ mod tests {
     fn pod_failure_counter_is_a_failure() {
         let job = Job {
             status: Some(k8s_openapi::api::batch::v1::JobStatus {
-            failed: Some(2),
-            ..Default::default()
-        }),
+                failed: Some(2),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert!(matches!(
@@ -1087,15 +1087,15 @@ mod tests {
     fn out_of_space_hints_at_the_cache_size() {
         let job = Job {
             status: Some(k8s_openapi::api::batch::v1::JobStatus {
-            conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
-                type_: "Failed".to_string(),
-                status: "True".to_string(),
-                reason: Some("BackoffLimitExceeded".to_string()),
-                message: Some("mount: no space left on device".to_string()),
+                conditions: Some(vec![k8s_openapi::api::batch::v1::JobCondition {
+                    type_: "Failed".to_string(),
+                    status: "True".to_string(),
+                    reason: Some("BackoffLimitExceeded".to_string()),
+                    message: Some("mount: no space left on device".to_string()),
+                    ..Default::default()
+                }]),
                 ..Default::default()
-            }]),
-            ..Default::default()
-        }),
+            }),
             ..Default::default()
         };
         let Some(ImagePrepOutcome::Failed(failure)) = image_prep_job_outcome(&job) else {
