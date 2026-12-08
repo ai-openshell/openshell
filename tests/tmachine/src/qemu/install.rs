@@ -8,18 +8,22 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use tempfile::Builder;
+use tempfile::{Builder, tempdir};
 use tokio::process::Command;
 
 use crate::config::{Environment, Installer};
 
-use super::setup::{find_repo_root, first_output_line, realise_nix_path, setup};
+use super::setup::{
+    RootedPath, find_repo_root, first_output_line, pin_store_path, realise_nix_path_rooted,
+    setup_rooted, verify_rooted_path,
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase")]
 enum SpecInput {
-    StorePath(String),
-    String(String),
+    StorePath { value: String },
+    LocalPath { value: String, name: String },
+    String { value: String },
 }
 
 #[derive(Serialize)]
@@ -36,7 +40,17 @@ struct InstallSpec {
 /// Build (or reuse from the local Nix store) the install layer for
 /// `(environment, installer)` on top of `environment`'s setup disk.
 pub async fn install(environment: &Environment, installer: &Installer) -> Result<PathBuf> {
-    let setup_disk = setup(environment).await?;
+    Ok(install_rooted(environment, installer).await?.into_path())
+}
+
+/// Build (or reuse from the local Nix store) the install layer for
+/// `(environment, installer)` and keep the resulting boot disk pinned with an
+/// operation-scoped GC root until the returned handle is dropped.
+pub(super) async fn install_rooted(
+    environment: &Environment,
+    installer: &Installer,
+) -> Result<RootedPath> {
+    let setup_disk = setup_rooted(environment).await?;
     // The environment's own install playbooks run first: they set up what
     // the installer reads, such as gateway overrides.
     let playbooks = [
@@ -46,23 +60,31 @@ pub async fn install(environment: &Environment, installer: &Installer) -> Result
     .concat();
     let mut raw_inputs = environment.install.inputs.clone();
     raw_inputs.extend(installer.stage.inputs.clone());
+
+    let mut held_roots = Vec::new();
+    let mut staged_inputs = prepare_inputs(Path::new("nix"), &raw_inputs, &mut held_roots).await?;
     for (name, nix_input) in environment
         .install
         .nix_inputs
         .iter()
         .chain(installer.stage.nix_inputs.iter())
     {
-        let path = realise_nix_path(
+        let rooted = realise_nix_path_rooted(
             &nix_input.path,
             &format!(".#tmachine-inputs.{}", nix_input.attr),
         )
         .await
         .with_context(|| format!("realise nix input {name:?} ({})", nix_input.attr))?;
-        raw_inputs.insert(name.clone(), path);
+        let path_str = path_to_utf8(rooted.path(), name)?;
+        held_roots.push(rooted);
+        staged_inputs.insert(name.clone(), SpecInput::StorePath { value: path_str });
     }
-    if playbooks.is_empty() && raw_inputs.is_empty() {
+    if playbooks.is_empty() && staged_inputs.is_empty() {
         return Ok(setup_disk);
     }
+
+    let backing = path_to_utf8(setup_disk.path(), "setup disk")?;
+    held_roots.push(setup_disk);
 
     let ansible_dir = std::env::current_dir()
         .context("read current directory")?
@@ -72,16 +94,14 @@ pub async fn install(environment: &Environment, installer: &Installer) -> Result
         "Ansible directory {} does not exist",
         ansible_dir.display()
     );
-    let ansible_src = add_store_path(Path::new("nix"), &ansible_dir, "tmachine-install-ansible")
-        .await
-        .context("stage Ansible tree in local Nix store")?;
-    let staged_inputs = stage_inputs(Path::new("nix"), &raw_inputs).await?;
+    let ansible_dir = std::fs::canonicalize(&ansible_dir)
+        .with_context(|| format!("resolve Ansible directory {}", ansible_dir.display()))?;
 
     let spec = InstallSpec {
         environment: environment.name.clone(),
         installer: installer.name.clone(),
-        backing: path_to_utf8(&setup_disk, "setup disk")?,
-        ansible_src: path_to_utf8(&ansible_src, "Ansible store path")?,
+        backing,
+        ansible_src: path_to_utf8(&ansible_dir, "Ansible directory")?,
         playbooks: playbooks
             .iter()
             .map(|p| path_to_utf8(p, "install playbook"))
@@ -89,28 +109,38 @@ pub async fn install(environment: &Environment, installer: &Installer) -> Result
         inputs: staged_inputs,
     };
 
+    let repo_root = find_repo_root()?;
+    let boot_disk = build_install_layer_with(Path::new("nix"), &repo_root, &spec).await?;
+    // Keep setup disk and realised input GC roots alive until the install disk
+    // itself is built and rooted (at which point its runtime closure pins the
+    // backing setup disk and cloud image).
+    drop(held_roots);
+    Ok(boot_disk)
+}
+
+async fn build_install_layer_with(
+    nix_bin: &Path,
+    repo_root: &Path,
+    spec: &InstallSpec,
+) -> Result<RootedPath> {
     let mut spec_file = Builder::new()
         .prefix("tmachine-install-spec-")
         .suffix(".json")
         .tempfile()
         .context("create install spec file")?;
-    serde_json::to_writer(&mut spec_file, &spec).context("serialize install spec")?;
+    serde_json::to_writer(&mut spec_file, spec).context("serialize install spec")?;
     spec_file.flush().context("flush install spec")?;
 
-    let repo_root = find_repo_root()?;
-    let flake_uri = format!("git+file://{}", path_to_utf8(&repo_root, "repo root")?);
-    let spec_path = path_to_utf8(spec_file.path(), "install spec path")?;
-    let expr = format!(
-        "(builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}.tmachine-install {}",
-        nix_string_literal(&flake_uri),
-        nix_string_literal(&spec_path),
-    );
+    let expr = install_build_expr(repo_root, spec_file.path())?;
+    let boot_root_dir = tempdir().context("create install disk GC root directory")?;
+    let boot_root_link = boot_root_dir.path().join("install-disk");
 
-    let output = Command::new("nix")
-        .current_dir(&repo_root)
+    let output = Command::new(nix_bin)
+        .current_dir(repo_root)
         .arg("build")
         .arg("--impure")
-        .arg("--no-link")
+        .arg("--out-link")
+        .arg(&boot_root_link)
         .arg("--print-out-paths")
         .arg("--expr")
         .arg(&expr)
@@ -122,69 +152,87 @@ pub async fn install(environment: &Environment, installer: &Installer) -> Result
     ensure!(
         output.status.success(),
         "nix build for install layer {}/{} exited with {}",
-        environment.name,
-        installer.name,
+        spec.environment,
+        spec.installer,
         output.status
     );
-    first_output_line(output.stdout, "nix build")
+    let built = first_output_line(output.stdout, "nix build")?;
+    let label = format!("install layer {}/{}", spec.environment, spec.installer);
+    verify_rooted_path(&built, &boot_root_link, &built, &label)?;
+    let canonical = std::fs::canonicalize(&built)
+        .with_context(|| format!("resolve built install disk {}", built.display()))?;
+    Ok(RootedPath::new(canonical, boot_root_dir))
 }
 
-async fn stage_inputs(
+async fn prepare_inputs(
     nix_bin: &Path,
     inputs: &BTreeMap<String, PathBuf>,
+    held_roots: &mut Vec<RootedPath>,
 ) -> Result<BTreeMap<String, SpecInput>> {
     let mut staged = BTreeMap::new();
     for (name, path) in inputs {
         let entry = if path.starts_with("/nix/store/") {
-            let canonical = std::fs::canonicalize(path).with_context(|| {
-                format!("resolve Nix store input {name:?} from {}", path.display())
-            })?;
-            SpecInput::StorePath(path_to_utf8(&canonical, name)?)
+            let rooted = pin_store_path(nix_bin, path)
+                .await
+                .with_context(|| format!("pin Nix store input {name:?} from {}", path.display()))?;
+            let value = path_to_utf8(rooted.path(), name)?;
+            held_roots.push(rooted);
+            SpecInput::StorePath { value }
         } else if path.exists() {
             let canonical = std::fs::canonicalize(path)
                 .with_context(|| format!("resolve input {name:?} from {}", path.display()))?;
-            let store_name = format!("tmachine-local-input-{}", sanitize_store_name(name));
-            let store_path = add_store_path(nix_bin, &canonical, &store_name)
-                .await
-                .with_context(|| {
-                    format!(
-                        "stage input {name:?} ({}) in local Nix store",
-                        path.display()
-                    )
-                })?;
-            SpecInput::StorePath(path_to_utf8(&store_path, name)?)
+            SpecInput::LocalPath {
+                value: path_to_utf8(&canonical, name)?,
+                name: format!("tmachine-local-input-{}", sanitize_store_name(name)),
+            }
         } else if looks_like_file_path(path) {
             bail!(
                 "install input {name:?} references missing file {}",
                 path.display()
             );
         } else {
-            SpecInput::String(path_to_utf8(path, name)?)
+            SpecInput::String {
+                value: path_to_utf8(path, name)?,
+            }
         };
         staged.insert(name.clone(), entry);
     }
     Ok(staged)
 }
 
-async fn add_store_path(nix_bin: &Path, path: &Path, name: &str) -> Result<PathBuf> {
-    let output = Command::new(nix_bin)
-        .arg("store")
-        .arg("add-path")
-        .arg("--name")
-        .arg(name)
-        .arg(path)
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("run nix store add-path")?;
+fn install_build_expr(repo_root: &Path, spec_path: &Path) -> Result<String> {
+    let flake_uri = git_file_flake_uri(repo_root)?;
+    let spec_path = path_to_utf8(spec_path, "install spec path")?;
+    Ok(format!(
+        "(builtins.getFlake {}).legacyPackages.${{builtins.currentSystem}}.tmachine-install {}",
+        nix_string_literal(&flake_uri),
+        nix_string_literal(&spec_path),
+    ))
+}
+
+fn git_file_flake_uri(repo_root: &Path) -> Result<String> {
+    let raw = path_to_utf8(repo_root, "repo root")?;
     ensure!(
-        output.status.success(),
-        "nix store add-path {} exited with {}",
-        path.display(),
-        output.status
+        raw.starts_with('/'),
+        "repo root {} is not an absolute path",
+        repo_root.display()
     );
-    first_output_line(output.stdout, "nix store add-path")
+    Ok(format!("git+file://{}", percent_encode_url_path(&raw)))
+}
+
+fn percent_encode_url_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
 }
 
 fn looks_like_file_path(path: &Path) -> bool {
@@ -256,38 +304,70 @@ mod tests {
         assert_eq!(nix_string_literal(r#"a\b"c${d}"#), r#""a\\b\"c\${d}""#);
     }
 
+    #[test]
+    fn git_file_flake_uri_percent_encodes_spaces_and_reserved_chars() {
+        assert_eq!(
+            git_file_flake_uri(Path::new("/tmp/OpenShell Dev")).unwrap(),
+            "git+file:///tmp/OpenShell%20Dev"
+        );
+        assert_eq!(
+            git_file_flake_uri(Path::new("/tmp/OpenShell Dev #1 %20?a=b")).unwrap(),
+            "git+file:///tmp/OpenShell%20Dev%20%231%20%2520%3Fa%3Db"
+        );
+    }
+
+    #[test]
+    fn install_build_expr_encodes_worktree_path_with_spaces() {
+        let expr = install_build_expr(
+            Path::new("/Users/dev/OpenShell Dev"),
+            Path::new("/tmp/spec.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            expr,
+            r#"(builtins.getFlake "git+file:///Users/dev/OpenShell%20Dev").legacyPackages.${builtins.currentSystem}.tmachine-install "/tmp/spec.json""#
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn stage_inputs_handles_files_and_strings() {
+    async fn prepare_inputs_handles_files_and_strings() {
         let dir = tempdir().unwrap();
         let artifact = dir.path().join("openshell.deb");
         std::fs::write(&artifact, b"deb").unwrap();
 
         let nix_stub = dir.path().join("nix-stub");
-        write_executable(
-            &nix_stub,
-            "#!/bin/sh\nset -eu\n# args: store add-path --name <name> <path>\nprintf '/nix/store/00000000000000000000000000000000-%s\\n' \"$4\"\n",
-        );
+        write_executable(&nix_stub, "#!/bin/sh\nexit 1\n");
 
         let mut inputs = BTreeMap::new();
-        inputs.insert("openshell_deb".to_string(), artifact);
+        inputs.insert("openshell_deb".to_string(), artifact.clone());
         inputs.insert("environment_driver".to_string(), PathBuf::from("docker"));
 
-        let staged = stage_inputs(&nix_stub, &inputs).await.unwrap();
+        let mut held_roots = Vec::new();
+        let staged = prepare_inputs(&nix_stub, &inputs, &mut held_roots)
+            .await
+            .unwrap();
+        assert!(held_roots.is_empty());
         assert_eq!(
             staged.get("openshell_deb"),
-            Some(&SpecInput::StorePath(
-                "/nix/store/00000000000000000000000000000000-tmachine-local-input-openshell_deb"
-                    .to_string()
-            ))
+            Some(&SpecInput::LocalPath {
+                value: std::fs::canonicalize(&artifact)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                name: "tmachine-local-input-openshell_deb".to_string(),
+            })
         );
         assert_eq!(
             staged.get("environment_driver"),
-            Some(&SpecInput::String("docker".to_string()))
+            Some(&SpecInput::String {
+                value: "docker".to_string()
+            })
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn stage_inputs_fails_fast_on_missing_file_path() {
+    async fn prepare_inputs_fails_fast_on_missing_file_path() {
         let dir = tempdir().unwrap();
         let nix_stub = dir.path().join("nix-stub");
         write_executable(&nix_stub, "#!/bin/sh\nexit 1\n");
@@ -298,10 +378,64 @@ mod tests {
             PathBuf::from("../../artifacts/packages/does-not-exist.deb"),
         );
 
-        let err = stage_inputs(&nix_stub, &inputs).await.unwrap_err();
+        let mut held_roots = Vec::new();
+        let err = prepare_inputs(&nix_stub, &inputs, &mut held_roots)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("references missing file"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_install_layer_pins_output_disk_until_dropped() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("OpenShell Dev");
+        std::fs::create_dir_all(&repo).unwrap();
+        let built_disk = dir
+            .path()
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tmachine-install-ubuntu-deb.qcow2");
+        std::fs::write(&built_disk, b"install").unwrap();
+
+        let captured_expr = dir.path().join("expr.txt");
+        let nix_stub = dir.path().join("nix-build-stub");
+        write_executable(
+            &nix_stub,
+            &format!(
+                "#!/bin/sh\nset -eu\n# args: build --impure --out-link <link> --print-out-paths --expr <expr>\nprintf '%s' \"$7\" > '{}'\nln -s '{}' \"$4\"\nprintf '%s\\n' '{}'\n",
+                captured_expr.display(),
+                built_disk.display(),
+                built_disk.display(),
+            ),
+        );
+
+        let spec = InstallSpec {
+            environment: "ubuntu-docker-rootful".to_string(),
+            installer: "deb".to_string(),
+            backing: "/nix/store/00000000000000000000000000000000-setup.qcow2".to_string(),
+            ansible_src: "/tmp/ansible".to_string(),
+            playbooks: vec!["ansible/playbooks/openshell-deb.yaml".to_string()],
+            inputs: BTreeMap::new(),
+        };
+
+        let rooted = build_install_layer_with(&nix_stub, &repo, &spec)
+            .await
+            .unwrap();
+        let canonical_disk = std::fs::canonicalize(&built_disk).unwrap();
+        assert_eq!(rooted.path(), canonical_disk.as_path());
+
+        let expr = std::fs::read_to_string(&captured_expr).unwrap();
+        assert!(
+            expr.contains("OpenShell%20Dev"),
+            "expected percent-encoded worktree path in expr: {expr}"
+        );
+
+        let root_link = rooted.root_dir().join("install-disk");
+        assert!(root_link.is_symlink());
+        assert_eq!(std::fs::canonicalize(&root_link).unwrap(), canonical_disk);
+
+        drop(rooted);
+        assert!(!root_link.exists());
     }
 }

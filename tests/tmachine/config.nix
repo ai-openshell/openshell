@@ -490,8 +490,20 @@ let
     let
       spec = builtins.fromJSON (builtins.readFile specFile);
       resolveInput =
-        entry: if entry.kind == "storePath" then builtins.storePath entry.value else entry.value;
-      ansibleSrc = builtins.storePath spec.ansibleSrc;
+        entry:
+        if entry.kind == "storePath" then
+          builtins.storePath entry.value
+        else if entry.kind == "localPath" then
+          builtins.path {
+            path = entry.value;
+            name = entry.name;
+          }
+        else
+          entry.value;
+      ansibleSrc = builtins.path {
+        path = spec.ansibleSrc;
+        name = "tmachine-install-ansible";
+      };
       src = pkgs.runCommand "tmachine-install-src" { } ''
         mkdir "$out"
         ln -s ${ansibleSrc} "$out/ansible"

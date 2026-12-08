@@ -17,7 +17,8 @@ use tokio::process::Command;
 use crate::config::{Environment, Installer};
 
 use super::img::QemuImage;
-use super::install::install;
+use super::install::install_rooted;
+use super::setup::RootedPath;
 use super::vm::{QemuVm, ssh_port};
 
 // The port is the QEMU forward in `vm.rs`; `ansible.rs` passes the same port
@@ -68,24 +69,27 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// panics cannot leak it. Call [`Session::down`] to stop it and wait until
 /// QEMU has exited.
 pub struct Session {
-    // Declared before `_dir` so the VM stops before its disk is removed.
+    // Declared in drop order: stop the VM and remove the overlay before
+    // releasing the GC root that keeps the backing disk alive in /nix/store.
     vm: QemuVm,
     _image: QemuImage,
     _dir: TempDir,
+    _boot_disk: RootedPath,
 }
 
 impl Session {
     /// Set up and install the environment (reusing cached disks), boot a VM
     /// from a throwaway overlay, and wait until it accepts SSH.
     pub async fn up(environment: &Environment, installer: &Installer) -> Result<Self> {
-        let install_disk = install(environment, installer).await?;
+        let boot_disk = install_rooted(environment, installer).await?;
         let dir = tempdir().context("create session directory")?;
-        let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await;
+        let image = QemuImage::create(boot_disk.path(), dir.path().join("session.qcow2")).await;
         let vm = QemuVm::start(&image).await?;
         let mut session = Self {
             vm,
             _image: image,
             _dir: dir,
+            _boot_disk: boot_disk,
         };
         session.wait_for_ssh().await?;
         Ok(session)
@@ -180,9 +184,8 @@ impl Session {
     /// QEMU is killed rather than the guest powered off: the overlay is
     /// thrown away, so a clean shutdown would only cost time. Copy out
     /// anything the guest holds first. This never panics and never fails.
-    pub async fn down(self) {
-        let Self { mut vm, .. } = self;
-        vm.kill().await;
+    pub async fn down(mut self) {
+        self.vm.kill().await;
     }
 }
 
