@@ -96,10 +96,17 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
   `openshell-sandbox launch-capability-free 10001 10001 <config>`; the boundary
   dials the per-sandbox `os-supervisor-<id>` Service of its dedicated
   generation.
-- **Guest image** (`build-guest-image.sh`): Alpine + static-musl
-  `openshell-sandbox` binary + the init script + a virt kernel, booted via
-  direct kernel boot. The guest's resolver is the boundary's loopback DNS relay
+- **Guest image** (`build-guest-image.sh`): boot artifacts only — a virt
+  kernel, the initramfs (busybox, modules, `mke2fs`, the boot init, the guest
+  init, the static-musl `openshell-sandbox` boundary and the idmap-mount
+  helper) and KubeVirt's `container-disk` helper. Direct kernel boot, no root
+  device. The guest's resolver is the boundary's loopback DNS relay
   (`127.0.0.53`).
+- **Workload image** (`deploy/kubevirt/image-prep/`): the sandbox's own OCI
+  image, pulled by a prep Job with the operator's pull secrets, unpacked with
+  `umoci`, and rendered into a fresh ext4 filesystem by `mke2fs -d`. Cached
+  read-only per image reference (one shared PVC per reference) and attached to
+  every sandbox that asks for it.
 - **Readiness** stays gateway-owned: the driver reports VM/VMI conditions only;
   the sandbox becomes `Ready` when the supervisor session connects.
 
@@ -107,9 +114,10 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
 
 | File | Purpose |
 |---|---|
-| `build-guest-image.sh` | Builds the `openshell/sandbox-vm:dev` containerDisk (Alpine rootfs + static musl `openshell-sandbox` + guest init + kernel, repacked initramfs, KubeVirt's `container-disk` helper). |
-| `guest-init.sh` | Guest PID-1 init (baked into the image): network setup, bootstrap staging, workspace mount, then the capability-free boundary as a child, and poweroff when it exits. |
-| `initramfs-init.sh` | Boot-stage initramfs init: mounts the read-only containerDisk root, stacks the writable tmpfs overlay, bind-pins the guest init + boundary binary from the image, and switch_roots. |
+| `build-guest-image.sh` | Builds the `openshell/sandbox-vm:dev` boot-only containerDisk: kernel, initramfs (boot init + guest init + static musl `openshell-sandbox` + idmap-mount + busybox + modules + `mke2fs`) and KubeVirt's `container-disk` helper. No workload userland. |
+| `guest-init.sh` | Guest PID-1 init (staged from the boot image): network setup, bootstrap staging, workspace mount, then the capability-free boundary as a child, and poweroff when it exits. |
+| `initramfs-init.sh` | Boot-stage initramfs init: formats the per-boot writable disk, loop-mounts the prepared image filesystem read-only as the overlay lower, stages the boot image's binaries into a fresh tmpfs, and switch_roots. |
+| `run-split-image.sh` | Split-image acceptance: boots a stock image (`ubuntu:24.04` by default), asserts the workload root is that image, the disk is a driver-built shared read-only cache, the boundary and init come from the boot image, the writable layer is per-boot, and the workload cannot change what boots. |
 | `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload uid/gid (virtiofsd runs as the launcher's fsGroup and cannot switch credentials to the guest workload uid). Required for `/sandbox` to be writable by the workload. |
 | `demo.sh` | Starts a host gateway (TLS) against the local cluster and registers it as the CLI's mTLS gateway; `--demo` then runs `run-demo.sh` against it. Without `--demo` it holds the gateway in the foreground for hand-driven CLI runs. |
 | `run-demo.sh` | The full acceptance run (10 steps, no failure tolerance): create → Ready, fence check, exec, env scrub, L4/L7 policy, direct-egress block, stop/start with stable VM/fence UIDs (a rotated and re-claimed supervisor Pod UID), fence drift verification, main-process exit → Error, delete with zero leftovers. |
@@ -156,9 +164,12 @@ kubectl patch kubevirt kubevirt -n kubevirt --type merge \
   -p '{"spec":{"configuration":{"developerConfiguration":{"featureGates":["EnableVirtioFsStorageVolumes"]}}}}'
 kubectl wait --for=condition=Available deployment/virt-api -n kubevirt --timeout=600s
 
-# 3. Guest image, then the supervisor image (both from this branch).
+# 3. Guest image, prep image, then the supervisor image (all from this branch).
 e2e/kubevirt/build-guest-image.sh
-k3d image import openshell/sandbox-vm:dev -c openshell-kubevirt
+docker build -f deploy/kubevirt/image-prep/Dockerfile \
+    -t openshell/kubevirt-image-prep:dev deploy/kubevirt/image-prep
+k3d image import openshell/sandbox-vm:dev openshell/kubevirt-image-prep:dev \
+    -c openshell-kubevirt
 mise run build:docker:supervisor   # builds openshell/supervisor:dev (podman)
 # import it into the cluster's docker+k3d (docker load from a podman save):
 podman save openshell/supervisor:dev -o /tmp/supervisor.tar
@@ -169,7 +180,16 @@ k3d image import openshell/supervisor:dev -c openshell-kubevirt
 #    full acceptance, tears the sandbox down). One supervisor Pod per
 #    sandbox, created by the driver from the locally imported
 #    openshell/supervisor:dev image; no cluster-side supervisor is needed.
+#    The demo's workload image defaults to alpine:3.22 (its policy names the
+#    busybox applets); the split-image lane boots ubuntu:24.04.
 e2e/kubevirt/demo.sh --demo
+
+# 4b. The split-image acceptance: a stock distribution image as the guest
+#     root, the driver-built read-only cache disk, the per-boot writable
+#     layer, and the negative checks that the workload cannot change what
+#     boots. Runs against the same gateway (start e2e/kubevirt/demo.sh in
+#     another shell without --demo).
+e2e/kubevirt/run-split-image.sh
 
 # 5. (Optional) prove the chart's RBAC is sufficient: render the chart's
 #    ServiceAccount and Roles for the kubevirt runtime, mint a kubeconfig
@@ -365,13 +385,60 @@ material); delete it to fully reset.
   to `/dev/ttyS0` appear verbatim in the launcher pod's `guest-console-log`
   container. Console output is diagnostic only; the authoritative record of
   sandbox behavior is the supervisor's OCSF event stream.
-- **The root disk**: the containerDisk carries the pristine base (read-only
-  device); the initramfs stacks a tmpfs overlay, so the workload can write
-  anywhere in `/` at runtime. Across stop and start the root is **wiped** —
-  every boot re-reads the image and starts fresh; only the workspace PVC
-  (`/sandbox`, per-sandbox) persists. The workspace PVC is persistent,
-  workload-writable input to every later session of the sandbox, so treat
-  anything read from it as untrusted.
+- **The root disk (split image)**: the guest root is an overlay whose lower
+  layer is the ext4 filesystem the prep Job built from the sandbox's own OCI
+  image (loop-mounted read-only) and whose upper layer is a KubeVirt
+  `emptyDisk` — a fresh, sparse, throwaway disk per boot. Across stop and
+  start the writable layer is **wiped** (the requirement #5925 makes for
+  privileged VMs, and the safe default for every VM): every boot starts from
+  the same read-only image, and only the workspace PVC (`/sandbox`,
+  per-sandbox) persists. The workspace PVC is persistent, workload-writable
+  input to every later session of the sandbox, so treat anything read from it
+  as untrusted. The boot artifacts (kernel, init, boundary binary) come from
+  the operator's image and are staged into a fresh tmpfs on every boot, so
+  nothing in the workload's image is ever executed to boot or to enforce the
+  boundary.
+- **Why the prepared filesystem is a file on a filesystem PVC**: the obvious
+  shape — `mke2fs` onto a `volumeMode: Block` PVC that KubeVirt attaches as a
+  raw device — cannot work on the clusters this lane runs on. k3d's
+  `local-path` provisioner rejects block claims outright
+  (`rancher.io/local-path does not support block volume provisioning`), and it
+  accepts a clone `dataSource` but provisions an *empty* volume, so a
+  per-sandbox clone of a prepared disk is not available either. The driver
+  therefore keeps the prepared ext4 as a file on an ordinary filesystem PVC,
+  shares it read-only through virtio-fs (the mechanism the workspace already
+  uses), and loop-mounts it read-only inside the guest. The guest still mounts
+  a filesystem the *driver* built — never a filesystem the workload image
+  supplied — which is the property that matters. A block-PVC variant remains a
+  possible optimisation for storage classes that support it.
+- **Why not a Kubernetes image volume**: KubeVirt 1.9.1's volume source union
+  has no `image` source (verified against the VMI CRD on v1.9.1: `cloudInit*`,
+  `configMap`, `containerDisk`, `containerPath`, `dataVolume`, `downwardAPI`,
+  `downwardMetrics`, `emptyDisk`, `ephemeral`, `hostDisk`, `memoryDump`,
+  `persistentVolumeClaim`, `secret`, `serviceAccount`, `sysprep`), so a pod
+  image volume cannot be handed to the guest. Even if it could, it would
+  arrive as a directory, not as a filesystem the driver had formatted.
+- **The image cache is shared, not per sandbox**: one PVC and one prep Job per
+  workload image *reference* (`os-image-<hash>` / `os-image-prep-<hash>`,
+  labelled `openshell.ai/component=kubevirt-image-cache`). They are
+  deliberately **not** owner-referenced to a sandbox: deleting a sandbox must
+  not break another sandbox booting the same image. Prune them with
+  `kubectl delete job,pvc -n <namespace> -l openshell.ai/component=kubevirt-image-cache`.
+  The cache is keyed by the *requested reference*, because the digest only
+  exists once something pulls the image and the puller is the prep Job; pass a
+  digest reference (`image@sha256:…`) for a fully content-addressed,
+  immutable cache entry.
+- **The prep Job runs as root in its container**: `mke2fs -d` needs root to
+  restore the image's file ownership, and writing the cache file needs it too.
+  The pod has no ServiceAccount token, no host mount, no privilege escalation
+  and a read-only root filesystem; it reads untrusted image content but holds
+  nothing worth attacking. Its `activeDeadlineSeconds` (30 minutes) is what
+  bounds a wedged pull — the driver keeps the create's in-flight window alive
+  while the Job is running and reports an `ImagePreparing` condition.
+- **A sandbox whose image cannot be prepared is terminal**: the prep Job's
+  failure is recorded on the VM and surfaced as `Ready=False` with the
+  non-transient `ImagePrepFailed` reason (public `Error`), naming the Job's
+  reason. The most common cause is an image larger than `image_cache_size`.
 - **Image identity (digest pinning)**: the first boot uses the configured
   `guest_image` tag (the digest does not exist until something pulls it — the
   documented first-generation window). Once the launcher Pod has pulled the

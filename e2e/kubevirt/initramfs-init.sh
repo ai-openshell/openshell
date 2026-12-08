@@ -52,6 +52,12 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 # Every module the guest needs must be loaded HERE: after switch_root the
 # guest's root is the workload image, which has no module tree for this
 # kernel, so nothing can be modprobed later.
+# `af_packet` is not incidental: module autoloading is broken in the guest (the
+# workload image carries no kmod), and busybox's DHCP client opens an
+# AF_PACKET socket, which fails with EAFNOSUPPORT without it. Alpine's
+# initramfs omits it, so the builder stages the module and it is insmod'ed
+# directly (it has no dependencies, so no depmod is needed).
+insmod /lib/modules/af_packet.ko 2>/dev/null || true
 for module in virtio_blk virtio_net virtiofs overlay ext4 loop isofs; do
     modprobe "${module}" 2>/dev/null || true
 done
@@ -94,11 +100,33 @@ mkdir -p /sysroot/run/openshell
 cp /opt/openshell/init /sysroot/run/openshell/init
 cp /usr/local/bin/openshell-sandbox /sysroot/run/openshell/openshell-sandbox
 cp /usr/local/bin/idmap-mount /sysroot/run/openshell/idmap-mount
-mkdir -p /sysroot/.openshell
-chmod 0755 /sysroot/run/openshell
-chmod 0755 /sysroot/run/openshell/init \
+# The guest init runs with the *workload's* image as `/`, so it cannot rely on
+# that image having `ip`, `udhcpc`, `mount`, `poweroff`, `base64`, `chown` or
+# any other tool it needs: busybox comes from this initramfs, and the guest
+# init puts its applet directory first on PATH. A stock distribution image
+# (or a scratch image with no shell at all) then boots the same way.
+# A *static* busybox, not the initramfs's own: that one is dynamically linked
+# against musl, and the guest's root is the workload's image (usually glibc),
+# where the musl interpreter does not exist and every applet would fail to
+# exec with ENOENT ("not found").
+cp /usr/local/bin/openshell-busybox /sysroot/run/openshell/busybox
+mkdir -p /sysroot/run/openshell/bin
+# One symlink per applet, each pointing at the *staged* busybox. busybox's own
+# `--install` links applets to `/bin/busybox`, which after switch_root is the
+# workload image's directory — a stock image has no busybox there, so those
+# links would dangle exactly where this init needs them.
+for applet in $(/sysroot/run/openshell/busybox --list); do
+    ln -sf /run/openshell/busybox "/sysroot/run/openshell/bin/${applet}" \
+        || fatal "staging the busybox applet ${applet} failed"
+done
+# The applet links point at /run/openshell/busybox, which does not resolve
+# until switch_root, so only the link itself can be checked here.
+[ -L /sysroot/run/openshell/bin/ip ] \
+    || fatal "the staged busybox has no ip applet"
+chmod 0755 /sysroot/run/openshell /sysroot/run/openshell/init \
     /sysroot/run/openshell/openshell-sandbox \
-    /sysroot/run/openshell/idmap-mount
+    /sysroot/run/openshell/idmap-mount \
+    /sysroot/run/openshell/busybox
 
 # The mounts above hold references the overlay and the guest init need; moving
 # them into the new root keeps them alive across switch_root (which otherwise

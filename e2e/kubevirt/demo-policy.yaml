@@ -9,17 +9,22 @@
 # - L4: one.one.one.one:443 is the only raw-TCP allowance; the demo dials
 #   example.org:80 and expects a denial.
 # - L7: on example.com:443 (HTTPS) GET / is allowed and POST / is denied.
-# - Both policies name /usr/bin/busybox in their binaries lists. The guest
-#   image's applets (`nc`, `wget`, `sh`) are busybox, and the supervisor
-#   resolves the kernel's executable path, so a binary-scoped rule must name
-#   busybox rather than the applet symlink. Naming busybox grants every applet
-#   the filesystem policy allows to run, which is what this lane wants.
+# - Both policies name busybox in their binaries lists. The lane boots an
+#   Alpine workload image (e2e/kubevirt/demo.sh sets
+#   OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE), whose applets (`nc`, `wget`, `sh`) are
+#   busybox, and the supervisor resolves the kernel's executable path — so a
+#   binary-scoped rule must name busybox rather than the applet symlink, at the
+#   path the image actually uses (`/bin/busybox`; usr-merged images use
+#   `/usr/bin/busybox`, and both are listed so the lane works either way).
+#   Naming busybox grants every applet the filesystem policy allows to run,
+#   which is what this lane wants.
 version: 1
 
 network_policies:
   l4_allowed:
     name: l4-allowed
     binaries:
+      - path: /bin/busybox
       - path: /usr/bin/busybox
     endpoints:
       - host: one.one.one.one
@@ -28,6 +33,7 @@ network_policies:
   l7_https:
     name: l7-https
     binaries:
+      - path: /bin/busybox
       - path: /usr/bin/busybox
     endpoints:
       - host: example.com

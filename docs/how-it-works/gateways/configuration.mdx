@@ -1765,8 +1765,10 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # `agents.x-k8s.io` Sandbox CRs reconciled into pods by the upstream Agent
 # Sandbox controller. "kubevirt" provisions `kubevirt.io/v1` VirtualMachine
 # objects directly — the KubeVirt controller replaces the Agent Sandbox
-# controller, and each sandbox boots a purpose-built guest image whose init
-# stages the boundary and runs `openshell-sandbox` in capability-free mode.
+# controller, the operator's boot-only guest image provides the kernel, init
+# and boundary, and the sandbox's own OCI image provides the workload's root
+# filesystem. The init stages the boundary and runs `openshell-sandbox` in
+# capability-free mode.
 # The guest therefore keeps the same in-guest posture as a container
 # sandbox (capability drop, no_new_privs, Landlock, seccomp) behind the
 # per-sandbox egress fence.
@@ -1782,19 +1784,40 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # gaps.
 # runtime                      = "kubevirt"
 
-# guest_image is the containerDisk providing the bootable guest filesystem
-# (Alpine + boundary + kernel, built by `e2e/kubevirt/build-guest-image.sh`);
-# it is NOT an arbitrary sandbox OCI image. cpu_cores and memory are the
-# defaults when a sandbox requests no CPU/memory of its own: a sandbox's
-# requests and limits map onto the VM (the effective CPU rounded up to
-# whole vCPUs the guest sees, the effective memory as the guest's RAM,
-# and the requests/limits on the virt-launcher container). GPU requests
-# are rejected — use the pod runtime for GPU workloads.
-# workspace_pvc attaches a per-sandbox PVC at /sandbox (virtio-fs),
-# surviving stop/start.
+# guest_image is the boot-only containerDisk: kernel, initramfs, the guest
+# init and the static `openshell-sandbox` boundary, built by
+# `e2e/kubevirt/build-guest-image.sh`. It carries no workload userland —
+# that comes from the sandbox's own image (below) — so a sandbox cannot
+# substitute the binaries that boot or enforce its boundary. Only the
+# operator picks this image; pin it by digest.
+#
+# A sandbox's own image (`--from <image>`, `template.image`, or
+# default_workload_image when the request names none) becomes the guest's
+# root filesystem. A prep Job pulls it with the operator's image pull
+# secrets, unpacks it, and renders a fresh ext4 filesystem
+# (`mke2fs -d`) — never a filesystem the image supplied — which is cached
+# read-only per image reference and shared by every sandbox that asks for
+# that reference. image_prep_image is the Job's container
+# (`deploy/kubevirt/image-prep/`); it needs skopeo, umoci, e2fsprogs and
+# jq, and runs with no ServiceAccount token. image_cache_size bounds one
+# prepared disk; writable_disk_size is the per-boot throwaway disk the
+# workload's writes go to, discarded when the sandbox stops.
+#
+# cpu_cores and memory are the defaults when a sandbox requests no
+# CPU/memory of its own: a sandbox's requests and limits map onto the VM
+# (the effective CPU rounded up to whole vCPUs the guest sees, the
+# effective memory as the guest's RAM, and the requests/limits on the
+# virt-launcher container). GPU requests are rejected — use the pod
+# runtime for GPU workloads. workspace_pvc attaches a per-sandbox PVC at
+# /sandbox (virtio-fs), surviving stop/start.
 # [openshell.drivers.kubernetes.kubevirt]
-# guest_image              = "openshell/sandbox-vm:dev"
+# guest_image              = "registry.example.com/openshell/sandbox-vm@sha256:…"
 # guest_image_pull_policy  = "IfNotPresent"
+# image_prep_image         = "registry.example.com/openshell/kubevirt-image-prep:1.2.3"
+# image_prep_image_pull_policy = "IfNotPresent"
+# image_cache_size         = "8Gi"
+# writable_disk_size       = "4Gi"
+# default_workload_image   = ""   # empty: every request must name an image
 # cpu_cores                = 1
 # memory                   = "1Gi"
 # workspace_pvc            = true
