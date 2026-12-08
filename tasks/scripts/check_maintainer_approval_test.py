@@ -262,9 +262,9 @@ def test_app_approval_requires_complete_commit_history(tmp_path, pages) -> None:
 def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> None:
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load(
-        (root / ".github/workflows/maintainer-approval.yml").read_text()
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
     )
-    step = workflow["jobs"]["maintainer-approval"]["steps"][-1]
+    step = workflow["jobs"]["publish"]["steps"][-2]
     (tmp_path / "MAINTAINERS.md").write_text(TABLE)
     (tmp_path / "reviews-api.json").write_text(json.dumps([[gator_review()]]))
     (tmp_path / "commit-pages-api.json").write_text(
@@ -304,3 +304,126 @@ def test_workflow_checks_the_live_pr_and_event_head(tmp_path, event_head) -> Non
     else:
         assert result.returncode != 0
         assert "PR head changed" in result.stdout
+
+
+def test_approval_gate_uses_a_refreshable_status() -> None:
+    root = Path(__file__).resolve().parents[2]
+    trigger = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval.yml").read_text()
+    )
+    names = [job.get("name") for job in trigger["jobs"].values()]
+    assert "OpenShell / Maintainer Approval" not in names
+    publisher = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    # PyYAML interprets the unquoted YAML key "on" as boolean True.
+    assert "synchronize" in publisher[True]["pull_request_target"]["types"]
+    assert "submitted" in trigger[True]["pull_request_review"]["types"]
+    assert "dismissed" in trigger[True]["pull_request_review"]["types"]
+    assert publisher["concurrency"]["cancel-in-progress"] is False
+    assert publisher["permissions"]["statuses"] == "write"
+    assert (
+        "OpenShell / Maintainer Approval"
+        in publisher["jobs"]["publish"]["steps"][-1]["run"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("approval", "pages"),
+    [
+        (review("elezar", "APPROVED"), []),
+        (gator_review(), [commit_page(signed_commit())]),
+    ],
+)
+def test_refresh_status_on_same_head(tmp_path, approval, pages) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    decision, publish = workflow["jobs"]["publish"]["steps"][-2:]
+    (tmp_path / "MAINTAINERS.md").write_text(TABLE)
+    (tmp_path / "commit-pages-api.json").write_text(json.dumps(pages))
+    (tmp_path / "pr.json").write_text(
+        json.dumps({"user": {"login": "pimlock"}, "head": {"sha": HEAD_SHA}})
+    )
+    (tmp_path / "tasks").symlink_to(root / "tasks", target_is_directory=True)
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "api --paginate --slurp repos/ai-openshell/openshell/pulls/42/reviews") cat reviews-api.json ;;\n'
+        '  "api repos/ai-openshell/openshell/pulls/42") cat pr.json ;;\n'
+        '  "api graphql --paginate --slurp "*) cat commit-pages-api.json ;;\n'
+        '  "api --method POST repos/ai-openshell/openshell/statuses/"*) printf "%s\\n" "$*" > status.txt ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "PR_NUMBER": "42",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "RUN_URL": "https://example.test/run",
+    }
+    for reviews, expected in [
+        ([], "failure"),
+        ([approval], "success"),
+        ([approval | {"state": "DISMISSED"}], "failure"),
+    ]:
+        (tmp_path / "reviews-api.json").write_text(json.dumps([reviews]))
+        result = subprocess.run(["bash", "-c", decision["run"]], cwd=tmp_path, env=env)
+        env["DECISION"] = "success" if result.returncode == 0 else "failure"
+        subprocess.run(["bash", "-c", publish["run"]], cwd=tmp_path, env=env, check=True)
+        status = (tmp_path / "status.txt").read_text()
+        assert f"repos/ai-openshell/openshell/statuses/{HEAD_SHA}" in status
+        assert f"state={expected}" in status
+        assert "context=OpenShell / Maintainer Approval" in status
+
+
+@pytest.mark.parametrize("head", [HEAD_SHA, "b" * 40])
+def test_resolve_fork_review_without_pr_payload(tmp_path, head) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    step = workflow["jobs"]["publish"]["steps"][1]
+    pulls = [[{"number": 42, "head": {"sha": head}}]]
+    (tmp_path / "pulls.json").write_text(json.dumps(pulls))
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\ncat pulls.json\n")
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "TRIGGER_EVENT": "workflow_run",
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    assert ("pr_number=42" in output.read_text()) is (head == HEAD_SHA)
+
+
+def test_merge_group_publishes_passing_status(tmp_path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/maintainer-approval-status.yml").read_text()
+    )
+    step = workflow["jobs"]["publish"]["steps"][1]
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > status.txt\n')
+    gh.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "ai-openshell/openshell",
+        "EVENT_HEAD_SHA": HEAD_SHA,
+        "TRIGGER_EVENT": "merge_group",
+        "RUN_URL": "https://example.test/run",
+    }
+    subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    status = (tmp_path / "status.txt").read_text()
+    assert f"statuses/{HEAD_SHA}" in status
+    assert "state=success" in status
+    assert "context=OpenShell / Maintainer Approval" in status
