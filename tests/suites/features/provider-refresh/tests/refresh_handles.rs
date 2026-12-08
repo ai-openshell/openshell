@@ -35,7 +35,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// The main process keeps the environment it started with. It checks that
 /// its credential is a stable handle, then runs the probe in [`probe`]
 /// whenever `/sandbox/probe-trigger` appears and writes `ok` or `failed`
-/// to `/sandbox/probe-result`.
+/// to `/sandbox/probe-result`, by rename so a reader never sees it empty.
 fn main_process(resource_url: &str) -> String {
     format!(
         r#"case "${TOKEN_ENV}" in
@@ -46,10 +46,11 @@ while true; do
   if [ -f /sandbox/probe-trigger ]; then
     rm -f /sandbox/probe-trigger
     if {probe}; then
-      echo ok > /sandbox/probe-result
+      echo ok > /sandbox/probe-result.tmp
     else
-      echo failed > /sandbox/probe-result
+      echo failed > /sandbox/probe-result.tmp
     fi
+    mv /sandbox/probe-result.tmp /sandbox/probe-result
   fi
   sleep 0.1
 done"#,
@@ -92,6 +93,20 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
             .success()
     };
     configure().await?;
+    // Start the sandbox with a minted token. The issuer then rejects the
+    // bootstrap token, so the first probe can only pass with the mint.
+    let rotate = async || {
+        let before = issuer.mints();
+        refresh.rotate().await?.success()?;
+        let after = issuer.mints();
+        testkit::ensure!(
+            after > before,
+            "a rotation left the issuer's mint count at {after}; issuer saw {}",
+            issuer.summary()
+        );
+        Ok(())
+    };
+    rotate().await?;
 
     let resource_url = format!("http://{TEST_HOST}:{}/probe", issuer.port());
     let sandbox = cx
@@ -111,7 +126,7 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
     );
 
     for _ in 0..ROTATIONS {
-        refresh.rotate().await?.success()?;
+        rotate().await?;
         wait_for_probe(
             &sandbox,
             "ok",
@@ -129,7 +144,7 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
     )
     .await?;
 
-    refresh.rotate().await?.success()?;
+    rotate().await?;
     poll_until(
         "a new process to reach the resource after reconfiguring",
         PROBE_TIMEOUT,
@@ -197,11 +212,14 @@ async fn wait_for_probe(sandbox: &Sandbox, expected: &str, what: &str) -> Result
 /// `x-access-token`, and `401` to anything else.
 struct Issuer {
     server: HttpRecorder,
+    /// The number of tokens minted so far, and the current token.
+    state: Arc<Mutex<(u32, String)>>,
 }
 
 impl Issuer {
     async fn start() -> Result<Self> {
         let state = Arc::new(Mutex::new((0_u32, BOOTSTRAP_TOKEN.to_string())));
+        let shared = Arc::clone(&state);
         let server = HttpRecorder::serve(move |request: &Request| {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             match (request.method(), request.path()) {
@@ -230,11 +248,18 @@ impl Issuer {
             }
         })
         .await?;
-        Ok(Self { server })
+        Ok(Self {
+            server,
+            state: shared,
+        })
     }
 
     fn port(&self) -> u16 {
         self.server.port
+    }
+
+    fn mints(&self) -> u32 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
     /// The requests so far, without their headers, for a failure report.
