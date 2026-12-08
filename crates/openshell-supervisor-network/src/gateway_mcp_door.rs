@@ -63,6 +63,29 @@ pub async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    handle_within(
+        ctx,
+        method,
+        target,
+        initial_request,
+        client,
+        GATEWAY_TIMEOUT,
+    )
+    .await
+}
+
+/// [`handle`], waiting at most `gateway_timeout` for the gateway's answer.
+async fn handle_within<S>(
+    ctx: &PolicyLocalContext,
+    method: &str,
+    target: &str,
+    initial_request: &[u8],
+    client: &mut S,
+    gateway_timeout: std::time::Duration,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // A browser in the sandbox attaches Origin; only the door's own origin is
     // accepted. Agents send none.
     if let Some(origin) = header_values(initial_request, "origin").next()
@@ -171,7 +194,13 @@ where
         )))
         .into_diagnostic()?;
 
-    match tokio::time::timeout(GATEWAY_TIMEOUT, forward(door, gateway, request)).await {
+    let outcome = tokio::time::timeout(gateway_timeout, forward(door, gateway, request)).await;
+    // A connection that did not answer in time may be wedged, and one whose
+    // door closed meanwhile has no further use: the next request reconnects.
+    if outcome.is_err() || !ctx.mcp_door_switch().is_on() {
+        door.discard().await;
+    }
+    match outcome {
         Ok(Ok((status, content_type, reply))) => {
             // The request reached the gateway either way; an error status is
             // the gateway's refusal, not the door's.
@@ -295,6 +324,19 @@ impl DoorConnection {
     /// request connects again.
     async fn discard(&self) {
         *self.channel.lock().await = None;
+    }
+
+    /// Drop the cached connection when the door closes. A request that holds
+    /// the connection at that moment drops it when it finishes.
+    pub fn close(&self) {
+        if let Ok(mut cached) = self.channel.try_lock() {
+            *cached = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.channel.try_lock().is_ok_and(|cached| cached.is_some())
     }
 }
 
@@ -475,14 +517,18 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
 
+    /// A sandbox's context with its door open, as the proxy requires before
+    /// it hands a request to the door.
     fn context(gateway: Option<GatewayEndpoint>) -> PolicyLocalContext {
-        PolicyLocalContext::new(
+        let context = PolicyLocalContext::new(
             None,
             gateway,
             None,
             openshell_core::proposals::AgentProposals::new(false),
             tokio::sync::watch::channel(String::new()).1,
-        )
+        );
+        context.set_child_sandboxes_enabled(true);
+        context
     }
 
     /// Run one request through the door and return the raw response.
@@ -645,6 +691,77 @@ pub mod tests {
         assert_eq!(headers["content-type"], "application/json");
         assert!(headers.get("cookie").is_none());
         assert!(headers.get("mcp-session-id").is_none());
+    }
+
+    /// A gateway that accepts the connection and never answers a request.
+    async fn stalled_gateway() -> GatewayEndpoint {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let service =
+                        hyper::service::service_fn(|_: http::Request<hyper::body::Incoming>| {
+                            std::future::pending::<
+                                std::result::Result<
+                                    http::Response<http_body_util::Full<Bytes>>,
+                                    std::convert::Infallible,
+                                >,
+                            >()
+                        });
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+                });
+            }
+        });
+        let credentials = GatewayCredentials::from_gateway_token("sandbox-token").unwrap();
+        GatewayEndpoint::new(format!("http://{address}"), credentials)
+    }
+
+    /// A connection that does not answer in time may be wedged, so the door
+    /// drops it and the next request connects again.
+    #[tokio::test]
+    async fn the_door_drops_a_connection_that_did_not_answer_in_time() {
+        let ctx = context(Some(stalled_gateway().await));
+        let (mut client, mut workload) = tokio::io::duplex(64 * 1024);
+        handle_within(
+            &ctx,
+            "POST",
+            "/mcp",
+            PING,
+            &mut client,
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        drop(client);
+        let mut response = Vec::new();
+        workload.read_to_end(&mut response).await.unwrap();
+
+        assert!(
+            response.starts_with(b"HTTP/1.1 504"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(!ctx.mcp_door().is_connected());
+    }
+
+    /// Closing the door drops its gateway connection, which nothing uses
+    /// while `openshell.local` is a host like any other.
+    #[tokio::test]
+    async fn closing_the_door_drops_its_gateway_connection() {
+        let (gateway, _) = fake_gateway(b"{}".to_vec()).await;
+        let ctx = context(Some(gateway));
+        let response = door(&ctx, PING).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(ctx.mcp_door().is_connected());
+
+        ctx.set_child_sandboxes_enabled(false);
+        assert!(!ctx.mcp_door().is_connected());
     }
 
     #[tokio::test]
