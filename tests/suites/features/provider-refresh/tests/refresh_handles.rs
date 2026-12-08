@@ -9,15 +9,15 @@
 //! `host.openshell.internal`.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use host_server_support::{HttpRecorder, Request, Response, TEST_HOST};
+use provider_refresh::{main_process, trigger_probe, wait_for_fresh_probe, wait_for_probe};
 use serde_json::json;
 use testkit::policy::{self, Access, Endpoint as _};
 use testkit::sdk::raw::proto;
-use testkit::{Context, Credential, PYTHON_BINARIES, Poll, Profile, Result, Sandbox, poll_until};
+use testkit::{Context, Credential, PYTHON_BINARIES, Profile, Result};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -30,40 +30,14 @@ const BOOTSTRAP_TOKEN: &str = "bootstrap-token";
 // are covered by `stable_handle_survives_twelve_rotations_and_state_reconstruction`
 // in openshell-core.
 const ROTATIONS: usize = 2;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// The main process keeps the environment it started with. It checks that
-/// its credential is a stable handle, then runs the probe in [`probe`]
-/// whenever `/sandbox/probe-trigger` appears and writes `ok` or `failed`
-/// to `/sandbox/probe-result`, by rename so a reader never sees it empty.
-fn main_process(resource_url: &str) -> String {
-    format!(
-        r#"case "${TOKEN_ENV}" in
-  openshell:resolve:env:s*_{TOKEN_ENV}) ;;
-  *) exit 64 ;;
-esac
-while true; do
-  if [ -f /sandbox/probe-trigger ]; then
-    rm -f /sandbox/probe-trigger
-    if {probe}; then
-      echo ok > /sandbox/probe-result.tmp
-    else
-      echo failed > /sandbox/probe-result.tmp
-    fi
-    mv /sandbox/probe-result.tmp /sandbox/probe-result
-  fi
-  sleep 0.1
-done"#,
-        probe = probe(resource_url)
-    )
-}
 
 /// A shell command that requests `resource_url` twice with the credential
 /// from the environment, as a bearer token and as the password of HTTP Basic
-/// `x-access-token`, and fails unless the resource accepts both.
+/// `x-access-token`, and prints `ok` if the resource accepts both and `failed`
+/// otherwise.
 fn probe(resource_url: &str) -> String {
     format!(
-        r#"python3 -c 'import os, base64, urllib.request; token = os.environ["{TOKEN_ENV}"]; auths = ["Bearer " + token, "Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()]; [urllib.request.urlopen(urllib.request.Request("{resource_url}", headers={{"Authorization": auth}}), timeout=5).read() for auth in auths]'"#
+        r#"if python3 -c 'import os, base64, urllib.request; token = os.environ["{TOKEN_ENV}"]; auths = ["Bearer " + token, "Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()]; [urllib.request.urlopen(urllib.request.Request("{resource_url}", headers={{"Authorization": auth}}), timeout=5).read() for auth in auths]'; then echo ok; else echo failed; fi"#
     )
 }
 
@@ -114,7 +88,7 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
         .image(testkit::python_image())
         .providers([provider.as_str()])
         .policy(probe_policy(issuer.port()))
-        .command(["sh", "-c", &main_process(&resource_url)])
+        .command(["sh", "-c", &main_process(TOKEN_ENV, &probe(&resource_url))])
         .create_ready()
         .await?;
 
@@ -145,22 +119,10 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
     .await?;
 
     rotate().await?;
-    poll_until(
+    wait_for_fresh_probe(
+        &sandbox,
+        &probe(&resource_url),
         "a new process to reach the resource after reconfiguring",
-        PROBE_TIMEOUT,
-        Duration::from_millis(500),
-        async || {
-            let fresh = sandbox.exec(["sh", "-c", &probe(&resource_url)]).await?;
-            Ok(if fresh.exit_code == 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending(format!(
-                    "the probe exited {}: {}",
-                    fresh.exit_code,
-                    fresh.stderr.trim()
-                ))
-            })
-        },
     )
     .await
     .map_err(|error| error.context(format!("issuer saw {}", issuer.summary())))?;
@@ -170,40 +132,6 @@ async fn long_running_process_survives_rotations_and_reconfigure_revokes(
         "the long-running process's revoked handle worked again after a new token was issued: {old:?}"
     );
     Ok(())
-}
-
-/// Ask the main process to run its probe, and return what it wrote.
-async fn trigger_probe(sandbox: &Sandbox) -> Result<String> {
-    let output = sandbox
-        .exec([
-            "sh",
-            "-c",
-            "rm -f /sandbox/probe-result; touch /sandbox/probe-trigger; \
-             for _ in $(seq 100); do \
-               if [ -f /sandbox/probe-result ]; then cat /sandbox/probe-result; exit 0; fi; \
-               sleep 0.1; \
-             done; exit 1",
-        ])
-        .await?
-        .success()?;
-    Ok(output.stdout.trim().to_string())
-}
-
-async fn wait_for_probe(sandbox: &Sandbox, expected: &str, what: &str) -> Result {
-    poll_until(
-        what,
-        PROBE_TIMEOUT,
-        Duration::from_millis(500),
-        async || {
-            let result = trigger_probe(sandbox).await?;
-            Ok(if result == expected {
-                Poll::Ready(())
-            } else {
-                Poll::Pending(format!("the probe returned {result:?}"))
-            })
-        },
-    )
-    .await
 }
 
 /// An OAuth issuer and the resource it guards. Each `POST /token` issues a

@@ -16,6 +16,11 @@ name = "provider-refresh"
 path = "tests/refresh_handles.rs"
 harness = false
 
+[[test]]
+name = "github-app"
+path = "tests/github_app.rs"
+harness = false
+
 [dependencies]
 base64 = "0.22"
 host-server-support = { path = "../../../support/host-server" }
