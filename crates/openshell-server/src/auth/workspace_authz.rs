@@ -230,7 +230,7 @@ pub async fn subject_has_workspace_role(
     let member = store
         .get_message_by_name::<openshell_core::proto::WorkspaceMember>(workspace, subject)
         .await
-        .map_err(|e| Status::internal(format!("membership lookup failed: {e}")))?;
+        .map_err(|e| crate::grpc::persistence_error_to_status(e, "membership lookup"))?;
     Ok(member.is_some_and(|member| {
         role_satisfies(
             ProtoWorkspaceRole::try_from(member.role).unwrap_or(ProtoWorkspaceRole::Unspecified),

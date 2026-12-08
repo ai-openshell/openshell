@@ -551,7 +551,10 @@ own children. A sandbox may create children only while the user it was created
 on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member with at
 least the user role; a gateway with no admin role configured skips the check.
 A user's request names its workspace in the `x-openshell-workspace` header,
-which `openshell mcp serve` sends. Each tool
+which `openshell mcp serve` sends. Every `/mcp` request takes one unit of the
+gRPC rate limit before it is authenticated and answers 429 when the limit is
+used up; each RPC a tool call makes takes one more. A request body must arrive
+within 30 seconds or the request answers 408. Each tool
 call the endpoint runs emits one API Activity event, besides any record of the
 RPC it invokes; an exec's arguments are recorded only with
 `capture_exec_command`.

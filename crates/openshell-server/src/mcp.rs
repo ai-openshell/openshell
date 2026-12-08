@@ -42,6 +42,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 /// Largest request body read, checked only after the caller is authenticated.
 /// A tool call runs a gateway RPC, so it gets the gRPC message limit.
 const MAX_REQUEST_BYTES: usize = crate::multiplex::MAX_GRPC_DECODE_SIZE;
+/// How long a caller has to send its request body.
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Methods a sandbox caller may reach, and only with [`McpOrigin`].
 const SANDBOX_TOOL_METHODS: [&str; 6] = [
@@ -73,6 +75,10 @@ pub struct McpConnection {
     /// Whether audit events record an exec's command arguments: the gateway's
     /// `capture_exec_command` setting, as for a gRPC exec.
     capture_exec_command: bool,
+    /// The gateway's gRPC rate limit. Every `/mcp` request takes one unit
+    /// before it is authenticated, so a request that never reaches a tool's
+    /// RPC is limited too.
+    rate_limiter: Option<crate::multiplex::GrpcRateLimiter>,
 }
 
 /// How long `create_sandbox` waits for a child to become ready, and how often
@@ -114,7 +120,18 @@ impl McpConnection {
             create_wait: CreateWait::default(),
             store: None,
             capture_exec_command: false,
+            rate_limiter: None,
         }
+    }
+
+    /// Count every `/mcp` request against the gateway's gRPC rate limit.
+    #[must_use]
+    pub fn with_rate_limiter(
+        mut self,
+        rate_limiter: Option<crate::multiplex::GrpcRateLimiter>,
+    ) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     /// Record an exec's command arguments in audit events. They can hold
@@ -173,6 +190,19 @@ async fn handle(
     {
         return (StatusCode::BAD_REQUEST, "unsupported MCP-Protocol-Version").into_response();
     }
+    // Before authentication, as for a gRPC request: a flood of requests that
+    // fail to authenticate, or that never reach a tool's RPC, is limited too.
+    if connection
+        .rate_limiter
+        .as_ref()
+        .is_some_and(|limiter| !limiter.allow())
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "gateway rate limit exceeded; try again later",
+        )
+            .into_response();
+    }
     // Authenticate from the headers before reading the body.
     let Ok(principal) = connection.auth.authenticate(&headers, MCP_PATH).await else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -204,7 +234,20 @@ async fn handle(
                 .into_response();
         }
     };
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
+    // A caller that sends its body slowly does not hold the request open.
+    let Ok(body) = tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_REQUEST_BYTES),
+    )
+    .await
+    else {
+        return (
+            StatusCode::REQUEST_TIMEOUT,
+            "the request body did not arrive in time",
+        )
+            .into_response();
+    };
+    let Ok(body) = body else {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body is larger than the 1 MiB /mcp accepts",
@@ -218,16 +261,21 @@ async fn handle(
     if message.is_array() {
         return rpc_error(&Value::Null, -32600, "batch requests are not supported");
     }
-    // Notifications (no id) get no response body.
-    let Some(id) = message.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
+    let Some(request) = message.as_object() else {
+        return rpc_error(&Value::Null, -32600, "a request is a JSON object");
     };
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
-    match message
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
+    let method = request.get("method").and_then(Value::as_str);
+    let Some(id) = request.get("id").cloned() else {
+        // A notification names a method and has no id; it gets no response
+        // body. Anything else without an id is not a request.
+        return if method.is_some() {
+            StatusCode::ACCEPTED.into_response()
+        } else {
+            rpc_error(&Value::Null, -32600, "a request names its method")
+        };
+    };
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    match method.unwrap_or_default() {
         "initialize" => rpc_ok(
             &id,
             json!({
@@ -1122,6 +1170,11 @@ fn newest_log_lines(logs: &[openshell_core::proto::SandboxLogLine]) -> (Vec<Valu
             break;
         }
         let message = truncate_at_char_boundary(&log.message, room);
+        // Less room than the line's first character: nothing more fits.
+        if message.is_empty() && !log.message.is_empty() {
+            truncated = true;
+            break;
+        }
         truncated |= message.len() < log.message.len();
         bytes += message.len();
         let time = log.event_time.as_ref().map(ToString::to_string);
@@ -1630,9 +1683,9 @@ impl ToolError {
             Code::PermissionDenied => ("permission_denied", false),
             Code::ResourceExhausted if is_rate_limit(&status) => ("rate_limited", true),
             Code::ResourceExhausted => ("limit_reached", false),
-            Code::Aborted => ("unavailable", true),
             Code::DeadlineExceeded => ("timed_out", true),
-            Code::Unavailable => {
+            // Both can carry store detail, such as a lock or a record version.
+            Code::Unavailable | Code::Aborted => {
                 return Self::withheld("unavailable", "gateway unavailable", &status);
             }
             _ => return Self::withheld("internal", "internal error", &status),
@@ -1968,6 +2021,70 @@ mod tests {
         assert_eq!(reply.unwrap()["error"]["code"], -32602);
     }
 
+    /// Only a JSON object is a request, and only one that names a method and
+    /// has no id is a notification.
+    #[tokio::test]
+    async fn a_message_that_is_not_a_request_is_an_invalid_request() {
+        let lead = || connection(Some(sandbox_principal("lead")));
+        for body in ["null", "123", "\"ping\"", "{}", "{\"params\":{}}"] {
+            let (status, reply) = post_mcp(lead(), &[], body.as_bytes().to_vec()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let reply = reply.unwrap();
+            assert_eq!(reply["error"]["code"], -32600, "{body}");
+            assert!(reply["id"].is_null(), "{body}");
+        }
+
+        let notification = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let (status, reply) = post_mcp(lead(), &[], notification.to_vec()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(reply.is_none());
+    }
+
+    /// Every request takes one unit of the gateway's rate limit before it is
+    /// authenticated, whether or not it would reach a tool's RPC.
+    #[tokio::test]
+    async fn a_request_over_the_rate_limit_is_refused_before_authentication() {
+        let config = openshell_core::Config::new(None).with_grpc_rate_limit(Some(2), Some(60));
+        let rate_limit = crate::multiplex::GrpcRateLimiter::from_config(&config);
+        let limited = |caller| connection(caller).with_rate_limiter(rate_limit.clone());
+
+        // An unauthenticated request and a ping each take a unit.
+        let (status, _) = post_mcp(limited(None), &[], rpc("ping", json!({}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = post_mcp(
+            limited(Some(sandbox_principal("lead"))),
+            &[],
+            rpc("ping", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The third is refused, authenticated or not.
+        for caller in [None, Some(sandbox_principal("lead"))] {
+            let (status, _) = post_mcp(limited(caller), &[], rpc("ping", json!({}))).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_that_does_not_arrive_is_timed_out() {
+        // A body that never sends a byte and never ends.
+        let stalled = Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::convert::Infallible>,
+        >());
+        let response = router()
+            .layer(Extension(connection(Some(sandbox_principal("lead")))))
+            .oneshot(
+                http::Request::post(MCP_PATH)
+                    .header("content-type", "application/json")
+                    .body(stalled)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
     #[test]
     fn the_audit_event_is_valid_and_carries_no_token_or_stdin() {
         let headers = HeaderMap::from_iter([(
@@ -2172,6 +2289,7 @@ mod tests {
             (tonic::Status::internal(detail), "internal"),
             (tonic::Status::unknown(detail), "internal"),
             (tonic::Status::unavailable(detail), "unavailable"),
+            (tonic::Status::aborted(detail), "unavailable"),
         ] {
             let ToolError::Refused(refusal) = ToolError::from_status(status) else {
                 panic!("not a refusal");
@@ -2524,6 +2642,14 @@ mod tests {
             .map(|l| l["message"].as_str().unwrap().len())
             .sum();
         assert!(total <= MAX_LOG_BYTES);
+
+        // When the room left is smaller than an older line's first character,
+        // nothing more is kept: no empty entries for the older lines.
+        let mut crowded: Vec<_> = (0..4).map(|_| line("é older".to_string())).collect();
+        crowded.push(line("x".repeat(MAX_LOG_BYTES - 1)));
+        let (kept, truncated) = newest_log_lines(&crowded);
+        assert!(truncated);
+        assert_eq!(kept.len(), 1);
 
         // One line over the cap made of two-byte characters is cut on a
         // character boundary.

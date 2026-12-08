@@ -9016,7 +9016,7 @@ pub async fn count_children(
     let sandboxes = store
         .collect_messages::<Sandbox>(ObjectListQuery::Workspace(workspace))
         .await
-        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+        .map_err(|e| crate::grpc::persistence_error_to_status(e, "list sandboxes"))?;
     let mut count = ChildCount::default();
     for sandbox in sandboxes.iter().filter(|sandbox| {
         sandbox

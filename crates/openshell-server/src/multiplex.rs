@@ -408,7 +408,8 @@ impl MultiplexService {
                     }),
             )
             .with_store(self.state.store.clone())
-            .with_exec_command_capture(self.state.config.audit.capture_exec_command);
+            .with_exec_command_capture(self.state.config.audit.capture_exec_command)
+            .with_rate_limiter(self.state.grpc_rate_limiter.clone());
             http_service = http_service.layer(axum::Extension(mcp_connection));
         }
 

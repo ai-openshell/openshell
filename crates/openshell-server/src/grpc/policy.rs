@@ -6618,6 +6618,10 @@ async fn handle_reject_draft_chunk_inner(
 
     if was_approved {
         require_no_global_policy(state).await?;
+        // A child has no approved chunk: its proposals are refused when they
+        // are submitted. Checked here too, as in the other handlers that
+        // write a policy.
+        refuse_child_policy_write(&sandbox)?;
         let (version, hash) =
             remove_chunk_from_policy(state, &sandbox_id, &workspace, &chunk).await?;
         crate::config_delivery::publish_sandbox(state, &sandbox_id);
