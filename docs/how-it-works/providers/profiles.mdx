@@ -457,6 +457,7 @@ credentials:
       grant_type: token_exchange
       token_endpoint: https://login.example.com/realms/custom/protocol/openid-connect/token
       audience: api://custom-api
+      resource: upstream
       jwt_svid_audience: https://login.example.com/realms/custom
       client_assertion_type: urn:ietf:params:oauth:client-assertion-type:jwt-spiffe
       scopes: [api.read, api.write]
@@ -471,6 +472,7 @@ credentials:
           port: 443
           path: /v1/projects/**
           audience: api://custom-projects
+          resource: https://api.example.com/v1/projects
           scopes: [projects.read]
 
 discovery:
@@ -855,6 +857,7 @@ Token grant fields:
 | `grant_type` | No | `client_credentials` or `token_exchange`. Defaults to `client_credentials` for backward compatibility. |
 | `token_endpoint` | Yes | OAuth2 token endpoint that accepts a SPIFFE JWT-SVID client assertion. Use `https://` unless the endpoint is loopback or a Kubernetes service DNS name such as `token-issuer.default.svc.cluster.local`. |
 | `audience` | No | Resource audience requested from the token service. For `token_exchange`, this is the final exchange audience; the gateway intermediate exchange always uses the verified supervisor SVID subject as its audience. |
+| `resource` | No | RFC 8707 `resource` sent on the final `token_exchange` request. Omitted sends nothing. `upstream` sends the origin of the upstream the sandbox calls, such as `https://api.example.com`; wildcard endpoints use the host actually called. Any other value must be an absolute URI without a fragment or query. Not supported for `client_credentials`. The gateway intermediate exchange never sends it. |
 | `jwt_svid_audience` | No | Audience used when requesting the JWT-SVID. When omitted, OpenShell derives an issuer-style audience from Keycloak token endpoint paths or falls back to the full token endpoint URL. |
 | `client_assertion_type` | No | OAuth2 `client_assertion_type` form value. Defaults to RFC 7523 `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`. Set `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe` when the token issuer expects the SPIFFE assertion type. |
 | `scopes` | No | OAuth2 scopes sent as a space-separated `scope` parameter. |
@@ -862,9 +865,11 @@ Token grant fields:
 | `requested_token_type` | No | RFC 8693 `requested_token_type` sent during token exchange. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
 | `subject_token` | Required for `token_exchange` | Subject-token source used for the gateway-brokered intermediate exchange. Phase one supports `source: provider_credential`, where `credential` names another credential declared in the same profile. That referenced credential is broker-only and cannot declare workload injection metadata such as env vars, static placement, refresh, or token grant metadata. |
 | `subject_token.subject_token_type` | No | RFC 8693 `subject_token_type` for the stored subject token. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
-| `audience_overrides` | No | Endpoint-specific final-exchange `audience` and `scopes` overrides selected by host, port, and path. These overrides do not affect the gateway intermediate exchange. |
+| `audience_overrides` | No | Endpoint-specific final-exchange `audience`, `resource`, and `scopes` overrides selected by host, port, and path. An override that omits a field inherits the grant's value. These overrides do not affect the gateway intermediate exchange. |
 
-Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above. Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. The intermediate audience is the stable sandbox SPIFFE ID. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
+Tokens are cached per effective `resource`, so `resource: upstream` on a wildcard endpoint requests one token per host. Existing profiles send the same token requests until they set `resource`. An older CLI or gateway drops the field without an error and sends no `resource`, so upgrade the gateway and CLI before you apply a profile that sets it, and re-apply profiles that were applied to an older gateway.
+
+Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above. Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. For `resource: upstream`, the supervisor sends the upstream origin and the gateway rejects an origin that does not match the credential's endpoint. The intermediate audience is the stable sandbox SPIFFE ID. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
 
 Token grants apply to HTTP traffic that the proxy can inspect. Token-grant profiles reject endpoints with `protocol: sql` or `tls: skip`, including when `allow_uninspected_credentials` is enabled, because those modes cannot inject the required HTTP credential. The token service must return a token value that is safe for HTTP header placement; malformed values are rejected before caching or header injection.
 
@@ -903,6 +908,8 @@ OpenShell requires the exact contract marker and one of these pairs:
 | 409 | `provider_authorization_required` |
 | 401 or 403 | `workload_identity_rejected` |
 | 400 | `configuration_error` |
+
+A standard RFC 8707 `invalid_target` error with HTTP 400 over verified HTTPS is also a `configuration_error`; it does not need the marker.
 
 The extension requires the configured endpoint over verified HTTPS; redirects are not followed. Recognized codes over plain HTTP or with a mismatched status are `unclassified`. Unknown versions or codes fall back to HTTP-status classification. Generic OAuth errors such as `invalid_client` and `invalid_grant` do not establish identity rejection.
 

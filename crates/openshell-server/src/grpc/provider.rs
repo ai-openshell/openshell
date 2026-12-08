@@ -2005,6 +2005,9 @@ fn resolved_dynamic_credential(
             if !override_config.audience.is_empty() {
                 token_grant.audience.clone_from(&override_config.audience);
             }
+            if !override_config.resource.is_empty() {
+                token_grant.resource.clone_from(&override_config.resource);
+            }
             if !override_config.scopes.is_empty() {
                 token_grant.scopes.clone_from(&override_config.scopes);
             }
@@ -4978,6 +4981,7 @@ async fn exchange_provider_subject_token_inner(
             subject_token: &stored_subject_token,
             subject_token_type: &subject_token.subject_token_type,
             audience: &supervisor_claims.sub,
+            resource: "",
             scopes: &[],
             requested_token_type: &token_grant.requested_token_type,
         },
@@ -6618,6 +6622,7 @@ pub(super) mod tests {
             let mut request = Request::new(
                 openshell_core::proto::GetSandboxProviderAccessTokenRequest {
                     credential_key: SECRET.to_string(),
+                    upstream_origin: String::new(),
                 },
             );
             request
@@ -6829,6 +6834,7 @@ pub(super) mod tests {
                 subject_token: SECRET,
                 subject_token_type: "",
                 audience: SECRET,
+                resource: "",
                 scopes: &[],
                 requested_token_type: "",
             };
@@ -6959,6 +6965,7 @@ pub(super) mod tests {
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials as i32,
                 token_endpoint: "http://keycloak.default.svc.cluster.local/realms/openshell/protocol/openid-connect/token".to_string(),
                 audience: "api://default".to_string(),
+                resource: "upstream".to_string(),
                 jwt_svid_audience: "http://keycloak.default.svc.cluster.local/realms/openshell"
                     .to_string(),
                 client_assertion_type:
@@ -6975,6 +6982,11 @@ pub(super) mod tests {
                             port: 80,
                             path: String::new(),
                             audience: (*audience).to_string(),
+                            resource: if *audience == "alpha" {
+                                "https://alpha.example.com/mcp".to_string()
+                            } else {
+                                String::new()
+                            },
                             scopes: vec![(*audience).to_string()],
                         },
                     )
@@ -7025,6 +7037,14 @@ pub(super) mod tests {
             assert!(key.contains(&credential.token_grant_owners[0]));
             let grant = credential.token_grant.as_ref().unwrap();
             assert_eq!(grant.audience, audience);
+            assert_eq!(
+                grant.resource,
+                if audience == "alpha" {
+                    "https://alpha.example.com/mcp"
+                } else {
+                    "upstream"
+                }
+            );
             assert_eq!(grant.scopes, vec![audience.to_string()]);
             assert!(grant.audience_overrides.is_empty());
         }
@@ -8321,6 +8341,7 @@ pub(super) mod tests {
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials as i32,
                 token_endpoint: "https://auth.example.com/token".to_string(),
                 audience: "api://default".to_string(),
+                resource: String::new(),
                 jwt_svid_audience: "https://auth.example.com".to_string(),
                 client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
                     .to_string(),

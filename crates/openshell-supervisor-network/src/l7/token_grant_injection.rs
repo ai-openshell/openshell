@@ -17,6 +17,7 @@ use openshell_core::endpoint_failure::EndpointFailure;
 use openshell_core::endpoint_status::EndpointObservationContext;
 use openshell_core::proto::{ProviderCredentialTokenGrant, ProviderProfileCredential};
 use openshell_core::provider_credentials::{ProviderCredentialSnapshot, ProviderCredentialState};
+use openshell_core::resource_indicator;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
@@ -38,6 +39,10 @@ pub struct TokenGrantRequest<'a> {
     pub jwt_svid_audience: &'a str,
     pub client_assertion_type: &'a str,
     pub audience: &'a str,
+    /// Configured `resource`: empty, `upstream`, or an absolute URI.
+    pub resource: &'a str,
+    /// Origin of the upstream being called, for an `upstream` resource.
+    pub upstream_origin: &'a str,
     pub scopes: &'a [String],
     pub cache_ttl: Option<std::time::Duration>,
     pub grant_type: i32,
@@ -447,6 +452,8 @@ async fn inject_selected(
     // Release the credential snapshot lock before acquisition. Keep all token values
     // local until every selected grant and header has been validated, so a later
     // failure cannot expose a partially authenticated request to a relay caller.
+    let upstream_origin =
+        resource_indicator::upstream_origin(ctx.request_scheme(), &ctx.host, ctx.port);
     let mut headers = Vec::with_capacity(credentials.len());
     for (provider_key, cred) in &credentials {
         let refused = |failure| TokenGrantInjectionError::for_binding(failure, provider_key);
@@ -454,8 +461,8 @@ async fn inject_selected(
             .token_grant
             .as_ref()
             .ok_or_else(|| refused(injection_configuration_failure()))?;
-        let request =
-            token_grant_request(provider_key, token_grant, request_id).map_err(refused)?;
+        let request = token_grant_request(provider_key, token_grant, &upstream_origin, request_id)
+            .map_err(refused)?;
         let access_token = resolver.obtain(request).await.map_err(refused)?;
         crate::token_grant::validate_access_token(&access_token)
             .map_err(|failure| refused(failure.at_stage(TokenGrantStage::Injection)))?;
@@ -582,6 +589,7 @@ fn ocsf_message_field(value: &str) -> String {
 fn token_grant_request<'a>(
     provider_key: &'a str,
     token_grant: &'a ProviderCredentialTokenGrant,
+    upstream_origin: &'a str,
     request_id: &'a str,
 ) -> Result<TokenGrantRequest<'a>, TokenGrantFailure> {
     let cache_ttl = token_grant
@@ -601,6 +609,8 @@ fn token_grant_request<'a>(
         jwt_svid_audience: &token_grant.jwt_svid_audience,
         client_assertion_type: &token_grant.client_assertion_type,
         audience: &token_grant.audience,
+        resource: &token_grant.resource,
+        upstream_origin,
         scopes: &token_grant.scopes,
         cache_ttl,
         grant_type: token_grant.grant_type,
@@ -809,6 +819,8 @@ pub mod test_support {
         jwt_svid_audience: String,
         client_assertion_type: String,
         audience: String,
+        resource: String,
+        upstream_origin: String,
         scopes: Vec<String>,
         cache_ttl: Option<std::time::Duration>,
         grant_type: i32,
@@ -841,6 +853,30 @@ pub mod test_support {
 
         pub fn success_token_exchange(key: &str, token: &str) -> Self {
             Self::new_with_grant(key, Ok(token), token_exchange_grant())
+        }
+
+        pub fn success_token_exchange_with_resource(
+            key: &str,
+            token: &str,
+            resource: &str,
+        ) -> Self {
+            Self::new_with_grant(
+                key,
+                Ok(token),
+                ProviderCredentialTokenGrant {
+                    resource: resource.to_string(),
+                    ..token_exchange_grant()
+                },
+            )
+        }
+
+        /// The configured resource and upstream origin of the only request.
+        pub fn requested_resource(&self) -> (String, String) {
+            let requests = self.requests.lock().unwrap();
+            let [request] = requests.as_slice() else {
+                panic!("expected one request, got {}", requests.len());
+            };
+            (request.resource.clone(), request.upstream_origin.clone())
         }
 
         pub fn failure(key: &str, failure: TokenGrantFailure) -> Self {
@@ -943,6 +979,7 @@ pub mod test_support {
             assert_eq!(request.jwt_svid_audience, grant.jwt_svid_audience);
             assert_eq!(request.client_assertion_type, grant.client_assertion_type);
             assert_eq!(request.audience, grant.audience);
+            assert_eq!(request.resource, grant.resource);
             assert_eq!(request.scopes, grant.scopes);
             assert_eq!(
                 request.cache_ttl,
@@ -1074,6 +1111,7 @@ pub mod test_support {
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials as i32,
             subject_token: None,
             requested_token_type: String::new(),
+            resource: String::new(),
         }
     }
 
@@ -1103,6 +1141,8 @@ pub mod test_support {
                 jwt_svid_audience: request.jwt_svid_audience.to_string(),
                 client_assertion_type: request.client_assertion_type.to_string(),
                 audience: request.audience.to_string(),
+                resource: request.resource.to_string(),
+                upstream_origin: request.upstream_origin.to_string(),
                 scopes: request.scopes.to_vec(),
                 cache_ttl: request.cache_ttl,
                 grant_type: request.grant_type,
@@ -1490,6 +1530,43 @@ mod tests {
                 .credential_uses()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn inject_if_needed_passes_the_concrete_upstream_origin_to_the_resolver() {
+        let key = "*.example.com\t8443\t/v1/**\tprovider:access_token";
+        let fixture = TokenGrantTestFixture::success_token_exchange_with_resource(
+            key,
+            "grant-token",
+            "upstream",
+        );
+        let ctx = L7EvalContext {
+            host: "API.example.com".into(),
+            port: 8443,
+            policy_name: "api".into(),
+            provider_credentials: Some(fixture.provider_credentials()),
+            token_grant_resolver: Some(fixture.resolver()),
+            ..Default::default()
+        };
+        let req = L7Request {
+            action: "GET".to_string(),
+            target: "/v1/projects".to_string(),
+            query_params: HashMap::new(),
+            raw_header: b"GET /v1/projects HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n".to_vec(),
+            body_length: BodyLength::None,
+        };
+
+        inject_if_needed(req, &ctx, REQUEST_ID)
+            .await
+            .expect("grant should inject");
+
+        assert_eq!(
+            fixture.requested_resource(),
+            (
+                "upstream".to_string(),
+                "https://api.example.com:8443".to_string()
+            )
         );
     }
 
