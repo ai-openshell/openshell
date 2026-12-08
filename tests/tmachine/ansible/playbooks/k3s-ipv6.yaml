@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Make the K3s base an IPv6-only cluster. The node keeps IPv4 for image pulls,
-# but pods and Services get only IPv6 addresses. k3s.yaml left K3s
-# stopped with no cluster state, so the next start creates it from this file.
+# but pods and Services get only IPv6 addresses. Because this runs in the
+# install boot after k3s.service has already started with the default IPv4
+# config, stop K3s, clear the bootstrap cluster state, write the IPv6 config,
+# and restart K3s so the installer sees an IPv6-only cluster.
 ---
 - name: Configure IPv6-only K3s
   hosts: all
@@ -23,6 +25,20 @@
       retries: 10
       delay: 2
 
+    - name: Stop K3s and its containers
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s-killall.sh]
+      changed_when: true
+
+    - name: Remove the IPv4 K3s cluster state
+      ansible.builtin.shell: |
+        set -eu
+        cd /var/lib/rancher/k3s
+        rm -rf server/tls server/cred server/db server/token server/agent-token server/node-token
+        find agent -maxdepth 1 -type f \( -name '*.crt' -o -name '*.key' -o -name '*.kubeconfig' \) -delete
+        rm -rf /etc/rancher/node/password /etc/rancher/k3s/k3s.yaml /var/lib/kubelet/pods /var/lib/cni /run/flannel
+      changed_when: true
+
     - name: Write the IPv6-only K3s configuration
       ansible.builtin.copy:
         dest: /etc/rancher/k3s/config.yaml
@@ -34,3 +50,36 @@
           cluster-cidr: fd00:42::/56
           service-cidr: fd00:43::/112
           flannel-ipv6-masq: true
+
+    - name: Start IPv6-only K3s
+      ansible.builtin.systemd:
+        name: k3s
+        state: started
+
+    - name: Wait for IPv6-only K3s node
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - wait
+          - --for=condition=Ready
+          - node
+          - --all
+          - --timeout=120s
+      register: k3s_ipv6_ready
+      changed_when: false
+      until: k3s_ipv6_ready.rc == 0
+      retries: 12
+      delay: 5
+
+    - name: Verify K3s node registered with an IPv6 address
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: k3s_ipv6_node_ip
+      changed_when: false
+      failed_when: k3s_ipv6_node_ip.rc != 0 or ':' not in k3s_ipv6_node_ip.stdout
