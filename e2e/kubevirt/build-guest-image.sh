@@ -64,6 +64,15 @@ docker run --name openshell-guest-base alpine:3.22 sh -c '
 docker cp openshell-guest-base:/boot/vmlinuz-virt "${WORKDIR}/vmlinuz-virt"
 docker cp openshell-guest-base:/boot/initramfs-virt "${WORKDIR}/initramfs-virt.stock"
 docker cp openshell-guest-base:/sbin/mke2fs "${WORKDIR}/mke2fs"
+# Alpine's initramfs carries only the modules needed to find a root device.
+# The guest also needs `af_packet` (busybox's DHCP client opens an AF_PACKET
+# socket, and module autoloading is broken in the guest because the workload
+# image has no kmod), so the module is staged and insmod'ed by the boot init.
+docker cp openshell-guest-base:/lib/modules \
+    "${WORKDIR}/modules" 2>/dev/null || true
+AF_PACKET_KO="$(find "${WORKDIR}/modules" -name 'af_packet.ko*' | head -1)"
+[ -n "${AF_PACKET_KO}" ] || { echo "af_packet.ko not found in linux-virt" >&2; exit 1; }
+cp "${AF_PACKET_KO}" "${WORKDIR}/af_packet.ko"
 docker rm openshell-guest-base >/dev/null
 
 # 2. The idmapped-mount helper (static musl): remounts the virtiofs workspace
@@ -81,7 +90,11 @@ docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e "STOCK_INITRAMFS=${WORKDIR}/initramfs-virt.stock" \
     -v "${WORKDIR}:/work:Z" alpine:3.22 sh -c '
     set -eu
-    apk add --no-cache gcc musl-dev linux-headers binutils >/dev/null
+    # e2fsprogs supplies the mke2fs shared objects: the resolved set is copied
+    # out of this container, so the build and the source image must agree on
+    # the exact package (both are the same alpine tag above).
+    apk add --no-cache gcc musl-dev linux-headers binutils e2fsprogs \
+        busybox-static >/dev/null
 
     mkdir -p /work/initrd
     cd /work/initrd
@@ -103,10 +116,28 @@ docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     # mke2fs runnable before any root filesystem exists.
     cp /work/mke2fs sbin/mke2fs
     chmod 0755 sbin/mke2fs
-    for lib in $(ldd /work/mke2fs | grep -o "/[^ ]*\.so[^ ]*"); do
+    # Copy the resolved shared objects of mke2fs. ldd must succeed: a "not found"
+    # line means the initramfs would carry an mke2fs that cannot run, which the
+    # guest only discovers when it formats the writable disk.
+    libs="$(ldd /work/mke2fs)"
+    if echo "${libs}" | grep -q "not found"; then
+        echo "${libs}" >&2
+        echo "mke2fs has unresolved shared objects" >&2
+        exit 1
+    fi
+    for lib in $(echo "${libs}" | grep -o "/[^ ]*\.so[^ ]*"); do
         mkdir -p ".$(dirname "${lib}")"
         cp "${lib}" ".${lib}"
     done
+
+    # The guest init runs with the workload image as root, which is
+    # usually glibc: the initramfs busybox is dynamically linked against musl,
+    # so it cannot run there. A static busybox is the guest-init toolset.
+    cp /bin/busybox.static usr/local/bin/openshell-busybox
+    chmod 0755 usr/local/bin/openshell-busybox
+
+    cp /work/af_packet.ko lib/modules/af_packet.ko
+    chmod 0644 lib/modules/af_packet.ko
 
     cc -static -O2 -o usr/local/bin/idmap-mount /work/idmap-mount.c
     chmod 0755 usr/local/bin/idmap-mount
@@ -117,9 +148,16 @@ docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
 '
 
 # 4. Sanity: the initramfs must carry everything the boot init mounts with.
+# The listing is taken once and grepped from a file: grepping the live
+# pipeline would exit early and SIGPIPE cpio, which `pipefail` reports as a
+# failure of the whole pipeline.
+zcat "${WORKDIR}/initramfs-virt" | cpio -t --quiet 2>/dev/null \
+    | sed -e 's|^\./||' > "${WORKDIR}/initramfs.list" \
+    || { echo "the initramfs cannot be listed" >&2; exit 1; }
 for required in opt/openshell/init usr/local/bin/openshell-sandbox \
-    usr/local/bin/idmap-mount sbin/mke2fs bin/busybox init; do
-    if ! zcat "${WORKDIR}/initramfs-virt" | cpio -t --quiet 2>/dev/null | grep -qx "./${required}"; then
+    usr/local/bin/openshell-busybox usr/local/bin/idmap-mount sbin/mke2fs \
+    lib/modules/af_packet.ko bin/busybox init; do
+    if ! grep -qx "${required}" "${WORKDIR}/initramfs.list"; then
         echo "initramfs is missing ${required}" >&2
         exit 1
     fi

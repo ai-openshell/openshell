@@ -33,6 +33,12 @@ GATEWAY_BIN="${CARGO_TARGET}/release/openshell-gateway"
 OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
 SANDBOX_NAMESPACE="kubevirt-sandboxes"
 GUEST_IMAGE="${OPENSHELL_KUBEVIRT_GUEST_IMAGE:-openshell/sandbox-vm:dev}"
+# The prep Job's container (deploy/kubevirt/image-prep/): it turns a
+# sandbox's own OCI image into the read-only ext4 the guest mounts.
+IMAGE_PREP_IMAGE="${OPENSHELL_KUBEVIRT_IMAGE_PREP_IMAGE:-openshell/kubevirt-image-prep:dev}"
+# The workload image a sandbox boots when the request carries none. The lane
+# always passes --from; this keeps hand-driven creates behaving.
+DEFAULT_WORKLOAD_IMAGE="${OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE:-ubuntu:24.04}"
 
 RUN_DEMO=0
 case "${1:-}" in
@@ -137,8 +143,20 @@ grpc_endpoint = "${GRPC_ENDPOINT}"
 ${DEDICATED_KEYS}
 
 [openshell.drivers.kubernetes.kubevirt]
+# The boot-only containerDisk: kernel, initramfs, guest init and the
+# openshell-sandbox boundary. The workload's userland comes from the
+# sandbox's own image (below), never from this one.
 guest_image = "${GUEST_IMAGE}"
 guest_image_pull_policy = "IfNotPresent"
+# The prep Job's container: pulls the sandbox's image, unpacks it and
+# renders a fresh ext4 (never a filesystem the image supplied).
+image_prep_image = "${IMAGE_PREP_IMAGE}"
+image_prep_image_pull_policy = "IfNotPresent"
+# One shared read-only image disk per workload image reference.
+image_cache_size = "8Gi"
+# The per-boot writable overlay upper (KubeVirt emptyDisk).
+writable_disk_size = "4Gi"
+default_workload_image = "${DEFAULT_WORKLOAD_IMAGE}"
 cpu_cores = 1
 memory = "1Gi"
 EOF

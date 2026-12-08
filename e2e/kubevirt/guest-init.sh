@@ -37,7 +37,11 @@ set -eu
 # enough at that point (the machine is already going down).
 trap 'ts "init exiting (rc=$?); powering off"; sync; poweroff -f' EXIT
 
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The boot init staged busybox (and its applets) next to this script: the root
+# filesystem here is the *workload's* image, which may carry no shell, no
+# iproute2 and no cpio-style tooling at all, so every command this init runs
+# resolves from the operator's boot image first.
+export PATH=/run/openshell/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export TERM=xterm
 
@@ -63,7 +67,9 @@ mount_fs() {
     mkdir -p /dev/pts /dev/shm
     mount -t devpts -o gid=5,mode=620 devpts /dev/pts 2>/dev/null || true
     [ -e /dev/ptmx ] || ln -sf pts/ptmx /dev/ptmx
-    mount -t tmpfs tmpfs /run 2>/dev/null || true
+    # /run is already a fresh tmpfs the boot init mounted and staged
+    # /run/openshell into: remounting it here would hide the boundary binary
+    # and the busybox applets this init runs on.
     mount -t tmpfs tmpfs /tmp 2>/dev/null || true
     # The root is the overlay (lower: the workload image read-only, upper: the
     # writable emptyDisk), so it is already rw.
@@ -77,12 +83,36 @@ configure_network() {
     # but large stream frames (SSH KEX, gRPC session) stall. Clamp below the
     # launcher-side MTU before DHCP so the advertised MSS fits.
     ip link set dev eth0 mtu 1400 2>/dev/null || true
+    # busybox's DHCP client applies leases through a script, and the stock
+    # script path belongs to the image — which is the workload's, not ours.
+    # This init's own script (staged next to it) configures the interface with
+    # the static busybox applets instead.
+    cat > /run/openshell/udhcpc.script <<'UDHCPC'
+#!/bin/sh
+case "$1" in
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        ;;
+    bound|renew)
+        ip addr add "$ip/$mask" dev "$interface"
+        if [ -n "$router" ]; then
+            ip route add default via "${router%% *}" dev "$interface" 2>/dev/null || true
+        fi
+        ;;
+esac
+UDHCPC
+    chmod 0755 /run/openshell/udhcpc.script
     # KubeVirt masquerade networking runs dnsmasq in the virt-launcher pod:
     # DHCP hands out the pod-network address plus cluster DNS.
-    if udhcpc -i eth0 -q -n -t 30 -T 2 2>/dev/null; then
+    if dhcp_out="$(udhcpc -i eth0 -q -n -t 30 -T 2 \
+        -s /run/openshell/udhcpc.script 2>&1)"; then
         ts "network configured via DHCP (mtu $(cat /sys/class/net/eth0/mtu 2>/dev/null || echo '?'))"
     else
-        ts "WARNING: DHCP failed; supervisor will not reach the gateway"
+        ts "FATAL: DHCP failed; the boundary cannot reach its supervisor"
+        echo "${dhcp_out}" | tail -5
+        ip -o addr show eth0 2>&1 | head -3
+        ip -o link show eth0 2>&1 | head -2
+        return 1
     fi
     # The workload's resolver is the boundary's loopback DNS relay
     # (127.0.0.53), which forwards queries through the mediated control

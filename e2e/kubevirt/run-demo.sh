@@ -40,6 +40,10 @@ OPENSHELL_CLI="${CARGO_TARGET}/release/openshell"
 SANDBOX_NAMESPACE="${OPENSHELL_KUBEVIRT_NAMESPACE:-kubevirt-sandboxes}"
 SUPERVISOR_NAMESPACE="${OPENSHELL_KUBEVIRT_SUPERVISOR_NAMESPACE:-openshell}"
 DEMO_POLICY="${ROOT}/e2e/kubevirt/demo-policy.yaml"
+# The sandbox's own image is the guest's root userland (the split image): the
+# lane uses Alpine so the busybox applets in demo-policy.yaml exist, and
+# e2e/kubevirt/run-split-image.sh covers a stock distribution image.
+WORKLOAD_IMAGE="${OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE:-alpine:3.22}"
 NAME="kubevirt-demo"
 VM_SELECTOR="openshell.ai/sandbox-name=${NAME}"
 FENCE_PREFIX="openshell-kubevirt-fence-"
@@ -162,7 +166,10 @@ if kubectl get pod,svc,secret,pvc,netpol -n "${SANDBOX_NAMESPACE}" -l "${VM_SELE
 fi
 kubectl delete pod,svc,secret,pvc,netpol -n "${SANDBOX_NAMESPACE}" -l "${VM_SELECTOR}" --ignore-not-found >/dev/null 2>&1 || true
 sleep 5
+# --from names the sandbox's own OCI image: in KubeVirt mode that image is the
+# guest's root filesystem, prepared into a read-only ext4 disk by the driver.
 "${OPENSHELL_CLI}" sandbox create --detach --name "${NAME}" \
+    --from "${WORKLOAD_IMAGE}" \
     --policy "${DEMO_POLICY}" \
     -- /bin/sleep infinity
 wait_for_phase Ready
@@ -208,6 +215,14 @@ CLAIMED_UID="$(kubectl get secret -n "${SANDBOX_NAMESPACE}" "${BOOTSTRAP_SECRET}
     || fail "boundary claim kubevirt.supervisor_pod_uid (${CLAIMED_UID}) does not match the supervisor Pod UID (${SUPERVISOR_POD_UID})"
 echo "supervisor Pod UID matches the kubevirt.supervisor_pod_uid claim (${SUPERVISOR_POD_UID})"
 
+# The image disk is shared per reference and deliberately NOT owner-referenced
+# to the sandbox, so it survives the delete below (it is the cache).
+IMAGE_PVC="$(vm_jsonpath '{.items[0].metadata.annotations.openshell\.ai/kubevirt-workload-image-disk}')"
+[ -n "${IMAGE_PVC}" ] || fail "VM carries no workload image disk annotation"
+kubectl get pvc -n "${SANDBOX_NAMESPACE}" "${IMAGE_PVC}" >/dev/null \
+    || fail "workload image disk ${IMAGE_PVC} is missing"
+echo "workload image disk: ${IMAGE_PVC} (shared, read-only, cached per reference)"
+
 step "2/10 fence NetworkPolicy and its podSelector"
 FENCE="$(fence_name)"
 FENCE_UID="$(kubectl get netpol -n "${SANDBOX_NAMESPACE}" "${FENCE}" \
@@ -233,8 +248,10 @@ echo "fence egress selects exactly this sandbox's supervisor Pod"
 
 step "3/10 exec inside the VM"
 exec_in_sandbox sh -c 'uname -a; id; cat /proc/1/comm' | tee ${WORKDIR}/exec.log
-grep -q "uid=10001(sandbox) gid=10001(sandbox)" ${WORKDIR}/exec.log \
-    || fail "workload does not run as the guest image's unprivileged account"
+# The identity is the boundary payload's, not an account the workload image
+# has to define (its /etc/passwd may not mention uid 10001 at all).
+grep -qE "uid=10001(\(sandbox\))? gid=10001" ${WORKDIR}/exec.log \
+    || fail "workload does not run as the boundary's unprivileged identity"
 echo "workload runs as uid 10001 (capability-free boundary)"
 grep -q "^init$" ${WORKDIR}/exec.log || fail "PID 1 is not the guest init"
 
