@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: FIPS Crypto Check
+
+# Manual and reusable only for now: the report targets the gateway FIPS
+# feature set (`crypto-openssl`), which lands with the backend-selection
+# work tracked in #6224. Until that feature set resolves on main, the
+# workflow cannot pass, so it does not gate pull requests or run on a
+# schedule. Flip both triggers on once the report is green on main.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: fips-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fips-check:
+    name: FIPS crypto check
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Install cargo-fips-check
+        run: cargo install --locked --root /usr/local --git https://github.com/praxis-proxy/cargo-fips-check cargo-fips-check
+
+      - name: Report FIPS-denied crypto
+        run: mise run rust:fips-check

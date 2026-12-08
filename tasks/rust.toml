@@ -104,6 +104,10 @@ run = "cargo deny check licenses bans sources"
 description = "Verify cargo-deny rejects crypto dependencies that bypass the facade"
 run = "uv run --no-project python tasks/scripts/test-crypto-dependency-policy.py"
 
+["rust:fips-check"]
+description = "Report FIPS-denied crypto in the shipped gateway's production graph"
+run = "cargo fips-check report --deps-only"
+
 
 ["rust:verify:telemetry-off"]
 description = "Verify telemetry emission code is compiled out with --no-default-features"
