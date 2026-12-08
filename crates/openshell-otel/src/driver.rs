@@ -4,16 +4,13 @@
 //! Shared compute-driver tracing setup and in-process RPC instrumentation.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use futures::Stream;
-use tracing::Instrument as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::{OtlpExportConfig, SdkTracerProvider, ServiceName, SetupError};
+use crate::{BoxGrpcStream, OtlpExportConfig, SdkTracerProvider, ServiceName, SetupError};
 
 /// Target used by every in-process compute-driver RPC boundary.
 pub const IN_PROCESS_COMPUTE_DRIVER_TARGET: &str = "openshell_otel::in_process_compute_driver";
@@ -155,9 +152,7 @@ impl InProcessRpcTracer {
         let Some(span) = self.span(rpc) else {
             return future.await;
         };
-        let result = future.instrument(span.clone()).await;
-        crate::grpc::record_result(&span, &result);
-        result
+        crate::grpc::trace_rpc(span, future).await
     }
 
     pub async fn trace_stream<T>(
@@ -171,12 +166,9 @@ impl InProcessRpcTracer {
         let Some(span) = self.span(rpc) else {
             return future.await;
         };
-        let result = future.instrument(span.clone()).await;
-        crate::grpc::trace_stream_start(span, result)
+        crate::grpc::trace_rpc_stream(span, future).await
     }
 }
-
-pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
 
 /// Owns and shuts down a standalone compute driver's tracer provider.
 pub struct DriverTracingHandle {
