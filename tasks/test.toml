@@ -280,11 +280,6 @@ run = [
   "uv run --no-project python e2e/kubernetes/app-listener/run.py",
 ]
 
-["e2e:kubernetes:tracing"]
-description = "Run Kubernetes e2e with a Jaeger collector and verify it receives gateway and Kubernetes compute-driver spans"
-env = { OPENSHELL_E2E_KUBE_CONFORMANCE = "0", OPENSHELL_E2E_KUBE_JAEGER = "1", OPENSHELL_E2E_KUBE_TEST = "kubernetes_tracing", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-kubernetes,e2e-kubernetes-tracing" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
 ["e2e:vm"]
 description = "Start openshell-gateway with the VM compute driver and run VM e2e tests"
 run = "e2e/rust/e2e-vm.sh"

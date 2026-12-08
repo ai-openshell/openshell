@@ -96,6 +96,7 @@ let
     }}";
     spire_fixture_values = "../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml";
     postgres_fixture = "../support/kube/fixtures/postgres.yaml";
+    otlp_collector_fixture = "../support/kube/fixtures/otlp-collector.yaml";
   };
   # The setup of an environment built on `parent`: its playbooks and inputs,
   # then `extra`'s. A parent with a compute driver also passes it as
@@ -293,6 +294,12 @@ let
         name = "k3s-shared-supervisor";
         values = [ (chartValues "values-supervisor.yaml") ];
         tls = true;
+      })
+      # A gateway exporting traces to an OTLP collector.
+      (k3sInstaller {
+        name = "k3s-otlp";
+        fixtures = [ "otlp" ];
+        values = [ "ansible/playbooks/files/k3s-values-otlp.yaml" ];
       })
       # A one-member shared supervisor pool that tests scale with Helm.
       (k3sInstaller {

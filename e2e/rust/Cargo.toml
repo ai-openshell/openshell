@@ -31,8 +31,6 @@ e2e-docker = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-gpu = ["e2e"]
 e2e-docker-gpu = ["e2e-docker", "e2e-gpu"]
 e2e-kubernetes = ["e2e"]
-# Trace export to the Jaeger fixture that `OPENSHELL_E2E_KUBE_JAEGER=1` deploys.
-e2e-kubernetes-tracing = ["e2e-kubernetes"]
 e2e-podman = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-podman-gpu = ["e2e-podman", "e2e-gpu"]
 e2e-vm = ["e2e", "e2e-host-gateway"]
@@ -111,11 +109,6 @@ required-features = ["e2e-vm"]
 name = "kubernetes_corporate_proxy"
 path = "tests/kubernetes_corporate_proxy.rs"
 required-features = ["e2e-kubernetes"]
-
-[[test]]
-name = "kubernetes_tracing"
-path = "tests/kubernetes_tracing.rs"
-required-features = ["e2e-kubernetes-tracing"]
 
 [[test]]
 name = "gpu"
