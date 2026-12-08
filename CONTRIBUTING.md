@@ -61,7 +61,7 @@ Use agents and the repository skills as needed to understand the affected code, 
 
 The `OpenShell / Maintainer Approval` check accepts an approval from someone listed in [MAINTAINERS.md](MAINTAINERS.md). It also accepts a Gator App approval on the current head of a maintainer-authored pull request if every commit is authored by a listed maintainer and verified as signed by a maintainer or by GitHub when made on the web. The commits can come from different maintainers. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
 
-The check runs when the PR head changes and when a review is submitted or dismissed. It fails if no approval qualifies.
+After a head update, a standing approval requests a fresh evaluation. Otherwise the required check waits for a review.
 
 Pull requests that touch the enforcement machinery or reviewer routing — anything under `.github/workflows/`, `.github/actions/`, `MAINTAINERS.md`, `REVIEWERS.md`, `.github/CODEOWNERS`, or the enforcement and reviewer-routing scripts in `tasks/scripts/` — additionally require a code owner's approval, listed in [.github/CODEOWNERS](.github/CODEOWNERS). The status check reads its inputs from `main`, but a workflow triggered by a review runs the pull request's own copy of the workflow file, so GitHub's native code owner requirement is what keeps a change from disabling the gate that would have blocked it.
 

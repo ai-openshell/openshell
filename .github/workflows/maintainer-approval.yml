@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Maintainer Approval
+run-name: 'Maintainer Approval for PR #${{ github.event.pull_request.number || github.ref }}'
 
 on:
   merge_group:
     types: [checks_requested]
-  pull_request:
-    types: [synchronize]
+  # Reviews supply the result for the current head. Until then, GitHub waits
+  # for the ruleset's required check without a separate push-triggered run.
   pull_request_review:
     types: [submitted, dismissed]
 
