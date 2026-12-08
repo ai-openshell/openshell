@@ -83,8 +83,8 @@
       - --detach
       - --name
       - "{{ keycloak_container_name }}"
-      # Environment setup bakes the container into a cached disk; it must
-      # come back when a session boots from that disk.
+      # Install bakes the container into the install disk; it must come back
+      # when a test session boots from that disk.
       - --restart
       - "{{ keycloak_restart_policy }}"
       - --publish

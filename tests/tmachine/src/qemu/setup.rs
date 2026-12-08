@@ -33,11 +33,13 @@ pub(super) async fn realise_nix_path(
     std::fs::create_dir_all(&roots).with_context(|| format!("create {}", roots.display()))?;
     let root = roots.join(root_name);
 
-    // Fast path: the store path is already present locally (always true on CI
-    // after `Prepare the setup disk`, and on repeat local runs) — pin a GC
-    // root without evaluating the flake.
+    // Fast path: realise the store path directly from the local store or a
+    // configured binary cache (Cachix) without evaluating the flake. Fall back
+    // to `nix build` only on a cache miss (or transient substitution failure).
     let resolved = if store_path.exists() {
-        realise_store_path(store_path, &root).await?
+        realise_store_path(store_path, &root, true).await?
+    } else if let Ok(path) = realise_store_path(store_path, &root, false).await {
+        path
     } else {
         build_installable(installable, &root).await?
     };
@@ -45,13 +47,21 @@ pub(super) async fn realise_nix_path(
     std::fs::canonicalize(&resolved).with_context(|| format!("resolve {}", resolved.display()))
 }
 
-async fn realise_store_path(store_path: &Path, root: &Path) -> Result<PathBuf> {
+async fn realise_store_path(
+    store_path: &Path,
+    root: &Path,
+    inherit_stderr: bool,
+) -> Result<PathBuf> {
     let output = Command::new("nix-store")
         .arg("--realise")
         .arg(store_path)
         .arg("--add-root")
         .arg(root)
-        .stderr(Stdio::inherit())
+        .stderr(if inherit_stderr {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true)
         .output()
         .await

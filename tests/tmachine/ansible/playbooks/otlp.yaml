@@ -7,8 +7,8 @@
 # The collector is a stock OpenTelemetry Collector whose file exporter appends
 # every trace export it receives to a JSONL file, one
 # ExportTraceServiceRequest per line. Tests find their own spans in it by
-# name, so any number of them can share the collector. Environment setup
-# applies this once and caches the disk, so the container restarts on every
+# name, so any number of them can share the collector. Install applies this
+# once when preparing the install disk, so the container restarts on every test
 # boot. Supervisors in Podman containers reach the test VM as
 # host.containers.internal. The OTLP fixture (tests/support/otlp) reads the
 # variables published below.

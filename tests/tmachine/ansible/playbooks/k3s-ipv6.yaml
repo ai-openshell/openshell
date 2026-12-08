@@ -52,7 +52,7 @@
           flannel-ipv6-masq: true
 
     - name: Start IPv6-only K3s
-      ansible.builtin.systemd:
+      ansible.builtin.systemd_service:
         name: k3s
         state: started
 

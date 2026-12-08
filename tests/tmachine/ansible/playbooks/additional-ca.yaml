@@ -15,7 +15,7 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    # Both base images ship it; setup layers build with no network.
+    # Both base images ship it; avoid installing packages at runtime.
     - name: Require OpenSSL
       ansible.builtin.command:
         argv: [openssl, version]

@@ -10,7 +10,7 @@
     that: [environment_driver is defined]
     fail_msg: environment_driver names the gateway driver and comes from the environment's base in config.nix
 
-# Both base images ship them; setup layers build with no network.
+# Both base images ship them; avoid installing packages at runtime.
 - name: Require OpenSSL
   ansible.builtin.command:
     argv: [openssl, version]

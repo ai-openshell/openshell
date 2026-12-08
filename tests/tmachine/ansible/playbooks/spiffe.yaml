@@ -5,8 +5,8 @@
 # supervisors at them, and publish the bundle tests verify their SVIDs with.
 #
 # files/spiffe-workload-api.py serves the gateway's Workload API on a Unix
-# socket and the supervisors' on a loopback port, as a system service that
-# environment setup enables, so it starts on every boot of the cached disk.
+# socket and the supervisors' on a loopback port, as an enabled system service
+# so it starts on every boot of the install disk.
 # The gateway reads its Workload API socket only from
 # OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET. The packaged gateway is a
 # systemd user service whose installer rewrites gateway.env, and the binaries

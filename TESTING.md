@@ -424,10 +424,11 @@ optional parent feature (`after`), and its playbooks under `install` or `setup`:
   sandbox (`restrict=on`) and rebases onto the immutable Ubuntu/Fedora cloud
   image, adding one rebased disk per base to Cachix (~300–600 MiB ZSTD each).
   Reserve `setup` for heavy features whose setup time justifies the cache
-  footprint. Declare any non-shared Ansible roles in `setup.roles` (because
-  `mkSetupLayer` uses a narrow `lib.fileset`), and pass pinned Nix store paths
-  (`guestInputs.*` or `${../../../...}`) in `setup.inputs` instead of relative
-  paths or `nix_inputs`.
+  footprint. Declare any Ansible roles the feature uses in `setup.roles`
+  (because `mkSetupLayer` uses a narrow `lib.fileset`), pass pinned Nix store
+  paths (`guestInputs.*` or `${../../../...}`) in `setup.inputs` instead of
+  relative paths or `nix_inputs`, and ensure any `after` parent also uses
+  `setup` (Nix rejects a `setup` feature chained after an `install` feature).
 
 To add a feature, add a file under `tests/tmachine/features/` (`git add` it,
 since the flake only sees tracked files) and use the generated environment name

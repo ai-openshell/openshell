@@ -91,7 +91,7 @@
         rm -rf server/tls server/cred server/db server/token server/agent-token server/node-token
         find agent -maxdepth 1 -type f \( -name '*.crt' -o -name '*.key' -o -name '*.kubeconfig' \) -delete
         rm -rf agent/images/k3s-airgap-images.tar.zst /tmp/install-k3s.sh \
-          /etc/rancher/node/password /etc/rancher/k3s/k3s.yaml /var/lib/kubelet/pods /var/lib/cni
+          /etc/rancher/node/password /etc/rancher/k3s/k3s.yaml /var/lib/kubelet/pods /var/lib/cni /run/flannel
       changed_when: true
 
     - name: Check no K3s credentials remain

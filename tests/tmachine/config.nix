@@ -63,10 +63,6 @@ let
           [
             ./ansible/ansible.cfg
             ./ansible/inventory.ini
-            ./ansible/roles/gateway_overrides
-            ./ansible/roles/tmachine_container_runtime
-            ./ansible/roles/tmachine_user_manager
-            ./ansible/playbooks/load-image.yaml
             ./ansible/playbooks/local-packages.yaml
             ./ansible/playbooks/test-env.yaml
             ./ansible/playbooks/trim.yaml
@@ -93,6 +89,7 @@ let
     mkSetupLayer {
       inherit name;
       inherit (base) playbooks;
+      roles = base.roles or [ ];
       backing = images.${base.machine};
       baseImage = images.cloudImages.${base.machine};
       inputs = setupInputs // (base.inputs or { }) // driverInput base;
@@ -133,6 +130,7 @@ let
   fedoraPodman = podman: {
     machine = "fedora";
     driver = "podman";
+    roles = pkgs.lib.optional (podman == "rootless") "tmachine_user_manager";
     inputs.test_tools_packages = "${guestInputs.fedoraGitRpms}";
     playbooks = [
       "ansible/playbooks/nextest.yaml"
@@ -218,12 +216,17 @@ let
       feature:
       let
         def = features.${feature};
+        hasSetup = (def.setup.playbooks or [ ]) != [ ];
       in
       map (
         base:
         let
+          parentHasInstall = def ? after && (featureInstalls."${base}-${def.after}".playbooks or [ ]) != [ ];
           backing = if def ? after then featureLayers."${base}-${def.after}" else baseLayers.${base};
         in
+        assert pkgs.lib.assertMsg (
+          !(hasSetup && parentHasInstall)
+        ) "feature `${feature}` cannot use `setup` after `${def.after}`, which runs in `install`";
         pkgs.lib.nameValuePair "${base}-${feature}" (
           layerOn base backing "${base}-${feature}" (def.setup or { })
         )

@@ -71,18 +71,14 @@ pub(super) fn hash_inputs(hasher: &mut Hasher, inputs: &BTreeMap<String, PathBuf
     for (name, file) in inputs {
         hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
-        if file.starts_with("/nix/store/") {
-            // Nix store paths are immutable and name their contents; hashing by
-            // path supports store directories (such as RPM sets) and avoids
-            // reading multi-hundred-MB image archives on every run.
-            let value = file.as_os_str().as_encoded_bytes();
-            hasher.update(&(value.len() as u64).to_le_bytes());
-            hasher.update(value);
-        } else if file.exists() {
+        if !file.starts_with("/nix/store/") && file.exists() {
             hash_file(hasher, file).with_context(|| {
                 format!("failed to hash input {name:?} from {}", file.display())
             })?;
         } else {
+            // Non-file string values and immutable Nix store paths are hashed
+            // by value (which also supports store directories such as RPM sets
+            // and avoids reading multi-hundred-MB archives on every run).
             let value = file.as_os_str().as_encoded_bytes();
             hasher.update(&(value.len() as u64).to_le_bytes());
             hasher.update(value);
