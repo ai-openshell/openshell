@@ -325,13 +325,22 @@ impl FakeComputeDriver {
             .create(pipe_path)?;
         let pipe_path = pipe_path.to_string();
         let driver = self.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(ComputeDriverServer::new(driver.clone()))
-                .serve_with_incoming(windows_pipe_server::incoming(pipe_path, first))
+                .serve_with_incoming_shutdown(
+                    windows_pipe_server::incoming(pipe_path, first),
+                    async {
+                        let _ = stopped.await;
+                    },
+                )
                 .await
         });
-        Ok(FakeComputeDriverPipeHandle { task })
+        Ok(FakeComputeDriverPipeHandle {
+            task,
+            stop: Some(stop),
+        })
     }
 
     pub fn pause_image_updates(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
@@ -405,12 +414,23 @@ impl Stream for UnixIncoming {
 #[derive(Debug)]
 pub struct FakeComputeDriverPipeHandle {
     task: JoinHandle<Result<(), tonic::transport::Error>>,
+    /// Asks the server to stop, as a driver process exiting would: open
+    /// connections are told to go away, and the pipe name is released.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[cfg(windows)]
 impl Drop for FakeComputeDriverPipeHandle {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // A server that does not wind down in time must not outlive the test.
+        let task = self.task.abort_handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            task.abort();
+        });
     }
 }
 
