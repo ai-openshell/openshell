@@ -11,7 +11,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use super::correlation::HttpOutcome;
-use crate::metrics::{Outcome, Timer};
+use crate::metrics::Timer;
 #[cfg(test)]
 use crate::metrics::{Scope, Stage};
 
@@ -22,7 +22,7 @@ pub(super) struct RequestTrace {
     span: Span,
     outcome: &'static str,
     failure_reason: Option<&'static str>,
-    pub(super) inspection: Timer,
+    pub(super) inspection: Option<Timer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,7 +107,7 @@ impl RequestTrace {
             span,
             outcome: "incomplete",
             failure_reason: None,
-            inspection,
+            inspection: Some(inspection),
         }
     }
 
@@ -148,13 +148,6 @@ impl RequestTrace {
     }
 
     pub(super) fn record_outcome(&mut self, outcome: HttpOutcome) {
-        match outcome {
-            HttpOutcome::Denied => self.inspection.finish(Outcome::Deny),
-            HttpOutcome::PlatformError | HttpOutcome::UpstreamError => {
-                self.inspection.finish(Outcome::Error);
-            }
-            HttpOutcome::Allowed | HttpOutcome::Upgraded => {}
-        }
         let outcome = match outcome {
             _ if self.outcome == "failed" => "failed",
             HttpOutcome::Allowed if self.outcome == "denied" => "denied",

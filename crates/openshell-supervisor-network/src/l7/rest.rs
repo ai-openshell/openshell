@@ -1740,7 +1740,7 @@ impl<U: AsyncWrite + Unpin> AsyncWrite for ObservedUpstream<'_, U> {
         if !buf.is_empty()
             && let Some(correlation) = this.pending_inspection.take()
         {
-            correlation.inspection(|timer| timer.finish(crate::metrics::Outcome::Success));
+            correlation.finish_inspection(crate::metrics::Outcome::Success);
         }
         let result = if this.track_request_span {
             let span = this.request_span.get_or_insert_with(|| {

@@ -76,20 +76,22 @@ impl Route {
 #[derive(Clone, Copy)]
 pub(crate) enum Outcome {
     Success,
-    Deny,
+    Denied,
     Error,
     Timeout,
     Cancelled,
+    Incomplete,
 }
 
 impl Outcome {
     const fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
-            Self::Deny => "denied",
+            Self::Denied => "denied",
             Self::Error => "error",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            Self::Incomplete => "incomplete",
         }
     }
 
@@ -181,7 +183,11 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        self.finish(Outcome::Cancelled);
+        let outcome = match self.stage {
+            Stage::UpstreamConnect(_) => Outcome::Cancelled,
+            Stage::Inspection(..) | Stage::PolicyEvaluation(_) => Outcome::Incomplete,
+        };
+        self.finish(outcome);
     }
 }
 
@@ -194,7 +200,7 @@ pub(crate) fn evaluate<T, E>(
     let result = operation();
     timer.finish(match result.as_ref().map(allowed) {
         Ok(true) => Outcome::Success,
-        Ok(false) => Outcome::Deny,
+        Ok(false) => Outcome::Denied,
         Err(_) => Outcome::Error,
     });
     result

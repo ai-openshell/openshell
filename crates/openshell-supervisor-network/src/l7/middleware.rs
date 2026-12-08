@@ -2007,7 +2007,7 @@ pub async fn send_request_timeout_response<C: AsyncRead + AsyncWrite + Unpin>(
     correlation: Option<&super::correlation::RequestCorrelation>,
 ) -> Result<()> {
     if let Some(correlation) = correlation {
-        correlation.record_rejection(
+        correlation.reject_inspection(
             408,
             super::correlation::HttpOutcome::PlatformError,
             Some("request_timeout"),

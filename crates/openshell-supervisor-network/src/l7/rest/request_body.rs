@@ -734,7 +734,7 @@ where
             drop(upload);
             if let Some(correlation) = correlation {
                 // A live upload can still be rejected after writing headers.
-                correlation.inspection(|timer| timer.finish(live_inspection_outcome(&uploaded)));
+                correlation.finish_inspection(live_inspection_outcome(&uploaded));
             }
             if let Err(error) = uploaded {
                 if error.downcast_ref::<UpstreamWriteFailed>().is_some() {
@@ -775,7 +775,11 @@ where
             // Dropping the upload cancels every request middleware stage.
             drop(upload);
             if let Some(correlation) = correlation {
-                correlation.inspection(|timer| timer.finish(Outcome::Cancelled));
+                correlation.finish_inspection(if responded.is_ok() {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Error
+                });
             }
             body.cancelled("upstream_response", correlation);
             let _ = upstream_writer.shutdown().await;
@@ -794,13 +798,13 @@ fn live_inspection_outcome(uploaded: &Result<()>) -> Outcome {
         return Outcome::Success;
     };
     if error.downcast_ref::<UpstreamWriteFailed>().is_some() {
-        return Outcome::Cancelled;
+        return Outcome::Error;
     }
     match error.downcast_ref::<LiveRequestFailure>() {
         Some(LiveRequestFailure::ClientTimeout { .. }) => Outcome::Timeout,
         Some(LiveRequestFailure::Middleware {
             denial: Some(_), ..
-        }) => Outcome::Deny,
+        }) => Outcome::Denied,
         Some(LiveRequestFailure::Middleware {
             kind: Some(kind), ..
         }) if kind.deadline_scope().is_some() => Outcome::Timeout,
@@ -815,7 +819,7 @@ fn live_inspection_outcome(uploaded: &Result<()>) -> Outcome {
         _ if error.downcast_ref::<BodyCredentialError>().is_some()
             || error.downcast_ref::<UnresolvedPlaceholderError>().is_some() =>
         {
-            Outcome::Deny
+            Outcome::Denied
         }
         _ => Outcome::Error,
     }
@@ -1104,6 +1108,16 @@ mod tests {
             assert!(failed.load(Ordering::Acquire));
             assert_eq!(delivery.state(), RequestDeliveryState::Started);
         }
+    }
+
+    #[test]
+    fn upstream_write_failure_is_an_inspection_error() {
+        let write = Err(miette::Report::new(UpstreamWriteFailed {
+            kind: HttpRequestFailureKind::Io,
+            detail: "write failed".into(),
+            delivery: RequestDelivery::default().state(),
+        }));
+        assert!(matches!(live_inspection_outcome(&write), Outcome::Error));
     }
 
     #[tokio::test]

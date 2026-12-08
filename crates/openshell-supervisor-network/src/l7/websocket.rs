@@ -20,6 +20,7 @@ use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, Endpoint, FirewallRule, NetworkActivityBuilder,
     SeverityId, StatusId,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(test)]
@@ -1174,8 +1175,7 @@ where
         "websocket"
     };
     let mut timer = Timer::new(Stage::Inspection(Scope::Message, kind));
-    let result = relay_text_payload_inner(
-        writer,
+    let prepared = prepare_text_frame(
         frame,
         payload,
         admission,
@@ -1185,25 +1185,38 @@ where
         port,
         options,
         before_credential_write,
-        &mut timer,
     )
-    .await;
-    if let Err(error) = &result {
-        timer.finish(match error.cause {
+    .await
+    .and_then(|prepared| {
+        ensure_generation_current(host, port, options)?;
+        Ok(prepared)
+    });
+    timer.finish(match &prepared {
+        Ok(_) => Outcome::Success,
+        Err(error) => match error.cause {
             WebSocketTerminationCause::PolicyDenial
-            | WebSocketTerminationCause::MiddlewareDenial => Outcome::Deny,
+            | WebSocketTerminationCause::MiddlewareDenial => Outcome::Denied,
             WebSocketTerminationCause::PolicyReload
             | WebSocketTerminationCause::DownstreamDisconnect => Outcome::Cancelled,
             _ => Outcome::Error,
-        });
-    }
-    result
+        },
+    });
+    let (header, payload) = prepared?;
+    write_text_frame_guarded(
+        writer,
+        &header,
+        &payload,
+        host,
+        port,
+        options.policy_name,
+        options.generation_guard,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_text_payload_inner<W, F>(
-    writer: &mut W,
-    frame: &FrameHeader,
+async fn prepare_text_frame<'a, F>(
+    frame: &'a FrameHeader,
     payload: Vec<u8>,
     admission: Option<openshell_supervisor_middleware::MiddlewareWorkAdmission>,
     force_reframe: bool,
@@ -1212,10 +1225,8 @@ async fn relay_text_payload_inner<W, F>(
     port: u16,
     options: &mut RelayOptions<'_>,
     before_credential_write: F,
-    timer: &mut Timer,
-) -> WebSocketRelayResult<()>
+) -> WebSocketRelayResult<(Cow<'a, [u8]>, Vec<u8>)>
 where
-    W: AsyncWrite + Unpin,
     F: Future<Output = ()>,
 {
     ensure_generation_current(host, port, options)?;
@@ -1348,17 +1359,7 @@ where
             ))
         })?;
         apply_mask(&mut payload, mask_key);
-        return write_text_frame_guarded(
-            writer,
-            &frame.raw_header,
-            &payload,
-            host,
-            port,
-            options.policy_name,
-            options.generation_guard,
-            timer,
-        )
-        .await;
+        return Ok((Cow::Borrowed(&frame.raw_header), payload));
     }
 
     if replacements > 0 {
@@ -1380,29 +1381,11 @@ where
                 error,
             ))
         })?;
-        return write_masked_text_frame_guarded(
-            writer,
-            0x40,
-            &compressed_payload,
-            host,
-            port,
-            options.policy_name,
-            options.generation_guard,
-            timer,
-        )
-        .await;
+        let (header, payload) = masked_frame_parts(OPCODE_TEXT, 0x40, &compressed_payload);
+        return Ok((Cow::Owned(header), payload));
     }
-    write_masked_text_frame_guarded(
-        writer,
-        0,
-        text.as_bytes(),
-        host,
-        port,
-        options.policy_name,
-        options.generation_guard,
-        timer,
-    )
-    .await
+    let (header, payload) = masked_frame_parts(OPCODE_TEXT, 0, text.as_bytes());
+    Ok((Cow::Owned(header), payload))
 }
 
 fn emit_uninspected_credential_denial(host: &str, port: u16, policy_name: &str, surface: &str) {
@@ -1807,32 +1790,6 @@ async fn write_masked_frame_with_rsv<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_masked_text_frame_guarded<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    rsv: u8,
-    payload: &[u8],
-    host: &str,
-    port: u16,
-    policy_name: &str,
-    generation_guard: Option<&PolicyGenerationGuard>,
-    timer: &mut Timer,
-) -> WebSocketRelayResult<()> {
-    let (header, masked) = masked_frame_parts(OPCODE_TEXT, rsv, payload);
-    write_text_frame_guarded(
-        writer,
-        &header,
-        &masked,
-        host,
-        port,
-        policy_name,
-        generation_guard,
-        timer,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn write_text_frame_guarded<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &[u8],
@@ -1841,10 +1798,7 @@ async fn write_text_frame_guarded<W: AsyncWrite + Unpin>(
     port: u16,
     policy_name: &str,
     generation_guard: Option<&PolicyGenerationGuard>,
-    timer: &mut Timer,
 ) -> WebSocketRelayResult<()> {
-    ensure_generation_guard_current(host, port, policy_name, generation_guard)?;
-    timer.finish(Outcome::Success);
     tokio::time::timeout(TEXT_MESSAGE_FORWARD_TOTAL_TIMEOUT, async {
         writer.write_all(header).await.map_err(|error| {
             terminate(
@@ -2878,7 +2832,6 @@ network_policies:
             443,
             "test-policy",
             Some(&generation_guard),
-            &mut Timer::new(Stage::Inspection(Scope::Message, "websocket")),
         )
         .await
         .expect_err("reload after header must close after completing the frame");

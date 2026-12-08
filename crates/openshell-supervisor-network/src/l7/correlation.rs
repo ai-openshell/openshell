@@ -15,7 +15,7 @@ use crate::l7::provider::L7Request;
 use crate::l7::relay::L7EvalContext;
 pub use crate::l7::request_trace::RequestStage;
 use crate::l7::request_trace::RequestTrace;
-use crate::metrics::{Scope, Stage, Timer};
+use crate::metrics::{Outcome, Scope, Stage, Timer};
 
 tokio::task_local! {
     static CURRENT_REQUEST: Arc<Mutex<Option<Arc<RequestScope>>>>;
@@ -78,9 +78,10 @@ fn in_request_scope<T>(scope: &Arc<RequestScope>, operation: impl FnOnce() -> T)
     }
 }
 
-pub fn record_current_failure(outcome: HttpOutcome, reason: &'static str) {
+pub(crate) fn record_policy_reload() {
     if let Some(scope) = current_request().filter(|scope| scope.inspected) {
-        scope.record_failure(outcome, reason);
+        scope.finish_inspection(Outcome::Cancelled);
+        scope.record_failure(HttpOutcome::PlatformError, "policy_reloaded");
     }
 }
 
@@ -145,13 +146,20 @@ impl RequestScope {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
         {
-            match reason {
-                "policy_reloaded" => trace.inspection.finish(crate::metrics::Outcome::Cancelled),
-                "request_timeout" => trace.inspection.finish(crate::metrics::Outcome::Timeout),
-                _ => {}
-            }
             trace.record_outcome(outcome);
             trace.record_failure_reason(reason);
+        }
+    }
+
+    fn finish_inspection(&self, outcome: Outcome) {
+        let timer = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|trace| trace.inspection.take());
+        if let Some(mut timer) = timer {
+            timer.finish(outcome);
         }
     }
 }
@@ -333,6 +341,11 @@ impl RequestCorrelation {
         if !self.scope.inspected || error.downcast_ref::<CapturedRequestError>().is_some() {
             return error;
         }
+        self.finish_inspection(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map_or(Outcome::Error, Outcome::from_io),
+        );
         if let Some(trace) = self
             .scope
             .trace
@@ -360,15 +373,20 @@ impl RequestCorrelation {
     }
 
     pub(crate) fn inspection(&self, update: impl FnOnce(&mut Timer)) {
-        if let Some(trace) = self
+        if let Some(timer) = self
             .scope
             .trace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
+            .and_then(|trace| trace.inspection.as_mut())
         {
-            update(&mut trace.inspection);
+            update(timer);
         }
+    }
+
+    pub(crate) fn finish_inspection(&self, outcome: Outcome) {
+        self.scope.finish_inspection(outcome);
     }
 
     /// Record a stage's actual result without exporting its potentially
@@ -487,19 +505,27 @@ impl RequestCorrelation {
         outcome: HttpOutcome,
         reason: Option<&'static str>,
     ) {
-        if outcome == HttpOutcome::PlatformError {
-            let result = if matches!(status, 408 | 504) {
-                crate::metrics::Outcome::Timeout
-            } else {
-                crate::metrics::Outcome::Error
-            };
-            self.inspection(|timer| timer.finish(result));
-        }
         self.record_outcome(outcome);
         self.record_response_status(status);
         if let Some(reason) = reason {
             self.record_failure(outcome, reason);
         }
+    }
+
+    /// Finish an inspection that refused a request before forwarding it.
+    pub(crate) fn reject_inspection(
+        &self,
+        status: u16,
+        outcome: HttpOutcome,
+        reason: Option<&'static str>,
+    ) {
+        let result = match outcome {
+            HttpOutcome::Denied => Outcome::Denied,
+            HttpOutcome::PlatformError if matches!(status, 408 | 504) => Outcome::Timeout,
+            _ => Outcome::Error,
+        };
+        self.finish_inspection(result);
+        self.record_rejection(status, outcome, reason);
     }
 
     pub(crate) fn record_failure(&self, outcome: HttpOutcome, reason: &'static str) {

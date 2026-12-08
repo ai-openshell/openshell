@@ -2733,7 +2733,7 @@ where
         decision.policy_generation,
     );
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         correlation.emit(event);
     } else {
         crate::telemetry::emit_decision([event], Some(connect_span));
@@ -6351,7 +6351,7 @@ async fn handle_forward_proxy_inner(
                 ),
             );
             emit_activity_simple(activity_tx, true, "policy_stale");
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             respond(
                 client,
                 &build_json_error_response_with_request_id(
@@ -6384,7 +6384,7 @@ async fn handle_forward_proxy_inner(
                 );
                 emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
                 emit_activity_simple(activity_tx, true, "policy_stale");
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
                 respond(
                     client,
                     &build_json_error_response_with_request_id(
@@ -6403,7 +6403,7 @@ async fn handle_forward_proxy_inner(
         };
 
         let Ok(redacted_path) = secrets::redact_target_for_policy(&path) else {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 400,
                 HttpOutcome::PlatformError,
                 Some("invalid_credential_placeholder"),
@@ -6422,7 +6422,7 @@ async fn handle_forward_proxy_inner(
             return Ok(());
         };
         let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_activity_simple(activity_tx, true, "l7_policy");
             respond(
                 client,
@@ -6457,7 +6457,7 @@ async fn handle_forward_proxy_inner(
         if !l7_config.config.allow_encoded_slash
             && crate::l7::path::canonical_path_has_encoded_slash(&path)
         {
-            correlation.record_rejection(400, HttpOutcome::Denied, None);
+            correlation.reject_inspection(400, HttpOutcome::Denied, None);
             correlation.emit(build_forward_l7_parse_rejection_ocsf_event(
                 workload_addr,
                 method,
@@ -6488,7 +6488,7 @@ async fn handle_forward_proxy_inner(
             &forward_request_bytes,
             l7_config.config.protocol,
         ) {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             if let Some(observer) = endpoint_observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
@@ -6572,7 +6572,7 @@ async fn handle_forward_proxy_inner(
             {
                 Ok(info) => info,
                 Err(e) => {
-                    correlation.record_rejection(400, HttpOutcome::Denied, None);
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
                     let event = build_forward_rejection_event(
                         &host_lc,
                         port,
@@ -6625,7 +6625,7 @@ async fn handle_forward_proxy_inner(
             {
                 Ok(info) => info,
                 Err(e) => {
-                    correlation.record_rejection(400, HttpOutcome::Denied, None);
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
                     let event = build_forward_rejection_event(
                         &host_lc,
                         port,
@@ -6790,6 +6790,7 @@ async fn handle_forward_proxy_inner(
             || (!allowed && l7_config.config.enforcement == crate::l7::EnforcementMode::Enforce);
 
         if effectively_denied {
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             correlation.record_response_status(403);
             emit_activity_simple(activity_tx, true, "l7_policy");
@@ -6921,7 +6922,7 @@ async fn handle_forward_proxy_inner(
         );
         emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         emit_activity_simple(activity_tx, true, "policy_stale");
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         respond(
             client,
             &build_json_error_response_with_request_id(
@@ -6947,7 +6948,7 @@ async fn handle_forward_proxy_inner(
                 "policy changed before forward middleware evaluation [expected_generation:{middleware_expected_generation} current_generation:{generation}]",
             ),
         );
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         respond(
             client,
             &build_json_error_response_with_request_id(
@@ -7007,7 +7008,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::RequestTimeout => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     408,
                     HttpOutcome::PlatformError,
                     Some("request_timeout"),
@@ -7025,7 +7026,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::Denied { denial, failure } => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     403,
                     if denial.is_some() {
                         HttpOutcome::Denied
@@ -7052,7 +7053,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::AdmissionExhausted => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     503,
                     HttpOutcome::PlatformError,
                     Some("middleware_admission_exhausted"),
@@ -7097,7 +7098,7 @@ async fn handle_forward_proxy_inner(
             Ok(preflight) => preflight,
             Err(error) => {
                 warn!(error = %error, "Plaintext WebSocket middleware preflight failed");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     502,
                     HttpOutcome::PlatformError,
                     Some("websocket_preflight_failed"),
@@ -7118,7 +7119,7 @@ async fn handle_forward_proxy_inner(
         };
         crate::l7::middleware::emit_websocket_preflight_events(&l7_ctx, &preflight);
         if preflight.terminal_reason.is_some() {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 403,
                 if preflight.denial.is_some() {
                     HttpOutcome::Denied
@@ -7169,7 +7170,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             let refusal =
                 e.downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>();
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 502,
                 HttpOutcome::PlatformError,
                 Some("token_grant_failed"),
@@ -7249,6 +7250,7 @@ async fn handle_forward_proxy_inner(
         && let Err(error) = guard.ensure_current()
     {
         credential_stage.finish(&CredentialPreparation::Stale);
+        correlation.finish_inspection(Outcome::Cancelled);
         correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
         return Err(error);
     }
@@ -7292,7 +7294,7 @@ async fn handle_forward_proxy_inner(
                 .await?;
                 client.shutdown().await.into_diagnostic()?;
             } else if e.is_endpoint_mismatch() {
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
                 if let Some(observer) = endpoint_observer.as_ref() {
                     observer.observe_credential_failure(true);
                 }
@@ -7327,7 +7329,7 @@ async fn handle_forward_proxy_inner(
                 })
                 .await;
             } else {
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     500,
                     HttpOutcome::PlatformError,
                     Some("credential_injection_failed"),
@@ -7397,7 +7399,7 @@ async fn handle_forward_proxy_inner(
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         respond(
             client,
             &build_json_error_response_with_request_id(
@@ -7436,7 +7438,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             egress::mark_error(&dial_span);
             if inspected {
-                correlation.inspection(|timer| timer.finish(Outcome::from_io(&e)));
+                correlation.finish_inspection(Outcome::from_io(&e));
                 dial_span.record(
                     "openshell.request.failure_reason",
                     "upstream_connect_failed",
@@ -7498,7 +7500,7 @@ async fn handle_forward_proxy_inner(
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         respond(
             client,
             &build_json_error_response_with_request_id(

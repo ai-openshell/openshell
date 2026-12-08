@@ -86,6 +86,39 @@ fn unused_request_scope_does_not_create_an_audit_record() {
 }
 
 #[test]
+fn inspection_results_are_independent_of_trace_failures() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+    let timeout = RequestCorrelation::new(&request(), &context());
+    timeout.record_failure(HttpOutcome::PlatformError, "earlier_stage_failed");
+    timeout.reject_inspection(408, HttpOutcome::PlatformError, Some("request_timeout"));
+    timeout.record_failure(HttpOutcome::UpstreamError, "later_stage_failed");
+    drop(timeout);
+
+    drop(RequestCorrelation::new(&request(), &context()));
+    let rendered = recorder.handle().render();
+    let counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(counts.len(), 2, "{rendered}");
+    for result in ["timeout", "incomplete"] {
+        assert!(
+            counts
+                .iter()
+                .any(|line| line.contains(&format!("result=\"{result}\"")) && line.ends_with(" 1")),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn request_join_does_not_depend_on_export_and_never_creates_denial_spans() {
     use opentelemetry_sdk::trace::Sampler;
     for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
