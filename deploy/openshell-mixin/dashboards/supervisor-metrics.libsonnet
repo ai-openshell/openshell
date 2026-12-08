@@ -93,7 +93,7 @@ local series(id, title, description, x, y, unit, targets, w=12) =
              ]),
       series(33,
              'Discovery report duration p95',
-             '95th percentile time from starting an attempt to its observed outcome, aggregated from histogram buckets.',
+             'Accepted reports measure from the first send to acknowledgement, including retries. Failed and cancelled attempts measure from the current send to its outcome.',
              0,
              y + 15,
              's',

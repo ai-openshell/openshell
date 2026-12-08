@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use openshell_ocsf::OcsfEvent;
+use openshell_supervisor_middleware::HttpRequestFailureKind;
 use tracing::Instrument as _;
 
 use crate::l7::provider::L7Request;
@@ -526,6 +527,30 @@ impl RequestCorrelation {
         };
         self.finish_inspection(result);
         self.record_rejection(status, outcome, reason);
+    }
+
+    pub(crate) fn reject_request_middleware(
+        &self,
+        denied: bool,
+        failure_kind: Option<HttpRequestFailureKind>,
+    ) {
+        if denied {
+            self.reject_inspection(403, HttpOutcome::Denied, None);
+            return;
+        }
+        let result = match failure_kind {
+            Some(kind) if kind.deadline_scope().is_some() => Outcome::Timeout,
+            Some(
+                HttpRequestFailureKind::Cancelled | HttpRequestFailureKind::StalePolicyGeneration,
+            ) => Outcome::Cancelled,
+            _ => Outcome::Error,
+        };
+        self.finish_inspection(result);
+        self.record_rejection(
+            403,
+            HttpOutcome::PlatformError,
+            Some("request_middleware_failed"),
+        );
     }
 
     pub(crate) fn record_failure(&self, outcome: HttpOutcome, reason: &'static str) {

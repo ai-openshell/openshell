@@ -6994,17 +6994,13 @@ async fn handle_forward_proxy_inner(
                 crate::l7::middleware::close_after_early_response(client).await?;
                 return Ok(());
             }
-            crate::l7::middleware::MiddlewareApplyResult::Denied { denial, failure } => {
+            crate::l7::middleware::MiddlewareApplyResult::Denied {
+                denial,
+                failure,
+                failure_kind,
+            } => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.reject_inspection(
-                    403,
-                    if denial.is_some() {
-                        HttpOutcome::Denied
-                    } else {
-                        HttpOutcome::PlatformError
-                    },
-                    denial.is_none().then_some("request_middleware_failed"),
-                );
+                correlation.reject_request_middleware(denial.is_some(), failure_kind);
                 let response = denial.as_ref().map_or_else(
                     || {
                         build_middleware_failure_response(

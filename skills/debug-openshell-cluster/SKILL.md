@@ -971,8 +971,9 @@ the advertised Pod port. The listener uses the IP address from
 `--runtime-listen`. The chart reserves `OPENSHELL_METRICS_PORT` and
 `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`. For direct OTLP export, set
 `OPENSHELL_OTLP_METRICS_ENDPOINT` with `supervisor.extraEnv`. The OTLP
-`service.instance.id` defaults to the Pod UID. Provide collector TLS files in
-the supervisor container and reference them through
+`service.instance.id` defaults to the Pod UID. Use a Helm post-renderer or
+Deployment overlay to mount a collector TLS Secret read-only in the supervisor
+container. Reference the mounted files through
 `OPENSHELL_OTLP_METRICS_CA_FILE`, `OPENSHELL_OTLP_METRICS_CERT_FILE`, and
 `OPENSHELL_OTLP_METRICS_KEY_FILE`. Invalid TLS configuration prevents startup.
 Port-forward a shared supervisor Pod to inspect its

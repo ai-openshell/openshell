@@ -510,8 +510,10 @@ impl InstallationReports {
 
     fn next_report(&mut self) -> Option<openshell_core::proto::SupervisorServiceAdvertisement> {
         let report = self.pending.as_ref()?.report.clone();
-        self.finish_attempt(ReportOutcome::AckTimeout);
-        self.attempt = Some(ReportAttempt::new(report.routes.is_empty()));
+        self.attempt = Some(ReportAttempt::start(
+            report.routes.is_empty(),
+            self.attempt.take(),
+        ));
         self.retry_at = tokio::time::Instant::now() + self.retry_delay;
         self.retry_delay = (self.retry_delay * 2).min(INSTALLATION_RETRY_MAX);
         Some(report)
@@ -2241,7 +2243,7 @@ mod installation_report_tests {
         assert!(reports.next_report().is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn acknowledgement_stops_retries_and_cannot_acknowledge_a_newer_snapshot() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
@@ -2274,7 +2276,9 @@ mod installation_report_tests {
         reports.refresh().unwrap();
         assert_eq!(reports.sequence, 1);
         reports.send_pending(&tx).await.unwrap();
+        tokio::time::sleep_until(reports.retry_at).await;
         reports.send_pending(&tx).await.unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
         reports.acknowledge(1);
         assert!(reports.pending.is_none());
         reports.refresh().unwrap();
@@ -2287,6 +2291,7 @@ mod installation_report_tests {
         reports.send_pending(&tx).await.unwrap();
         reports.acknowledge(1);
         assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 2);
+        tokio::time::advance(Duration::from_millis(250)).await;
         reports.acknowledge(2);
         assert!(reports.pending.is_none());
         assert_eq!(*acknowledgements.lock().unwrap(), [1, 2]);
@@ -2307,6 +2312,18 @@ mod installation_report_tests {
                 .iter()
                 .any(|line| line.contains("outcome=\"accepted\"") && line.ends_with(" 2"))
         );
+        for (outcome, elapsed) in [("accepted", "2.5"), ("failed", "2")] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with(&format!(
+                        "{}_sum{{",
+                        crate::installation_metrics::REPORT_DURATION
+                    )) && line.contains(&format!("outcome=\"{outcome}\""))
+                        && line.ends_with(&format!(" {elapsed}"))
+                }),
+                "{rendered}"
+            );
+        }
         let mut reconnected = InstallationReports::new(source);
         reconnected.refresh().unwrap();
         assert!(

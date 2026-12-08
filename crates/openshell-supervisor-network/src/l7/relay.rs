@@ -2030,19 +2030,15 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
                     if let Some(observer) = observer.as_ref() {
                         observer.observe(EndpointResult::PolicyDenied);
                     }
-                    correlation.reject_inspection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -2942,16 +2938,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.reject_inspection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -3271,6 +3263,20 @@ where
     .await
 }
 
+/// A policy reload can drop the body parser before it has a request trace.
+struct CancelStaleInspection<'a> {
+    timer: &'a mut Timer,
+    generation_guard: &'a PolicyGenerationGuard,
+}
+
+impl Drop for CancelStaleInspection<'_> {
+    fn drop(&mut self) {
+        if self.generation_guard.is_stale() {
+            self.timer.finish(Outcome::Cancelled);
+        }
+    }
+}
+
 async fn relay_jsonrpc_inner<C, U>(
     config: &L7EndpointConfig,
     engine: &TunnelPolicyEngine,
@@ -3322,21 +3328,26 @@ where
                     Scope::Request,
                     metrics::inspection_type(config.protocol),
                 ));
+                let pending = CancelStaleInspection {
+                    timer: &mut inspection,
+                    generation_guard: engine.generation_guard(),
+                };
                 let info = crate::l7::jsonrpc::inspect_jsonrpc_request(
                     client,
                     &mut request,
                     config.json_rpc_max_body_bytes,
                     crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
-                    |update| update(&mut inspection),
+                    |update| update(pending.timer),
                 )
                 .await
                 .inspect_err(|error| {
-                    inspection.finish(if is_benign_connection_error(error) {
+                    pending.timer.finish(if is_benign_connection_error(error) {
                         Outcome::Cancelled
                     } else {
                         Outcome::Denied
                     });
                 })?;
+                drop(pending);
                 Ok(Some((
                     crate::l7::jsonrpc::JsonRpcHttpRequest { request, info },
                     inspection,
@@ -3564,19 +3575,15 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
                     if let Some(observer) = observer.as_ref() {
                         observer.observe(EndpointResult::PolicyDenied);
                     }
-                    correlation.reject_inspection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -3957,16 +3964,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.reject_inspection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -4851,16 +4854,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.reject_inspection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: "HTTP".into(),
                         target: redacted_target.clone(),

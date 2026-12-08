@@ -26,7 +26,7 @@ pub fn describe_and_initialize() {
     describe_histogram!(
         REPORT_DURATION,
         Unit::Seconds,
-        "Time from starting a report send to its observed outcome."
+        "Time from the first send to acknowledgement for accepted reports, or from the current send to a failed or cancelled attempt."
     );
     describe_gauge!(
         LAST_ACCEPTED,
@@ -75,23 +75,37 @@ impl ReportOutcome {
 pub(crate) struct ReportAttempt {
     operation: &'static str,
     started: Instant,
+    first_started: Instant,
 }
 
 impl ReportAttempt {
-    pub(crate) fn new(withdrawal: bool) -> Self {
+    pub(crate) fn start(withdrawal: bool, previous: Option<Self>) -> Self {
+        let first_started = previous.map(|attempt| {
+            let first_started = attempt.first_started;
+            attempt.finish(ReportOutcome::AckTimeout);
+            first_started
+        });
+        let started = Instant::now();
         Self {
             operation: if withdrawal { WITHDRAW } else { INSTALL },
-            started: Instant::now(),
+            started,
+            first_started: first_started.unwrap_or(started),
         }
     }
 
     pub(crate) fn finish(self, result: ReportOutcome) {
         let (outcome, reason) = result.labels();
+        let accepted = matches!(result, ReportOutcome::Accepted);
+        let started = if accepted {
+            self.first_started
+        } else {
+            self.started
+        };
         counter!(REPORTS, "operation" => self.operation, "outcome" => outcome, "reason" => reason)
             .increment(1);
         histogram!(REPORT_DURATION, "operation" => self.operation, "outcome" => outcome)
-            .record(self.started.elapsed().as_secs_f64());
-        if matches!(result, ReportOutcome::Accepted) {
+            .record(started.elapsed().as_secs_f64());
+        if accepted {
             static ACCEPTED: Mutex<()> = Mutex::new(());
             let _guard = ACCEPTED
                 .lock()

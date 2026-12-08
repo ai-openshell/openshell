@@ -440,6 +440,7 @@ fn request(host: &str, path: &str, extra_headers: &str, body: &str) -> Vec<u8> {
 #[derive(Default)]
 struct BlockingRequestMiddleware {
     http_hooks: bool,
+    stall: bool,
 }
 
 #[tonic::async_trait]
@@ -460,7 +461,10 @@ impl openshell_supervisor_middleware::InProcessMiddleware for BlockingRequestMid
                 operation: SupervisorMiddlewareOperation::HttpRequest as i32,
                 phase: SupervisorMiddlewarePhase::PreCredentials as i32,
                 max_payload_bytes: 4096,
-                request_timeout: None,
+                request_timeout: self.stall.then_some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 10_000_000,
+                }),
             }],
             extension: Some(if self.http_hooks {
                 openshell_core::extension_protocol::http_hooks_middleware_metadata(name, "test")
@@ -484,11 +488,21 @@ impl openshell_supervisor_middleware::InProcessMiddleware for BlockingRequestMid
         &self,
         _: openshell_supervisor_middleware::HttpRequestView<'_>,
     ) -> miette::Result<openshell_core::proto::HttpRequestResult> {
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
         Ok(openshell_core::proto::HttpRequestResult {
             decision: openshell_core::proto::Decision::Deny as i32,
             reason_code: "test_block".into(),
             ..Default::default()
         })
+    }
+
+    async fn open_http_request_hook(
+        &self,
+        _: tokio::sync::mpsc::Receiver<openshell_core::proto::HttpRequestHookEvent>,
+    ) -> Result<openshell_core::middleware::HttpRequestHookResultStream, tonic::Status> {
+        std::future::pending().await
     }
 }
 
@@ -735,6 +749,59 @@ async fn request_middleware_block_never_creates_a_denial_only_span() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn buffered_middleware_deadlines_record_inspection_timeouts() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.01, 1.0])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+    for (http_hooks, implementation) in [
+        (false, "test/block-request"),
+        (true, "test/block-request-hooks"),
+    ] {
+        let fixture = rest_fixture_with_middlewares(
+            "POST",
+            &format!(
+                r"network_middlewares:
+  request:
+    middleware: {implementation}
+    on_error: fail_closed
+    endpoints:
+      include: [rest.example.test]
+"
+            ),
+        )
+        .with_middleware_runner(openshell_supervisor_middleware::ChainRunner::new(Arc::new(
+            BlockingRequestMiddleware {
+                http_hooks,
+                stall: true,
+            },
+        )));
+        let exchange = Box::pin(run_exchange(
+            fixture,
+            request("rest.example.test", "/item", "", "{}"),
+            None,
+        ))
+        .await;
+        assert!(exchange.response.starts_with(b"HTTP/1.1 403 "));
+        assert!(exchange.forwarded.is_empty());
+    }
+    let rendered = recorder.handle().render();
+    let counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(counts.len(), 1, "{rendered}");
+    assert!(
+        counts[0].contains("result=\"timeout\"") && counts[0].ends_with(" 2"),
+        "{rendered}"
+    );
+}
+
 #[tokio::test]
 async fn mixed_request_middleware_hooks_fail_the_stage_and_request() {
     let fixture = rest_fixture_with_middlewares(
@@ -757,7 +824,10 @@ async fn mixed_request_middleware_hooks_fail_the_stage_and_request() {
     let registry = openshell_supervisor_middleware::MiddlewareRegistry::connect_services(
         vec![
             Arc::new(BlockingRequestMiddleware::default()),
-            Arc::new(BlockingRequestMiddleware { http_hooks: true }),
+            Arc::new(BlockingRequestMiddleware {
+                http_hooks: true,
+                ..Default::default()
+            }),
         ],
         vec![],
     )
@@ -1038,6 +1108,55 @@ async fn reload_inspected_relay(at: ReloadAt) -> Option<String> {
         .expect("reload closes the generation-pinned relay");
     relay.await.expect("stale relay closes without a new error");
     receipt
+}
+
+#[tokio::test]
+async fn reload_while_reading_a_jsonrpc_body_cancels_inspection() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+
+    // MCP uses the single-route JSON-RPC relay.
+    let Fixture {
+        config,
+        tunnel_engine,
+        middleware_engine,
+        ctx,
+    } = mcp_fixture();
+    let (mut app, mut relay_client) = tokio::io::duplex(8192);
+    let (mut relay_upstream, _upstream) = tokio::io::duplex(8192);
+    let policy_engine = crate::policy_engine::PolicyEngine::from(Arc::clone(&middleware_engine));
+    let mut relay = Box::pin(crate::proxy::relay_inspected_http_stream_for_test(
+        &mut relay_client,
+        &mut relay_upstream,
+        vec![config],
+        tunnel_engine,
+        &policy_engine,
+        &ctx,
+    ));
+    let request = request("mcp.example.test", "/mcp", "", "{}");
+    app.write_all(&request[..request.len() - 1]).await.unwrap();
+    assert!(futures::poll!(relay.as_mut()).is_pending());
+    middleware_engine
+        .reload(POLICY, "network_policies: {}\n")
+        .expect("reload closes the generation-pinned relay");
+    relay.await.expect("stale relay closes normally");
+
+    let rendered = recorder.handle().render();
+    let counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(counts.len(), 1, "{rendered}");
+    assert!(
+        counts[0].contains("result=\"cancelled\"") && counts[0].ends_with(" 1"),
+        "{rendered}"
+    );
 }
 
 fn assert_request_outcome<T>(
