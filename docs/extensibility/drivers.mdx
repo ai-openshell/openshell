@@ -42,6 +42,13 @@ Refer to [Protocol Negotiation](/extensibility/overview#protocol-negotiation) fo
 contract. Your driver must also acknowledge the gateway's
 [resource admission policy](/how-it-works/gateways/configuration#external-resource-admission).
 
+The gateway identifies a sandbox in `GetSandbox`, `StopSandbox`, `StartSandbox`,
+and `DeleteSandbox` by its stable `sandbox_id` only. Reject an empty
+`sandbox_id`, and do not look sandboxes up by name. The `name` field on these
+requests is deprecated: the gateway still sends the stored name for drivers
+that predate ID-only requests, but a driver must ignore it. `ListSandboxes` returns every sandbox
+the driver manages, each with a non-empty `id` that is unique across workspaces.
+
 Run your driver as a separate service listening on a Unix domain socket. The
 gateway does not start or supervise it. Restrict socket access to the gateway
 user and make the socket accessible from the gateway's host or container.
