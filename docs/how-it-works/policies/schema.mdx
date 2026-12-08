@@ -224,8 +224,9 @@ OpenShell rejects an endpoint that breaks these rules:
 - `protocol: tcp` requires a hostname and a port. It accepts no request fields,
   such as `path`, `enforcement`, `access`, `rules`, credential rewriting or
   signing, or protocol options.
-- Endpoints whose hosts can match the same name on the same port, including
-  through wildcards, must use the same `tls` and `allowed_ips` values. An
+- Equally specific endpoints whose hosts can match the same name on the same
+  port, including through wildcards, must use the same `tls` and `allowed_ips`
+  values. An
   endpoint that names a host takes precedence over an endpoint without `host`:
   it uses its own `allowed_ips` (or hostname resolution if omitted) and must
   not drop TLS termination, inspection, or enforcement. A more specific path

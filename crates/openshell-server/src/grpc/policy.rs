@@ -7320,15 +7320,11 @@ fn policy_record_to_revision(
 }
 
 fn allowed_ip_is_internal(entry: &str) -> bool {
-    use openshell_core::net::{is_always_blocked_net, is_internal_net};
+    use openshell_core::net::{is_always_blocked_net, is_internal_net, parse_ip_net};
 
-    let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-        entry.parse::<IpAddr>().map(|ip| match ip {
-            IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-            IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-        })
-    });
-    let Ok(net) = parsed else {
+    // Must parse the same way the sandbox's `parse_allowed_ips` does (including
+    // whitespace trimming), or an entry the sandbox honors can skip this check.
+    let Ok(net) = parse_ip_net(entry) else {
         return false;
     };
 
@@ -7452,21 +7448,16 @@ fn validate_host_not_always_blocked(host: &str) -> Result<(), Status> {
 }
 
 fn validate_rule_not_always_blocked(rule: &NetworkPolicyRule) -> Result<(), Status> {
-    use openshell_core::net::is_always_blocked_net;
-    use std::net::IpAddr;
+    use openshell_core::net::{is_always_blocked_net, parse_ip_net};
 
     for ep in &rule.endpoints {
         validate_host_not_always_blocked(&ep.host)?;
 
-        // Check allowed_ips entries.
+        // Check allowed_ips entries. Must parse the same way the sandbox's
+        // `parse_allowed_ips` does (including whitespace trimming), or an
+        // entry the sandbox honors can skip this check.
         for entry in &ep.allowed_ips {
-            let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-                entry.parse::<IpAddr>().map(|ip| match ip {
-                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-                })
-            });
-            if let Ok(net) = parsed
+            if let Ok(net) = parse_ip_net(entry)
                 && is_always_blocked_net(net)
             {
                 return Err(Status::invalid_argument(format!(
@@ -23260,6 +23251,33 @@ mod tests {
         let result = validate_rule_not_always_blocked(&rule);
         assert!(result.is_err());
         assert!(result.unwrap_err().message().contains("always-blocked"));
+    }
+
+    #[test]
+    fn validate_rule_rejects_whitespace_padded_always_blocked_allowed_ips() {
+        use openshell_core::proto::{NetworkEndpoint, NetworkPolicyRule};
+
+        // The sandbox's `parse_allowed_ips` trims entries, so a padded entry
+        // is honored at runtime and must not slip past gateway validation.
+        let rule = NetworkPolicyRule {
+            name: "bad".to_string(),
+            endpoints: vec![NetworkEndpoint {
+                host: "example.com".to_string(),
+                port: 80,
+                allowed_ips: vec![" 169.254.169.254 ".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = validate_rule_not_always_blocked(&rule);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().message().contains("always-blocked"));
+    }
+
+    #[test]
+    fn allowed_ip_is_internal_trims_whitespace() {
+        assert!(allowed_ip_is_internal(" 10.0.0.0/8 "));
+        assert!(!allowed_ip_is_internal(" 8.8.8.8 "));
     }
 
     #[test]

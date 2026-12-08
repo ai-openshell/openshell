@@ -82,7 +82,7 @@ fn project_runtime_endpoint(
             .deny_rules
             .push(L7DenyRule::deserialize(KnownFields(Value::Object(fields)))?);
     }
-    if endpoint.protocol == "mcp" {
+    if endpoint.protocol.eq_ignore_ascii_case("mcp") {
         endpoint.mcp = Some(serde_json::from_value(Value::Object(renamed_fields(
             raw,
             &[
@@ -95,7 +95,7 @@ fn project_runtime_endpoint(
                 ("json_rpc_max_body_bytes", "max_body_bytes"),
             ],
         )))?);
-    } else if endpoint.protocol == "json-rpc" {
+    } else if endpoint.protocol.eq_ignore_ascii_case("json-rpc") {
         endpoint.json_rpc = Some(serde_json::from_value(Value::Object(renamed_fields(
             raw,
             &[("json_rpc_max_body_bytes", "max_body_bytes")],
