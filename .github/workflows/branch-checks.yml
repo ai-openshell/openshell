@@ -312,8 +312,6 @@ jobs:
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -329,7 +327,8 @@ jobs:
           cache-key: rust-checks-v2
           save-cache: "false"
 
-      - name: Lint
+      - &rust-lint
+        name: Lint
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
@@ -357,8 +356,6 @@ jobs:
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -374,7 +371,8 @@ jobs:
           cache-key: rust-checks-v2
           save-cache: "true"
 
-      - name: Verify crypto backend independence
+      - &verify-crypto-backend-independence
+        name: Verify crypto backend independence
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-crypto --no-default-features --edges normal,build,dev --target all --prefix none > /tmp/openshell-crypto-dependencies.txt
@@ -385,7 +383,8 @@ jobs:
           fi
           cargo test --locked -p openshell-crypto --no-default-features --test independent_backend
 
-      - name: Verify OpenSSL backend
+      - &verify-openssl-backend
+        name: Verify OpenSSL backend
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
           OPENSSL_NO_VENDOR: "1"
@@ -423,7 +422,8 @@ jobs:
             fi
           done
 
-      - name: Test
+      - &rust-test
+        name: Test
         shell: nix develop -c bash -euo pipefail {0}
         env:
           OPENSHELL_TELEMETRY_ENABLED: "false"
@@ -474,8 +474,6 @@ jobs:
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -491,7 +489,8 @@ jobs:
           cache-key: rust-checks-v2
           save-cache: "false"
 
-      - name: Verify build modes
+      - &verify-build-modes
+        name: Verify build modes
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo build --locked -p openshell-gateway --bin openshell-gateway
@@ -502,7 +501,8 @@ jobs:
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
           cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
-      - name: Verify system CA roots dependency boundary
+      - &verify-system-ca-roots
+        name: Verify system CA roots dependency boundary
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -512,7 +512,8 @@ jobs:
             exit 1
           fi
 
-      - name: Verify standalone prover dependency boundary
+      - &verify-standalone-prover
+        name: Verify standalone prover dependency boundary
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
@@ -521,6 +522,39 @@ jobs:
             cat /tmp/openshell-prover-dependencies.txt >&2
             exit 1
           fi
+
+  rust-macos:
+    name: Rust checks (aarch64-darwin)
+    runs-on: macos-15-xlarge
+    # The three former macOS jobs each had a 45-minute budget.
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: rust-checks-v2
+          save-cache: "true"
+
+      # Set this after cache restore so it does not change the warmed cache key.
+      - name: Share the Cargo target directory across workspaces
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+
+      - *verify-build-modes
+      - *verify-system-ca-roots
+      - *verify-standalone-prover
+      - *rust-lint
+      - *verify-crypto-backend-independence
+      - *verify-openssl-backend
+      - *rust-test
 
   rust-feature-alias:
     name: Rust feature alias
