@@ -5835,10 +5835,11 @@ impl KubernetesComputeDriver {
         ) {
             return;
         }
-        if sandbox_runtime_bootstrap_operation(object) != Some("create") {
+        if !sandbox_runtime_bootstrap_is_unreleased_create(object) {
             warn!(
                 sandbox = object.metadata.name.as_deref().unwrap_or("<unknown>"),
-                "suspending stale sandbox-runtime restart bootstrap"
+                operation = sandbox_runtime_bootstrap_operation(object).unwrap_or("<unknown>"),
+                "suspending stale sandbox-runtime bootstrap"
             );
             self.suspend_sandbox_runtime_after_dependency_failure(lookup_api, object)
                 .await;
@@ -6434,6 +6435,14 @@ fn sandbox_runtime_bootstrap_operation(object: &DynamicObject) -> Option<&str> {
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION))
         .map(String::as_str)
+}
+
+/// A stale create is deleted only while its workload is still gated. Once
+/// released, the workload may have run and written to its workspace, so the
+/// Sandbox is suspended instead.
+fn sandbox_runtime_bootstrap_is_unreleased_create(object: &DynamicObject) -> bool {
+    sandbox_runtime_bootstrap_operation(object) == Some("create")
+        && sandbox_runtime_bootstrap_phase(object) != Some(SandboxRuntimeBootstrapPhase::Released)
 }
 
 fn sandbox_runtime_bootstrap_is_ready_to_complete(object: &DynamicObject) -> bool {
@@ -10990,6 +10999,45 @@ mod tests {
             .unwrap()
             .remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
         assert!(!sandbox_runtime_bootstrap_in_progress(&object));
+    }
+
+    #[test]
+    fn sandbox_runtime_bootstrap_deletes_only_an_unreleased_create() {
+        let claim = |operation: &str, phase: Option<SandboxRuntimeBootstrapPhase>| {
+            let mut annotations = serde_json::json!({
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: "true",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: operation,
+            });
+            if let Some(phase) = phase {
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE] = phase.as_str().into();
+            }
+            serde_json::from_value::<DynamicObject>(serde_json::json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {"name": "sandbox-a", "annotations": annotations}
+            }))
+            .unwrap()
+        };
+        for phase in [None, Some(SandboxRuntimeBootstrapPhase::Preparing)] {
+            assert!(
+                sandbox_runtime_bootstrap_is_unreleased_create(&claim("create", phase)),
+                "{phase:?}"
+            );
+        }
+        // A released workload may already hold workspace data.
+        assert!(!sandbox_runtime_bootstrap_is_unreleased_create(&claim(
+            "create",
+            Some(SandboxRuntimeBootstrapPhase::Released)
+        )));
+        for phase in [
+            SandboxRuntimeBootstrapPhase::Preparing,
+            SandboxRuntimeBootstrapPhase::Released,
+        ] {
+            assert!(
+                !sandbox_runtime_bootstrap_is_unreleased_create(&claim("restart", Some(phase))),
+                "{phase:?}"
+            );
+        }
     }
 
     #[test]
