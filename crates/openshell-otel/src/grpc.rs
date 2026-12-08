@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use futures::Stream;
+use futures::{FutureExt as _, Stream};
 use http::Request;
 use opentelemetry::propagation::TextMapPropagator as _;
 use opentelemetry::trace::TraceContextExt as _;
@@ -127,38 +127,43 @@ where
 ///
 /// For callers that build the span and the call themselves, such as ones that
 /// add attributes or have no [`tonic::Request`] to carry trace context.
-pub async fn trace_rpc<T>(
+pub fn trace_rpc<T>(
     span: Span,
     future: impl Future<Output = Result<T, tonic::Status>>,
-) -> Result<T, tonic::Status> {
-    let result = future.instrument(span.clone()).await;
-    record_grpc_status(
-        &span,
-        result
-            .as_ref()
-            .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
-    );
-    result
+) -> impl Future<Output = Result<T, tonic::Status>> {
+    let recorded = span.clone();
+    future.instrument(span).inspect(move |result| {
+        record_grpc_status(
+            &recorded,
+            result
+                .as_ref()
+                .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+        );
+    })
 }
 
 /// Starts a streaming call inside `span` and keeps the span open until the
 /// response stream ends, fails, or is dropped. A failure to start the stream
 /// is recorded on `span` at once.
-pub async fn trace_rpc_stream<S, T>(
+pub fn trace_rpc_stream<S, T>(
     span: Span,
     future: impl Future<Output = Result<S, tonic::Status>>,
-) -> Result<BoxGrpcStream<T>, tonic::Status>
+) -> impl Future<Output = Result<BoxGrpcStream<T>, tonic::Status>>
 where
     S: Stream<Item = Result<T, tonic::Status>> + Unpin + Send + 'static,
     T: 'static,
 {
-    match future.instrument(span.clone()).await {
-        Ok(stream) => Ok(Box::pin(TracedGrpcStream::new(stream, span))),
+    let recorded = span.clone();
+    future.instrument(span).map(move |result| match result {
+        Ok(stream) => {
+            let stream: BoxGrpcStream<T> = Box::pin(TracedGrpcStream::new(stream, recorded));
+            Ok(stream)
+        }
         Err(status) => {
-            record_grpc_status(&span, status.code());
+            record_grpc_status(&recorded, status.code());
             Err(status)
         }
-    }
+    })
 }
 
 pub const COMPUTE_DRIVER_RPC_SERVICE: &str = "openshell.compute.v1.ComputeDriver";
