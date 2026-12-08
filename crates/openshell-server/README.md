@@ -433,13 +433,15 @@ assignment, ownership epoch, and acknowledged ready report. New admission still
 requires live member authority. Conditional, bounded cleanup removes obsolete
 records without deleting a newer installation.
 
-Owner publication atomically records the supervisor process identity on the
-sandbox. This fence survives session teardown, including failed replacement setup,
-so a previous process's installation cannot become discoverable again.
+Owner publication updates the supervisor process identity on the sandbox only
+when it changes. The update commits atomically with ownership. The persisted
+identity fences the previous process's installation after the session ends,
+even if replacement setup fails.
 
 Cleanup retains installation evidence during reversible stop, suspend, and delete
 transitions. Those routes remain unpublished until rollback restores the attachment;
-a completed transition makes the evidence eligible for collection.
+a completed transition makes the evidence eligible for collection. Rollback can
+preserve a concurrent process identity update while restoring the previous phase.
 Committed lifecycle transitions and rollbacks invalidate discovery for the affected
 workspace locally and through authenticated peer notifications, even when the
 request disconnects while its lifecycle worker completes.

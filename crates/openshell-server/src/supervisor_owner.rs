@@ -29,6 +29,11 @@ fn owner_object_id(sandbox_id: &str) -> String {
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
+    #[error(
+        "supervisor instance_id must be nonempty and at most {} bytes",
+        crate::grpc::MAX_MAP_VALUE_LEN
+    )]
+    InvalidInstanceId,
     #[error("supervisor session is owned by another active gateway replica")]
     AlreadyOwned,
     #[error("supervisor owner record CAS conflict")]
@@ -107,6 +112,7 @@ pub struct OwnerGuard {
     pub auth_epoch: Option<CredentialEpoch>,
     pub owner_replica_id: String,
     pub owner_peer_endpoint: String,
+    pub(crate) sandbox_fence_changed: bool,
     connected_at_ms: i64,
     resource_version: u64,
     last_renewed_at: Instant,
@@ -166,6 +172,11 @@ impl SupervisorOwnerIndex {
         owner_replica_id: &str,
         owner_peer_endpoint: &str,
     ) -> Result<OwnerGuard, OwnerError> {
+        if supervisor_instance_id.is_empty()
+            || supervisor_instance_id.len() > crate::grpc::MAX_MAP_VALUE_LEN
+        {
+            return Err(OwnerError::InvalidInstanceId);
+        }
         let connected_at_ms = now_ms();
         let payload = OwnerPayload {
             sandbox_id: sandbox_id.to_string(),
@@ -182,7 +193,7 @@ impl SupervisorOwnerIndex {
         // (as a replica does while handing sessions off on shutdown) shows up
         // as a conflict; re-read and decide again.
         let mut attempts = 0;
-        let result = loop {
+        let (resource_version, sandbox_fence_changed) = loop {
             attempts += 1;
             let expected_version = match self.read(sandbox_id).await? {
                 None => None,
@@ -215,8 +226,9 @@ impl SupervisorOwnerIndex {
             auth_epoch,
             owner_replica_id: owner_replica_id.to_string(),
             owner_peer_endpoint: owner_peer_endpoint.to_string(),
+            sandbox_fence_changed,
             connected_at_ms,
-            resource_version: result.resource_version,
+            resource_version,
             last_renewed_at: Instant::now(),
         })
     }
@@ -293,28 +305,29 @@ impl SupervisorOwnerIndex {
         sandbox_id: &str,
         payload: &OwnerPayload,
         expected_version: Option<u64>,
-    ) -> Result<crate::persistence::WriteResult, OwnerError> {
+    ) -> Result<(u64, bool), OwnerError> {
+        let condition = expected_version.map_or(
+            WriteCondition::MustCreate,
+            WriteCondition::MatchResourceVersion,
+        );
         let Some(record) = self.store.get("sandbox", sandbox_id).await? else {
-            return self
-                .write_payload(
-                    sandbox_id,
-                    payload,
-                    expected_version.map_or(
-                        WriteCondition::MustCreate,
-                        WriteCondition::MatchResourceVersion,
-                    ),
-                )
-                .await;
+            let result = self.write_payload(sandbox_id, payload, condition).await?;
+            return Ok((result.resource_version, false));
         };
         let mut sandbox: Sandbox = crate::persistence::decode_record(record.clone())?;
-        sandbox
+        let annotations = &mut sandbox
             .metadata
             .get_or_insert_with(Default::default)
-            .annotations
-            .insert(
-                SUPERVISOR_INSTANCE_ANNOTATION.into(),
-                payload.supervisor_instance_id.clone(),
-            );
+            .annotations;
+        if annotations.get(SUPERVISOR_INSTANCE_ANNOTATION) == Some(&payload.supervisor_instance_id)
+        {
+            let result = self.write_payload(sandbox_id, payload, condition).await?;
+            return Ok((result.resource_version, false));
+        }
+        annotations.insert(
+            SUPERVISOR_INSTANCE_ANNOTATION.into(),
+            payload.supervisor_instance_id.clone(),
+        );
         let bytes =
             serde_json::to_vec(payload).map_err(|err| PersistenceError::Encode(err.to_string()))?;
         let owner = match expected_version {
@@ -348,9 +361,13 @@ impl SupervisorOwnerIndex {
             ])
             .await
         {
-            Ok(mut results) => Ok(results
-                .remove(0)
-                .expect("owner publication writes a record")),
+            Ok(mut results) => Ok((
+                results
+                    .remove(0)
+                    .expect("owner publication writes a record")
+                    .resource_version,
+                true,
+            )),
             Err(PersistenceError::UniqueViolation { .. }) => Err(OwnerError::AlreadyOwned),
             Err(PersistenceError::Conflict { .. }) => Err(OwnerError::Conflict),
             Err(error) => Err(OwnerError::Store(error)),
@@ -565,6 +582,49 @@ mod tests {
         let record = index.read("sbx").await.unwrap().unwrap();
         assert_eq!(record.session_id, guard.session_id);
         assert_eq!(record.owner_replica_id, "gw-1");
+    }
+
+    #[tokio::test]
+    async fn invalid_supervisor_instance_id_is_rejected_before_publication() {
+        let index = test_index(OWNER_TTL).await;
+        index
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sbx".into(),
+                    name: "sbx".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let original = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        for instance_id in [
+            String::new(),
+            "x".repeat(crate::grpc::MAX_MAP_VALUE_LEN + 1),
+        ] {
+            let result = index
+                .publish("sbx", "s1", &instance_id, 1, "gw-1", "http://gw-1")
+                .await;
+            assert!(matches!(result, Err(OwnerError::InvalidInstanceId)));
+            assert!(index.read("sbx").await.unwrap().is_none());
+            assert_eq!(
+                index
+                    .store
+                    .get_message::<Sandbox>("sbx")
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                original
+            );
+        }
     }
 
     #[tokio::test]

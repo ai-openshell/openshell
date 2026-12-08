@@ -22,7 +22,7 @@ use crate::persistence::{
 };
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
-use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex};
+use crate::supervisor_owner::{OWNER_TTL, SUPERVISOR_INSTANCE_ANNOTATION, SupervisorOwnerIndex};
 use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
@@ -1577,7 +1577,10 @@ impl ComputeRuntime {
         &self,
         notify: impl Fn(&str) + Send + Sync + 'static,
     ) {
-        let _ = self.lifecycle_changed.set(Box::new(notify));
+        assert!(
+            self.lifecycle_changed.set(Box::new(notify)).is_ok(),
+            "lifecycle notifications already configured"
+        );
     }
 
     fn notify_lifecycle_changed(&self, sandbox: &Sandbox) {
@@ -3796,15 +3799,51 @@ impl ComputeRuntime {
             .status
             .as_ref()
             .and_then(|status| status.provisioning.clone());
-        match self
-            .store
-            .update_message_cas::<Sandbox, _>(
-                &sandbox_id,
-                sandbox_resource_version(owned),
-                move |sandbox| *sandbox = previous.clone(),
-            )
-            .await
-        {
+        let mut version = sandbox_resource_version(owned);
+        let mut attempt = 1;
+        let result = loop {
+            let result = self
+                .store
+                .update_message_cas::<Sandbox, _>(&sandbox_id, version, |sandbox| {
+                    sandbox.clone_from(&previous);
+                })
+                .await;
+            if !matches!(
+                result,
+                Err(crate::persistence::PersistenceError::Conflict { .. })
+            ) || attempt == STOP_PHASE_CAS_RETRY_LIMIT
+            {
+                break result;
+            }
+            let Ok(Some(latest)) = self.store.get_message::<Sandbox>(&sandbox_id).await else {
+                break result;
+            };
+            let Some(fence) = latest
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.annotations.get(SUPERVISOR_INSTANCE_ANNOTATION))
+            else {
+                break result;
+            };
+            version = sandbox_resource_version(&latest);
+            let mut expected = owned.clone();
+            expected.set_resource_version(version);
+            let old_fence = expected
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations
+                .insert(SUPERVISOR_INSTANCE_ANNOTATION.into(), fence.clone());
+            if old_fence.as_ref() == Some(fence) || expected != latest {
+                break result;
+            }
+            previous
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations
+                .insert(SUPERVISOR_INSTANCE_ANNOTATION.into(), fence.clone());
+            attempt += 1;
+        };
+        match result {
             Ok(restored) => {
                 self.sandbox_index.update_from_sandbox(&restored);
                 self.notify_lifecycle_changed(&restored);
@@ -14997,15 +15036,28 @@ mod tests {
 
     #[tokio::test]
     async fn regression_discovery_failed_stop_republishes_rolled_back_ready_sandbox() {
-        assert_failed_stop_republishes_discovery(false).await;
+        assert_failed_stop_republishes_discovery(false, None).await;
     }
 
     #[tokio::test]
     async fn regression_discovery_cancelled_stop_request_republishes_after_worker_rollback() {
-        assert_failed_stop_republishes_discovery(true).await;
+        assert_failed_stop_republishes_discovery(true, None).await;
     }
 
-    async fn assert_failed_stop_republishes_discovery(cancel_request: bool) {
+    #[tokio::test]
+    async fn failed_stop_rolls_back_after_same_process_reconnect() {
+        assert_failed_stop_republishes_discovery(false, Some("instance")).await;
+    }
+
+    #[tokio::test]
+    async fn failed_stop_rolls_back_without_reviving_replaced_supervisor_routes() {
+        assert_failed_stop_republishes_discovery(false, Some("replacement")).await;
+    }
+
+    async fn assert_failed_stop_republishes_discovery(
+        cancel_request: bool,
+        next_instance: Option<&str>,
+    ) {
         use crate::grpc::service_advertisement::{accept, test_support::installed_fixture};
         use crate::grpc::test_support::authed_request;
         use openshell_core::proto::open_shell_server::OpenShell;
@@ -15036,6 +15088,7 @@ mod tests {
         let (mut state, owner, report) = installed_fixture().await;
         Arc::get_mut(&mut state).unwrap().compute.driver =
             TracedDriver::new(driver.clone(), "controlled-test-driver".into());
+        state.configure_lifecycle_notifications();
         let mut sandbox = state
             .store
             .get_message::<Sandbox>("sandbox")
@@ -15072,6 +15125,40 @@ mod tests {
         // driver response or another service's notification in this workspace.
         assert!(discovered(&state).await.is_empty());
 
+        let replaced =
+            next_instance.is_some_and(|instance| instance != owner.supervisor_instance_id);
+        if let Some(instance) = next_instance {
+            let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
+            if replaced {
+                owners.release_if_current(&owner).await.unwrap();
+            }
+            let new_owner = owners
+                .publish(
+                    "sandbox",
+                    "next-session",
+                    instance,
+                    2,
+                    "other",
+                    "local://other",
+                )
+                .await
+                .unwrap();
+            if replaced {
+                owners.release_if_current(&new_owner).await.unwrap();
+            } else {
+                let current = state
+                    .store
+                    .get_message::<Sandbox>("sandbox")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    sandbox_resource_version(&current),
+                    sandbox_resource_version(&stopping)
+                );
+            }
+        }
+
         if cancel_request {
             let mut changes = state.compute.sandbox_watch_bus.subscribe("sandbox");
             stop.abort();
@@ -15097,11 +15184,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored.phase(), SandboxPhase::Ready as i32);
+        assert_eq!(
+            restored.metadata.as_ref().unwrap().annotations[SUPERVISOR_INSTANCE_ANNOTATION],
+            next_instance.unwrap_or(&owner.supervisor_instance_id),
+        );
 
         assert_eq!(
             discovered(&state).await.len(),
-            1,
-            "rolling back a failed stop must republish the still-running sandbox's route"
+            usize::from(!replaced),
+            "rolling back a failed stop must preserve the current supervisor's route authority"
         );
     }
 
