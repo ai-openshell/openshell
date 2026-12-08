@@ -141,8 +141,19 @@ async fn current_endpoint(
     state: &ServerState,
     sandbox: &Sandbox,
     owner: &OwnerGuard,
+    pool_route: &str,
 ) -> Result<Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>, Status> {
-    let Some(endpoint) = state.compute.supervisor_app_endpoint(sandbox).await? else {
+    let endpoint = if pool_route.is_empty() {
+        state.compute.supervisor_app_endpoint(sandbox).await?
+    } else {
+        crate::supervisor_pool::app_registration::endpoint(
+            &state.store,
+            pool_route,
+            runtime_identity(sandbox)?,
+        )
+        .await?
+    };
+    let Some(endpoint) = endpoint else {
         return Ok(None);
     };
     Ok(endpoint_authority_current(state, sandbox, owner, &endpoint)
@@ -251,7 +262,7 @@ pub async fn accept(
         }
         let declared = super::service::configured_app_routes(state, &sandbox).await?;
         validate_routes(report, &declared)?;
-        let endpoint = current_endpoint(state, &sandbox, owner)
+        let endpoint = current_endpoint(state, &sandbox, owner, &report.pool_route)
             .await?
             .ok_or_else(|| {
                 Status::failed_precondition("trusted supervisor app endpoint unavailable")
@@ -1114,6 +1125,7 @@ pub mod test_support {
         );
         let report = SupervisorServiceAdvertisement {
             service_domain: "services.example.com".into(),
+            pool_route: String::new(),
             lease_sequence: 1,
             configuration_instance_id: config.configuration_instance_id,
             config_revision: config.config_revision,

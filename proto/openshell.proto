@@ -4599,6 +4599,9 @@ message SupervisorServiceAdvertisement {
   repeated openshell.sandbox.v1.SandboxServiceRoute routes = 4;
   // Domain actually installed by the process listener, not the gateway URL.
   string service_domain = 5;
+  // Shared-host assignment handle. The gateway validates its ownership and
+  // generation before using the host's registered listener.
+  string pool_route = 6;
 }
 
 // Experimental: acknowledges durable acceptance on the current authenticated supervisor

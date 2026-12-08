@@ -4,6 +4,8 @@
 //! Bounded, full-replacement workspace views of accepted app installations.
 
 #[cfg(test)]
+mod attachment_authority_tests;
+#[cfg(test)]
 mod freshness_tests;
 mod index;
 
@@ -2458,6 +2460,7 @@ mod tests {
             &owner,
             &openshell_core::proto::SupervisorServiceAdvertisement {
                 service_domain: "services.example.com".into(),
+                pool_route: String::new(),
                 lease_sequence: 1,
                 configuration_instance_id: config.configuration_instance_id,
                 config_revision: config.config_revision,
