@@ -476,9 +476,11 @@ async fn ensure_workspace_member(cx: &Context) -> Result {
     Ok(())
 }
 
-/// The gateway's OCSF events, from the JSONL files in `dir`. A line that is
-/// not a whole JSON value, such as one the gateway is still writing, is left
-/// out.
+/// The gateway's OCSF events, from its JSONL files in `dir`
+/// (`openshell-ocsf.<date>.log`). The directory can hold other things, such
+/// as the gateway's own log or a subdirectory, and a file can be rotated away
+/// while this reads: those are skipped. A line that is not a whole JSON
+/// value, such as one the gateway is still writing, is left out.
 fn audit_events(dir: &str) -> Result<Vec<Value>> {
     let mut events = Vec::new();
     for entry in
@@ -487,10 +489,20 @@ fn audit_events(dir: &str) -> Result<Vec<Value>> {
         let path = entry
             .context(format!("read the gateway's OCSF directory {dir}"))?
             .path();
-        let text = std::fs::read_to_string(&path)
-            .context(format!("read the gateway's OCSF file {}", path.display()))?;
+        let is_ocsf_log = path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("openshell-ocsf"));
+        if !is_ocsf_log {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         events.extend(
-            text.lines()
+            String::from_utf8_lossy(&bytes)
+                .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok()),
         );
     }
