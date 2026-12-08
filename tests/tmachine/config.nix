@@ -189,9 +189,13 @@ let
       };
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # Each feature is a file, features/<feature>.nix, that returns the bases it
-  # supports, an optional parent feature (`after`), and its playbooks under
-  # `install` (reusing the base's cached setup disk, run before the installer)
-  # or `setup` (cached as its own Nix derivation in Cachix).
+  # supports, an optional parent feature (`after`), and its playbooks under:
+  # - `install` (default): reuses the base's cached disk and runs before the
+  #   installer in the same VM boot. Use relative repo paths in `inputs` and
+  #   `nixInput "<attr>"` in `nix_inputs` (registered in `installInputs` above).
+  # - `setup` (opt-in Cachix layer): builds offline as a Nix derivation rebased
+  #   onto the cloud image. Declare extra Ansible roles in `setup.roles` and
+  #   pass Nix store paths (`guestInputs.*` / `${...}`) in `setup.inputs`.
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
   ) (builtins.readDir ./features);

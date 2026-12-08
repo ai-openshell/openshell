@@ -410,14 +410,28 @@ nix run .#openshell-test-runner -- run \
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
 or `ubuntu-docker-rootful-cdi`. Each feature is a file,
-`tests/tmachine/features/<feature>.nix`, that lists the bases it supports and
-its playbooks. Most features put their playbooks under `install`, reusing the
-base's cached setup disk (`nix build .#tmachine-layers.<environment>`,
-substituted from Cachix) and running right before the installer in the same VM
-boot. Heavy features can use `setup` instead to cache their own rebased disk in
-Cachix. To add one, add a file there (`git add` it, since the flake only sees
-tracked files) and use the generated environment name in the suite's row in
-`.github/workflows/e2e-suites.yml`. The CDI suite
+`tests/tmachine/features/<feature>.nix`, that lists the bases it supports, an
+optional parent feature (`after`), and its playbooks under `install` or `setup`:
+
+- **`install` (default, not cached in Cachix):** reuses the base's cached setup
+  disk (`nix build .#tmachine-layers.<environment>`, substituted from Cachix)
+  and runs right before the installer in the same VM boot. Pass repo files as
+  relative paths in `install.inputs`, and large pinned Nix store paths via
+  `install.nix_inputs.<var> = nixInput "<attr>"` (registered under
+  `installInputs` in `tests/tmachine/config.nix`) so they stay out of
+  `tmachine-config.yaml`'s closure and are only fetched by jobs that need them.
+- **`setup` (cached as a Nix derivation in Cachix):** builds offline in the Nix
+  sandbox (`restrict=on`) and rebases onto the immutable Ubuntu/Fedora cloud
+  image, adding one rebased disk per base to Cachix (~300–600 MiB ZSTD each).
+  Reserve `setup` for heavy features whose setup time justifies the cache
+  footprint. Declare any non-shared Ansible roles in `setup.roles` (because
+  `mkSetupLayer` uses a narrow `lib.fileset`), and pass pinned Nix store paths
+  (`guestInputs.*` or `${../../../...}`) in `setup.inputs` instead of relative
+  paths or `nix_inputs`.
+
+To add a feature, add a file under `tests/tmachine/features/` (`git add` it,
+since the flake only sees tracked files) and use the generated environment name
+in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
