@@ -6351,19 +6351,12 @@ async fn handle_forward_proxy_inner(
                 ),
             );
             emit_activity_simple(activity_tx, true, "policy_stale");
-            correlation.reject_inspection(403, HttpOutcome::Denied, None);
-            respond(
+            return reject_forward_policy_reload(
                 client,
-                &build_json_error_response_with_request_id(
-                    403,
-                    "Forbidden",
-                    "policy_denied",
-                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                    receipt_id,
-                ),
+                request_correlation,
+                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
         let tunnel_pin = relay::pin_l7_evaluator(
             &network_engine,
@@ -6384,21 +6377,12 @@ async fn handle_forward_proxy_inner(
                 );
                 emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
                 emit_activity_simple(activity_tx, true, "policy_stale");
-                correlation.reject_inspection(403, HttpOutcome::Denied, None);
-                respond(
+                return reject_forward_policy_reload(
                     client,
-                    &build_json_error_response_with_request_id(
-                        403,
-                        "Forbidden",
-                        "policy_denied",
-                        &format!(
-                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
-                        ),
-                        receipt_id,
-                    ),
+                    request_correlation,
+                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
                 )
-                .await?;
-                return Ok(());
+                .await;
             }
         };
 
@@ -6922,19 +6906,12 @@ async fn handle_forward_proxy_inner(
         );
         emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         emit_activity_simple(activity_tx, true, "policy_stale");
-        correlation.reject_inspection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let middleware_path = path.split_once('?').map_or(path.as_str(), |(path, _)| path);
@@ -6948,19 +6925,12 @@ async fn handle_forward_proxy_inner(
                 "policy changed before forward middleware evaluation [expected_generation:{middleware_expected_generation} current_generation:{generation}]",
             ),
         );
-        correlation.reject_inspection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     let request_id = correlation.request_id().to_string();
     let websocket_chain = forward_websocket_request.then(|| chain.clone());
@@ -7399,19 +7369,12 @@ async fn handle_forward_proxy_inner(
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.reject_inspection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     // Plain-HTTP requests dial the destination directly: only TLS (CONNECT)
     // tunnels chain through the corporate proxy, since plain-HTTP forwarding
@@ -7500,19 +7463,12 @@ async fn handle_forward_proxy_inner(
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.reject_inspection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let credential_signing = forward_upgrade_config
@@ -7758,6 +7714,29 @@ async fn respond(client: &mut (impl TokioAsyncWrite + Unpin), bytes: &[u8]) -> R
     client.write_all(bytes).await.into_diagnostic()?;
     client.flush().await.into_diagnostic()?;
     Ok(())
+}
+
+async fn reject_forward_policy_reload(
+    client: &mut (impl TokioAsyncWrite + Unpin),
+    correlation: Option<&crate::l7::correlation::RequestCorrelation>,
+    detail: &str,
+) -> Result<()> {
+    let receipt_id = correlation.map(|correlation| {
+        correlation.finish_inspection(Outcome::Cancelled);
+        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.request_id()
+    });
+    respond(
+        client,
+        &build_json_error_response_with_request_id(
+            403,
+            "Forbidden",
+            "policy_denied",
+            detail,
+            receipt_id,
+        ),
+    )
+    .await
 }
 
 /// Build an HTTP error response with a JSON body.
@@ -17904,6 +17883,40 @@ network_policies:
         assert!(
             !result_str.contains("Connection: close\r\n"),
             "websocket forward proxy must not strip the upgrade token"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_policy_reload_returns_403_and_records_one_cancelled_inspection() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
+        let correlation = crate::l7::correlation::RequestCorrelation::new_http(
+            "GET",
+            b"GET /api HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
+            &crate::l7::relay::L7EvalContext::default(),
+        );
+        let mut response = Vec::new();
+        reject_forward_policy_reload(&mut response, Some(&correlation), "policy changed")
+            .await
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        drop(correlation);
+
+        let rendered = recorder.handle().render();
+        let counts: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+            })
+            .collect();
+        assert_eq!(counts.len(), 1, "{rendered}");
+        assert!(
+            counts[0].contains("result=\"cancelled\"") && counts[0].ends_with(" 1"),
+            "{rendered}"
         );
     }
 

@@ -1140,11 +1140,6 @@ where
         correlation,
         request_span: None,
         track_request_span: live_body.is_none(),
-        pending_inspection: if live_body.is_none() {
-            correlation
-        } else {
-            None
-        },
         transport_failed: false,
         read_eof: false,
     };
@@ -1685,7 +1680,6 @@ struct ObservedUpstream<'a, U> {
     correlation: Option<&'a RequestCorrelation>,
     request_span: Option<tracing::Span>,
     track_request_span: bool,
-    pending_inspection: Option<&'a RequestCorrelation>,
 }
 
 impl<U> ObservedUpstream<'_, U> {
@@ -1737,15 +1731,11 @@ impl<U: AsyncWrite + Unpin> AsyncWrite for ObservedUpstream<'_, U> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if !buf.is_empty()
-            && let Some(correlation) = this.pending_inspection.take()
-        {
-            correlation.finish_inspection(crate::metrics::Outcome::Success);
-        }
-        let result = if this.track_request_span {
+        let result = if this.track_request_span && !buf.is_empty() {
             let span = this.request_span.get_or_insert_with(|| {
                 this.correlation
                     .map_or_else(tracing::Span::none, |correlation| {
+                        correlation.finish_inspection(crate::metrics::Outcome::Success);
                         correlation.stage(RequestStage::UpstreamSend)
                     })
             });
@@ -7483,7 +7473,6 @@ mod tests {
                 correlation: None,
                 request_span: None,
                 track_request_span: true,
-                pending_inspection: None,
                 transport_failed: false,
                 read_eof: false,
             };

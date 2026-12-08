@@ -705,7 +705,10 @@ default to enabled; an explicit false must not be replaced by that default.
 {{- fail "supervisor.metrics.enabled must be a boolean" -}}
 {{- end -}}
 {{- if $metrics.enabled -}}
-{{- $port := toString (get $metrics "port") -}}
+{{- $port := "9090" -}}
+{{- if hasKey $metrics "port" -}}
+{{- $port = toString $metrics.port -}}
+{{- end -}}
 {{- if or (not (regexMatch `^[0-9]+$` $port)) (lt (int $port) 1024) (gt (int $port) 65535) -}}
 {{- fail "supervisor.metrics.port must be an integer between 1024 and 65535" -}}
 {{- end -}}

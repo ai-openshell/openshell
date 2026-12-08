@@ -108,7 +108,8 @@ impl From<JsonRpcInspectionMode> for JsonRpcInspectionOptions {
     }
 }
 
-/// Parsed HTTP request plus the JSON-RPC-family metadata extracted from its body.
+/// Parsed HTTP request plus the JSON-RPC-family metadata extracted from the
+/// body. The original HTTP request is still forwarded if policy allows it.
 pub struct JsonRpcHttpRequest {
     pub request: L7Request,
     pub info: JsonRpcRequestInfo,

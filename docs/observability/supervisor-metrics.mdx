@@ -73,7 +73,7 @@ supervisor:
 
 Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`.
 
-For an authenticated collector, set `OPENSHELL_OTLP_METRICS_HEADERS` to a comma-separated list of OTLP `key=value` pairs. An `https://` endpoint uses platform trust by default. Set `OPENSHELL_OTLP_METRICS_CA_FILE` to trust a private CA. For mutual TLS, set `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE` to the PEM files for the client identity. In Helm, set `supervisor.otlpMetricsTlsSecretName` to mount an existing Secret read-only at `/etc/openshell/otlp-metrics-tls` and point the file settings at the corresponding keys.
+For an authenticated collector, set `OPENSHELL_OTLP_METRICS_HEADERS` to a comma-separated list of OTLP `key=value` pairs. An `https://` endpoint uses platform trust by default. Set `OPENSHELL_OTLP_METRICS_CA_FILE` to trust a private CA. For mutual TLS, set `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE` to the PEM files for the client identity. Make the configured files available to the supervisor process. The supervisor fails to start if it cannot configure TLS with those files.
 
 Shared supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for `service.instance.id`, which stays stable across container restarts. Direct launches derive the ID from the gateway host and port and the supervisor's pool member ID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
 

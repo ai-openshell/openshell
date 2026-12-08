@@ -2678,8 +2678,7 @@ pub async fn handle_connect_supervisor(
 
     let setup = SessionSetup {
         workspace: sandbox.object_workspace().to_string(),
-        advertises_services: state.config.supervisor_app_listener.enabled
-            && hello.supports_service_advertisements,
+        advertises_services: hello.supports_service_advertisements,
         state: Arc::clone(state),
         sandbox_id,
         instance_id: hello.instance_id,
@@ -3323,6 +3322,45 @@ mod tests {
                 .supervisor_sessions
                 .is_current_session("sb-legacy", &accepted.session_id)
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_installation_reports_reach_a_disabled_listener() {
+        use openshell_core::proto::{SandboxServiceRoute, SupervisorServiceAdvertisement};
+
+        let state = state_with_sandbox("sb-app-disabled").await;
+        assert!(!state.config.supervisor_app_listener.enabled);
+        let mut harness = crate::grpc::test_support::connect_supervisor_stream(
+            &state,
+            "sb-app-disabled",
+            StreamFeatures::AdvertiseServices,
+        )
+        .await
+        .expect("supervisor can connect when the app listener is disabled");
+        assert!(matches!(
+            first_gateway_message(&mut harness).await.payload,
+            Some(gateway_message::Payload::SessionAccepted(_))
+        ));
+
+        for (lease_sequence, routes) in [(1, vec![SandboxServiceRoute::default()]), (2, vec![])] {
+            harness
+                .outbound
+                .send(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(
+                        SupervisorServiceAdvertisement {
+                            lease_sequence,
+                            routes,
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            first_gateway_message(&mut harness).await.payload,
+            Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) if ack.sequence == 2
+        ));
     }
 
     #[tokio::test]
@@ -6081,9 +6119,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_and_rejected_installation_reports_receive_no_ack() {
+    async fn installation_reports_require_capability_and_only_accepted_reports_receive_an_ack() {
         use crate::grpc::service_advertisement::{OBJECT_TYPE, test_support::installed_fixture};
-        for enabled in [false, true] {
+        let rejected =
+            "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}";
+        for (enabled, advertises_services) in [(false, false), (false, true), (true, true)] {
             let (mut state, mut owner, mut report) = installed_fixture().await;
             if !enabled {
                 Arc::get_mut(&mut state)
@@ -6111,14 +6151,29 @@ mod tests {
                 tx,
                 supports_session_redirect: false,
                 pushes_config: false,
-                advertises_services: enabled,
+                advertises_services,
             };
-            let mut inbound = futures::stream::iter([Ok(SupervisorMessage {
-                payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
-            })]);
+            let mut withdrawal = report.clone();
+            withdrawal.lease_sequence += 1;
+            withdrawal.routes.clear();
+            let withdrawal_sequence = withdrawal.lease_sequence;
+            let mut reports = vec![report];
+            if !enabled {
+                reports.push(withdrawal);
+            }
+            let mut inbound = futures::stream::iter(reports.into_iter().map(|report| {
+                Ok(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
+                })
+            }));
             let (_shutdown, shutdown_rx) = oneshot::channel();
+            let metrics = MetricsCapture::install();
             run_session_loop(&session, &mut inbound, shutdown_rx, &mut owner).await;
+            if !enabled && advertises_services {
+                assert_installation_ack(&mut replies, withdrawal_sequence).await;
+            }
             assert!(replies.try_recv().is_err());
+            assert_eq!(metrics.value(rejected), advertises_services.then_some(1));
             assert!(
                 state
                     .store

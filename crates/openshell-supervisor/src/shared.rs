@@ -78,6 +78,39 @@ from sandbox runtimes)",
             openshell_core::sandbox_env::TLS_CA
         ));
     }
+    let instance_id = metrics_instance_id(
+        args.otlp_metrics_instance_id,
+        &gateway_authority,
+        &pool.member_id,
+    );
+    let otlp = args
+        .otlp_metrics_endpoint
+        .as_deref()
+        .map(|endpoint| -> Result<_> {
+            let tls = OtlpTls::from_files(
+                args.otlp_metrics_ca_file.as_deref(),
+                args.otlp_metrics_cert_file.as_deref(),
+                args.otlp_metrics_key_file.as_deref(),
+            )
+            .into_diagnostic()
+            .wrap_err("configure supervisor OTLP metrics TLS")?;
+            Ok(OtlpMetricsConfig {
+                endpoint,
+                transport: CollectorTransport {
+                    protocol: args.otlp_metrics_protocol.into(),
+                    headers: args
+                        .otlp_metrics_headers
+                        .as_ref()
+                        .map_or_else(http::HeaderMap::new, |headers| {
+                            parse_otlp_headers(headers.expose_secret())
+                        }),
+                    tls,
+                },
+                gateway_name: args.gateway_name.as_deref(),
+                instance_id: &instance_id,
+            })
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -124,39 +157,6 @@ from sandbox runtimes)",
             token_file,
             limits,
         };
-        let instance_id = metrics_instance_id(
-            args.otlp_metrics_instance_id,
-            &gateway_authority,
-            &pool.member_id,
-        );
-        let otlp = args.otlp_metrics_endpoint.as_deref().and_then(|endpoint| {
-            let tls = match OtlpTls::from_files(
-                args.otlp_metrics_ca_file.as_deref(),
-                args.otlp_metrics_cert_file.as_deref(),
-                args.otlp_metrics_key_file.as_deref(),
-            ) {
-                Ok(tls) => tls,
-                Err(error) => {
-                    tracing::warn!(%error, "Supervisor OTLP metrics TLS could not be configured");
-                    return None;
-                }
-            };
-            Some(OtlpMetricsConfig {
-                endpoint,
-                transport: CollectorTransport {
-                    protocol: args.otlp_metrics_protocol.into(),
-                    headers: args
-                        .otlp_metrics_headers
-                        .as_ref()
-                        .map_or_else(http::HeaderMap::new, |headers| {
-                            parse_otlp_headers(headers.expose_secret())
-                        }),
-                    tls,
-                },
-                gateway_name: args.gateway_name.as_deref(),
-                instance_id: &instance_id,
-            })
-        });
         let metrics =
             openshell_supervisor::metrics::Exporters::start(metrics_bind_address, otlp.as_ref())
                 .await?;
@@ -271,6 +271,38 @@ fn run_platform(_args: crate::Args) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{gateway_authority, metrics_instance_id};
+    use clap::Parser as _;
+
+    #[test]
+    fn shared_supervisor_fails_startup_when_otlp_metrics_ca_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing_ca = directory.path().join("missing.pem");
+        crate::test_environment::Environment::new()
+            .set(openshell_core::sandbox_env::TLS_CA, "gateway-ca")
+            .remove("OPENSHELL_OTLP_METRICS_CERT_FILE")
+            .remove("OPENSHELL_OTLP_METRICS_KEY_FILE")
+            .run(|| {
+                let args = crate::Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--mode=shared",
+                    "--runtime-listen=127.0.0.1:5500",
+                    "--address=127.0.0.1:8080",
+                    "--gateway-endpoint=https://gateway.example",
+                    "--token-file=supervisor-token",
+                    "--session-root=supervisor-sessions",
+                    "--pool-member-id=member-1",
+                    "--pool-advertise-ip=127.0.0.1",
+                    "--otlp-metrics-endpoint=https://collector.example",
+                    "--otlp-metrics-ca-file",
+                    missing_ca.to_str().unwrap(),
+                ])
+                .unwrap();
+                let error = super::run(args).unwrap_err();
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("configure supervisor OTLP metrics TLS"));
+                assert!(diagnostic.contains(missing_ca.to_str().unwrap()));
+            });
+    }
 
     #[test]
     fn metrics_identity_is_stable_and_scoped_to_the_gateway() {

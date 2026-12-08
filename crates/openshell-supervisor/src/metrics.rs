@@ -26,8 +26,10 @@ const ADDITIONS: &str = "openshell_supervisor_app_listener_service_additions_tot
 const UPDATES: &str = "openshell_supervisor_app_listener_service_updates_total";
 const REMOVALS: &str = "openshell_supervisor_app_listener_service_removals_total";
 const FAILURES: &str = "openshell_supervisor_app_listener_service_registration_failures_total";
-const DISCOVERY_REPORT_BUCKETS_SECONDS: [f64; 14] = [
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
+// The 30 s retry cap is a scheduling deadline. Include a 60 s bucket for
+// elapsed report attempts that finish after that deadline.
+const DISCOVERY_REPORT_BUCKETS_SECONDS: [f64; 16] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 60.0,
 ];
 const EGRESS_LATENCY_BUCKETS_SECONDS: [f64; 19] = [
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
@@ -190,13 +192,11 @@ impl Exporters {
             })
             .transpose()
             .into_diagnostic()?;
-        let otlp = otlp_config.and_then(|config| match meter_provider(config) {
-            Ok(provider) => Some(provider),
-            Err(error) => {
-                tracing::warn!(%error, "Supervisor OTLP metrics export could not be started");
-                None
-            }
-        });
+        let otlp = otlp_config
+            .map(meter_provider)
+            .transpose()
+            .into_diagnostic()
+            .wrap_err("configure supervisor OTLP metrics exporter")?;
         let otlp_recorder = otlp
             .as_ref()
             .map(|provider| OtlpRecorder::new(provider.meter(SERVICE_NAME), HISTOGRAM_BUCKETS));
@@ -404,6 +404,7 @@ mod tests {
                     change_registered(3.0);
                     let duration = installation_metrics::REPORT_DURATION;
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "accepted").record(0.05);
+                    ::metrics::histogram!(duration, "operation" => "install", "outcome" => "failed").record(30.5);
                     for metric in LATENCY_HISTOGRAMS {
                         ::metrics::histogram!(metric, "result" => "success").record(0.0002);
                     }
@@ -421,12 +422,13 @@ mod tests {
                         for metric in LATENCY_HISTOGRAMS {
                             assert!(text.lines().any(|line| line.starts_with(&format!("{metric}_bucket{{")) && line.contains("le=\"0.00025\"") && line.ends_with(" 1")));
                         }
-                        let timeout_buckets = text.lines().filter(|line| {
-                            line.starts_with(&format!("{connect}_bucket{{"))
-                                && line.contains("result=\"timeout\"")
-                        });
-                        assert!(timeout_buckets.clone().any(|line| line.contains("le=\"30\"") && line.ends_with(" 0")));
-                        assert!(timeout_buckets.clone().any(|line| line.contains("le=\"60\"") && line.ends_with(" 1")));
+                        for (metric, result) in [(connect, "result=\"timeout\""), (duration, "outcome=\"failed\"")] {
+                            let timeout_buckets = text.lines().filter(|line| {
+                                line.starts_with(&format!("{metric}_bucket{{")) && line.contains(result)
+                            });
+                            assert!(timeout_buckets.clone().any(|line| line.contains("le=\"30\"") && line.ends_with(" 0")));
+                            assert!(timeout_buckets.clone().any(|line| line.contains("le=\"60\"") && line.ends_with(" 1")));
+                        }
                     }
                     if let Some(provider) = &exporters.otlp {
                         let provider = provider.clone();
@@ -455,20 +457,22 @@ mod tests {
                             assert_eq!(counter.data_points.len(), series_count);
                             assert!(counter.data_points.iter().all(|point| point.value == Some(Value::AsInt(0))));
                         }
-                        let Data::Histogram(histogram) = find(duration) else { panic!("report duration histogram") };
-                        let point = &histogram.data_points[0];
-                        assert_eq!(point.count, 1);
-                        assert_eq!(point.explicit_bounds, DISCOVERY_REPORT_BUCKETS_SECONDS);
                         for metric in LATENCY_HISTOGRAMS {
                             let Data::Histogram(histogram) = find(metric) else { panic!("{metric} histogram") };
                             let point = histogram.data_points.iter().find(|point| point.sum.is_some_and(|sum| sum < 1.0)).unwrap();
                             assert_eq!(point.count, 1);
                             assert_eq!(point.explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
                         }
-                        let Data::Histogram(histogram) = find(connect) else { panic!("upstream connect histogram") };
-                        let point = histogram.data_points.iter().find(|point| point.sum.is_some_and(|sum| sum > 30.0)).unwrap();
-                        assert_eq!(point.explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
-                        assert!(point.bucket_counts.ends_with(&[1, 0]));
+                        for (metric, bounds) in [
+                            (connect, EGRESS_LATENCY_BUCKETS_SECONDS.as_slice()),
+                            (duration, DISCOVERY_REPORT_BUCKETS_SECONDS.as_slice()),
+                        ] {
+                            let Data::Histogram(histogram) = find(metric) else { panic!("{metric} histogram") };
+                            let point = histogram.data_points.iter().find(|point| point.sum == Some(30.5)).unwrap();
+                            assert_eq!(point.count, 1);
+                            assert_eq!(point.explicit_bounds, bounds);
+                            assert!(point.bucket_counts.ends_with(&[1, 0]));
+                        }
                     }
                     exporters.shutdown().await;
                 }).await;

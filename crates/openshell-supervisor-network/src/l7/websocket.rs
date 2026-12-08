@@ -1799,6 +1799,7 @@ async fn write_text_frame_guarded<W: AsyncWrite + Unpin>(
     policy_name: &str,
     generation_guard: Option<&PolicyGenerationGuard>,
 ) -> WebSocketRelayResult<()> {
+    ensure_generation_guard_current(host, port, policy_name, generation_guard)?;
     tokio::time::timeout(TEXT_MESSAGE_FORWARD_TOTAL_TIMEOUT, async {
         writer.write_all(header).await.map_err(|error| {
             terminate(
@@ -2806,6 +2807,36 @@ network_policies:
                 .expect("reserve after forwarding timeout"),
             WebSocketAssemblyAdmissionOutcome::Admitted(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn reload_before_frame_write_leaves_writer_untouched() {
+        let data = "network_policies: {}\n";
+        let engine = Arc::new(OpaEngine::from_strings(TEST_POLICY, data).expect("test policy"));
+        let generation_guard = engine
+            .generation_guard(engine.current_generation())
+            .expect("generation guard");
+        engine.reload(TEST_POLICY, data).expect("reload policy");
+        let (header, masked) = masked_frame_parts(OPCODE_TEXT, 0, b"stale-frame");
+        let mut writer = ReloadAfterFirstWrite {
+            engine,
+            output: Vec::new(),
+            writes: 0,
+        };
+
+        let error = write_text_frame_guarded(
+            &mut writer,
+            &header,
+            &masked,
+            "gateway.example.test",
+            443,
+            "test-policy",
+            Some(&generation_guard),
+        )
+        .await
+        .expect_err("stale policy must prevent the frame write");
+        assert_eq!(error.cause, WebSocketTerminationCause::PolicyReload);
+        assert_eq!(writer.writes, 0);
     }
 
     #[tokio::test]
