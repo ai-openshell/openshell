@@ -261,7 +261,7 @@ def main():
                 "--network-policy",
             ]
             if args.topology == "shared":
-                command += ["--takeover", args.takeover, "--metrics-port", "9091"]
+                command += ["--takeover", args.takeover, "--metrics-port", "9090"]
             else:
                 command += ["--outage-gateway", "statefulset/listener-e2e"]
             with (evidence / "enabled.log").open("w") as output:

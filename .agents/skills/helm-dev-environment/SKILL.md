@@ -94,8 +94,9 @@ gateway gRPC URL, mounts the token at `--token-file`, and binds `--address`
 (5501) to a plain TCP health listener for the `tcpSocket` probes. Sandbox
 runtimes connect on port 5500.
 Enable `supervisor.metrics.enabled` and allow the scraper through NetworkPolicy
-to collect shared supervisor metrics. Set `OPENSHELL_OTLP_METRICS_ENDPOINT` via
-`supervisor.extraEnv` for direct OTLP export.
+to collect shared supervisor metrics. The chart sets `OPENSHELL_METRICS_PORT`
+and the listener uses the IP address from `--runtime-listen`. Set
+`OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
 `workspace` is reserved and rejected.

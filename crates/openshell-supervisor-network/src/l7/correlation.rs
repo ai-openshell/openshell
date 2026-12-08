@@ -15,6 +15,7 @@ use crate::l7::provider::L7Request;
 use crate::l7::relay::L7EvalContext;
 pub use crate::l7::request_trace::RequestStage;
 use crate::l7::request_trace::RequestTrace;
+use crate::metrics::{Scope, Stage, Timer};
 
 tokio::task_local! {
     static CURRENT_REQUEST: Arc<Mutex<Option<Arc<RequestScope>>>>;
@@ -239,7 +240,27 @@ impl RequestCorrelation {
     }
 
     pub(crate) fn new_http(method: &str, raw_header: &[u8], ctx: &L7EvalContext) -> Self {
-        Self::build(method, raw_header, ctx, uuid::Uuid::new_v4().to_string())
+        Self::build(
+            method,
+            raw_header,
+            ctx,
+            uuid::Uuid::new_v4().to_string(),
+            Timer::new(Stage::Inspection(Scope::Request, "http")),
+        )
+    }
+
+    pub(super) fn with_inspection(
+        request: &L7Request,
+        ctx: &L7EvalContext,
+        inspection: Timer,
+    ) -> Self {
+        Self::build(
+            &request.action,
+            &request.raw_header,
+            ctx,
+            uuid::Uuid::new_v4().to_string(),
+            inspection,
+        )
     }
 
     pub(crate) fn uninspected() -> Self {
@@ -258,11 +279,30 @@ impl RequestCorrelation {
         request_id: String,
     ) -> Self {
         init_request_correlation().expect("request correlation enricher registration");
-        Self::build(&request.action, &request.raw_header, ctx, request_id)
+        Self::build(
+            &request.action,
+            &request.raw_header,
+            ctx,
+            request_id,
+            Timer::new(Stage::Inspection(Scope::Request, "http")),
+        )
     }
 
-    fn build(method: &str, raw_header: &[u8], ctx: &L7EvalContext, request_id: String) -> Self {
-        let trace = RequestTrace::new(&request_id, method, &ctx.host, ctx.port, raw_header);
+    fn build(
+        method: &str,
+        raw_header: &[u8],
+        ctx: &L7EvalContext,
+        request_id: String,
+        inspection: Timer,
+    ) -> Self {
+        let trace = RequestTrace::with_inspection(
+            &request_id,
+            method,
+            &ctx.host,
+            ctx.port,
+            raw_header,
+            inspection,
+        );
         Self::install(RequestScope {
             request_id,
             inspected: true,
@@ -319,7 +359,7 @@ impl RequestCorrelation {
             .map_or_else(tracing::Span::none, |trace| trace.stage(stage))
     }
 
-    pub(crate) fn inspection(&self, update: impl FnOnce(&mut crate::metrics::Timer)) {
+    pub(crate) fn inspection(&self, update: impl FnOnce(&mut Timer)) {
         if let Some(trace) = self
             .scope
             .trace

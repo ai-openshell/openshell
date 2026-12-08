@@ -25,7 +25,7 @@ use crate::l7::rest::WebSocketExtensionMode;
 use crate::l7::{
     EndpointObserver, EnforcementMode, L7Decision, L7EndpointConfig, L7Protocol, L7RequestInfo,
 };
-use crate::metrics::{self, Scope};
+use crate::metrics::{self, Outcome, Scope, Stage, Timer};
 // Test fixtures in child modules build the engine their tunnels pin to.
 #[cfg(test)]
 use crate::policy_engine::PolicyEngine;
@@ -1838,40 +1838,31 @@ where
             None
         };
         let mut jsonrpc_info = if config.protocol.is_jsonrpc_family() {
-            if crate::l7::jsonrpc::jsonrpc_receive_stream_request(&req) {
-                Some(crate::l7::jsonrpc::JsonRpcRequestInfo::receive_stream())
-            } else {
-                match crate::l7::http::read_body_for_inspection(
-                    client,
-                    &mut req,
-                    config.json_rpc_max_body_bytes,
-                )
-                .await
-                {
-                    Ok(body) => Some(crate::l7::jsonrpc::parse_jsonrpc_body_with_options(
-                        &body,
-                        crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
-                    )),
-                    Err(e) => {
-                        if is_benign_connection_error(&e) {
-                            debug!(
-                                host = %ctx.host,
-                                port = ctx.port,
-                                error = %e,
-                                "JSON-RPC L7 connection closed"
-                            );
-                        } else {
-                            let detail = parse_rejection_detail(
-                                &e.to_string(),
-                                ParseRejectionMode::L7Endpoint,
-                            );
-                            {
-                                correlation.record_outcome(HttpOutcome::Denied);
-                            }
-                            emit_parse_rejection(ctx, &detail, "l7-jsonrpc");
-                        }
-                        return Ok(());
+            match crate::l7::jsonrpc::inspect_jsonrpc_request(
+                client,
+                &mut req,
+                config.json_rpc_max_body_bytes,
+                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+                |update| correlation.inspection(update),
+            )
+            .await
+            {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    if is_benign_connection_error(&e) {
+                        debug!(
+                            host = %ctx.host,
+                            port = ctx.port,
+                            error = %e,
+                            "JSON-RPC L7 connection closed"
+                        );
+                    } else {
+                        let detail =
+                            parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
+                        correlation.record_outcome(HttpOutcome::Denied);
+                        emit_parse_rejection(ctx, &detail, "l7-jsonrpc");
                     }
+                    return Ok(());
                 }
             }
         } else {
@@ -3285,6 +3276,11 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let provider =
+        crate::l7::rest::RestProvider::with_options(crate::l7::path::CanonicalizeOptions {
+            allow_encoded_slash: config.allow_encoded_slash,
+            ..Default::default()
+        });
     let mut client_buffer =
         tokio::io::BufReader::with_capacity(CONNECTION_READ_AHEAD_BYTES, client);
     let client = &mut client_buffer;
@@ -3309,16 +3305,35 @@ where
             .endpoint_observation_tx
             .as_ref()
             .and_then(EndpointObservationSender::capture);
-        let parsed = match parse_next_http_request(
-            Box::pin(crate::l7::jsonrpc::parse_jsonrpc_http_request(
-                client,
-                config.json_rpc_max_body_bytes,
-                crate::l7::path::CanonicalizeOptions {
-                    allow_encoded_slash: config.allow_encoded_slash,
-                    ..Default::default()
-                },
-                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
-            )),
+        let (parsed, inspection) = match parse_next_http_request(
+            Box::pin(async {
+                let Some(mut request) = provider.parse_request(client).await? else {
+                    return Ok(None);
+                };
+                // Keep parser rejections outside the HTTP trace while timing
+                // body inspection from the same point as the multi-route relay.
+                let mut inspection = Timer::new(Stage::Inspection(
+                    Scope::Request,
+                    metrics::inspection_type(config.protocol),
+                ));
+                let info = crate::l7::jsonrpc::inspect_jsonrpc_request(
+                    client,
+                    &mut request,
+                    config.json_rpc_max_body_bytes,
+                    crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+                    |update| update(&mut inspection),
+                )
+                .await
+                .inspect_err(|error| {
+                    if !is_benign_connection_error(error) {
+                        inspection.finish(Outcome::Deny);
+                    }
+                })?;
+                Ok(Some((
+                    crate::l7::jsonrpc::JsonRpcHttpRequest { request, info },
+                    inspection,
+                )))
+            }),
             upstream,
             ctx,
         )
@@ -3345,8 +3360,7 @@ where
 
         let req = parsed.request;
         let jsonrpc_info = parsed.info;
-        let correlation = RequestCorrelation::new(&req, ctx);
-        correlation.inspection(|timer| timer.select_inspector(config.protocol));
+        let correlation = RequestCorrelation::with_inspection(&req, ctx, inspection);
         let capture_error = |error| correlation.capture_error(error);
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),

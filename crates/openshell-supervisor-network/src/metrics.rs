@@ -31,7 +31,7 @@ pub fn describe_latency_histograms() {
     describe_histogram!(
         REQUEST_INSPECTION,
         Unit::Seconds,
-        "Local request or message inspection duration before forwarding."
+        "Time to inspect a request or message."
     );
     describe_histogram!(
         UPSTREAM_CONNECT,
@@ -223,4 +223,50 @@ pub(crate) async fn connect<T>(
             .map_or_else(Outcome::from_io, |_| Outcome::Success),
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::pin::pin;
+
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+    use crate::l7::jsonrpc::{JsonRpcInspectionMode, inspect_jsonrpc_request};
+    use crate::l7::provider::{BodyLength, L7Request};
+
+    #[tokio::test]
+    async fn jsonrpc_inspection_pauses_for_body_collection() {
+        describe_latency_histograms();
+        let timer = RefCell::new(Timer::new(Stage::Inspection(Scope::Request, "json-rpc")));
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mut request = L7Request {
+            action: "POST".to_owned(),
+            target: "/rpc".to_owned(),
+            query_params: HashMap::new(),
+            raw_header: format!(
+                "POST /rpc HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes(),
+            body_length: BodyLength::ContentLength(body.len() as u64),
+        };
+        let (mut client, mut workload) = tokio::io::duplex(128);
+        let mut inspect = pin!(inspect_jsonrpc_request(
+            &mut client,
+            &mut request,
+            128,
+            JsonRpcInspectionMode::JsonRpc.into(),
+            |update| update(&mut timer.borrow_mut()),
+        ));
+        assert!(futures::poll!(inspect.as_mut()).is_pending());
+        assert!(timer.borrow().paused.is_some());
+
+        workload.write_all(body).await.unwrap();
+        let info = inspect.await.unwrap();
+        assert!(timer.borrow().paused.is_none());
+        assert_eq!(info.calls[0].method, "ping");
+    }
 }

@@ -206,16 +206,25 @@ struct Args {
     #[arg(long, env = openshell_core::sandbox_env::OTLP_OCSF_PROTOCOL, default_value_t)]
     otlp_ocsf_protocol: OtlpProtocol,
 
-    /// Opt-in address for the shared supervisor's Prometheus /metrics listener.
-    #[arg(long, env = openshell_core::sandbox_env::SUPERVISOR_METRICS_BIND_ADDRESS)]
+    /// Shared supervisor Prometheus port on the --runtime-listen address. Set to 0 to disable.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "OPENSHELL_METRICS_PORT",
+        conflicts_with = "metrics_bind_address"
+    )]
+    metrics_port: u16,
+
+    /// Explicit address for the shared supervisor's Prometheus /metrics listener.
+    #[arg(long)]
     metrics_bind_address: Option<std::net::SocketAddr>,
 
     /// OTLP collector endpoint for shared supervisor metrics.
-    #[arg(long, env = openshell_core::sandbox_env::OTLP_METRICS_ENDPOINT)]
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_ENDPOINT")]
     otlp_metrics_endpoint: Option<String>,
 
     /// OTLP transport for shared supervisor metrics: `grpc` or `http/protobuf`.
-    #[arg(long, env = openshell_core::sandbox_env::OTLP_METRICS_PROTOCOL, default_value_t)]
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_PROTOCOL", default_value_t)]
     otlp_metrics_protocol: OtlpProtocol,
 
     /// OTLP collector endpoint that workload traces are relayed to. Absent
@@ -319,6 +328,21 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..=86_400)
     )]
     attach_request_timeout_seconds: u64,
+}
+
+#[cfg(any(unix, test))]
+impl Args {
+    fn shared_metrics_bind_address(
+        &self,
+        mut runtime_listen: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
+        self.metrics_bind_address.or_else(|| {
+            (self.metrics_port != 0).then(|| {
+                runtime_listen.set_port(self.metrics_port);
+                runtime_listen
+            })
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -1280,6 +1304,56 @@ mod tests {
         assert!(
             Args::try_parse_from(["openshell-supervisor", "--otlp-protocol", "http/json"]).is_err()
         );
+    }
+
+    #[test]
+    fn shared_metrics_port_uses_runtime_listen_address() {
+        test_environment::Environment::new()
+            .set("OPENSHELL_METRICS_PORT", "9191")
+            .run(|| {
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                let runtime_listen = "[::]:5500".parse().unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("[::]:9191".parse().unwrap())
+                );
+
+                let args =
+                    Args::try_parse_from(["openshell-supervisor", "--metrics-port", "0"]).unwrap();
+                assert_eq!(args.shared_metrics_bind_address(runtime_listen), None);
+            });
+    }
+
+    #[test]
+    fn shared_metrics_bind_address_can_use_a_separate_interface() {
+        test_environment::Environment::new()
+            .remove("OPENSHELL_METRICS_PORT")
+            .run(|| {
+                let runtime_listen = "0.0.0.0:5500".parse().unwrap();
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(args.shared_metrics_bind_address(runtime_listen), None);
+
+                let args = Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--metrics-bind-address",
+                    "127.0.0.1:9091",
+                ])
+                .unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9091".parse().unwrap())
+                );
+
+                let error = Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--metrics-bind-address",
+                    "127.0.0.1:9091",
+                    "--metrics-port",
+                    "9191",
+                ])
+                .unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            });
     }
 
     #[tokio::test(flavor = "multi_thread")]

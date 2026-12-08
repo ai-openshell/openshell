@@ -534,17 +534,16 @@ impl InstallationReports {
         &mut self,
         tx: &mpsc::Sender<SupervisorMessage>,
     ) -> Result<(), &'static str> {
-        if let Some(report) = self.next_report() {
-            if tx
+        if let Some(report) = self.next_report()
+            && tx
                 .send(SupervisorMessage {
                     payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
                 })
                 .await
                 .is_err()
-            {
-                self.finish_attempt(ReportOutcome::SendFailed);
-                return Err("outbound channel closed");
-            }
+        {
+            self.finish_attempt(ReportOutcome::SendFailed);
+            return Err("outbound channel closed");
         }
         Ok(())
     }

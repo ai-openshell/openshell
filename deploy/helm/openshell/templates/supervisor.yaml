@@ -110,8 +110,8 @@ spec:
             {{- end }}
           env:
             {{- if $metricsPort }}
-            - name: OPENSHELL_SUPERVISOR_METRICS_BIND_ADDRESS
-              value: {{ printf "%s:%v" $listenHost $metricsPort | quote }}
+            - name: OPENSHELL_METRICS_PORT
+              value: {{ $metricsPort | quote }}
             {{- end }}
             {{- if get $app "enabled" }}
             - name: OPENSHELL_APP_LISTENER_ENABLED

@@ -23,9 +23,9 @@ const ADDITIONS: &str = "openshell_supervisor_app_listener_service_additions_tot
 const UPDATES: &str = "openshell_supervisor_app_listener_service_updates_total";
 const REMOVALS: &str = "openshell_supervisor_app_listener_service_removals_total";
 const FAILURES: &str = "openshell_supervisor_app_listener_service_registration_failures_total";
-const EGRESS_LATENCY_BUCKETS_SECONDS: [f64; 17] = [
+const EGRESS_LATENCY_BUCKETS_SECONDS: [f64; 19] = [
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
-    5.0, 10.0, 15.0,
+    5.0, 10.0, 15.0, 30.0, 60.0,
 ];
 
 #[derive(Clone, Copy)]
@@ -315,6 +315,8 @@ mod tests {
                     for metric in LATENCY_HISTOGRAMS {
                         ::metrics::histogram!(metric, "result" => "success").record(0.0002);
                     }
+                    let connect = "openshell_supervisor_upstream_connect_duration_seconds";
+                    ::metrics::histogram!(connect, "route" => "proxy", "result" => "timeout").record(30.5);
 
                     if let Some(address) = address {
                         let text = scrape(address).await;
@@ -327,6 +329,12 @@ mod tests {
                         for metric in LATENCY_HISTOGRAMS {
                             assert!(text.lines().any(|line| line.starts_with(&format!("{metric}_bucket{{")) && line.contains("le=\"0.00025\"") && line.ends_with(" 1")));
                         }
+                        let timeout_buckets = text.lines().filter(|line| {
+                            line.starts_with(&format!("{connect}_bucket{{"))
+                                && line.contains("result=\"timeout\"")
+                        });
+                        assert!(timeout_buckets.clone().any(|line| line.contains("le=\"30\"") && line.ends_with(" 0")));
+                        assert!(timeout_buckets.clone().any(|line| line.contains("le=\"60\"") && line.ends_with(" 1")));
                     }
                     if let Some(provider) = &exporters.otlp {
                         let provider = provider.clone();
@@ -357,10 +365,14 @@ mod tests {
                         assert_eq!(point.explicit_bounds, openshell_otel::LATENCY_BUCKETS_SECONDS);
                         for metric in LATENCY_HISTOGRAMS {
                             let Data::Histogram(histogram) = find(metric) else { panic!("{metric} histogram") };
-                            let point = &histogram.data_points[0];
+                            let point = histogram.data_points.iter().find(|point| point.sum.is_some_and(|sum| sum < 1.0)).unwrap();
                             assert_eq!(point.count, 1);
                             assert_eq!(point.explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
                         }
+                        let Data::Histogram(histogram) = find(connect) else { panic!("upstream connect histogram") };
+                        let point = histogram.data_points.iter().find(|point| point.sum.is_some_and(|sum| sum > 30.0)).unwrap();
+                        assert_eq!(point.explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
+                        assert!(point.bucket_counts.ends_with(&[1, 0]));
                     }
                     exporters.shutdown().await;
                 }).await;

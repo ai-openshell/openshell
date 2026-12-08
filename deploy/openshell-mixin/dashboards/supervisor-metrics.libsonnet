@@ -130,7 +130,7 @@ local series(id, title, description, x, y, unit, targets, w=12) =
              w=8),
       series(37,
              'Request inspection p95',
-             'Local processing time for inspected HTTP requests and WebSocket messages before forwarding.',
+             'Time to inspect HTTP requests and WebSocket messages. Streaming HTTP requests are measured through the end of request-body inspection.',
              8,
              y + 23,
              's',

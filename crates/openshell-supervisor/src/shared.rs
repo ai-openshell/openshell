@@ -24,6 +24,10 @@ fn run_platform(args: crate::Args) -> Result<()> {
     use std::sync::atomic::AtomicBool;
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
+    let runtime_listen = args
+        .runtime_listen
+        .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
+    let metrics_bind_address = args.shared_metrics_bind_address(runtime_listen);
     let address = args
         .address
         .ok_or_else(|| miette::miette!("--address is required for --mode=shared"))?;
@@ -33,9 +37,6 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
-    let runtime_listen = args
-        .runtime_listen
-        .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
     // `--session-root` keeps its established flag name.
     let instance_root = args
         .session_root
@@ -126,7 +127,7 @@ from sandbox runtimes)",
             limits,
         };
         let metrics = openshell_supervisor::metrics::Exporters::start(
-            args.metrics_bind_address,
+            metrics_bind_address,
             args.otlp_metrics_endpoint.as_deref(),
             args.otlp_metrics_protocol,
             args.gateway_name.as_deref(),

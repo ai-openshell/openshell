@@ -1140,7 +1140,11 @@ where
         correlation,
         request_span: None,
         track_request_span: live_body.is_none(),
-        pending_inspection: correlation,
+        pending_inspection: if live_body.is_none() {
+            correlation
+        } else {
+            None
+        },
         transport_failed: false,
         read_eof: false,
     };
