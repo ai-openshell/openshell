@@ -3760,8 +3760,10 @@ message PeerNotifyConfigUpdateRequest {
     string workspace = 2;
     bool all_connected = 3;
     PeerConfigProviderTarget provider = 4;
-    // Best-effort invalidation of derived discovery indexes; independent of config push.
-    bool discovery = 5;
+    // Best-effort invalidation of a workspace's derived discovery index,
+    // independent of config push. All-workspaces explicitly invalidates every
+    // cached workspace for a global routing change.
+    openshell.datamodel.v1.WorkspaceSelector discovery = 5;
   }
 }
 

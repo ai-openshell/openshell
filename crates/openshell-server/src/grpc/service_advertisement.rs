@@ -305,7 +305,7 @@ pub async fn accept(
         )
         .await
         .map_err(|_| Status::unavailable("service installation write failed"))?;
-    crate::config_delivery::discovery_changed(state);
+    crate::config_delivery::discovery_changed(state, Some(sandbox.object_workspace()));
     Ok(())
 }
 
@@ -505,7 +505,7 @@ async fn cleanup_record(state: &Arc<ServerState>, record: ObjectRecord) -> Resul
         .delete_if(OBJECT_TYPE, &current.id, current.resource_version)
         .await
         .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
-    crate::config_delivery::discovery_changed(state);
+    crate::config_delivery::discovery_changed(state, Some(&record.workspace));
     Ok(())
 }
 

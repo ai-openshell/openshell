@@ -22,6 +22,7 @@ type Frame = Option<(u64, Result<ServiceRouteSnapshot, Status>)>;
 
 pub(super) struct Slot {
     pub index: tokio::sync::Mutex<Index>,
+    changes: tokio::sync::watch::Sender<u64>,
     frame: tokio::sync::watch::Sender<Frame>,
     usage: std::sync::Mutex<Usage>,
 }
@@ -43,12 +44,22 @@ impl Slot {
     pub fn new() -> Self {
         Self {
             index: tokio::sync::Mutex::new(Index::default()),
+            changes: tokio::sync::watch::channel(0).0,
             frame: tokio::sync::watch::channel(None).0,
             usage: std::sync::Mutex::new(Usage {
                 used_at: tokio::time::Instant::now(),
                 running: false,
             }),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    pub fn invalidate(&self) {
+        self.changes
+            .send_modify(|generation| *generation = generation.saturating_add(1));
     }
 
     pub fn publish(&self, generation: u64, result: Result<ServiceRouteSnapshot, Status>) {
@@ -62,7 +73,7 @@ impl Slot {
     ) -> Result<ServiceRouteSnapshot, Status> {
         // A read waits for changes known at admission, not for a globally
         // quiet fleet. Later writes must not indefinitely postpone this read.
-        let required_generation = *state.discovery.changes.borrow();
+        let required_generation = self.generation();
         let start = {
             let mut usage = self.usage.lock().expect("discovery index usage lock");
             usage.used_at = tokio::time::Instant::now();
@@ -75,7 +86,7 @@ impl Slot {
         if start {
             let weak_slot = Arc::downgrade(self);
             let weak_state = Arc::downgrade(state);
-            let mut changes = state.discovery.changes.subscribe();
+            let mut changes = self.changes.subscribe();
             let workspace = workspace.to_string();
             tokio::spawn(async move {
                 loop {
@@ -184,6 +195,17 @@ impl Slot {
     }
 }
 
+enum RefreshError {
+    Storage(crate::persistence::PersistenceError),
+    Route(Status),
+}
+
+impl From<Status> for RefreshError {
+    fn from(status: Status) -> Self {
+        Self::Route(status)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     view: ObjectView,
@@ -223,19 +245,24 @@ impl Index {
         {
             self.refreshes += 1;
         }
-        let result = self.refresh_inner(state, workspace).await;
-        if result.is_err() {
-            self.view = ObjectView::default();
-            self.authority = ObjectView::default();
+        match self.refresh_inner(state, workspace).await {
+            Ok(snapshot) => Ok(snapshot),
+            Err(RefreshError::Storage(error)) => {
+                if matches!(error, crate::persistence::PersistenceError::ViewCapacity) {
+                    self.view = ObjectView::default();
+                    self.authority = ObjectView::default();
+                }
+                Err(storage_status(error))
+            }
+            Err(RefreshError::Route(status)) => Err(status),
         }
-        result
     }
 
     async fn refresh_inner(
         &mut self,
         state: &ServerState,
         workspace: &str,
-    ) -> Result<ServiceRouteSnapshot, Status> {
+    ) -> Result<ServiceRouteSnapshot, RefreshError> {
         let changes = self
             .view
             .synchronize(
@@ -249,7 +276,7 @@ impl Index {
                 state.discovery.max_workspace_cache_bytes,
             )
             .await
-            .map_err(storage_status)?;
+            .map_err(RefreshError::Storage)?;
         for changed in changes {
             if changed.object_type == Sandbox::object_type()
                 && let Some(record) = self.view.records.get_mut(&changed.id)
@@ -304,7 +331,7 @@ impl Index {
                     .saturating_sub(self.view.cache_bytes()),
             )
             .await
-            .map_err(storage_status)?;
+            .map_err(RefreshError::Storage)?;
         let names = self
             .view
             .records
@@ -378,7 +405,7 @@ impl Index {
                 current,
             )?);
         }
-        finish_snapshot(routes)
+        finish_snapshot(routes).map_err(RefreshError::Route)
     }
 }
 

@@ -238,6 +238,7 @@ pub(super) async fn expose_service_endpoint(
     };
 
     if state.config.supervisor_app_listener.enabled {
+        crate::config_delivery::discovery_changed(state, Some(workspace));
         crate::config_delivery::publish_sandbox(state, sandbox.object_id());
     }
     let mut endpoint = endpoint;
@@ -419,6 +420,7 @@ pub(super) async fn handle_delete_service(
             .service_route_index
             .remove(workspace, sandbox_name, &req.name);
         if state.config.supervisor_app_listener.enabled {
+            crate::config_delivery::discovery_changed(state, Some(workspace));
             crate::config_delivery::publish_sandbox(state, &endpoint.sandbox_id);
         }
         service_routing::emit_service_endpoint_delete_event(&endpoint);

@@ -2638,7 +2638,10 @@ records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITI
 
 Discovery reads a maintained route index that joins declarations with installed
 attachment state without rebuilding policy or provider configuration. Committed
-routing changes invalidate cached views locally and notify peer gateways. A
+routing changes invalidate only the affected workspace's view locally and on
+peer gateways. Policy/provider-only configuration pushes do not trigger discovery
+refreshes. Transient storage errors retain synchronized inputs for incremental
+retry, while failed reads still return errors rather than partial snapshots. A
 30-second recovery synchronization handles missed notifications. Refresh hints
 are generated in memory; supervisor serving does not depend on those hints or
 control-plane availability.

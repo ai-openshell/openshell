@@ -477,11 +477,15 @@ remain errors rather than empty replacements.
 
 The index retains at most 16 workspaces and allows four concurrent refreshes.
 Committed declarations, installation reports, and session changes invalidate
-local indexes and send coalesced, authenticated notifications to all peer gateways,
-independently of configuration-push mode. Notifications never refanout. A
+the affected workspace's local index and send coalesced, authenticated workspace
+notifications to peer gateways, independently of configuration-push mode.
+Policy/provider-only configuration pushes do not invalidate discovery indexes.
+Notifications never refanout. A
 30-second durable synchronization recovers missed notifications and changes made
 outside these publication paths; failures remain errors until synchronization
-recovers. Routine owner heartbeats do not trigger scans. Refresh hints are renewed
+recovers. Transient errors retain synchronized inputs for an incremental retry;
+capacity overflow clears them to release memory. Errors never publish a partial
+view. Routine owner heartbeats do not trigger scans. Refresh hints are renewed
 from the indexed routes in memory. Watch authorization continues to be checked
 separately every second.
 Unused workers stop after five seconds and restart on demand. Initial hydration

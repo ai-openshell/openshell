@@ -2239,6 +2239,7 @@ struct ConfigPushSetup {
 /// publication cannot strand the record; the lifetime guard moves into the
 /// session task or drops with early cleanup.
 struct SessionSetup {
+    workspace: String,
     advertises_services: bool,
     state: Arc<ServerState>,
     sandbox_id: String,
@@ -2258,6 +2259,7 @@ struct SessionSetup {
 
 async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     let SessionSetup {
+        workspace,
         advertises_services,
         state,
         sandbox_id,
@@ -2360,7 +2362,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
             ));
         }
     }
-    crate::config_delivery::discovery_changed(&state);
+    crate::config_delivery::discovery_changed(&state, Some(&workspace));
     if let Some(bootstrap) = bootstrap_in_flight {
         state.supervisor_sessions.begin_config_bootstrap(
             &sandbox_id,
@@ -2539,7 +2541,15 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         drop(inbound);
         // Every removal path ends this task, including supersede and disconnect.
         crate::config_delivery::unregister_session(&state, &sandbox_id, &session_id);
-        finish_supervisor_session(&state, &sandbox_id, &session_id, exit, &owner_guard).await;
+        finish_supervisor_session(
+            &state,
+            &workspace,
+            &sandbox_id,
+            &session_id,
+            exit,
+            &owner_guard,
+        )
+        .await;
     });
 
     Ok(())
@@ -2666,6 +2676,7 @@ pub async fn handle_connect_supervisor(
     > = Box::pin(tokio_stream::StreamExt::map(ReceiverStream::new(rx), Ok));
 
     let setup = SessionSetup {
+        workspace: sandbox.object_workspace().to_string(),
         advertises_services: state.config.supervisor_app_listener.enabled
             && hello.supports_service_advertisements,
         state: Arc::clone(state),
@@ -2690,6 +2701,24 @@ pub async fn handle_connect_supervisor(
     Ok(Response::new(stream))
 }
 
+async fn application_workspace(state: &ServerState, sandbox_id: &str) -> Option<String> {
+    if !state.config.supervisor_app_listener.enabled {
+        return None;
+    }
+    // Notifications are hints; the recovery scan covers a missed lookup. Read the
+    // small installation record instead of the sandbox's complete configuration.
+    state
+        .store
+        .get(
+            crate::grpc::service_advertisement::OBJECT_TYPE,
+            &format!("service-installation:{sandbox_id}"),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|record| record.workspace)
+}
+
 pub async fn handle_report_main_process_exit(
     state: &Arc<ServerState>,
     request: Request<ReportMainProcessExitRequest>,
@@ -2705,12 +2734,15 @@ pub async fn handle_report_main_process_exit(
     if let Some(principal) = principal.as_ref() {
         crate::auth::guard::ensure_sandbox_principal_scope(principal, &report.sandbox_id)?;
     }
+    let workspace = application_workspace(state, &report.sandbox_id).await;
     state
         .compute
         .report_main_process_exit(&report.sandbox_id, &report.instance_id, report.exit_code)
         .await
         .map_err(Status::failed_precondition)?;
-    crate::config_delivery::discovery_changed(state);
+    if let Some(workspace) = workspace {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     Ok(Response::new(ReportMainProcessExitResponse {}))
 }
 
@@ -2729,6 +2761,7 @@ pub async fn handle_finalize_main_process_exit(
     if let Some(principal) = principal.as_ref() {
         crate::auth::guard::ensure_sandbox_principal_scope(principal, &report.sandbox_id)?;
     }
+    let workspace = application_workspace(state, &report.sandbox_id).await;
     state
         .compute
         .finalize_main_process_exit(&report.sandbox_id, &report.instance_id)
@@ -2745,7 +2778,9 @@ pub async fn handle_finalize_main_process_exit(
         .cleanup_finalized_ephemeral_sandbox(&report.sandbox_id, &report.instance_id)
         .await
         .map_err(Status::internal)?;
-    crate::config_delivery::discovery_changed(state);
+    if let Some(workspace) = workspace {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     if !session_finalized {
         return Err(Status::failed_precondition(
             "supervisor session is not connected",
@@ -2804,6 +2839,7 @@ enum SessionLoopExit {
 /// Remove an ended session, release its ownership, and update the sandbox.
 async fn finish_supervisor_session(
     state: &Arc<ServerState>,
+    workspace: &str,
     sandbox_id: &str,
     session_id: &str,
     exit: SessionLoopExit,
@@ -2839,7 +2875,7 @@ async fn finish_supervisor_session(
     if let Err(err) = owner_index.release_if_current(owner_guard).await {
         warn!(sandbox_id, session_id, error = %err, "supervisor session: failed to release owner record");
     }
-    crate::config_delivery::discovery_changed(state);
+    crate::config_delivery::discovery_changed(state, Some(workspace));
     let Some(terminal_finalized) = terminal_finalized else {
         info!(
             sandbox_id,
@@ -3432,6 +3468,7 @@ mod tests {
             SHUTDOWN_HANDOFF_GRACE / 5,
             finish_supervisor_session(
                 &state,
+                "default",
                 "sb-unredirected",
                 "session-unredirected",
                 SessionLoopExit::GatewayShutdown { redirected: false },
@@ -3457,6 +3494,7 @@ mod tests {
         let finish = tokio::spawn(async move {
             finish_supervisor_session(
                 &finish_state,
+                "default",
                 "sb-redirected",
                 "session-redirected",
                 SessionLoopExit::GatewayShutdown { redirected: true },
@@ -3529,6 +3567,7 @@ mod tests {
             SHUTDOWN_HANDOFF_GRACE / 5,
             finish_supervisor_session(
                 &state,
+                "default",
                 "sb-not-ready",
                 "session-not-ready",
                 SessionLoopExit::GatewayShutdown { redirected: true },
@@ -6223,7 +6262,15 @@ mod tests {
         .expect("the next renewal finds the record taken");
         assert_eq!(exit, SessionLoopExit::Other);
         drop(session);
-        finish_supervisor_session(&state, "sb-moved", "session-replaced", exit, &owner_guard).await;
+        finish_supervisor_session(
+            &state,
+            "default",
+            "sb-moved",
+            "session-replaced",
+            exit,
+            &owner_guard,
+        )
+        .await;
 
         assert!(!state.supervisor_sessions.has_session("sb-moved"));
         let owner = owners.read("sb-moved").await.unwrap().unwrap();

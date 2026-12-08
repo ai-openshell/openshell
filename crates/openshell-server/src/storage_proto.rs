@@ -254,8 +254,9 @@ mod tests {
     // Installation acknowledgements and peer discovery invalidation extend
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
+    // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "41ef224a19f0fb935a3f21ac681f7552161b82512010a6acec14146029980ae1";
+        "4d25bcb2e7683a6c5f67cfeb14868d29e8853d392aa6631a783ecfd7da9faf44";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =

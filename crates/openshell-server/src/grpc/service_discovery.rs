@@ -47,20 +47,18 @@ type CacheSlot = Arc<index::Slot>;
 #[derive(Debug)]
 pub struct DiscoveryState {
     max_workspace_cache_bytes: usize,
-    changes: tokio::sync::watch::Sender<u64>,
     max_watches_per_principal: usize,
     unary: Arc<tokio::sync::Semaphore>,
     collections: Arc<tokio::sync::Semaphore>,
     shares: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    cache: tokio::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
 }
 
 impl Default for DiscoveryState {
     fn default() -> Self {
         Self {
-            changes: tokio::sync::watch::channel(0).0,
             max_workspace_cache_bytes: openshell_core::config::DiscoveryLimits::default()
                 .max_workspace_cache_bytes,
             max_watches_per_principal: openshell_core::config::DiscoveryLimits::default()
@@ -68,7 +66,7 @@ impl Default for DiscoveryState {
             unary: Arc::new(tokio::sync::Semaphore::new(MAX_UNARY)),
             collections: Arc::new(tokio::sync::Semaphore::new(MAX_COLLECTIONS)),
             shares: std::sync::Mutex::default(),
-            cache: tokio::sync::Mutex::default(),
+            cache: std::sync::Mutex::default(),
         }
     }
 }
@@ -88,9 +86,20 @@ fn principal_key(principal: &Principal) -> Result<String, Status> {
 }
 
 impl DiscoveryState {
-    pub(crate) fn invalidate(&self) {
-        self.changes
-            .send_modify(|generation| *generation = generation.saturating_add(1));
+    pub(crate) fn invalidate(&self, workspace: Option<&str>) {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(workspace) = workspace {
+            if let Some((_, slot)) = cache.get(workspace) {
+                slot.invalidate();
+            }
+        } else {
+            for (_, slot) in cache.values() {
+                slot.invalidate();
+            }
+        }
     }
 
     pub fn new(limits: &openshell_core::config::DiscoveryLimits) -> Result<Self, &'static str> {
@@ -190,8 +199,11 @@ impl DiscoveryState {
         Ok(permits)
     }
 
-    async fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
-        let mut cache = self.cache.lock().await;
+    fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = tokio::time::Instant::now();
         if let Some((used, slot)) = cache.get_mut(workspace) {
             *used = now;
@@ -221,8 +233,7 @@ async fn cached_snapshot(
 ) -> Result<ServiceRouteSnapshot, Status> {
     state
         .discovery
-        .slot(workspace)
-        .await?
+        .slot(workspace)?
         .read(state, workspace)
         .await
 }
@@ -628,9 +639,9 @@ pub async fn watch(
 /// Test-only synchronization; public RPCs read the maintained frame.
 #[cfg(test)]
 async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
-    let slot = state.discovery.slot(workspace).await?;
+    let slot = state.discovery.slot(workspace)?;
     let result = slot.index.lock().await.refresh(state, workspace).await;
-    slot.publish(*state.discovery.changes.borrow(), result.clone());
+    slot.publish(slot.generation(), result.clone());
     result
 }
 
@@ -1475,7 +1486,7 @@ mod tests {
             .delete(OBJECT_TYPE, "service-installation:sandbox")
             .await
             .unwrap();
-        state.discovery.invalidate();
+        state.discovery.invalidate(None);
         assert!(
             cached_snapshot(&state, "default")
                 .await

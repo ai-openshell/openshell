@@ -122,7 +122,7 @@ async fn hints_refresh_without_one_second_scans_and_missed_notifications_have_a_
             .len(),
         1
     );
-    let slot = state.discovery.slot("default").await.unwrap();
+    let slot = state.discovery.slot("default").unwrap();
     let first = slot.index.lock().await.refreshes;
     let mut frame = slot.frame.borrow().clone().unwrap();
     frame.1.as_mut().unwrap().routes[0].expires_at =
@@ -183,7 +183,7 @@ async fn hints_refresh_without_one_second_scans_and_missed_notifications_have_a_
     );
     assert_eq!(slot.index.lock().await.refreshes, first + 1);
     slot.publish(
-        *state.discovery.changes.borrow(),
+        state.discovery.slot("default").unwrap().generation(),
         Err(Status::unavailable("synchronization failed")),
     );
     assert_eq!(
@@ -244,21 +244,34 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
         .await
         .unwrap();
     let mut request = Request::new(PeerNotifyConfigUpdateRequest {
-        scope: Some(Scope::Discovery(true)),
+        scope: Some(Scope::Discovery(openshell_core::proto::WorkspaceSelector {
+            selection: Some(
+                openshell_core::proto::workspace_selector::Selection::Workspace("default".into()),
+            ),
+        })),
     });
-    let before = *state.discovery.changes.borrow();
+    let before = state.discovery.slot("default").unwrap().generation();
     assert_eq!(
         crate::config_delivery::handle_peer_notify_config_update(
             &state,
             Request::new(PeerNotifyConfigUpdateRequest {
-                scope: Some(Scope::Discovery(true))
+                scope: Some(Scope::Discovery(openshell_core::proto::WorkspaceSelector {
+                    selection: Some(
+                        openshell_core::proto::workspace_selector::Selection::Workspace(
+                            "default".into()
+                        )
+                    )
+                }))
             })
         )
         .unwrap_err()
         .code(),
         tonic::Code::PermissionDenied
     );
-    assert_eq!(*state.discovery.changes.borrow(), before);
+    assert_eq!(
+        state.discovery.slot("default").unwrap().generation(),
+        before
+    );
     request
         .extensions_mut()
         .insert(Principal::Peer(PeerPrincipal {
@@ -266,7 +279,10 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
             pod_uid: "other-pod".into(),
         }));
     crate::config_delivery::handle_peer_notify_config_update(&state, request).unwrap();
-    assert_eq!(*state.discovery.changes.borrow(), before + 1);
+    assert_eq!(
+        state.discovery.slot("default").unwrap().generation(),
+        before + 1
+    );
     assert!(
         cached_snapshot(&state, "default")
             .await
@@ -301,7 +317,7 @@ async fn ongoing_notifications_do_not_starve_an_already_admitted_read() {
     let (state, owner, report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
     let snapshot = cached_snapshot(&state, "default").await.unwrap();
-    let slot = state.discovery.slot("default").await.unwrap();
+    let slot = state.discovery.slot("default").unwrap();
     let busy = state
         .discovery
         .collections
@@ -309,15 +325,15 @@ async fn ongoing_notifications_do_not_starve_an_already_admitted_read() {
         .acquire_many_owned(u32::try_from(MAX_COLLECTIONS).unwrap())
         .await
         .unwrap();
-    state.discovery.invalidate();
-    let admitted = *state.discovery.changes.borrow();
+    state.discovery.invalidate(Some("default"));
+    let admitted = state.discovery.slot("default").unwrap().generation();
     let mut read = Box::pin(cached_snapshot(&state, "default"));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut read)
             .await
             .is_err()
     );
-    state.discovery.invalidate();
+    state.discovery.invalidate(Some("default"));
     // A consistent frame that covers this caller's invalidation is sufficient,
     // even if a later write has queued another background synchronization.
     slot.publish(admitted, Ok(snapshot));
@@ -594,7 +610,7 @@ async fn unused_workers_stop_polling_and_restart_on_demand() {
     tokio::task::yield_now().await;
     tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
-    let slot = state.discovery.slot("default").await.unwrap();
+    let slot = state.discovery.slot("default").unwrap();
     assert!(!slot.usage.lock().unwrap().running);
     let stopped_at = slot.index.lock().await.refreshes;
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -706,4 +722,118 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
     second_store.close().await;
     first_store.close().await;
     schema.drop_schema().await;
+}
+
+#[tokio::test]
+async fn transient_storage_errors_preserve_indexes_without_publishing_stale_routes() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    assert_eq!(
+        cached_snapshot(&state, "default")
+            .await
+            .unwrap()
+            .routes
+            .len(),
+        1
+    );
+    let slot = state.discovery.slot("default").unwrap();
+    let (versions, authority, endpoint_payload) = {
+        let index = slot.index.lock().await;
+        (
+            index.view.versions.len(),
+            index.authority.versions.len(),
+            index.view.records["endpoint"].payload.as_ptr() as usize,
+        )
+    };
+    state
+        .store
+        .execute_for_test("ALTER TABLE objects RENAME COLUMN payload TO unavailable_payload")
+        .await;
+    state.discovery.invalidate(Some("default"));
+    assert_eq!(
+        cached_snapshot(&state, "default").await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    {
+        let index = slot.index.lock().await;
+        assert_eq!(index.view.versions.len(), versions);
+        assert_eq!(index.authority.versions.len(), authority);
+        assert_eq!(
+            index.view.records["endpoint"].payload.as_ptr() as usize,
+            endpoint_payload
+        );
+    }
+    state
+        .store
+        .execute_for_test("ALTER TABLE objects RENAME COLUMN unavailable_payload TO payload")
+        .await;
+    state.discovery.invalidate(Some("default"));
+    assert_eq!(
+        cached_snapshot(&state, "default")
+            .await
+            .unwrap()
+            .routes
+            .len(),
+        1
+    );
+    assert_eq!(
+        slot.index.lock().await.view.records["endpoint"]
+            .payload
+            .as_ptr() as usize,
+        endpoint_payload
+    );
+}
+
+#[tokio::test]
+async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_changes() {
+    use crate::auth::principal::PeerPrincipal;
+    use openshell_core::proto::{
+        PeerNotifyConfigUpdateRequest, WorkspaceSelector, peer_notify_config_update_request::Scope,
+        workspace_selector::Selection,
+    };
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    cached_snapshot(&state, "default").await.unwrap();
+    cached_snapshot(&state, "unrelated").await.unwrap();
+    let changed = state.discovery.slot("default").unwrap();
+    let unrelated = state.discovery.slot("unrelated").unwrap();
+    let changed_before = changed.generation();
+    let unrelated_before = unrelated.generation();
+    let unrelated_refreshes = unrelated.index.lock().await.refreshes;
+    crate::config_delivery::publish_sandbox(&state, "sandbox");
+    crate::config_delivery::publish_provider(&state, "default", "provider");
+    crate::config_delivery::publish_workspace(&state, "default");
+    assert_eq!(changed.generation(), changed_before);
+    assert_eq!(unrelated.generation(), unrelated_before);
+    let cached = state.discovery.cache.lock().unwrap().len();
+    state.discovery.invalidate(Some("not-cached"));
+    assert_eq!(state.discovery.cache.lock().unwrap().len(), cached);
+    let notify = |selection| {
+        let mut request = Request::new(PeerNotifyConfigUpdateRequest {
+            scope: Some(Scope::Discovery(WorkspaceSelector { selection })),
+        });
+        request
+            .extensions_mut()
+            .insert(Principal::Peer(PeerPrincipal {
+                replica_id: "peer".into(),
+                pod_uid: "peer-pod".into(),
+            }));
+        crate::config_delivery::handle_peer_notify_config_update(&state, request)
+    };
+    assert_eq!(
+        notify(None).unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    notify(Some(Selection::Workspace("default".into()))).unwrap();
+    cached_snapshot(&state, "default").await.unwrap();
+    cached_snapshot(&state, "unrelated").await.unwrap();
+    assert_eq!(changed.generation(), changed_before + 1);
+    assert_eq!(unrelated.generation(), unrelated_before);
+    assert_eq!(unrelated.index.lock().await.refreshes, unrelated_refreshes);
+    notify(Some(Selection::AllWorkspaces(
+        openshell_core::proto::AllWorkspaces::default(),
+    )))
+    .unwrap();
+    assert_eq!(changed.generation(), changed_before + 2);
+    assert_eq!(unrelated.generation(), unrelated_before + 1);
 }

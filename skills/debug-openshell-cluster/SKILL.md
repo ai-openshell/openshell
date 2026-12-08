@@ -1969,7 +1969,10 @@ refreshes; idle workers stop after five seconds and restart on demand. Reader
 cancellation does not cancel initial hydration. `UNAVAILABLE` includes storage,
 synchronization and index readiness failure; ready Pods do not establish healthy
 public ingress. Frames refresh on committed changes and authenticated peer
-notifications, with a 30-second recovery scan. Refresh hints advance in memory.
+notifications scoped to the affected workspace, with a 30-second recovery scan.
+Policy/provider-only pushes do not wake discovery indexes. Transient read errors
+retain synchronized inputs for incremental retry; cache-capacity overflow clears
+them. Refresh hints advance in memory.
 Unary limits remain 16 total,
 four per principal and eight per explicit workspace; watches default to 128 total,
 64 per principal and 16 per explicit workspace. `RESOURCE_EXHAUSTED` also covers
