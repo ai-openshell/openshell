@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use metrics::{
     Gauge, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
-use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
+use metrics_util::layers::FanoutBuilder;
 use openshell_supervisor_control::warm_pool::metrics as warm_pool;
 use tonic::{Code, Status};
 
@@ -63,6 +64,12 @@ const LABEL_ROUTE: &str = "route";
 const LABEL_SCOPE: &str = "scope";
 const LABEL_OVERDUE: &str = "overdue";
 
+/// Buckets from 1 ms to 15 s. The top buckets cover the 10 s relay claim and
+/// lock timeouts and the 15 s routed-relay wait.
+const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
+];
+
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
 const BUCKETED_HISTOGRAMS: [&str; 7] = [
@@ -73,6 +80,20 @@ const BUCKETED_HISTOGRAMS: [&str; 7] = [
     MUTATION_LOCK_WAIT_SECONDS,
     MUTATION_LOCK_HOLD_SECONDS,
     warm_pool::CLAIM_DURATION_SECONDS,
+];
+
+/// Existing Prometheus summaries that already use explicit OTLP buckets.
+const OTLP_ONLY_BUCKETED_HISTOGRAMS: &[&str] = &[
+    "openshell_server_grpc_request_duration_seconds",
+    "openshell_server_http_request_duration_seconds",
+    "openshell_server_readiness_database_probe_duration_seconds",
+    "openshell_gateway_interceptor_latency_seconds",
+    "openshell_supervisor_config_queue_wait_seconds",
+];
+
+pub(crate) const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
+    (&BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
+    (OTLP_ONLY_BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
 ];
 
 /// Protocol the supervisor is asked to relay. Never label metrics with the target address.
@@ -250,7 +271,12 @@ pub struct RelayCapacity {
 
 /// Apply the bucket overrides. Tests build local recorders from the same builder.
 pub fn configure_exporter(builder: PrometheusBuilder) -> Result<PrometheusBuilder, BuildError> {
-    openshell_otel::configure_prometheus_histograms(builder, &BUCKETED_HISTOGRAMS)
+    BUCKETED_HISTOGRAMS
+        .iter()
+        .try_fold(builder, |builder, name| {
+            builder
+                .set_buckets_for_metric(Matcher::Full((*name).to_owned()), &LATENCY_BUCKETS_SECONDS)
+        })
 }
 
 /// Install the process-wide recorder, then describe and zero-initialize the catalog. Call
@@ -266,9 +292,23 @@ pub fn install_global_recorder(
         return Ok(None);
     }
     let prometheus = prometheus
-        .then(|| configure_exporter(PrometheusBuilder::new()))
+        .then(|| {
+            configure_exporter(PrometheusBuilder::new()).map(PrometheusBuilder::build_recorder)
+        })
         .transpose()?;
-    let handle = openshell_otel::install_metrics_recorder(prometheus, otlp)?;
+    let handle = prometheus.as_ref().map(|recorder| recorder.handle());
+    match (prometheus, otlp) {
+        (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
+            FanoutBuilder::default()
+                .add_recorder(prometheus)
+                .add_recorder(otlp)
+                .build(),
+        )
+        .map_err(|_| metrics::SetRecorderError(()))?,
+        (Some(prometheus), None) => metrics::set_global_recorder(prometheus)?,
+        (None, Some(otlp)) => metrics::set_global_recorder(otlp)?,
+        (None, None) => {}
+    }
     describe_and_initialize(relay, mutation_lock_connections);
     Ok(handle)
 }
@@ -943,7 +983,6 @@ mod tests {
 
     #[test]
     fn recorder_modes_preserve_gateway_metric_values() {
-        use openshell_otel::LATENCY_BUCKETS_SECONDS;
         use opentelemetry::metrics::MeterProvider as _;
         use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
         use opentelemetry_sdk::metrics::{
@@ -956,7 +995,7 @@ mod tests {
                 let provider = SdkMeterProvider::builder()
                     .with_reader(PeriodicReader::builder(exporter.clone()).build())
                     .build();
-                let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test")));
+                let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test"), OTLP_HISTOGRAM_BUCKETS));
                 let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, None).unwrap();
                 let requests = counter!("openshell_server_grpc_requests_total", "method" => "ListSandboxes", "code" => "0");
                 requests.increment(2);

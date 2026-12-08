@@ -18,7 +18,7 @@ openshell-credential-issuer = { path = "../openshell-credential-issuer" }
 openshell-extension-core = { path = "../openshell-extension-core" }
 openshell-gateway-interceptors = { path = "../openshell-gateway-interceptors" }
 openshell-ocsf = { path = "../openshell-ocsf" }
-openshell-otel = { path = "../openshell-otel", features = ["metric-recorder"] }
+openshell-otel = { path = "../openshell-otel" }
 openshell-policy = { path = "../openshell-policy" }
 openshell-prover = { path = "../openshell-prover" }
 openshell-providers = { path = "../openshell-providers" }
@@ -83,6 +83,7 @@ tracing-opentelemetry = { workspace = true }
 # Metrics
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+metrics-util = { workspace = true }
 
 # Utilities
 base64 = { workspace = true }

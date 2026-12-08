@@ -5363,7 +5363,6 @@ name = "openshell-otel"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "axum",
  "bytes",
  "futures",
  "http 1.4.0",
@@ -5371,7 +5370,6 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "metrics",
- "metrics-exporter-prometheus",
  "metrics-util",
  "openshell-crypto",
  "openshell-ocsf",
@@ -5719,6 +5717,7 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-exporter-prometheus",
+ "metrics-util",
  "miette",
  "nix 0.29.0",
  "notify",
@@ -5836,6 +5835,7 @@ dependencies = [
  "hyper-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "metrics-util",
  "miette",
  "nix 0.29.0",
  "openshell-core",

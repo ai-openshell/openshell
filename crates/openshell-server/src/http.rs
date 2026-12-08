@@ -24,7 +24,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-pub use openshell_otel::metrics_router;
+use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -37,6 +37,16 @@ const STATUS_UNHEALTHY: &str = "unhealthy";
 const DATABASE_INITIALIZING_ERROR: &str = "readiness monitor still initializing";
 const DATABASE_UNAVAILABLE_ERROR: &str = "database unavailable";
 const DATABASE_TIMEOUT_ERROR: &str = "database health check timed out";
+
+/// Serve Prometheus exposition on the gateway metrics listener.
+pub fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route(
+            "/metrics",
+            get(|State(handle): State<PrometheusHandle>| async move { handle.render() }),
+        )
+        .with_state(handle)
+}
 
 #[derive(Clone)]
 struct HealthRouterState {

@@ -4,11 +4,15 @@
 
 use std::net::SocketAddr;
 
+use axum::{Router, extract::State, routing::get};
 use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use metrics_util::layers::FanoutBuilder;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::sandbox_env::OtlpProtocol;
-use openshell_otel::{OtlpExportConfig, OtlpRecorder, OtlpTarget, SdkMeterProvider, ServiceName};
+use openshell_otel::{
+    CollectorTransport, OtlpExportConfig, OtlpRecorder, OtlpTarget, SdkMeterProvider, ServiceName,
+};
 use openshell_supervisor_network::metrics::{LATENCY_HISTOGRAMS, describe_latency_histograms};
 use openshell_supervisor_process::installation_metrics;
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
@@ -23,9 +27,20 @@ const ADDITIONS: &str = "openshell_supervisor_app_listener_service_additions_tot
 const UPDATES: &str = "openshell_supervisor_app_listener_service_updates_total";
 const REMOVALS: &str = "openshell_supervisor_app_listener_service_removals_total";
 const FAILURES: &str = "openshell_supervisor_app_listener_service_registration_failures_total";
+const DISCOVERY_REPORT_BUCKETS_SECONDS: [f64; 14] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
+];
 const EGRESS_LATENCY_BUCKETS_SECONDS: [f64; 19] = [
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
     5.0, 10.0, 15.0, 30.0, 60.0,
+];
+
+const HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
+    (
+        &[installation_metrics::REPORT_DURATION],
+        &DISCOVERY_REPORT_BUCKETS_SECONDS,
+    ),
+    (&LATENCY_HISTOGRAMS, &EGRESS_LATENCY_BUCKETS_SECONDS),
 ];
 
 #[derive(Clone, Copy)]
@@ -132,6 +147,14 @@ pub struct Exporters {
     otlp: Option<SdkMeterProvider>,
 }
 
+/// Direct OTLP export configuration for a shared supervisor.
+struct OtlpMetricsConfig<'a> {
+    pub endpoint: &'a str,
+    pub transport: CollectorTransport,
+    pub gateway_name: Option<&'a str>,
+    pub instance_id: &'a str,
+}
+
 impl Exporters {
     /// Start the independently configured exporters before launching instances.
     pub async fn start(
@@ -141,6 +164,15 @@ impl Exporters {
         gateway_name: Option<&str>,
         instance_id: &str,
     ) -> Result<Self> {
+        let otlp_config = otlp_endpoint.map(|endpoint| OtlpMetricsConfig {
+            endpoint,
+            transport: CollectorTransport {
+                protocol: protocol.into(),
+                ..CollectorTransport::default()
+            },
+            gateway_name,
+            instance_id,
+        });
         let listener = if let Some(address) = bind_address {
             Some(
                 TcpListener::bind(address)
@@ -151,61 +183,59 @@ impl Exporters {
         } else {
             None
         };
-        Self::start_with_listener(listener, otlp_endpoint, protocol, gateway_name, instance_id)
+        Self::start_with_listener(listener, otlp_config.as_ref())
     }
 
     fn start_with_listener(
         listener: Option<TcpListener>,
-        otlp_endpoint: Option<&str>,
-        protocol: OtlpProtocol,
-        gateway_name: Option<&str>,
-        instance_id: &str,
+        otlp_config: Option<&OtlpMetricsConfig<'_>>,
     ) -> Result<Self> {
-        let builder = listener
+        let prometheus = listener
             .as_ref()
             .map(|_| {
-                let builder = openshell_otel::configure_prometheus_histograms(
-                    PrometheusBuilder::new(),
-                    &[installation_metrics::REPORT_DURATION],
-                )?;
-                LATENCY_HISTOGRAMS
+                HISTOGRAM_BUCKETS
                     .iter()
-                    .try_fold(builder, |builder, name| {
-                        builder.set_buckets_for_metric(
-                            Matcher::Full((*name).to_owned()),
-                            &EGRESS_LATENCY_BUCKETS_SECONDS,
-                        )
+                    .flat_map(|(names, buckets)| names.iter().map(move |name| (name, buckets)))
+                    .try_fold(PrometheusBuilder::new(), |builder, (name, buckets)| {
+                        builder.set_buckets_for_metric(Matcher::Full((*name).to_owned()), buckets)
                     })
+                    .map(PrometheusBuilder::build_recorder)
             })
             .transpose()
             .into_diagnostic()?;
-        let otlp = otlp_endpoint.and_then(|endpoint| {
-            match meter_provider(endpoint, protocol, gateway_name, instance_id) {
-                Ok(provider) => Some(provider),
-                Err(error) => {
-                    tracing::warn!(%error, "Supervisor OTLP metrics export could not be started");
-                    None
-                }
+        let otlp = otlp_config.and_then(|config| match meter_provider(config) {
+            Ok(provider) => Some(provider),
+            Err(error) => {
+                tracing::warn!(%error, "Supervisor OTLP metrics export could not be started");
+                None
             }
         });
-        let recorder = otlp.as_ref().map(|provider| {
-            OtlpRecorder::with_histogram_buckets(
-                provider.meter(SERVICE_NAME),
-                &LATENCY_HISTOGRAMS,
-                &EGRESS_LATENCY_BUCKETS_SECONDS,
+        let otlp_recorder = otlp
+            .as_ref()
+            .map(|provider| OtlpRecorder::new(provider.meter(SERVICE_NAME), HISTOGRAM_BUCKETS));
+        let handle = prometheus.as_ref().map(|recorder| recorder.handle());
+        match (prometheus, otlp_recorder) {
+            (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
+                FanoutBuilder::default()
+                    .add_recorder(prometheus)
+                    .add_recorder(otlp)
+                    .build(),
             )
-        });
-        let handle =
-            openshell_otel::install_metrics_recorder(builder, recorder).into_diagnostic()?;
+            .map_err(|_| metrics::SetRecorderError(()))
+            .into_diagnostic()?,
+            (Some(prometheus), None) => {
+                metrics::set_global_recorder(prometheus).into_diagnostic()?
+            }
+            (None, Some(otlp)) => metrics::set_global_recorder(otlp).into_diagnostic()?,
+            (None, None) => {}
+        }
         if handle.is_some() || otlp.is_some() {
             describe_and_initialize();
         }
         let prometheus = listener.zip(handle).map(|(listener, handle)| {
             tracing::info!(address = ?listener.local_addr(), "Supervisor metrics listener started");
             tokio::spawn(async move {
-                if let Err(error) =
-                    axum::serve(listener, openshell_otel::metrics_router(handle)).await
-                {
+                if let Err(error) = axum::serve(listener, metrics_router(handle)).await {
                     tracing::error!(%error, "Supervisor metrics listener failed");
                 }
             })
@@ -230,6 +260,15 @@ impl Exporters {
     }
 }
 
+fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route(
+            "/metrics",
+            get(|State(handle): State<PrometheusHandle>| async move { handle.render() }),
+        )
+        .with_state(handle)
+}
+
 impl Drop for Exporters {
     fn drop(&mut self) {
         if let Some(task) = self.prometheus.take() {
@@ -239,20 +278,20 @@ impl Drop for Exporters {
 }
 
 fn meter_provider(
-    endpoint: &str,
-    protocol: OtlpProtocol,
-    gateway_name: Option<&str>,
-    instance_id: &str,
+    config: &OtlpMetricsConfig<'_>,
 ) -> std::result::Result<SdkMeterProvider, openshell_otel::SetupError> {
-    let mut attributes = openshell_otel::gateway_resource_attributes(gateway_name, None);
-    attributes.push(KeyValue::new("service.instance.id", instance_id.to_owned()));
+    let mut attributes = openshell_otel::gateway_resource_attributes(config.gateway_name, None);
+    attributes.push(KeyValue::new(
+        "service.instance.id",
+        config.instance_id.to_owned(),
+    ));
     OtlpTarget::new(&OtlpExportConfig {
-        endpoint,
+        endpoint: config.endpoint,
         service_name: ServiceName::Fixed(SERVICE_NAME),
         service_version: Some(openshell_core::VERSION),
         resource_attributes: attributes,
     })?
-    .with_protocol(protocol.into())
+    .with_transport(&config.transport)
     .meter_provider()
 }
 
@@ -302,13 +341,16 @@ mod tests {
                     };
                     let address = listener.as_ref().map(|listener| listener.local_addr().unwrap());
                     let mut collector = if otlp { Some(OtlpHttpTestServer::start().await) } else { None };
-                    let exporters = Exporters::start_with_listener(
-                        listener,
-                        collector.as_ref().map(OtlpHttpTestServer::endpoint),
-                        OtlpProtocol::HttpProtobuf,
-                        Some("metrics-test-gateway"),
-                        "metrics-test-member",
-                    ).unwrap();
+                    let config = collector.as_ref().map(|collector| OtlpMetricsConfig {
+                        endpoint: collector.endpoint(),
+                        transport: CollectorTransport {
+                            protocol: openshell_otel::Protocol::HttpProtobuf,
+                            ..CollectorTransport::default()
+                        },
+                        gateway_name: Some("metrics-test-gateway"),
+                        instance_id: "metrics-test-member",
+                    });
+                    let exporters = Exporters::start_with_listener(listener, config.as_ref()).unwrap();
 
                     record_install(3, 1);
                     change_registered(3.0);
@@ -368,7 +410,7 @@ mod tests {
                         let Data::Histogram(histogram) = find(duration) else { panic!("report duration histogram") };
                         let point = &histogram.data_points[0];
                         assert_eq!(point.count, 1);
-                        assert_eq!(point.explicit_bounds, openshell_otel::LATENCY_BUCKETS_SECONDS);
+                        assert_eq!(point.explicit_bounds, DISCOVERY_REPORT_BUCKETS_SECONDS);
                         for metric in LATENCY_HISTOGRAMS {
                             let Data::Histogram(histogram) = find(metric) else { panic!("{metric} histogram") };
                             let point = histogram.data_points.iter().find(|point| point.sum.is_some_and(|sum| sum < 1.0)).unwrap();
