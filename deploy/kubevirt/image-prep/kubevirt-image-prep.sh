@@ -90,12 +90,15 @@ fi
 
 # 5. Record the provenance inside the filesystem itself, so the guest can
 #    report which reference/digest it is running even when the cache PVC is
-#    shared by several sandboxes.
-cat > "${ROOTFS}/.openshell-image" <<EOF
+#    shared by several sandboxes. It lives under /etc because the workload's
+#    filesystem policy may deny reads of files at the root of `/` while /etc
+#    stays readable (the same place the distribution's own os-release lives).
+mkdir -p "${ROOTFS}/etc"
+cat > "${ROOTFS}/etc/openshell-image" <<EOF
 reference=${OPENSHELL_IMAGE_REFERENCE}
 digest=sha256:${DIGEST}
 EOF
-chmod 0444 "${ROOTFS}/.openshell-image"
+chmod 0444 "${ROOTFS}/etc/openshell-image"
 
 # 6. Size the ext4 to the content: everything in the tree plus a fifth for the
 #    filesystem's own metadata (inode tables, journals, directory blocks),
