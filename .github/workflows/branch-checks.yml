@@ -311,52 +311,38 @@ jobs:
           - runner: openshell-hosted-amd64-16
             system: x86_64-linux
             label: build modes
-            build_modes: true
-            lint: false
-            test: false
+            checks: [build_modes]
             timeout_minutes: 45
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
             label: build modes
-            build_modes: true
-            lint: false
-            test: false
+            checks: [build_modes]
             timeout_minutes: 45
           - runner: openshell-hosted-amd64-16
             system: x86_64-linux
             label: lint
-            build_modes: false
-            lint: true
-            test: false
+            checks: [lint]
             timeout_minutes: 45
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
             label: lint
-            build_modes: false
-            lint: true
-            test: false
+            checks: [lint]
             timeout_minutes: 45
           - runner: openshell-hosted-amd64-16
             system: x86_64-linux
             label: test
-            build_modes: false
-            lint: false
-            test: true
+            checks: [test]
             timeout_minutes: 45
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
             label: test
-            build_modes: false
-            lint: false
-            test: true
+            checks: [test]
             timeout_minutes: 45
           # Consolidate Apple silicon checks into one runner while macOS capacity is tight.
           - runner: macos-15-xlarge
             system: aarch64-darwin
             label: checks
-            build_modes: true
-            lint: true
-            test: true
+            checks: [build_modes, lint, test]
             timeout_minutes: 90
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -375,7 +361,7 @@ jobs:
           cache-key: rust-checks-v2
 
       - name: Verify build modes
-        if: matrix.build_modes
+        if: contains(matrix.checks, 'build_modes')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo build --locked -p openshell-gateway --bin openshell-gateway
@@ -387,7 +373,7 @@ jobs:
           cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify system CA roots dependency boundary
-        if: matrix.build_modes
+        if: contains(matrix.checks, 'build_modes')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -398,7 +384,7 @@ jobs:
           fi
 
       - name: Verify standalone prover dependency boundary
-        if: matrix.build_modes
+        if: contains(matrix.checks, 'build_modes')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
@@ -409,7 +395,7 @@ jobs:
           fi
 
       - name: Lint
-        if: matrix.lint
+        if: contains(matrix.checks, 'lint')
         shell: nix develop -c bash -euo pipefail {0}
         env:
           # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
@@ -431,7 +417,7 @@ jobs:
           cargo clippy --locked --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings
 
       - name: Verify crypto backend independence
-        if: matrix.test
+        if: contains(matrix.checks, 'test')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-crypto --no-default-features --edges normal,build,dev --target all --prefix none > /tmp/openshell-crypto-dependencies.txt
@@ -443,7 +429,7 @@ jobs:
           cargo test --locked -p openshell-crypto --no-default-features --test independent_backend
 
       - name: Verify OpenSSL backend
-        if: matrix.test
+        if: contains(matrix.checks, 'test')
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
           OPENSSL_NO_VENDOR: "1"
@@ -464,7 +450,7 @@ jobs:
           cargo test --locked -p openshell-crypto --features openssl
 
       - name: Verify dynamic OpenSSL linkage on Linux
-        if: matrix.test && runner.os == 'Linux'
+        if: contains(matrix.checks, 'test') && runner.os == 'Linux'
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
           OPENSSL_NO_VENDOR: "1"
@@ -482,7 +468,7 @@ jobs:
           done
 
       - name: Test
-        if: matrix.test
+        if: contains(matrix.checks, 'test')
         shell: nix develop -c bash -euo pipefail {0}
         env:
           # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
