@@ -44,7 +44,7 @@ def test_selects_this_pr_from_runs_sharing_a_head(tmp_path, monkeypatch):
         for number in (12, 13)
     ]
 
-    def api(path, *args):
+    def api(path, *_args):
         if path.endswith("/pulls/12"):
             return {"state": "open", "head": {"sha": head}}
         if path.endswith("/reviews"):

@@ -62,7 +62,7 @@ jobs:
           [[ "$(gh api "$pr" --jq .head.sha)" == "$HEAD_SHA" ]] || exit 0
           body="Rechecking Maintainer Approval for $HEAD_SHA."
           pages=$(gh api "$pr/reviews" --paginate --slurp)
-          if jq -e --arg bot "$APP_SLUG[bot]" --arg body "$body" --arg head "$HEAD_SHA" \
+          if jq -e --arg bot "${APP_SLUG}[bot]" --arg body "$body" --arg head "$HEAD_SHA" \
             'any(.[][]; .user.login == $bot and .body == $body and .commit_id == $head)' <<< "$pages" >/dev/null; then
             exit 0
           fi

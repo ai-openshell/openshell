@@ -67,7 +67,7 @@ def main():
     )
     run = max(runs, key=lambda item: item["run_number"], default=None)
     action = refresh_action(approved, run)
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         print(f"action={action}", file=output)
         if action == "rerun":
             print(f"run_id={run['id']}", file=output)
