@@ -138,7 +138,7 @@ protoc-bin-vendored = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 # Reads the owner of a named pipe and the account this process runs as, so the
 # gateway talks only to a driver pipe owned by its own account.
-windows = { workspace = true, features = ["Win32_Security_Authorization"] }
+windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }

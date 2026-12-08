@@ -5783,6 +5783,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows",
  "wiremock",
  "x509-parser 0.16.0",
 ]

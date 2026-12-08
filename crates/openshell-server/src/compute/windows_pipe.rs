@@ -78,42 +78,67 @@ mod client {
         io::Error::other(error)
     }
 
+    /// Memory Windows allocated for the caller, freed with `LocalFree` when dropped, so
+    /// an early return cannot leak it.
+    struct LocalAlloc(*mut c_void);
+
+    impl Drop for LocalAlloc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer came from a Windows allocation this guard owns and
+                // is freed exactly once, here.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0)));
+                }
+            }
+        }
+    }
+
+    /// A handle closed with `CloseHandle` when dropped.
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by this process and this guard is its only
+            // owner, so it is closed exactly once, here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
     /// The SID of the account this process runs as, in `S-1-5-...` text form.
     pub fn current_user_sid() -> io::Result<String> {
         // SAFETY: the standard two-call Win32 pattern. Every pointer passed is valid for
-        // the duration of its call, the token handle is closed on every path, and the
-        // SID string Windows allocates is freed with `LocalFree`.
+        // the duration of its call, the token handle and the SID string Windows allocates
+        // are released by their guards on every path.
         unsafe {
-            let mut token = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token).map_err(win_err)?;
-            let result = (|| {
-                let mut needed = 0u32;
-                // The first call only reports the buffer size and is expected to fail.
-                let _ = GetTokenInformation(token, TokenUser, None, 0, &raw mut needed);
-                if needed == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // u64 elements keep the buffer aligned for TOKEN_USER.
-                let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    Some(buffer.as_mut_ptr().cast::<c_void>()),
-                    needed,
-                    &raw mut needed,
-                )
-                .map_err(win_err)?;
-                let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-                let mut sid_string = PWSTR::null();
-                ConvertSidToStringSidW(user.User.Sid, &raw mut sid_string).map_err(win_err)?;
-                let text = sid_string
-                    .to_string()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-                let _ = LocalFree(Some(HLOCAL(sid_string.0.cast::<c_void>())));
-                text
-            })();
-            let _ = CloseHandle(token);
-            result
+            let mut raw = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw).map_err(win_err)?;
+            let token = OwnedHandle(raw);
+            let mut needed = 0u32;
+            // The first call only reports the buffer size and is expected to fail.
+            let _ = GetTokenInformation(token.0, TokenUser, None, 0, &raw mut needed);
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // u64 elements keep the buffer aligned for TOKEN_USER.
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &raw mut needed,
+            )
+            .map_err(win_err)?;
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            let mut sid_string = PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &raw mut sid_string).map_err(win_err)?;
+            let _sid_string = LocalAlloc(sid_string.0.cast::<c_void>());
+            sid_string
+                .to_string()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         }
     }
 
@@ -125,8 +150,8 @@ mod client {
         let mut owner = PSID::default();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: the handle belongs to `pipe` and outlives the call; both out pointers
-        // are valid. `owner` points into `descriptor`, which Windows allocated and which
-        // is freed with `LocalFree` once the text is copied.
+        // are valid. `owner` points into `descriptor`, which Windows allocated; its guard
+        // frees it, and the converted text, on every path once the text is copied.
         unsafe {
             GetSecurityInfo(
                 HANDLE(pipe.as_raw_handle()),
@@ -140,16 +165,13 @@ mod client {
             )
             .ok()
             .map_err(win_err)?;
+            let _descriptor = LocalAlloc(descriptor.0);
             let mut sid_string = PWSTR::null();
-            let converted = ConvertSidToStringSidW(owner, &raw mut sid_string).map_err(win_err);
-            let text = converted.and_then(|()| {
-                sid_string
-                    .to_string()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            });
-            let _ = LocalFree(Some(HLOCAL(sid_string.0.cast::<c_void>())));
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            text
+            ConvertSidToStringSidW(owner, &raw mut sid_string).map_err(win_err)?;
+            let _sid_string = LocalAlloc(sid_string.0.cast::<c_void>());
+            sid_string
+                .to_string()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         }
     }
 
