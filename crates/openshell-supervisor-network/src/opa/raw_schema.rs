@@ -46,11 +46,13 @@ pub(super) fn validate_endpoint_ambiguities(data: &Value) -> Result<()> {
     if ambiguities.is_empty() {
         Ok(())
     } else {
-        Err(miette::miette!(super::render_repeated_validation_diagnostic(
-            "network endpoint ambiguity validation failed",
-            ambiguities.len(),
-            "ambiguous network endpoint selectors",
-        )))
+        Err(miette::miette!(
+            super::render_repeated_validation_diagnostic(
+                "network endpoint ambiguity validation failed",
+                ambiguities.len(),
+                "ambiguous network endpoint selectors",
+            )
+        ))
     }
 }
 

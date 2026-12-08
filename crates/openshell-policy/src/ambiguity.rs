@@ -3,7 +3,6 @@
 
 //! Validation for endpoint selectors whose policy-derived behavior conflicts.
 
-use openshell_core::net::parse_ip_net;
 use openshell_core::proto::{
     NetworkEndpoint, NetworkEnforcementMode, NetworkTlsMode, SandboxPolicy,
 };
@@ -59,8 +58,8 @@ struct EndpointRef<'a> {
 /// or parse a connection must agree whenever equally specific endpoint host,
 /// port, and (for request-specific metadata) path selectors can match the
 /// same request. When a host-naming endpoint overlaps a hostless one, the
-/// host-naming endpoint supplies that metadata and must be at least as
-/// restrictive.
+/// host-naming endpoint owns its host's `allowed_ips` and supplies the
+/// remaining metadata, which must remain at least as restrictive.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
     let endpoints = policy
@@ -104,24 +103,32 @@ pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguit
                         && endpoint_contributes_request_pipeline_metadata(right.endpoint)
                         && path_patterns_overlap(&left.endpoint.path, &right.endpoint.path)
                     {
-                        conflicts.extend(match path_selector_specificity(&left.endpoint.path)
-                            .cmp(&path_selector_specificity(&right.endpoint.path))
-                        {
-                            Ordering::Equal => {
-                                request_pipeline_conflicts(left.endpoint, right.endpoint)
-                            }
-                            Ordering::Greater => {
-                                less_restrictive_conflicts(left.endpoint, right.endpoint)
-                            }
-                            Ordering::Less => {
-                                less_restrictive_conflicts(right.endpoint, left.endpoint)
-                            }
-                        });
+                        conflicts.extend(
+                            match path_selector_specificity(&left.endpoint.path)
+                                .cmp(&path_selector_specificity(&right.endpoint.path))
+                            {
+                                Ordering::Equal => {
+                                    request_pipeline_conflicts(left.endpoint, right.endpoint)
+                                }
+                                Ordering::Greater => less_restrictive_request_pipeline_conflicts(
+                                    left.endpoint,
+                                    right.endpoint,
+                                ),
+                                Ordering::Less => less_restrictive_request_pipeline_conflicts(
+                                    right.endpoint,
+                                    left.endpoint,
+                                ),
+                            },
+                        );
                     }
                     conflicts
                 }
-                Ordering::Greater => less_restrictive_conflicts(left.endpoint, right.endpoint),
-                Ordering::Less => less_restrictive_conflicts(right.endpoint, left.endpoint),
+                Ordering::Greater => {
+                    less_restrictive_host_override_conflicts(left.endpoint, right.endpoint)
+                }
+                Ordering::Less => {
+                    less_restrictive_host_override_conflicts(right.endpoint, left.endpoint)
+                }
             };
             if conflicts.is_empty() {
                 continue;
@@ -218,19 +225,41 @@ fn is_l7_protocol(protocol: &str) -> bool {
     !protocol.is_empty() && !is_explicit_tcp(protocol)
 }
 
-/// A host-naming endpoint replaces an overlapping hostless `allowed_ips`
-/// endpoint's connection and request-pipeline metadata for every request both
-/// can match, so it must be at least as restrictive on each setting that has
-/// a stricter direction. The same invariant applies to a more specific path.
-/// Parser and credential transformation settings must agree because allow and
-/// deny rules still combine across both endpoints at request time.
-fn less_restrictive_conflicts(narrower: &NetworkEndpoint, broader: &NetworkEndpoint) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    conflicts.extend(credential_transform_conflicts(narrower, broader));
-    if narrower.allow_uninspected_credentials && !broader.allow_uninspected_credentials {
-        push_looser(&mut conflicts, "allow_uninspected_credentials", &true, &false);
+fn is_http_l7_protocol(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case("rest")
+        || protocol.eq_ignore_ascii_case("graphql")
+        || protocol.eq_ignore_ascii_case("json-rpc")
+        || protocol.eq_ignore_ascii_case("mcp")
+        || protocol.eq_ignore_ascii_case("websocket")
+}
+
+/// True when `narrower` preserves the parser fields `broader` relies on.
+///
+/// A broader `rest` endpoint matches HTTP method, path, and query, which
+/// remain available on every HTTP-inspected L7 protocol (`graphql`,
+/// `json-rpc`, `mcp`, `websocket`), so narrowing `rest` to one of those keeps
+/// broader REST deny rules active. Specialized parsers and SQL passthrough
+/// require an exact protocol match.
+fn override_preserves_l7_protocol(narrower: &str, broader: &str) -> bool {
+    if !is_l7_protocol(narrower) {
+        return false;
     }
-    if is_explicit_tcp(&narrower.protocol) && !is_explicit_tcp(&broader.protocol) {
+    narrower.eq_ignore_ascii_case(broader)
+        || (broader.eq_ignore_ascii_case("rest") && is_http_l7_protocol(narrower))
+}
+
+/// A host-naming endpoint owns its host's `allowed_ips` and supplies the
+/// connection and request-pipeline metadata when overlapping a hostless
+/// `allowed_ips` endpoint, so it must not relax TLS, TCP, or L7 restrictions.
+fn less_restrictive_host_override_conflicts(
+    narrower: &NetworkEndpoint,
+    broader: &NetworkEndpoint,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    if !is_l7_protocol(&broader.protocol)
+        && is_explicit_tcp(&narrower.protocol)
+        && !is_explicit_tcp(&broader.protocol)
+    {
         push_looser(
             &mut conflicts,
             "protocol",
@@ -243,21 +272,36 @@ fn less_restrictive_conflicts(narrower: &NetworkEndpoint, broader: &NetworkEndpo
     {
         push_looser(&mut conflicts, "tls", &"skip", &"terminate");
     }
-    if !allowed_ips_within(&narrower.allowed_ips, &broader.allowed_ips) {
+    conflicts.extend(less_restrictive_request_pipeline_conflicts(
+        narrower, broader,
+    ));
+    conflicts
+}
+
+/// A more selective endpoint (by host or path) supplies request-pipeline
+/// metadata for requests both endpoints can match, so it must preserve the
+/// broader endpoint's inspection, enforcement, and hardening settings.
+/// Credential transformations must agree when both endpoints inspect requests
+/// because allow and deny rules still combine across both endpoints.
+fn less_restrictive_request_pipeline_conflicts(
+    narrower: &NetworkEndpoint,
+    broader: &NetworkEndpoint,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    if narrower.allow_uninspected_credentials && !broader.allow_uninspected_credentials {
         push_looser(
             &mut conflicts,
-            "allowed_ips",
-            &normalized_strings(&narrower.allowed_ips),
-            &normalized_strings(&broader.allowed_ips),
+            "allow_uninspected_credentials",
+            &true,
+            &false,
         );
     }
 
     if !is_l7_protocol(&broader.protocol) {
         return conflicts;
     }
-    if !is_l7_protocol(&narrower.protocol)
-        || !narrower.protocol.eq_ignore_ascii_case(&broader.protocol)
-    {
+    conflicts.extend(credential_transform_conflicts(narrower, broader));
+    if !override_preserves_l7_protocol(&narrower.protocol, &broader.protocol) {
         push_looser(
             &mut conflicts,
             "protocol",
@@ -278,6 +322,9 @@ fn less_restrictive_conflicts(narrower: &NetworkEndpoint, broader: &NetworkEndpo
             &narrower.allow_encoded_slash,
             &broader.allow_encoded_slash,
         );
+    }
+    if !narrower.protocol.eq_ignore_ascii_case(&broader.protocol) {
+        return conflicts;
     }
     if narrower.protocol.eq_ignore_ascii_case("websocket") {
         push_conflict(
@@ -328,29 +375,6 @@ fn push_looser<T: fmt::Debug + ?Sized>(
     conflicts.push(format!(
         "{field}={narrower:?} on the more selective endpoint is less restrictive than {broader:?} on the broader endpoint"
     ));
-}
-
-/// True when every address `inner` permits is also permitted by `outer`.
-///
-/// An empty list permits any public address, and runtime validation rejects
-/// `allowed_ips` broad enough to cover all of them, so an empty `inner` is
-/// never within a non-empty `outer`. Each `inner` network must sit inside a
-/// single `outer` network; a network split across adjacent `outer` entries
-/// is conservatively treated as not contained.
-fn allowed_ips_within(inner: &[String], outer: &[String]) -> bool {
-    if inner.is_empty() {
-        return outer.is_empty();
-    }
-    let Some(outer) = outer
-        .iter()
-        .map(|entry| parse_ip_net(entry).ok())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    inner.iter().all(|entry| {
-        parse_ip_net(entry).is_ok_and(|net| outer.iter().any(|outer| outer.contains(&net)))
-    })
 }
 
 /// Keep request-pipeline ambiguity checks aligned with Rego's
@@ -515,7 +539,12 @@ fn parser_option_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -> V
                 endpoint.persisted_queries.clone()
             }
         };
-        push_conflict(&mut conflicts, "persisted_queries", &mode(left), &mode(right));
+        push_conflict(
+            &mut conflicts,
+            "persisted_queries",
+            &mode(left),
+            &mode(right),
+        );
         push_conflict(
             &mut conflicts,
             "graphql_persisted_queries",
@@ -1102,16 +1131,24 @@ mod tests {
     }
 
     #[test]
-    fn more_specific_path_cannot_change_the_broader_parser() {
-        let mut left = endpoint("api.example.com", 443);
-        left.protocol = "rest".to_string();
-        left.enforcement = NetworkEnforcementMode::Enforce as i32;
-        let mut right = endpoint("api.example.com", 443);
-        right.path = "/graphql".to_string();
-        right.protocol = "graphql".to_string();
-        right.enforcement = NetworkEnforcementMode::Enforce as i32;
+    fn more_specific_path_may_specialize_rest_to_http_l7_but_not_drop_specialized_parser() {
+        let mut rest = endpoint("api.example.com", 443);
+        rest.protocol = "rest".to_string();
+        rest.enforcement = NetworkEnforcementMode::Enforce as i32;
+        let mut graphql = endpoint("api.example.com", 443);
+        graphql.path = "/graphql".to_string();
+        graphql.protocol = "graphql".to_string();
+        graphql.enforcement = NetworkEnforcementMode::Enforce as i32;
 
-        assert_less_restrictive(right, left, "protocol");
+        assert!(find_endpoint_ambiguities(&policy_with(rest.clone(), graphql.clone())).is_empty());
+        assert!(find_endpoint_ambiguities(&policy_with(graphql, rest.clone())).is_empty());
+
+        let mut broader_graphql = endpoint("api.example.com", 443);
+        broader_graphql.protocol = "graphql".to_string();
+        broader_graphql.enforcement = NetworkEnforcementMode::Enforce as i32;
+        let mut narrower_rest = rest;
+        narrower_rest.path = "/v1/**".to_string();
+        assert_less_restrictive(narrower_rest, broader_graphql, "protocol");
     }
 
     #[test]
@@ -1308,11 +1345,7 @@ mod tests {
         assert!(find_endpoint_ambiguities(&policy_with(pinned, open_web)).is_empty());
     }
 
-    fn assert_less_restrictive(
-        hosted: NetworkEndpoint,
-        hostless: NetworkEndpoint,
-        field: &str,
-    ) {
+    fn assert_less_restrictive(hosted: NetworkEndpoint, hostless: NetworkEndpoint, field: &str) {
         for policy in [
             policy_with(hosted.clone(), hostless.clone()),
             policy_with(hostless, hosted),
@@ -1331,27 +1364,23 @@ mod tests {
     }
 
     #[test]
-    fn hosted_endpoint_without_allowed_ips_is_looser_than_hostless_endpoint() {
-        assert_less_restrictive(
-            endpoint("github.com", 443),
-            hostless(443, &["172.0.0.0/6", "192.0.0.0/2"]),
-            "allowed_ips",
-        );
-    }
+    fn hosted_endpoint_owns_its_allowed_ips_and_l7_transforms_over_l4_hostless_rule() {
+        let open_web = hostless(443, &["172.0.0.0/6", "192.0.0.0/2"]);
 
-    #[test]
-    fn hosted_allowed_ips_must_sit_within_hostless_allowed_ips() {
-        let mut hosted = endpoint("example.com", 443);
-        hosted.allowed_ips = vec!["10.0.0.5".to_string()];
-        assert_less_restrictive(
-            hosted,
-            hostless(443, &["172.0.0.0/6", "192.0.0.0/2"]),
-            "allowed_ips",
-        );
+        let unpinned = endpoint("github.com", 443);
+        assert!(find_endpoint_ambiguities(&policy_with(unpinned, open_web.clone())).is_empty());
 
-        let mut broader = endpoint("example.com", 443);
-        broader.allowed_ips = vec!["172.0.0.0/5".to_string()];
-        assert_less_restrictive(broader, hostless(443, &["172.0.0.0/6"]), "allowed_ips");
+        let mut internal_pin = endpoint("corp.internal", 443);
+        internal_pin.allowed_ips = vec!["10.0.0.5".to_string()];
+        assert!(find_endpoint_ambiguities(&policy_with(internal_pin, open_web.clone())).is_empty());
+
+        let mut signed = endpoint("bedrock-runtime.us-west-2.amazonaws.com", 443);
+        signed.protocol = "rest".to_string();
+        signed.credential_signing = "sigv4".to_string();
+        signed.signing_service = "bedrock".to_string();
+        signed.signing_region = "us-west-2".to_string();
+        signed.request_body_credential_rewrite = true;
+        assert!(find_endpoint_ambiguities(&policy_with(signed, open_web)).is_empty());
     }
 
     #[test]
@@ -1415,7 +1444,7 @@ mod tests {
     }
 
     /// Check each restriction under both host and path precedence, in both
-    /// endpoint orders. Binary selectors deliberately differ in policy_with.
+    /// endpoint orders. Binary selectors deliberately differ in `policy_with`.
     fn assert_override_conflict(broader: NetworkEndpoint, narrower: NetworkEndpoint, field: &str) {
         for path_precedence in [false, true] {
             let mut broader = broader.clone();
@@ -1547,9 +1576,9 @@ mod tests {
                     narrower.path = "/v1/**".into();
                 }
                 for policy in [
-                policy_with(broader.clone(), narrower.clone()),
-                policy_with(narrower, broader),
-            ] {
+                    policy_with(broader.clone(), narrower.clone()),
+                    policy_with(narrower, broader),
+                ] {
                     assert!(find_endpoint_ambiguities(&policy).is_empty());
                 }
             }

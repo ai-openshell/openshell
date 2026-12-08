@@ -503,14 +503,12 @@ pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoin
         ports: normalized_ports,
         protocol: protocol.clone(),
         tls: network_tls_mode_from_str(&e.tls)
-            .ok_or_else(|| miette::miette!("invalid endpoint tls"))?
-            as i32,
+            .ok_or_else(|| miette::miette!("invalid endpoint tls"))? as i32,
         enforcement: network_enforcement_mode_from_str(&e.enforcement)
             .ok_or_else(|| miette::miette!("invalid endpoint enforcement"))?
             as i32,
         access: network_access_preset_from_str(&e.access)
-            .ok_or_else(|| miette::miette!("invalid endpoint access"))?
-            as i32,
+            .ok_or_else(|| miette::miette!("invalid endpoint access"))? as i32,
         rules: allow_rules
             .into_iter()
             .map(|r| L7Rule {

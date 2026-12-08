@@ -9060,6 +9060,9 @@ network_policies:
         port: 8567
         protocol: rest
         enforcement: enforce
+        tls: skip
+        allowed_ips:
+          - 192.168.1.100
         rules:
           - allow:
               method: GET
@@ -9149,7 +9152,7 @@ process:
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].tls, crate::policy_types::TlsSetting::Skip);
         assert_eq!(configs[0].allowed_ips, ["192.168.1.100"]);
-        assert_eq!(configs[1].tls, crate::policy_types::TlsSetting::Auto);
+        assert_eq!(configs[1].tls, crate::policy_types::TlsSetting::Skip);
 
         let selected = engine.query_endpoint_config(&input).unwrap().unwrap();
         assert_eq!(
@@ -9507,8 +9510,7 @@ network_policies:
         port: 443
         protocol: rest
         access: full
-        tls: skip
-        allowed_ips: ["10.0.5.0/24"]
+        enforcement: enforce
     binaries:
       - { path: /usr/bin/curl }
 filesystem_policy:
@@ -9543,12 +9545,7 @@ process:
         );
         let config = crate::l7::parse_l7_config(&configs[0]).expect("inspected endpoint config");
         assert_eq!(config.protocol, crate::l7::L7Protocol::Rest);
-        assert_eq!(config.tls, crate::l7::TlsMode::Skip);
-        assert_eq!(
-            engine.query_allowed_ips(&input).unwrap(),
-            vec!["10.0.5.0/24"],
-            "SSRF allowlist must still come from the inspected endpoint"
-        );
+        assert_eq!(config.enforcement, crate::l7::EnforcementMode::Enforce);
 
         let guards = engine.query_endpoint_credential_guards(&input).unwrap();
         assert_eq!(
@@ -9754,7 +9751,7 @@ process:
     fn local_path_overrides_preserve_lowered_mcp_restrictions() {
         let broader = serde_json::json!({
             "host": "mcp.example.com", "port": 443, "protocol": "mcp",
-            "rules": [{"allow": {"method": "*"}}],
+            "rules": [{"allow": {"method": "tools/list"}}],
             "mcp": {"max_body_bytes": 1024}
         });
         for options in [
@@ -9774,12 +9771,15 @@ process:
                 .extend(options.as_object().unwrap().clone());
             let data = serde_json::json!({"network_policies": {"mcp": {
                 "endpoints": [broader, narrower], "binaries": [{"path": "/**"}]
-            }}}).to_string();
+            }}})
+            .to_string();
             let error = OpaEngine::from_strings(TEST_POLICY, &data)
                 .err()
                 .expect("narrower path must preserve MCP restrictions");
             assert!(
-                error.to_string().contains("network endpoint ambiguity validation failed")
+                error
+                    .to_string()
+                    .contains("network endpoint ambiguity validation failed")
             );
         }
     }
@@ -9802,11 +9802,16 @@ process:
             "host": "api.example.com", "port": 443, "allowed_ips": ["8.8.8.8"],
             "protocol": "rest", "access": "full", "enforcement": "enforce"
         });
-        let mut candidates = vec![serde_json::json!({"host": "internal.corp", "port": 443})];
+        let mut candidates = vec![
+            serde_json::json!({"host": "internal.corp", "port": 443}),
+            serde_json::json!({
+                "host": "api.example.com", "port": 443, "allowed_ips": ["8.8.8.8"],
+                "protocol": "sql",
+                "rules": [{"allow": {"command": "SELECT"}}]
+            }),
+        ];
         for (key, value) in [
-            ("allowed_ips", serde_json::json!(["9.9.9.9"])),
-            ("protocol", serde_json::json!("")),
-            ("protocol", serde_json::json!("sql")),
+            ("tls", serde_json::json!("skip")),
             ("enforcement", serde_json::json!("audit")),
             ("allow_uninspected_credentials", serde_json::json!(true)),
             ("request_body_credential_rewrite", serde_json::json!(true)),
@@ -9816,7 +9821,7 @@ process:
             candidate[key] = value;
             candidates.push(candidate);
         }
-        let mut signed = safe.clone();
+        let mut signed = safe;
         signed["credential_signing"] = serde_json::json!("sigv4");
         signed["signing_service"] = serde_json::json!("bedrock");
         candidates.push(signed);
@@ -9827,7 +9832,8 @@ process:
             ] {
                 let data = serde_json::json!({"network_policies": {
                     "private-policy-name": {"endpoints": endpoints, "binaries": [{"path": "/**"}]}
-                }}).to_string();
+                }})
+                .to_string();
                 std::fs::write(&data_path, &data).unwrap();
                 for error in [
                     OpaEngine::from_strings(TEST_POLICY, &data)
@@ -9845,10 +9851,14 @@ process:
                     OpaEngine::from_files_for_endpoint_only_proxy(&rules_path, &data_path, None)
                         .err()
                         .expect("unsafe proxy files"),
-                    engine.reload(TEST_POLICY, &data).expect_err("unsafe reload"),
+                    engine
+                        .reload(TEST_POLICY, &data)
+                        .expect_err("unsafe reload"),
                 ] {
                     assert!(
-                        error.to_string().contains("network endpoint ambiguity validation failed"),
+                        error
+                            .to_string()
+                            .contains("network endpoint ambiguity validation failed"),
                         "{error}"
                     );
                     assert_safe_load_error(

@@ -13726,6 +13726,17 @@ mod tests {
         )
         .expect("a hostless layer does not compete with a pinned endpoint");
 
+        let mut unpinned = pinned();
+        unpinned.endpoints[0].allowed_ips.clear();
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: unpinned,
+            }],
+        )
+        .expect("an unpinned provider owns its host alongside a hostless web rule");
+
         let mut outside = pinned();
         outside.endpoints[0].allowed_ips = vec!["10.0.0.5".to_string()];
         validate_candidate_effective_policy(
@@ -13735,7 +13746,18 @@ mod tests {
                 rule: outside,
             }],
         )
-        .expect_err("a pinned address outside the hostless allowed_ips is looser");
+        .expect("a hosted provider owns its allowed_ips alongside a hostless web rule");
+
+        let mut tls_skip = pinned();
+        tls_skip.endpoints[0].tls = openshell_core::proto::NetworkTlsMode::Skip as i32;
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: tls_skip,
+            }],
+        )
+        .expect_err("dropping TLS termination below a hostless rule is looser");
     }
 
     #[tokio::test]

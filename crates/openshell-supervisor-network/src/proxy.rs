@@ -5229,7 +5229,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
                 }
                 nets.push(n);
             }
-            Err(()) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
+            Err(_) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
         }
     }
 
@@ -9067,7 +9067,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 network_policies:
   other_binary:
     name: other_binary
-    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp }}]
+    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp{allowed_ips} }}]
     binaries: [{{ path: {other_binary} }}]
   caller:
     name: caller

@@ -25,9 +25,9 @@ pub mod nat64;
 /// Bare addresses become /32 or /128 networks.
 pub fn parse_ip_net(entry: &str) -> Result<IpNet, ipnet::AddrParseError> {
     let entry = entry.trim();
-    entry.parse::<IpNet>().or_else(|error| {
-        entry.parse::<IpAddr>().map(IpNet::from).map_err(|_| error)
-    })
+    entry
+        .parse::<IpNet>()
+        .or_else(|error| entry.parse::<IpAddr>().map(IpNet::from).map_err(|_| error))
 }
 
 /// Check if a hostname is a known cloud metadata hostname that resolves to an

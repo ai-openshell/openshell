@@ -571,13 +571,15 @@ adapter wire middleware separately.
    the connection, before path selection. Among the remaining endpoints, the
    more specific matching path takes precedence. Binaries filter
    but do not rank. Equally specific endpoints must agree on metadata, or
-   policy load rejects them. An endpoint that names a host must be at least as
-   restrictive as an overlapping hostless endpoint: its `allowed_ips` must fall
-   within the hostless list, and it must not drop TLS termination, L7
-   inspection, or enforcement. More specific paths must also preserve broader
-   restrictions. Overriding endpoints must preserve the inspection parser and
-   protocol-specific options and must agree on signing and rewrite settings.
-   Local YAML loads and reloads run the same ambiguity checks as protobuf loads.
+   policy load rejects them. An endpoint that names a host owns its host's
+   `allowed_ips` and must not drop TLS termination, L7 inspection, or
+   enforcement below an overlapping hostless endpoint. More specific paths
+   must also preserve broader restrictions. Overriding endpoints may specialize
+   a broader `rest` endpoint to another HTTP-inspected protocol (`graphql`,
+   `json-rpc`, `mcp`, `websocket`) but must otherwise preserve the parser and
+   protocol-specific options, and overlapping L7 endpoints must agree on
+   signing and rewrite settings. Local YAML loads and reloads run the same
+   ambiguity checks as protobuf loads.
 2. What mismatch-free observation window is sufficient before the
    deterministic decision replaces the legacy endpoint queries?
 3. Should metadata loopback be modeled as an adapter inside
