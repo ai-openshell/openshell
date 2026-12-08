@@ -295,6 +295,13 @@ let
         values = [ (chartValues "values-supervisor.yaml") ];
         tls = true;
       })
+      # Sandbox egress through an authenticated, TLS-intercepting corporate
+      # proxy on the node, for the corporate-proxy feature suite.
+      (k3sInstaller {
+        name = "k3s-corporate-proxy";
+        fixtures = [ "corporate-proxy" ];
+        values = [ "ansible/playbooks/files/k3s-values-corporate-proxy.yaml" ];
+      })
       # A gateway exporting traces to an OTLP collector.
       (k3sInstaller {
         name = "k3s-otlp";

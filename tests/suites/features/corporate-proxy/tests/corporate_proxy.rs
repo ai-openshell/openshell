@@ -13,9 +13,11 @@
 //! [`TestCa`] that nothing trusts, so only the proxy's re-signed certificate
 //! can satisfy a client that verifies.
 //!
-//! Ported from `e2e/rust/tests/docker_corporate_proxy.rs` and
-//! `podman_corporate_proxy.rs`, which started their own proxy per test and
-//! rewrote the gateway's configuration.
+//! Ported from `e2e/rust/tests/docker_corporate_proxy.rs`,
+//! `podman_corporate_proxy.rs` and `kubernetes_corporate_proxy.rs`, which
+//! started their own proxy per test and rewrote the gateway's configuration.
+//! A Kubernetes driver unit test checks that a missing proxy credential Secret
+//! keeps the supervisor from starting.
 
 use std::time::Duration;
 
