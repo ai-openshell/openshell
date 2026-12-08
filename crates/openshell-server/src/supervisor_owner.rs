@@ -7,6 +7,7 @@ use crate::persistence::{AtomicWrite, ObjectRecord, PersistenceError, Store, Wri
 use openshell_core::jwt::CredentialEpoch;
 use openshell_core::proto::Sandbox;
 use openshell_core::time::now_ms;
+use openshell_core::{GetResourceVersion, SetResourceVersion};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -18,6 +19,7 @@ pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
 
 /// Last admitted process claim, retained after its control session disappears.
 pub const SUPERVISOR_INSTANCE_ANNOTATION: &str = "internal.openshell.ai/supervisor-instance";
+const SUPERVISOR_FENCE_WRITES_ANNOTATION: &str = "internal.openshell.ai/supervisor-fence-writes";
 
 pub const OWNER_TTL: Duration = Duration::from_secs(45);
 
@@ -25,6 +27,52 @@ const PUBLISH_ATTEMPTS: u32 = 3;
 
 fn owner_object_id(sandbox_id: &str) -> String {
     format!("supervisor-owner:{sandbox_id}")
+}
+
+fn fence_writes(sandbox: &Sandbox) -> Option<u64> {
+    sandbox
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.annotations.get(SUPERVISOR_FENCE_WRITES_ANNOTATION))
+        .map_or(Some(0), |count| count.parse().ok())
+}
+
+pub fn copy_sandbox_fence(target: &mut Sandbox, source: &Sandbox) {
+    for key in [
+        SUPERVISOR_INSTANCE_ANNOTATION,
+        SUPERVISOR_FENCE_WRITES_ANNOTATION,
+    ] {
+        if let Some(value) = source
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.annotations.get(key))
+        {
+            target
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations
+                .insert(key.into(), value.clone());
+        } else if let Some(meta) = target.metadata.as_mut() {
+            meta.annotations.remove(key);
+        }
+    }
+}
+
+/// True when each intervening sandbox version came from a fence write and the
+/// rest of the transition still matches, even if the original process returned.
+pub fn only_sandbox_fence_changed(owned: &Sandbox, latest: &Sandbox) -> bool {
+    let latest_version = latest.get_resource_version();
+    let version_delta = latest_version.checked_sub(owned.get_resource_version());
+    let fence_delta = fence_writes(latest)
+        .zip(fence_writes(owned))
+        .and_then(|(latest, owned)| latest.checked_sub(owned));
+    if !matches!(version_delta, Some(1..)) || version_delta != fence_delta {
+        return false;
+    }
+    let mut expected = owned.clone();
+    expected.set_resource_version(latest_version);
+    copy_sandbox_fence(&mut expected, latest);
+    expected == *latest
 }
 
 #[derive(Debug, Error)]
@@ -195,6 +243,7 @@ impl SupervisorOwnerIndex {
         let mut attempts = 0;
         let (resource_version, sandbox_fence_changed) = loop {
             attempts += 1;
+            let sandbox = self.store.get("sandbox", sandbox_id).await?;
             let expected_version = match self.read(sandbox_id).await? {
                 None => None,
                 Some(existing)
@@ -211,7 +260,7 @@ impl SupervisorOwnerIndex {
                 Some(_) => return Err(OwnerError::AlreadyOwned),
             };
             match self
-                .publish_payload(sandbox_id, &payload, expected_version)
+                .publish_payload(sandbox_id, &payload, expected_version, sandbox)
                 .await
             {
                 Err(OwnerError::Conflict) if attempts < PUBLISH_ATTEMPTS => {}
@@ -305,29 +354,54 @@ impl SupervisorOwnerIndex {
         sandbox_id: &str,
         payload: &OwnerPayload,
         expected_version: Option<u64>,
+        sandbox: Option<ObjectRecord>,
     ) -> Result<(u64, bool), OwnerError> {
-        let condition = expected_version.map_or(
-            WriteCondition::MustCreate,
-            WriteCondition::MatchResourceVersion,
-        );
-        let Some(record) = self.store.get("sandbox", sandbox_id).await? else {
+        let Some(record) = sandbox else {
+            let condition = expected_version.map_or(
+                WriteCondition::MustCreate,
+                WriteCondition::MatchResourceVersion,
+            );
             let result = self.write_payload(sandbox_id, payload, condition).await?;
             return Ok((result.resource_version, false));
         };
-        let mut sandbox: Sandbox = crate::persistence::decode_record(record.clone())?;
-        let annotations = &mut sandbox
+        let sandbox_version = record.resource_version;
+        let mut sandbox: Sandbox = crate::persistence::decode_record(record)?;
+        let fence_changed = sandbox
             .metadata
-            .get_or_insert_with(Default::default)
-            .annotations;
-        if annotations.get(SUPERVISOR_INSTANCE_ANNOTATION) == Some(&payload.supervisor_instance_id)
-        {
-            let result = self.write_payload(sandbox_id, payload, condition).await?;
-            return Ok((result.resource_version, false));
-        }
-        annotations.insert(
-            SUPERVISOR_INSTANCE_ANNOTATION.into(),
-            payload.supervisor_instance_id.clone(),
-        );
+            .as_ref()
+            .and_then(|meta| meta.annotations.get(SUPERVISOR_INSTANCE_ANNOTATION))
+            != Some(&payload.supervisor_instance_id);
+        let fence = if fence_changed {
+            let writes = fence_writes(&sandbox)
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| {
+                    PersistenceError::Decode("invalid supervisor fence write count".into())
+                })?;
+            let annotations = &mut sandbox
+                .metadata
+                .get_or_insert_with(Default::default)
+                .annotations;
+            annotations.insert(
+                SUPERVISOR_INSTANCE_ANNOTATION.into(),
+                payload.supervisor_instance_id.clone(),
+            );
+            annotations.insert(
+                SUPERVISOR_FENCE_WRITES_ANNOTATION.into(),
+                writes.to_string(),
+            );
+            AtomicWrite::Update {
+                object_type: "sandbox".into(),
+                id: sandbox_id.into(),
+                payload: sandbox.encode_to_vec(),
+                expected_version: sandbox_version,
+            }
+        } else {
+            AtomicWrite::CheckVersion {
+                object_type: "sandbox".into(),
+                id: sandbox_id.into(),
+                expected_version: sandbox_version,
+            }
+        };
         let bytes =
             serde_json::to_vec(payload).map_err(|err| PersistenceError::Encode(err.to_string()))?;
         let owner = match expected_version {
@@ -348,25 +422,13 @@ impl SupervisorOwnerIndex {
         // Publishing a replacement and fencing its predecessor must be one
         // commit, including when setup fails before the process becomes Ready.
         // Heartbeat renewals only update the owner row.
-        match self
-            .store
-            .write_atomically(&[
-                owner,
-                AtomicWrite::Update {
-                    object_type: "sandbox".into(),
-                    id: sandbox_id.into(),
-                    payload: sandbox.encode_to_vec(),
-                    expected_version: record.resource_version,
-                },
-            ])
-            .await
-        {
+        match self.store.write_atomically(&[owner, fence]).await {
             Ok(mut results) => Ok((
                 results
                     .remove(0)
                     .expect("owner publication writes a record")
                     .resource_version,
-                true,
+                fence_changed,
             )),
             Err(PersistenceError::UniqueViolation { .. }) => Err(OwnerError::AlreadyOwned),
             Err(PersistenceError::Conflict { .. }) => Err(OwnerError::Conflict),
@@ -473,6 +535,22 @@ mod tests {
     async fn test_index(ttl: Duration) -> SupervisorOwnerIndex {
         let store = Arc::new(crate::persistence::test_store().await);
         SupervisorOwnerIndex::new(store, ttl)
+    }
+
+    async fn seed_sandbox(index: &SupervisorOwnerIndex) {
+        index
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sbx".into(),
+                    name: "sbx".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
 
     fn record_updated_at(updated_at_ms: i64) -> OwnerRecord {
@@ -587,19 +665,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_supervisor_instance_id_is_rejected_before_publication() {
         let index = test_index(OWNER_TTL).await;
-        index
-            .store
-            .put_message(&Sandbox {
-                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
-                    id: "sbx".into(),
-                    name: "sbx".into(),
-                    workspace: "default".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        seed_sandbox(&index).await;
         let original = index
             .store
             .get_message::<Sandbox>("sbx")
@@ -625,6 +691,87 @@ mod tests {
                 original
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_fence_publication_rejects_a_stale_sandbox_for_create_and_update() {
+        for replace_owner in [false, true] {
+            let index = test_index(OWNER_TTL).await;
+            seed_sandbox(&index).await;
+            let first = index
+                .publish("sbx", "s1", "first", 1, "gw-1", "http://gw-1")
+                .await
+                .unwrap();
+            let sandbox = index.store.get("sandbox", "sbx").await.unwrap().unwrap();
+            let record = index
+                .store
+                .get(OWNER_OBJECT_TYPE, &owner_object_id("sbx"))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reconnect: OwnerPayload = serde_json::from_slice(&record.payload).unwrap();
+            reconnect.session_id = "stale-reconnect".into();
+            reconnect.connection_epoch += 1;
+            index.release_if_current(&first).await.unwrap();
+            let second = index
+                .publish("sbx", "s2", "second", 1, "gw-2", "http://gw-2")
+                .await
+                .unwrap();
+            let expected = if replace_owner {
+                assert_eq!(second.resource_version, first.resource_version);
+                Some(first.resource_version)
+            } else {
+                index.release_if_current(&second).await.unwrap();
+                None
+            };
+            let result = index
+                .publish_payload("sbx", &reconnect, expected, Some(sandbox))
+                .await;
+            assert!(matches!(result, Err(OwnerError::Conflict)));
+            let current = index.read("sbx").await.unwrap();
+            assert_eq!(
+                current.as_ref().map(|owner| owner.session_id.as_str()),
+                replace_owner.then_some("s2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_change_cannot_hide_an_unrelated_sandbox_write() {
+        let index = test_index(OWNER_TTL).await;
+        seed_sandbox(&index).await;
+        let first = index
+            .publish("sbx", "s1", "first", 1, "gw-1", "http://gw-1")
+            .await
+            .unwrap();
+        let before = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        index.release_if_current(&first).await.unwrap();
+        index
+            .publish("sbx", "s2", "second", 1, "gw-2", "http://gw-2")
+            .await
+            .unwrap();
+        let changed = index
+            .store
+            .get_message::<Sandbox>("sbx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(only_sandbox_fence_changed(&before, &changed));
+        let latest = index
+            .store
+            .update_message_cas::<Sandbox, _>("sbx", changed.get_resource_version(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            latest.get_resource_version(),
+            changed.get_resource_version() + 1
+        );
+        assert!(!only_sandbox_fence_changed(&before, &latest));
     }
 
     #[tokio::test]

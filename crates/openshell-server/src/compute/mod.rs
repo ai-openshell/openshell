@@ -22,7 +22,11 @@ use crate::persistence::{
 };
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
-use crate::supervisor_owner::{OWNER_TTL, SUPERVISOR_INSTANCE_ANNOTATION, SupervisorOwnerIndex};
+#[cfg(test)]
+use crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION;
+use crate::supervisor_owner::{
+    OWNER_TTL, SupervisorOwnerIndex, copy_sandbox_fence, only_sandbox_fence_changed,
+};
 use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
@@ -3517,8 +3521,8 @@ impl ComputeRuntime {
     ///
     /// A transport error can arrive after the runtime applied stop or start.
     /// The driver lookup deliberately runs without the sandbox's local
-    /// mutation lock; the exact transition resource version then fences the
-    /// recovery write.
+    /// mutation lock. The recovery write requires the same transition and can
+    /// advance past versions written solely to record supervisor fences.
     async fn recover_failed_lifecycle(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
@@ -3630,12 +3634,9 @@ impl ComputeRuntime {
             .main_process_instance_id
             .clone();
         let restored = self
-            .store
-            .update_message_cas::<Sandbox, _>(
-                transition.object_id(),
-                sandbox_resource_version(transition),
-                |sandbox| apply_main_process_exit(sandbox, &instance_id, exit_code),
-            )
+            .update_lifecycle_snapshot(transition, |sandbox| {
+                apply_main_process_exit(sandbox, &instance_id, exit_code);
+            })
             .await
             .map_err(|error| {
                 crate::grpc::persistence_error_to_status(error, "restore terminal sandbox result")
@@ -3655,7 +3656,6 @@ impl ComputeRuntime {
         snapshot: &DriverSandbox,
     ) -> Option<Sandbox> {
         let sandbox_id = transition.object_id().to_string();
-        let expected_resource_version = sandbox_resource_version(transition);
         let session_connected = self
             .supervisor_session_ready(&sandbox_id)
             .await
@@ -3664,8 +3664,7 @@ impl ComputeRuntime {
                 self.supervisor_sessions.has_session(&sandbox_id)
             });
         match self
-            .store
-            .update_message_cas::<Sandbox, _>(&sandbox_id, expected_resource_version, |sandbox| {
+            .update_lifecycle_snapshot(transition, |sandbox| {
                 apply_driver_snapshot(
                     sandbox,
                     snapshot,
@@ -3799,51 +3798,14 @@ impl ComputeRuntime {
             .status
             .as_ref()
             .and_then(|status| status.provisioning.clone());
-        let mut version = sandbox_resource_version(owned);
-        let mut attempt = 1;
-        let result = loop {
-            let result = self
-                .store
-                .update_message_cas::<Sandbox, _>(&sandbox_id, version, |sandbox| {
-                    sandbox.clone_from(&previous);
-                })
-                .await;
-            if !matches!(
-                result,
-                Err(crate::persistence::PersistenceError::Conflict { .. })
-            ) || attempt == STOP_PHASE_CAS_RETRY_LIMIT
-            {
-                break result;
-            }
-            let Ok(Some(latest)) = self.store.get_message::<Sandbox>(&sandbox_id).await else {
-                break result;
-            };
-            let Some(fence) = latest
-                .metadata
-                .as_ref()
-                .and_then(|meta| meta.annotations.get(SUPERVISOR_INSTANCE_ANNOTATION))
-            else {
-                break result;
-            };
-            version = sandbox_resource_version(&latest);
-            let mut expected = owned.clone();
-            expected.set_resource_version(version);
-            let old_fence = expected
-                .metadata
-                .get_or_insert_with(Default::default)
-                .annotations
-                .insert(SUPERVISOR_INSTANCE_ANNOTATION.into(), fence.clone());
-            if old_fence.as_ref() == Some(fence) || expected != latest {
-                break result;
-            }
-            previous
-                .metadata
-                .get_or_insert_with(Default::default)
-                .annotations
-                .insert(SUPERVISOR_INSTANCE_ANNOTATION.into(), fence.clone());
-            attempt += 1;
-        };
-        match result {
+        match self
+            .update_lifecycle_snapshot(owned, |sandbox| {
+                let mut restored = previous.clone();
+                copy_sandbox_fence(&mut restored, sandbox);
+                *sandbox = restored;
+            })
+            .await
+        {
             Ok(restored) => {
                 self.sandbox_index.update_from_sandbox(&restored);
                 self.notify_lifecycle_changed(&restored);
@@ -3854,6 +3816,37 @@ impl ComputeRuntime {
                 debug!(sandbox_id, error = %err, "Skipped lifecycle rollback after concurrent change");
                 false
             }
+        }
+    }
+
+    async fn update_lifecycle_snapshot(
+        &self,
+        owned: &Sandbox,
+        mut update: impl FnMut(&mut Sandbox),
+    ) -> Result<Sandbox, crate::persistence::PersistenceError> {
+        let sandbox_id = owned.object_id();
+        let mut version = sandbox_resource_version(owned);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self
+                .store
+                .update_message_cas::<Sandbox, _>(sandbox_id, version, &mut update)
+                .await;
+            if !matches!(
+                result,
+                Err(crate::persistence::PersistenceError::Conflict { .. })
+            ) || attempts == STOP_PHASE_CAS_RETRY_LIMIT
+            {
+                return result;
+            }
+            let Some(latest) = self.store.get_message::<Sandbox>(sandbox_id).await? else {
+                return result;
+            };
+            if !only_sandbox_fence_changed(owned, &latest) {
+                return result;
+            }
+            version = sandbox_resource_version(&latest);
         }
     }
 
@@ -15036,27 +15029,32 @@ mod tests {
 
     #[tokio::test]
     async fn regression_discovery_failed_stop_republishes_rolled_back_ready_sandbox() {
-        assert_failed_stop_republishes_discovery(false, None).await;
+        assert_failed_stop_republishes_discovery(false, &[]).await;
     }
 
     #[tokio::test]
     async fn regression_discovery_cancelled_stop_request_republishes_after_worker_rollback() {
-        assert_failed_stop_republishes_discovery(true, None).await;
+        assert_failed_stop_republishes_discovery(true, &[]).await;
     }
 
     #[tokio::test]
     async fn failed_stop_rolls_back_after_same_process_reconnect() {
-        assert_failed_stop_republishes_discovery(false, Some("instance")).await;
+        assert_failed_stop_republishes_discovery(false, &["instance"]).await;
     }
 
     #[tokio::test]
     async fn failed_stop_rolls_back_without_reviving_replaced_supervisor_routes() {
-        assert_failed_stop_republishes_discovery(false, Some("replacement")).await;
+        assert_failed_stop_republishes_discovery(false, &["replacement"]).await;
+    }
+
+    #[tokio::test]
+    async fn failed_stop_rolls_back_when_the_original_supervisor_returns() {
+        assert_failed_stop_republishes_discovery(false, &["replacement", "instance"]).await;
     }
 
     async fn assert_failed_stop_republishes_discovery(
         cancel_request: bool,
-        next_instance: Option<&str>,
+        next_instances: &[&str],
     ) {
         use crate::grpc::service_advertisement::{accept, test_support::installed_fixture};
         use crate::grpc::test_support::authed_request;
@@ -15125,38 +15123,38 @@ mod tests {
         // driver response or another service's notification in this workspace.
         assert!(discovered(&state).await.is_empty());
 
-        let replaced =
-            next_instance.is_some_and(|instance| instance != owner.supervisor_instance_id);
-        if let Some(instance) = next_instance {
-            let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
+        let installed_instance = owner.supervisor_instance_id.clone();
+        let mut owner = owner;
+        let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
+        let mut expected_sandbox_version = sandbox_resource_version(&stopping);
+        for (index, &instance) in next_instances.iter().enumerate() {
+            let replaced = instance != owner.supervisor_instance_id;
             if replaced {
                 owners.release_if_current(&owner).await.unwrap();
             }
-            let new_owner = owners
+            owner = owners
                 .publish(
                     "sandbox",
-                    "next-session",
+                    &format!("session-{index}"),
                     instance,
-                    2,
+                    (index + 2) as u64,
                     "other",
                     "local://other",
                 )
                 .await
                 .unwrap();
-            if replaced {
-                owners.release_if_current(&new_owner).await.unwrap();
-            } else {
-                let current = state
-                    .store
-                    .get_message::<Sandbox>("sandbox")
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    sandbox_resource_version(&current),
-                    sandbox_resource_version(&stopping)
-                );
-            }
+            expected_sandbox_version += u64::from(replaced);
+        }
+        let current = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sandbox_resource_version(&current), expected_sandbox_version);
+        let replaced = owner.supervisor_instance_id != installed_instance;
+        if !next_instances.is_empty() {
+            owners.release_if_current(&owner).await.unwrap();
         }
 
         if cancel_request {
@@ -15186,7 +15184,7 @@ mod tests {
         assert_eq!(restored.phase(), SandboxPhase::Ready as i32);
         assert_eq!(
             restored.metadata.as_ref().unwrap().annotations[SUPERVISOR_INSTANCE_ANNOTATION],
-            next_instance.unwrap_or(&owner.supervisor_instance_id),
+            owner.supervisor_instance_id,
         );
 
         assert_eq!(

@@ -434,14 +434,16 @@ requires live member authority. Conditional, bounded cleanup removes obsolete
 records without deleting a newer installation.
 
 Owner publication updates the supervisor process identity on the sandbox only
-when it changes. The update commits atomically with ownership. The persisted
-identity fences the previous process's installation after the session ends,
-even if replacement setup fails.
+when it changes. The update commits atomically with ownership. A reconnect
+checks the sandbox version in that same transaction and leaves it unchanged.
+The persisted identity fences the previous process's installation after the
+session ends, even if replacement setup fails.
 
 Cleanup retains installation evidence during reversible stop, suspend, and delete
 transitions. Those routes remain unpublished until rollback restores the attachment;
-a completed transition makes the evidence eligible for collection. Rollback can
-preserve a concurrent process identity update while restoring the previous phase.
+a completed transition makes the evidence eligible for collection. A fence write
+counter lets recovery skip over versions written solely to record supervisor
+identity changes while preserving the latest identity.
 Committed lifecycle transitions and rollbacks invalidate discovery for the affected
 workspace locally and through authenticated peer notifications, even when the
 request disconnects while its lifecycle worker completes.
