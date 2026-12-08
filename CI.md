@@ -244,8 +244,9 @@ The `OpenShell / E2E` required status is evaluated from the `Core E2E result` jo
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each row of `e2e-suites.yml` names one disruption:
 `gateway-restart` restarts the gateway, and `upgrade` installs the candidate package
-over the latest published release. Each upgrade row downloads that release's
-package and runtime images itself, with the `prepare-upgrade-source` action and a tag
+over the latest published release: the Debian package on Ubuntu and Docker, and the
+RPM packages on Fedora and Podman. Each upgrade row downloads that release's
+packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
 that `select` resolves once, so a failed download affects only that row. Callers run
 the row with `upgrade-source`. Release Dev and Pre-release run them.
 
@@ -671,8 +672,10 @@ operating-system CVEs remain the responsibility of the standalone scan.
 
 `Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
 adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM) and their support
-files, which are moving to `ai-openshell/desktop` with their git history
+paths are the desktop compute drivers (Docker, Podman, VM), their support
+files and the sources of the Docker and Podman driver suites
+(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
+aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
 ([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
 Changes landing here after the import would be lost, so driver work goes to
 `ai-openshell/desktop` instead.
@@ -684,14 +687,21 @@ and reads the changed files through the API, so a pull request cannot edit its
 own rules.
 
 `.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
-with its own failure message. It also holds the `python-sdk` freeze, which the
-`Python SDK Freeze` job in `Branch Checks` enforces through the same script
-(`--group python-sdk`); that job has no label bypass. Edit the file as moves
-are decided.
+with its own failure message. Edit the file as moves are decided.
 
 To bypass the check for a porting or removal pull request, a maintainer applies
 the `tmp:migrate` label; the check re-runs and passes. Run it
 locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
+
+The `merge_group` run does not inspect files; it passes because the check ran on
+the pull request. A pull request that passed before a path was added to a freeze
+therefore keeps that result, and updating its branch does not replace it. When a
+change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
+request that touches them out of the merge queue until the new list is on
+`main`. Then trigger a fresh run on that pull request by applying and removing
+any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
+check fails on the frozen files, or passes only with `tmp:migrate`, before
+queueing it.
 
 ## Commit signing
 
@@ -782,13 +792,13 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | `.github/actions/setup-e2e-*` | Shared artifact, Podman, KVM, and kind setup used by the runtime lanes. |
 | `.github/workflows/helm-lint.yml` | Helm chart validation. PRs skip lint jobs unless Helm inputs changed; merge groups always validate Helm because they represent the final integration state. |
 | `.github/actions/setup-nix/action.yml` | Installs Nix and configures the OpenShell Cachix cache, using read-only cache access when no authentication token is available. |
-| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, so per-binary release build caches are saved only on `main`. |
+| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, and every branch shares the repository's 10 GB cache quota, so it saves only when a caller sets `save-cache` and the job runs on `main`. `rust-cache.yml` is the only caller that sets it. Release binary builds are not cached: their per-binary caches exceeded the quota and were evicted before the next build. |
 | `.github/workflows/rust-cache.yml` | Builds the Branch Checks test targets on each push to `main` to save the `rust-checks` cache that PRs and merge groups restore. Skips the build when the cache already matches. Also saves the mise cache that E2E jobs restore, so those jobs download mise and its tools from GitHub only when a PR changes them. |
 | `.github/workflows/required-ci-gates.yml` | Posts required PR-head and merge-group statuses for gated CI workflows, including for fork PRs. This is what branch protection and merge queue should require. |
 | `.github/workflows/review-readiness.yml` | Labels newly opened accepted-work PRs using the shared read-only acceptance library, including drafts; routes matching reviewers when a PR is ready and classified. |
 | `.github/workflows/workflow-security.yml` | Runs informational Actionlint and High-severity Zizmor reports on GitHub-hosted runners. |
 | `.github/workflows/dependency-review.yml` | Reports dependency changes when GitHub Dependency Graph is available; otherwise publishes a neutral warning. |
-| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python SDK and retains SARIF artifacts. |
+| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust, Python and JavaScript/TypeScript and retains SARIF artifacts. |
 | `.github/workflows/codex-security.yml` | Advisory scan during prerelease qualification; scans the stable-to-candidate diff and publishes train-scoped SARIF on `main`. |
 | `.github/workflows/codex-compatibility.yml` | Reviews branch and cumulative tagged-release compatibility with Codex and retains advisory findings, PR acknowledgements, and coverage; it does not gate merging or publication. |
 | `.github/workflows/trivy-changes.yml` | Blocks pull requests and merge groups that introduce new High or Critical Helm or Dockerfile misconfigurations. |

@@ -254,8 +254,12 @@ mod tests {
     // Provider token grants add a client_authentication message and credentials
     // add gce_metadata_token. Both are new tags whose zero values keep the
     // prior behavior, so earlier profile payloads decode unchanged.
+    // Installation acknowledgements and peer discovery invalidation extend
+    // control protocols without changing durable schemas or discovery fields.
+    // The unused legacy lease message and envelope field are deprecated.
+    // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "4f53df10e5c598d5f4e91c87c2d786fb13c9d8257c3d14855d207e5c2eeab869";
+        "9a0ab505c0e735d3688496221c0f724373a7d330461f42377ea1feba6bddad15";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -724,7 +728,10 @@ mod tests {
             sandbox_protocol_methods,
             BTreeSet::from(["Exchange", "Mediate"])
         );
-        assert_eq!(supervisor_host_methods, BTreeSet::from(["Attach"]));
+        assert_eq!(
+            supervisor_host_methods,
+            BTreeSet::from(["Attach", "RegisterSupervisor"])
+        );
         assert_eq!(
             driver_launch_methods,
             BTreeSet::from(["Configure", "GetLaunchInfo", "Shutdown"])
@@ -749,7 +756,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -759,7 +766,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -769,7 +776,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -820,7 +827,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (371, 33),
+                (373, 33),
                 (106, 24),
                 (90, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,

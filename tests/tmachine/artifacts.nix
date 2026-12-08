@@ -86,19 +86,15 @@ let
   # entry says what it needs. Entries marked "wrapper lane" still run in the
   # wrapper-based Podman lane (`mise run e2e:podman:ci`), so they are covered
   # there until tmachine provides what they need.
-  podmanE2eFollowUpBinaries = [
-    # Holds only the VM gateway restart test, which skips on Podman.
-    "local_driver_token_restart"
-    # Self-skips without wrapper-owned gateway metadata (restart and
-    # configuration control), so exclude it rather than report false passes.
-    # Wrapper lane.
-    "podman_gateway_start"
-  ];
+  podmanE2eFollowUpBinaries = [ ];
   podmanE2eArchiveFilter =
     let
       excludedBinaries = map (binary: "binary(=${binary})") podmanE2eFollowUpBinaries;
     in
-    "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
+    if excludedBinaries == [ ] then
+      "kind(test)"
+    else
+      "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
 
   podmanE2eCiTests = pkgs.writeShellApplication {
     name = "generate-podman-e2e-ci-tests";
@@ -269,9 +265,22 @@ rec {
     name = "build-artifacts-test-archives";
     runtimeInputs = [
       podmanE2eArchive
+      pkgs.coreutils
+      pkgs.git
+      rustToolchain
     ];
+    runtimeEnv = toolchainEnv;
     text = ''
       build-podman-e2e-test-archive
+
+      root=$(git rev-parse --show-toplevel)
+      cd "$root"
+      cargo build --locked --target ${muslToolchain.target} \
+        --target-dir "$root/target" \
+        --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
+      install -D -m 0755 \
+        target/${muslToolchain.target}/debug/supervisor-middleware-content-guard \
+        artifacts/test-fixtures/${muslToolchain.target}/supervisor-middleware-content-guard
     '';
   };
 

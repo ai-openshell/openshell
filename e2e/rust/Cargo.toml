@@ -48,18 +48,12 @@ e2e-kubernetes-shared-supervisor-ha = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-kubernetes-shared-supervisor-scaling = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-podman = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-podman-gpu = ["e2e-podman", "e2e-gpu"]
-e2e-oidc-pkce = []
 e2e-vm = ["e2e", "e2e-host-gateway"]
 
 [[test]]
 name = "policy_activation"
 path = "tests/policy_activation.rs"
 required-features = ["e2e-docker"]
-
-[[test]]
-name = "oidc_pkce"
-path = "tests/oidc_pkce.rs"
-required-features = ["e2e-oidc-pkce"]
 
 [[test]]
 name = "vm_overlay"
@@ -82,24 +76,9 @@ path = "tests/additional_ca.rs"
 required-features = ["e2e-additional-ca"]
 
 [[test]]
-name = "gateway_start"
-path = "tests/gateway_start.rs"
-required-features = ["e2e-docker"]
-
-[[test]]
-name = "local_driver_token_restart"
-path = "tests/local_driver_token_restart.rs"
-required-features = ["e2e"]
-
-[[test]]
 name = "ephemeral_cleanup"
 path = "tests/ephemeral_cleanup.rs"
 required-features = ["e2e"]
-
-[[test]]
-name = "podman_gateway_start"
-path = "tests/podman_gateway_start.rs"
-required-features = ["e2e-podman"]
 
 [[test]]
 name = "provider_refresh_handles"
@@ -115,11 +94,6 @@ required-features = ["e2e-podman"]
 name = "provider_readiness"
 path = "tests/provider_readiness.rs"
 required-features = ["e2e-docker"]
-
-[[test]]
-name = "vm_gateway_start"
-path = "tests/vm_gateway_start.rs"
-required-features = ["e2e-vm"]
 
 [[test]]
 name = "vm_corporate_proxy"
@@ -155,11 +129,6 @@ required-features = ["e2e-kubernetes-credential-drivers"]
 name = "user_namespaces"
 path = "tests/user_namespaces.rs"
 required-features = ["e2e-kubernetes"]
-
-[[test]]
-name = "supervisor_middleware_http_hooks"
-path = "tests/supervisor_middleware_http_hooks.rs"
-required-features = ["e2e-docker"]
 
 [[test]]
 name = "workspace_namespace_managed"
@@ -203,7 +172,6 @@ tower = "0.5"
 url = "2"
 
 [dev-dependencies]
-flate2 = "1"
 serial_test = "3"
 
 [lints.rust]
