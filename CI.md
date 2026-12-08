@@ -776,6 +776,8 @@ Merge-group runs use the `merge_group` event. The event is distinct from `pull_r
 - `Trivy Changes` compares the merge-group configuration with its base and rejects new High or Critical findings.
 - `Required CI Gates` posts the same `OpenShell / ...` statuses to the merge-group SHA.
 
+For macOS-specific changes, manually dispatch `Branch Checks` on the PR branch for feedback before queueing.
+
 Maintainers should add ready PRs to the queue rather than pressing a direct merge button. GitHub removes a PR from the queue if the merge-group checks fail or time out.
 
 ## Workflow files
