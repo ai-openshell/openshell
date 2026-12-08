@@ -968,7 +968,8 @@ For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=t
 and allow your scraper to reach the `metrics` Pod port (9090 by default) through
 NetworkPolicy. The chart sets `OPENSHELL_METRICS_PORT` and the listener uses the
 IP address from `--runtime-listen`. For direct OTLP export, set
-`OPENSHELL_OTLP_METRICS_ENDPOINT` with `supervisor.extraEnv`. Port-forward a
+`OPENSHELL_OTLP_METRICS_ENDPOINT` with `supervisor.extraEnv`. The OTLP
+`service.instance.id` defaults to the Pod UID. Port-forward a
 shared supervisor Pod to inspect its `openshell_supervisor_app_listener_*`
 and `openshell_supervisor_service_discovery_*` series. A registered count above
 the advertised count indicates the supervisor is waiting for acknowledgement

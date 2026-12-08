@@ -86,7 +86,7 @@ impl Outcome {
     const fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
-            Self::Deny => "deny",
+            Self::Deny => "denied",
             Self::Error => "error",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",

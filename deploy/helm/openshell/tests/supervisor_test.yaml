@@ -132,6 +132,8 @@ tests:
                 key: endpoint
           - name: OPENSHELL_OTLP_METRICS_PROTOCOL
             value: http/protobuf
+          - name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
+            value: shared-supervisor-1
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -147,6 +149,20 @@ tests:
           content:
             name: OPENSHELL_OTLP_METRICS_PROTOCOL
             value: http/protobuf
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
+            value: shared-supervisor-1
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
         documentIndex: 0
       - notContains:
           path: spec.template.spec.containers[0].env
@@ -518,6 +534,14 @@ tests:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
         documentIndex: 0
       - contains:
           path: spec.template.spec.containers[0].env

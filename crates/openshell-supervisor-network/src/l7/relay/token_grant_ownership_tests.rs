@@ -1990,7 +1990,7 @@ async fn duplex_request_deny_after_upstream_start_returns_403_and_aborts_upstrea
         .collect();
     assert_eq!(inspection_counts.len(), 1, "{rendered}");
     assert!(
-        inspection_counts[0].contains("result=\"deny\"") && inspection_counts[0].ends_with(" 1"),
+        inspection_counts[0].contains("result=\"denied\"") && inspection_counts[0].ends_with(" 1"),
         "{rendered}"
     );
     assert!(

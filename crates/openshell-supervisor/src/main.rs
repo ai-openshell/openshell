@@ -227,6 +227,14 @@ struct Args {
     #[arg(long, env = "OPENSHELL_OTLP_METRICS_PROTOCOL", default_value_t)]
     otlp_metrics_protocol: OtlpProtocol,
 
+    /// Stable service.instance.id for shared supervisor OTLP metrics.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_INSTANCE_ID",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    otlp_metrics_instance_id: Option<String>,
+
     /// OTLP collector endpoint that workload traces are relayed to. Absent
     /// keeps the relay inactive.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_AGENT_ENDPOINT)]

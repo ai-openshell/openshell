@@ -617,7 +617,7 @@ async fn inspected_http_records_policy_and_inspection_latency() {
             .filter(|line| line.starts_with(&name))
             .collect();
         assert_eq!(series.len(), 2, "{rendered}");
-        for result in ["result=\"success\"", "result=\"deny\""] {
+        for result in ["result=\"success\"", "result=\"denied\""] {
             assert!(
                 series.iter().any(|line| line.contains(result)
                     && line.contains("scope=\"request\"")

@@ -139,6 +139,7 @@ impl Exporters {
         otlp_endpoint: Option<&str>,
         protocol: OtlpProtocol,
         gateway_name: Option<&str>,
+        instance_id: &str,
     ) -> Result<Self> {
         let listener = if let Some(address) = bind_address {
             Some(
@@ -150,7 +151,7 @@ impl Exporters {
         } else {
             None
         };
-        Self::start_with_listener(listener, otlp_endpoint, protocol, gateway_name)
+        Self::start_with_listener(listener, otlp_endpoint, protocol, gateway_name, instance_id)
     }
 
     fn start_with_listener(
@@ -158,6 +159,7 @@ impl Exporters {
         otlp_endpoint: Option<&str>,
         protocol: OtlpProtocol,
         gateway_name: Option<&str>,
+        instance_id: &str,
     ) -> Result<Self> {
         let builder = listener
             .as_ref()
@@ -178,7 +180,7 @@ impl Exporters {
             .transpose()
             .into_diagnostic()?;
         let otlp = otlp_endpoint.and_then(|endpoint| {
-            match meter_provider(endpoint, protocol, gateway_name) {
+            match meter_provider(endpoint, protocol, gateway_name, instance_id) {
                 Ok(provider) => Some(provider),
                 Err(error) => {
                     tracing::warn!(%error, "Supervisor OTLP metrics export could not be started");
@@ -240,12 +242,10 @@ fn meter_provider(
     endpoint: &str,
     protocol: OtlpProtocol,
     gateway_name: Option<&str>,
+    instance_id: &str,
 ) -> std::result::Result<SdkMeterProvider, openshell_otel::SetupError> {
     let mut attributes = openshell_otel::gateway_resource_attributes(gateway_name, None);
-    attributes.push(KeyValue::new(
-        "service.instance.id",
-        uuid::Uuid::new_v4().to_string(),
-    ));
+    attributes.push(KeyValue::new("service.instance.id", instance_id.to_owned()));
     OtlpTarget::new(&OtlpExportConfig {
         endpoint,
         service_name: ServiceName::Fixed(SERVICE_NAME),
@@ -265,6 +265,7 @@ mod tests {
     use openshell_otel_test_support::OtlpHttpTestServer;
     use opentelemetry_proto::tonic::{
         collector::metrics::v1::ExportMetricsServiceRequest,
+        common::v1::any_value,
         metrics::v1::{metric::Data, number_data_point::Value},
     };
     use prost::Message as _;
@@ -306,6 +307,7 @@ mod tests {
                         collector.as_ref().map(OtlpHttpTestServer::endpoint),
                         OtlpProtocol::HttpProtobuf,
                         Some("metrics-test-gateway"),
+                        "metrics-test-member",
                     ).unwrap();
 
                     record_install(3, 1);
@@ -346,7 +348,11 @@ mod tests {
                         let request = ExportMetricsServiceRequest::decode(export.body).unwrap();
                         let resource = &request.resource_metrics[0];
                         let attributes = &resource.resource.as_ref().unwrap().attributes;
-                        assert!(attributes.iter().any(|kv| kv.key == "service.instance.id"));
+                        let instance_id = attributes.iter()
+                            .find(|kv| kv.key == "service.instance.id")
+                            .and_then(|kv| kv.value.as_ref())
+                            .and_then(|value| value.value.as_ref());
+                        assert_eq!(instance_id, Some(&any_value::Value::StringValue("metrics-test-member".to_owned())));
                         let find = |name| resource.scope_metrics.iter().flat_map(|scope| &scope.metrics)
                             .find(|metric| metric.name == name).unwrap().data.as_ref().unwrap();
                         let Data::Gauge(gauge) = find(REGISTERED) else { panic!("registered gauge") };

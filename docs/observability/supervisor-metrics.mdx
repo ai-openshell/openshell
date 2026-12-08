@@ -71,7 +71,9 @@ supervisor:
       value: http/protobuf
 ```
 
-Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`. Each process exports with `service.name=openshell-supervisor` and a distinct `service.instance.id`.
+Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`.
+
+Shared supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for `service.instance.id`, which stays stable across container restarts. Direct launches derive the ID from the gateway host and port and the supervisor's pool member ID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
 
 ## Metric Catalog
 
@@ -103,7 +105,7 @@ Use `openshell_server_service_discovery_report_failures_total` to identify gatew
 | `request_inspection_duration_seconds{scope,inspection_type,result}` | Histogram | Time to inspect HTTP requests and WebSocket text messages, including middleware and credential preparation. |
 | `upstream_connect_duration_seconds{route,result}` | Histogram | Time to establish a new direct or proxied upstream connection, including address fallback and proxy negotiation. |
 
-Egress latency histograms use explicit buckets from 0.1 milliseconds to 60 seconds. The `scope` label is `connection`, `request`, or `message`, and `route` is `direct` or `proxy`. The `result` label is `success`, `deny`, `error`, `timeout`, or `cancelled` where applicable. For HTTP requests, `inspection_type` identifies the matched protocol and defaults to `http` for middleware-only inspection.
+Egress latency histograms use explicit buckets from 0.1 milliseconds to 60 seconds. The `scope` label is `connection`, `request`, or `message`, and `route` is `direct` or `proxy`. The `result` label is `success`, `denied`, `error`, `timeout`, or `cancelled` where applicable. For HTTP requests, `inspection_type` identifies the matched protocol and defaults to `http` for middleware-only inspection.
 
 Inspection excludes upstream DNS and connect waits. JSON-RPC and MCP decoding count toward inspection time after the supervisor collects the body. The timer ends before the first upstream write for non-streaming requests and WebSocket messages. For HTTP requests with streaming middleware, it runs through the terminal request-body outcome and can include time waiting for client or upstream I/O during the stream.
 

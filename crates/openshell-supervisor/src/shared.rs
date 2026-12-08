@@ -126,11 +126,17 @@ from sandbox runtimes)",
             token_file,
             limits,
         };
+        let metrics_instance_id = metrics_instance_id(
+            args.otlp_metrics_instance_id,
+            &gateway_endpoint,
+            &pool.member_id,
+        );
         let metrics = openshell_supervisor::metrics::Exporters::start(
             metrics_bind_address,
             args.otlp_metrics_endpoint.as_deref(),
             args.otlp_metrics_protocol,
             args.gateway_name.as_deref(),
+            &metrics_instance_id,
         )
         .await?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
@@ -187,6 +193,20 @@ from sandbox runtimes)",
     })
 }
 
+#[cfg(unix)]
+fn metrics_instance_id(
+    configured_id: Option<String>,
+    gateway_endpoint: &str,
+    member_id: &str,
+) -> String {
+    configured_id.unwrap_or_else(|| {
+        let endpoint = gateway_endpoint.parse::<http::Uri>().unwrap_or_default();
+        let host = endpoint.host().unwrap_or_default();
+        let port = endpoint.port_u16().unwrap_or(443);
+        format!("{host}:{port}/{member_id}")
+    })
+}
+
 /// Answer kubelet `tcpSocket` probes: accept and close. Liveness means the
 /// process runs; sandbox instance readiness is reported to the gateway.
 #[cfg(unix)]
@@ -207,4 +227,35 @@ async fn serve_health(listener: tokio::net::TcpListener, shutdown: impl Future<O
 #[cfg(not(unix))]
 fn run_platform(_args: crate::Args) -> Result<()> {
     Err(miette::miette!("--mode=shared requires Unix"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::metrics_instance_id;
+
+    #[test]
+    fn metrics_identity_is_stable_and_scoped_to_the_gateway() {
+        let id = metrics_instance_id(None, "https://gateway.example", "member-1");
+        assert_eq!(id, "gateway.example:443/member-1");
+        assert_eq!(
+            id,
+            metrics_instance_id(None, "https://gateway.example:443", "member-1")
+        );
+        assert_ne!(
+            id,
+            metrics_instance_id(None, "https://other-gateway.example", "member-1")
+        );
+        assert_ne!(
+            id,
+            metrics_instance_id(None, "https://gateway.example", "member-2")
+        );
+        assert_eq!(
+            metrics_instance_id(
+                Some("pod-uid".to_string()),
+                "https://gateway.example",
+                "member-1",
+            ),
+            "pod-uid"
+        );
+    }
 }
