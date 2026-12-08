@@ -3,9 +3,11 @@
 
 //! Shared supervisor-session ownership index for HA gateway replicas.
 
-use crate::persistence::{ObjectRecord, PersistenceError, Store, WriteCondition};
+use crate::persistence::{AtomicWrite, ObjectRecord, PersistenceError, Store, WriteCondition};
 use openshell_core::jwt::CredentialEpoch;
+use openshell_core::proto::Sandbox;
 use openshell_core::time::now_ms;
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -13,6 +15,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+
+/// Last admitted process claim, retained after its control session disappears.
+pub const SUPERVISOR_INSTANCE_ANNOTATION: &str = "internal.openshell.ai/supervisor-instance";
 
 pub const OWNER_TTL: Duration = Duration::from_secs(45);
 
@@ -179,8 +184,8 @@ impl SupervisorOwnerIndex {
         let mut attempts = 0;
         let result = loop {
             attempts += 1;
-            let condition = match self.read(sandbox_id).await? {
-                None => WriteCondition::MustCreate,
+            let expected_version = match self.read(sandbox_id).await? {
+                None => None,
                 Some(existing)
                     if can_supersede(
                         &existing,
@@ -190,11 +195,14 @@ impl SupervisorOwnerIndex {
                         self.ttl,
                     ) =>
                 {
-                    WriteCondition::MatchResourceVersion(existing.resource_version)
+                    Some(existing.resource_version)
                 }
                 Some(_) => return Err(OwnerError::AlreadyOwned),
             };
-            match self.write_payload(sandbox_id, &payload, condition).await {
+            match self
+                .publish_payload(sandbox_id, &payload, expected_version)
+                .await
+            {
                 Err(OwnerError::Conflict) if attempts < PUBLISH_ATTEMPTS => {}
                 other => break other?,
             }
@@ -278,6 +286,75 @@ impl SupervisorOwnerIndex {
         };
 
         Ok(Some(decode_owner_record(&record)?.1))
+    }
+
+    async fn publish_payload(
+        &self,
+        sandbox_id: &str,
+        payload: &OwnerPayload,
+        expected_version: Option<u64>,
+    ) -> Result<crate::persistence::WriteResult, OwnerError> {
+        let Some(record) = self.store.get("sandbox", sandbox_id).await? else {
+            return self
+                .write_payload(
+                    sandbox_id,
+                    payload,
+                    expected_version.map_or(
+                        WriteCondition::MustCreate,
+                        WriteCondition::MatchResourceVersion,
+                    ),
+                )
+                .await;
+        };
+        let mut sandbox: Sandbox = crate::persistence::decode_record(record.clone())?;
+        sandbox
+            .metadata
+            .get_or_insert_with(Default::default)
+            .annotations
+            .insert(
+                SUPERVISOR_INSTANCE_ANNOTATION.into(),
+                payload.supervisor_instance_id.clone(),
+            );
+        let bytes =
+            serde_json::to_vec(payload).map_err(|err| PersistenceError::Encode(err.to_string()))?;
+        let owner = match expected_version {
+            Some(expected_version) => AtomicWrite::Update {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(sandbox_id),
+                payload: bytes,
+                expected_version,
+            },
+            None => AtomicWrite::Create {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(sandbox_id),
+                name: sandbox_id.into(),
+                workspace: String::new(),
+                payload: bytes,
+            },
+        };
+        // Publishing a replacement and fencing its predecessor must be one
+        // commit, including when setup fails before the process becomes Ready.
+        // Heartbeat renewals only update the owner row.
+        match self
+            .store
+            .write_atomically(&[
+                owner,
+                AtomicWrite::Update {
+                    object_type: "sandbox".into(),
+                    id: sandbox_id.into(),
+                    payload: sandbox.encode_to_vec(),
+                    expected_version: record.resource_version,
+                },
+            ])
+            .await
+        {
+            Ok(mut results) => Ok(results
+                .remove(0)
+                .expect("owner publication writes a record")),
+            Err(PersistenceError::UniqueViolation { .. }) => Err(OwnerError::AlreadyOwned),
+            Err(PersistenceError::Conflict { .. }) => Err(OwnerError::Conflict),
+            Err(error) => Err(OwnerError::Store(error)),
+        }
     }
 
     async fn write_payload(
@@ -495,7 +572,15 @@ mod tests {
         let index = test_index(OWNER_TTL).await;
         index
             .store
-            .put("sandbox", "sbx", "sandbox-a", "default", br"{}", None)
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sbx".into(),
+                    name: "sandbox-a".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
             .await
             .unwrap();
 

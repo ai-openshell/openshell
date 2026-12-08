@@ -433,9 +433,16 @@ assignment, ownership epoch, and acknowledged ready report. New admission still
 requires live member authority. Conditional, bounded cleanup removes obsolete
 records without deleting a newer installation.
 
+Owner publication atomically records the supervisor process identity on the
+sandbox. This fence survives session teardown, including failed replacement setup,
+so a previous process's installation cannot become discoverable again.
+
 Cleanup retains installation evidence during reversible stop, suspend, and delete
 transitions. Those routes remain unpublished until rollback restores the attachment;
 a completed transition makes the evidence eligible for collection.
+Committed lifecycle transitions and rollbacks invalidate discovery for the affected
+workspace locally and through authenticated peer notifications, even when the
+request disconnects while its lifecycle worker completes.
 
 These records establish neither application health nor external ingress readiness.
 

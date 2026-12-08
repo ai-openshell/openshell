@@ -251,6 +251,16 @@ impl OpenShellService {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
+        if state.config.supervisor_app_listener.enabled {
+            let weak_state = Arc::downgrade(&state);
+            state
+                .compute
+                .configure_lifecycle_notifications(move |workspace| {
+                    if let Some(state) = weak_state.upgrade() {
+                        crate::config_delivery::discovery_changed(&state, Some(workspace));
+                    }
+                });
+        }
         Self { state }
     }
 }

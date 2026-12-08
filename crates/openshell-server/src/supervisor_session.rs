@@ -2335,6 +2335,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         )
         .await
         .map_err(owner_error_to_status)?;
+    crate::config_delivery::discovery_changed(&state, Some(&workspace));
     match state.supervisor_sessions.register_term(
         sandbox_id.clone(),
         session_id.clone(),
@@ -2362,7 +2363,6 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
             ));
         }
     }
-    crate::config_delivery::discovery_changed(&state, Some(&workspace));
     if let Some(bootstrap) = bootstrap_in_flight {
         state.supervisor_sessions.begin_config_bootstrap(
             &sandbox_id,
