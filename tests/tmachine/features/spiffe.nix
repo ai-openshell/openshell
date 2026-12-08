@@ -9,6 +9,9 @@
   bases = podmanBases;
   setup = {
     playbooks = [ "ansible/playbooks/spiffe.yaml" ];
-    inputs.spiffe_rpms = "${guestInputs.fedoraSpiffeRpms}";
+    inputs = {
+      spiffe_rpms = "${guestInputs.fedoraSpiffeRpms}";
+      spiffe_workload_api = "${../ansible/playbooks/files/spiffe-workload-api.py}";
+    };
   };
 }

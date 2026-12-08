@@ -24,76 +24,23 @@ let
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
   guestInputs = import ./guest-inputs.nix { inherit pkgs isAarch64; };
-  nextestVersion =
-    let
-      version = "0.9.143";
-    in
-    assert pkgs.lib.assertMsg (
-      pkgs.cargo-nextest.version == version
-    ) "the guest cargo-nextest (${version}) must match the host's (${pkgs.cargo-nextest.version})";
-    version;
-  # Release assets for the guest, whose architecture matches the host's.
-  guestArch = if isAarch64 then "aarch64" else "x86_64";
-  nextestAsset =
-    {
-      aarch64 = {
-        name = "cargo-nextest-${nextestVersion}-aarch64-unknown-linux-musl.tar.gz";
-        sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
-      };
-      x86_64 = {
-        name = "cargo-nextest-${nextestVersion}-x86_64-unknown-linux-musl.tar.gz";
-        sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
-      };
-    }
-    .${guestArch};
-  setupInputs = {
-    cargo_nextest_archive = "${pkgs.fetchurl {
-      url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/${nextestAsset.name}";
-      inherit (nextestAsset) sha256;
-    }}";
-  };
-  k3sVersion = "1.33.13+k3s2";
-  k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
-  k3sAsset =
-    {
-      aarch64 = {
-        name = "k3s-arm64";
-        sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
-      };
-      x86_64 = {
-        name = "k3s";
-        sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
-      };
-    }
-    .${guestArch};
+  setupInputs.cargo_nextest_archive = "${guestInputs.cargoNextestArchive}";
   k3sSetupInputs = {
-    k3s_airgap_images = "${pkgs.fetchurl {
-      url = "${k3sRelease}/k3s-airgap-images-${guestInputs.dockerArch}.tar.zst";
-      sha256 =
-        if isAarch64 then
-          "47bc05eb1b21f0f76530a927ec5e1c5c2dec457f0190bf423e7be1d49348b5e6"
-        else
-          "7e59087b6a72e00db45a3bcb4f144114b13eb72dc8947c2b7908a0e1482b42b3";
-    }}";
+    k3s_airgap_images = "${guestInputs.k3sAirgapImages}";
     helm_archive = "${guestInputs.helmArchive}";
     helm_archive_member = guestInputs.helmArchiveMember;
-    k3s_binary = "${pkgs.fetchurl {
-      url = "${k3sRelease}/${k3sAsset.name}";
-      inherit (k3sAsset) sha256;
-    }}";
-    # The install script from the same release tag (get.k3s.io serves the latest).
-    k3s_installer = "${pkgs.fetchurl {
-      url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
-      sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
-    }}";
+    k3s_binary = "${guestInputs.k3sBinary}";
+    k3s_installer = "${guestInputs.k3sInstaller}";
   };
-  # A setup layer (see images.nix). Its source holds only its own playbooks
-  # and the files they share, so edits to other playbooks don't rebuild it.
+  # A setup layer (see images.nix). Its source holds only its own playbooks,
+  # its extra roles, and the shared setup files, so edits to installer roles or
+  # other features don't rebuild it.
   mkSetupLayer =
     {
       name,
       backing,
       playbooks,
+      roles ? [ ],
       inputs,
     }:
     let
@@ -103,13 +50,15 @@ let
           [
             ./ansible/ansible.cfg
             ./ansible/inventory.ini
-            ./ansible/roles
-            ./ansible/playbooks/files
+            ./ansible/roles/gateway_overrides
+            ./ansible/roles/tmachine_container_runtime
+            ./ansible/roles/tmachine_user_manager
             ./ansible/playbooks/load-image.yaml
             ./ansible/playbooks/local-packages.yaml
             ./ansible/playbooks/test-env.yaml
             ./ansible/playbooks/trim.yaml
           ]
+          ++ map (role: ./. + "/ansible/roles/${role}") roles
           ++ map (playbook: ./. + "/${playbook}") playbooks
         );
       };
@@ -119,14 +68,7 @@ let
       inherit backing src inputs;
       playbooks = playbooks ++ [ "ansible/playbooks/trim.yaml" ];
     };
-  # The setup inputs of a base and the environments built on it. A base with a
-  # compute driver also passes it as `environment_driver`, for setup that
-  # configures the gateway's driver table.
-  baseInputs =
-    base:
-    setupInputs
-    // (base.inputs or { })
-    // (if base ? driver then { environment_driver = base.driver; } else { });
+  driverInput = base: pkgs.lib.optionalAttrs (base ? driver) { environment_driver = base.driver; };
   # Each base's layer, on its machine's image.
   baseLayers = pkgs.lib.mapAttrs (
     name: base:
@@ -134,28 +76,28 @@ let
       inherit name;
       inherit (base) playbooks;
       backing = images.${base.machine};
-      inputs = baseInputs base;
+      inputs = setupInputs // (base.inputs or { }) // driverInput base;
     }
   ) bases;
-  # The layer of an environment built on base `base`: the base's layer with
-  # `setup`'s playbooks run on it. With no playbooks it is the base's layer.
+  # The layer of an environment built on `backing` for `base`: `backing` with
+  # `setup`'s playbooks run on it. With no playbooks it reuses `backing`.
   layerOn =
-    base: name: setup:
+    base: backing: name: setup:
     if (setup.playbooks or [ ]) == [ ] then
-      baseLayers.${base}
+      backing
     else
       mkSetupLayer {
-        inherit name;
+        inherit name backing;
         inherit (setup) playbooks;
-        backing = baseLayers.${base};
-        inputs = baseInputs bases.${base} // (setup.inputs or { });
+        roles = setup.roles or [ ];
+        inputs = driverInput bases.${base} // (setup.inputs or { });
       };
-  # An environment as tmachine reads it. The layer is the derivation, not its
-  # output, so evaluating the config builds no disks; tmachine realises the
-  # one it boots, from the binary cache when it is there.
+  # An environment as tmachine reads it. Dropping the string context keeps the
+  # setup layers (and their derivation closures) out of tmachine-config.yaml;
+  # tmachine realises only the layer it boots.
   environment = name: layer: install: {
     inherit name install;
-    setup.layer = builtins.unsafeDiscardOutputDependency layer.drvPath;
+    layer = builtins.unsafeDiscardStringContext layer.outPath;
   };
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
@@ -211,24 +153,25 @@ let
     "fedora-podman-rootful"
     "fedora-podman-rootless"
   ];
-  # An environment named <base>-<suffix>: a base with more setup playbooks and
-  # the inputs they read, run after the base's own, and install playbooks
-  # that run before the installer's.
+  # An environment named <base>-<suffix>: `backing` with more setup playbooks
+  # and the inputs they read, and install playbooks that run before the
+  # installer's.
   withSetup =
-    base: suffix: setup: install:
+    base: backing: suffix: setup: install:
     let
       name = "${base}-${suffix}";
     in
     {
       inherit name;
-      layer = layerOn base name setup;
+      layer = layerOn base backing name setup;
       inherit install;
     };
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # A suite that needs a feature's setup runs in that environment, so the setup
   # lands in a cached layer and other suites don't carry it. Each feature is a
   # file, features/<feature>.nix, that takes the base lists and the musl
-  # target and returns the bases it supports and its setup.
+  # target and returns the bases it supports, an optional parent feature
+  # (`after`), and its setup.
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
   ) (builtins.readDir ./features);
@@ -245,11 +188,30 @@ let
       }
     )
   ) featureFiles;
+  featureLayers = builtins.listToAttrs (
+    pkgs.lib.concatMap (
+      feature:
+      let
+        def = features.${feature};
+      in
+      map (
+        base:
+        let
+          backing = if def ? after then featureLayers."${base}-${def.after}" else baseLayers.${base};
+        in
+        pkgs.lib.nameValuePair "${base}-${feature}" (
+          layerOn base backing "${base}-${feature}" (def.setup or { })
+        )
+      ) def.bases
+    ) (builtins.attrNames features)
+  );
   featureEnvironments = pkgs.lib.concatMap (
     feature:
-    map (
-      base: withSetup base feature (features.${feature}.setup or { }) (features.${feature}.install or { })
-    ) features.${feature}.bases
+    map (base: {
+      name = "${base}-${feature}";
+      layer = featureLayers."${base}-${feature}";
+      install = features.${feature}.install or { };
+    }) features.${feature}.bases
   ) (builtins.attrNames features);
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
   # gateway's user-namespace mode, for the Podman driver suite. Every installer
@@ -260,7 +222,7 @@ let
     base:
     map (
       userns:
-      withSetup base "userns-${userns}" {
+      withSetup base baseLayers.${base} "userns-${userns}" {
         playbooks = [
           "ansible/playbooks/drivers/podman/userns.yaml"
           "ansible/playbooks/additional-ca.yaml"

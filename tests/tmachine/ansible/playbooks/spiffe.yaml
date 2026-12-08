@@ -56,7 +56,7 @@
     - name: Install the Workload APIs
       become: true
       ansible.builtin.copy:
-        src: files/spiffe-workload-api.py
+        src: "{{ spiffe_workload_api }}"
         dest: "{{ spiffe_program }}"
         owner: root
         group: root

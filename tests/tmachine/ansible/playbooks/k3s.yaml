@@ -16,8 +16,9 @@
         state: directory
         mode: "0755"
 
-    # K3s imports these at every start instead of pulling them, since setup
-    # layers build with no network.
+    # K3s imports these on first start into agent/containerd instead of pulling
+    # them, since setup layers build with no network. The archive is deleted
+    # once K3s stops so the cached layer doesn't store it twice.
     - name: Copy the K3s system images
       ansible.builtin.copy:
         src: "{{ k3s_airgap_images }}"
@@ -26,7 +27,7 @@
 
     # The host provides the K3s binary and the install script from the same
     # release (`k3s_binary` and `k3s_installer`, pinned and checksummed in
-    # tests/tmachine/config.nix), so the script doesn't download anything.
+    # tests/tmachine/guest-inputs.nix), so the script doesn't download anything.
     - name: Copy K3s binary
       ansible.builtin.copy:
         src: "{{ k3s_binary }}"
@@ -89,7 +90,8 @@
         cd /var/lib/rancher/k3s
         rm -rf server/tls server/cred server/db server/token server/agent-token server/node-token
         find agent -maxdepth 1 -type f \( -name '*.crt' -o -name '*.key' -o -name '*.kubeconfig' \) -delete
-        rm -rf /etc/rancher/node/password /etc/rancher/k3s/k3s.yaml /var/lib/kubelet/pods /var/lib/cni
+        rm -rf agent/images/k3s-airgap-images.tar.zst /tmp/install-k3s.sh \
+          /etc/rancher/node/password /etc/rancher/k3s/k3s.yaml /var/lib/kubelet/pods /var/lib/cni
       changed_when: true
 
     - name: Check no K3s credentials remain

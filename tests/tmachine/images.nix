@@ -18,22 +18,15 @@ let
   machine = if isAarch64 then "virt" else "q35";
   accelerator = if isDarwin then "hvf" else "kvm";
   virtualizationFeature = if isDarwin then "apple-virt" else "kvm";
-  qemuArgs = [
+  commonQemuArgs = [
     "-machine"
     "${machine},accel=${accelerator}"
     "-cpu"
     "host"
-    "-m"
-    "1G"
-    "-smp"
-    "2"
     "-nodefaults"
     "-no-user-config"
-    "-no-reboot"
     "-display"
     "none"
-    "-serial"
-    "stdio"
     "-monitor"
     "none"
   ]
@@ -44,20 +37,34 @@ let
     "if=pflash,format=raw,file=firmware-vars.fd"
   ]
   ++ [
-    "-drive"
-    "id=rootfs,file=image.qcow2,format=qcow2,if=none"
     "-device"
     "virtio-blk-pci,drive=rootfs,bootindex=1"
     "-device"
     "virtio-rng-pci"
+    "-device"
+    "virtio-net-pci,netdev=net0"
+  ];
+  prepareFirmware = pkgs.lib.optionalString isAarch64 ''
+    cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
+    chmod 0600 firmware-vars.fd
+  '';
+
+  provisionArgs = commonQemuArgs ++ [
+    "-m"
+    "1G"
+    "-smp"
+    "2"
+    "-no-reboot"
+    "-serial"
+    "stdio"
+    "-drive"
+    "id=rootfs,file=image.qcow2,format=qcow2,if=none"
     "-blockdev"
     "driver=vvfat,node-name=seed,dir=${./cloud-init},label=cidata,read-only=on"
     "-device"
     "virtio-blk-pci,drive=seed"
     "-netdev"
     "user,id=net0"
-    "-device"
-    "virtio-net-pci,netdev=net0"
   ];
 
   mkProvisionedImage =
@@ -75,15 +82,121 @@ let
           image.qcow2 \
           16G
 
-        ${pkgs.lib.optionalString isAarch64 ''
-          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-          chmod 0600 firmware-vars.fd
-        ''}
+        ${prepareFirmware}
 
-        ${qemuBinary} ${pkgs.lib.escapeShellArgs qemuArgs}
+        ${qemuBinary} ${pkgs.lib.escapeShellArgs provisionArgs}
 
         mv image.qcow2 "$out"
       '';
+
+  # Boots QEMU for a setup layer, discovers the atomically bound SSH port over
+  # QMP, runs the playbooks, and powers off cleanly with a hard timeout.
+  runSetupLayer = pkgs.writeText "run-setup-layer.py" ''
+    import json
+    import os
+    import re
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    QMP_SOCKET = "qmp.sock"
+    QMP_START_TIMEOUT = 60.0
+    POWER_OFF_TIMEOUT = 600.0
+
+
+    def qmp_call(command, arguments=None):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(QMP_SOCKET)
+            reader = sock.makefile("rb")
+            greeting = json.loads(reader.readline())
+            if "QMP" not in greeting:
+                raise RuntimeError(f"unexpected QMP greeting: {greeting}")
+
+            def request(execute, args=None):
+                payload = {"execute": execute}
+                if args is not None:
+                    payload["arguments"] = args
+                sock.sendall((json.dumps(payload) + "\r\n").encode())
+                while True:
+                    line = reader.readline()
+                    if not line:
+                        raise RuntimeError(f"QMP closed before {execute} returned")
+                    msg = json.loads(line)
+                    if "return" in msg:
+                        return msg["return"]
+                    if "error" in msg:
+                        raise RuntimeError(f"QMP {execute} failed: {msg['error']}")
+
+            request("qmp_capabilities")
+            return request(command, arguments)
+
+
+    def wait_for_ssh_port(proc):
+        deadline = time.monotonic() + QMP_START_TIMEOUT
+        last_error = None
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"QEMU exited with {rc} before QMP was ready")
+            try:
+                usernet = qmp_call("human-monitor-command", {"command-line": "info usernet"})
+                match = re.search(
+                    r"HOST_FORWARD\].*?127\.0\.0\.1\s+(\d+)\s+\S+\s+22\b", usernet
+                )
+                if not match:
+                    raise RuntimeError(f"SSH port forward missing from info usernet:\n{usernet}")
+                return int(match.group(1))
+            except OSError as err:
+                last_error = err
+                time.sleep(0.1)
+        raise RuntimeError(f"QMP socket {QMP_SOCKET} not ready after {QMP_START_TIMEOUT}s: {last_error}")
+
+
+    def dump_console():
+        if not os.path.exists("console.log"):
+            return
+        with open("console.log", "rb") as f:
+            lines = f.readlines()[-100:]
+        sys.stderr.buffer.write(b"".join(lines))
+        sys.stderr.buffer.flush()
+
+
+    def main():
+        with open(sys.argv[1], "r", encoding="utf-8") as f:
+            spec = json.load(f)
+
+        proc = subprocess.Popen(spec["qemu"])
+        try:
+            port = wait_for_ssh_port(proc)
+            extra_vars = json.dumps({**spec["inputs"], "ansible_port": port})
+            for playbook in spec["playbooks"]:
+                subprocess.run(
+                    ["ansible-playbook", "--extra-vars", extra_vars, playbook],
+                    check=True,
+                )
+            qmp_call("system_powerdown")
+            try:
+                rc = proc.wait(timeout=POWER_OFF_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise RuntimeError(
+                    f"QEMU did not exit within {POWER_OFF_TIMEOUT:.0f}s of power-off"
+                )
+            if rc != 0:
+                raise RuntimeError(f"QEMU exited with {rc}")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            dump_console()
+            raise
+
+
+    if __name__ == "__main__":
+        main()
+  '';
 
   # A setup layer: an overlay on `backing` with `playbooks`, from `src`, run
   # in a VM. The guest reaches only its SSH forward, so the playbooks install
@@ -99,52 +212,31 @@ let
       inputs,
     }:
     let
-      ansibleArgs = pkgs.lib.escapeShellArgs (
-        pkgs.lib.concatLists (
-          pkgs.lib.mapAttrsToList (name: value: [
-            "--extra-vars"
-            "${name}=${value}"
-          ]) inputs
-        )
-      );
-      layerArgs = [
-        "-machine"
-        "${machine},accel=${accelerator}"
-        "-cpu"
-        "host"
+      layerArgs = commonQemuArgs ++ [
         "-m"
         "4G"
         "-smp"
         "4"
-        "-nodefaults"
-        "-no-user-config"
-        "-display"
-        "none"
         # Not stdio: QEMU makes it non-blocking, which Ansible rejects.
         "-serial"
         "file:console.log"
-        "-monitor"
-        "none"
         "-qmp"
         "unix:qmp.sock,server=on,wait=off"
-      ]
-      ++ pkgs.lib.optionals isAarch64 [
-        "-drive"
-        "if=pflash,format=raw,readonly=on,file=${firmwarePkgs.OVMF.firmware}"
-        "-drive"
-        "if=pflash,format=raw,file=firmware-vars.fd"
-      ]
-      ++ [
         "-drive"
         # Trimmed blocks, such as copied packages, leave the layer.
         "id=rootfs,file=image.qcow2,format=qcow2,if=none,discard=unmap"
-        "-device"
-        "virtio-blk-pci,drive=rootfs,bootindex=1"
-        "-device"
-        "virtio-rng-pci"
-        "-device"
-        "virtio-net-pci,netdev=net0"
+        # See src/qemu/vm.rs for the IPv6 prefix. Port 0 lets the kernel pick a
+        # free port atomically so parallel layer builds on macOS cannot collide.
+        "-netdev"
+        "user,id=net0,ipv6-net=fd00:10::/64,restrict=on,hostfwd=tcp:127.0.0.1:0-:22"
       ];
+      spec = pkgs.writeText "tmachine-layer-spec.json" (
+        builtins.toJSON {
+          qemu = [ qemuBinary ] ++ layerArgs;
+          playbooks = map (playbook: "${src}/${playbook}") playbooks;
+          inherit inputs;
+        }
+      );
     in
     pkgs.runCommand name
       {
@@ -153,7 +245,6 @@ let
           pkgs.ansible
           pkgs.openssh
           pkgs.python3
-          pkgs.socat
           pkgs.sshpass
         ];
         requiredSystemFeatures = [ virtualizationFeature ];
@@ -163,32 +254,9 @@ let
         export ANSIBLE_CONFIG=${src}/ansible/ansible.cfg
 
         qemu-img create -f qcow2 -F qcow2 -b ${backing} image.qcow2
-        ${pkgs.lib.optionalString isAarch64 ''
-          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-          chmod 0600 firmware-vars.fd
-        ''}
+        ${prepareFirmware}
 
-        # Layers build in parallel, and on macOS they share the host's
-        # network, so each forwards SSH from a free port.
-        port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-        # See src/qemu/vm.rs for the IPv6 prefix.
-        ${qemuBinary} ${pkgs.lib.escapeShellArgs layerArgs} \
-          -netdev "user,id=net0,ipv6-net=fd00:10::/64,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" &
-        qemu=$!
-        trap 'status=$?; kill "$qemu" 2>/dev/null || true; [ "$status" = 0 ] || tail -n 100 console.log' EXIT
-
-        for playbook in ${pkgs.lib.escapeShellArgs playbooks}; do
-          ansible-playbook --extra-vars "ansible_port=$port" ${ansibleArgs} "${src}/$playbook"
-        done
-
-        printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"system_powerdown"}' |
-          socat - UNIX-CONNECT:qmp.sock >/dev/null
-        # A heavily provisioned guest can take minutes to stop its services.
-        for _ in $(seq 600); do
-          kill -0 "$qemu" 2>/dev/null || break
-          sleep 1
-        done
-        wait "$qemu"
+        python3 ${runSetupLayer} ${spec}
 
         mv image.qcow2 "$out"
       '';

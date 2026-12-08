@@ -17,18 +17,13 @@ pub struct Config {
 #[derive(Clone, Deserialize)]
 pub struct Environment {
     pub name: String,
-    pub setup: Setup,
+    /// The Nix store path of the environment's setup disk, which tmachine
+    /// realises (from a binary cache when it can).
+    pub layer: PathBuf,
     /// Playbooks that need the build under test, run in the install layer
     /// before the installer's.
     #[serde(default)]
     pub install: Stage,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct Setup {
-    /// The Nix derivation that builds the environment's setup disk, which
-    /// tmachine realises (from a binary cache when it can).
-    pub layer: PathBuf,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -42,15 +37,15 @@ pub struct Stage {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
-    pub playbooks: Vec<PathBuf>,
-    pub inputs: BTreeMap<String, PathBuf>,
+    #[serde(flatten)]
+    pub stage: Stage,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct Testsuite {
     pub name: String,
-    pub playbooks: Vec<PathBuf>,
-    pub inputs: BTreeMap<String, PathBuf>,
+    #[serde(flatten)]
+    pub stage: Stage,
     #[serde(default)]
     pub interactive: bool,
 }

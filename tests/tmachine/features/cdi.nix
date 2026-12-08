@@ -5,5 +5,8 @@
 { dockerBases, podmanBases, ... }:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/cdi.yaml" ];
+  setup = {
+    playbooks = [ "ansible/playbooks/cdi.yaml" ];
+    roles = [ "cdi_fixtures" ];
+  };
 }

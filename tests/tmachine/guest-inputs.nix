@@ -19,6 +19,30 @@ let
       '') files
     );
 
+  # cargo-nextest for the guest, matching the host's version.
+  nextestVersion =
+    let
+      version = "0.9.143";
+    in
+    assert pkgs.lib.assertMsg (
+      pkgs.cargo-nextest.version == version
+    ) "the guest cargo-nextest (${version}) must match the host's (${pkgs.cargo-nextest.version})";
+    version;
+  nextestAsset = pick {
+    aarch64 = {
+      name = "cargo-nextest-${nextestVersion}-aarch64-unknown-linux-musl.tar.gz";
+      sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
+    };
+    x86_64 = {
+      name = "cargo-nextest-${nextestVersion}-x86_64-unknown-linux-musl.tar.gz";
+      sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
+    };
+  };
+  cargoNextestArchive = pkgs.fetchurl {
+    url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/${nextestAsset.name}";
+    inherit (nextestAsset) sha256;
+  };
+
   # Docker Engine for Ubuntu 24.04 from download.docker.com, plus pigz from
   # the noble release pocket, which docker-ce recommends. The image ships
   # every other dependency.
@@ -127,6 +151,35 @@ let
     })
   ];
 
+  k3sVersion = "1.33.13+k3s2";
+  k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
+  k3sAsset = pick {
+    aarch64 = {
+      name = "k3s-arm64";
+      sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
+    };
+    x86_64 = {
+      name = "k3s";
+      sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
+    };
+  };
+  k3sAirgapImages = pkgs.fetchurl {
+    url = "${k3sRelease}/k3s-airgap-images-${dockerArch}.tar.zst";
+    sha256 = pick {
+      aarch64 = "47bc05eb1b21f0f76530a927ec5e1c5c2dec457f0190bf423e7be1d49348b5e6";
+      x86_64 = "7e59087b6a72e00db45a3bcb4f144114b13eb72dc8947c2b7908a0e1482b42b3";
+    };
+  };
+  k3sBinary = pkgs.fetchurl {
+    url = "${k3sRelease}/${k3sAsset.name}";
+    inherit (k3sAsset) sha256;
+  };
+  # The install script from the same release tag (get.k3s.io serves the latest).
+  k3sInstaller = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
+    sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
+  };
+
   helmVersion = "4.2.0";
   helmArchive = pkgs.fetchurl {
     url = "https://get.helm.sh/helm-v${helmVersion}-linux-${dockerArch}.tar.gz";
@@ -156,11 +209,14 @@ let
 in
 {
   inherit
-    dockerArch
+    cargoNextestArchive
     dockerDebs
     fedoraGitRpms
     fedoraSpiffeRpms
     helmArchive
+    k3sAirgapImages
+    k3sBinary
+    k3sInstaller
     ;
   helmArchiveMember = "linux-${dockerArch}/helm";
   keycloakImage = image {

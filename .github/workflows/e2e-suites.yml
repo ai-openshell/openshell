@@ -222,9 +222,6 @@ jobs:
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      - name: Build tmachine
-        run: nix build --no-link .#tmachine || nix build --no-link .#tmachine
-
       # Substituted from Cachix unless setup changed; Cachix keeps what a
       # row builds for later runs.
       - name: Prepare the setup disk

@@ -13,17 +13,22 @@ use super::img::QemuImage;
 use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
 /// Where install layers are kept, under tmachine's cache directory.
-pub(super) const INSTALL_DISKS: &str = "disks/install";
+const INSTALL_DISKS: &str = "disks/install";
+
+pub(super) fn cache_dir() -> PathBuf {
+    ProjectDirs::from("com", "nvidia", "tmachine")
+        .unwrap()
+        .cache_dir()
+        .to_path_buf()
+}
 
 pub(super) async fn cached_layer(
-    disks: &str,
     base_image: &Path,
     hash: &str,
     playbooks: &[PathBuf],
     inputs: &BTreeMap<String, PathBuf>,
 ) -> Result<PathBuf> {
-    let project_dirs = ProjectDirs::from("com", "nvidia", "tmachine").unwrap();
-    let disks_dir = project_dirs.cache_dir().join(disks);
+    let disks_dir = cache_dir().join(INSTALL_DISKS);
     std::fs::create_dir_all(&disks_dir).unwrap();
 
     let disk = disks_dir.join(format!("{hash}.qcow2"));

@@ -14,7 +14,7 @@ pub async fn test(
     testsuite: &Testsuite,
 ) -> Result<()> {
     let session = Session::up(environment, installer).await?;
-    run_playbooks(&testsuite.playbooks, &testsuite.inputs).await?;
+    run_playbooks(&testsuite.stage.playbooks, &testsuite.stage.inputs).await?;
 
     if testsuite.interactive {
         println!("Opening an SSH shell in the tmachine VM.");

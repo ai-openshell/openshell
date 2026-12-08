@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Sign gateway users in with the Keycloak realm keycloak.yaml runs, which
-# runs first, and publish the realm's plain users for the oidc-auth suite.
+# Sign gateway users in with the Keycloak realm from the keycloak layer it
+# builds on, and publish the realm's plain users for the oidc-auth suite.
 ---
 - name: OIDC gateway for tests
   hosts: all
   gather_facts: false
   vars_files:
     - ../roles/keycloak/defaults/main.yaml
+  pre_tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
   roles:
     - oidc_gateway
   tasks:

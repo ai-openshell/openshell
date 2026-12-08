@@ -12,6 +12,7 @@
   bases = dockerBases ++ podmanBases;
   setup = {
     playbooks = [ "ansible/playbooks/keycloak.yaml" ];
+    roles = [ "keycloak" ];
     inputs = {
       keycloak_realm_file = "${../../../scripts/keycloak-realm.json}";
       keycloak_image_archive = "${guestInputs.keycloakImage}";

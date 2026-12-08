@@ -64,9 +64,6 @@ jobs:
 
       - uses: ./.github/actions/setup-nix
 
-      - name: Build tmachine
-        run: nix build --no-link .#tmachine || nix build --no-link .#tmachine
-
       - name: Prepare the setup disk
         env:
           ENVIRONMENT: ${{ matrix.environment }}

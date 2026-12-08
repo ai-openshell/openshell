@@ -3,17 +3,16 @@
 
 # Keycloak plus a gateway that signs users in with it, for the oidc-auth
 # suite. Needs the deb or rpm installer, whose gateway runs mTLS.
-{ dockerBases, guestInputs, ... }:
+{ dockerBases, ... }:
 {
   bases = dockerBases;
+  after = "keycloak";
   setup = {
-    playbooks = [
-      "ansible/playbooks/keycloak.yaml"
-      "ansible/playbooks/oidc.yaml"
+    playbooks = [ "ansible/playbooks/oidc.yaml" ];
+    roles = [
+      "oidc_gateway"
+      "keycloak"
+      "openshell_gateway"
     ];
-    inputs = {
-      keycloak_realm_file = "${../../../scripts/keycloak-realm.json}";
-      keycloak_image_archive = "${guestInputs.keycloakImage}";
-    };
   };
 }
