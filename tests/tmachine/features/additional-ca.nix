@@ -5,5 +5,5 @@
 { dockerBases, podmanBases, ... }:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/additional-ca.yaml" ];
+  install.playbooks = [ "ansible/playbooks/additional-ca.yaml" ];
 }

@@ -6,5 +6,5 @@
 { dockerBases, ... }:
 {
   bases = dockerBases;
-  setup.playbooks = [ "ansible/playbooks/config-push.yaml" ];
+  install.playbooks = [ "ansible/playbooks/config-push.yaml" ];
 }

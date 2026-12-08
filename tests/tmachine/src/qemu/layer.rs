@@ -71,7 +71,14 @@ pub(super) fn hash_inputs(hasher: &mut Hasher, inputs: &BTreeMap<String, PathBuf
     for (name, file) in inputs {
         hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
-        if file.exists() {
+        if file.starts_with("/nix/store/") {
+            // Nix store paths are immutable and name their contents; hashing by
+            // path supports store directories (such as RPM sets) and avoids
+            // reading multi-hundred-MB image archives on every run.
+            let value = file.as_os_str().as_encoded_bytes();
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        } else if file.exists() {
             hash_file(hasher, file).with_context(|| {
                 format!("failed to hash input {name:?} from {}", file.display())
             })?;
@@ -107,4 +114,31 @@ pub(super) fn hash_file(hasher: &mut Hasher, file: &Path) -> Result<()> {
         .update_reader(file_handle)
         .with_context(|| format!("failed to read {} while hashing", file.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_inputs_hashes_nix_store_paths_without_opening_them() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "spiffe_rpms".to_string(),
+            PathBuf::from("/nix/store/00000000000000000000000000000000-fedora-spiffe-rpms"),
+        );
+        inputs.insert("environment_driver".to_string(), PathBuf::from("podman"));
+
+        let mut first = Hasher::new();
+        hash_inputs(&mut first, &inputs).unwrap();
+
+        inputs.insert(
+            "spiffe_rpms".to_string(),
+            PathBuf::from("/nix/store/11111111111111111111111111111111-fedora-spiffe-rpms"),
+        );
+        let mut second = Hasher::new();
+        hash_inputs(&mut second, &inputs).unwrap();
+
+        assert_ne!(first.finalize(), second.finalize());
+    }
 }

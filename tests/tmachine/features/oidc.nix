@@ -7,12 +7,5 @@
 {
   bases = dockerBases;
   after = "keycloak";
-  setup = {
-    playbooks = [ "ansible/playbooks/oidc.yaml" ];
-    roles = [
-      "oidc_gateway"
-      "keycloak"
-      "openshell_gateway"
-    ];
-  };
+  install.playbooks = [ "ansible/playbooks/oidc.yaml" ];
 }

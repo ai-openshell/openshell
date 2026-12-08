@@ -3,11 +3,11 @@
 
 # An OTLP collector for the gateway and the agent trace relay, for the
 # otlp-relay suite. Its endpoint names Podman's host alias.
-{ podmanBases, guestInputs, ... }:
+{ podmanBases, nixInput, ... }:
 {
   bases = podmanBases;
-  setup = {
+  install = {
     playbooks = [ "ansible/playbooks/otlp.yaml" ];
-    inputs.otlp_image_archive = "${guestInputs.otlpImage}";
+    nix_inputs.otlp_image_archive = nixInput "otlp-image";
   };
 }

@@ -11,7 +11,7 @@ use crate::config::{Environment, Installer};
 
 use super::ansible_hash::hash_sources;
 use super::layer::{cached_layer, hash_files, hash_inputs};
-use super::setup::setup;
+use super::setup::{realise_nix_path, setup};
 
 const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v2";
 
@@ -26,6 +26,21 @@ pub async fn install(environment: &Environment, installer: &Installer) -> Result
     .concat();
     let mut inputs = environment.install.inputs.clone();
     inputs.extend(installer.stage.inputs.clone());
+    for (name, nix_input) in environment
+        .install
+        .nix_inputs
+        .iter()
+        .chain(installer.stage.nix_inputs.iter())
+    {
+        let path = realise_nix_path(
+            &nix_input.path,
+            &format!(".#tmachine-inputs.{}", nix_input.attr),
+            &format!("input-{}", nix_input.attr),
+        )
+        .await
+        .with_context(|| format!("realise nix input {name:?} ({})", nix_input.attr))?;
+        inputs.insert(name.clone(), path);
+    }
     if playbooks.is_empty() && inputs.is_empty() {
         return Ok(setup_disk);
     }

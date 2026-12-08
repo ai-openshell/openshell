@@ -410,13 +410,14 @@ nix run .#openshell-test-runner -- run \
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
 or `ubuntu-docker-rootful-cdi`. Each feature is a file,
-`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
-playbooks, the inputs they read, and the bases it supports. Its setup layer is
-a disk built on the base's (`nix build .#tmachine-layers.<environment>`), which
-CI substitutes from Cachix. Setup that needs the build under test goes in
-`install` instead, which runs before the installer. To add one, add a
-file there (`git add` it, since the flake only sees tracked files) and use the
-generated environment name in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
+`tests/tmachine/features/<feature>.nix`, that lists the bases it supports and
+its playbooks. Most features put their playbooks under `install`, reusing the
+base's cached setup disk (`nix build .#tmachine-layers.<environment>`,
+substituted from Cachix) and running right before the installer in the same VM
+boot. Heavy features can use `setup` instead to cache their own rebased disk in
+Cachix. To add one, add a file there (`git add` it, since the flake only sees
+tracked files) and use the generated environment name in the suite's row in
+`.github/workflows/e2e-suites.yml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the

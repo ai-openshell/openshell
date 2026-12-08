@@ -6,5 +6,5 @@
 { dockerBases, podmanBases, ... }:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/driver-config.yaml" ];
+  install.playbooks = [ "ansible/playbooks/driver-config.yaml" ];
 }

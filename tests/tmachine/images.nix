@@ -199,14 +199,19 @@ let
   '';
 
   # A setup layer: an overlay on `backing` with `playbooks`, from `src`, run
-  # in a VM. The guest reaches only its SSH forward, so the playbooks install
-  # only what `inputs`, store paths or strings, give them. This builds without
-  # tmachine, whose edits would otherwise rebuild every layer; the QEMU
-  # options follow tmachine's (src/qemu/vm.rs).
+  # in a VM, then rebased directly onto `baseImage` (an immutable fetchurl
+  # cloud image). Rebasing ensures the cached output never references another
+  # non-reproducible VM disk at runtime, so concurrent cold builds cannot
+  # produce mismatched parent/child layers in Cachix. The guest reaches only
+  # its SSH forward, so the playbooks install only what `inputs`, store paths
+  # or strings, give them. This builds without tmachine, whose edits would
+  # otherwise rebuild every layer; the QEMU options follow tmachine's
+  # (src/qemu/vm.rs).
   mkSetupLayer =
     {
       name,
       backing,
+      baseImage,
       src,
       playbooks,
       inputs,
@@ -258,6 +263,10 @@ let
 
         python3 ${runSetupLayer} ${spec}
 
+        # Rebase onto the immutable cloud image so the cached layer only
+        # references a fixed-output store path at runtime.
+        qemu-img rebase -b "${baseImage}" -F qcow2 image.qcow2
+
         mv image.qcow2 "$out"
       '';
 
@@ -293,4 +302,8 @@ let
 in
 {
   inherit ubuntu fedora mkSetupLayer;
+  cloudImages = {
+    ubuntu = ubuntuCloudImage;
+    fedora = fedoraCloudImage;
+  };
 }

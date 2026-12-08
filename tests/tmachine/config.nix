@@ -32,6 +32,18 @@ let
     k3s_binary = "${guestInputs.k3sBinary}";
     k3s_installer = "${guestInputs.k3sInstaller}";
   };
+  # Pinned guest inputs realised on demand by install playbooks. Dropping
+  # their string context keeps container images and RPM sets out of
+  # tmachine-config.yaml's closure so jobs only fetch what they use.
+  installInputs = {
+    fedora-spiffe-rpms = guestInputs.fedoraSpiffeRpms;
+    keycloak-image = guestInputs.keycloakImage;
+    otlp-image = guestInputs.otlpImage;
+  };
+  nixInput = attr: {
+    inherit attr;
+    path = builtins.unsafeDiscardStringContext installInputs.${attr}.outPath;
+  };
   # A setup layer (see images.nix). Its source holds only its own playbooks,
   # its extra roles, and the shared setup files, so edits to installer roles or
   # other features don't rebuild it.
@@ -39,6 +51,7 @@ let
     {
       name,
       backing,
+      baseImage,
       playbooks,
       roles ? [ ],
       inputs,
@@ -65,17 +78,23 @@ let
     in
     images.mkSetupLayer {
       name = "tmachine-setup-${name}.qcow2";
-      inherit backing src inputs;
+      inherit
+        backing
+        baseImage
+        src
+        inputs
+        ;
       playbooks = playbooks ++ [ "ansible/playbooks/trim.yaml" ];
     };
   driverInput = base: pkgs.lib.optionalAttrs (base ? driver) { environment_driver = base.driver; };
-  # Each base's layer, on its machine's image.
+  # Each base's layer, on its machine's image, rebased onto the immutable cloud image.
   baseLayers = pkgs.lib.mapAttrs (
     name: base:
     mkSetupLayer {
       inherit name;
       inherit (base) playbooks;
       backing = images.${base.machine};
+      baseImage = images.cloudImages.${base.machine};
       inputs = setupInputs // (base.inputs or { }) // driverInput base;
     }
   ) bases;
@@ -88,6 +107,7 @@ let
     else
       mkSetupLayer {
         inherit name backing;
+        baseImage = images.cloudImages.${bases.${base}.machine};
         inherit (setup) playbooks;
         roles = setup.roles or [ ];
         inputs = driverInput bases.${base} // (setup.inputs or { });
@@ -153,25 +173,25 @@ let
     "fedora-podman-rootful"
     "fedora-podman-rootless"
   ];
-  # An environment named <base>-<suffix>: `backing` with more setup playbooks
-  # and the inputs they read, and install playbooks that run before the
-  # installer's.
-  withSetup =
-    base: backing: suffix: setup: install:
-    let
-      name = "${base}-${suffix}";
-    in
-    {
-      inherit name;
-      layer = layerOn base backing name setup;
-      inherit install;
-    };
+  mergeStages = a: b: {
+    playbooks = (a.playbooks or [ ]) ++ (b.playbooks or [ ]);
+    inputs = (a.inputs or { }) // (b.inputs or { });
+    nix_inputs = (a.nix_inputs or { }) // (b.nix_inputs or { });
+  };
+  withDriver =
+    base: stage:
+    if (stage.playbooks or [ ]) == [ ] then
+      stage
+    else
+      stage
+      // {
+        inputs = driverInput bases.${base} // (stage.inputs or { });
+      };
   # Feature environments, <base>-<feature>, one per base the feature supports.
-  # A suite that needs a feature's setup runs in that environment, so the setup
-  # lands in a cached layer and other suites don't carry it. Each feature is a
-  # file, features/<feature>.nix, that takes the base lists and the musl
-  # target and returns the bases it supports, an optional parent feature
-  # (`after`), and its setup.
+  # Each feature is a file, features/<feature>.nix, that returns the bases it
+  # supports, an optional parent feature (`after`), and its playbooks under
+  # `install` (reusing the base's cached setup disk, run before the installer)
+  # or `setup` (cached as its own Nix derivation in Cachix).
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
   ) (builtins.readDir ./features);
@@ -184,6 +204,7 @@ let
           podmanBases
           muslTarget
           guestInputs
+          nixInput
           ;
       }
     )
@@ -205,12 +226,28 @@ let
       ) def.bases
     ) (builtins.attrNames features)
   );
+  featureInstalls = builtins.listToAttrs (
+    pkgs.lib.concatMap (
+      feature:
+      let
+        def = features.${feature};
+      in
+      map (
+        base:
+        let
+          parent = if def ? after then featureInstalls."${base}-${def.after}" else { };
+          own = withDriver base (def.install or { });
+        in
+        pkgs.lib.nameValuePair "${base}-${feature}" (mergeStages parent own)
+      ) def.bases
+    ) (builtins.attrNames features)
+  );
   featureEnvironments = pkgs.lib.concatMap (
     feature:
     map (base: {
       name = "${base}-${feature}";
       layer = featureLayers."${base}-${feature}";
-      install = features.${feature}.install or { };
+      install = featureInstalls."${base}-${feature}";
     }) features.${feature}.bases
   ) (builtins.attrNames features);
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
@@ -220,16 +257,17 @@ let
   # driver suite in ai-openshell/desktop checks in each mode.
   podmanUsernsEnvironments = pkgs.lib.concatMap (
     base:
-    map (
-      userns:
-      withSetup base baseLayers.${base} "userns-${userns}" {
+    map (userns: {
+      name = "${base}-userns-${userns}";
+      layer = baseLayers.${base};
+      install = {
         playbooks = [
           "ansible/playbooks/drivers/podman/userns.yaml"
           "ansible/playbooks/additional-ca.yaml"
         ];
         inputs.podman_userns_mode = userns;
-      } { }
-    ) podmanUsernsModes
+      };
+    }) podmanUsernsModes
   ) podmanBases;
   podmanUsernsModes = [
     "default"
@@ -417,7 +455,7 @@ in
 {
   package = runner;
   unwrapped = tmachine;
-  inherit config testRunner;
+  inherit config testRunner installInputs;
   # Every environment's setup layer, by environment name, for CI to build
   # and push to the binary cache.
   layers = builtins.listToAttrs (map (env: pkgs.lib.nameValuePair env.name env.layer) environments);

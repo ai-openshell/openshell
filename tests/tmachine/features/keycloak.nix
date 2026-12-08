@@ -5,17 +5,14 @@
 {
   dockerBases,
   podmanBases,
-  guestInputs,
+  nixInput,
   ...
 }:
 {
   bases = dockerBases ++ podmanBases;
-  setup = {
+  install = {
     playbooks = [ "ansible/playbooks/keycloak.yaml" ];
-    roles = [ "keycloak" ];
-    inputs = {
-      keycloak_realm_file = "${../../../scripts/keycloak-realm.json}";
-      keycloak_image_archive = "${guestInputs.keycloakImage}";
-    };
+    inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
+    nix_inputs.keycloak_image_archive = nixInput "keycloak-image";
   };
 }

@@ -6,8 +6,5 @@
 { dockerBases, podmanBases, ... }:
 {
   bases = dockerBases ++ podmanBases;
-  setup = {
-    playbooks = [ "ansible/playbooks/corporate-proxy.yaml" ];
-    roles = [ "corporate_proxy" ];
-  };
+  install.playbooks = [ "ansible/playbooks/corporate-proxy.yaml" ];
 }

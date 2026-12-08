@@ -5,5 +5,5 @@
 { ... }:
 {
   bases = [ "ubuntu-k3s" ];
-  setup.playbooks = [ "ansible/playbooks/k3s-ipv6.yaml" ];
+  install.playbooks = [ "ansible/playbooks/k3s-ipv6.yaml" ];
 }

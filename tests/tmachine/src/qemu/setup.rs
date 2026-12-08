@@ -15,26 +15,40 @@ use super::layer::cache_dir;
 /// cache. A garbage collector root keeps it, since cached install layers are
 /// overlays on it.
 pub async fn setup(environment: &Environment) -> Result<PathBuf> {
+    realise_nix_path(
+        &environment.layer,
+        &format!(".#tmachine-layers.{}", environment.name),
+        &environment.name,
+    )
+    .await
+}
+
+/// Ensure a Nix store path is present locally and pinned with a GC root.
+pub(super) async fn realise_nix_path(
+    store_path: &Path,
+    installable: &str,
+    root_name: &str,
+) -> Result<PathBuf> {
     let roots = cache_dir().join("gcroots");
     std::fs::create_dir_all(&roots).with_context(|| format!("create {}", roots.display()))?;
-    let root = roots.join(&environment.name);
+    let root = roots.join(root_name);
 
     // Fast path: the store path is already present locally (always true on CI
     // after `Prepare the setup disk`, and on repeat local runs) — pin a GC
     // root without evaluating the flake.
-    let disk = if environment.layer.exists() {
-        realise_store_path(&environment.layer, &root).await?
+    let resolved = if store_path.exists() {
+        realise_store_path(store_path, &root).await?
     } else {
-        build_layer(&environment.name, &root).await?
+        build_installable(installable, &root).await?
     };
 
-    std::fs::canonicalize(&disk).with_context(|| format!("resolve {}", disk.display()))
+    std::fs::canonicalize(&resolved).with_context(|| format!("resolve {}", resolved.display()))
 }
 
-async fn realise_store_path(layer: &Path, root: &Path) -> Result<PathBuf> {
+async fn realise_store_path(store_path: &Path, root: &Path) -> Result<PathBuf> {
     let output = Command::new("nix-store")
         .arg("--realise")
-        .arg(layer)
+        .arg(store_path)
         .arg("--add-root")
         .arg(root)
         .stderr(Stdio::inherit())
@@ -45,22 +59,21 @@ async fn realise_store_path(layer: &Path, root: &Path) -> Result<PathBuf> {
     ensure!(
         output.status.success(),
         "nix-store --realise {} exited with {}",
-        layer.display(),
+        store_path.display(),
         output.status
     );
     first_output_line(output.stdout, "nix-store")
 }
 
-async fn build_layer(name: &str, root: &Path) -> Result<PathBuf> {
+async fn build_installable(installable: &str, root: &Path) -> Result<PathBuf> {
     let repo_root = find_repo_root()?;
-    let installable = format!(".#tmachine-layers.{name}");
     let output = Command::new("nix")
         .current_dir(&repo_root)
         .arg("build")
         .arg("--out-link")
         .arg(root)
         .arg("--print-out-paths")
-        .arg(&installable)
+        .arg(installable)
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .output()
