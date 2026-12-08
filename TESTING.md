@@ -368,9 +368,10 @@ service.
 - **Environment.** Add a feature environment, described below, whose
   setup playbook starts the service (with a restart policy, since setup is
   cached as a disk) and writes the variables as `KEY=VALUE` lines to
-  `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
-  through the environment's setup `inputs`; they are part of the setup layer's
-  hash, which CI's disk cache keys on too. The runner rejects names without
+  `/etc/openshell-test/env.d/<service>.env`. Setup is a Nix derivation whose
+  VM has no network, so pass everything the playbook needs, such as a
+  container image from `tests/tmachine/guest-inputs.nix`, through the
+  environment's setup `inputs` as Nix store paths. The runner rejects names without
   the `OPENSHELL_TEST_` prefix, and the tests get the variables in the guest,
   so values never appear in a runner command. Values are taken literally,
   without quoting.
@@ -410,7 +411,10 @@ A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
 or `ubuntu-docker-rootful-cdi`. Each feature is a file,
 `tests/tmachine/features/<feature>.nix`, that lists the feature's setup
-playbooks, the inputs they read, and the bases it supports. To add one, add a
+playbooks, the inputs they read, and the bases it supports. Its setup layer is
+a disk built on the base's (`nix build .#tmachine-layers.<environment>`), which
+CI substitutes from Cachix. Setup that needs the build under test goes in
+`install` instead, which runs before the installer. To add one, add a
 file there (`git add` it, since the flake only sees tracked files) and use the
 generated environment name in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates

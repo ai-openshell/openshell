@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Discard the blocks of deleted files, such as copied packages and image
+# archives, so the layer doesn't keep them.
+---
+- name: Trim the disk
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Trim every mounted filesystem
+      ansible.builtin.command:
+        argv: [fstrim, --all, --verbose]
+      changed_when: true

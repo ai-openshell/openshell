@@ -23,6 +23,7 @@ let
     OVMF = firmwarePkgs.OVMF;
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  guestInputs = import ./guest-inputs.nix { inherit pkgs isAarch64; };
   nextestVersion =
     let
       version = "0.9.143";
@@ -66,6 +67,16 @@ let
     }
     .${guestArch};
   k3sSetupInputs = {
+    k3s_airgap_images = "${pkgs.fetchurl {
+      url = "${k3sRelease}/k3s-airgap-images-${guestInputs.dockerArch}.tar.zst";
+      sha256 =
+        if isAarch64 then
+          "47bc05eb1b21f0f76530a927ec5e1c5c2dec457f0190bf423e7be1d49348b5e6"
+        else
+          "7e59087b6a72e00db45a3bcb4f144114b13eb72dc8947c2b7908a0e1482b42b3";
+    }}";
+    helm_archive = "${guestInputs.helmArchive}";
+    helm_archive_member = guestInputs.helmArchiveMember;
     k3s_binary = "${pkgs.fetchurl {
       url = "${k3sRelease}/${k3sAsset.name}";
       inherit (k3sAsset) sha256;
@@ -76,17 +87,75 @@ let
       sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
     }}";
   };
-  # The setup of an environment built on `parent`: its playbooks and inputs,
-  # then `extra`'s. A parent with a compute driver also passes it as
-  # `environment_driver`, for setup that configures the gateway's driver table.
-  setupOf = parent: extra: {
-    inherit (parent) use_galaxy;
-    playbooks = parent.playbooks ++ (extra.playbooks or [ ]);
-    inputs =
-      setupInputs
-      // (parent.inputs or { })
-      // (if parent ? driver then { environment_driver = parent.driver; } else { })
-      // (extra.inputs or { });
+  # A setup layer (see images.nix). Its source holds only its own playbooks
+  # and the files they share, so edits to other playbooks don't rebuild it.
+  mkSetupLayer =
+    {
+      name,
+      backing,
+      playbooks,
+      inputs,
+    }:
+    let
+      src = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions (
+          [
+            ./ansible/ansible.cfg
+            ./ansible/inventory.ini
+            ./ansible/roles
+            ./ansible/playbooks/files
+            ./ansible/playbooks/load-image.yaml
+            ./ansible/playbooks/local-packages.yaml
+            ./ansible/playbooks/test-env.yaml
+            ./ansible/playbooks/trim.yaml
+          ]
+          ++ map (playbook: ./. + "/${playbook}") playbooks
+        );
+      };
+    in
+    images.mkSetupLayer {
+      name = "tmachine-setup-${name}.qcow2";
+      inherit backing src inputs;
+      playbooks = playbooks ++ [ "ansible/playbooks/trim.yaml" ];
+    };
+  # The setup inputs of a base and the environments built on it. A base with a
+  # compute driver also passes it as `environment_driver`, for setup that
+  # configures the gateway's driver table.
+  baseInputs =
+    base:
+    setupInputs
+    // (base.inputs or { })
+    // (if base ? driver then { environment_driver = base.driver; } else { });
+  # Each base's layer, on its machine's image.
+  baseLayers = pkgs.lib.mapAttrs (
+    name: base:
+    mkSetupLayer {
+      inherit name;
+      inherit (base) playbooks;
+      backing = images.${base.machine};
+      inputs = baseInputs base;
+    }
+  ) bases;
+  # The layer of an environment built on base `base`: the base's layer with
+  # `setup`'s playbooks run on it. With no playbooks it is the base's layer.
+  layerOn =
+    base: name: setup:
+    if (setup.playbooks or [ ]) == [ ] then
+      baseLayers.${base}
+    else
+      mkSetupLayer {
+        inherit name;
+        inherit (setup) playbooks;
+        backing = baseLayers.${base};
+        inputs = baseInputs bases.${base} // (setup.inputs or { });
+      };
+  # An environment as tmachine reads it. The layer is the derivation, not its
+  # output, so evaluating the config builds no disks; tmachine realises the
+  # one it boots, from the binary cache when it is there.
+  environment = name: layer: install: {
+    inherit name install;
+    setup.layer = builtins.unsafeDiscardOutputDependency layer.drvPath;
   };
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
@@ -102,7 +171,7 @@ let
   fedoraPodman = podman: {
     machine = "fedora";
     driver = "podman";
-    use_galaxy = false;
+    inputs.test_tools_packages = "${guestInputs.fedoraGitRpms}";
     playbooks = [
       "ansible/playbooks/nextest.yaml"
       "ansible/playbooks/test-tools.yaml"
@@ -116,7 +185,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       driver = "docker";
-      use_galaxy = true;
+      inputs.docker_debs = "${guestInputs.dockerDebs}";
       playbooks = [
         "ansible/playbooks/disable-unattended-upgrades.yaml"
         "ansible/playbooks/nextest.yaml"
@@ -126,7 +195,6 @@ let
     };
     ubuntu-k3s = {
       machine = "ubuntu";
-      use_galaxy = false;
       playbooks = [
         "ansible/playbooks/disable-unattended-upgrades.yaml"
         "ansible/playbooks/nextest.yaml"
@@ -144,16 +212,17 @@ let
     "fedora-podman-rootless"
   ];
   # An environment named <base>-<suffix>: a base with more setup playbooks and
-  # the inputs they read, run after the base's own.
+  # the inputs they read, run after the base's own, and install playbooks
+  # that run before the installer's.
   withSetup =
-    base: suffix: setup:
+    base: suffix: setup: install:
     let
-      parent = bases.${base};
+      name = "${base}-${suffix}";
     in
     {
-      name = "${base}-${suffix}";
-      inherit (parent) machine;
-      setup = setupOf parent setup;
+      inherit name;
+      layer = layerOn base name setup;
+      inherit install;
     };
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # A suite that needs a feature's setup runs in that environment, so the setup
@@ -166,11 +235,21 @@ let
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit dockerBases podmanBases muslTarget; }
+      import (./features + "/${file}") {
+        inherit
+          dockerBases
+          podmanBases
+          muslTarget
+          guestInputs
+          ;
+      }
     )
   ) featureFiles;
   featureEnvironments = pkgs.lib.concatMap (
-    feature: map (base: withSetup base feature features.${feature}.setup) features.${feature}.bases
+    feature:
+    map (
+      base: withSetup base feature (features.${feature}.setup or { }) (features.${feature}.install or { })
+    ) features.${feature}.bases
   ) (builtins.attrNames features);
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
   # gateway's user-namespace mode, for the Podman driver suite. Every installer
@@ -187,7 +266,7 @@ let
           "ansible/playbooks/additional-ca.yaml"
         ];
         inputs.podman_userns_mode = userns;
-      }
+      } { }
     ) podmanUsernsModes
   ) podmanBases;
   podmanUsernsModes = [
@@ -196,37 +275,25 @@ let
     "keep-id"
     "private"
   ];
+  environments =
+    pkgs.lib.mapAttrsToList (name: _: {
+      inherit name;
+      layer = baseLayers.${name};
+      install = { };
+    }) bases
+    ++ featureEnvironments
+    ++ podmanUsernsEnvironments;
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
-    machines = [
-      {
-        name = "ubuntu";
-        base_image = "${images.ubuntu}";
-      }
-      {
-        name = "fedora";
-        base_image = "${images.fedora}";
-      }
-    ];
-
-    environments =
-      pkgs.lib.mapAttrsToList (name: base: {
-        inherit name;
-        inherit (base) machine;
-        setup = setupOf base { };
-      }) bases
-      ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+    environments = map (env: environment env.name env.layer env.install) environments;
 
     installers = [
       {
         name = "k3s";
-        use_galaxy = false;
         playbooks = [ "ansible/playbooks/openshell-k3s.yaml" ];
         inputs = k3sInputs;
       }
       {
         name = "k3s-ha";
-        use_galaxy = false;
         playbooks = [ "ansible/playbooks/openshell-k3s-ha.yaml" ];
         inputs = k3sInputs // {
           openshell_postgres_fixture = "../../e2e/kubernetes/postgres-fixture.yaml";
@@ -234,13 +301,11 @@ let
       }
       {
         name = "none";
-        use_galaxy = false;
         playbooks = [ ];
         inputs = { };
       }
       {
         name = "binaries";
-        use_galaxy = false;
         playbooks = [
           "ansible/playbooks/openshell.yaml"
           "ansible/playbooks/gateway.yaml"
@@ -255,7 +320,6 @@ let
       }
       {
         name = "deb";
-        use_galaxy = false;
         playbooks = [
           "ansible/playbooks/openshell-deb.yaml"
         ];
@@ -270,7 +334,6 @@ let
         # The deb installer, with the Docker compute driver run as an external service,
         # built from the same revision as the gateway.
         name = "deb-external-docker-driver";
-        use_galaxy = false;
         playbooks = [
           "ansible/playbooks/openshell-deb.yaml"
         ];
@@ -288,7 +351,6 @@ let
         # test, and stages the candidate under /var/lib/openshell-qualification
         # for the `upgrade` disruption to install.
         name = "deb-upgrade-source";
-        use_galaxy = false;
         playbooks = [ "ansible/playbooks/openshell-deb-upgrade-source.yaml" ];
         inputs = {
           openshell_deb = "../../artifacts/upgrade/deb/source/openshell.deb";
@@ -303,7 +365,6 @@ let
       {
         # The deb-upgrade-source installer for the rpm packages.
         name = "rpm-upgrade-source";
-        use_galaxy = false;
         playbooks = [ "ansible/playbooks/openshell-rpm-upgrade-source.yaml" ];
         inputs = {
           openshell_rpm = "../../artifacts/upgrade/rpm/source/openshell.rpm";
@@ -319,7 +380,6 @@ let
       }
       {
         name = "rpm";
-        use_galaxy = false;
         playbooks = [ "ansible/playbooks/openshell-rpm.yaml" ];
         inputs = {
           openshell_rpm = "../../artifacts/packages/rpm/openshell.rpm";
@@ -396,4 +456,7 @@ in
   package = runner;
   unwrapped = tmachine;
   inherit config testRunner;
+  # Every environment's setup layer, by environment name, for CI to build
+  # and push to the binary cache.
+  layers = builtins.listToAttrs (map (env: pkgs.lib.nameValuePair env.name env.layer) environments);
 }

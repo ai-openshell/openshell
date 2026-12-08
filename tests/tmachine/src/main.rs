@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tmachine::config::{Config, Environment, Installer, Machine};
-use tmachine::{install, setup, setup_layer_key, test};
+use tmachine::config::{Config, Environment, Installer};
+use tmachine::{install, setup, test};
 
 #[derive(Parser)]
 #[command(name = "tmachine")]
@@ -21,11 +21,6 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Setup {
-        environment: String,
-    },
-    /// Print the hash that names the environment's setup layer, without
-    /// starting a VM.
-    LayerKey {
         environment: String,
     },
     Install {
@@ -53,34 +48,30 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::Setup { environment } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
-            setup(&machine, &environment).await?;
-        }
-        Command::LayerKey { environment } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
-            println!("{}", setup_layer_key(&machine, &environment)?);
+            let disk = setup(&find_environment(&config, &environment)?).await?;
+            println!("{}", disk.display());
         }
         Command::Install {
             environment,
             installer,
         } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
+            let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
-            install(&machine, &environment, &installer).await?;
+            install(&environment, &installer).await?;
         }
         Command::Test {
             environment,
             installer,
             testsuite,
         } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
+            let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
             let testsuite = config
                 .testsuites
                 .iter()
                 .find(|candidate| candidate.name == testsuite)
                 .with_context(|| format!("testsuite {testsuite:?} is not defined"))?;
-            test(&machine, &environment, &installer, testsuite).await?;
+            test(&environment, &installer, testsuite).await?;
         }
     }
 
@@ -96,24 +87,11 @@ fn find_installer(config: &Config, name: &str) -> Result<Installer> {
         .cloned()
 }
 
-fn find_environment(config: &Config, name: &str) -> Result<(Machine, Environment)> {
-    let environment = config
+fn find_environment(config: &Config, name: &str) -> Result<Environment> {
+    config
         .environments
         .iter()
         .find(|environment| environment.name == name)
-        .with_context(|| format!("environment {name:?} is not defined"))?
-        .clone();
-    let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.name == environment.machine)
-        .with_context(|| {
-            format!(
-                "machine {:?} referenced by environment {:?} is not defined",
-                environment.machine, environment.name
-            )
-        })?
-        .clone();
-
-    Ok((machine, environment))
+        .with_context(|| format!("environment {name:?} is not defined"))
+        .cloned()
 }

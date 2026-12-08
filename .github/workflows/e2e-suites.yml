@@ -222,10 +222,17 @@ jobs:
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      # Setup disks aren't cached here: a full set is larger than the 10 GB
-      # Actions cache pool and evicted every other cache (#6313).
       - name: Build tmachine
         run: nix build --no-link .#tmachine || nix build --no-link .#tmachine
+
+      # Substituted from Cachix unless setup changed; Cachix keeps what a
+      # row builds for later runs.
+      - name: Prepare the setup disk
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+        run: |
+          nix build --no-link ".#tmachine-layers.${ENVIRONMENT}" ||
+            nix build --no-link ".#tmachine-layers.${ENVIRONMENT}"
 
       - name: Download integration inputs
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

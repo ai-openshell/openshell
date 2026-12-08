@@ -40,10 +40,9 @@
         fail_msg: environment_driver names the gateway driver and comes from the environment's base in config.nix
 
     - name: Install the Workload APIs' dependencies
-      become: true
-      ansible.builtin.package:
-        name: [python3-grpcio, python3-cryptography]
-        state: present
+      ansible.builtin.include_tasks: local-packages.yaml
+      vars:
+        local_packages: "{{ spiffe_rpms }}"
 
     - name: Create the Workload APIs' program directory
       become: true

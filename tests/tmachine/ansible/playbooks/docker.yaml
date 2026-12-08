@@ -2,24 +2,36 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
+# Installs Docker Engine from the packages in `docker_debs`, a directory of
+# pinned .deb files from guest-inputs.nix, since setup layers build offline.
 - name: Docker
   hosts: all
+  become: true
   gather_facts: false
-  vars:
-    docker_users:
-      - tmachine
-  pre_tasks:
+  tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    - name: Gather facts
-      ansible.builtin.setup:
-  roles:
-    - role: geerlingguy.docker
-      become: true
-  tasks:
-    # tmachine is in the docker group, so tests reach the gateway's engine
-    # directly. See tests/support/container-engine.
+    - name: Install the Docker packages
+      ansible.builtin.include_tasks: local-packages.yaml
+      vars:
+        local_packages: "{{ docker_debs }}"
+
+    - name: Start Docker at boot
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Let tmachine use Docker
+      ansible.builtin.user:
+        name: tmachine
+        groups: docker
+        append: true
+
+    - name: Reconnect so the group applies
+      ansible.builtin.meta: reset_connection
+
     - name: Publish container engine test variables
       ansible.builtin.include_tasks: test-env.yaml
       vars:

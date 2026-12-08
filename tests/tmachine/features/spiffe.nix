@@ -4,8 +4,11 @@
 # SPIFFE Workload APIs for the gateway and supervisors, for the
 # provider-token-exchange suite. Supervisors reach theirs over loopback,
 # which needs Podman's host-network supervisors.
-{ podmanBases, ... }:
+{ podmanBases, guestInputs, ... }:
 {
   bases = podmanBases;
-  setup.playbooks = [ "ansible/playbooks/spiffe.yaml" ];
+  setup = {
+    playbooks = [ "ansible/playbooks/spiffe.yaml" ];
+    inputs.spiffe_rpms = "${guestInputs.fedoraSpiffeRpms}";
+  };
 }

@@ -52,6 +52,13 @@
     group: "{{ keycloak_runtime_user }}"
     mode: "0644"
 
+- name: Load the Keycloak image
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/load-image.yaml"
+  vars:
+    image_archive: "{{ keycloak_image_archive }}"
+    image_runtime_user: "{{ keycloak_runtime_user }}"
+    image_runtime_home: "{{ keycloak_runtime_home }}"
+
 - name: Remove an existing Keycloak fixture
   become: true
   become_user: "{{ keycloak_runtime_user }}"

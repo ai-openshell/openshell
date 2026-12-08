@@ -81,6 +81,13 @@
                 receivers: [otlp]
                 exporters: [file]
 
+    - name: Load the collector image
+      ansible.builtin.include_tasks: load-image.yaml
+      vars:
+        image_archive: "{{ otlp_image_archive }}"
+        image_runtime_user: "{{ otlp_runtime_user }}"
+        image_runtime_home: "{{ otlp_runtime_home }}"
+
     - name: Remove an existing collector
       become: true
       become_user: "{{ otlp_runtime_user }}"

@@ -35,9 +35,9 @@ workflow enforces it.
 It downloads exact-revision binaries and OCI image artifacts, uses
 `nix run .#build-artifacts-test-archives` to package the test suite, and fans out
 `nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. Each
-job prepares its disks from the Nix-built base image, and `tmachine` gives each
-test a fresh writable overlay. Prepared disks aren't saved to the Actions cache,
-because a full set is larger than the 10 GB pool (#6313). Release Dev currently
+job substitutes its environment's setup disk from Cachix, or builds it as a Nix
+derivation in a VM with no network, and `tmachine` gives each test a fresh
+writable overlay. Release Dev currently
 calls the reusable workflow for these pairs:
 
 | Scenario | Testsuite |

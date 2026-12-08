@@ -207,6 +207,10 @@
           openshell-test-runner = testMachines.testRunner;
         };
 
+        # tmachine setup disks by environment, such as
+        # `.#tmachine-layers.ubuntu-docker-rootful`.
+        legacyPackages.tmachine-layers = testMachines.layers;
+
         devShells = {
           default = pkgs.mkShellNoCC commonDevShell;
 

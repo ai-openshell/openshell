@@ -13,7 +13,14 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
+    # The Ubuntu image ships Git; Fedora's gets it from `test_tools_packages`.
     - name: Install Git
-      ansible.builtin.package:
-        name: git
-        state: present
+      ansible.builtin.include_tasks: local-packages.yaml
+      vars:
+        local_packages: "{{ test_tools_packages }}"
+      when: test_tools_packages is defined
+
+    - name: Require Git
+      ansible.builtin.command:
+        argv: [git, --version]
+      changed_when: false

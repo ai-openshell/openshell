@@ -1,48 +1,48 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use blake3::Hasher;
 
-use crate::config::{Environment, Installer, Machine};
+use crate::config::{Environment, Installer};
 
 use super::ansible_hash::hash_sources;
-use super::layer::{INSTALL_DISKS, cached_layer, hash_file, hash_files, hash_inputs};
+use super::layer::{INSTALL_DISKS, cached_layer, hash_files, hash_inputs};
 use super::setup::setup;
 
-const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v1";
+const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v2";
 
-pub async fn install(
-    machine: &Machine,
-    environment: &Environment,
-    installer: &Installer,
-) -> Result<PathBuf> {
-    let setup_disk = setup(machine, environment).await?;
-    if installer.playbooks.is_empty() && installer.inputs.is_empty() {
+pub async fn install(environment: &Environment, installer: &Installer) -> Result<PathBuf> {
+    let setup_disk = setup(environment).await?;
+    // The environment's own install playbooks run first: they set up what
+    // the installer reads, such as gateway overrides.
+    let playbooks = [&environment.install.playbooks[..], &installer.playbooks[..]].concat();
+    let mut inputs = environment.install.inputs.clone();
+    inputs.extend(installer.inputs.clone());
+    if playbooks.is_empty() && inputs.is_empty() {
         return Ok(setup_disk);
     }
 
-    let hash = install_hash(&setup_disk, installer)?;
-    cached_layer(
-        INSTALL_DISKS,
-        &setup_disk,
-        &hash,
-        installer.use_galaxy,
-        &installer.playbooks,
-        &installer.inputs,
-    )
-    .await
+    let hash = install_hash(&setup_disk, &playbooks, &inputs)?;
+    cached_layer(INSTALL_DISKS, &setup_disk, &hash, &playbooks, &inputs).await
 }
 
-fn install_hash(setup_disk: &Path, installer: &Installer) -> Result<String> {
+fn install_hash(
+    setup_disk: &Path,
+    playbooks: &[PathBuf],
+    inputs: &BTreeMap<String, PathBuf>,
+) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(INSTALL_CACHE_VERSION);
-    hash_file(&mut hasher, setup_disk).context("failed to hash setup disk")?;
-    hasher.update(&[u8::from(installer.use_galaxy)]);
+    // Setup disks are Nix store paths, so the path names the contents.
+    let setup_disk = setup_disk.as_os_str().as_encoded_bytes();
+    hasher.update(&(setup_disk.len() as u64).to_le_bytes());
+    hasher.update(setup_disk);
     hash_sources(&mut hasher).context("failed to hash Ansible sources")?;
-    hash_files(&mut hasher, &installer.playbooks).context("failed to hash install playbooks")?;
-    hash_inputs(&mut hasher, &installer.inputs)?;
+    hash_files(&mut hasher, playbooks).context("failed to hash install playbooks")?;
+    hash_inputs(&mut hasher, inputs)?;
     Ok(hasher.finalize().to_hex().to_string())
 }

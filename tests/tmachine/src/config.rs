@@ -9,30 +9,32 @@ use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
 pub struct Config {
-    pub machines: Vec<Machine>,
     pub environments: Vec<Environment>,
     pub installers: Vec<Installer>,
     pub testsuites: Vec<Testsuite>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Machine {
-    pub name: String,
-    pub base_image: PathBuf,
-}
-
-#[derive(Clone, Deserialize)]
 pub struct Environment {
     pub name: String,
-    pub machine: String,
     pub setup: Setup,
+    /// Playbooks that need the build under test, run in the install layer
+    /// before the installer's.
+    #[serde(default)]
+    pub install: Stage,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct Setup {
-    pub use_galaxy: bool,
+    /// The Nix derivation that builds the environment's setup disk, which
+    /// tmachine realises (from a binary cache when it can).
+    pub layer: PathBuf,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct Stage {
+    #[serde(default)]
     pub playbooks: Vec<PathBuf>,
-    /// Files the setup playbooks read, such as a service's fixture data.
     #[serde(default)]
     pub inputs: BTreeMap<String, PathBuf>,
 }
@@ -40,7 +42,6 @@ pub struct Setup {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
-    pub use_galaxy: bool,
     pub playbooks: Vec<PathBuf>,
     pub inputs: BTreeMap<String, PathBuf>,
 }

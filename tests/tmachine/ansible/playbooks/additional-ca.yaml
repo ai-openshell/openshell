@@ -15,11 +15,11 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    - name: Install OpenSSL
-      become: true
-      ansible.builtin.package:
-        name: [openssl]
-        state: present
+    # Both base images ship it; setup layers build with no network.
+    - name: Require OpenSSL
+      ansible.builtin.command:
+        argv: [openssl, version]
+      changed_when: false
 
     - name: Create the additional CA directory
       become: true

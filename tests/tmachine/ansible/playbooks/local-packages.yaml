@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Install every package in `local_packages`, a host directory of pinned .deb
+# or .rpm files from guest-inputs.nix, in one transaction and without the
+# distribution's repositories: setup layers build with no network.
+---
+- name: Copy {{ local_packages | basename | regex_replace('^[0-9a-z]{32}-', '') }}
+  become: true
+  ansible.builtin.copy:
+    src: "{{ local_packages }}/"
+    dest: /tmp/local-packages/
+    mode: "0644"
+
+- name: Install {{ local_packages | basename | regex_replace('^[0-9a-z]{32}-', '') }}
+  become: true
+  ansible.builtin.shell: |
+    set -eu
+    if command -v dnf >/dev/null; then
+      dnf install --assumeyes --disablerepo='*' /tmp/local-packages/*.rpm
+    else
+      apt-get install --yes /tmp/local-packages/*.deb
+    fi
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  changed_when: true
+
+- name: Remove the copied packages
+  become: true
+  ansible.builtin.file:
+    path: /tmp/local-packages
+    state: absent

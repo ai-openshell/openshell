@@ -2,47 +2,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::PathBuf;
+use std::process::Stdio;
 
-use anyhow::{Context, Result};
-use blake3::Hasher;
+use anyhow::{Context, Result, ensure};
+use directories::ProjectDirs;
+use tokio::process::Command;
 
-use crate::config::{Environment, Machine};
+use crate::config::Environment;
 
-use super::ansible_hash::hash_sources;
-use super::layer::{SETUP_DISKS, cached_layer, hash_file, hash_files, hash_inputs};
-
-const SETUP_CACHE_VERSION: &[u8] = b"tmachine-disk-blake3-v1";
-
-pub async fn setup(machine: &Machine, environment: &Environment) -> Result<PathBuf> {
-    if environment.setup.playbooks.is_empty() {
-        return Ok(machine.base_image.clone());
-    }
-
-    let hash = setup_layer_key(machine, environment)?;
-    cached_layer(
-        SETUP_DISKS,
-        &machine.base_image,
-        &hash,
-        environment.setup.use_galaxy,
-        &environment.setup.playbooks,
-        &environment.setup.inputs,
-    )
-    .await
-}
-
-/// The hash that names the environment's setup layer (`disks/setup/<hash>.qcow2`).
-pub fn setup_layer_key(machine: &Machine, environment: &Environment) -> Result<String> {
-    let mut hasher = Hasher::new();
-    hasher.update(SETUP_CACHE_VERSION);
-    hash_file(&mut hasher, &machine.base_image)
-        .with_context(|| format!("failed to hash base image for machine {:?}", machine.name))?;
-    hasher.update(&[u8::from(environment.setup.use_galaxy)]);
-    hash_sources(&mut hasher).context("failed to hash Ansible sources")?;
-    hash_files(&mut hasher, &environment.setup.playbooks)
-        .context("failed to hash setup playbooks")?;
-    // Skipped when empty so environments without inputs keep their cache keys.
-    if !environment.setup.inputs.is_empty() {
-        hash_inputs(&mut hasher, &environment.setup.inputs)?;
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+/// The environment's setup disk, built by Nix or substituted from a binary
+/// cache. A garbage collector root keeps it, since cached install layers are
+/// overlays on it.
+pub async fn setup(environment: &Environment) -> Result<PathBuf> {
+    let project_dirs = ProjectDirs::from("com", "nvidia", "tmachine").unwrap();
+    let roots = project_dirs.cache_dir().join("gcroots");
+    std::fs::create_dir_all(&roots).with_context(|| format!("create {}", roots.display()))?;
+    let output = Command::new("nix-store")
+        .arg("--realise")
+        .arg(&environment.setup.layer)
+        .arg("--add-root")
+        .arg(roots.join(&environment.name))
+        .stderr(Stdio::inherit())
+        .output()
+        .await
+        .context("run nix-store --realise")?;
+    ensure!(
+        output.status.success(),
+        "nix-store --realise {} exited with {}",
+        environment.setup.layer.display(),
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).context("read nix-store output")?;
+    let disk = stdout.lines().next().with_context(|| {
+        format!(
+            "nix-store printed no output path for {}",
+            environment.setup.layer.display()
+        )
+    })?;
+    std::fs::canonicalize(disk).with_context(|| format!("resolve {disk}"))
 }

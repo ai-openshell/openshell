@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Load `image_archive`, a pinned image tarball from guest-inputs.nix, into the
+# store of `image_runtime_user` (with home `image_runtime_home`), so running
+# the image pulls nothing: setup layers build with no network. Include it
+# after the tmachine_container_runtime role.
+---
+- name: Copy {{ image_archive | basename }}
+  become: true
+  ansible.builtin.copy:
+    src: "{{ image_archive }}"
+    dest: /tmp/image.tar
+    owner: "{{ image_runtime_user }}"
+    mode: "0644"
+
+- name: Load {{ image_archive | basename }}
+  become: true
+  become_user: "{{ image_runtime_user }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ tmachine_container_runtime_name }}"
+      - load
+      - --input
+      - /tmp/image.tar
+  environment:
+    HOME: "{{ image_runtime_home }}"
+  changed_when: true
+
+- name: Remove the copied image
+  become: true
+  ansible.builtin.file:
+    path: /tmp/image.tar
+    state: absent

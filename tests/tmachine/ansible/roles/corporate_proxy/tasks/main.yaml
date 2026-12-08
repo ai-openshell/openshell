@@ -10,11 +10,11 @@
     that: [environment_driver is defined]
     fail_msg: environment_driver names the gateway driver and comes from the environment's base in config.nix
 
-- name: Install OpenSSL and Python
-  become: true
-  ansible.builtin.package:
-    name: [openssl, python3]
-    state: present
+# Both base images ship them; setup layers build with no network.
+- name: Require OpenSSL
+  ansible.builtin.command:
+    argv: [openssl, version]
+  changed_when: false
 
 - name: Require Python 3.11 or later for TLS inside TLS
   ansible.builtin.command:

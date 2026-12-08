@@ -85,6 +85,114 @@ let
         mv image.qcow2 "$out"
       '';
 
+  # A setup layer: an overlay on `backing` with `playbooks`, from `src`, run
+  # in a VM. The guest reaches only its SSH forward, so the playbooks install
+  # only what `inputs`, store paths or strings, give them. This builds without
+  # tmachine, whose edits would otherwise rebuild every layer; the QEMU
+  # options follow tmachine's (src/qemu/vm.rs).
+  mkSetupLayer =
+    {
+      name,
+      backing,
+      src,
+      playbooks,
+      inputs,
+    }:
+    let
+      ansibleArgs = pkgs.lib.escapeShellArgs (
+        pkgs.lib.concatLists (
+          pkgs.lib.mapAttrsToList (name: value: [
+            "--extra-vars"
+            "${name}=${value}"
+          ]) inputs
+        )
+      );
+      layerArgs = [
+        "-machine"
+        "${machine},accel=${accelerator}"
+        "-cpu"
+        "host"
+        "-m"
+        "4G"
+        "-smp"
+        "4"
+        "-nodefaults"
+        "-no-user-config"
+        "-display"
+        "none"
+        # Not stdio: QEMU makes it non-blocking, which Ansible rejects.
+        "-serial"
+        "file:console.log"
+        "-monitor"
+        "none"
+        "-qmp"
+        "unix:qmp.sock,server=on,wait=off"
+      ]
+      ++ pkgs.lib.optionals isAarch64 [
+        "-drive"
+        "if=pflash,format=raw,readonly=on,file=${firmwarePkgs.OVMF.firmware}"
+        "-drive"
+        "if=pflash,format=raw,file=firmware-vars.fd"
+      ]
+      ++ [
+        "-drive"
+        # Trimmed blocks, such as copied packages, leave the layer.
+        "id=rootfs,file=image.qcow2,format=qcow2,if=none,discard=unmap"
+        "-device"
+        "virtio-blk-pci,drive=rootfs,bootindex=1"
+        "-device"
+        "virtio-rng-pci"
+        "-device"
+        "virtio-net-pci,netdev=net0"
+      ];
+    in
+    pkgs.runCommand name
+      {
+        nativeBuildInputs = [
+          qemu
+          pkgs.ansible
+          pkgs.openssh
+          pkgs.python3
+          pkgs.socat
+          pkgs.sshpass
+        ];
+        requiredSystemFeatures = [ virtualizationFeature ];
+      }
+      ''
+        export HOME="$TMPDIR" TERM=dumb ANSIBLE_NO_TARGET_SYSLOG=True
+        export ANSIBLE_CONFIG=${src}/ansible/ansible.cfg
+
+        qemu-img create -f qcow2 -F qcow2 -b ${backing} image.qcow2
+        ${pkgs.lib.optionalString isAarch64 ''
+          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
+          chmod 0600 firmware-vars.fd
+        ''}
+
+        # Layers build in parallel, and on macOS they share the host's
+        # network, so each forwards SSH from a free port.
+        port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        # See src/qemu/vm.rs for the IPv6 prefix.
+        ${qemuBinary} ${pkgs.lib.escapeShellArgs layerArgs} \
+          -netdev "user,id=net0,ipv6-net=fd00:10::/64,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" &
+        qemu=$!
+        trap 'status=$?; kill "$qemu" 2>/dev/null || true; [ "$status" = 0 ] || tail -n 100 console.log' EXIT
+
+        for playbook in ${pkgs.lib.escapeShellArgs playbooks}; do
+          ansible-playbook --extra-vars "ansible_port=$port" ${ansibleArgs} "${src}/$playbook"
+        done
+
+        printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"system_powerdown"}' |
+          socat - UNIX-CONNECT:qmp.sock >/dev/null
+        # A heavily provisioned guest can take minutes to stop its services.
+        for _ in $(seq 600); do
+          kill -0 "$qemu" 2>/dev/null || break
+          sleep 1
+        done
+        wait "$qemu"
+
+        mv image.qcow2 "$out"
+      '';
+
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
     url = "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
@@ -116,5 +224,5 @@ let
   };
 in
 {
-  inherit ubuntu fedora;
+  inherit ubuntu fedora mkSetupLayer;
 }

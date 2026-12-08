@@ -6,19 +6,23 @@
   hosts: all
   become: true
   gather_facts: false
-  vars:
-    helm_version: 4.2.0
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    - name: Install download prerequisites
-      ansible.builtin.apt:
-        name:
-          - ca-certificates
-          - curl
-        state: present
-        update_cache: true
+    - name: Create the K3s images directory
+      ansible.builtin.file:
+        path: /var/lib/rancher/k3s/agent/images
+        state: directory
+        mode: "0755"
+
+    # K3s imports these at every start instead of pulling them, since setup
+    # layers build with no network.
+    - name: Copy the K3s system images
+      ansible.builtin.copy:
+        src: "{{ k3s_airgap_images }}"
+        dest: /var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
+        mode: "0644"
 
     # The host provides the K3s binary and the install script from the same
     # release (`k3s_binary` and `k3s_installer`, pinned and checksummed in
@@ -62,20 +66,12 @@
       retries: 12
       delay: 5
 
-    - name: Download Helm installer
-      ansible.builtin.get_url:
-        url: https://raw.githubusercontent.com/helm/helm/06468084e85c244c712834933d25ea232a4c2093/scripts/get-helm-4
-        checksum: sha256:b68c5f694cff19f14ee8a5784ffd3de27fa7034ec8f973d703fc6fb85496ced7
-        dest: /tmp/install-helm.sh
-        mode: "0755"
-
     - name: Install Helm
-      ansible.builtin.command:
-        argv:
-          - /tmp/install-helm.sh
-        creates: /usr/local/bin/helm
-      environment:
-        DESIRED_VERSION: "v{{ helm_version }}"
+      ansible.builtin.unarchive:
+        src: "{{ helm_archive }}"
+        dest: /usr/local/bin
+        include: ["{{ helm_archive_member }}"]
+        extra_opts: [--strip-components=1]
 
     # This layer is cached across runs, so it must not carry cluster
     # credentials: every disk built on it would share one CA, token and admin

@@ -12,18 +12,13 @@ use directories::ProjectDirs;
 use super::img::QemuImage;
 use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
-/// Where setup layers are kept, under tmachine's cache directory. They depend
-/// only on the environment, so CI caches the disks here across commits.
-pub(super) const SETUP_DISKS: &str = "disks/setup";
-/// Where install layers are kept. They hold the build under test, so CI leaves
-/// them out of its cache.
+/// Where install layers are kept, under tmachine's cache directory.
 pub(super) const INSTALL_DISKS: &str = "disks/install";
 
 pub(super) async fn cached_layer(
     disks: &str,
     base_image: &Path,
     hash: &str,
-    use_galaxy: bool,
     playbooks: &[PathBuf],
     inputs: &BTreeMap<String, PathBuf>,
 ) -> Result<PathBuf> {
@@ -34,10 +29,6 @@ pub(super) async fn cached_layer(
     let disk = disks_dir.join(format!("{hash}.qcow2"));
     if disk.exists() {
         return Ok(disk);
-    }
-
-    if use_galaxy {
-        crate::ansible::install_roles().await?;
     }
 
     let temporary_disk = disks_dir.join(format!("{hash}.tmp"));

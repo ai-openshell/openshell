@@ -7,25 +7,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-pub fn requirements_path() -> PathBuf {
-    PathBuf::from(std::env::var("ANSIBLE_CONFIG").unwrap()).with_file_name("requirements.yaml")
-}
-
-pub async fn install_roles() -> Result<()> {
-    let status = Command::new("ansible-galaxy")
-        .arg("role")
-        .arg("install")
-        .arg("--force-with-deps")
-        .arg("--role-file")
-        .arg(requirements_path())
-        .status()
-        .await
-        .context("run ansible-galaxy")?;
-
-    ensure!(status.success(), "ansible-galaxy exited with {status}");
-    Ok(())
-}
-
 pub async fn run(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<()> {
     let mut command = Command::new("ansible-playbook");
     // Newer systemd guests (Fedora) print OSC 3008 shell-integration markers
