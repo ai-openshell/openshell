@@ -307,43 +307,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: openshell-hosted-amd64-16
-            system: x86_64-linux
-            label: build modes
-            checks: [build_modes]
-            timeout_minutes: 45
-          - runner: openshell-hosted-arm64-16
-            system: aarch64-linux
-            label: build modes
-            checks: [build_modes]
-            timeout_minutes: 45
-          - runner: openshell-hosted-amd64-16
-            system: x86_64-linux
-            label: lint
-            checks: [lint]
-            timeout_minutes: 45
-          - runner: openshell-hosted-arm64-16
-            system: aarch64-linux
-            label: lint
-            checks: [lint]
-            timeout_minutes: 45
-          - runner: openshell-hosted-amd64-16
-            system: x86_64-linux
-            label: test
-            checks: [test]
-            timeout_minutes: 45
-          - runner: openshell-hosted-arm64-16
-            system: aarch64-linux
-            label: test
-            checks: [test]
-            timeout_minutes: 45
-          # Consolidate Apple silicon checks into one runner while macOS capacity is tight.
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-            label: checks
-            checks: [build_modes, lint, test]
-            timeout_minutes: 90
+        # Add the consolidated macOS row only in the merge queue or on manual dispatch.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"runner":"openshell-hosted-amd64-16","system":"x86_64-linux","label":"build modes","checks":["build_modes"],"timeout_minutes":45},
+             {"runner":"openshell-hosted-arm64-16","system":"aarch64-linux","label":"build modes","checks":["build_modes"],"timeout_minutes":45},
+             {"runner":"openshell-hosted-amd64-16","system":"x86_64-linux","label":"lint","checks":["lint"],"timeout_minutes":45},
+             {"runner":"openshell-hosted-arm64-16","system":"aarch64-linux","label":"lint","checks":["lint"],"timeout_minutes":45},
+             {"runner":"openshell-hosted-amd64-16","system":"x86_64-linux","label":"test","checks":["test"],"timeout_minutes":45},
+             {"runner":"openshell-hosted-arm64-16","system":"aarch64-linux","label":"test","checks":["test"],"timeout_minutes":45}',
+            (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
+              && ',{"runner":"macos-15-xlarge","system":"aarch64-darwin","label":"checks","checks":["build_modes","lint","test"],"timeout_minutes":90}'
+              || '')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
