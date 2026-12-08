@@ -1950,8 +1950,7 @@ agent must expose its mTLS Broker listener on that node address through host
 networking or a host port. Broker traffic does not traverse a Kubernetes Service.
 The gateway does not fall back to a remote agent when its local agent is unavailable.
 
-Configure exactly one transport: `node_local_port`, or an explicit HTTPS
-`endpoint` for a fixed address or Service. Outside Helm, node-local deployments
+For Kubernetes, configure either `node_local_port` or an HTTPS `endpoint` for a fixed address or Service. Outside Helm, node-local deployments
 must supply `OPENSHELL_NODE_IP` themselves. Both modes retain the same mTLS,
 SPIFFE peer verification, broker allowlist, and Kubernetes authorization checks.
 
@@ -1999,6 +1998,22 @@ registration, trust, or authorization; connection failures can be retried.
 Provider-token requests use a separate instance of the configured gRPC rate
 budget. Authenticated work is also capped at four concurrent requests per
 sandbox and 64 per gateway, including when token caching is disabled.
+
+#### Local workload processes on a Linux engine host
+
+The shared supervisor requests final tokens through `GetSandboxProviderAccessToken` for each sandbox session. This setup requires a driver that runs those sessions and advertises `openshell.compute.workload-reference` over its private gateway channel. A dedicated supervisor configured for local exchange uses a different grant path. To use that driver for sandbox grants, run the gateway, driver and SPIRE agent on the same Linux engine host with the same host PID view. Point the gateway directly at the local SPIRE agent's protected Broker API socket. Pin the exact server SPIFFE ID issued exclusively to that node. A forwarded socket or an identity shared across nodes cannot establish which host a numeric PID belongs to. The gateway uses a separate Workload API socket to authenticate to the broker with its X.509-SVID.
+
+```toml
+[openshell.gateway.spiffe_broker]
+spiffe_id_prefix = "spiffe://example.org/openshell"
+endpoint = "unix:/run/spire/broker/api.sock"
+server_spiffe_id = "spiffe://example.org/spire/agent/engine"
+workload_api_socket_path = "/run/spire/workload/api.sock"
+```
+
+Enable the SPIRE agent's Broker API and authorize the gateway's SPIFFE ID for `spiffe.broker.WorkloadPIDReference` on its Unix listener. Configure workload attestation and registration so only the intended workload matches its stable sandbox SPIFFE ID. Keep both sockets outside sandbox mounts. On VM-backed desktop engines the Linux engine VM is the host for this configuration. A remote gateway needs workload evidence that its issuer can verify across machines.
+
+At startup the gateway checks the driver's advertised capability. On a grant it checks the live workload and generation and verifies the broker's mTLS identity. A missing registration, stopped process or stale generation denies the grant. To check enrollment, attach one provider to two enrolled sandboxes and an unenrolled third. Verify two distinct client subjects at the token service and a denied third grant. Restart one enrolled sandbox and verify it retains its subject while its old session can no longer obtain a token.
 
 ### MXC
 
