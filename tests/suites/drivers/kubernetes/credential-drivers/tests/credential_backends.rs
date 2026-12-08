@@ -22,6 +22,7 @@ use kube_support::kube::api::ListParams;
 use kube_support::kube::client::Body;
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi, kube};
 use serde_json::Value;
+use testkit::policy::{Access, Endpoint as _};
 use testkit::{Context, Credential, Error, Profile, ResultExt as _, is_placeholder_for};
 
 fn main() -> std::process::ExitCode {
@@ -198,12 +199,19 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
     let provider = cx.name("cred");
     let value = format!("example-e2e-{}", cx.run_id());
 
+    // The endpoint binds the static credential so the gateway injects its
+    // placeholder into the sandbox; nothing connects to it.
     let profile = Profile::new(&provider)
         .credential(
             Credential::new("api_key")
                 .env_var(CREDENTIAL_KEY)
-                .required(),
+                .required()
+                .auth_style("header")
+                .header_name("x-api-key"),
         )
+        .endpoint("api.backend.example", 443, |ep| {
+            ep.rest(Access::Full);
+        })
         .to_yaml()?;
     cx.install_provider(&provider, &profile, &[(CREDENTIAL_KEY, &value)])
         .await?;
