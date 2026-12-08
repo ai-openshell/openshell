@@ -11,17 +11,18 @@ use openshell_core::proto::compute::v1::{
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
     DeleteWorkspaceResponse, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
-    ListSandboxesRequest, ListSandboxesResponse, StartSandboxRequest, StartSandboxResponse,
-    StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
-    UpdateSandboxConfigurationRequest, UpdateSandboxConfigurationResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesEvent,
-    WatchSandboxesRequest,
+    ListSandboxesRequest, ListSandboxesResponse, ResolveWorkloadReferenceRequest,
+    StartSandboxRequest, StartSandboxResponse, StopSandboxRequest, StopSandboxResponse,
+    SuspendSandboxRequest, SuspendSandboxResponse, UpdateSandboxConfigurationRequest,
+    UpdateSandboxConfigurationResponse, ValidateSandboxCreateRequest,
+    ValidateSandboxCreateResponse, WatchSandboxesEvent, WatchSandboxesRequest,
     compute_driver_client::ComputeDriverClient,
     compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient,
     compute_driver_configuration_updates_server::{
         ComputeDriverConfigurationUpdates, ComputeDriverConfigurationUpdatesServer,
     },
     compute_driver_server::{ComputeDriver, ComputeDriverServer},
+    compute_driver_workload_references_client::ComputeDriverWorkloadReferencesClient,
 };
 use prost::Message;
 use std::pin::Pin;
@@ -197,6 +198,15 @@ async fn roundtrip(serve_image_updates: bool) {
         tonic::Code::Unimplemented,
     );
     let mut baseline = ComputeDriverClient::new(channel.clone());
+    let mut workload_refs = ComputeDriverWorkloadReferencesClient::new(channel.clone());
+    assert_eq!(
+        workload_refs
+            .resolve_workload_reference(ResolveWorkloadReferenceRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented,
+    );
     assert_eq!(
         baseline
             .get_capabilities(GetCapabilitiesRequest::default())

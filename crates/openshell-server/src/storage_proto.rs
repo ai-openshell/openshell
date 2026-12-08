@@ -645,6 +645,7 @@ mod tests {
         let mut sandbox_protocol_methods = BTreeSet::new();
         let mut supervisor_host_methods = BTreeSet::new();
         let mut driver_launch_methods = BTreeSet::new();
+        let mut workload_reference_methods = BTreeSet::new();
         for file in &public.file {
             let package = file.package.as_deref().unwrap_or_default();
             for service in &file.service {
@@ -674,6 +675,18 @@ mod tests {
                     assert_eq!(service_name, "SupervisorHost");
                     supervisor_host_methods.extend(service.method.iter().map(|method| {
                         method.name.as_deref().expect("supervisor host method name")
+                    }));
+                }
+                // The trusted compute channel resolves a workload process for the gateway.
+                // Its evidence stays outside the public SDK and durable message inventory.
+                if (package, service_name)
+                    == ("openshell.compute.v1", "ComputeDriverWorkloadReferences")
+                {
+                    workload_reference_methods.extend(service.method.iter().map(|method| {
+                        method
+                            .name
+                            .as_deref()
+                            .expect("workload reference method name")
                     }));
                 }
                 // Private gateway-to-driver launch protocol: served by launched
@@ -733,6 +746,10 @@ mod tests {
             driver_launch_methods,
             BTreeSet::from(["Configure", "GetLaunchInfo", "Shutdown"])
         );
+        assert_eq!(
+            workload_reference_methods,
+            BTreeSet::from(["ResolveWorkloadReference"])
+        );
         for signature in PROVIDER_READINESS_RPC_SIGNATURES {
             assert!(
                 methods.iter().any(|method| method == signature),
@@ -758,7 +775,8 @@ mod tests {
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
-                + supervisor_host_methods.len(),
+                + supervisor_host_methods.len()
+                + workload_reference_methods.len(),
             "classify every compiled RPC"
         );
         assert_eq!(

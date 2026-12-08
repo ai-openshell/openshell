@@ -102,6 +102,12 @@ safe endpoint is currently available. Neither result authorizes publication.
 The gateway owns installation validation and the public discovery API.
 The baseline `ComputeDriver` service and generated server trait stay unchanged.
 
+## Compute-driver workload references
+
+A configured compute driver can advertise `openshell.compute.workload-reference` and serve `ComputeDriverWorkloadReferences.ResolveWorkloadReference` on its private channel. The gateway supplies its own sandbox ID and runtime generation. The driver resolves the live workload through the engine, checks ownership and generation, and returns the immutable engine object ID and a Linux process reference. A missing workload or a stale binding must withhold evidence. Drivers without this service return `UNIMPLEMENTED`.
+
+The reference is valid only for the named Linux boot and PID numbering namespace. The gateway must establish that it and the broker use this same local process view, check the process lifetime around issuance, and recheck the driver binding before returning a grant. A PID from another engine host is insufficient for remote attestation. Advertising the service does not enable provider grants or select a supervisor topology.
+
 ## Supervisor host protocol
 
 [`supervisor_host.proto`](supervisor_host.proto) is the private stream between
