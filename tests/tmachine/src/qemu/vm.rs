@@ -10,12 +10,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use tempfile::{TempDir, tempdir};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
 use super::cleanup;
@@ -24,12 +21,6 @@ use super::img::QemuImage;
 /// The host port forwarded to the guest's SSH server unless
 /// `TMACHINE_SSH_PORT` says otherwise.
 const DEFAULT_SSH_PORT: u16 = 2222;
-
-/// How long a guest being saved as a cached layer has to power off. A heavily
-/// provisioned guest (Docker, k3s) can take minutes to stop its services, and
-/// a layer that is killed instead is not cached. It still bounds a guest that
-/// never stops.
-pub(super) const LAYER_POWER_OFF_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The host port forwarded to the guest's SSH server.
 ///
@@ -57,7 +48,7 @@ fn parse_ssh_port(value: Option<&str>) -> Option<u16> {
 
 pub(super) struct QemuVm {
     child: Child,
-    runtime_dir: TempDir,
+    _runtime_dir: TempDir,
 }
 
 impl QemuVm {
@@ -73,18 +64,15 @@ impl QemuVm {
         })?;
 
         let runtime_dir = tempdir().context("create VM runtime directory")?;
-        let qmp_socket = runtime_dir.path().join("qmp.sock");
-        ensure!(
-            qmp_socket.as_os_str().as_encoded_bytes().len() < 108,
-            "QMP socket path is too long: {} (set TMPDIR to a shorter path)",
-            qmp_socket.display()
-        );
         let firmware = prepare_firmware(runtime_dir.path())?;
-        let child = command(image, &qmp_socket, firmware.as_ref(), port)
+        let child = command(image, firmware.as_ref(), port)
             .spawn()
             .context("start QEMU")?;
 
-        Ok(Self { child, runtime_dir })
+        Ok(Self {
+            child,
+            _runtime_dir: runtime_dir,
+        })
     }
 
     /// The exit status, if QEMU has already exited.
@@ -92,84 +80,13 @@ impl QemuVm {
         self.child.try_wait().ok().flatten()
     }
 
-    /// Wait for QEMU to exit after a power-off request, and check it exited
-    /// cleanly. QEMU is killed if it does not exit within `timeout`.
-    pub(super) async fn wait(mut self, timeout: Duration) -> Result<()> {
-        match tokio::time::timeout(timeout, self.child.wait()).await {
-            Ok(status) => {
-                let status = status.context("wait for QEMU")?;
-                ensure!(status.success(), "QEMU exited with {status}");
-                Ok(())
-            }
-            Err(_) => {
-                self.kill().await;
-                bail!("QEMU did not exit within {timeout:?} of the power-off request; killed it")
-            }
-        }
-    }
-
     /// Stop QEMU immediately and reap it.
     pub(super) async fn kill(&mut self) {
         let _ = self.child.kill().await;
     }
-
-    /// Ask the guest to power off over QMP.
-    pub(super) async fn shutdown(&self) -> Result<()> {
-        let stream = UnixStream::connect(self.runtime_dir.path().join("qmp.sock"))
-            .await
-            .context("connect to QMP")?;
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-        let mut response = String::new();
-
-        reader
-            .read_line(&mut response)
-            .await
-            .context("read QMP greeting")?;
-
-        writer
-            .write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n")
-            .await
-            .context("negotiate QMP capabilities")?;
-        response.clear();
-        reader
-            .read_line(&mut response)
-            .await
-            .context("read QMP capabilities response")?;
-        ensure!(
-            response.contains("\"return\""),
-            "unexpected QMP response: {response}"
-        );
-
-        writer
-            .write_all(b"{\"execute\":\"system_powerdown\"}\r\n")
-            .await
-            .context("send system_powerdown")?;
-
-        loop {
-            response.clear();
-            let bytes_read = reader
-                .read_line(&mut response)
-                .await
-                .context("read system_powerdown response")?;
-            ensure!(
-                bytes_read != 0,
-                "QMP closed before system_powerdown returned"
-            );
-
-            if response.contains("\"return\"") {
-                return Ok(());
-            }
-        }
-    }
 }
 
-fn command(
-    image: &QemuImage,
-    qmp_socket: &Path,
-    firmware: Option<&Firmware>,
-    ssh_port: u16,
-) -> Command {
+fn command(image: &QemuImage, firmware: Option<&Firmware>, ssh_port: u16) -> Command {
     let qemu = if cfg!(target_arch = "aarch64") {
         "qemu-system-aarch64"
     } else {
@@ -203,9 +120,7 @@ fn command(
         .arg("-serial")
         .arg("stdio")
         .arg("-monitor")
-        .arg("none")
-        .arg("-qmp")
-        .arg(format!("unix:{},server=on,wait=off", qmp_socket.display()));
+        .arg("none");
 
     if let Some(Firmware { code, vars }) = firmware {
         command

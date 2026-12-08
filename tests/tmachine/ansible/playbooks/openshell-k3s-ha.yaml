@@ -24,10 +24,35 @@
       retries: 30
       delay: 2
 
+    - name: Create OpenShell artifact directory
+      ansible.builtin.file:
+        path: /var/lib/openshell/artifacts
+        state: directory
+        mode: "0700"
+
+    - name: Copy PostgreSQL image
+      ansible.builtin.copy:
+        src: "{{ postgres_image }}"
+        dest: /var/lib/openshell/artifacts/postgres.tar
+        mode: "0600"
+
+    - name: Import PostgreSQL image into K3s
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - ctr
+          - --namespace
+          - k8s.io
+          - images
+          - import
+          - /var/lib/openshell/artifacts/postgres.tar
+
+    # The pinned postgres_image tarball is already imported by tag; stripping
+    # the multi-arch manifest-list digest lets kubelet match it offline.
     - name: Apply PostgreSQL fixture
       ansible.builtin.command:
         argv: [/usr/local/bin/k3s, kubectl, --namespace, openshell, apply, --filename, "-"]
-        stdin: "{{ lookup('ansible.builtin.file', openshell_postgres_fixture) }}"
+        stdin: "{{ lookup('ansible.builtin.file', openshell_postgres_fixture) | regex_replace('@sha256:[0-9a-f]+', '') }}"
 
     # Gateway Pods that start before the database crash-loop with growing backoff.
     - name: Wait for PostgreSQL

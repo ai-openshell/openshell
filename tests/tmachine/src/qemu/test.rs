@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::Result;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 
 use crate::config::{Environment, Installer, Testsuite};
 
-use super::layer::run_playbooks;
 use super::session::Session;
 
 pub async fn test(
@@ -14,7 +16,9 @@ pub async fn test(
     testsuite: &Testsuite,
 ) -> Result<()> {
     let session = Session::up(environment, installer).await?;
-    run_playbooks(&testsuite.stage.playbooks, &testsuite.stage.inputs).await?;
+    for playbook in &testsuite.stage.playbooks {
+        run_playbook(playbook, &testsuite.stage.inputs).await?;
+    }
 
     if testsuite.interactive {
         println!("Opening an SSH shell in the tmachine VM.");
@@ -27,4 +31,10 @@ pub async fn test(
 
     session.down().await;
     Ok(())
+}
+
+async fn run_playbook(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<()> {
+    crate::ansible::run(playbook, inputs)
+        .await
+        .with_context(|| format!("failed to run playbook {}", playbook.display()))
 }

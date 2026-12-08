@@ -35,9 +35,10 @@ workflow enforces it.
 It downloads exact-revision binaries and OCI image artifacts, uses
 `nix run .#build-artifacts-test-archives` to package the test suite, and fans out
 `nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. Each
-job substitutes its environment's setup disk from Cachix, or builds it as a Nix
-derivation in a VM with no network, and `tmachine` gives each test a fresh
-writable overlay. Release Dev currently
+job substitutes its environment's setup disk from Cachix (or builds it as an
+offline Nix derivation), builds the per-revision install disk as a local-only
+Nix derivation on top of it, and boots each test on a fresh writable overlay.
+Release Dev currently
 calls the reusable workflow for these pairs:
 
 | Scenario | Testsuite |

@@ -37,6 +37,8 @@
         # The testkit's python_image() sandbox workload.
         - name: e2e-python
           src: "{{ openshell_e2e_python_image }}"
+        - name: agent-sandbox
+          src: "{{ agent_sandbox_image }}"
 
     - name: Import OpenShell images into K3s
       ansible.builtin.command:
@@ -53,6 +55,7 @@
         - sandbox
         - supervisor
         - e2e-python
+        - agent-sandbox
 
     - name: Copy OpenShell Helm chart
       ansible.builtin.copy:
@@ -137,6 +140,12 @@
         mode: "0600"
         content: "{{ openshell_k3s_helm_values_overlay | default('{}') }}"
 
+    - name: Copy Agent Sandbox manifest
+      ansible.builtin.copy:
+        src: "{{ agent_sandbox_manifest }}"
+        dest: /var/lib/openshell/artifacts/agent-sandbox-manifest.yaml
+        mode: "0600"
+
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv:
@@ -144,7 +153,7 @@
           - kubectl
           - apply
           - --filename
-          - "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v{{ agent_sandbox_version }}/manifest.yaml"
+          - /var/lib/openshell/artifacts/agent-sandbox-manifest.yaml
 
     - name: Wait for Agent Sandbox CRD
       ansible.builtin.command:

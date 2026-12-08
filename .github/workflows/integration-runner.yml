@@ -64,12 +64,21 @@ jobs:
 
       - uses: ./.github/actions/setup-nix
 
+      # Substituted from Cachix unless setup changed; older candidates that
+      # predate .#tmachine-layers let legacy tmachine prepare its own disk.
       - name: Prepare the setup disk
         env:
           ENVIRONMENT: ${{ matrix.environment }}
         run: |
-          nix build --no-link ".#tmachine-layers.${ENVIRONMENT}" ||
-            nix build --no-link ".#tmachine-layers.${ENVIRONMENT}"
+          set -euo pipefail
+          has_layers=$(nix eval --impure --raw --expr \
+            'let f = builtins.getFlake ("git+file://" + toString ./.); lp = f.legacyPackages or {}; sys = builtins.currentSystem; in if builtins.hasAttr sys lp && builtins.hasAttr "tmachine-layers" (builtins.getAttr sys lp) then "yes" else "no"')
+          if [[ "${has_layers}" == "yes" ]]; then
+            nix build --no-link ".#tmachine-layers.${ENVIRONMENT}" ||
+              nix build --no-link ".#tmachine-layers.${ENVIRONMENT}"
+          else
+            echo "Candidate revision does not expose .#tmachine-layers; skipping Nix layer prebuild."
+          fi
 
       - name: Download integration inputs
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

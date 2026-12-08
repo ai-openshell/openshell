@@ -57,7 +57,8 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
-            install(&environment, &installer).await?;
+            let disk = install(&environment, &installer).await?;
+            println!("{}", disk.display());
         }
         Command::Test {
             environment,

@@ -208,10 +208,13 @@
         };
 
         # tmachine setup disks by environment, such as
-        # `.#tmachine-layers.ubuntu-docker-rootful`, and pinned guest inputs
-        # realised lazily by install playbooks.
+        # `.#tmachine-layers.ubuntu-docker-rootful`, pinned guest inputs
+        # realised lazily by install playbooks, and the local install-layer
+        # builder invoked by tmachine.
         legacyPackages.tmachine-layers = testMachines.layers;
         legacyPackages.tmachine-inputs = testMachines.installInputs;
+        legacyPackages.tmachine-row-inputs = testMachines.rowInputs;
+        legacyPackages.tmachine-install = testMachines.mkInstallLayer;
 
         devShells = {
           default = pkgs.mkShellNoCC commonDevShell;

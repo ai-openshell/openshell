@@ -413,13 +413,17 @@ or `ubuntu-docker-rootful-cdi`. Each feature is a file,
 `tests/tmachine/features/<feature>.nix`, that lists the bases it supports, an
 optional parent feature (`after`), and its playbooks under `install` or `setup`:
 
-- **`install` (default, not cached in Cachix):** reuses the base's cached setup
+- **`install` (default, local Nix store only):** reuses the base's cached setup
   disk (`nix build .#tmachine-layers.<environment>`, substituted from Cachix)
-  and runs right before the installer in the same VM boot. Pass repo files as
-  relative paths in `install.inputs`, and large pinned Nix store paths via
-  `install.nix_inputs.<var> = nixInput "<attr>"` (registered under
-  `installInputs` in `tests/tmachine/config.nix`) so they stay out of
-  `tmachine-config.yaml`'s closure and are only fetched by jobs that need them.
+  and runs offline in a local Nix derivation right before the installer in the
+  same VM boot. Because install disks stay in the local Nix store (never pushed
+  to Cachix), per-commit artifacts do not consume Cachix space while Nix still
+  caches repeated local runs and tracks the qcow2 backing-file dependency on
+  the setup disk. Pass repo files as relative paths in `install.inputs`, and
+  large pinned Nix store paths via `install.nix_inputs.<var> = nixInput "<attr>"`
+  (registered under `installInputs` in `tests/tmachine/config.nix`) so they stay
+  out of `tmachine-config.yaml`'s closure and are only fetched by jobs that
+  need them.
 - **`setup` (cached as a Nix derivation in Cachix):** builds offline in the Nix
   sandbox (`restrict=on`) and rebases onto the immutable Ubuntu/Fedora cloud
   image, adding one rebased disk per base to Cachix (~300–600 MiB ZSTD each).

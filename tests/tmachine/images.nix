@@ -198,20 +198,18 @@ let
         main()
   '';
 
-  # A setup layer: an overlay on `backing` with `playbooks`, from `src`, run
-  # in a VM, then rebased directly onto `baseImage` (an immutable fetchurl
-  # cloud image). Rebasing ensures the cached output never references another
-  # non-reproducible VM disk at runtime, so concurrent cold builds cannot
-  # produce mismatched parent/child layers in Cachix. The guest reaches only
-  # its SSH forward, so the playbooks install only what `inputs`, store paths
-  # or strings, give them. This builds without tmachine, whose edits would
-  # otherwise rebuild every layer; the QEMU options follow tmachine's
-  # (src/qemu/vm.rs).
-  mkSetupLayer =
+  # Build a VM layer as an overlay on `backing` by running `playbooks` from
+  # `src` in an offline QEMU VM. When `baseImage` is given (for cached setup
+  # layers), the output is rebased directly onto that immutable fetchurl cloud
+  # image so concurrent cold builds cannot produce mismatched parent/child
+  # layers in Cachix. Local install layers omit `baseImage` and keep `backing`
+  # as their qcow2 parent so Nix tracks the dependency in the local store.
+  mkLayer =
     {
       name,
       backing,
-      baseImage,
+      baseImage ? null,
+      specName ? "tmachine-layer-spec.json",
       src,
       playbooks,
       inputs,
@@ -235,13 +233,18 @@ let
         "-netdev"
         "user,id=net0,ipv6-net=fd00:10::/64,restrict=on,hostfwd=tcp:127.0.0.1:0-:22"
       ];
-      spec = pkgs.writeText "tmachine-layer-spec.json" (
+      spec = pkgs.writeText specName (
         builtins.toJSON {
           qemu = [ qemuBinary ] ++ layerArgs;
           playbooks = map (playbook: "${src}/${playbook}") playbooks;
           inherit inputs;
         }
       );
+      rebaseCmd = pkgs.lib.optionalString (baseImage != null) ''
+        # Rebase onto the immutable cloud image so the cached layer only
+        # references a fixed-output store path at runtime.
+        qemu-img rebase -b "${baseImage}" -F qcow2 image.qcow2
+      '';
     in
     pkgs.runCommand name
       {
@@ -263,12 +266,29 @@ let
 
         python3 ${runSetupLayer} ${spec}
 
-        # Rebase onto the immutable cloud image so the cached layer only
-        # references a fixed-output store path at runtime.
-        qemu-img rebase -b "${baseImage}" -F qcow2 image.qcow2
-
+        ${rebaseCmd}
         mv image.qcow2 "$out"
       '';
+
+  mkSetupLayer =
+    {
+      name,
+      backing,
+      baseImage,
+      src,
+      playbooks,
+      inputs,
+    }:
+    mkLayer {
+      inherit
+        name
+        backing
+        baseImage
+        src
+        playbooks
+        inputs
+        ;
+    };
 
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
@@ -301,7 +321,12 @@ let
   };
 in
 {
-  inherit ubuntu fedora mkSetupLayer;
+  inherit
+    ubuntu
+    fedora
+    mkLayer
+    mkSetupLayer
+    ;
   cloudImages = {
     ubuntu = ubuntuCloudImage;
     fedora = fedoraCloudImage;

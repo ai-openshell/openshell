@@ -28,6 +28,7 @@
         state: present
         disable_gpg_check: true
         allow_downgrade: true
+        disablerepo: "*"
 
     - name: Prepare packaged OpenShell gateway
       ansible.builtin.include_role:

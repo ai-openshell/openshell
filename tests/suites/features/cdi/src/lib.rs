@@ -224,7 +224,7 @@ impl Check {
             // workload without perl/python3 or a socket that does not echo fails
             // the check with a result that says why.
             Self::EchoSocket { path, .. } => format!(
-                r#"if command -v perl >/dev/null 2>&1; then perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or print("denied") and exit; print $s "ping\n"; $s->shutdown(1); $r = <$s>; print((defined $r && $r eq "ping\n") ? "ok" : "no-echo")' '{path}'; elif command -v python3 >/dev/null 2>&1; then python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect_ex(sys.argv[1]) == 0 and (s.sendall(b"ping\n"), s.shutdown(socket.SHUT_WR), sys.stdout.write("ok" if s.recv(64) == b"ping\n" else "no-echo")) or sys.stdout.write("denied")' '{path}'; else printf no-client; fi"#
+                r#"if command -v perl >/dev/null 2>&1; then perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or print("denied") and exit; print $s "ping\n"; $s->shutdown(1); $r = <$s>; print((defined $r && $r eq "ping\n") ? "ok" : "no-echo")' '{path}'; elif command -v python3 >/dev/null 2>&1; then python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect_ex(sys.argv[1]) == 0 and (s.sendall(b"ping\n"), s.shutdown(socket.SHUT_WR), sys.stdout.write("ok" if s.makefile("rb").readline() == b"ping\n" else "no-echo")) or sys.stdout.write("denied")' '{path}'; else printf no-client; fi"#
             ),
         }
     }

@@ -189,6 +189,13 @@ let
     };
   };
 
+  agentSandboxVersion = "0.5.0";
+  agentSandboxManifest = pkgs.fetchurl {
+    name = "agent-sandbox-v${agentSandboxVersion}-manifest.yaml";
+    url = "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v${agentSandboxVersion}/manifest.yaml";
+    sha256 = "ccfe3649de8b33f0ee0ec635e2c7b40e1c468ad9fde6aac7c7379501327d9c4c";
+  };
+
   # Container images, saved with the reference the playbooks run them by.
   image =
     {
@@ -209,6 +216,7 @@ let
 in
 {
   inherit
+    agentSandboxManifest
     cargoNextestArchive
     dockerDebs
     fedoraGitRpms
@@ -219,6 +227,24 @@ in
     k3sInstaller
     ;
   helmArchiveMember = "linux-${dockerArch}/helm";
+  agentSandboxImage = image {
+    name = "registry.k8s.io/agent-sandbox/agent-sandbox-controller";
+    tag = "v${agentSandboxVersion}";
+    digest = "sha256:e99cac42f10cac69cab09a91e59f982c9d525b2933a5f5b7dfd52dae09340aa2";
+    hash = {
+      aarch64 = "sha256-nj/igp8S+jAsBc3dWUPmnBBn8WRCPXosQXS5vkW0dLk=";
+      x86_64 = "sha256-YLdH8IbXWnxqCwpzUmIbRpMioB3Zu9nOKvZUOZjBroM=";
+    };
+  };
+  postgresImage = image {
+    name = "mirror.gcr.io/library/postgres";
+    tag = "17.10-alpine3.23";
+    digest = "sha256:979c4379dd698aba0b890599a6104e082035f98ef31d9b9291ec22f2b13059ca";
+    hash = {
+      aarch64 = "sha256-XejmDmR6Hd3UGpm6X/irGeUI+roZxcpFSxo4zhhpTWc=";
+      x86_64 = "sha256-kyFVyq2gB49RV2UTdujoXhrbMMq0PY7NaYeFv0j5OdM=";
+    };
+  };
   keycloakImage = image {
     name = "quay.io/keycloak/keycloak";
     tag = "24.0";

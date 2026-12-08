@@ -36,9 +36,12 @@ let
   # their string context keeps container images and RPM sets out of
   # tmachine-config.yaml's closure so jobs only fetch what they use.
   installInputs = {
+    agent-sandbox-image = guestInputs.agentSandboxImage;
+    agent-sandbox-manifest = guestInputs.agentSandboxManifest;
     fedora-spiffe-rpms = guestInputs.fedoraSpiffeRpms;
     keycloak-image = guestInputs.keycloakImage;
     otlp-image = guestInputs.otlpImage;
+    postgres-image = guestInputs.postgresImage;
   };
   nixInput = attr: {
     inherit attr;
@@ -119,13 +122,16 @@ let
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
-    agent_sandbox_version = "0.5.0";
     openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
     openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "../../artifacts/images/openshell-gateway-tmachine.tar";
     openshell_helm_chart = "../../artifacts/helm/openshell-0.0.0.tgz";
     openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
     openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+  };
+  k3sNixInputs = {
+    agent_sandbox_image = nixInput "agent-sandbox-image";
+    agent_sandbox_manifest = nixInput "agent-sandbox-manifest";
   };
   fedoraPodman = podman: {
     machine = "fedora";
@@ -290,113 +296,117 @@ let
     }) bases
     ++ featureEnvironments
     ++ podmanUsernsEnvironments;
+  installers = [
+    {
+      name = "k3s";
+      playbooks = [ "ansible/playbooks/openshell-k3s.yaml" ];
+      inputs = k3sInputs;
+      nix_inputs = k3sNixInputs;
+    }
+    {
+      name = "k3s-ha";
+      playbooks = [ "ansible/playbooks/openshell-k3s-ha.yaml" ];
+      inputs = k3sInputs // {
+        openshell_postgres_fixture = "../../e2e/kubernetes/postgres-fixture.yaml";
+      };
+      nix_inputs = k3sNixInputs // {
+        postgres_image = nixInput "postgres-image";
+      };
+    }
+    {
+      name = "none";
+      playbooks = [ ];
+      inputs = { };
+    }
+    {
+      name = "binaries";
+      playbooks = [
+        "ansible/playbooks/openshell.yaml"
+        "ansible/playbooks/gateway.yaml"
+      ];
+      inputs = {
+        openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
+        openshell_gateway_binary = "../../artifacts/binaries/${gnuTarget}/openshell-gateway";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+    {
+      name = "deb";
+      playbooks = [
+        "ansible/playbooks/openshell-deb.yaml"
+      ];
+      inputs = {
+        openshell_deb = "../../artifacts/packages/openshell.deb";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+    {
+      # The deb installer, with the Docker compute driver run as an external service,
+      # built from the same revision as the gateway.
+      name = "deb-external-docker-driver";
+      playbooks = [
+        "ansible/playbooks/openshell-deb.yaml"
+      ];
+      inputs = {
+        openshell_deb = "../../artifacts/packages/openshell.deb";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_external_driver_binary = "../../artifacts/external-drivers/${gnuTarget}/openshell-driver-docker";
+        openshell_external_driver_name = "external";
+        openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+    {
+      # Installs the latest published release, as the baseline of an upgrade
+      # test, and stages the candidate under /var/lib/openshell-qualification
+      # for the `upgrade` disruption to install.
+      name = "deb-upgrade-source";
+      playbooks = [ "ansible/playbooks/openshell-deb-upgrade-source.yaml" ];
+      inputs = {
+        openshell_deb = "../../artifacts/upgrade/deb/source/openshell.deb";
+        openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_candidate_deb = "../../artifacts/packages/openshell.deb";
+        openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+    {
+      # The deb-upgrade-source installer for the rpm packages.
+      name = "rpm-upgrade-source";
+      playbooks = [ "ansible/playbooks/openshell-rpm-upgrade-source.yaml" ];
+      inputs = {
+        openshell_rpm = "../../artifacts/upgrade/rpm/source/openshell.rpm";
+        openshell_gateway_rpm = "../../artifacts/upgrade/rpm/source/openshell-gateway.rpm";
+        openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_candidate_rpm = "../../artifacts/packages/rpm/openshell.rpm";
+        openshell_candidate_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
+        openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+    {
+      name = "rpm";
+      playbooks = [ "ansible/playbooks/openshell-rpm.yaml" ];
+      inputs = {
+        openshell_rpm = "../../artifacts/packages/rpm/openshell.rpm";
+        openshell_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
+        openshell_e2e_python_image = e2ePythonImage;
+        openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
+        openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
+      };
+    }
+  ];
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
     environments = map (env: environment env.name env.layer env.install) environments;
-
-    installers = [
-      {
-        name = "k3s";
-        playbooks = [ "ansible/playbooks/openshell-k3s.yaml" ];
-        inputs = k3sInputs;
-      }
-      {
-        name = "k3s-ha";
-        playbooks = [ "ansible/playbooks/openshell-k3s-ha.yaml" ];
-        inputs = k3sInputs // {
-          openshell_postgres_fixture = "../../e2e/kubernetes/postgres-fixture.yaml";
-        };
-      }
-      {
-        name = "none";
-        playbooks = [ ];
-        inputs = { };
-      }
-      {
-        name = "binaries";
-        playbooks = [
-          "ansible/playbooks/openshell.yaml"
-          "ansible/playbooks/gateway.yaml"
-        ];
-        inputs = {
-          openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
-          openshell_gateway_binary = "../../artifacts/binaries/${gnuTarget}/openshell-gateway";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        name = "deb";
-        playbooks = [
-          "ansible/playbooks/openshell-deb.yaml"
-        ];
-        inputs = {
-          openshell_deb = "../../artifacts/packages/openshell.deb";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # The deb installer, with the Docker compute driver run as an external service,
-        # built from the same revision as the gateway.
-        name = "deb-external-docker-driver";
-        playbooks = [
-          "ansible/playbooks/openshell-deb.yaml"
-        ];
-        inputs = {
-          openshell_deb = "../../artifacts/packages/openshell.deb";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_external_driver_binary = "../../artifacts/external-drivers/${gnuTarget}/openshell-driver-docker";
-          openshell_external_driver_name = "external";
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # Installs the latest published release, as the baseline of an upgrade
-        # test, and stages the candidate under /var/lib/openshell-qualification
-        # for the `upgrade` disruption to install.
-        name = "deb-upgrade-source";
-        playbooks = [ "ansible/playbooks/openshell-deb-upgrade-source.yaml" ];
-        inputs = {
-          openshell_deb = "../../artifacts/upgrade/deb/source/openshell.deb";
-          openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_candidate_deb = "../../artifacts/packages/openshell.deb";
-          openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # The deb-upgrade-source installer for the rpm packages.
-        name = "rpm-upgrade-source";
-        playbooks = [ "ansible/playbooks/openshell-rpm-upgrade-source.yaml" ];
-        inputs = {
-          openshell_rpm = "../../artifacts/upgrade/rpm/source/openshell.rpm";
-          openshell_gateway_rpm = "../../artifacts/upgrade/rpm/source/openshell-gateway.rpm";
-          openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_candidate_rpm = "../../artifacts/packages/rpm/openshell.rpm";
-          openshell_candidate_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
-          openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        name = "rpm";
-        playbooks = [ "ansible/playbooks/openshell-rpm.yaml" ];
-        inputs = {
-          openshell_rpm = "../../artifacts/packages/rpm/openshell.rpm";
-          openshell_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-    ];
+    inherit installers;
 
     testsuites = [
       {
@@ -458,11 +468,54 @@ let
       exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
     '';
   };
+  # Pinned guest input attribute names used by an (environment, installer) pair,
+  # so CI can realise and push only the reusable inputs that row needs.
+  rowInputs =
+    envName: installerName:
+    let
+      env = pkgs.lib.findFirst (e: e.name == envName) null environments;
+      inst = pkgs.lib.findFirst (i: i.name == installerName) null installers;
+      nixInputs =
+        (if env != null then (env.install.nix_inputs or { }) else { })
+        // (if inst != null then (inst.nix_inputs or { }) else { });
+    in
+    pkgs.lib.unique (map (input: input.attr) (builtins.attrValues nixInputs));
+
+  # Build a local install layer (feature + installer playbooks) on top of a
+  # setup layer from a JSON spec written by tmachine. Stays in the local Nix
+  # store (never pushed to Cachix); Nix tracks the runtime backing-file
+  # reference from the install disk to its setup layer automatically.
+  mkInstallLayer =
+    specFile:
+    let
+      spec = builtins.fromJSON (builtins.readFile specFile);
+      resolveInput =
+        entry: if entry.kind == "storePath" then builtins.storePath entry.value else entry.value;
+      ansibleSrc = builtins.storePath spec.ansibleSrc;
+      src = pkgs.runCommand "tmachine-install-src" { } ''
+        mkdir "$out"
+        ln -s ${ansibleSrc} "$out/ansible"
+      '';
+    in
+    images.mkLayer {
+      name = "tmachine-install-${spec.environment}-${spec.installer}.qcow2";
+      backing = builtins.storePath spec.backing;
+      specName = "tmachine-install-spec.json";
+      inherit src;
+      playbooks = spec.playbooks ++ [ "ansible/playbooks/trim.yaml" ];
+      inputs = builtins.mapAttrs (_: resolveInput) spec.inputs;
+    };
 in
 {
   package = runner;
   unwrapped = tmachine;
-  inherit config testRunner installInputs;
+  inherit
+    config
+    testRunner
+    installInputs
+    rowInputs
+    mkInstallLayer
+    ;
   # Every environment's setup layer, by environment name, for CI to build
   # and push to the binary cache.
   layers = builtins.listToAttrs (map (env: pkgs.lib.nameValuePair env.name env.layer) environments);
