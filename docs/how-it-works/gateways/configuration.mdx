@@ -1258,8 +1258,10 @@ The `windows` branch implementation temporarily asserts MXC outer-fence guarante
 For the Windows source, build prerequisites, and matching runtime binaries,
 see the [Windows build guide](https://github.com/NVIDIA/OpenShell/blob/windows/WINDOWS.md#build).
 
-Copy `wxc-exec.exe` to a regular directory outside an MSIX or `WindowsApps`
-package directory. Package ACLs can prevent the gateway from starting it.
+Get the signed `wxc-exec.exe` for your host architecture from the
+[MXC 1.2.0 release](https://github.com/microsoft/mxc/releases/tag/v1.2.0). Copy it
+to a regular directory outside an MSIX or `WindowsApps` package directory.
+Package ACLs can prevent the gateway from starting it.
 If creation fails with `wxc-exec spawn failed: Access is denied. (os error 5)`,
 check that `wxc_exec_path` points to the standalone copy.
 
@@ -1269,12 +1271,9 @@ Run the capability probe before creating a sandbox:
 & "C:\mxc\wxc-exec.exe" --probe
 ```
 
-The runtime pair requires native ProcessContainer host-loopback support.
+MXC 1.2.0 requires native ProcessContainer (PSEC) support.
 The probe must report `probes.baseContainerSupportsIngressHostLoopbackAllow`
-as `true`. A Windows build number alone does not establish support. If the
-capability is unavailable, use an MXC runtime and host that provide it;
-`prepare-system-drive` does not add it. The AppContainer + DACL fallback
-cannot supply this runtime pair's required ProcessContainer network boundary.
+as `true`. If the capability is unavailable, select a supported host.
 
 #### Configure MXC
 
@@ -1318,7 +1317,11 @@ its driver table. Host filesystem grants rely on sandbox policy and a trusted
 gateway operator. Caller-supplied commands and directories still require
 `allow_driver_config = true`.
 
-The MXC driver requires MXC 1.0.0 and emits its stable directional network schema. Remove the retired `default_configuration_id` setting before upgrading; the gateway rejects it. The `isolation_session` backend remains unsupported.
+The MXC driver uses the stable 1.0.0 wire schema with MXC 1.2.0. Remove any
+retired `default_configuration_id` setting before upgrading. Use fully qualified
+Windows paths for `filesystem_policy.read_only`, `filesystem_policy.read_write`,
+and `driver_config.mxc.denied_paths`. Resolve relative paths in your harness
+before submitting the policy.
 
 Supply the workload command and absolute working directory through
 `sandbox create --driver-config-json`. Both are required. From PowerShell,

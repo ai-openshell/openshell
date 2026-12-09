@@ -131,12 +131,14 @@ The host supervisor writes its proxy CA certificate and trust bundle to
 `proxy-tls\` in the sandbox's host state directory,
 `<state_dir>\<sandbox-id>\<generation>`, and deleting the sandbox removes them.
 
-MXC 1.0.0 is required. Pre-1.0 executors and the retired
-`default_configuration_id` setting are not supported; remove that setting
-before upgrading. Both live launches and standalone mapper output use the
-stable directional `network.egress` / `network.ingress` schema. The standalone
-mapper emits numeric CIDRs and TCP ports, and reports DNS and L7 semantics as
-mapping losses; the host supervisor continues to enforce the full network policy.
+Use the signed [MXC 1.2.0 executor](https://github.com/microsoft/mxc/releases/tag/v1.2.0)
+and a host with native ProcessContainer support. Remove any retired
+`default_configuration_id` setting before upgrading. MXC 1.2.0 requires fully
+qualified Windows filesystem policy paths. The driver and standalone mapper
+use the stable 1.0.0 directional `network.egress` and `network.ingress` schema.
+The standalone mapper emits numeric CIDRs and TCP ports and reports DNS and L7
+semantics as mapping losses. The host supervisor enforces the full network
+policy.
 
 Supply the workload command and working directory per sandbox:
 

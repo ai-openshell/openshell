@@ -364,15 +364,16 @@ in the gateway build graph, but their Unix-socket standalone binaries do not.
 
 ## Unsupported Driver Contract
 
-MXC requests and mapper artifacts use the stable 1.0.0 schema. Upgrade the
-native host executor to the signed MXC 1.0.0 release before running E2E; preserve
-the old executable for rollback and verify the release checksum, architecture,
-signature, and `--probe` output. Remove `default_configuration_id` from gateway
-configurations: it is retired and rejected. Do not restore alpha-version or
-wildcard compatibility knobs. Standalone network mapping emits numeric CIDRs
-and TCP ports and reports unrepresentable DNS/L7 semantics as losses; full
-network governance remains in the host supervisor. IsolationSession remains
-unsupported by this runtime pair, and its filesystem grants are not enforceable.
+Use the signed MXC 1.2.0 executor for native ProcessContainer E2E. Preserve the
+old executable for rollback and verify the release checksum, architecture,
+signature, and `--probe` output. MXC 1.2.0 requires native ProcessContainer
+support and fully qualified Windows filesystem policy paths. Requests and
+mapper artifacts use the stable 1.0.0 schema. Remove the retired
+`default_configuration_id` setting before upgrading. Do not restore alpha-version
+or wildcard compatibility knobs. Standalone network mapping emits numeric CIDRs
+and TCP ports and reports unrepresentable DNS/L7 semantics as losses. The host
+supervisor owns full network governance. IsolationSession remains unsupported
+by this runtime pair, and its filesystem grants are not enforceable.
 
 MXC does not support external-resource label admission. Its factory explicitly
 acknowledges admission as disabled; do not add `resource_admission` to MXC TOML

@@ -165,6 +165,56 @@ fn dryrun_accepts_minimal_processcontainer_config() {
     );
 }
 
+/// MXC 1.2.0 requires fully qualified paths even in the stable wire schema.
+#[test]
+#[ignore = "requires real wxc-exec 1.2.0 or later"]
+fn dryrun_processcontainer_rejects_relative_filesystem_paths() {
+    let Some(wxc) = wxc_path() else {
+        eprintln!("SKIP: wxc-exec not found");
+        return;
+    };
+    let Some((major, minor, patch, version)) = wxc_version(&wxc) else {
+        eprintln!("SKIP: could not read the wxc-exec product version");
+        return;
+    };
+    if (major, minor, patch) < (1, 2, 0) {
+        eprintln!("SKIP: MXC {version} predates fully qualified path validation");
+        return;
+    }
+
+    let (_tempdir, temp_path) = temp_fixture();
+    let mut config = serde_json::json!({
+        "version": "1.0.0",
+        "containerId": "test-filesystem-paths",
+        "containment": "processcontainer",
+        "process": {
+            "commandLine": "cmd /c exit 0",
+            "cwd": temp_path,
+            "timeout": 0,
+        },
+        "filesystem": { "readwritePaths": [temp_path] },
+    });
+    let (code, stdout, stderr) = dry_run(&wxc, &config);
+    assert_eq!(
+        code, 0,
+        "fully qualified path rejected by MXC {version}\nstdout={stdout}\nstderr={stderr}"
+    );
+
+    for field in ["readwritePaths", "readonlyPaths", "deniedPaths"] {
+        for path in [r".\work", r"C:work", r"\work"] {
+            config["filesystem"] = serde_json::json!({ (field): [path] });
+            let (code, stdout, stderr) = dry_run(&wxc, &config);
+            assert!(
+                code != 0
+                    && stderr.contains("policy_validation")
+                    && stderr.contains(&format!("filesystem.{field}"))
+                    && stderr.contains("fully qualified Windows filesystem path"),
+                "expected MXC {version} to reject {field}={path:?} during path validation\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+    }
+}
+
 /// Every `OpenShell` clipboard direction maps to MXC's shared top-level UI
 /// contract, with graphical UI and injection carried as independent booleans.
 #[test]
