@@ -74,7 +74,7 @@ Records never include credentials, tokens, environment variables, or standard in
 
 With [child sandboxes](/how-it-works/sandboxes/child-sandboxes) enabled, the gateway emits one API Activity event for each [MCP tool](/how-it-works/sandboxes/mcp-tools) call it runs at `/mcp`. This is in addition to any record of the RPC the tool invokes, such as a mutation record for a user's call. `api.service.name` is `mcp`, `api.operation` is the tool name, and `actor.user` and `src_endpoint` name the caller.
 
-`unmapped` holds the call's main fields. `target` is the sandbox the tool acts on, and `acting_for` is the user a calling sandbox was created on behalf of. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed with an internal error, or because the gateway was unavailable, holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
+`unmapped` holds the call's main fields. `target` is the sandbox the tool acts on. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed with an internal error, or because the gateway was unavailable, holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
 
 An allowed call is Informational. A refused or failed call is Low, with the tool's error code in `status_detail`.
 

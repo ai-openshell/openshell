@@ -407,7 +407,6 @@ impl MultiplexService {
                         Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
                     }),
             )
-            .with_store(self.state.store.clone())
             .with_exec_command_capture(self.state.config.audit.capture_exec_command)
             .with_rate_limiter(self.state.grpc_rate_limiter.clone());
             http_service = http_service.layer(axum::Extension(mcp_connection));
@@ -923,7 +922,7 @@ fn unknown_gateway_principal() -> BTreeMap<String, String> {
     BTreeMap::from([("kind".to_string(), "unknown".to_string())])
 }
 
-pub fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> &'static str {
+fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> &'static str {
     match provider {
         crate::auth::identity::IdentityProvider::Oidc => "oidc",
         crate::auth::identity::IdentityProvider::Mtls => "mtls",
@@ -1506,13 +1505,10 @@ impl CallerAuthenticator {
     }
 }
 
-/// Subject of the built-in user on gateways that allow unauthenticated users.
-pub const UNAUTHENTICATED_DEV_SUBJECT: &str = "unauthenticated-local-dev";
-
 pub fn unauthenticated_dev_user_principal() -> Principal {
     Principal::User(UserPrincipal {
         identity: Identity {
-            subject: UNAUTHENTICATED_DEV_SUBJECT.to_string(),
+            subject: "unauthenticated-local-dev".to_string(),
             display_name: Some("Unauthenticated Local Dev".to_string()),
             roles: vec!["openshell-user".to_string(), "openshell-admin".to_string()],
             scopes: vec!["openshell:all".to_string()],

@@ -256,13 +256,13 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "6889571bf8b8301543d1cfcd67c070e98bbcfab0410f91647ad13323a324e762";
+        "7f6048177d8274e92aa31db488200ec4ce9899fa8575130dab7310b9ab0f8cd4";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "447e39c8066d982abb276f6cf1e4eb619940f5af8dda4329eb1713cd55526672";
+        "a67d9cd46df5f8a1ec1c08183d7e0ca37c5840839587c9af7c5b4e38c55b10e3";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "6452a7aa7fe216fb51fef796a63ce4c0dab60ff065ae178ace9cdabff6e65c42";
+        "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -824,9 +824,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (373, 32),
-                (106, 23),
-                (90, 23),
+                (372, 32),
+                (105, 23),
+                (89, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
@@ -924,7 +924,6 @@ mod tests {
         let sandbox = Sandbox::decode(legacy_bytes(SANDBOX_WITHOUT_ENDPOINT_STATUS).as_slice())
             .expect("stored sandbox without a parent must decode");
         assert!(sandbox.parent.is_none());
-        assert!(sandbox.created_on_behalf_of.is_none());
     }
 
     #[test]

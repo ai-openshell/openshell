@@ -541,22 +541,6 @@ fn principal_subject(principal: &crate::auth::principal::Principal) -> Result<St
     }
 }
 
-/// The user a new sandbox is created on behalf of when a user creates it.
-/// Only users are recorded; operators are not workspace members, so they
-/// leave the field unset.
-fn user_ref(
-    principal: &crate::auth::principal::Principal,
-) -> Option<openshell_core::proto::UserRef> {
-    match principal {
-        crate::auth::principal::Principal::User(user) => Some(openshell_core::proto::UserRef {
-            subject: user.identity.subject.clone(),
-            identity_provider: crate::multiplex::identity_provider_name(user.identity.provider)
-                .to_string(),
-        }),
-        _ => None,
-    }
-}
-
 /// Read the staging token a caller named for the active driver, without
 /// removing it. The gateway consumes it later, inside `create_sandbox`.
 fn staging_token_in_spec(spec: &SandboxSpec, driver_name: &str) -> Option<String> {
@@ -729,7 +713,7 @@ fn check_create_parent(
 }
 
 /// A sandbox caller (only through `/mcp`) creating a child of itself: read its
-/// own record and check the request and its creator. The child always goes in
+/// own record and check the request. The child always goes in
 /// the caller's workspace with the caller as its parent.
 async fn sandbox_caller_create(
     state: &ServerState,
@@ -750,7 +734,6 @@ async fn sandbox_caller_create(
         ));
     }
     refuse_caller_with_driver_config(&caller)?;
-    check_creator_has_access(state, &caller).await?;
     Ok(caller)
 }
 
@@ -812,53 +795,6 @@ fn refuse_unlisted_fields_for_sandbox_caller(request: &CreateSandboxRequest) -> 
             "the request sets fields that are not allowed for sandbox callers",
         ))
     }
-}
-
-/// The user who created a root must still be a workspace member with at least
-/// the user role for the root to create children. A root with no recorded
-/// creator fails closed. Checked on every create.
-async fn check_creator_has_access(state: &ServerState, caller: &Sandbox) -> Result<(), Status> {
-    let Some(creator) = caller
-        .created_on_behalf_of
-        .as_ref()
-        .filter(|creator| !creator.subject.is_empty())
-    else {
-        return Err(Status::failed_precondition(
-            "this sandbox has no record of the user it was created for, so it cannot create children; a sandbox created before child sandboxes were available has none, so create a new one",
-        ));
-    };
-    // With no admin role configured every authenticated user is a platform
-    // admin and needs no membership, as in `authorize_workspace`. Only the
-    // creator's subject is recorded, so an admin by role is not recognized
-    // once an admin role is configured.
-    if state.admin_role.is_empty() {
-        return Ok(());
-    }
-    // Development gateways create roots as the built-in local user, which has
-    // no membership; it counts only while such users are still allowed.
-    if state.config.auth.allow_unauthenticated_users
-        && creator.identity_provider
-            == crate::multiplex::identity_provider_name(IdentityProvider::LocalDev)
-    {
-        return Ok(());
-    }
-    if !crate::auth::workspace_authz::subject_has_workspace_role(
-        &state.store,
-        caller.object_workspace(),
-        &creator.subject,
-        MinWorkspaceRole::User,
-    )
-    .await?
-    {
-        // The agent is not told who the creator is; the audit event records it.
-        let workspace = caller.object_workspace();
-        return Err(Status::permission_denied(format!(
-            "the user who started this sandbox is not a member of workspace '{workspace}' \
-             with the user role; a platform admin can add them with: openshell workspace \
-             member add --workspace {workspace} --subject <user> --role user"
-        )));
-    }
-    Ok(())
 }
 
 /// The spec a sandbox caller's child gets without a template: the caller's
@@ -1817,12 +1753,6 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
         parent,
-        // Always the user: the one who made the request, or for a child
-        // created over MCP, the user its root was created on behalf of.
-        created_on_behalf_of: caller.as_ref().map_or_else(
-            || user_ref(&principal),
-            |root| root.created_on_behalf_of.clone(),
-        ),
     };
     super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     if let Some(template_id) = workload_template_id {
@@ -9294,41 +9224,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_sandbox_records_its_creator() {
-        let state = child_sandboxes_state().await;
-        let root = handle_create_sandbox(
-            &state,
-            authed_request(child_request("lead", "", SandboxSpec::default())),
-        )
-        .await
-        .expect("root sandbox is created")
-        .into_inner()
-        .sandbox
-        .expect("created sandbox");
-        put_policy_revision_with_status(
-            &state,
-            root.object_id(),
-            1,
-            &openshell_policy::restrictive_default_policy(),
-            "loaded",
-        )
-        .await;
-        let child = handle_create_sandbox(
-            &state,
-            authed_request(child_request("worker1", "lead", SandboxSpec::default())),
-        )
-        .await
-        .expect("child sandbox is created")
-        .into_inner()
-        .sandbox
-        .expect("created sandbox");
-
-        let user = |sandbox: &Sandbox| sandbox.created_on_behalf_of.clone().unwrap().subject;
-        assert_eq!(user(&root), "dev-user");
-        assert_eq!(user(&child), "dev-user");
-    }
-
-    #[tokio::test]
     async fn child_without_providers_copies_the_parent_providers() {
         let state = child_sandboxes_state().await;
         put_parent_record(&state, "lead", &["a", "b"], None, false).await;
@@ -9973,8 +9868,7 @@ mod tests {
             authz_policy,
         );
         let connection = crate::mcp::McpConnection::new(stack.caller_authenticator(), stack)
-            .with_short_create_wait()
-            .with_store(state.store.clone());
+            .with_short_create_wait();
         let mut request = http::Request::post("/mcp")
             .header("content-type", "application/json")
             .header("authorization", "Bearer caller-token");
@@ -10020,25 +9914,6 @@ mod tests {
         assert_eq!(names, ["w1"]);
     }
 
-    /// Record the OIDC user `subject` as the creator of sandbox `id`.
-    async fn set_creator(state: &ServerState, id: &str, subject: &str) {
-        set_creator_from(state, id, subject, "oidc").await;
-    }
-
-    async fn set_creator_from(state: &ServerState, id: &str, subject: &str, provider: &str) {
-        let mut sandbox = state
-            .store
-            .get_message::<Sandbox>(id)
-            .await
-            .unwrap()
-            .unwrap();
-        sandbox.created_on_behalf_of = Some(openshell_core::proto::UserRef {
-            subject: subject.to_string(),
-            identity_provider: provider.to_string(),
-        });
-        state.store.put_message(&sandbox).await.unwrap();
-    }
-
     async fn put_member(state: &ServerState, subject: &str) {
         state
             .store
@@ -10054,14 +9929,6 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    /// A root created by a workspace member, ready to create children.
-    async fn member_root(state: &Arc<ServerState>, name: &str, providers: &[&str]) -> String {
-        let id = put_parent_record(state, name, providers, None, false).await;
-        put_member(state, "alice").await;
-        set_creator(state, &id, "alice").await;
-        id
     }
 
     fn sandbox_child_request(name: &str) -> CreateSandboxRequest {
@@ -10120,7 +9987,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_child_copies_image_cpu_memory_and_isolation_only() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let mut lead = state
             .store
             .get_message::<Sandbox>(&lead_id)
@@ -10188,7 +10055,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_may_set_only_name_template_and_providers() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let with_spec = |spec: SandboxSpec| CreateSandboxRequest {
             spec: Some(spec),
             ..sandbox_child_request("worker")
@@ -10299,7 +10166,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_uses_only_templates_made_available_to_agents() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let put_template = |name: &str, labelled: bool, driver_config: bool| {
             let mut template = test_workload_template(name);
             let metadata = template.metadata.as_mut().unwrap();
@@ -10392,7 +10259,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_lists_only_templates_made_available_to_agents() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         put_agent_template(&state, "default", "agents", true, false).await;
         put_agent_template(&state, "default", "unlabelled", false, false).await;
         put_agent_template(&state, "default", "driver", true, true).await;
@@ -10428,7 +10295,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_lists_at_most_fifty_agent_templates() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         for index in 0..=MAX_AGENT_TEMPLATES {
             put_agent_template(
                 &state,
@@ -10455,7 +10322,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_tools_list_offers_a_sandbox_its_agent_templates() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         put_agent_template(&state, "default", "agents", true, false).await;
         put_agent_template(&state, "default", "unlabelled", false, false).await;
 
@@ -10517,7 +10384,7 @@ mod tests {
     #[tokio::test]
     async fn a_root_with_driver_config_cannot_create_children_over_mcp() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         set_root_template(
             &state,
             &lead_id,
@@ -10544,7 +10411,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_child_may_not_take_a_provider_its_parent_lacks() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &["github"]).await;
+        let lead_id = put_parent_record(&state, "lead", &["github"], None, false).await;
         let request = CreateSandboxRequest {
             spec: Some(SandboxSpec {
                 providers: vec!["gitlab".to_string()],
@@ -10563,148 +10430,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sandbox_caller_needs_a_creator_who_still_has_access() {
-        let mut state = member_checked_state().await;
-        let create = |state: Arc<ServerState>, id: String, name: &'static str| async move {
-            handle_create_sandbox(&state, sandbox_request(&id, sandbox_child_request(name))).await
-        };
-
-        let no_creator = put_parent_record(&state, "no-creator", &[], None, false).await;
-        let err = create(state.clone(), no_creator, "w1").await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(
-            err.message(),
-            "this sandbox has no record of the user it was created for, so it cannot create children; a sandbox created before child sandboxes were available has none, so create a new one"
-        );
-
-        let lost = put_parent_record(&state, "lost", &[], None, false).await;
-        set_creator(&state, &lost, "bob").await;
-        let err = create(state.clone(), lost, "w2").await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-        assert_eq!(
-            err.message(),
-            "the user who started this sandbox is not a member of workspace 'default' with \
-             the user role; a platform admin can add them with: openshell workspace member \
-             add --workspace default --subject <user> --role user"
-        );
-
-        let member = member_root(&state, "member", &[]).await;
-        create(state.clone(), member, "w3").await.unwrap();
-
-        // The built-in development user counts only while such users are
-        // allowed, checked at each create.
-        let dev_subject = crate::multiplex::UNAUTHENTICATED_DEV_SUBJECT;
-        let dev = put_parent_record(&state, "dev", &[], None, false).await;
-        set_creator_from(&state, &dev, dev_subject, "local_dev").await;
-        let err = create(state.clone(), dev.clone(), "w4").await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-        // An OIDC user who carries the development user's subject is not it.
-        let lookalike = put_parent_record(&state, "lookalike", &[], None, false).await;
-        set_creator(&state, &lookalike, dev_subject).await;
-        Arc::get_mut(&mut state)
-            .unwrap()
-            .config
-            .auth
-            .allow_unauthenticated_users = true;
-        create(state.clone(), dev, "w5").await.unwrap();
-        let err = create(state.clone(), lookalike, "w6").await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-    }
-
-    /// With no admin role configured every authenticated user is a platform
-    /// admin, so a creator needs no membership; a root with no recorded
-    /// creator is still refused.
-    #[tokio::test]
-    async fn a_creator_needs_no_membership_when_no_admin_role_is_configured() {
-        let state = child_sandboxes_state().await;
-        assert!(state.admin_role.is_empty());
-
-        let lead = put_parent_record(&state, "lead", &[], None, false).await;
-        set_creator(&state, &lead, "bob").await;
-        handle_create_sandbox(&state, sandbox_request(&lead, sandbox_child_request("w1")))
-            .await
-            .unwrap();
-
-        let no_creator = put_parent_record(&state, "no-creator", &[], None, false).await;
-        let err = handle_create_sandbox(
-            &state,
-            sandbox_request(&no_creator, sandbox_child_request("w2")),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-    }
-
-    #[tokio::test]
-    async fn an_mcp_child_records_the_user_its_root_was_created_for() {
-        let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
-
-        let child = handle_create_sandbox(
-            &state,
-            sandbox_request(&lead_id, sandbox_child_request("worker")),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .sandbox
-        .unwrap();
-
-        let alice = Some(openshell_core::proto::UserRef {
-            subject: "alice".to_string(),
-            identity_provider: "oidc".to_string(),
-        });
-        assert_eq!(child.created_on_behalf_of, alice);
-        assert_eq!(
-            sandbox_record(&state, child.object_id())
-                .await
-                .created_on_behalf_of,
-            alice,
-            "stored, not only returned"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_audit_event_records_the_user_a_sandbox_acts_for() {
-        let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
-        let unknown_root = put_parent_record(&state, "old-root", &[], None, false).await;
-        let stack = crate::multiplex::AuthGrpcRouter::new(
-            openshell_core::proto::open_shell_server::OpenShellServer::new(
-                crate::OpenShellService::new(state.clone()),
-            ),
-            None,
-            None,
-        );
-        let connection = crate::mcp::McpConnection::new(stack.caller_authenticator(), stack);
-
-        // Without a store, and for a root without a creator, it is unknown.
-        assert_eq!(
-            crate::mcp::acting_for(&connection, &lead_id).await,
-            "unknown"
-        );
-        let connection = connection.with_store(state.store.clone());
-        assert_eq!(crate::mcp::acting_for(&connection, &lead_id).await, "alice");
-        assert_eq!(
-            crate::mcp::acting_for(&connection, &unknown_root).await,
-            "unknown"
-        );
-        assert_eq!(
-            crate::mcp::acting_for(&connection, "missing").await,
-            "unknown"
-        );
-    }
-
-    #[tokio::test]
     async fn a_child_sandbox_cannot_create_children() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id,
         };
         let child_id = put_parent_record(&state, "child", &[], Some(link), false).await;
-        set_creator(&state, &child_id, "alice").await;
         let err = handle_create_sandbox(
             &state,
             sandbox_request(&child_id, sandbox_child_request("grandchild")),
@@ -10721,7 +10454,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_execs_only_in_its_own_children() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let other_id = put_parent_record(&state, "other", &[], None, false).await;
         for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
             let link = openshell_core::proto::SandboxParent {
@@ -10806,7 +10539,7 @@ mod tests {
     #[tokio::test]
     async fn a_sandbox_caller_deletes_only_its_own_children() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let other_id = put_parent_record(&state, "other", &[], None, false).await;
         for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
             let link = openshell_core::proto::SandboxParent {
@@ -10873,7 +10606,7 @@ mod tests {
     #[tokio::test]
     async fn a_reused_name_is_not_deleted_in_place_of_the_checked_child() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id.clone(),
@@ -10929,7 +10662,7 @@ mod tests {
     async fn a_sandbox_caller_reads_only_its_own_childs_own_lines() {
         use openshell_core::proto::{GetSandboxLogsRequest, SandboxLogLine};
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let other_id = put_parent_record(&state, "other", &[], None, false).await;
         let mut child_id = String::new();
         for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
@@ -11016,7 +10749,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_retry_returns_the_child_even_at_the_limit() {
         let state = child_sandboxes_state_with_limit(1).await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
 
         // The child never becomes ready here, so the short wait times out,
         // and that is not an error.
@@ -11047,7 +10780,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_refuses_a_name_that_is_not_the_callers_child() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         put_parent_record(&state, "other-root", &[], None, false).await;
 
         let result = call_mcp_tool(
@@ -11148,7 +10881,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_waits_for_the_sandbox_it_accepted_not_for_its_name() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id.clone(),
@@ -11187,7 +10920,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_says_when_the_name_is_still_being_deleted() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id.clone(),
@@ -11220,7 +10953,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_does_not_wait_for_a_stopped_child() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id.clone(),
@@ -11255,7 +10988,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_refuses_an_empty_providers_list_for_a_child() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &["github"]).await;
+        let lead_id = put_parent_record(&state, "lead", &["github"], None, false).await;
 
         let result = call_mcp_tool(
             &state,
@@ -11332,7 +11065,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_create_reports_a_failed_child() {
         let state = child_sandboxes_state().await;
-        let lead_id = member_root(&state, "lead", &[]).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
         let link = openshell_core::proto::SandboxParent {
             name: "lead".to_string(),
             id: lead_id.clone(),
@@ -11524,7 +11257,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(r1.parent.is_none());
-        assert_eq!(r1.created_on_behalf_of.unwrap().subject, "alice");
         assert_eq!(
             r1.spec.as_ref().unwrap().template.as_ref().unwrap().image,
             "alpine:3"

@@ -601,10 +601,7 @@ request and sent through the connection's own gRPC stack, so authentication,
 authorization, rate limits and interceptors apply as for any caller. A sandbox
 caller reaches six methods (create, list, list templates, exec, delete, logs),
 only on requests that carry the in-process `McpOrigin` marker, and only for its
-own children. A sandbox may create children only while the user it was created
-on behalf of (`Sandbox.created_on_behalf_of`) is a workspace member with at
-least the user role; a gateway with no admin role configured skips the check.
-A user's request names its workspace in the `x-openshell-workspace` header,
+own children. A user's request names its workspace in the `x-openshell-workspace` header,
 which `openshell mcp serve` sends. Every `/mcp` request takes one unit of the
 gRPC rate limit before it is authenticated and answers 429 when the limit is
 used up; each RPC a tool call makes takes one more. A request body must arrive

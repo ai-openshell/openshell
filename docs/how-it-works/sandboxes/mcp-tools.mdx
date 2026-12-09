@@ -39,8 +39,6 @@ An agent in a sandbox calls `http://openshell.local/mcp`. The sandbox's supervis
 - `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found. `logs` returns the child's own output and policy denials, not the gateway's log lines about it.
 - A sandbox can have 8 requests to `openshell.local/mcp` open at once. The supervisor refuses a ninth with `503`. Try again.
 - Send requests as JSON with a `Content-Length`. The supervisor refuses chunked request bodies.
-- The sandbox can create children only while the user it was created for is a member of the workspace with at least the user role. Add a platform admin who is not a member with `openshell workspace member add`. A gateway with no admin role configured treats every authenticated user as an admin and skips this check.
-- Every sandbox records the user it was created on behalf of. A child an agent creates records its parent's user, and a child you create with `--parent` records you. A sandbox with no such record cannot create children. This applies to a sandbox created before child sandboxes were available and to one an operator created without a user login. Create a new one.
 
 The supervisor serves `openshell.local/mcp` only while the gateway has child sandboxes on, and never inside a child, which cannot have children. Where the supervisor does not serve it, `openshell.local` is a host like any other and network policy applies to it. When the gateway's setting changes, a running sandbox follows it with its next configuration update, and a process that already looked the name up can keep the old answer for up to 30 seconds.
 

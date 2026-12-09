@@ -26,7 +26,6 @@ use openshell_core::proto::{
 use openshell_core::{ObjectId, ObjectName};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
-use std::sync::Arc;
 use tower::util::BoxCloneSyncService;
 use tracing::warn;
 
@@ -70,8 +69,6 @@ pub struct McpConnection {
     auth: CallerAuthenticator,
     grpc: GrpcStack,
     create_wait: CreateWait,
-    /// Read only to record, in audit events, the user a sandbox caller acts for.
-    store: Option<Arc<crate::persistence::Store>>,
     /// Whether audit events record an exec's command arguments: the gateway's
     /// `capture_exec_command` setting, as for a gRPC exec.
     capture_exec_command: bool,
@@ -118,7 +115,6 @@ impl McpConnection {
             auth,
             grpc: BoxCloneSyncService::new(grpc.map_err(Into::into)),
             create_wait: CreateWait::default(),
-            store: None,
             capture_exec_command: false,
             rate_limiter: None,
         }
@@ -139,13 +135,6 @@ impl McpConnection {
     #[must_use]
     pub const fn with_exec_command_capture(mut self, capture: bool) -> Self {
         self.capture_exec_command = capture;
-        self
-    }
-
-    /// Let audit events record the user each sandbox caller acts for.
-    #[must_use]
-    pub fn with_store(mut self, store: Arc<crate::persistence::Store>) -> Self {
-        self.store = Some(store);
         self
     }
 
@@ -337,15 +326,12 @@ async fn handle(
                 _ => unreachable!("tool names are checked against TOOLS above"),
             };
             let origin = RequestOrigin::new(connection.auth.connection_source(), &headers);
-            let mut details =
-                audited_details(name, &arguments, &result, connection.capture_exec_command);
-            if let Principal::Sandbox(sandbox) = &principal {
-                details.push((
-                    "acting_for",
-                    acting_for(&connection, &sandbox.sandbox_id).await,
-                ));
-            }
-            let details = capped_audit_details(details);
+            let details = capped_audit_details(audited_details(
+                name,
+                &arguments,
+                &result,
+                connection.capture_exec_command,
+            ));
             match result {
                 Ok(content) => {
                     audit::emit_mcp_tool_call(
@@ -917,21 +903,6 @@ fn audit_outcome(code: &str) -> audit::McpOutcome<'_> {
         "internal" | "unavailable" | "timed_out" => audit::McpOutcome::Failed(code),
         _ => audit::McpOutcome::Refused(code),
     }
-}
-
-/// The user a sandbox caller acts for: the user its record was created on
-/// behalf of. A failed read is recorded as `unknown` and never fails the call.
-pub async fn acting_for(connection: &McpConnection, sandbox_id: &str) -> String {
-    let Some(store) = connection.store.as_ref() else {
-        return "unknown".to_string();
-    };
-    let user = match store.get_message::<Sandbox>(sandbox_id).await {
-        Ok(Some(sandbox)) => sandbox.created_on_behalf_of,
-        _ => None,
-    };
-    user.map(|user| user.subject)
-        .filter(|subject| !subject.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// What the audit event records about a tool call. An exec's command
@@ -2216,13 +2187,11 @@ mod tests {
         }
 
         // The largest event any tool can produce stays under 4 KiB.
-        let mut worst = capped_audit_details(tool_call_details(
+        let worst = capped_audit_details(tool_call_details(
             "exec",
             &json!({"name": long, "command": [long], "workdir": long, "timeout_s": long}),
             &Ok(json!({"exit_code": long, "timed_out": false})),
         ));
-        worst.push(("acting_for", long.clone()));
-        let worst = capped_audit_details(worst);
         let total: usize = worst
             .iter()
             .map(|(key, value)| key.len() + value.len())
@@ -2230,15 +2199,11 @@ mod tests {
         assert!(total <= 4096, "{total}");
 
         // So does a failed call, which records the withheld error instead.
-        let mut worst = capped_audit_details(tool_call_details(
+        let worst = capped_audit_details(tool_call_details(
             "exec",
             &json!({"name": long, "command": [long], "workdir": long, "timeout_s": long}),
-            &Err(ToolError::from_status(tonic::Status::internal(
-                long.clone(),
-            ))),
+            &Err(ToolError::from_status(tonic::Status::internal(long))),
         ));
-        worst.push(("acting_for", long));
-        let worst = capped_audit_details(worst);
         let total: usize = worst
             .iter()
             .map(|(key, value)| key.len() + value.len())

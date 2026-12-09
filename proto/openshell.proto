@@ -1224,12 +1224,6 @@ message Sandbox {
   // creation. Absent on a sandbox with no parent. Never changes. This API and its
   // behavior may change or be removed.
   SandboxParent parent = 21;
-  // EXPERIMENTAL: Read-only user this sandbox was created on behalf of,
-  // directly or through a sandbox acting for them. Set once by the gateway at
-  // creation; a child created over MCP copies its parent's value. Absent on
-  // sandboxes created before this field existed and on sandboxes no user
-  // created. This API and its behavior may change or be removed.
-  UserRef created_on_behalf_of = 22;
 
   reserved 4, 5;
   reserved "phase", "current_policy_version";
@@ -1383,17 +1377,6 @@ message SandboxParent {
   string name = 1;
   // The parent's immutable id; names can be reused after a delete.
   string id = 2;
-}
-
-// EXPERIMENTAL: A user, as the gateway authenticated them. This API and its
-// behavior may change or be removed.
-message UserRef {
-  // Stable identity subject, as in `WorkspaceMember.principal_subject`.
-  string subject = 1;
-  // How the user authenticated, as in
-  // `GetCurrentUserResponse.identity_provider`. It names the login method, not
-  // the issuer, so it does not tell apart two users with the same subject.
-  string identity_provider = 2;
 }
 
 // User-facing sandbox status derived by the gateway from compute-driver observations.
