@@ -285,19 +285,14 @@ async fn gateway_events_merge_with_capture_and_follow_cancels() {
     let runtime = sink.runtime.clone().unwrap();
     let worker = tokio::spawn(worker.run());
     sink.capture(line("before event"));
-    let (mut append, task) = serve(
-        &runtime,
-        Operation::Append(SandboxStreamEvent {
-            payload: Some(Payload::Event(PlatformEvent {
-                source: "docker".into(),
-                reason: "Started".into(),
-                ..Default::default()
-            })),
-            cursor: String::new(),
-        }),
-    );
-    assert!(read_reply(&mut append).await.unwrap().end);
-    task.await.unwrap();
+    assert!(runtime.forward_record(SandboxStreamEvent {
+        payload: Some(Payload::Event(PlatformEvent {
+            source: "docker".into(),
+            reason: "Started".into(),
+            ..Default::default()
+        })),
+        cursor: String::new(),
+    }));
     let (mut watch, task) = serve(
         &runtime,
         Operation::Watch(WatchSandboxRequest {
@@ -440,25 +435,17 @@ async fn queue_loss_is_bounded_and_visible_without_blocking_producers() {
 }
 
 #[tokio::test]
-async fn foreign_append_and_bad_resume_fail_without_changing_history() {
+async fn foreign_forward_and_bad_resume_fail_without_changing_history() {
     let root = tempfile::tempdir().unwrap();
     let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
     let runtime = sink.runtime.clone().unwrap();
     let worker = tokio::spawn(worker.run());
     let mut foreign = line("forged");
     foreign.sandbox_id = "sb-b".into();
-    let (mut stream, task) = serve(
-        &runtime,
-        Operation::Append(SandboxStreamEvent {
-            payload: Some(Payload::Log(foreign)),
-            cursor: String::new(),
-        }),
-    );
-    assert_eq!(
-        read_reply(&mut stream).await.unwrap_err().code(),
-        tonic::Code::InvalidArgument
-    );
-    task.await.unwrap();
+    assert!(!runtime.forward_record(SandboxStreamEvent {
+        payload: Some(Payload::Log(foreign)),
+        cursor: String::new(),
+    }));
     assert!(
         history(&runtime, GetSandboxLogsRequest::default())
             .await
@@ -479,4 +466,36 @@ async fn foreign_append_and_bad_resume_fail_without_changing_history() {
     task.await.unwrap();
     drop(sink);
     worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn forwarded_records_share_bounded_capture_queue_and_close_with_the_sink() {
+    let root = tempfile::tempdir().unwrap();
+    let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    let event = || SandboxStreamEvent {
+        payload: Some(Payload::Log(line("gateway record"))),
+        cursor: "foreign-cursor".into(),
+    };
+    // No worker is running, so accepted records cannot already have been stored.
+    for _ in 0..crate::log_capture::LOG_QUEUE_LINES {
+        assert!(runtime.forward_record(event()));
+    }
+    assert!(!runtime.forward_record(event()));
+    assert_eq!(runtime.dropped.load(Ordering::Relaxed), 1);
+    let worker = tokio::spawn(worker.run());
+    runtime.checkpoint().await.unwrap();
+    let records = history(&runtime, GetSandboxLogsRequest::default()).await;
+    assert!(!records.is_empty());
+    assert!(
+        runtime.store.lock().unwrap().tail(1)[0]
+            .cursor()
+            .starts_with("sl1:")
+    );
+    drop(sink);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!runtime.forward_record(event()));
 }

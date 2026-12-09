@@ -68,6 +68,11 @@ fn owner(state: &Arc<ServerState>, root: &std::path::Path) -> Owner {
     let relay = tokio::spawn(async move {
         let mut readers = tokio::task::JoinSet::new();
         while let Some(message) = rx.recv().await {
+            if let Some(gateway_message::Payload::ForwardedRecord(event)) = message.payload.as_ref()
+            {
+                assert!(runtime.forward_record(event.clone()));
+                continue;
+            }
             if let Some(gateway_message::Payload::RelayOpen(open)) = message.payload {
                 let Some(relay_open::Target::Logs(request)) = open.target else {
                     panic!("expected log relay")
@@ -230,7 +235,7 @@ async fn history_follow_and_append_cross_a_real_gateway_peer_relay() {
         .into_inner();
     let _snapshot = stream.next().await.unwrap().unwrap();
     let replay = stream.next().await.unwrap().unwrap();
-    append(
+    crate::record_forwarder::forward_record(
         &source,
         "sb-a",
         SandboxStreamEvent {

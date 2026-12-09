@@ -188,6 +188,7 @@ mod tests {
             "/openshell.v1.OpenShell/PeerReportEndpointStatus",
             "/openshell.v1.OpenShell/PeerGetSandboxProviderStatus",
             "/openshell.v1.OpenShell/PeerNotifyConfigUpdate",
+            "/openshell.v1.OpenShell/PeerForwardSandboxRecord",
         ] {
             assert!(!is_user_callable(path));
             assert!(is_peer_callable(path));

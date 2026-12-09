@@ -256,7 +256,7 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "52f6dbf82df678c64cf49ad547e0b5d10073ce833a062454c76171cfbc72d3c3";
+        "a6d156c53e53817cf2d3e54e97b8ca95e3690eb32d8ecedac56d236820e877a0";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -307,7 +307,8 @@ mod tests {
         "openshell.v1.OpenShell/PeerReportEndpointStatus|.openshell.v1.ReportEndpointStatusRequest|.openshell.v1.ReportEndpointStatusResponse|false|false",
         "openshell.v1.OpenShell/PeerReportProviderReadiness|.openshell.v1.ReportProviderReadinessRequest|.openshell.v1.ReportProviderReadinessResponse|false|false",
     ];
-    const PEER_CONFIG_RPC_SIGNATURES: [&str; 1] = [
+    const PEER_NOTIFICATION_RPC_SIGNATURES: [&str; 2] = [
+        "openshell.v1.OpenShell/PeerForwardSandboxRecord|.openshell.v1.PeerForwardSandboxRecordRequest|.openshell.v1.PeerForwardSandboxRecordResponse|false|false",
         "openshell.v1.OpenShell/PeerNotifyConfigUpdate|.openshell.v1.PeerNotifyConfigUpdateRequest|.openshell.v1.PeerNotifyConfigUpdateResponse|false|false",
     ];
     // Synthetic SandboxSpec bytes with log level, provider, and command fields,
@@ -745,7 +746,7 @@ mod tests {
                 "peer owner RPC is missing or changed: {signature}"
             );
         }
-        for signature in PEER_CONFIG_RPC_SIGNATURES {
+        for signature in PEER_NOTIFICATION_RPC_SIGNATURES {
             assert!(
                 methods.iter().any(|method| method == signature),
                 "peer config RPC is missing or changed: {signature}"
@@ -755,7 +756,7 @@ mod tests {
             compiled_method_count,
             124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
                 + supervisor_host_methods.len(),
@@ -765,7 +766,7 @@ mod tests {
             methods.len(),
             91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len(),
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -775,7 +776,7 @@ mod tests {
                 .count(),
             88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len()
         );
         assert!(methods.iter().all(|method| !method.contains(".storage.")));
         assert!(
@@ -824,7 +825,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (370, 33),
+                (372, 33),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
