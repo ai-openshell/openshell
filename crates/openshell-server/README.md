@@ -9,6 +9,13 @@ The server owns control-plane RPCs, authentication, provider credential delivery
 and sandbox lifecycle orchestration. The `openshell-gateway` crate composes the
 server with selected compute drivers.
 
+Sandbox log forwarding uses live local supervisor sessions and the existing
+three-second peer owner cache. Cache misses read persistence; peer delivery
+uses the receiving gateway's local session without another owner read. A peer
+failure evicts the route for the next record without retrying a potentially
+delivered record. This is best-effort routing; authorization and readiness
+reports continue to validate durable ownership.
+
 ## Sandbox launch identity
 
 A new start, including an automatic restart, commits a fresh runtime generation

@@ -300,7 +300,7 @@ impl PeerRouteCache {
         );
     }
 
-    fn evict_owner(&self, sandbox_id: &str) {
+    pub(crate) fn evict_owner(&self, sandbox_id: &str) {
         self.owners.lock().unwrap().entries.remove(sandbox_id);
     }
 }
@@ -1654,6 +1654,24 @@ pub(crate) async fn forward_record_to_peer(
         .await
         .map(|_| ())
         .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
+/// Route best-effort log delivery using live sessions and the bounded owner cache.
+/// This must not be used to authorize sandbox mutations or readiness reports.
+pub(crate) async fn remote_log_owner(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+) -> Result<Option<crate::supervisor_owner::OwnerRecord>, Status> {
+    if state.supervisor_sessions.has_session(sandbox_id) {
+        return Ok(None);
+    }
+    if let Some(owner) = state.peer_routes.cached_owner(sandbox_id) {
+        if owner_is_fresh(&owner) && owner.owner_replica_id != state.replica_id {
+            return Ok(Some(owner));
+        }
+        state.peer_routes.evict_owner(sandbox_id);
+    }
+    remote_supervisor_owner(state, sandbox_id).await
 }
 
 pub(crate) async fn remote_supervisor_owner(
@@ -5420,6 +5438,32 @@ mod tests {
             .cached_owner("sbx-a")
             .expect("record should be cached");
         assert_eq!(cached.owner_replica_id, "replica-a");
+    }
+
+    #[tokio::test]
+    async fn log_routing_reuses_cached_remote_owners_but_not_expired_entries() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let owner = owner_record("remote-replica");
+        state.peer_routes.store_owner("sbx-a", &owner);
+        state.store.close_for_test().await;
+        assert_eq!(
+            remote_log_owner(&state, "sbx-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_replica_id,
+            "remote-replica"
+        );
+        state
+            .peer_routes
+            .owners
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("sbx-a")
+            .unwrap()
+            .expires_at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(remote_log_owner(&state, "sbx-a").await.is_err());
     }
 
     #[test]

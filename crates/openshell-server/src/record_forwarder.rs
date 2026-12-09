@@ -120,14 +120,14 @@ pub(crate) async fn forward_record(
         status,
     })?;
     event.cursor.clear();
-    if let Some(owner) = crate::supervisor_session::remote_supervisor_owner(state, id)
+    if let Some(owner) = crate::supervisor_session::remote_log_owner(state, id)
         .await
         .map_err(|status| ForwardError {
             stage: "owner_lookup",
             status,
         })?
     {
-        return crate::supervisor_session::forward_record_to_peer(
+        let result = crate::supervisor_session::forward_record_to_peer(
             state,
             &owner.owner_peer_endpoint,
             openshell_core::proto::PeerForwardSandboxRecordRequest {
@@ -140,6 +140,12 @@ pub(crate) async fn forward_record(
             stage: "peer",
             status,
         });
+        if result.is_err() {
+            // Rediscover on the next record. Retrying this record could duplicate
+            // a delivery whose peer response was lost.
+            state.peer_routes.evict_owner(id);
+        }
+        return result;
     }
     state
         .supervisor_sessions
@@ -175,12 +181,8 @@ pub(crate) async fn handle_peer_record(
         .ok_or_else(|| tonic::Status::invalid_argument("missing forwarded record"))?;
     validate_record(&request.sandbox_id, &record)?;
     record.cursor.clear();
-    if crate::supervisor_session::remote_supervisor_owner(state, &request.sandbox_id)
-        .await?
-        .is_some()
-    {
-        return Err(tonic::Status::unavailable("supervisor owner changed"));
-    }
+    // The authenticated peer may have used a stale route. A missing, closed or
+    // superseded local session rejects delivery without another database read.
     state
         .supervisor_sessions
         .try_forward_record(&request.sandbox_id, record)?;
@@ -587,6 +589,8 @@ mod tests {
         state
             .supervisor_sessions
             .set_log_retrieval("sb-a", "session-a", true);
+        // Local delivery must work even when persistence is unavailable.
+        state.store.close_for_test().await;
         let record = || SandboxStreamEvent {
             payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
                 SandboxLogLine {
@@ -620,6 +624,61 @@ mod tests {
                 .await
                 .unwrap_err()
                 .status
+                .code(),
+            tonic::Code::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_delivery_uses_only_the_live_session_and_rejects_a_closed_session() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        state.supervisor_sessions.register(
+            "sb-a".into(),
+            "session-a".into(),
+            tx,
+            tokio::sync::oneshot::channel().0,
+        );
+        state
+            .supervisor_sessions
+            .set_log_retrieval("sb-a", "session-a", true);
+        state.store.close_for_test().await;
+        let request = || {
+            let mut request =
+                tonic::Request::new(openshell_core::proto::PeerForwardSandboxRecordRequest {
+                    sandbox_id: "sb-a".into(),
+                    record: Some(SandboxStreamEvent {
+                        payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                            SandboxLogLine {
+                                sandbox_id: "sb-a".into(),
+                                ..Default::default()
+                            },
+                        )),
+                        cursor: "untrusted-cursor".into(),
+                    }),
+                });
+            request
+                .extensions_mut()
+                .insert(crate::auth::principal::Principal::Peer(
+                    crate::auth::principal::PeerPrincipal {
+                        replica_id: "peer".into(),
+                        pod_uid: "peer-pod".into(),
+                    },
+                ));
+            request
+        };
+        handle_peer_record(&state, request()).await.unwrap();
+        let Some(openshell_core::proto::gateway_message::Payload::ForwardedRecord(record)) =
+            rx.try_recv().unwrap().payload
+        else {
+            panic!("expected forwarded record")
+        };
+        assert!(record.cursor.is_empty());
+        drop(rx);
+        assert_eq!(
+            handle_peer_record(&state, request())
+                .await
+                .unwrap_err()
                 .code(),
             tonic::Code::Unavailable
         );
