@@ -218,9 +218,9 @@ require `openshell.compute.update-sandbox-configuration` for image, command, or
 environment changes. Metadata-only replacements use one database CAS and update
 the label index without invoking a driver.
 
-New updates require operator activation and compatible gateway membership.
-Accepted updates recover from private durable intent at startup and in periodic
-reconciliation, including when activation is subsequently disabled. Recovery
+New workload updates require compatible gateway membership on PostgreSQL;
+metadata-only updates skip that check. Accepted updates recover from private
+durable intent at startup and in periodic reconciliation. Recovery
 pages through a partial database index of pending private update records instead
 of scanning sandboxes or completed receipts. Acceptance and completion maintain
 the indexed status in the same transaction as the intent and lifecycle interlock.
@@ -246,7 +246,7 @@ later annotation merges accepted through `UpdateConfig`.
 
 A provisioning timeout can be repaired by Stop after its original driver work
 settles and cleanup completes. Stop exposes Stopped without discarding the timeout
-diagnosis or storage. This lifecycle behavior also applies when updates are disabled.
+diagnosis or storage.
 
 ## Static credential delivery
 
@@ -381,8 +381,8 @@ revision, the matched configured key and grant, and any stored subject token,
 which is resolved before every lookup so its revocation or rotation also applies
 to cached tokens. Concurrent misses for one cache key wait for a single
 acquisition, then use its cached token. A token is served until the usual skew
-before the earliest of its `expires_in`, its JWT `exp`, and the session, SVID,
-and subject expiries, and no longer than the default cache lifetime; a
+before the earliest of its `expires_in`, its JWT `exp`, and the session,
+identity assertion, and subject expiries, and no longer than the default cache lifetime; a
 configured cache TTL can only shorten that. The response reports the remaining
 lifetime. The session is authorized again around each SPIRE and
 token-service call. A cache hit and a fresh token then pass the same final
@@ -391,9 +391,10 @@ authorized. A fresh token is cached only after that check. Startup validates
 the Broker API settings, and gateway state construction builds the
 [`openshell-spire`](../openshell-spire/README.md) adapter once and returns a
 configuration error when they are invalid. The broker depends only on
-[`openshell-spiffe`](../openshell-spiffe/README.md)'s `SandboxIdentityProvider`
-with `TokenGrantFailure` as its error, which returns a JWT-SVID
-verified for the requested gateway, sandbox, and audience; each cache miss
+[`openshell-core`](../openshell-core/README.md)'s `SandboxIdentityProvider`,
+which returns an identity assertion
+verified for the requested gateway, sandbox, and audience. With the SPIRE
+adapter the assertion is a JWT-SVID; each cache miss
 fetches a new SVID and the agent's current JWT bundle. SPIRE attests the referenced Sandbox resource UID and enforces the gateway's
 `impersonate-via-spire` authorization for that object.
 
@@ -435,9 +436,20 @@ assignment, ownership epoch, and acknowledged ready report. New admission still
 requires live member authority. Conditional, bounded cleanup removes obsolete
 records without deleting a newer installation.
 
+Owner publication updates the supervisor process identity on the sandbox only
+when it changes. The update commits atomically with ownership. A reconnect
+checks the sandbox version in that same transaction and leaves it unchanged.
+The persisted identity fences the previous process's installation after the
+session ends, even if replacement setup fails.
+
 Cleanup retains installation evidence during reversible stop, suspend, and delete
 transitions. Those routes remain unpublished until rollback restores the attachment;
-a completed transition makes the evidence eligible for collection.
+a completed transition makes the evidence eligible for collection. A fence write
+counter lets recovery skip over versions written solely to record supervisor
+identity changes while preserving the latest identity.
+Committed lifecycle transitions and rollbacks invalidate discovery for the affected
+workspace locally and through authenticated peer notifications, even when the
+request disconnects while its lifecycle worker completes.
 
 These records establish neither application health nor external ingress readiness.
 
