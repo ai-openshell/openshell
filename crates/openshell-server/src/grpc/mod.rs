@@ -1394,7 +1394,7 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
     ) -> Result<Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, Status> {
-        crate::record_forwarder::handle_peer_record(&self.state, request).await
+        crate::record_forwarder::handle_peer_record(&self.state, request)
     }
 
     async fn peer_notify_config_update(
