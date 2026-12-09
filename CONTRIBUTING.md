@@ -396,6 +396,24 @@ each worktree. Cache reuse therefore depends on the compiler inputs: outputs
 that embed absolute paths, including Rust dependencies in some builds, can
 still miss across worktrees.
 
+### Updating the Rust toolchain
+
+`rust-toolchain.toml` is the only place to set the Rust version by hand. Mise
+reads it, so `mise.toml` carries no separate pin. To update the toolchain:
+
+1. Change `channel` in `rust-toolchain.toml`.
+2. Run `mise lock` to refresh `mise.lock`.
+3. Run `nix flake update rust-overlay` to move `flake.lock` to a revision that
+   provides the release. A new release can take a day or more to appear there.
+4. Run `mise run rust:lint` and fix new diagnostics in the same change. Use the
+   mise toolchain, which CI uses; the Nix shell's clippy can differ.
+5. Keep `rust-version` in `Cargo.toml` at or below the new toolchain, and raise
+   it only when the code needs a newer standard library.
+
+Downstream repositories that pin an OpenShell revision, such as
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop), take the new
+toolchain when they update that pin.
+
 ## Container Image Base Overrides
 
 The gateway and supervisor Dockerfiles accept `GATEWAY_BASE_IMAGE` and
@@ -442,7 +460,6 @@ These are the primary `mise` tasks for day-to-day development:
 | `crates/openshell-policy-cedar-analysis/` | Symbolic analysis of Cedar policies with the cvc5 solver, linked only with the gateway `experimental` feature |
 | `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
-| `python/`       | Python SDK (frozen, moved to ai-openshell/sdk-python) |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
 | `tasks/`        | `mise` task definitions and build scripts     |
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |

@@ -14,7 +14,6 @@ mod config_inputs;
 #[cfg(all(test, feature = "experimental"))]
 mod denial_tests;
 mod denials;
-mod discovery_inputs;
 mod endpoint_status;
 #[cfg(all(test, feature = "experimental"))]
 mod global_cedar_tests;
@@ -25,7 +24,6 @@ mod stable_global_cedar_tests;
 mod token_grant_owners_tests;
 pub use config_inputs::{SandboxConfigInputs, load_sandbox_config_inputs};
 pub use denials::NETWORK_DENIAL_OBJECT_TYPE;
-pub(super) use discovery_inputs::DiscoveryConfigInputs;
 pub use provisioning_clock::configuration_change;
 
 pub(super) use endpoint_status::{
