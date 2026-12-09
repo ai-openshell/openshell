@@ -283,6 +283,7 @@ use the same Prometheus and OTLP exports as the other gateway metrics.
 Object read/write counts apply once per backend-facing store call, including keyset pages,
 object-view queries and image-state operations. Typed helpers and scan helpers
 inherit these observations; a scan that fetches several pages records each page.
+Empty object-view reads that issue no query do not emit counts or latency samples.
 Connectivity probes and mutation-lock acquisition retain their dedicated
 readiness and lock metrics.
 

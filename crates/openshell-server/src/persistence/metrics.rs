@@ -172,6 +172,7 @@ impl Drop for PoolAcquire {
 mod tests {
     use super::*;
     use crate::gateway_metrics::MetricsCapture;
+    use crate::persistence::object_view::ObjectView;
     use crate::persistence::{AtomicWrite, ObjectListQuery, Store, WriteCondition};
 
     fn assert_operation(
@@ -296,6 +297,112 @@ mod tests {
         );
         assert_operation(&capture, "list_object_page", "sandbox", "error", 1);
         assert!(!capture.render().contains("operation=\"collect_records\""));
+    }
+
+    #[tokio::test]
+    async fn empty_view_refreshes_only_record_the_inventory_query() {
+        let capture = MetricsCapture::install();
+        let store = super::super::test_store().await;
+        let mut workspace = ObjectView::default();
+        let mut authority = ObjectView::default();
+        for _ in 0..2 {
+            assert!(
+                workspace
+                    .synchronize(&store, "empty", &["sandbox"], 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                authority
+                    .synchronize_named(&store, &[], 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        store.close_for_test().await;
+        assert!(
+            store
+                .object_versions("empty", &[], 1024 * 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .named_object_versions(&[], 1024 * 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .object_records(&[], 1024 * 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_operation(&capture, "object_versions", "sandbox", "success", 2);
+        let rendered = capture.render();
+        for operation in ["named_object_versions", "object_records"] {
+            assert!(!rendered.contains(&format!("operation=\"{operation}\"")));
+        }
+        assert!(!rendered.contains("object_type=\"other\""));
+    }
+
+    #[tokio::test]
+    async fn nonempty_view_reads_record_failure_and_cancellation() {
+        fn cancel_pending(future: impl Future) {
+            let mut future = std::pin::pin!(future);
+            let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(future.as_mut().poll(&mut context).is_pending());
+        }
+
+        let capture = MetricsCapture::install();
+        let store = super::super::test_store().await;
+        let Store::Sqlite(backend) = &store else {
+            unreachable!()
+        };
+        let connection = backend.pool.acquire().await.unwrap();
+        let names = [("sandbox", "missing".into())];
+        cancel_pending(store.object_versions("empty", &["sandbox"], 1024 * 1024));
+        cancel_pending(store.named_object_versions(&names, 1024 * 1024));
+        cancel_pending(store.object_records(&["missing"], 1024 * 1024));
+        for (operation, object_type) in [
+            ("object_versions", "sandbox"),
+            ("named_object_versions", "sandbox"),
+            ("object_records", "mixed"),
+        ] {
+            assert_operation(&capture, operation, object_type, "cancelled", 1);
+        }
+        drop(connection);
+        store.close_for_test().await;
+        assert!(
+            store
+                .object_versions("empty", &["sandbox"], 1024 * 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .named_object_versions(&names, 1024 * 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .object_records(&["missing"], 1024 * 1024)
+                .await
+                .is_err()
+        );
+        for (operation, object_type) in [
+            ("object_versions", "sandbox"),
+            ("named_object_versions", "sandbox"),
+            ("object_records", "mixed"),
+        ] {
+            assert_operation(&capture, operation, object_type, "error", 1);
+        }
     }
 
     #[tokio::test]

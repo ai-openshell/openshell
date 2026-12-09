@@ -243,6 +243,9 @@ impl Store {
         types: &[&str],
         max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
         let object_type = metrics::batch_object_label(types.iter().copied());
         metrics::observe(self.backend_name(), "object_versions", object_type, async {
             match self {
@@ -258,6 +261,9 @@ impl Store {
         names: &[(&str, String)],
         max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
         let object_type =
             metrics::batch_object_label(names.iter().map(|(object_type, _)| *object_type));
         metrics::observe(
@@ -279,6 +285,9 @@ impl Store {
         ids: &[&str],
         max_bytes: usize,
     ) -> PersistenceResult<HashMap<String, ObjectRecord>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         metrics::observe(self.backend_name(), "object_records", "mixed", async {
             match self {
                 Self::Postgres(s) => s.object_records(ids, max_bytes).await,
