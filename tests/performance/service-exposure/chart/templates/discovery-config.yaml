@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ingress-perf-discovery-grants}
+data:
+  grants.json: |
+    {"readers": [{{ if .Values.discoveryFingerprint }}{"certificate_sha256": {{ .Values.discoveryFingerprint | quote }}, "workspaces": {{ .Values.workspaces | toJson }}}{{ end }}]}

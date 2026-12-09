@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ingress-perf-routes}
+data:
+  routes.json: {{ .Values.routeManifest | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: locust-master}
+spec:
+  selector: {app: ingress-perf-locust, role: master}
+  ports:
+    - {name: rpc, port: 5557}
+    - {name: rpc2, port: 5558}
+    - {name: http, port: 8089}
+{{- range $role := list "master" "worker" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: locust-{{ $role }}}
+spec:
+  replicas: {{ if eq $role "master" }}1{{ else if eq $.Values.workerReplicas nil }}{{ $.Values.workers }}{{ else }}{{ $.Values.workerReplicas }}{{ end }}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: ingress-perf-locust, role: {{ $role }}}}
+  template:
+    metadata:
+      labels: {app: ingress-perf-locust, role: {{ $role }}}
+      annotations: {run: {{ $.Values.run | quote }}, manifest: {{ $.Values.routeManifest | sha256sum | quote }}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        {{- toYaml $.Values.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml $.Values.tolerations | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: ingress-perf-locust, role: {{ $role }}}}
+      {{- if $.Values.hostAliases }}
+      hostAliases:
+        {{- toYaml $.Values.hostAliases | nindent 8 }}
+      {{- else if $.Values.gatewayIP }}
+      hostAliases:
+        - ip: {{ $.Values.gatewayIP | quote }}
+          hostnames:
+            {{- range $sandbox := fromJsonArray $.Values.routeManifest }}
+            {{- range $route := $sandbox.routes }}
+            - {{ (urlParse $route.url).hostname | quote }}
+            {{- end }}
+            {{- end }}
+      {{- end }}
+      {{- with $.Values.dnsConfig }}
+      dnsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: locust
+          image: {{ $.Values.image }}
+          {{- if eq $role "master" }}
+          readinessProbe:
+            tcpSocket: {port: 5557}
+            periodSeconds: 1
+          command: [/bin/sh, -c]
+          args:
+            - >-
+              locust -f /test/locustfile.py --master --expect-workers {{ mul $.Values.workers $.Values.workerProcesses }}
+              --headless --users {{ $.Values.users }} --spawn-rate {{ $.Values.spawnRate }}
+              --run-time {{ $.Values.duration }} --stop-timeout 30
+              --csv /results/run --csv-full-history --html /results/report.html
+              > /results/locust.log 2>&1;
+              echo $? > /results/exit-code;
+              cat /results/locust.log;
+              sleep infinity
+          {{- else }}
+          command: [/bin/sh, -c]
+          args:
+            - >-
+              locust -f /test/locustfile.py --worker --processes {{ $.Values.workerProcesses }} --master-host locust-master;
+              echo $? > /results/worker-exit-code;
+              sleep infinity
+          {{- end }}
+          env:
+            {{- if and (eq $role "worker") $.Values.workerTracebackSeconds }}
+            - {name: WORKER_TRACEBACK_SECONDS, value: {{ $.Values.workerTracebackSeconds | quote }}}
+            {{- end }}
+            - {name: WORKER_HEARTBEAT_LIVENESS, value: {{ $.Values.workerHeartbeatLiveness | default 3 | quote }}}
+            - {name: CLIENTS_PER_SANDBOX, value: {{ $.Values.clientsPerSandbox | quote }}}
+            - {name: LOAD_PROFILE, value: {{ $.Values.profile | quote }}}
+            - {name: FRESH_CONNECTION_PERCENT, value: {{ $.Values.freshConnectionPercent | quote }}}
+            - {name: STREAM_SECONDS, value: {{ $.Values.streamSeconds | quote }}}
+          resources:
+            {{- if eq $role "master" }}
+            {{- toYaml $.Values.masterResources | nindent 12 }}
+            {{- else }}
+            {{- toYaml $.Values.workerResources | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - {name: generator-source, mountPath: /test/locustfile.py, subPath: locustfile.py, readOnly: true}
+            - {name: routes, mountPath: /test/routes.json, subPath: routes.json, readOnly: true}
+            - {name: results, mountPath: /results}
+      volumes:
+        - {name: generator-source, configMap: {name: ingress-perf-locust-source}}
+        - {name: routes, configMap: {name: ingress-perf-routes}}
+        - {name: results, emptyDir: {}}
+{{- end }}

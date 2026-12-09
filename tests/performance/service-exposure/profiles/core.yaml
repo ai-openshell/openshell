@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test-only overlay; supply immutable image digests and your wildcard TLS Secret.
+fullnameOverride: openshell
+replicaCount: 2
+workload:
+  kind: deployment
+gateway:
+  image:
+    repository: gateway
+sandboxRuntime:
+  image:
+    repository: sandbox
+supervisor:
+  image:
+    repository: supervisor
+  replicas: 2
+  pool:
+    maxInstancesPerMember: 128
+  resources:
+    requests: {cpu: "1", memory: 2Gi}
+    limits: {cpu: "4", memory: 6Gi}
+resources:
+  requests: {cpu: 500m, memory: 1Gi}
+  limits: {cpu: "2", memory: 4Gi}
+nodeSelector:
+  cloud.google.com/gke-nodepool: perf-control
+certManager:
+  enabled: true
+server:
+  externalDbSecret: ingress-perf-db
+  tls:
+    certSecretName: ingress-perf-server-tls
+    clientTlsSecretName: ingress-perf-client-tls
+  drivers:
+    kubernetes:
+      allowDriverConfig: true
+  extraVolumes:
+    - name: discovery-grants
+      configMap: {name: ingress-perf-discovery-grants}
+  extraVolumeMounts:
+    - name: discovery-grants
+      mountPath: /run/discovery
+      readOnly: true
+gatewayConfig:
+  openshell.gateway:
+    name: service-exposure-test
+    enable_gateway_service_routing: false
+    service_hostname_format: hashed
+  openshell.gateway.mtls_auth:
+    enabled: true
+    operator_enabled: true
+  openshell.gateway.auth:
+    discovery_grants_file: /run/discovery/grants.json
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+    max_connections: 16384
+    max_connections_per_sandbox: 256
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-gateway-tls
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway

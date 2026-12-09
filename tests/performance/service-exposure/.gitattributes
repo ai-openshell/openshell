@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Preserve the original Locust CSV bytes and their recorded evidence hashes.
+evidence/**/*.csv -text whitespace=cr-at-eol

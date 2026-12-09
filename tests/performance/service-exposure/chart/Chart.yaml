@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v2
+name: ingress-perf
+version: 0.0.0
+description: Test-owned supporting resources for the GKE discovery ingress benchmark

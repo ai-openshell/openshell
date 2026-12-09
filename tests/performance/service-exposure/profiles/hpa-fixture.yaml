@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+proxyAutoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUAverageValue: "3"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+    scaleDown: {selectPolicy: Disabled}

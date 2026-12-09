@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Diagnostic runs only. Supply a runtime image built with symbols and strip=false.
+ARG RUNTIME_IMAGE=scratch
+FROM ${RUNTIME_IMAGE} AS runtime
+FROM debian:trixie-slim AS profiler
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends heaptrack ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /profiles /var/log/openshell-history \
+    && chmod 1777 /profiles /var/log/openshell-history
+
+FROM profiler AS gateway
+RUN rm -rf /tmp && ln -s /profiles /tmp
+COPY --from=runtime /usr/local/bin/openshell-gateway /usr/local/bin/openshell-gateway
+COPY --from=runtime /usr/libexec/openshell/ /usr/libexec/openshell/
+WORKDIR /app
+USER 1000:1000
+ENTRYPOINT ["/bin/sh", "-c", "exec heaptrack -o /profiles/gateway-$(date +%s) /usr/local/bin/openshell-gateway \"$@\"", "--"]
+CMD ["--bind-address", "0.0.0.0", "--port", "8080"]
+
+FROM profiler AS supervisor
+RUN rm -rf /tmp && ln -s /run/openshell /tmp
+COPY --from=runtime /openshell-supervisor /openshell-supervisor
+USER 65534:65534
+ENTRYPOINT ["/bin/sh", "-c", "exec heaptrack -o /var/log/heaptrack-supervisor-$(date +%s) /openshell-supervisor \"$@\"", "--"]

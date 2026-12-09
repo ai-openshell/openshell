@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: Apache-2.0
+aiohttp>=3.13.3,<4

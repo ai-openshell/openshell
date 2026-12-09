@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+
+["perf:exposure:images"]
+description = "Build and push service-exposure workload and Locust images"
+run = "bash tests/performance/service-exposure/build-images.sh"
+
+["perf:exposure:check"]
+description = "Validate the service-exposure harness without contacting a cluster"
+run = "uv run --no-project --with locust==2.43.3 --with websocket-client==1.9.0 --with aiohttp==3.13.3 --with pyyaml==6.0.3 python tests/performance/service-exposure/selftest.py"
+
+["perf:logging:probe"]
+description = "Validate sandbox log history, follow and resume during exposure load"
+run = "uv run --no-project tests/performance/service-exposure/logging_probe.py"
+
+["perf:logging:telemetry"]
+description = "Collect gateway and supervisor resource and logging metrics"
+run = "uv run --no-project tests/performance/service-exposure/telemetry.py"
+
+["perf:logging:pace"]
+description = "Generate paced fixed-length DNS attempts through sandbox exec"
+run = "uv run --no-project tests/performance/service-exposure/logging_pace.py"
+
+["perf:logging:check"]
+description = "Check logging probe framing and response validation locally"
+run = "uv run --no-project python -m unittest discover -s tests/performance/service-exposure -p logging_tools_test.py"
+
+["perf:memory"]
+description = "Prepare paired memory source snapshots, capture Linux memory, or compare runs"
+run = "uv run --no-project tests/performance/service-exposure/memory_profile.py"
+
+["perf:memory:check"]
+description = "Validate paired memory comparison and Linux snapshot parsing locally"
+run = "uv run --no-project python -m unittest discover -s tests/performance/service-exposure -p memory_profile_test.py"
+
+["perf:memory:tools-image"]
+description = "Build an observation layer over a supplied gateway or supervisor runtime image"
+run = "docker buildx build -f tests/performance/service-exposure/Dockerfile.memory-tools ."
+
+["perf:memory:heaptrack-image"]
+description = "Build a diagnostic allocation-profiler image around a supplied symbolized runtime"
+run = "docker buildx build -f tests/performance/service-exposure/Dockerfile.memory-heaptrack ."

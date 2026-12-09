@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v2
+name: ingress-perf-load
+version: 0.0.0

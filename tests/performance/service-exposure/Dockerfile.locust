@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM python:3.12-slim
+COPY tests/performance/service-exposure/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY tests/performance/service-exposure/locustfile.py /test/locustfile.py
+COPY tests/performance/service-exposure/workloads.py /test/workloads.py
+WORKDIR /test
+ENTRYPOINT ["locust", "-f", "/test/locustfile.py"]

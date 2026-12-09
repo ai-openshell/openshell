@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- range $workspace := .Values.workspaces }}
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: {{ $.Values.runtimeClassPrefix }}{{ $workspace }}
+  labels:
+    openshell.ai/sandbox-attachable: "true"
+    openshell.ai/sandbox-attachable-workspace: {{ $workspace }}
+handler: {{ $.Values.runtimeHandler }}
+scheduling:
+  nodeSelector:
+    {{- toYaml $.Values.sandboxNodeSelector | nindent 4 }}
+  tolerations:
+    {{- toYaml $.Values.sandboxTolerations | nindent 4 }}
+{{- end }}
