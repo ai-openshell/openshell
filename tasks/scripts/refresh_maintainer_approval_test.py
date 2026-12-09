@@ -12,6 +12,7 @@ import refresh_maintainer_approval as refresh
         (True, ["old"], True),
         (True, ["old", "new"], False),
         (True, ["new"], False),
+        (True, ["new", "old"], True),
     ],
 )
 def test_force_push_refresh(monkeypatch, force, runs, expected):
@@ -21,6 +22,7 @@ def test_force_push_refresh(monkeypatch, force, runs, expected):
         "repository": {"full_name": "test/repo"},
         "pull_request": {
             "number": 3,
+            "node_id": "PR_3",
             "created_at": "2026-12-01",
             "head": {"ref": "branch", "repo": {"id": 1}},
         },
@@ -35,12 +37,7 @@ def test_force_push_refresh(monkeypatch, force, runs, expected):
             )
             return {
                 "data": {
-                    "repository": {
-                        "pullRequest": {
-                            "headRefOid": "new",
-                            "timelineItems": {"nodes": nodes},
-                        }
-                    }
+                    "node": {"headRefOid": "new", "timelineItems": {"nodes": nodes}}
                 }
             }
         assert force and path.endswith("maintainer-approval.yml/runs")
@@ -51,8 +48,9 @@ def test_force_push_refresh(monkeypatch, force, runs, expected):
                         "head_repository": {"id": 1},
                         "pull_requests": [{"number": 3}],
                         "head_sha": sha,
+                        "run_number": n,
                     }
-                    for sha in runs
+                    for n, sha in enumerate(runs)
                 ]
             }
         ]

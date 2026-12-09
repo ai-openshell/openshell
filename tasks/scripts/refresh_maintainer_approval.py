@@ -14,11 +14,11 @@ def api(endpoint, *args):
 def needs_refresh(event):
     pr = event["pull_request"]
     number = pr["number"]
-    owner, repo = event["repository"]["full_name"].split("/")
+    repo = event["repository"]["full_name"]
     head = event["after"]
     query = """
-      query($owner:String!, $repo:String!, $number:Int!) {
-        repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+      query($id:ID!) {
+        node(id:$id) { ... on PullRequest {
           headRefOid
           timelineItems(last:1,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
             nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } }
@@ -26,17 +26,9 @@ def needs_refresh(event):
         } }
       }
     """
-    live = api(
-        "graphql",
-        "-f",
-        f"query={query}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"repo={repo}",
-        "-F",
-        f"number={number}",
-    )["data"]["repository"]["pullRequest"]
+    live = api("graphql", "-f", f"query={query}", "-f", f"id={pr['node_id']}")["data"][
+        "node"
+    ]
     pushes = live["timelineItems"]["nodes"]
     if (
         live["headRefOid"] != head
@@ -48,7 +40,7 @@ def needs_refresh(event):
 
     # GitHub can omit pull_requests on fork runs. For older runs without our
     # PR-specific title, match the head repository/branch only if unambiguous.
-    root = f"repos/{owner}/{repo}"
+    root = f"repos/{repo}"
     branch = pr["head"]["ref"]
     pages = api(
         f"{root}/actions/workflows/maintainer-approval.yml/runs",
@@ -64,42 +56,39 @@ def needs_refresh(event):
         "--slurp",
     )
     unique_branch = None
-    found = False
-    for page in pages:
-        for run in page["workflow_runs"]:
-            if (run["head_repository"] or {}).get("id") != pr["head"]["repo"]["id"]:
+    runs = (run for page in pages for run in page["workflow_runs"])
+    for run in sorted(runs, key=lambda run: run["run_number"], reverse=True):
+        if (run["head_repository"] or {}).get("id") != pr["head"]["repo"]["id"]:
+            continue
+        links = run["pull_requests"]
+        if links:
+            if not any(link["number"] == number for link in links):
                 continue
-            links = run["pull_requests"]
-            if links:
-                if not any(link["number"] == number for link in links):
-                    continue
-            elif run["display_title"] != f"Maintainer Approval for PR #{number}":
-                if unique_branch is None:
-                    siblings = api(
-                        f"{root}/pulls",
-                        "-X",
-                        "GET",
-                        "-f",
-                        "state=all",
-                        "-f",
-                        f"head={pr['head']['repo']['owner']['login']}:{branch}",
-                        "-F",
-                        "per_page=100",
-                        "--paginate",
-                        "--slurp",
-                    )
-                    unique_branch = all(
-                        p["number"] == number
-                        for group in siblings
-                        for p in group
-                        if not p["closed_at"] or p["closed_at"] >= pr["created_at"]
-                    )
-                if not unique_branch:
-                    continue
-            if run["head_sha"] == head:
-                return False
-            found = True
-    return found
+        elif run["display_title"] != f"Maintainer Approval for PR #{number}":
+            if unique_branch is None:
+                siblings = api(
+                    f"{root}/pulls",
+                    "-X",
+                    "GET",
+                    "-f",
+                    "state=all",
+                    "-f",
+                    f"head={pr['head']['repo']['owner']['login']}:{branch}",
+                    "-F",
+                    "per_page=100",
+                    "--paginate",
+                    "--slurp",
+                )
+                unique_branch = all(
+                    p["number"] == number
+                    for group in siblings
+                    for p in group
+                    if not p["closed_at"] or p["closed_at"] >= pr["created_at"]
+                )
+            if not unique_branch:
+                continue
+        return run["head_sha"] != head
+    return False
 
 
 if __name__ == "__main__":
