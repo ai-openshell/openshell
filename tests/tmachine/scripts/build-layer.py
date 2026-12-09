@@ -11,48 +11,14 @@ import sys
 import tarfile
 from pathlib import Path
 
-# Directories that already exist in every distro base (or in bootCommon, which
-# is always the first upper layer). Upper layers must not re-emit these unless
-# explicitly requested in `spec.dirs`, so base modes/owners (e.g. home/tmachine
-# 0700/0750, Fedora usr/bin 0555) are never clobbered.
-BASE_DIRS = frozenset(
-    {
-        "etc",
-        "etc/cloud",
-        "etc/netplan",
-        "etc/openshell-test",
-        "etc/openshell-test/env.d",
-        "etc/openshell-test/gateway-overrides.d",
-        "etc/systemd",
-        "etc/systemd/system",
-        "etc/systemd/system/multi-user.target.wants",
-        "etc/systemd/system/sockets.target.wants",
-        "etc/systemd/system/tmachine-ready.target.d",
-        "etc/systemd/system/tmachine-ready.target.requires",
-        "etc/systemd/user",
-        "etc/tmpfiles.d",
-        "home",
-        "home/tmachine",
-        "mnt",
-        "usr",
-        "usr/bin",
-        "usr/lib",
-        "usr/lib/sysusers.d",
-        "usr/lib64",
-        "usr/local",
-        "usr/local/bin",
-        "usr/local/libexec",
-        "usr/local/libexec/openshell-test",
-        "usr/local/share",
-        "usr/sbin",
-        "usr/share",
-        "var",
-        "var/lib",
-        "var/lib/systemd",
-        "var/lib/systemd/linger",
-        "var/log",
-    }
-)
+# Directories that already exist below this layer (the distro base plus
+# bootCommon), generated in Nix from those archives. Upper layers don't re-emit
+# them unless `spec.dirs` asks to, because mkfs.ext4 -d would replace the
+# existing mode and owner (e.g. Fedora usr/bin is 0555).
+EXISTING_DIRS: frozenset[str] = frozenset()
+# Directories that exist in only some of the bases a shared layer may sit on.
+# Emitting one would clobber it on the other base, so that is an error.
+DISTRO_ONLY_DIRS: frozenset[str] = frozenset()
 
 USRMERGE_ROOTS = ("bin", "sbin", "lib", "lib64")
 
@@ -91,7 +57,7 @@ def add_stream_entries(entries: dict, tar_bytes: bytes) -> None:
             name = canonicalize_usrmerge(raw_name)
             if name is None:
                 continue
-            if member.isdir() and name in BASE_DIRS:
+            if member.isdir() and (name in EXISTING_DIRS or name in entries):
                 continue
             data = b""
             if member.isfile():
@@ -122,23 +88,33 @@ def add_stream_entries(entries: dict, tar_bytes: bytes) -> None:
                 if xattrs:
                     ti.pax_headers = xattrs
             entries[name] = (ti, data)
-    for name in list(entries.keys()):
-        ensure_parent_dirs(entries, name, 0, 0)
 
 
-def ensure_parent_dirs(entries: dict, path: str, uid: int = 0, gid: int = 0) -> None:
+def ensure_parent_dirs(entries: dict, path: str) -> None:
+    """Add missing parents as root-owned 0755 directories.
+
+    Directories that need another mode or owner belong in `spec.dirs`, which
+    is applied before any file so its entries are already present here.
+    """
     parent = posixpath.dirname(path)
-    while parent and parent not in BASE_DIRS and parent not in entries:
-        dir_uid = uid if parent.startswith("home/tmachine/") else 0
-        dir_gid = gid if parent.startswith("home/tmachine/") else 0
+    while parent and parent not in EXISTING_DIRS and parent not in entries:
+        if parent in DISTRO_ONLY_DIRS:
+            sys.exit(
+                f"{path}: parent {parent} exists in only some distro bases; "
+                "build this layer per distro (mkLayer distro = ...)"
+            )
         ti = tarfile.TarInfo(name=parent)
         ti.type = tarfile.DIRTYPE
         ti.mode = 0o755
-        ti.uid = dir_uid
-        ti.gid = dir_gid
         ti.mtime = 0
         entries[parent] = (ti, b"")
         parent = posixpath.dirname(parent)
+
+
+def read_dir_list(path: str | None) -> frozenset[str]:
+    if path is None:
+        return frozenset()
+    return frozenset(line for line in Path(path).read_text().splitlines() if line)
 
 
 def escape_tmpfiles_path(path: str) -> str:
@@ -161,35 +137,23 @@ def main() -> None:
     ap.add_argument("--name", required=True)
     ap.add_argument("--spec", required=True)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--existing-dirs")
+    ap.add_argument("--distro-only-dirs")
     args = ap.parse_args()
+
+    global EXISTING_DIRS, DISTRO_ONLY_DIRS
+    EXISTING_DIRS = read_dir_list(args.existing_dirs)
+    DISTRO_ONLY_DIRS = read_dir_list(args.distro_only_dirs)
 
     spec = json.loads(Path(args.spec).read_text())
     entries: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
 
-    # 1. Unpack .deb files via dpkg-deb --fsys-tarfile
-    for deb in spec.get("debs", []):
-        res = subprocess.run(
-            ["dpkg-deb", "--fsys-tarfile", deb],
-            check=True,
-            stdout=subprocess.PIPE,
-        )
-        add_stream_entries(entries, res.stdout)
-
-    # 2. Unpack .rpm files directly via bsdtar
-    for rpm in spec.get("rpms", []):
-        res = subprocess.run(
-            ["bsdtar", "--format=pax", "-cf", "-", f"@{rpm}"],
-            check=True,
-            stdout=subprocess.PIPE,
-        )
-        add_stream_entries(entries, res.stdout)
-
-    # 3. Explicit directories (typically non-default mode/owner or bootCommon shared dirs)
+    # 1. Explicit directories, for any mode or owner other than root 0755.
+    # Parents are added after everything else, so these win over them.
     for d in spec.get("dirs", []):
         name = norm_path(d["path"])
         uid = int(d.get("uid", 0))
         gid = int(d.get("gid", 0))
-        ensure_parent_dirs(entries, name, uid, gid)
         ti = tarfile.TarInfo(name=name)
         ti.type = tarfile.DIRTYPE
         ti.mode = parse_mode(d.get("mode"), 0o755)
@@ -200,12 +164,29 @@ def main() -> None:
             ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in d["xattrs"].items()}
         entries[name] = (ti, b"")
 
+    # 2. Unpack .deb files via dpkg-deb --fsys-tarfile
+    for deb in spec.get("debs", []):
+        res = subprocess.run(
+            ["dpkg-deb", "--fsys-tarfile", deb],
+            check=True,
+            stdout=subprocess.PIPE,
+        )
+        add_stream_entries(entries, res.stdout)
+
+    # 3. Unpack .rpm files directly via bsdtar
+    for rpm in spec.get("rpms", []):
+        res = subprocess.run(
+            ["bsdtar", "--format=pax", "-cf", "-", f"@{rpm}"],
+            check=True,
+            stdout=subprocess.PIPE,
+        )
+        add_stream_entries(entries, res.stdout)
+
     # 4. Explicit regular files
     for f in spec.get("files", []):
         name = norm_path(f["path"])
         uid = int(f.get("uid", 0))
         gid = int(f.get("gid", 0))
-        ensure_parent_dirs(entries, name, uid, gid)
         if "src" in f:
             data = Path(f["src"]).read_bytes()
         else:
@@ -226,7 +207,6 @@ def main() -> None:
         name = norm_path(s["path"])
         uid = int(s.get("uid", 0))
         gid = int(s.get("gid", 0))
-        ensure_parent_dirs(entries, name, uid, gid)
         ti = tarfile.TarInfo(name=name)
         ti.type = tarfile.SYMTYPE
         ti.linkname = s["target"]
@@ -241,7 +221,6 @@ def main() -> None:
         name = norm_path(fifo["path"])
         uid = int(fifo.get("uid", 0))
         gid = int(fifo.get("gid", 0))
-        ensure_parent_dirs(entries, name, uid, gid)
         ti = tarfile.TarInfo(name=name)
         ti.type = tarfile.FIFOTYPE
         ti.mode = parse_mode(fifo.get("mode"), 0o644)
@@ -249,6 +228,9 @@ def main() -> None:
         ti.gid = gid
         ti.mtime = 0
         entries[name] = (ti, b"")
+
+    for name in list(entries):
+        ensure_parent_dirs(entries, name)
 
     # 7. Emit systemd-tmpfiles.d(5) relabel rules so SELinux-enforcing guests
     # (Fedora) restore real policy contexts on every path introduced by this

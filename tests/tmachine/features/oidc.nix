@@ -13,6 +13,7 @@ let
   oidcLayer = layers.mkLayer {
     name = "feature-oidc";
     spec = {
+      dirs = layers.homeDirs "home/tmachine/.config/systemd/user/openshell-gateway.service.d";
       files = [
         {
           path = "usr/local/libexec/openshell-test/operator-client-cert";

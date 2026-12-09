@@ -4,6 +4,7 @@
 # Hardware-free CDI fixtures, for the cdi suite.
 {
   pkgs,
+  layers,
   dockerBases,
   podmanBases,
   ...
@@ -12,23 +13,17 @@ let
   pythonYaml = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
   layerFor =
     driver:
-    pkgs.runCommand "tmachine-layer-feature-cdi-${driver}.tar.zst"
-      {
-        nativeBuildInputs = [
-          pythonYaml
-          pkgs.zstd
-        ];
-      }
-      ''
+    layers.mkLayer {
+      name = "feature-cdi-${driver}";
+      nativeBuildInputs = [ pythonYaml ];
+      extraBuild = ''
         python3 ${../scripts/build-cdi-spec.py} \
           --scenarios-yaml "${../fixtures/cdi-scenarios.yaml}" \
           --driver "${driver}" \
           --output-spec spec.json
-        python3 ${../scripts/build-layer.py} \
-          --name "feature-cdi-${driver}" \
-          --spec spec.json \
-          --output "$out"
       '';
+      specPath = "spec.json";
+    };
 in
 {
   bases = dockerBases ++ podmanBases;

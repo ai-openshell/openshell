@@ -14,6 +14,7 @@
 let
   layer = layers.mkLayer {
     name = "feature-spiffe";
+    distro = "fedora";
     nativeBuildInputs = [ pkgs.libarchive ];
     spec = {
       rpms = map (p: "${p}") guestInputs.fedoraSpiffeRpms;

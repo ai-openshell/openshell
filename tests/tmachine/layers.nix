@@ -6,6 +6,7 @@
 {
   pkgs,
   guestInputs,
+  images,
 }:
 
 let
@@ -36,6 +37,47 @@ let
         }) requiredBy;
     };
 
+  # Directories an archive creates, one per line (sorted, C collation).
+  listDirs =
+    name: archive:
+    pkgs.runCommand "tmachine-dirs-${name}.txt"
+      {
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.zstd
+        ];
+      }
+      ''
+        zstd -dcf "${archive}" | python3 ${./scripts/list-dirs.py} | LC_ALL=C sort -u > "$out"
+      '';
+
+  distroDirs = {
+    ubuntu = listDirs "ubuntu" "${images.ubuntu}/rootfs.tar.zst";
+    fedora = listDirs "fedora" "${images.fedora}/rootfs.tar.zst";
+  };
+  # Directories in both bases, and those in only one. A layer shared by both
+  # bases relies on the first and must not create any of the second.
+  sharedDirs = pkgs.runCommand "tmachine-dirs-shared.txt" { } ''
+    LC_ALL=C comm -12 ${distroDirs.ubuntu} ${distroDirs.fedora} > "$out"
+  '';
+  distroOnlyDirs = pkgs.runCommand "tmachine-dirs-distro-only.txt" { } ''
+    LC_ALL=C comm -3 ${distroDirs.ubuntu} ${distroDirs.fedora} | tr -d '\t' > "$out"
+  '';
+
+  # Owner-1000 directories from home/tmachine down to `path`, for spec.dirs.
+  homeDirs =
+    path:
+    let
+      parts = lib.splitString "/" (lib.removePrefix "home/tmachine/" path);
+    in
+    lib.genList (i: {
+      path = "home/tmachine/" + lib.concatStringsSep "/" (lib.take (i + 1) parts);
+      uid = 1000;
+      gid = 1000;
+    }) (lib.length parts);
+
+  # Build a layer. `distro` names the only base it goes on; leave it null for
+  # layers shared by both. Every layer except bootCommon sits on bootCommon.
   mkLayer =
     {
       name,
@@ -43,25 +85,41 @@ let
       units ? [ ],
       nativeBuildInputs ? [ ],
       extraBuild ? "",
+      # A spec JSON written by extraBuild instead of `spec`.
+      specPath ? null,
+      distro ? null,
+      onBootCommon ? true,
     }:
     let
       mergedSpec = spec // {
         files = (spec.files or [ ]) ++ lib.concatMap (u: u.files or [ ]) units;
         symlinks = (spec.symlinks or [ ]) ++ lib.concatMap (u: u.symlinks or [ ]) units;
       };
-      specFile = pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON mergedSpec);
+      specFile =
+        if specPath != null then
+          specPath
+        else
+          pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON mergedSpec);
+      lowerDirs = [
+        (if distro == null then sharedDirs else distroDirs.${distro})
+      ]
+      ++ lib.optional onBootCommon bootCommonDirs;
     in
     pkgs.runCommand "tmachine-layer-${name}.tar.zst"
       {
-        nativeBuildInputs = [
+        # Caller inputs first, so a python3 with extra packages wins.
+        nativeBuildInputs = nativeBuildInputs ++ [
           pkgs.python3
           pkgs.zstd
-        ]
-        ++ nativeBuildInputs;
+        ];
       }
       ''
         ${extraBuild}
-        python3 ${./scripts/build-layer.py} --name "${name}" --spec "${specFile}" --output "$out"
+        LC_ALL=C sort -u ${lib.escapeShellArgs (map toString lowerDirs)} > existing-dirs.txt
+        python3 ${./scripts/build-layer.py} --name "${name}" --spec "${specFile}" --output "$out" \
+          --existing-dirs existing-dirs.txt ${
+            lib.optionalString (distro == null) "--distro-only-dirs ${distroOnlyDirs}"
+          }
       '';
 
   mkInputsDisk =
@@ -133,8 +191,11 @@ let
   # ---------------------------------------------------------------------------
   # Boot & common layers
   # ---------------------------------------------------------------------------
+  bootCommonDirs = listDirs "boot-common" bootCommon;
+
   bootCommon = mkLayer {
     name = "boot-common";
+    onBootCommon = false;
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
@@ -144,8 +205,7 @@ let
       tar -xzf "${guestInputs.cargoNextestArchive}" -C extracted cargo-nextest
     '';
     spec = {
-      # Shared directories relied upon by all upper layers (not all exist in
-      # both distro bases; e.g. usr/local/libexec is absent on Ubuntu).
+      # Empty directories upper layers and installers write into.
       dirs = map (path: { inherit path; }) [
         "etc/openshell-test"
         "etc/openshell-test/env.d"
@@ -223,6 +283,7 @@ let
 
   bootUbuntu = mkLayer {
     name = "boot-ubuntu";
+    distro = "ubuntu";
     spec = {
       files = [
         {
@@ -259,6 +320,7 @@ let
 
   bootFedora = mkLayer {
     name = "boot-fedora";
+    distro = "fedora";
     nativeBuildInputs = [ pkgs.libarchive ];
     spec = {
       rpms = map (p: "${p}") guestInputs.fedoraGitRpms;
@@ -270,6 +332,7 @@ let
   # ---------------------------------------------------------------------------
   baseDocker = mkLayer {
     name = "base-docker";
+    distro = "ubuntu";
     nativeBuildInputs = [ pkgs.dpkg ];
     spec = {
       debs = map (p: "${p}") guestInputs.dockerDebs;
@@ -310,6 +373,7 @@ let
 
   baseK3s = mkLayer {
     name = "base-k3s";
+    distro = "ubuntu";
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
@@ -422,6 +486,7 @@ let
 
   basePodmanRootful = mkLayer {
     name = "base-podman-rootful";
+    distro = "fedora";
     spec = {
       files = [
         {
@@ -453,7 +518,9 @@ let
 
   basePodmanRootless = mkLayer {
     name = "base-podman-rootless";
+    distro = "fedora";
     spec = {
+      dirs = homeDirs "home/tmachine/.config/systemd/user/sockets.target.wants";
       files = [
         {
           path = "var/lib/systemd/linger/tmachine";
@@ -496,6 +563,7 @@ in
   inherit
     mkLayer
     mkInputsDisk
+    homeDirs
     gatewayOverrideFile
     testEnvFile
     unit

@@ -20,7 +20,7 @@ let
     inherit pkgs isAarch64;
   };
   layers = import ./layers.nix {
-    inherit pkgs guestInputs;
+    inherit pkgs guestInputs images;
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
