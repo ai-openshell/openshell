@@ -7,7 +7,7 @@ The agent-root entry point is `.agents/agents/gator/run.sh`.
 ## Prerequisites
 
 - `gh` is authenticated on the host and has access to `ai-openshell/openshell`.
-- For `--harness codex`, `codex login` has created `$HOME/.codex/auth.json`.
+- For `--harness codex`, `codex login` has created `auth.json` under `$CODEX_HOME`, or `$HOME/.codex` when `CODEX_HOME` is unset.
 - For `--harness codex`, local Codex auth must include an access token, refresh token, and account ID.
 - A Docker, Podman, or Kubernetes gateway is available. Local builds require
   Docker or Podman; a prebuilt image does not require a local container engine.
@@ -107,7 +107,7 @@ The launcher:
 - Creates or updates the `github-gator` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-v2` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
-- For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
+- For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from that `auth.json`, and stores the refresh token as gateway-only refresh material.
 - For `--harness codex`, reuses gateway-managed refresh for `CODEX_AUTH_ACCESS_TOKEN`. Initial setup and explicit resets configure and rotate it once.
 - Passes the non-secret Codex account ID from host auth as `CODEX_ACCOUNT_ID`. The harness writes it literally into `auth.json` for local workspace discovery; access tokens remain opaque provider placeholders and refresh tokens remain gateway-only.
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.

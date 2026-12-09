@@ -383,6 +383,8 @@ expand_home_path() {
     local path="$1"
     case "$path" in
         \~) printf '%s' "$HOME" ;;
+        # Codex keeps its state under CODEX_HOME when that is set.
+        \~/.codex/*) printf '%s/%s' "${CODEX_HOME:-$HOME/.codex}" "${path#\~/.codex/}" ;;
         \~/*) printf '%s/%s' "$HOME" "${path#\~/}" ;;
         *) printf '%s' "$path" ;;
     esac
