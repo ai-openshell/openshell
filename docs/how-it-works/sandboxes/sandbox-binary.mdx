@@ -1,5 +1,4 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Inside the Sandbox Binary"
 sidebar-title: "Sandbox Binary"
@@ -36,7 +35,7 @@ With `seccomp_unotify`, the kernel passes simple numbers directly in the notific
 
 That access is tightly scoped:
 
-- **Same UID only:** The shim and the agent run as the same non-root user.
+- **Same UID only:** The shim and the agent run as the same UID (non-root in containers).
 - **Parent-to-child only:** The shim only reads from child processes it spawned.
 - **Read-only and capped:** The shim never writes to child memory and reads at most 64 KiB at a time.
 

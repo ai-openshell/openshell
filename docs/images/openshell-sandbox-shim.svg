@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="394" viewBox="0 0 1120 394" role="img" aria-labelledby="title desc">
-  <title id="title">OpenShell sandbox shim — Swiss cross-section</title>
-  <desc id="desc">Swiss technical cross-section showing the trusted supervisor on the left, the openshell-sandbox shim straddling the wall of the container or VM isolation boundary, the agent workload inside, and the Linux kernel primitives underneath.</desc>
+  <title id="title">OpenShell sandbox shim architecture</title>
+  <desc id="desc">Architecture diagram showing the trusted supervisor on the left, the openshell-sandbox shim at the edge of the container or VM isolation boundary, the agent workload inside, and the Linux kernel primitives underneath.</desc>
   <defs>
     <pattern id="dots4" width="14" height="14" patternUnits="userSpaceOnUse">
       <circle cx="2" cy="2" r="0.9" fill="#d4d4d8"/>
@@ -49,12 +49,12 @@
   <text x="540" y="48" class="eyebrow">02 / ISOLATION BOUNDARY — CONTAINER OR VM</text>
   <rect x="540" y="64" width="536" height="224" rx="6" fill="url(#dots4)" stroke="#a1a1aa" stroke-width="1.25" stroke-dasharray="5 4"/>
 
-  <!-- Sandbox Shim straddling boundary wall, crisp white + green bar -->
+  <!-- Sandbox Shim at boundary edge, crisp white + green bar -->
   <rect x="434" y="96" width="232" height="160" rx="6" class="card"/>
   <rect x="434" y="96" width="4" height="160" rx="2" fill="#76b900"/>
   <text x="456" y="130" class="heading">Sandbox shim</text>
   <text x="456" y="151" class="mono-muted">openshell-sandbox</text>
-  <text x="456" y="180" class="body">Straddles the boundary.</text>
+  <text x="456" y="180" class="body">Sits at the boundary edge.</text>
   <text x="456" y="199" class="body">Owns child lifecycle and</text>
   <text x="456" y="218" class="body">mediates network calls.</text>
 
@@ -70,7 +70,7 @@
   <!-- Agent Workload (dark ink contrast) -->
   <rect x="772" y="96" width="276" height="160" rx="6" class="card-ink"/>
   <text x="794" y="130" class="heading" style="fill:#ffffff">Agent workload</text>
-  <text x="794" y="151" class="mono-muted" style="fill:#a1a1aa">untrusted · non-root · zero caps</text>
+  <text x="794" y="151" class="mono-muted" style="fill:#a1a1aa">untrusted process</text>
   <text x="794" y="180" class="body" style="fill:#d4d4d8">Confined to approved files and</text>
   <text x="794" y="199" class="body" style="fill:#d4d4d8">syscalls. Direct network egress</text>
   <text x="794" y="218" class="body" style="fill:#d4d4d8">is blocked by the runtime.</text>
