@@ -32,8 +32,9 @@ sandboxes. Testkit doesn't install the gateway or its dependencies.
   four nextest workers in CI, except on the VM host lane.
 - **Feature suites** check behavior that needs a service or gateway setting,
   such as Keycloak. Each feature is a package in the `features` workspace.
-- **Driver suites** check behavior specific to one compute driver. Each driver
-  suite is its own workspace, such as `drivers/podman`.
+- **Driver suites** check behavior specific to one compute driver. The Docker,
+  Podman and VM driver suites live in `ai-openshell/desktop`
+  (`tests/suites/drivers`), with the drivers.
 
 See [Where a new test goes](#where-a-new-test-goes) before adding coverage.
 
@@ -65,10 +66,6 @@ On a host with virtualization support, build the installer inputs once with
 nix run .#openshell-test-runner -- run \
   --environment ubuntu-docker-rootful-keycloak --installer binaries \
   --family features --package keycloak-provider-refresh
-
-nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootful-userns-default --installer binaries \
-  --family drivers/podman
 ```
 
 To run a suite with the settings CI uses, name it in the CI matrix instead:
@@ -240,8 +237,8 @@ conformance suite. See
 [tests/suites/conformance/README.md](tests/suites/conformance/README.md).
 
 Suites live under `tests/suites/`, in Cargo workspaces with their own
-lockfiles: `conformance`, `features`, and one workspace per driver suite under
-`drivers/<driver>`. Run the `conformance` suites against a local Docker
+lockfiles: `conformance`, `features`, and the driver suites, which live in
+`ai-openshell/desktop`. Run the `conformance` suites against a local Docker
 gateway with:
 
 ```shell
@@ -274,7 +271,7 @@ contract and nothing a driver is free to change.
   sleep and hope.
 - If a behavior isn't documented, open an issue to document it. Don't write a
   test for it. A behavior that only some drivers have belongs in
-  `tests/suites/features` or `tests/suites/drivers`.
+  `tests/suites/features`; a behavior of one driver belongs in its own repository.
 - The only way to skip a test is `#[ignore = "<issue link>"]`, for a broken or
   flaky test.
 
@@ -284,11 +281,10 @@ Adapted from the handover notes in ai-openshell/openshell#4629 by Evan Lezar.
 
 `openshell-test-runner run` runs a test family inside a tmachine VM, against the
 OpenShell that the VM's installer set up. `--family` is the path of the
-workspace under `tests/suites/`, such as `conformance` or `drivers/podman`, and
-`--package` narrows it to some of its packages. It must name a workspace, so
-`drivers` alone fails. The `family` input of the `E2E Suites` workflow instead
-selects every row whose family is that name or lies under it, so `drivers`
-selects all the driver suites.
+workspace under `tests/suites/`, such as `conformance` or `features`, and
+`--package` narrows it to some of its packages. It must name a workspace. The
+`family` input of the `E2E Suites` workflow instead selects every row whose family
+is that name or lies under it.
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -329,8 +325,8 @@ Keep it above the test's own step timeouts, so those report first.
 `openshell-test-runner build --family <family> --out <dir>` builds a family's
 test bundle for the guest without booting a VM, and `run --bundle <dir>` runs
 it instead of building one. `--package` then selects the tests to run from the
-bundle, which must hold those packages. Branch E2E builds the `features` and
-`drivers/podman` bundles once and passes them to their rows this way. Two runs on one host
+bundle, which must hold those packages. Branch E2E builds the `features`
+bundle once and passes it to their rows this way. Two runs on one host
 need different `TMACHINE_SSH_PORT` values (default 2222). The installer
 inputs, such as the Debian package and the images, come from `artifacts/`,
 built by `nix run .#build-artifacts` or downloaded by CI.
@@ -509,7 +505,7 @@ against published core gateways.
 |---|---|
 | A public contract that applies to every driver | `tests/suites/conformance` |
 | A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
-| Driver-specific behavior | `tests/suites/drivers/<driver>`; use the Podman suite as a model. |
+| Driver-specific behavior | `tests/suites/drivers/<driver>` in `ai-openshell/desktop`. |
 | State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
 
 If your test needs an environment or suite that doesn't exist yet, ask a
@@ -684,11 +680,9 @@ after the driver. Each driver suite is its own workspace with its own lockfile,
 so a change to one driver's tests or dependencies doesn't touch another's. Add
 a new one to the `rust:format`, `rust:format:check` and `rust:lint` tasks, the
 matching lines in `branch-checks.yml`, `ALIGNED_WORKSPACES`, and the bundle
-builds in `branch-e2e.yml` and `rust-cache.yml`. The Docker and Podman driver
-suites (`tests/suites/drivers/{docker,podman}`) check what the driver does with
-a sandbox's containers when its workload stops or an ephemeral sandbox
-finishes. The Podman suite also compares OpenShell and direct Podman
-user-namespace mappings. The Kubernetes driver suite
+builds in `branch-e2e.yml` and `rust-cache.yml`. The Docker, Podman and VM driver
+suites live in `ai-openshell/desktop` (`tests/suites/drivers`), which runs them
+on the tmachine environments defined here. The Kubernetes driver suite
 (`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
 sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
@@ -715,14 +709,9 @@ nix run .#openshell-test-runner -- run \
 ```
 
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
-the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
-with every installer; CI runs it with `binaries`:
-
-```shell
-nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootless-userns-keep-id --installer binaries \
-  --family drivers/podman
-```
+the gateway with one user-namespace mode (`default`, `auto`, `keep-id` or
+`private`) and works with every installer; the desktop `drivers/podman` suite
+runs against them with `binaries`.
 
 #### Gateway overrides in an environment
 
