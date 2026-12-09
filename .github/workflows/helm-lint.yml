@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Helm Lint
+run-name: Hosted SDK and Helm validation for e414d2e55
 
 on:
   merge_group:
@@ -84,15 +85,16 @@ jobs:
     needs: [pr_metadata, helm_changes]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.helm_changes.outputs.should_run == 'true'
     runs-on: openshell-hosted-amd64-16
-    container:
-      image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
 
       - name: Install tools
         run: mise install --locked
@@ -105,3 +107,184 @@ jobs:
 
       - name: Run Helm chart unit tests
         run: mise run helm:test
+
+  mise-lockfile:
+    name: mise Lockfile
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Mark workspace as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Verify mise.lock is in sync with mise.toml
+        run: |
+          mise lock
+          if ! git diff --exit-code mise.lock; then
+            echo "::error::mise.lock is out of sync with mise.toml. Run 'mise lock' locally and commit the result." >&2
+            exit 1
+          fi
+
+
+  license-headers:
+    name: License Headers
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Check license headers
+        run: mise run license:check
+
+
+  python:
+    name: Python (${{ matrix.runner }})
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [openshell-hosted-amd64-16, openshell-hosted-arm64-16]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Format
+        run: mise run python:format:check
+
+      - name: Lint
+        run: mise run python:lint
+
+      - name: Typecheck
+        run: mise run python:typecheck
+
+      - name: Test
+        run: mise run test:python
+
+      - name: Test local gateway configuration helpers
+        run: |
+          bash tasks/scripts/test-gateway-pull-policy.sh
+          bash tasks/scripts/test-gateway-config.sh
+
+      - name: Test release qualification summary
+        run: mise run test:qualification-summary
+
+  go:
+    name: Go SDK
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Lint, build, test, proto-check
+        run: mise run go:ci
+
+
+  markdown:
+    name: Markdown
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Lint
+        run: mise run markdown:lint
+
+
+  sdk-typescript:
+    name: TypeScript SDK
+    needs: pr_metadata
+    if: needs.pr_metadata.outputs.should_run == 'true'
+    runs-on: openshell-hosted-amd64-16
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          version: "2026.9.9"
+          install: false
+          experimental: true
+
+      - name: Install tools
+        run: mise install --locked
+
+      - name: Check TypeScript SDK
+        run: mise run sdk:ts:ci
+
+      # Exercise the full release publish path (version stamp, dist-tag,
+      # prepublishOnly, tarball) without uploading. Uses the off-tag dev
+      # version, which validates the prerelease dist-tag branch too.
+      - name: Verify publishable artifact (dry-run)
+        env:
+          OPENSHELL_NPM_PUBLISH_ARGS: --dry-run
+        run: |
+          OPENSHELL_NPM_VERSION="$(uv run python tasks/scripts/release.py get-version --npm)" \
+            mise run sdk:ts:publish
