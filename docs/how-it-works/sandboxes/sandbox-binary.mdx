@@ -3,54 +3,54 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Inside the Sandbox Binary"
 sidebar-title: "Sandbox Binary"
-description: "How the openshell-sandbox binary enforces filesystem, process, and network controls on Linux, why container sandboxes run capability-free, and what the host kernel must provide."
+description: "How the openshell-sandbox shim enforces filesystem, process, and network controls on Linux, why container sandboxes run capability-free, and what the host kernel must provide."
 keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, Kubernetes, Pod Security"
 ---
 
-The `openshell-sandbox` binary runs inside the workload boundary alongside the agent. It launches the agent as an owned child process, confines filesystem and syscall access using Linux kernel primitives, and forwards network requests to the trusted supervisor for policy evaluation.
+The `openshell-sandbox` binary runs as a lightweight **sandbox shim** inside the workload boundary, sitting between the trusted supervisor and the untrusted agent. Like a container runtime shim, it owns the agent's process lifecycle (launch, exec, terminal streams, signals, and exit status), applies Linux kernel confinement before handing control to the agent, and mediates network operations back to the supervisor.
 
-Because container sandboxes share a host kernel with other workloads while VM-backed sandboxes run inside a dedicated guest kernel, `openshell-sandbox` separates the **shared network mediation layer** from the **container enforcement model** that confines untrusted code without elevated host privileges.
+Because container sandboxes share a host kernel with other workloads while VM-backed sandboxes run inside a dedicated guest kernel, the shim separates its **shared network mediation layer** from the **container enforcement model** that confines untrusted code without elevated host privileges.
 
 ## How Network Mediation Works
 
-Across runtimes, `openshell-sandbox` never makes policy decisions and holds no provider credentials. It intercepts outbound network operations, attaches trusted process identity, and forwards requests to the supervisor over the authenticated Sandbox Protocol.
+Across runtimes, the shim never makes policy decisions and holds no provider credentials. It intercepts outbound network operations, attaches trusted process identity, and forwards requests to the supervisor over the authenticated Sandbox Protocol.
 
 ### Seccomp User Notification (`seccomp_unotify`)
 
-`openshell-sandbox` installs a seccomp user-notification filter on the agent process to intercept TCP and DNS syscalls. When the agent opens a connection, the kernel pauses the syscall and notifies the sandbox broker, which forwards the request to the supervisor for policy evaluation before any traffic leaves the workload. This avoids requiring `CAP_NET_ADMIN` or in-container iptables rules.
+The shim installs a seccomp user-notification filter on the agent process to intercept TCP and DNS syscalls. When the agent opens a connection, the kernel pauses the syscall and notifies the shim, which forwards the request to the supervisor for policy evaluation before any traffic leaves the workload. This avoids requiring `CAP_NET_ADMIN` or in-container iptables rules.
 
 ### Binary Identity Inspection
 
-For each intercepted connection, `openshell-sandbox` resolves the calling executable through trusted `/proc` observations rather than command-line arguments. The supervisor pins each authorized executable path to its first runtime-observed SHA-256 digest (trust on first use) and denies connections if the digest changes. Policy can therefore authorize specific binaries rather than granting network access to every process in the workload.
+For each intercepted connection, the shim resolves the calling executable through trusted `/proc` observations rather than command-line arguments. The supervisor pins each authorized executable path to its first runtime-observed SHA-256 digest (trust on first use) and denies connections if the digest changes. Policy can therefore authorize specific binaries rather than granting network access to every process in the workload.
 
 ### Reading Child Syscall Arguments
 
-Under `seccomp_unotify`, the kernel delivers scalar syscall arguments in the notification struct, while pointer arguments—such as `connect` socket addresses and `openat` paths—remain in the notifying child's virtual memory. To inspect those destinations and paths, `openshell-sandbox` copies bounded memory slices from the child process it spawned.
+Under `seccomp_unotify`, the kernel delivers scalar syscall arguments in the notification struct, while pointer arguments (such as `connect` socket addresses and `openat` paths) remain in the notifying child's virtual memory. To inspect those destinations and paths, the shim copies bounded memory slices from the child process it spawned.
 
 This memory access is narrow by construction:
 
-- **Same UID only:** The broker and agent share the same non-root UID.
-- **Parent-to-child only:** The broker reads only from dumpable child processes it spawned.
-- **Read-only and bounded:** The broker never writes to child memory and caps each copy at 64 KiB.
+- **Same UID only:** The shim and agent share the same non-root UID.
+- **Parent-to-child only:** The shim reads only from dumpable child processes it spawned.
+- **Read-only and bounded:** The shim never writes to child memory and caps each copy at 64 KiB.
 
-`openshell-sandbox` tries `process_vm_readv` first. Under Kubernetes `RuntimeDefault` seccomp profiles, `process_vm_readv` returns `EPERM`, which is expected. The binary then falls back to reading `/proc/<tid>/mem` for the notifying child thread.
+The shim tries `process_vm_readv` first. Under Kubernetes `RuntimeDefault` seccomp profiles, `process_vm_readv` returns `EPERM`, which is expected. The shim then falls back to reading `/proc/<tid>/mem` for the notifying child thread.
 
 ## Container Enforcement (Capability-Free)
 
 On shared-kernel container runtimes (Docker, Podman, and standard Kubernetes pods), giving the workload container root privileges, Linux capabilities (`CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`), or host-level permissions expands the blast radius if an agent escapes its container.
 
-OpenShell therefore enforces container sandboxes with zero Linux capabilities under Kubernetes Restricted Pod Security Standards:
+OpenShell therefore runs the shim with zero Linux capabilities under Kubernetes Restricted Pod Security Standards:
 
-- **Process ownership and self-protection:** `openshell-sandbox` runs as a single non-root UID/GID with `no_new_privs=1`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Before handling bootstrap material or launching the agent, the broker sets `PR_SET_DUMPABLE(0)` on itself so the child process cannot inspect or attach to the broker's memory.
-- **Filesystem confinement (Landlock):** Before executing the agent, `openshell-sandbox` applies a Landlock LSM ruleset (ABI v3 or newer) to the child process. Landlock restricts which paths the agent can read, write, execute, or truncate without mount namespaces or `CAP_SYS_ADMIN`. Once applied, the child cannot relax the ruleset, so filesystem policy changes require recreating the sandbox.
-- **Static syscall filtering (seccomp BPF):** In addition to `seccomp_unotify`, `openshell-sandbox` blocks dangerous syscalls on the child process, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and nested seccomp filter replacement.
+- **Process ownership and self-protection:** The shim runs as a single non-root UID/GID with `no_new_privs=1`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Before handling bootstrap material or launching the agent, the shim sets `PR_SET_DUMPABLE(0)` on itself so the child process cannot inspect or attach to the shim's memory.
+- **Filesystem confinement (Landlock):** Before executing the agent, the shim applies a Landlock LSM ruleset (ABI v3 or newer) to the child process. Landlock restricts which paths the agent can read, write, execute, or truncate without mount namespaces or `CAP_SYS_ADMIN`. Once applied, the child cannot relax the ruleset, so filesystem policy changes require recreating the sandbox.
+- **Static syscall filtering (seccomp BPF):** In addition to `seccomp_unotify`, the shim blocks dangerous syscalls on the child process, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and nested seccomp filter replacement.
 - **Outer network fence:** The container runtime denies direct workload egress (for example, a zero-egress Kubernetes `NetworkPolicy` allowing only supervisor ingress to the workload's boundary port).
 
 ## Host Kernel and Node Requirements
 
-On startup, `openshell-sandbox` runs a qualification probe to verify that the host kernel, container runtime, and pod specification provide every primitive required for capability-free container enforcement.
+On startup, the shim runs a qualification probe to verify that the host kernel, container runtime, and pod specification provide every primitive required for capability-free container enforcement.
 
-| Requirement | Expected value | Why `openshell-sandbox` needs it |
+| Requirement | Expected value | Why the shim needs it |
 |---|---|---|
 | Non-root, capability-free pod | `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `RuntimeDefault` seccomp | Matches Kubernetes Restricted Pod Security Standards and keeps the workload boundary unprivileged. |
 | Landlock LSM | ABI v3 or newer | Enforces filesystem read, write, execute, and file truncation rules without `CAP_SYS_ADMIN`. |
