@@ -46,9 +46,6 @@ WORKFLOWS: list[str] = [
     "build-runtime-binaries.yml",
     "ci-image.yml",
     "docker-build.yml",
-    "e2e-docker-test.yml",
-    "e2e-podman-test.yml",
-    "e2e-vm-test.yml",
     "package-release-binaries.yml",
     "release-canary.yml",
     "release-dev.yml",
@@ -66,9 +63,6 @@ REUSABLE_WORKFLOWS: set[str] = {
     "build-gateway-binaries.yml",
     "build-runtime-binaries.yml",
     "docker-build.yml",
-    "e2e-docker-test.yml",
-    "e2e-podman-test.yml",
-    "e2e-vm-test.yml",
     "package-release-binaries.yml",
 }
 

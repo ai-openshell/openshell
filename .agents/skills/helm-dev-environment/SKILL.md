@@ -346,10 +346,7 @@ Kubernetes compute-driver spans under their distinct service names, along with
 Agent Sandbox controller reconciliation spans linked through the Sandbox
 trace-context annotation. The same command exposes OTLP/gRPC on
 `http://127.0.0.1:4317` and, when deployed, the Kubernetes gateway on
-`http://127.0.0.1:8090`. The local `gateway`, `gateway:docker`,
-`gateway:podman`, and `gateway:vm` tasks enable trace export, OCSF log export,
-and the agent trace relay only when `OPENSHELL_DEV_OTLP_ENDPOINT` is set, for
-example `OPENSHELL_DEV_OTLP_ENDPOINT=http://127.0.0.1:4317`.
+`http://127.0.0.1:8090`.
 Spans an agent exports from inside a sandbox arrive through the supervisor's
 relay with `openshell.telemetry.source=agent` and share `openshell.sandbox.id`
 with that sandbox's supervisor spans.

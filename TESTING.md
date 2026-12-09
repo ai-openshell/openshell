@@ -40,8 +40,7 @@ See [Where a new test goes](#where-a-new-test-goes) before adding coverage.
 
 ### Run against a local gateway
 
-With Docker available, `mise run e2e:testkit` starts a gateway and runs
-conformance. To use a gateway you've already set up, select it with
+To run conformance against a gateway you've already set up, select it with
 `OPENSHELL_GATEWAY` (or use the active gateway) and run conformance with nextest:
 
 ```shell
@@ -238,12 +237,7 @@ conformance suite. See
 
 Suites live under `tests/suites/`, in Cargo workspaces with their own
 lockfiles: `conformance`, `features`, and the driver suites, which live in
-`ai-openshell/desktop`. Run the `conformance` suites against a local Docker
-gateway with:
-
-```shell
-mise run e2e:testkit
-```
+`ai-openshell/desktop`.
 
 Workspaces that build root crates through path dependencies must lock shared
 crates at the versions in the root `Cargo.lock`; otherwise CI can build against
@@ -459,10 +453,6 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption gateway-restart
 ```
 
-tmachine doesn't run the VM driver yet (#5918), so `mise run e2e:vm` runs the
-`seed` tests, restarts its gateway, and runs the `verify` tests itself. It sets
-`OPENSHELL_TEST_VM_STATE_DIR` for checks on the VM driver's state.
-
 The `upgrade` disruption installs the candidate over a released package. Use the
 `deb-upgrade-source` installer, or `rpm-upgrade-source` on `fedora-podman-rootless` or
 `fedora-podman-rootful`, which installs the latest release as the baseline.
@@ -482,7 +472,7 @@ nix run .#openshell-test-runner -- run \
 
 ### E2E Python image (`e2e/workload/`)
 
-`mise run e2e:python-image:build` builds `openshell/e2e-python:dev` from
+`tasks/scripts/e2e-build-workload.sh` builds `openshell/e2e-python:dev` from
 `e2e/workload/Dockerfile`; `testkit::python_image()` and the Rust Docker
 harness select it for tests that need Python, Git, curl, openssl, or the
 `sandbox` user. This Noble-based fixture also has a writable `/sandbox/.venv`.
@@ -537,14 +527,6 @@ errors fail immediately. Retry only transient connection failures and
 documented readiness responses, and include the last observation in timeout
 diagnostics.
 
-Verify exposed-service tests in both the default local mode and the
-CI-equivalent HTTPS mode:
-
-```shell
-mise run e2e:rust
-OPENSHELL_ENABLE_LOOPBACK_SERVICE_HTTP=false mise run e2e:rust
-```
-
 When more than one test needs this behavior, put the transport in the shared
 Rust e2e harness and require callers to use it instead of duplicating DNS,
 HTTP `Host`, TLS SNI, and mTLS handling.
@@ -559,23 +541,17 @@ Suites:
   `openshell-conformance` against the lane's gateway and writes a JUnit report
   under `results/`; set `OPENSHELL_CONFORMANCE_BIN` to use a prebuilt program,
   as Branch E2E does with the static build it makes once per architecture.
-  The Docker and Podman runners build `openshell/e2e-python:dev` for it; the
-  Kubernetes and VM runners set `OPENSHELL_TEST_PYTHON_IMAGE` to a pullable
+  The Kubernetes runner sets `OPENSHELL_TEST_PYTHON_IMAGE` to a pullable
   Python image unless it is already set. The
   installed-artifact conformance lanes run the same crate through
   `openshell-test-runner` (see above).
-- Driver suites (`--features e2e-docker`, `e2e-podman`, `e2e-kubernetes`, or
-  `e2e-vm`) - conformance plus the common and driver-specific coverage for
-  the selected deployment.
-- Docker suite (`--features e2e-docker`) - includes Docker-only coverage such as Dockerfile image builds and Docker preflight checks.
-- Docker GPU suite (`--features e2e-docker-gpu`) - Docker suite plus GPU sandbox smoke coverage.
-- VM suite (`--features e2e-vm`) - runs e2e tests on a VM.
+- Kubernetes suite (`--features e2e-kubernetes`) - conformance plus the common
+  and Kubernetes-specific coverage. The Docker, Podman and VM suites live in
+  `ai-openshell/desktop`.
 - Kubernetes credential-driver suite (`--features e2e-kubernetes-credential-drivers`) - targeted Kubernetes Secrets and Vault provider credential storage coverage.
 
-The Docker, Podman, Kubernetes, and VM runners execute conformance before
-their Rust tests; a run with no conformance tests fails. Set the driver's
-feature variable (`OPENSHELL_E2E_DOCKER_FEATURES`, `OPENSHELL_E2E_PODMAN_FEATURES`,
-`OPENSHELL_E2E_KUBERNETES_FEATURES`, or `OPENSHELL_E2E_VM_FEATURES`) to
+The Kubernetes runner executes conformance before its Rust tests; a run with
+no conformance tests fails. Set `OPENSHELL_E2E_KUBERNETES_FEATURES` to
 `e2e-conformance-only` to skip the Rust tests; the runner logs a notice when
 it skips them. Unset or empty values select the driver's default Rust
 features. The selector is handled by the runner; it is not a Cargo feature.
@@ -585,22 +561,6 @@ invoke `openshell-conformance run` directly.
 
 ```shell
 OPENSHELL_E2E_KUBERNETES_FEATURES=e2e-conformance-only mise run e2e:kubernetes
-```
-
-GPU device-selection tests compare OpenShell sandboxes against a plain Docker or
-Podman container that requests `--device nvidia.com/gpu=all`. The probe image
-defaults to the image used by the `gateway` stage in
-`deploy/docker/Dockerfile.images`; set `OPENSHELL_E2E_GPU_PROBE_IMAGE` to
-override it. Per-device checks run only for NVIDIA CDI device IDs reported by
-the runtime's discovered devices list, so WSL2 hosts that expose only
-`nvidia.com/gpu=all` skip the index-based cases. Exact CDI device selection is
-passed through `--driver-config-json` with the active Docker or Podman driver
-key.
-
-Run the Docker-backed Rust CLI e2e suite:
-
-```shell
-mise run e2e:docker
 ```
 
 Run the conformance suite against the gateway selected in your OpenShell CLI
@@ -621,14 +581,6 @@ start. The test suite does not provision a gateway or select a compute driver.
 Set `OPENSHELL_BIN` to another executable to test a different prebuilt CLI.
 [tests/testkit/README.md](tests/testkit/README.md) covers gateway selection and
 cleanup.
-
-Gateway-backed Rust E2E tasks run the conformance suite against the configured
-gateway, then run any lane-specific Rust tests that still apply.
-Run the Podman-backed Rust CLI e2e suite:
-
-```shell
-mise run e2e:podman
-```
 
 The `nix run` commands below need the local Nix setup in
 [CONTRIBUTING.md](CONTRIBUTING.md#nix-setup).
@@ -765,23 +717,6 @@ nix run .#openshell-test-runner -- run \
   --family features --package oci-image
 ```
 
-The shared suite also runs in the existing ARM64 Docker E2E workflow for
-branch checks and both release workflows. That interim lane compiles the same
-test crate natively and uses the architecture-matched prebuilt candidate CLI
-and gateway plus the candidate multi-architecture sandbox and supervisor
-images through `e2e/with-docker-gateway.sh`. The tmachine lanes still use
-x86_64 artifacts; they do not replace ARM64 image coverage.
-
-Run it against a local Docker or Podman gateway:
-
-```shell
-mise run e2e:oci-image
-mise run e2e:oci-image:podman
-```
-
-Both tasks set `OPENSHELL_TEST_CONTAINER_ENGINE`, the command that builds test
-images into the gateway's image store.
-
 The `host-gateway` feature suite (`tests/suites/features/host-gateway`) checks
 that a sandbox from the Python test image reaches a server the test runs on the
 host through `host.openshell.internal`. CI runs it on Docker rootful, Podman
@@ -831,12 +766,6 @@ the service URL's host as the Host header, so the test machine doesn't resolve
 service hosts. CI runs it on Docker rootful and Podman rootful and rootless. The
 Helm chart turns gateway service routing off, so the K3s installers have no
 service URLs.
-
-Run the VM-backed Rust CLI e2e suite:
-
-```shell
-mise run e2e:vm
-```
 
 ### Kubernetes E2E (`e2e/rust/e2e-kubernetes.sh`)
 

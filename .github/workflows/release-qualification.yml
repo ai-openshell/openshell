@@ -120,26 +120,6 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  docker-e2e:
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-docker-test.yml
-    with:
-      image-tag: ${{ inputs.source-sha }}
-      checkout-ref: ${{ inputs.source-sha }}
-      runner: ubuntu-24.04-arm
-
-  vm-e2e:
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-vm-test.yml
-    with:
-      checkout-ref: ${{ inputs.source-sha }}
-
   protobuf-compatibility:
     name: Protobuf Compatibility
     runs-on: ubuntu-24.04
@@ -178,8 +158,6 @@ jobs:
       - conformance-integration
       - continuity-integration
       - feature-specific-integration
-      - docker-e2e
-      - vm-e2e
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -196,13 +174,11 @@ jobs:
         env:
           CONFORMANCE_RESULT: ${{ needs.conformance-integration.result }}
           CONTINUITY_RESULT: ${{ needs.continuity-integration.result }}
-          DOCKER_E2E_RESULT: ${{ needs.docker-e2e.result }}
           FEATURE_INTEGRATION_RESULT: ${{ needs.feature-specific-integration.result }}
           IS_PRERELEASE: ${{ inputs.is-prerelease }}
           PROTO_COMPATIBILITY_RESULT: ${{ needs.protobuf-compatibility.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
           SOURCE_SHA: ${{ inputs.source-sha }}
-          VM_E2E_RESULT: ${{ needs.vm-e2e.result }}
         run: |
           set -euo pipefail
           current_profile_passed=$(tasks/scripts/generate-qualification-summary.sh qualification-summary.json)
@@ -229,8 +205,6 @@ jobs:
             echo "| Conformance integration | ${CONFORMANCE_RESULT} |"
             echo "| Continuity integration | ${CONTINUITY_RESULT} |"
             echo "| Feature integration | ${FEATURE_INTEGRATION_RESULT} |"
-            echo "| Docker E2E | ${DOCKER_E2E_RESULT} |"
-            echo "| VM E2E | ${VM_E2E_RESULT} |"
             echo
             echo "Codex Security and Compatibility Review are temporarily disabled pending fixes."
           } >> "${GITHUB_STEP_SUMMARY}"
