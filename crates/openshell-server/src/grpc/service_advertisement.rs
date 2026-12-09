@@ -157,7 +157,12 @@ pub async fn accept(
     report: &SupervisorServiceAdvertisement,
 ) -> Result<(), Status> {
     if !state.config.supervisor_app_listener.enabled {
-        return Ok(());
+        if report.routes.is_empty() {
+            return Ok(());
+        }
+        return Err(Status::failed_precondition(
+            "supervisor app listener is disabled",
+        ));
     }
     if report.routes.len() > MAX_ROUTES {
         return Err(Status::resource_exhausted(
@@ -370,11 +375,12 @@ pub(super) async fn current_sandbox_from(
     };
     let sandbox: Sandbox = crate::persistence::decode_record(sandbox)
         .map_err(|_| Status::internal("invalid sandbox record"))?;
-    if sandbox
-        .metadata
-        .as_ref()
-        .is_some_and(|m| m.deletion_time.is_some())
-        || runtime_identity(&sandbox)? != record.runtime_identity
+    if sandbox.metadata.as_ref().is_some_and(|m| {
+        m.deletion_time.is_some()
+            || m.annotations
+                .get(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION)
+                .is_some_and(|instance| instance != &record.supervisor_instance_id)
+    }) || runtime_identity(&sandbox)? != record.runtime_identity
     {
         return Ok(None);
     }
@@ -958,6 +964,21 @@ mod tests {
             .await
             .unwrap();
         assert!(accept(&state, &owner, &report).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_listener_refuses_to_acknowledge_nonempty_installation() {
+        let (mut state, owner, report) = installed_fixture().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .supervisor_app_listener
+            .enabled = false;
+        let status = accept(&state, &owner, &report).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        accept(&state, &owner, &SupervisorServiceAdvertisement::default())
+            .await
+            .unwrap();
     }
 
     #[test]
