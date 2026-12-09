@@ -6,31 +6,17 @@ Dec 4, 2026 · @Drew Newberry
 
 Local implementation plan for [Move Sandbox Logging to the Supervisor (Data Plane), #5948](https://github.com/ai-openshell/openshell/issues/5948). This supplied plan replaces the earlier locally drafted plan. It is an unnumbered planning note, not an accepted RFC.
 
-Branch: `feat/5948-supervisor-log-storage/TaylorMutch`, based on [PR #6183](https://github.com/ai-openshell/openshell/pull/6183) at `2c7309a08f59463434bf170a405fbecdd6eda09b`. The pre-rebase implementation is retained in recovery stash `60f1c4e50c6cc090615167a2131bf6210751fec6`.
+## Implementation scope
 
-## Local implementation status
+The logging branch is based directly on shared-supervisor endpoint registration (#6364). Envoy discovery (#6184) is independent of this implementation. This draft implements phase 1 and phase 2; #5948 remains open for the remaining work.
 
-The local cutover is implemented across supervisor capture/storage, reverse-relay log reads, gateway history/watch proxying, gateway record forwarding, and CLI/TUI consumers. Supervisor stores use bounded recent memory, rotated NDJSON files, persisted cursor recovery, and a common log/event sequence. Dedicated and shared instances use the same directory setting. Native OCSF data is retained in the history envelope alongside interactive shorthand.
+The supervisor captures sandbox logs and events in a bounded memory tail and rotated NDJSON files. Gateways proxy history/watch requests and forward gateway-originated records through bounded queues. Gateway history buses, cursor allocation and `PushSandboxLogs` are removed, with no interim ingestion fallback.
 
-Gateway per-sandbox log/event history, broadcast channels, the cursor allocator and its sweeper, and PushSandboxLogs are removed. Gateway-originated records use bounded best-effort forwarding to the supervisor. There is no compatibility ingestion path or rollout flag. Log-only requests without an owner fail explicitly; provisioning watches continue status observation while logging is unavailable. Pre-owner platform events remain available through native platform diagnostics rather than gateway replay. Operator files/collectors provide post-mortem access when no supervisor remains.
+Hardening adds configurable storage quotas and retention, shared disk budgets, persisted cursors, bounded reads, forwarding and reader metrics, and container-restart storage mounts. Phase 2 mirrors a bounded authenticated tail into sandbox memory for best-effort recovery. Recovered records remain explicitly unverified for freshness and completeness. The sandbox copy is never authoritative.
 
-Before rebasing, validation passed: 797 core tests, 324 supervisor tests, 153 process-supervisor tests, 97 TUI tests, 77 SDK mock tests, one CLI gRPC integration test, and two rebuilt Docker conformance tests that retrieve supervisor logs. The gateway run passed 2,968 tests with 52 ignored; its public schema inventory was updated for the protocol cutover and passed a focused recheck. Durable-storage fingerprints are unchanged. Affected-package Clippy, Rust formatting, Markdown/Mermaid validation, and lockfile checks passed.
+A five-minute GKE correctness comparison used two sandboxes in each of two isolated namespaces. Main and the candidate each produced 60 controlled DNS records and 30 TCP-denial records, with equal normalized content and matching history/follow/resume results. See the [comparison report](https://github.com/ai-openshell/openshell/blob/8db3272ecc613386a4f86f0d8f3048f17ad6047a/tests/performance/service-exposure/reports/logging-api-comparison-20261208.md) for the tested revisions and scope. This result predates the latest parent restack; it is not a scale test or full native OCSF schema validation.
 
-After rebasing onto PR #6183, 3,028 gateway tests passed with 56 ignored; the combined public schema fingerprint passed a focused recheck and durable fingerprints remain unchanged. All 326 supervisor tests and all 153 process-supervisor tests passed. One SSH test stalled in the parallel process-suite run, passed in isolation, and the complete process suite passed serially. Rust formatting, Markdown lint, and lockfile validation/alignment passed. Rebuilt matching gateway, supervisor, and sandbox artifacts passed both Docker logging conformance cases: credential endpoint mismatch and fail-closed middleware denial. Performance harness integration remains deferred.
-
-Performance-suite integration, the sandbox mirror, and object storage are not included in this phase. Coordinate logging metric names, bounded labels, storage/queue/drop measurements, and reader outcomes with [#6211](https://github.com/ai-openshell/openshell/issues/6211).
-
-## Remaining work against the supplied plan
-
-The core phase 1 cutover is implemented. Remaining hardening and later phases are:
-
-- Phase 1 hardening: emit a retention event when rotation removes history; expose operator-configurable sizing/rotation limits; settle persistent-directory provisioning and cleanup on sandbox deletion, including shared-supervisor storage budgets. Add log-specific multi-replica, actual gateway-process restart, and ownership-transition integration coverage. Existing tests cover local storage reopen, service reconstruction, generic peer relays, and the direct log path.
-- Phase 2: mirror recent history into the sandbox, distribute and rotate integrity secrets, verify chains during bounded defensive recovery, preserve cursor continuity where possible, and add recovered/verified provenance to storage, APIs, and clients. Decide whether and where to anchor the newest checkpoint to detect tail truncation.
-- Phase 3: add the storage backend trait, explicit filesystem/object-storage configuration, segment shipping and retrieval across supervisor ownership changes, destination credentials, retention, and shipping backpressure. Local directory storage and reopening surviving files already work; automatic durable storage integration does not.
-- Observability: export supervisor ingestion, queue, drop, storage, retention, and reader metrics under #6211. Gateway forwarding-drop metrics and supervisor in-stream loss warnings exist, but do not provide complete supervisor metrics.
-- Performance qualification: bring in the performance harness later and compare gateway scaling against the pinned PR #6183 revision, including supervisor resource costs and log loss.
-
-Pre-supervisor events currently rely on native platform diagnostics. Post-mortem API reads require a live supervisor; otherwise operators need surviving files or external collection. Automatic continuity after loss of a supervisor's storage remains later work. Mixed-version gateway ingestion fallback is intentionally excluded by the direct-cutover decision.
+Phase 3 is not implemented: durable storage backends, segment shipping and durable cross-supervisor retrieval remain out of scope. Local storage surviving a container restart is supported; replacement durability depends on operator-provided storage. Pre-supervisor events still rely on native platform diagnostics, and post-mortem API reads require an available owning supervisor.
 
 ## Summary
 

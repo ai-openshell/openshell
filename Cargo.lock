@@ -5642,6 +5642,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "miette",
  "openshell-core",
+ "openshell-crypto",
  "openshell-isolation-interface",
  "openshell-ocsf",
  "openshell-ocsf-validate",
@@ -5661,6 +5662,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

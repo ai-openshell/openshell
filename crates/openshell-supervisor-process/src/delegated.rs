@@ -26,6 +26,7 @@ pub struct BoundaryAccess {
     terminating: Arc<AtomicBool>,
     ssh_task: Option<tokio::task::JoinHandle<()>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    mirror_task: Option<tokio::task::JoinHandle<()>>,
     session_readiness: Option<tokio::sync::watch::Receiver<bool>>,
     main_session: Option<Arc<crate::main_session::MainSession>>,
 }
@@ -74,6 +75,9 @@ impl Drop for BoundaryAccess {
         if let Some(task) = self.session_task.take() {
             task.abort();
         }
+        if let Some(task) = self.mirror_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -117,6 +121,13 @@ pub async fn start_boundary_access(
     )
     .await?;
 
+    // Start after fallible attachment/SSH setup, so a failed launch cannot
+    // detach a mirror task that keeps the instance's writer lock alive.
+    let mirror_task = match &logs {
+        Some(logs) => logs.start_mirroring(port_forward.clone()).await,
+        None => None,
+    };
+
     // Gateway authentication, forwarding, and readiness do not depend on SSH
     // or the host OS. Acceptance remains false until the gateway authenticates
     // this supervisor, and reconnects retain main's retry behavior.
@@ -145,6 +156,7 @@ pub async fn start_boundary_access(
         _ => (None, None),
     };
     Ok(BoundaryAccess {
+        mirror_task,
         instance_id,
         terminating,
         ssh_task,
@@ -446,6 +458,7 @@ mod tests {
     async fn expected_post_exit_attachment_is_preserved_for_remote_main() {
         let main_session = crate::main_session::MainSession::inert();
         let access = BoundaryAccess {
+            mirror_task: None,
             instance_id: "instance".to_string(),
             terminating: Arc::new(AtomicBool::new(false)),
             ssh_task: None,

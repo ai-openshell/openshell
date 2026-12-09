@@ -6,6 +6,51 @@ use openshell_core::proto::{
 };
 use openshell_core::supervisor_logs::read_reply;
 
+#[test]
+fn request_metrics_release_active_gauge_on_completion_and_cancellation() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let mut completed = RequestMetrics::new("history");
+        completed.code = tonic::Code::Ok;
+        drop(completed);
+        drop(RequestMetrics::new("watch"));
+        let text = handle.render();
+        for operation in ["history", "watch"] {
+            assert!(text.contains(&format!(
+                "openshell_supervisor_log_active_requests{{operation=\"{operation}\"}} 0\n"
+            )));
+        }
+        assert!(text.lines().any(
+            |line| line.starts_with("openshell_supervisor_log_requests_total{")
+                && line.contains("operation=\"history\"")
+                && line.contains("code=\"Ok\"")
+                && line.ends_with(" 1")
+        ));
+        assert!(text.lines().any(
+            |line| line.starts_with("openshell_supervisor_log_requests_total{")
+                && line.contains("operation=\"watch\"")
+                && line.contains("code=\"Cancelled\"")
+                && line.ends_with(" 1")
+        ));
+    });
+}
+
+#[test]
+fn log_settings_are_bounded_and_reject_unknown_or_inconsistent_limits() {
+    assert!(parse_settings("{}").is_ok());
+    assert!(parse_settings(r#"{"limits":{"segment_age_secs":60},"mirror_bytes":65536}"#).is_ok());
+    for settings in [
+        r#"{"limits":{"memory_bytes":1}}"#,
+        r#"{"mirror_bytes":1048576}"#,
+        r#"{"mirror_interval_secs":0}"#,
+        r#"{"total_disk_bytes":1}"#,
+        r#"{"unknown":true}"#,
+    ] {
+        assert!(parse_settings(settings).is_err(), "{settings}");
+    }
+}
+
 fn line(message: &str) -> SandboxLogLine {
     SandboxLogLine {
         sandbox_id: "sb-a".into(),
@@ -14,6 +59,127 @@ fn line(message: &str) -> SandboxLogLine {
         message: message.into(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn handoff_recovers_over_the_sandbox_protocol_and_renders_provenance() {
+    let cache = Arc::new(Mutex::new(Vec::new()));
+    let connector = openshell_sandbox_backend::test_support::log_mirror(cache.clone());
+    let old_root = tempfile::tempdir().unwrap();
+    let (old_sink, old_worker) = LogRuntime::prepare(old_root.path(), "sb-a").unwrap();
+    let old = old_sink.runtime.clone().unwrap();
+    old.install_integrity("sandbox-lifetime private identity")
+        .unwrap();
+    let old_worker = tokio::spawn(old_worker.run());
+    old_sink.capture(line("before handoff\u{1b}[31m"));
+    old.checkpoint().await.unwrap();
+    let cursor = old
+        .access(|store| Ok(store.tail(1)[0].cursor()))
+        .await
+        .unwrap();
+    let mirror_job = old.start_mirroring(connector.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cache.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    mirror_job.abort();
+    let _ = mirror_job.await;
+    drop(old_sink);
+    old_worker.await.unwrap();
+
+    let new_root = tempfile::tempdir().unwrap();
+    let (new_sink, new_worker) = LogRuntime::prepare(new_root.path(), "sb-a").unwrap();
+    let new = new_sink.runtime.clone().unwrap();
+    new.install_integrity("sandbox-lifetime private identity")
+        .unwrap();
+    let new_worker = tokio::spawn(new_worker.run());
+    new_sink.capture(line("new supervisor startup"));
+    let mirror_job = new.start_mirroring(connector.clone()).await.unwrap();
+    let logs = history(&new, GetSandboxLogsRequest::default()).await;
+    let recovered = logs
+        .iter()
+        .find(|line| line.message.starts_with("before handoff"))
+        .unwrap();
+    assert_eq!(
+        recovered.provenance,
+        openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32
+    );
+    assert!(!recovered.message.contains('\u{1b}'));
+    let startup = logs
+        .iter()
+        .find(|line| line.message == "new supervisor startup")
+        .unwrap();
+    assert_eq!(
+        startup.provenance,
+        openshell_core::proto::SandboxLogProvenance::Live as i32
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.message.contains("LogHistoryRecovered"))
+    );
+    let page = new
+        .access(move |store| store.read_after(Some(&cursor), 100))
+        .await
+        .unwrap();
+    assert!(!page.records.is_empty());
+    mirror_job.abort();
+    let _ = mirror_job.await;
+    drop(new_sink);
+    new_worker.await.unwrap();
+    drop(new);
+
+    // Even a different valid snapshot must never replace surviving local history.
+    *cache.lock().unwrap() = b"malformed and untrusted".to_vec();
+    let (sink, worker) = LogRuntime::prepare(new_root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    runtime
+        .install_integrity("sandbox-lifetime private identity")
+        .unwrap();
+    let worker = tokio::spawn(worker.run());
+    let mirror_job = runtime.start_mirroring(connector).await.unwrap();
+    let logs = history(&runtime, GetSandboxLogsRequest::default()).await;
+    assert!(
+        logs.iter()
+            .any(|line| line.message == "new supervisor startup")
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.message.contains("LogHistoryRejected"))
+    );
+    mirror_job.abort();
+    let _ = mirror_job.await;
+    drop(sink);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_mirror_cannot_erase_local_startup_records() {
+    let cache = Arc::new(Mutex::new(
+        br#"{"records":[],"version":1,"tag":"forged"}"#.to_vec(),
+    ));
+    let connector = openshell_sandbox_backend::test_support::log_mirror(cache);
+    let root = tempfile::tempdir().unwrap();
+    let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    runtime.install_integrity("private identity").unwrap();
+    let worker = tokio::spawn(worker.run());
+    sink.capture(line("trusted startup"));
+    let mirror_job = runtime.start_mirroring(connector).await.unwrap();
+    let logs = history(&runtime, GetSandboxLogsRequest::default()).await;
+    assert!(logs.iter().any(|line| line.message == "trusted startup"));
+    assert!(
+        logs.iter()
+            .any(|line| line.message.contains("LogHistoryRejected"))
+    );
+    assert!(logs.iter().all(|line| line.provenance == openshell_core::proto::SandboxLogProvenance::Live as i32));
+    mirror_job.abort();
+    let _ = mirror_job.await;
+    drop(sink);
+    worker.await.unwrap();
 }
 
 fn serve(

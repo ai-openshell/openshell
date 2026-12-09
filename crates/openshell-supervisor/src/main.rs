@@ -223,6 +223,10 @@ struct Args {
     )]
     log_directory: PathBuf,
 
+    /// JSON supervisor log limits and inactive-history retention settings.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_LOG_SETTINGS", default_value = "{}")]
+    log_settings: String,
+
     /// OTLP collector endpoint for supervisor trace export.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_ENDPOINT)]
     otlp_endpoint: Option<String>,
@@ -710,6 +714,8 @@ fn main() -> Result<()> {
     );
 
     let mut args = Args::parse();
+    openshell_supervisor_process::log_store::runtime::configure(&args.log_settings)
+        .into_diagnostic()?;
     openshell_supervisor_process::log_store::runtime::set_directory(args.log_directory.clone())
         .into_diagnostic()?;
     if args.mode == SupervisorMode::Shared {
@@ -850,6 +856,16 @@ fn main() -> Result<()> {
                     sandbox_id,
                 )
                 .into_diagnostic()?;
+            if let Some(identity) = isolation_inputs
+                .as_ref()
+                .and_then(|(_, _, auth, _, _)| auth.ssh_host_private_key.as_ref())
+            {
+                sink.runtime
+                    .as_ref()
+                    .expect("prepared runtime")
+                    .install_integrity(identity.expose_secret())
+                    .into_diagnostic()?;
+            }
             let layer =
                 openshell_supervisor_process::log_capture::LogLayer::from_sink(sink.clone());
             Some((sink, layer, tokio::spawn(worker.run())))
@@ -909,6 +925,7 @@ fn main() -> Result<()> {
             .metrics
             .bind_address(args.runtime_listen, managed_metrics);
         metrics = Some(Exporters::start(metrics_bind_address, metrics_otlp.as_ref()).await?);
+        openshell_supervisor::metrics::set_managed_sandboxes(usize::from(args.sandbox_id.is_some()));
 
         let workdir = args.workdir.clone();
         let (command, interactive, await_main_process_attachment) = if !args.command.is_empty() {
@@ -1062,6 +1079,7 @@ fn main() -> Result<()> {
             }
         }
     });
+    openshell_supervisor::metrics::set_managed_sandboxes(0);
     // Flush exports before `process::exit` skips destructors.
     if let Some(metrics) = metrics {
         runtime.block_on(metrics.shutdown());

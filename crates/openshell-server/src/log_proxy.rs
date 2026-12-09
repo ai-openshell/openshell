@@ -19,19 +19,40 @@ use crate::ServerState;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug)]
+pub struct ForwardError {
+    pub stage: &'static str,
+    pub status: Status,
+}
+
 async fn open(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     operation: Operation,
 ) -> Result<DuplexStream, Status> {
+    open_classified(state, sandbox_id, operation)
+        .await
+        .map_err(|error| error.status)
+}
+
+async fn open_classified(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+    operation: Operation,
+) -> Result<DuplexStream, ForwardError> {
     if !state.supervisor_sessions.has_session(sandbox_id)
         && crate::supervisor_session::remote_supervisor_owner(state, sandbox_id)
-            .await?
+            .await
+            .map_err(|status| ForwardError {
+                stage: "owner_lookup",
+                status,
+            })?
             .is_none()
     {
-        return Err(Status::unavailable(
-            "sandbox has no live supervisor session",
-        ));
+        return Err(ForwardError {
+            stage: "no_owner",
+            status: Status::unavailable("sandbox has no live supervisor session"),
+        });
     }
     let (channel_id, receiver) = crate::supervisor_session::open_routed_relay_with_target(
         state,
@@ -42,14 +63,24 @@ async fn open(
         String::new(),
         Duration::from_secs(5),
     )
-    .await?;
+    .await
+    .map_err(|status| ForwardError {
+        stage: "relay_open",
+        status,
+    })?;
     if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(5), receiver).await {
-        result
+        result.map_err(|status| ForwardError {
+            stage: "relay_wait",
+            status,
+        })
     } else {
         state
             .supervisor_sessions
             .fail_pending_relay(&channel_id, "supervisor log relay unavailable".into());
-        Err(Status::unavailable("supervisor log relay unavailable"))
+        Err(ForwardError {
+            stage: "relay_wait",
+            status: Status::unavailable("supervisor log relay unavailable"),
+        })
     }
 }
 
@@ -96,10 +127,17 @@ pub async fn append(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     event: SandboxStreamEvent,
-) -> Result<(), Status> {
-    let mut stream = open(state, sandbox_id, Operation::Append(event)).await?;
+) -> Result<(), ForwardError> {
+    let mut stream = open_classified(state, sandbox_id, Operation::Append(event)).await?;
     loop {
-        if read_reply(&mut stream).await?.end {
+        if read_reply(&mut stream)
+            .await
+            .map_err(|status| ForwardError {
+                stage: "reply",
+                status,
+            })?
+            .end
+        {
             return Ok(());
         }
     }

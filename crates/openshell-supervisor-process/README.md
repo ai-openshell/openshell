@@ -63,3 +63,29 @@ leave partially extracted files; there is no rollback or atomic replacement.
 The CLI requires supervisor support for this subsystem before sending archive
 data. It does not fall back to the previous unpaced exec-stdin upload path.
 Ordinary exec stdin and SFTP retain their existing input-budget behavior.
+
+## Sandbox mirror and storage controls
+
+The sandbox protocol holds a bounded, authenticated recent-history mirror. Recovery verifies HMAC record chains and a snapshot manifest using a key derived from the supervisor-only private sandbox SSH identity. It sanitizes imported text and transactionally restores cursors before serving readers. Recovered records remain `RecoveredUnverified`: replay of an older authentic snapshot cannot be detected without an independent checkpoint. Surviving local history takes precedence. No durable shipping backend is implemented.
+
+`OPENSHELL_SUPERVISOR_LOG_SETTINGS` configures per-sandbox limits, a process-root disk budget (default 1 GiB), inactive retention (24 hours), and mirror size/interval (128 KiB/five seconds). A process-wide semaphore bounds blocking storage operations to 32. Recognized stores have ownership markers; collection holds their writer lock and preserves unexpected files. The supervisor's `--metrics-bind-address` optionally exposes Prometheus counters without sandbox labels.
+
+## Kubernetes functional validation
+
+The opt-in `kubernetes_logging` E2E target checks mTLS history, follow/resume, gateway Pod replacement, same-Pod supervisor container restart, and authenticated mirror recovery after supervisor Pod replacement. It verifies recovered provenance, the recovery event, and continuity of the workload process. It requires an isolated local k3d fixture; it does not run a scale test.
+
+Build the local workload fixture, then run. On ARM64 hosts, also export `DOCKER_PLATFORM=linux/arm64` for the image builds:
+
+```shell
+CONTAINER_ENGINE=docker mise run e2e:python-image:build
+OPENSHELL_E2E_KUBE_CONTEXT='' \
+HELM_K3S_PRELOAD_SANDBOX_IMAGE=openshell/e2e-python:dev \
+OPENSHELL_E2E_KUBE_CONFORMANCE=0 \
+OPENSHELL_E2E_KUBE_TLS=1 \
+OPENSHELL_E2E_KUBE_TEST=kubernetes_logging \
+OPENSHELL_E2E_KUBERNETES_FEATURES=e2e-kubernetes-logging,e2e-host-gateway \
+OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml \
+e2e/rust/e2e-kubernetes.sh
+```
+
+Selecting this target enables `OPENSHELL_E2E_KUBE_RESTART_PORT_FORWARD` in the harness so the client endpoint reconnects after gateway replacement. The wrapper removes its Helm release and any cluster it created.
