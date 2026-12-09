@@ -173,44 +173,28 @@ request access.
 Settings such as `tls`, `allowed_ips`, `protocol`, and credentials come from the
 most specific endpoint that matches the connection or request, including its
 binary. An endpoint that names a host takes precedence over an endpoint without
-`host`. This happens at connection time, before path selection: a host endpoint
-with `path: /v1/**` shadows the hostless configuration for the entire connection.
-Requests outside `/v1/**` fail unless another hosted endpoint covers them.
-Among the remaining endpoints, a more specific `path` takes precedence. Equally
-specific endpoints that can match the same host and port must agree on these
-settings, or OpenShell rejects the policy.
+`host` at connection time, using its own `allowed_ips` (or hostname resolution
+if omitted) instead of inheriting the hostless list. Because host precedence
+applies before path selection, a hosted endpoint with a `path` filter shadows
+the hostless configuration for the entire connection. Among equally host-scoped
+endpoints, a more specific `path` takes precedence.
 
-A more selective endpoint must preserve the restrictions of every broader
-endpoint it overrides. This applies to both host and path precedence, regardless
-of binary selectors. An endpoint that names a host uses its own `allowed_ips`
-(or hostname resolution if omitted) rather than inheriting a hostless
-endpoint's `allowed_ips`. OpenShell rejects the policy if the more selective
-endpoint:
-
-- Sets `tls: skip` or `protocol: tcp` when the broader endpoint does not.
-- Omits `protocol`, replaces HTTP inspection with `sql` passthrough, or
-  switches away from a specialized parser (`graphql`, `json-rpc`, `mcp`,
-  `websocket`) that defines `deny_rules`. A more selective endpoint may
-  otherwise select another HTTP-inspected protocol (`rest`, `graphql`,
-  `json-rpc`, `mcp`, `websocket`).
-- Uses `enforcement: audit` when the broader endpoint enforces.
-- Relaxes encoded-slash handling, body limits, MCP tool-name validation, or the
-  guard against uninspected credential traffic when the broader endpoint
-  inspects requests.
-
-When both overlapping endpoints inspect requests, they must keep signing and
-credential rewrite settings equal. When they share a protocol, they must also
-agree on MCP versions, persisted-query settings and registries, and
-GraphQL-over-WebSocket classification. These checks also apply to local-file
-policies and reloads.
+A more specific endpoint must preserve every broader endpoint's restrictions:
+OpenShell rejects the policy if it drops TLS termination (`tls: skip`), drops
+L7 inspection or switches to `tcp` or `sql`, weakens `enforcement` (`enforce` to
+`audit`), switches away from a specialized parser that defines `deny_rules`, or
+relaxes parser limits or L7 credential guards. Equally specific overlapping
+endpoints must agree on these settings, and overlapping inspected endpoints must
+agree on credential signing, credential rewriting, and same-protocol parser
+options.
 
 For example, a rule without `host` that allows public addresses on port 443 can
-coexist with a provider rule for `api.example.com` (either unpinned or pinned
-to its own `allowed_ips`). Requests from the provider's binaries to
-`api.example.com` use the provider endpoint's address rules, L7 inspection, and
-credentials. Other hosts and other binaries use the rule without `host`.
+coexist with a provider rule for `api.example.com`. Requests from the provider's
+binaries to `api.example.com` use the provider endpoint's address rules,
+inspection, and credentials, while other hosts and binaries use the hostless
+rule.
 
-For example, suppose one rule allows `GET /repos/**` on a host and another rule
+Similarly, suppose one rule allows `GET /repos/**` on a host and another rule
 for the same host, port, and binary denies `GET /repos/private/**`. OpenShell
 denies requests under `/repos/private/`. When you restrict access, review every
 rule that could allow the request, including rules that providers contribute.

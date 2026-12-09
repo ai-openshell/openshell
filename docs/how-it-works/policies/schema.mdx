@@ -225,24 +225,13 @@ OpenShell rejects an endpoint that breaks these rules:
   such as `path`, `enforcement`, `access`, `rules`, credential rewriting or
   signing, or protocol options.
 - Equally specific endpoints whose hosts can match the same name on the same
-  port, including through wildcards, must use the same `tls` and `allowed_ips`
-  values. An
-  endpoint that names a host takes precedence over an endpoint without `host`:
-  it uses its own `allowed_ips` (or hostname resolution if omitted) and must
-  not drop TLS termination, inspection, or enforcement. A more specific path
-  must likewise preserve the restrictions of every broader path it overlaps.
-  Inspected overrides may select another HTTP-inspected protocol (`rest`,
-  `graphql`, `json-rpc`, `mcp`, `websocket`), unless the broader endpoint uses
-  a specialized parser with `deny_rules`, and cannot drop inspection or switch
-  to `sql`; same-protocol overrides must agree on
-  MCP versions, persisted-query configuration, and GraphQL-over-WebSocket
-  classification, and may tighten enforcement and body limits. When both
-  overlapping endpoints inspect requests, signing and credential rewrite
-  settings must agree, and an override cannot enable
-  `allow_uninspected_credentials` if the broader endpoint disables it.
-  Local-file loads and reloads enforce the same checks.
-  Inspected endpoints that can match the same request must also agree on
-  `protocol`, `enforcement`, and credential settings.
+  port, including through wildcards, must use the same `tls`, `allowed_ips`,
+  `protocol`, `enforcement`, and credential settings. An endpoint that names a
+  host takes precedence over one without `host` (using its own `allowed_ips` or
+  hostname resolution), and a more specific `path` takes precedence over a
+  broader one, provided the narrower endpoint does not weaken the broader
+  endpoint's TLS, inspection, enforcement, parser, or credential restrictions.
+  Refer to [Overlapping Rules](/how-it-works/policies/network-rules#overlapping-rules).
 
 Without `protocol`, `access` and `rules` have no effect.
 
