@@ -1387,6 +1387,11 @@ pub struct ComputeRuntime {
     restart_notify: Arc<Notify>,
     /// Sandboxes with a scheduled runtime termination resolution.
     pending_runtime_terminations: Arc<StdMutex<HashSet<String>>>,
+    /// The last driver-observed runtime termination per sandbox, keyed to
+    /// the main-process instance it ended. The driver may remove the
+    /// terminated runtime before the resolution runs.
+    observed_runtime_terminations:
+        Arc<StdMutex<HashMap<String, (String, DriverRuntimeTermination)>>>,
     ssh_identities: Arc<OnceLock<crate::ssh_identity::SshIdentityStore>>,
     supervisor_otlp_headers: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpHeaders>>,
     supervisor_otlp_tls: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpTls>>,
@@ -1510,6 +1515,7 @@ impl ComputeRuntime {
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
             pending_runtime_terminations: Arc::default(),
+            observed_runtime_terminations: Arc::default(),
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
@@ -6368,14 +6374,24 @@ impl ComputeRuntime {
 
         self.sandbox_index.update_from_sandbox(&sandbox);
         self.sandbox_watch_bus.notify(sandbox.object_id());
-        if !session_connected
-            && incoming
-                .status
-                .as_ref()
-                .is_some_and(|status| status.runtime_termination.is_some())
+        if let Some(termination) = incoming
+            .status
+            .as_ref()
+            .and_then(|status| status.runtime_termination.clone())
             && awaits_runtime_termination_result(&sandbox)
         {
-            self.schedule_runtime_termination_resolution(sandbox.object_id());
+            let instance_id = sandbox
+                .status
+                .as_ref()
+                .map(|status| status.main_process_instance_id.clone())
+                .unwrap_or_default();
+            self.observed_runtime_terminations
+                .lock()
+                .expect("observed runtime terminations lock poisoned")
+                .insert(sandbox.object_id().to_string(), (instance_id, termination));
+            if !session_connected {
+                self.schedule_runtime_termination_resolution(sandbox.object_id());
+            }
         }
         if existing_phase != SandboxPhase::Stopped
             && sandbox.phase() == SandboxPhase::Stopped as i32
@@ -6460,6 +6476,8 @@ impl ComputeRuntime {
             .is_some_and(awaits_runtime_termination_result)
         {
             self.schedule_runtime_termination_resolution(sandbox_id);
+        } else {
+            self.forget_runtime_termination(sandbox_id);
         }
         self.set_supervisor_session_state_from_snapshot(
             sandbox_id,
@@ -6947,29 +6965,51 @@ impl ComputeRuntime {
         });
     }
 
+    fn forget_runtime_termination(&self, sandbox_id: &str) {
+        self.observed_runtime_terminations
+            .lock()
+            .expect("observed runtime terminations lock poisoned")
+            .remove(sandbox_id);
+    }
+
     /// Record the runtime's termination as the main-process result when no
-    /// supervisor session can report one and a live driver read confirms that
-    /// the runtime terminated. A connection loss alone changes nothing.
+    /// supervisor session can report one and the driver observed that this
+    /// main process's runtime terminated. A connection loss alone changes
+    /// nothing.
     async fn resolve_runtime_termination(&self, sandbox_id: &str) -> Result<(), String> {
-        let Some(sandbox) = self
+        let sandbox = self
             .store
             .get_message::<Sandbox>(sandbox_id)
             .await
-            .map_err(|error| error.to_string())?
-        else {
+            .map_err(|error| error.to_string())?;
+        let Some(sandbox) = sandbox.filter(awaits_runtime_termination_result) else {
+            self.forget_runtime_termination(sandbox_id);
             return Ok(());
         };
-        if !awaits_runtime_termination_result(&sandbox)
-            || self.supervisor_session_ready(sandbox_id).await?
-        {
+        if self.supervisor_session_ready(sandbox_id).await? {
             return Ok(());
         }
-        let Some(termination) = self
-            .get_driver_sandbox(sandbox_id, sandbox.object_name())
-            .await?
-            .and_then(|live| live.status)
-            .and_then(|status| status.runtime_termination)
-        else {
+        let instance_id = sandbox
+            .status
+            .as_ref()
+            .map(|status| status.main_process_instance_id.clone())
+            .unwrap_or_default();
+        let observed = self
+            .observed_runtime_terminations
+            .lock()
+            .expect("observed runtime terminations lock poisoned")
+            .get(sandbox_id)
+            .filter(|(observed_instance, _)| *observed_instance == instance_id)
+            .map(|(_, termination)| termination.clone());
+        let termination = match observed {
+            Some(termination) => Some(termination),
+            None => self
+                .get_driver_sandbox(sandbox_id, sandbox.object_name())
+                .await?
+                .and_then(|live| live.status)
+                .and_then(|status| status.runtime_termination),
+        };
+        let Some(termination) = termination else {
             return Ok(());
         };
 
@@ -7012,6 +7052,7 @@ impl ComputeRuntime {
             new_phase = ?SandboxPhase::try_from(updated.phase()).unwrap_or(SandboxPhase::Unknown),
             "Sandbox runtime terminated without a main-process result"
         );
+        self.forget_runtime_termination(sandbox_id);
         self.sandbox_index.update_from_sandbox(&updated);
         self.sandbox_watch_bus.notify(sandbox_id);
         self.restart_notify.notify_one();
@@ -9771,6 +9812,7 @@ pub fn new_test_runtime_with_driver(
         restart_authority: Arc::new(OnceLock::new()),
         restart_notify: Arc::new(Notify::new()),
         pending_runtime_terminations: Arc::default(),
+        observed_runtime_terminations: Arc::default(),
         ssh_identities: Arc::new(OnceLock::new()),
         supervisor_otlp_headers: Arc::new(OnceLock::new()),
         supervisor_otlp_tls: Arc::new(OnceLock::new()),
@@ -10228,6 +10270,49 @@ mod tests {
         assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
         assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(137));
         assert_eq!(stored.status.as_ref().unwrap().restart_count, 1);
+    }
+
+    #[tokio::test]
+    async fn observed_runtime_termination_resolves_after_the_runtime_is_removed() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        runtime
+            .store
+            .put_message(&running_sandbox(SandboxRestartPolicy::OnFailure))
+            .await
+            .unwrap();
+        register_test_supervisor_session(&runtime, "sb-1");
+        let incoming = terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(incoming.clone())));
+        runtime.apply_sandbox_update(incoming).await.unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Missing);
+        runtime
+            .supervisor_sessions
+            .remove_if_current("sb-1", "session-1");
+
+        // A replacement main process does not inherit the observation.
+        let mut replaced = stored_sandbox(&runtime).await;
+        replaced.status.as_mut().unwrap().main_process_instance_id = "instance-2".to_string();
+        runtime.store.put_message(&replaced).await.unwrap();
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        assert_eq!(
+            stored_sandbox(&runtime).await.status.unwrap().exit_code,
+            None
+        );
+
+        replaced.status.as_mut().unwrap().main_process_instance_id = "instance-1".to_string();
+        runtime.store.put_message(&replaced).await.unwrap();
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(137));
+        assert!(
+            runtime
+                .observed_runtime_terminations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -11606,6 +11691,7 @@ mod tests {
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
             pending_runtime_terminations: Arc::default(),
+            observed_runtime_terminations: Arc::default(),
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
