@@ -349,3 +349,11 @@ for key in matches_global differs_global unset_global; do
     grep -q "settings set fixture --key $key " "$tmp/openshell.calls"
 done
 echo 'ok - settings managed globally are skipped, and a differing global value warns'
+
+# `~/.codex/...` credential paths follow CODEX_HOME; other `~` paths do not.
+eval "$(sed -n '/^expand_home_path() {/,/^}/p' "$SCRIPT_DIR/run.sh")"
+HOME=/home/u
+[[ "$(unset CODEX_HOME; expand_home_path '~/.codex/auth.json')" == /home/u/.codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/.codex/auth.json')" == /x/codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/other/file')" == /home/u/other/file ]]
+echo 'ok - Codex credential paths honour CODEX_HOME'
