@@ -3,15 +3,20 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Inside the Sandbox Binary"
 sidebar-title: "Sandbox Binary"
-description: "How the openshell-sandbox shim confines agents on Linux, why container sandboxes run without privileges, and what the host kernel needs to support."
-keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, Kubernetes, Pod Security"
+description: "How the openshell-sandbox shim confines agents on Linux across containers and VMs, and what the host kernel needs to support."
+keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, BPF LSM, Kubernetes, MicroVM"
 ---
 
-`openshell-sandbox` is a small **sandbox shim** that runs inside the workload alongside the agent. Like a container runtime shim, it sits between the trusted supervisor and the untrusted agent: it starts the agent, manages exec, terminal streams, signals, and exit codes, locks down what the agent can touch, and forwards network requests to the supervisor.
+`openshell-sandbox` is a small shim that runs inside the workload alongside the agent. It sits between the trusted supervisor and the untrusted agent: it starts the agent, manages exec, terminal streams, signals, and exit codes, locks down what the agent can touch, and forwards network requests to the supervisor.
 
 ![OpenShell sandbox shim diagram showing the trusted supervisor connected over the Sandbox Protocol to the openshell-sandbox shim inside a container or VM isolation boundary, where the shim spawns and mediates the agent workload.](../../images/openshell-sandbox-shim.svg)
 
-Container sandboxes share a host kernel with other workloads, while VM sandboxes get their own guest kernel. Because of that, the shim splits its job into two parts: **network mediation** (which works the same everywhere) and **container enforcement** (which locks down shared-kernel containers without asking for root or Linux capabilities).
+Container sandboxes share a host kernel with other workloads, while VM sandboxes get their own dedicated guest kernel. Because of that, the shim uses the same **network mediation** everywhere, and adapts its **enforcement model** to the boundary:
+
+| Boundary | Enforcement model | Workload identity | Filesystem enforcement |
+|---|---|---|---|
+| **Containers** (Docker, Podman, standard K8s pods) | Capability-free | Single non-root UID, zero capabilities | Landlock LSM (ABI v3+) |
+| **VMs** (MicroVM driver, K8s VM `RuntimeClass`) | BPF LSM seal | Guest `UID 0` (kernel-escape caps dropped) | Boot-once frozen BPF LSM hooks |
 
 ## How Network Mediation Works
 
@@ -23,7 +28,7 @@ The shim attaches a seccomp user-notification filter to the agent process to cat
 
 ### Knowing Which Program Made the Call
 
-When a connection is intercepted, the shim checks `/proc` to see the real executable behind the syscall instead of trusting command-line arguments. The supervisor pins each allowed executable path to the SHA-256 hash it first saw at runtime (trust on first use) and blocks the connection if the binary changes on disk. That lets policy allow specific tools—like `git` or `curl`—instead of opening an endpoint to every process in the sandbox.
+When a connection is intercepted, the shim checks `/proc` to see the real executable behind the syscall instead of trusting command-line arguments. The supervisor pins each allowed executable path to the SHA-256 hash it first saw at runtime (trust on first use) and blocks the connection if the binary changes on disk. That lets policy allow specific tools (such as `git` or `curl`) instead of opening an endpoint to every process in the sandbox.
 
 ### Why the Shim Reads Child Memory
 
@@ -48,9 +53,22 @@ Instead, OpenShell runs the shim with zero Linux capabilities under Kubernetes R
 - **Blocked syscalls (seccomp BPF):** Alongside `seccomp_unotify`, the shim blocks risky syscalls in the child, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and replacing the seccomp filter.
 - **Outer network fence:** The runtime blocks direct egress from the workload. On Kubernetes, a `NetworkPolicy` allows only the paired supervisor pod to reach the workload's boundary port and drops all other traffic.
 
+## VM Enforcement (BPF LSM Seal)
+
+<Note>
+VM-native BPF LSM enforcement is actively rolling out for VM-backed sandboxes (starting with Kubernetes configured with a VM `RuntimeClass` such as Kata Containers and the standalone VM driver). Until your runtime enables it, VM-backed sandboxes use the capability-free model above.
+</Note>
+
+Because a VM gives each sandbox its own guest kernel behind a hypervisor boundary, the shim does not need to force the workload into a single non-root UID with zero capabilities to protect the host. That lets VM sandboxes run workloads that need real guest root (`UID 0`), mounts, or nested namespaces (such as `bwrap`, Chromium, or SWE-bench images) while keeping the same supervisor policy guarantees:
+
+- **Namespace isolation:** The shim isolates the workload inside dedicated PID, mount (`pivot_root`), cgroup, and loopback-only network namespaces.
+- **Boot-once frozen BPF LSM seal:** At guest boot, the shim loads and freezes (`BPF_MAP_FREEZE`) a set of BPF LSM hooks inside the guest kernel. Those hooks protect the shim process itself, block tampering (`bpf()`, `AF_VSOCK`, `init_net`, and runtime mounts), and enforce live-reloadable filesystem policy (`read_only`, `read_write`, and shadow-mount prevention).
+- **Minimal capability drop and seccomp:** The shim drops only kernel-escape capabilities (`CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_PERFMON`, `CAP_BPF`) while keeping standard root capabilities for the workload. A minimal child seccomp filter blocks `io_uring_*` and nested `seccomp_unotify` listeners.
+- **Same network mediation:** Outbound TCP and DNS traffic still flows through networking-only `seccomp_unotify` (`ADDFD`) and binary identity checks back to the supervisor.
+
 ## Host Kernel and Node Requirements
 
-At startup, the shim runs a quick self-check to make sure the kernel, container runtime, and pod spec support everything container enforcement needs.
+For container sandboxes, the shim runs a quick self-check at startup to make sure the host kernel, container runtime, and pod spec support everything capability-free enforcement needs.
 
 | Requirement | Expected value | Why the shim needs it |
 |---|---|---|
@@ -85,14 +103,11 @@ If `ptrace_scope` is `1` and `/proc/<tid>/mem` still returns `EACCES`, check whe
 
 ## Running on Hardened Clusters
 
-If your shared worker nodes enforce `kernel.yama.ptrace_scope` of `2` or `3` (or block `/proc/<tid>/mem` with an LSM), you have two options:
+On locked-down Kubernetes clusters where shared worker nodes restrict container-level kernel primitives, run sandbox workload pods on a **microVM `RuntimeClass`** (such as Kata Containers) using `runtime_class_name` in driver config or a `SandboxTemplate`.
 
-| Option | How it works | When to use it |
-|---|---|---|
-| **MicroVM `RuntimeClass` (Recommended)** | Run workload pods on a microVM runtime like Kata Containers via `runtime_class_name` in driver config or a `SandboxTemplate`. | Keep host nodes locked down as-is. Each sandbox gets its own guest kernel behind a hypervisor boundary, so you don't need to relax host sysctls. |
-| **Dedicated sandbox node pool** | Put sandbox workload pods on a dedicated node pool running Linux default `kernel.yama.ptrace_scope=1` and Restricted Pod Security Standards. | Stick with standard containerd or CRI-O pods while keeping stricter sysctls on the rest of the cluster. |
+Each sandbox then runs inside its own guest kernel behind a hypervisor boundary, so you can keep your host nodes maximally hardened without relaxing host sysctls or LSM policies.
 
-In both setups, Kubernetes runs the trusted supervisor in its own paired pod instead of a sidecar container. Keeping it in a separate pod gives it its own network namespace and lifecycle while the workload pod stays behind a zero-egress `NetworkPolicy`.
+Kubernetes also runs the trusted supervisor in its own paired pod instead of a sidecar container. Keeping it in a separate pod gives it an independent network namespace and lifecycle while the workload pod stays behind a zero-egress `NetworkPolicy`.
 
 ## Next Steps
 
