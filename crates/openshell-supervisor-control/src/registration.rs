@@ -122,6 +122,10 @@ pub struct SandboxInstanceRegistration {
     /// Workload image recorded in the instance's OCSF events.
     #[serde(default)]
     pub container_image: String,
+    /// Stable id of the isolation instance (VM/container/pod) hosting this
+    /// sandbox, surfaced as OCSF device.uid; None leaves it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_instance_uid: Option<String>,
     pub proxy_ca: ProxyCaMaterial,
     /// Operator destination CA bundle (PEM) the instance appends to its
     /// sandbox trust bundle. Omitted when unset so supervisors that refuse it
@@ -232,6 +236,7 @@ impl std::fmt::Debug for SandboxInstanceRegistration {
             .field("auth", &self.auth)
             .field("workdir", &self.workdir)
             .field("container_image", &self.container_image)
+            .field("isolation_instance_uid", &self.isolation_instance_uid)
             .finish_non_exhaustive()
     }
 }
