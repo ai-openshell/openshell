@@ -24,6 +24,9 @@ harness = false
 [dependencies]
 base64 = "0.22"
 host-server-support = { path = "../../../support/host-server" }
+openshell-crypto = { path = "../../../../crates/openshell-crypto" }
 openshell-testkit = { path = "../../../testkit/testkit" }
 prost-types = "0.14"
+rcgen = { version = "0.14.10", default-features = false, features = ["pem"] }
 serde_json = "1"
+tempfile = "3"
