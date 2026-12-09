@@ -884,6 +884,9 @@ fn main() -> Result<()> {
                     )
                     .ok()
                     .filter(|uid| !uid.trim().is_empty()),
+                    device_uid: std::env::var(openshell_core::sandbox_env::ISOLATION_INSTANCE_UID)
+                        .ok()
+                        .filter(|uid| !uid.trim().is_empty()),
                     openshell_endpoint: args.openshell_endpoint,
                     gateway_home: None,
                     policy_rules: args.policy_rules,
