@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -15,15 +14,24 @@ use crate::config::{Environment, Installer, Stage};
 
 use super::setup::{
     RootedPath, find_repo_root, first_output_line, pin_store_path, realise_nix_path_with,
-    setup_rooted, verify_rooted_path,
+    run_nix_capture_stdout, setup_rooted, verify_rooted_path,
 };
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum SpecInput {
-    StorePath { value: String },
-    LocalPath { value: String, name: String },
-    String { value: String },
+    StorePath {
+        value: String,
+    },
+    LocalPath {
+        value: String,
+        name: String,
+        #[serde(rename = "fileName", skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+    },
+    String {
+        value: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -124,7 +132,8 @@ async fn build_install_layer_with(
     let boot_root_dir = tempdir().context("create install disk GC root directory")?;
     let boot_root_link = boot_root_dir.path().join("install-disk");
 
-    let output = Command::new(nix_bin)
+    let mut command = Command::new(nix_bin);
+    command
         .current_dir(repo_root)
         .arg("build")
         .arg("--impure")
@@ -133,20 +142,17 @@ async fn build_install_layer_with(
         .arg(&boot_root_link)
         .arg("--print-out-paths")
         .arg("--expr")
-        .arg(&expr)
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("run nix build for install layer")?;
+        .arg(&expr);
+    let (status, stdout) =
+        run_nix_capture_stdout(&mut command, true, "nix build for install layer").await?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "nix build for install layer {}/{} exited with {}",
         spec.environment,
         spec.installer,
-        output.status
+        status
     );
-    let built = first_output_line(output.stdout, "nix build")?;
+    let built = first_output_line(stdout, "nix build")?;
     let label = format!("install layer {}/{}", spec.environment, spec.installer);
     verify_rooted_path(&built, &boot_root_link, &built, &label)?;
     let canonical = std::fs::canonicalize(&built)
@@ -220,9 +226,29 @@ async fn prepare_inputs_with_store_prefix(
                     value: path_to_utf8(&pinned, name)?,
                 }
             } else {
+                let file_name = if canonical.is_file() {
+                    let raw_name = path
+                        .file_name()
+                        .or_else(|| canonical.file_name())
+                        .with_context(|| {
+                            format!(
+                                "determine filename for input {name:?} from {}",
+                                path.display()
+                            )
+                        })?;
+                    Some(raw_name.to_str().map(str::to_string).with_context(|| {
+                        format!(
+                            "filename for input {name:?} ({}) is not valid UTF-8",
+                            path.display()
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 SpecInput::LocalPath {
                     value: path_to_utf8(&canonical, name)?,
                     name: format!("tmachine-local-input-{}", sanitize_store_name(name)),
+                    file_name,
                 }
             }
         } else if looks_like_file_path(path) {
@@ -422,16 +448,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn prepare_inputs_handles_files_and_strings() {
+    async fn prepare_inputs_handles_files_directories_and_strings() {
         let dir = tempdir().unwrap();
-        let artifact = dir.path().join("openshell.deb");
-        std::fs::write(&artifact, b"deb").unwrap();
+        let artifact = dir.path().join("openshell-driver-docker");
+        std::fs::write(&artifact, b"bin").unwrap();
+        let subdir = dir.path().join("fixtures");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let local_link = dir.path().join("openshell.deb");
+        std::os::unix::fs::symlink(&artifact, &local_link).unwrap();
 
         let nix_stub = dir.path().join("nix-stub");
         write_executable(&nix_stub, "#!/bin/sh\nexit 1\n");
 
         let mut inputs = BTreeMap::new();
-        inputs.insert("openshell_deb".to_string(), artifact.clone());
+        inputs.insert(
+            "openshell_external_driver_binary".to_string(),
+            artifact.clone(),
+        );
+        inputs.insert("linked_deb".to_string(), local_link);
+        inputs.insert("fixture_dir".to_string(), subdir.clone());
         inputs.insert("environment_driver".to_string(), PathBuf::from("docker"));
 
         let mut held_roots = Vec::new();
@@ -444,15 +479,37 @@ mod tests {
         .await
         .unwrap();
         assert!(held_roots.is_empty());
+        let canonical_artifact = std::fs::canonicalize(&artifact)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(
-            staged.get("openshell_deb"),
+            staged.get("openshell_external_driver_binary"),
             Some(&SpecInput::LocalPath {
-                value: std::fs::canonicalize(&artifact)
+                value: canonical_artifact.clone(),
+                name: "tmachine-local-input-openshell_external_driver_binary".to_string(),
+                file_name: Some("openshell-driver-docker".to_string()),
+            })
+        );
+        assert_eq!(
+            staged.get("linked_deb"),
+            Some(&SpecInput::LocalPath {
+                value: canonical_artifact,
+                name: "tmachine-local-input-linked_deb".to_string(),
+                file_name: Some("openshell.deb".to_string()),
+            })
+        );
+        assert_eq!(
+            staged.get("fixture_dir"),
+            Some(&SpecInput::LocalPath {
+                value: std::fs::canonicalize(&subdir)
                     .unwrap()
                     .to_str()
                     .unwrap()
                     .to_string(),
-                name: "tmachine-local-input-openshell_deb".to_string(),
+                name: "tmachine-local-input-fixture_dir".to_string(),
+                file_name: None,
             })
         );
         assert_eq!(

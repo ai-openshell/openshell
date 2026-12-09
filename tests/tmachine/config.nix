@@ -490,10 +490,23 @@ let
         if entry.kind == "storePath" then
           builtins.storePath entry.value
         else if entry.kind == "localPath" then
-          builtins.path {
-            path = entry.value;
-            name = entry.name;
-          }
+          let
+            imported = builtins.path {
+              path = entry.value;
+              name = entry.name;
+            };
+          in
+          if entry ? fileName then
+            "${
+              pkgs.linkFarm "${entry.name}-dir" [
+                {
+                  name = entry.fileName;
+                  path = imported;
+                }
+              ]
+            }/${entry.fileName}"
+          else
+            imported
         else
           entry.value;
       ansibleSrc = builtins.path {

@@ -40,6 +40,27 @@
         dest: /tmp/install-k3s.sh
         mode: "0755"
 
+    - name: Create the K3s configuration directory
+      ansible.builtin.file:
+        path: /etc/rancher/k3s
+        state: directory
+        mode: "0755"
+
+    # Pin the base cluster to IPv4 so K3s does not fall back to IPv6 when
+    # offline builds run under QEMU user networking with restrict=on (which
+    # omits the DHCPv4 default router while still advertising IPv6 RA).
+    # Playbooks for IPv6 clusters (k3s-ipv6.yaml) overwrite this file.
+    - name: Write the IPv4 K3s configuration
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          node-ip: 10.0.2.15
+          cluster-cidr: 10.42.0.0/16
+          service-cidr: 10.43.0.0/16
+
     - name: Install K3s
       ansible.builtin.command:
         argv:
@@ -66,6 +87,18 @@
       until: k3s_ready.rc == 0
       retries: 12
       delay: 5
+
+    - name: Verify K3s node registered with the IPv4 address
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: k3s_node_ip
+      changed_when: false
+      failed_when: k3s_node_ip.rc != 0 or k3s_node_ip.stdout.strip() != '10.0.2.15'
 
     - name: Install Helm
       ansible.builtin.unarchive:

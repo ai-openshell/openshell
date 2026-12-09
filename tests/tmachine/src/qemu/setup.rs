@@ -141,57 +141,70 @@ pub(super) fn verify_rooted_path(
     Ok(())
 }
 
-async fn realise_store_path(
-    nix_bin: &Path,
-    store_path: &Path,
-    root_link: &Path,
+pub(super) async fn run_nix_capture_stdout(
+    command: &mut Command,
     inherit_stderr: bool,
-) -> Result<PathBuf> {
-    let output = Command::new(nix_bin)
-        .arg("build")
-        .arg("--out-link")
-        .arg(root_link)
-        .arg("--print-out-paths")
-        .arg(store_path)
+    context: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    // Use spawn + wait_with_output instead of Command::output because
+    // Command::output overrides Stdio::inherit()/null() on stderr with a pipe.
+    let output = command
+        .stdout(Stdio::piped())
         .stderr(if inherit_stderr {
             Stdio::inherit()
         } else {
             Stdio::null()
         })
         .kill_on_drop(true)
-        .output()
+        .spawn()
+        .with_context(|| format!("spawn {context}"))?
+        .wait_with_output()
         .await
-        .context("run nix build on store path")?;
+        .with_context(|| format!("wait for {context}"))?;
+    Ok((output.status, output.stdout))
+}
+
+async fn realise_store_path(
+    nix_bin: &Path,
+    store_path: &Path,
+    root_link: &Path,
+    inherit_stderr: bool,
+) -> Result<PathBuf> {
+    let mut command = Command::new(nix_bin);
+    command
+        .arg("build")
+        .arg("--out-link")
+        .arg(root_link)
+        .arg("--print-out-paths")
+        .arg(store_path);
+    let (status, stdout) =
+        run_nix_capture_stdout(&mut command, inherit_stderr, "nix build on store path").await?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "nix build {} exited with {}",
         store_path.display(),
-        output.status
+        status
     );
-    first_output_line(output.stdout, "nix build")
+    first_output_line(stdout, "nix build")
 }
 
 async fn build_installable(nix_bin: &Path, installable: &str, root_link: &Path) -> Result<PathBuf> {
     let repo_root = find_repo_root()?;
-    let output = Command::new(nix_bin)
+    let mut command = Command::new(nix_bin);
+    command
         .current_dir(&repo_root)
         .arg("build")
         .arg("-L")
         .arg("--out-link")
         .arg(root_link)
         .arg("--print-out-paths")
-        .arg(installable)
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("run nix build")?;
+        .arg(installable);
+    let (status, stdout) = run_nix_capture_stdout(&mut command, true, "nix build").await?;
     ensure!(
-        output.status.success(),
-        "nix build {installable} exited with {}",
-        output.status
+        status.success(),
+        "nix build {installable} exited with {status}"
     );
-    first_output_line(output.stdout, "nix build")
+    first_output_line(stdout, "nix build")
 }
 
 pub(super) fn find_repo_root() -> Result<PathBuf> {
