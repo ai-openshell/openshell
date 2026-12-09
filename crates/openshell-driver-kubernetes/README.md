@@ -612,7 +612,8 @@ request on one replica can still overwrite a suspension started by another.
 ## GPU Support
 
 When a sandbox requests GPU support, the driver checks node allocatable capacity
-for `nvidia.com/gpu` and requests the configured GPU count in the workload spec.
+for `nvidia.com/gpu`, or a DRA `DeviceClass` with that `extendedResourceName`
+and a `ResourceSlice` with devices, and requests the configured GPU count in the workload spec.
 When no count is set, the driver requests one GPU resource. The sandbox image
 must provide the user-space libraries needed by the agent workload.
 
