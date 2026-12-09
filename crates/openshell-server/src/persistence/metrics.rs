@@ -80,7 +80,7 @@ pub(super) fn batch_object_label<'a>(types: impl IntoIterator<Item = &'a str>) -
     }
 }
 
-pub(super) fn observe<T>(
+pub fn observe<T>(
     backend: &'static str,
     operation: &'static str,
     object_type: &str,
@@ -150,10 +150,11 @@ impl PoolAcquire {
         }
     }
 
-    pub(super) fn finish<T>(&mut self, result: &Result<T, sqlx::Error>) {
+    pub(super) fn finish<T>(&mut self, result: &Result<T, sqlx::Error>, deadline_elapsed: bool) {
         self.outcome = match result {
             Ok(_) => "success",
             Err(sqlx::Error::PoolTimedOut) => "timeout",
+            Err(_) if deadline_elapsed => "timeout",
             Err(sqlx::Error::PoolClosed) => "closed",
             Err(_) => "error",
         };
@@ -201,6 +202,266 @@ mod tests {
             workspace: String::new(),
             payload: b"{}".to_vec(),
         }
+    }
+
+    #[tokio::test]
+    async fn maintenance_batches_only_observe_nonempty_database_work() {
+        let capture = MetricsCapture::install();
+        let store = super::super::test_store().await;
+        for _ in 0..2 {
+            assert!(store.existing_ids("sandbox", &[]).await.unwrap().is_empty());
+            assert!(
+                store
+                    .object_stamps("sandbox", "", &[])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            store.list_by_type("ssh_session", 100, 0).await.unwrap();
+            assert_eq!(store.delete_many("ssh_session", &[]).await.unwrap(), 0);
+        }
+        assert_operation(&capture, "list_by_type", "ssh_session", "success", 2);
+        let rendered = capture.render();
+        for operation in ["existing_ids", "object_stamps", "delete_many"] {
+            assert!(!rendered.contains(&format!("operation=\"{operation}\"")));
+        }
+
+        store
+            .put("sandbox", "id", "name", "", b"{}", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .object_stamps("sandbox", "", &["name".into()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .existing_ids("sandbox", &["id".into()])
+                .await
+                .unwrap()
+                .contains("id")
+        );
+        assert_eq!(
+            store.delete_many("sandbox", &["id".into()]).await.unwrap(),
+            1
+        );
+        for operation in ["existing_ids", "object_stamps", "delete_many"] {
+            assert_operation(&capture, operation, "sandbox", "success", 1);
+        }
+        store.close_for_test().await;
+        assert!(store.existing_ids("sandbox", &[]).await.unwrap().is_empty());
+        assert!(
+            store
+                .object_stamps("sandbox", "", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.delete_many("ssh_session", &[]).await.unwrap(), 0);
+        for operation in ["existing_ids", "object_stamps", "delete_many"] {
+            assert_operation(&capture, operation, "sandbox", "success", 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn handled_unspanned_store_errors_leave_the_caller_span_unmarked() {
+        use tracing::Instrument as _;
+
+        let capture = MetricsCapture::install();
+        let store = super::super::test_store().await;
+        store.close_for_test().await;
+        let traced = crate::otel_tracing::test_exporter::install_traced();
+        async {
+            assert!(
+                store
+                    .expired_supervisor_retirements(0, None, 10)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .list_object_page("sandbox", ObjectListQuery::AllWorkspaces, None, 10)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .list_with_membership("sandbox", "workspace_member", "member", 10, 0)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .list_with_membership_and_selector(
+                        "sandbox",
+                        "workspace_member",
+                        "member",
+                        "env=prod",
+                        10,
+                        0
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        .instrument(tracing::info_span!(
+            "handled_store_errors",
+            otel.status_code = tracing::field::Empty
+        ))
+        .await;
+        let span = traced.span_named("handled_store_errors");
+        assert!(!matches!(
+            span.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        for (operation, object_type) in [
+            (
+                "expired_supervisor_retirements",
+                "supervisor_instance_retired",
+            ),
+            ("list_object_page", "sandbox"),
+            ("list_with_membership", "sandbox"),
+            ("list_with_membership_and_selector", "sandbox"),
+        ] {
+            assert_operation(&capture, operation, object_type, "error", 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_and_draft_operations_record_once_with_their_object_types() {
+        use crate::persistence::{DraftChunkRecord, PolicyRecord};
+        use crate::policy_store::{AtomicPolicyRevisionWrite, PolicyStoreExt};
+        use openshell_core::proto::{Sandbox, SandboxPolicy, SandboxSpec};
+        use prost::Message as _;
+
+        let capture = MetricsCapture::install();
+        let store = super::super::test_store().await;
+        let sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sandbox".into(),
+                name: "sandbox".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        store.put_message(&sandbox).await.unwrap();
+        let record = PolicyRecord {
+            id: "initial".into(),
+            sandbox_id: "sandbox".into(),
+            version: 1,
+            policy_payload: SandboxPolicy::default().encode_to_vec(),
+            status: "loaded".into(),
+            ..Default::default()
+        };
+        let write = AtomicPolicyRevisionWrite {
+            id: "atomic".into(),
+            sandbox_id: "sandbox".into(),
+            workspace: "default".into(),
+            version: 3,
+            policy_payload: record.policy_payload.clone(),
+            policy_hash: String::new(),
+            provenance: std::collections::HashMap::new(),
+            annotations: std::collections::HashMap::new(),
+            expected_resource_version: 0,
+            backfill_policy: None,
+        };
+        let chunk = DraftChunkRecord {
+            id: "draft".into(),
+            sandbox_id: "sandbox".into(),
+            status: "pending".into(),
+            ..Default::default()
+        };
+        macro_rules! check {
+            ($method:ident($($arg:expr),*), $object_type:literal) => {
+                let _ = store.$method($($arg),*).await.unwrap();
+                assert_operation(&capture, stringify!($method), $object_type, "success", 1);
+            };
+        }
+        check!(
+            put_initial_policy_revision(&record, "default"),
+            "sandbox_policy"
+        );
+        check!(
+            put_policy_revision(
+                "revision",
+                "sandbox",
+                "default",
+                2,
+                &record.policy_payload,
+                "hash"
+            ),
+            "sandbox_policy"
+        );
+        check!(put_policy_revision_atomic(&write), "sandbox_policy");
+        check!(get_latest_policy("sandbox"), "sandbox_policy");
+        check!(get_latest_loaded_policy("sandbox"), "sandbox_policy");
+        check!(get_policy_by_version("sandbox", 1), "sandbox_policy");
+        check!(list_policies("sandbox", 10, 0), "sandbox_policy");
+        check!(list_policies_before("sandbox", 10, None), "sandbox_policy");
+        check!(
+            update_policy_status("sandbox", 3, "loaded", None, None),
+            "sandbox_policy"
+        );
+        check!(supersede_older_policies("sandbox", 3), "sandbox_policy");
+        check!(
+            put_draft_chunk(&chunk, None, "default"),
+            "draft_policy_chunk"
+        );
+        check!(get_draft_chunk("draft"), "draft_policy_chunk");
+        check!(list_draft_chunks("sandbox", None), "draft_policy_chunk");
+        check!(update_draft_chunk_evaluation(&chunk), "draft_policy_chunk");
+        check!(
+            update_draft_chunk_evaluation_if_unchanged(&chunk, &chunk),
+            "draft_policy_chunk"
+        );
+        check!(
+            update_draft_chunk_status("draft", "pending", None, None),
+            "draft_policy_chunk"
+        );
+        check!(
+            conditionally_reject_draft_chunk("draft", 1, "reason"),
+            "draft_policy_chunk"
+        );
+        check!(get_draft_version("sandbox"), "draft_policy_chunk");
+        check!(
+            delete_draft_chunks("sandbox", "rejected"),
+            "draft_policy_chunk"
+        );
+
+        let Store::Sqlite(backend) = &store else {
+            unreachable!()
+        };
+        let connection = backend.pool.acquire().await.unwrap();
+        {
+            let read = store.get_latest_policy("sandbox");
+            tokio::pin!(read);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+        }
+        assert_operation(
+            &capture,
+            "get_latest_policy",
+            "sandbox_policy",
+            "cancelled",
+            1,
+        );
+        drop(connection);
+        store.close_for_test().await;
+        assert!(store.get_latest_policy("sandbox").await.is_err());
+        assert!(store.list_draft_chunks("sandbox", None).await.is_err());
+        assert_operation(&capture, "get_latest_policy", "sandbox_policy", "error", 1);
+        assert_operation(
+            &capture,
+            "list_draft_chunks",
+            "draft_policy_chunk",
+            "error",
+            1,
+        );
     }
 
     #[tokio::test]
@@ -529,7 +790,7 @@ mod tests {
         let capture = MetricsCapture::install();
         drop(PoolAcquire::new("data"));
         let mut attempt = PoolAcquire::new("mutation_lock");
-        attempt.finish::<()>(&Err(sqlx::Error::PoolTimedOut));
+        attempt.finish::<()>(&Err(sqlx::Error::PoolTimedOut), false);
         drop(attempt);
         let rendered = capture.render();
         assert!(rendered.contains("pool=\"data\",outcome=\"cancelled\""));

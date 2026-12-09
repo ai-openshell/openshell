@@ -964,6 +964,9 @@ impl Store {
         workspace: &str,
         names: &[String],
     ) -> PersistenceResult<HashMap<String, ObjectStamp>> {
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
         store_dispatch_traced!(
             self.object_stamps(object_type, workspace, names),
             object_type
@@ -995,6 +998,9 @@ impl Store {
         )
     )]
     pub async fn delete_many(&self, object_type: &str, ids: &[String]) -> PersistenceResult<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         store_dispatch_traced!(self.delete_many(object_type, ids), object_type)
     }
 
@@ -1017,6 +1023,9 @@ impl Store {
         object_type: &str,
         ids: &[String],
     ) -> PersistenceResult<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
         store_dispatch_traced!(self.existing_ids(object_type, ids), object_type)
     }
 
@@ -1173,10 +1182,13 @@ impl Store {
         after: Option<&(i64, String)>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(
-            self.expired_supervisor_retirements(cutoff, after, limit),
-            "supervisor_instance_retired"
+        metrics::observe(
+            self.backend_name(),
+            "expired_supervisor_retirements",
+            "supervisor_instance_retired",
+            async { store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit)) },
         )
+        .await
     }
 
     /// Return one keyset page for an explicit query shape.
@@ -1199,10 +1211,13 @@ impl Store {
         let fetch_size = page_size.checked_add(1).ok_or_else(|| {
             PersistenceError::Pagination("page size overflow while probing next page".into())
         })?;
-        let mut records = store_dispatch_traced!(
-            self.list_object_page(object_type, query, after, fetch_size),
-            object_type
-        )?;
+        let mut records = metrics::observe(
+            self.backend_name(),
+            "list_object_page",
+            object_type,
+            async { store_dispatch!(self.list_object_page(object_type, query, after, fetch_size)) },
+        )
+        .await?;
         let has_more = records.len()
             > usize::try_from(page_size)
                 .map_err(|_| PersistenceError::Pagination("page size does not fit usize".into()))?;
@@ -1334,10 +1349,21 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(
-            self.list_with_membership(object_type, member_type, member_name, limit, offset),
-            object_type
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership",
+            object_type,
+            async {
+                store_dispatch!(self.list_with_membership(
+                    object_type,
+                    member_type,
+                    member_name,
+                    limit,
+                    offset
+                ))
+            },
         )
+        .await
     }
 
     /// List objects of `object_type` that have a related `member_type` record
@@ -1351,17 +1377,22 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(
-            self.list_with_membership_and_selector(
-                object_type,
-                member_type,
-                member_name,
-                label_selector,
-                limit,
-                offset
-            ),
-            object_type
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership_and_selector",
+            object_type,
+            async {
+                store_dispatch!(self.list_with_membership_and_selector(
+                    object_type,
+                    member_type,
+                    member_name,
+                    label_selector,
+                    limit,
+                    offset
+                ))
+            },
         )
+        .await
     }
 
     /// List objects by type across all workspaces with label selector filtering.

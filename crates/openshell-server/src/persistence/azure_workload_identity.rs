@@ -307,13 +307,17 @@ impl CredentialPool {
     pub(super) fn acquire(&self) -> BoxFuture<'_, Result<PoolConnection<Postgres>, sqlx::Error>> {
         Box::pin(async move {
             let mut observation = super::metrics::PoolAcquire::new(self.role);
-            let result = self.acquire_inner().await;
-            observation.finish(&result);
+            let mut deadline_elapsed = false;
+            let result = self.acquire_inner(&mut deadline_elapsed).await;
+            observation.finish(&result, deadline_elapsed);
             result
         })
     }
 
-    fn acquire_inner(&self) -> BoxFuture<'_, Result<PoolConnection<Postgres>, sqlx::Error>> {
+    fn acquire_inner<'a>(
+        &'a self,
+        deadline_elapsed: &'a mut bool,
+    ) -> BoxFuture<'a, Result<PoolConnection<Postgres>, sqlx::Error>> {
         Box::pin(async move {
             let Some(identity) = &self.identity else {
                 return self.inner.acquire().await;
@@ -367,9 +371,16 @@ impl CredentialPool {
                 }
             })
             .await;
-            acquired.unwrap_or_else(|_| Err(refresh_error.unwrap_or_else(|| unavailable(
-                "Azure database connection acquisition timed out; check workload identity and PostgreSQL connectivity",
-            ))))
+            acquired.unwrap_or_else(|_| {
+                // Keep credential failures as errors. The outer acquisition
+                // deadline otherwise has the same metric outcome as SQLx's.
+                Err(refresh_error.unwrap_or_else(|| {
+                    *deadline_elapsed = true;
+                    unavailable(
+                        "Azure database connection acquisition timed out; check workload identity and PostgreSQL connectivity",
+                    )
+                }))
+            })
         })
     }
 
