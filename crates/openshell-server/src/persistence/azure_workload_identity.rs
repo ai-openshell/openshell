@@ -260,6 +260,7 @@ pub(super) fn validate_url(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
 pub(super) struct CredentialPool {
     inner: PgPool,
     identity: Option<Arc<AzureWorkloadIdentity>>,
+    role: &'static str,
 }
 
 impl fmt::Debug for CredentialPool {
@@ -276,6 +277,7 @@ impl From<PgPool> for CredentialPool {
         Self {
             inner,
             identity: None,
+            role: "data",
         }
     }
 }
@@ -293,10 +295,25 @@ impl CredentialPool {
                 .max_lifetime(None)
                 .connect_lazy_with(connect),
             identity: Some(identity),
+            role: "data",
         }
     }
 
+    pub(super) fn with_role(mut self, role: &'static str) -> Self {
+        self.role = role;
+        self
+    }
+
     pub(super) fn acquire(&self) -> BoxFuture<'_, Result<PoolConnection<Postgres>, sqlx::Error>> {
+        Box::pin(async move {
+            let mut observation = super::metrics::PoolAcquire::new(self.role);
+            let result = self.acquire_inner().await;
+            observation.finish(&result);
+            result
+        })
+    }
+
+    fn acquire_inner(&self) -> BoxFuture<'_, Result<PoolConnection<Postgres>, sqlx::Error>> {
         Box::pin(async move {
             let Some(identity) = &self.identity else {
                 return self.inner.acquire().await;

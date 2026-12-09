@@ -72,7 +72,7 @@ const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 7] = [
+const BUCKETED_HISTOGRAMS: [&str; 9] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
@@ -80,6 +80,8 @@ const BUCKETED_HISTOGRAMS: [&str; 7] = [
     MUTATION_LOCK_WAIT_SECONDS,
     MUTATION_LOCK_HOLD_SECONDS,
     warm_pool::CLAIM_DURATION_SECONDS,
+    crate::persistence::metrics::OPERATION_DURATION,
+    crate::persistence::metrics::POOL_WAIT,
 ];
 
 /// Existing Prometheus summaries that already use explicit OTLP buckets.
@@ -319,6 +321,13 @@ pub fn install_global_recorder(
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
 /// and `rate()` need.
 pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: Option<u32>) {
+    crate::persistence::metrics::describe();
+    describe_gauge!(
+        "openshell_server_database_info",
+        Unit::Count,
+        "Configured database backend; always one for this process."
+    );
+    gauge!("openshell_server_database_info", "backend" => if mutation_lock_connections.is_some() { "postgres" } else { "sqlite" }).set(1.0);
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -764,6 +773,7 @@ mod tests {
         describe_and_initialize(RelayCapacity { per_replica: 256 }, Some(4));
 
         for (series, expected) in [
+            ("openshell_server_database_info{backend=\"postgres\"}", 1),
             ("openshell_server_relay_pending_capacity", 256),
             ("openshell_server_mutation_lock_connections_capacity", 4),
             ("openshell_server_mutation_lock_connections_in_use", 0),
@@ -860,6 +870,10 @@ mod tests {
         let metrics = MetricsCapture::install();
         describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
 
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
+            Some(1)
+        );
         assert_eq!(metrics.value(MUTATION_LOCK_CONNECTIONS_IN_USE), None);
         assert_eq!(metrics.value(MUTATION_LOCK_CONNECTIONS_CAPACITY), None);
         assert!(
@@ -957,6 +971,8 @@ mod tests {
         )
         .record(sample);
 
+        histogram!(crate::persistence::metrics::OPERATION_DURATION).record(sample);
+        histogram!(crate::persistence::metrics::POOL_WAIT).record(sample);
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
             assert!(
