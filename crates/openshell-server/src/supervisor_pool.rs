@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openshell_core::jwt::{SandboxId, SupervisorTakeover};
+use openshell_core::object_types;
 use openshell_core::proto::datamodel::v1::CredentialHandle;
 use openshell_core::proto::{Sandbox, SandboxPhase};
 use openshell_core::time::now_ms;
@@ -87,20 +88,20 @@ use crate::persistence::{
 };
 use crate::supervisor_spread::SupervisorSpread;
 
-const MEMBER_OBJECT_TYPE: &str = "supervisor_pool_member";
-const OWNER_OBJECT_TYPE: &str = "supervisor_instance_owner";
-const RETIREMENT_OBJECT_TYPE: &str = "supervisor_instance_retired";
-const ASSIGNMENT_OBJECT_TYPE: &str = "supervisor_instance_assignment";
+const MEMBER_OBJECT_TYPE: &str = object_types::SUPERVISOR_POOL_MEMBER;
+const OWNER_OBJECT_TYPE: &str = object_types::SUPERVISOR_INSTANCE_OWNER;
+const RETIREMENT_OBJECT_TYPE: &str = object_types::SUPERVISOR_INSTANCE_RETIRED;
+const ASSIGNMENT_OBJECT_TYPE: &str = object_types::SUPERVISOR_INSTANCE_ASSIGNMENT;
 /// Launch material stored for an instance record not yet written; the row
 /// owns the material's handle until the record does, so a cancelled or
 /// failed recording never loses the only handle.
-const MATERIAL_CANDIDATE_OBJECT_TYPE: &str = "supervisor_instance_material_candidate";
-const REPORT_OBJECT_TYPE: &str = "supervisor_instance_report";
+const MATERIAL_CANDIDATE_OBJECT_TYPE: &str = object_types::SUPERVISOR_INSTANCE_MATERIAL_CANDIDATE;
+const REPORT_OBJECT_TYPE: &str = object_types::SUPERVISOR_INSTANCE_REPORT;
 /// The routes one member is charged for: exactly the routes whose owner record,
 /// in any phase, names the member. Every owner change updates it in the same
 /// atomic write, so a member is never charged for more than the pool's
 /// per-member cap of routes across gateway replicas.
-const CAPACITY_OBJECT_TYPE: &str = "supervisor_pool_capacity";
+const CAPACITY_OBJECT_TYPE: &str = object_types::SUPERVISOR_POOL_CAPACITY;
 /// Attempts of one owner change against concurrent changes of the same
 /// members' capacity.
 const TRANSITION_ATTEMPTS: usize = 16;

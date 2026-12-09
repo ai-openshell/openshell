@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use openshell_core::jwt::{SandboxLaunchAuthentication, SecretSshHostKey};
+use openshell_core::object_types;
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::datamodel::v1::CredentialHandle;
 use openshell_core::{ObjectId as _, ObjectWorkspace as _};
@@ -22,8 +23,8 @@ use crate::credentials::CredentialRuntime;
 use crate::gateway_metrics::{self, LockScope};
 use crate::persistence::{PersistenceError, SshIdentityMutationGuard, Store};
 
-const OBJECT_TYPE: &str = "sandbox_ssh_identity_v1";
-const CANDIDATE_TYPE: &str = "sandbox_ssh_identity_candidate_v1";
+const OBJECT_TYPE: &str = object_types::SANDBOX_SSH_IDENTITY_V1;
+const CANDIDATE_TYPE: &str = object_types::SANDBOX_SSH_IDENTITY_CANDIDATE_V1;
 const CREDENTIAL_KEY: &str = "SSH_HOST_PRIVATE_KEY";
 
 #[derive(Clone)]

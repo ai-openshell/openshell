@@ -18,7 +18,7 @@ const SESSION_REAPER_PAGE_SIZE: u32 = 1000;
 
 impl ObjectType for SshSession {
     fn object_type() -> &'static str {
-        "ssh_session"
+        openshell_core::object_types::SSH_SESSION
     }
 }
 

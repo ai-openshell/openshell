@@ -19,7 +19,7 @@ use tonic::Status;
 
 impl ObjectType for StoredProviderCredentialRefreshState {
     fn object_type() -> &'static str {
-        "provider_credential_refresh_state"
+        openshell_core::object_types::PROVIDER_CREDENTIAL_REFRESH_STATE
     }
 }
 

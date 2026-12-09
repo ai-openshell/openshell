@@ -11,7 +11,7 @@ use super::{ObjectRecord, PersistenceError, PersistenceResult, Store};
 use crate::gateway_members::{MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL};
 use openshell_core::time::now_ms;
 
-const MEMBER_OBJECT_TYPE: &str = "gateway_member";
+const MEMBER_OBJECT_TYPE: &str = openshell_core::object_types::GATEWAY_MEMBER;
 const MEMBER_LIMIT: u32 = 1024;
 
 impl Store {

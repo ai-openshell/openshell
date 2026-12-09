@@ -23,7 +23,7 @@ pub const SANDBOX_UPDATE_PROTOCOL: u32 = 1;
 /// advertises it validates secret references and guards workspace deletion.
 pub const WORKSPACE_SECRETS_PROTOCOL: u32 = 1;
 
-const MEMBER_OBJECT_TYPE: &str = "gateway_member";
+const MEMBER_OBJECT_TYPE: &str = openshell_core::object_types::GATEWAY_MEMBER;
 
 /// How long a membership record stays valid without a refresh.
 pub const MEMBER_TTL: Duration = Duration::from_secs(30);

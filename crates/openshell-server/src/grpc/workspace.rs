@@ -31,7 +31,7 @@ use crate::persistence::{
 use crate::storage_proto::{StoredProviderCredentialRefreshState, StoredProviderProfile};
 use std::collections::HashMap;
 
-pub const WORKSPACE_OBJECT_TYPE: &str = "workspace";
+pub use openshell_core::object_types::WORKSPACE as WORKSPACE_OBJECT_TYPE;
 pub const DEFAULT_WORKSPACE_NAME: &str = "default";
 const MAX_WORKSPACE_MEMBERS: u32 = 1000;
 
@@ -43,7 +43,7 @@ impl ObjectType for Workspace {
 
 impl ObjectType for WorkspaceMember {
     fn object_type() -> &'static str {
-        "workspace_member"
+        openshell_core::object_types::WORKSPACE_MEMBER
     }
 }
 

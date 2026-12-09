@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
-const LEASE_OBJECT_TYPE: &str = "reconciler_lease";
+const LEASE_OBJECT_TYPE: &str = openshell_core::object_types::RECONCILER_LEASE;
 const LEASE_SINGLETON_ID: &str = "singleton";
 const LEASE_SINGLETON_NAME: &str = "reconciler-lease";
 

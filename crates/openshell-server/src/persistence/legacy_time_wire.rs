@@ -3,6 +3,7 @@
 
 //! Compatibility rewriting for protobuf records written before time fields used WKTs.
 
+use openshell_core::object_types;
 use prost::Message;
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
 use std::sync::LazyLock;
@@ -40,19 +41,19 @@ pub(super) fn migrate(object_type: &str, payload: &[u8]) -> PersistenceResult<Ve
 
 fn root_message_name(object_type: &str) -> Option<&'static str> {
     match object_type {
-        "sandbox" => Some("openshell.v1.Sandbox"),
-        "provider" => Some("openshell.datamodel.v1.Provider"),
-        "workspace" => Some("openshell.datamodel.v1.Workspace"),
-        "workspace_member" => Some("openshell.v1.WorkspaceMember"),
-        "provider_profile" => Some("openshell.storage.v1.StoredProviderProfile"),
-        "provider_credential_refresh_state" => {
+        object_types::SANDBOX => Some("openshell.v1.Sandbox"),
+        object_types::PROVIDER => Some("openshell.datamodel.v1.Provider"),
+        object_types::WORKSPACE => Some("openshell.datamodel.v1.Workspace"),
+        object_types::WORKSPACE_MEMBER => Some("openshell.v1.WorkspaceMember"),
+        object_types::PROVIDER_PROFILE => Some("openshell.storage.v1.StoredProviderProfile"),
+        object_types::PROVIDER_CREDENTIAL_REFRESH_STATE => {
             Some("openshell.storage.v2.StoredProviderCredentialRefreshState")
         }
-        "service_endpoint" => Some("openshell.v1.ServiceEndpoint"),
-        "ssh_session" => Some("openshell.v1.SshSession"),
-        "sandbox_workload_template" => Some("openshell.v1.SandboxWorkloadTemplate"),
-        "sandbox_policy" => Some("openshell.storage.v1.PolicyRevisionPayload"),
-        "draft_policy_chunk" => Some("openshell.storage.v1.DraftChunkPayload"),
+        object_types::SERVICE_ENDPOINT => Some("openshell.v1.ServiceEndpoint"),
+        object_types::SSH_SESSION => Some("openshell.v1.SshSession"),
+        object_types::SANDBOX_WORKLOAD_TEMPLATE => Some("openshell.v1.SandboxWorkloadTemplate"),
+        object_types::SANDBOX_POLICY => Some("openshell.storage.v1.PolicyRevisionPayload"),
+        object_types::DRAFT_POLICY_CHUNK => Some("openshell.storage.v1.DraftChunkPayload"),
         _ => None,
     }
 }

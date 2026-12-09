@@ -13,7 +13,7 @@ use openshell_core::ObjectWorkspace;
 use openshell_core::proto::{Sandbox, SandboxWorkloadTemplate};
 use openshell_supervisor_control::warm_pool::WarmPoolTarget;
 
-pub(super) const OBJECT_TYPE: &str = "warm_pool_journal";
+pub(super) use openshell_core::object_types::WARM_POOL_JOURNAL as OBJECT_TYPE;
 const MAX_JOURNAL_BYTES: usize = 128 * 1024;
 const RETIREMENT_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 

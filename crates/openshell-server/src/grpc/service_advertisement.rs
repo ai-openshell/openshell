@@ -19,7 +19,7 @@ use crate::compute::{COMPUTE_RUNTIME_IDENTITY_ANNOTATION, MutationScope};
 use crate::persistence::{ObjectCursor, ObjectRecord, ObjectType, WriteCondition, current_time_ms};
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
 
-pub const OBJECT_TYPE: &str = "supervisor_service_installation";
+pub use openshell_core::object_types::SUPERVISOR_SERVICE_INSTALLATION as OBJECT_TYPE;
 const MAX_ROUTES: usize = 1024;
 
 /// One acknowledged installation per immutable sandbox identity. Validity follows

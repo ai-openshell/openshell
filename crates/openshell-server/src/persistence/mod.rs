@@ -33,9 +33,9 @@ pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;
 
 /// Object type string for sandbox policy records.
-pub const POLICY_OBJECT_TYPE: &str = "sandbox_policy";
+pub const POLICY_OBJECT_TYPE: &str = openshell_core::object_types::SANDBOX_POLICY;
 /// Object type string for draft policy chunk records.
-pub const DRAFT_CHUNK_OBJECT_TYPE: &str = "draft_policy_chunk";
+pub const DRAFT_CHUNK_OBJECT_TYPE: &str = openshell_core::object_types::DRAFT_POLICY_CHUNK;
 
 pub type PersistenceResult<T> = Result<T, PersistenceError>;
 
@@ -387,8 +387,11 @@ macro_rules! store_dispatch {
 /// [`store_dispatch`] for methods carrying a span, marking that span failed
 /// unless the error is one the caller is expected to act on.
 macro_rules! store_dispatch_traced {
-    ($self:ident . $method:ident ( $($arg:expr),* ), $object_type:expr) => {{
-        let mut observation = metrics::OperationTimer::new($self, stringify!($method), $object_type);
+    ($self:ident . $method:ident ( $($arg:expr),* ), $object_type:expr) => {
+        store_dispatch_traced!(@label $self.$method($($arg),*), metrics::object_label($object_type))
+    };
+    (@label $self:ident . $method:ident ( $($arg:expr),* ), $label:expr) => {{
+        let mut observation = metrics::OperationTimer::new($self, stringify!($method), $label);
         let result = store_dispatch!($self.$method($($arg),*));
         observation.finish(&result);
         if let Err(err) = &result
@@ -750,7 +753,7 @@ impl Store {
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
-        store_dispatch_traced!(self.write_atomically(writes), "mixed")
+        store_dispatch_traced!(@label self.write_atomically(writes), metrics::MIXED_OBJECT_LABEL)
     }
 
     /// Insert or update a generic named object with an application-owned scope.
@@ -1166,7 +1169,7 @@ impl Store {
     ) -> PersistenceResult<Vec<ObjectRecord>> {
         store_dispatch_traced!(
             self.expired_supervisor_retirements(cutoff, after, limit),
-            "supervisor_instance_retired"
+            openshell_core::object_types::SUPERVISOR_INSTANCE_RETIRED
         )
     }
 

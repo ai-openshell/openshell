@@ -57,7 +57,7 @@ pub struct ScopedSnapshotProfile {
 
 impl ObjectType for StoredProviderProfile {
     fn object_type() -> &'static str {
-        "provider_profile"
+        openshell_core::object_types::PROVIDER_PROFILE
     }
 }
 

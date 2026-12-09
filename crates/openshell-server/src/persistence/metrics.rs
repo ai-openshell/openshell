@@ -3,10 +3,12 @@
 //! Logical store operations and `PostgreSQL` connection checkout, without object IDs or SQL.
 
 use super::{PersistenceError, PersistenceResult};
+use openshell_core::object_types;
 use std::time::Instant;
 
 pub const OPERATION_DURATION: &str = "openshell_server_database_operation_duration_seconds";
 pub const POOL_WAIT: &str = "openshell_server_database_pool_acquire_duration_seconds";
+pub(super) const MIXED_OBJECT_LABEL: &str = "mixed";
 
 pub fn describe() {
     metrics::describe_counter!(
@@ -29,36 +31,8 @@ pub fn describe() {
     );
 }
 
-fn object_label(object_type: &str) -> &'static str {
-    match object_type {
-        "sandbox" => "sandbox",
-        "workspace" => "workspace",
-        "provider" => "provider",
-        "sandbox_policy" => "sandbox_policy",
-        "draft_policy_chunk" => "draft_policy_chunk",
-        "sandbox_settings" => "sandbox_settings",
-        "gateway_settings" => "gateway_settings",
-        "gateway_member" => "gateway_member",
-        "supervisor_session_owner" => "supervisor_session_owner",
-        "supervisor_pool_member" => "supervisor_pool_member",
-        "supervisor_instance_owner" => "supervisor_instance_owner",
-        "supervisor_instance_assignment" => "supervisor_instance_assignment",
-        "supervisor_instance_retired" => "supervisor_instance_retired",
-        "supervisor_instance_report" => "supervisor_instance_report",
-        "supervisor_instance_material_candidate" => "supervisor_instance_material_candidate",
-        "supervisor_pool_capacity" => "supervisor_pool_capacity",
-        "supervisor_application_assignment" => "supervisor_application_assignment",
-        "supervisor_service_installation" => "supervisor_service_installation",
-        "service_endpoint" => "service_endpoint",
-        "reconciler_lease" => "reconciler_lease",
-        "warm_pool_journal" => "warm_pool_journal",
-        "mutation_admission_v1" => "mutation_admission_v1",
-        "config_update_operation" => "config_update_operation",
-        "sandbox_image_state" => "sandbox_image_state",
-        "sandbox_ssh_identity_v1" => "sandbox_ssh_identity_v1",
-        "mixed" => "mixed",
-        _ => "other",
-    }
+pub(super) fn object_label(object_type: &str) -> &'static str {
+    object_types::canonical(object_type).unwrap_or("other")
 }
 
 pub(super) struct OperationTimer {
@@ -70,7 +44,11 @@ pub(super) struct OperationTimer {
 }
 
 impl OperationTimer {
-    pub(super) fn new(store: &super::Store, operation: &'static str, object_type: &str) -> Self {
+    pub(super) fn new(
+        store: &super::Store,
+        operation: &'static str,
+        object_type: &'static str,
+    ) -> Self {
         Self {
             started: Instant::now(),
             backend: if store.is_single_replica() {
@@ -79,7 +57,7 @@ impl OperationTimer {
                 "postgres"
             },
             operation,
-            object_type: object_label(object_type),
+            object_type,
             outcome: "cancelled",
         }
     }
@@ -147,6 +125,18 @@ impl Drop for PoolAcquire {
 mod tests {
     use super::*;
 
+    #[test]
+    fn object_labels_cover_the_registry_and_reserve_synthetic_labels() {
+        for &object_type in object_types::ALL {
+            assert_ne!(object_type, MIXED_OBJECT_LABEL);
+            assert_ne!(object_type, "other");
+            assert_eq!(object_label(object_type), object_type);
+        }
+        for object_type in ["", "workspace_member_123", MIXED_OBJECT_LABEL] {
+            assert_eq!(object_label(object_type), "other");
+        }
+    }
+
     #[tokio::test]
     async fn store_metrics_classify_results_and_bound_labels() {
         let capture = crate::gateway_metrics::MetricsCapture::install();
@@ -159,6 +149,8 @@ mod tests {
             .get("unbounded-user-input", "another-secret-id")
             .await
             .unwrap();
+        store.get("mixed", "unknown-type-id").await.unwrap();
+        store.write_atomically(&[]).await.unwrap();
         drop(OperationTimer::new(
             &store,
             "put_if",
@@ -172,6 +164,15 @@ mod tests {
         store.close_for_test().await;
         assert!(store.get("sandbox", "missing").await.is_err());
         let rendered = capture.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains("operation=\"write_atomically\"")
+                    && line.contains("object_type=\"mixed\""))
+        );
+        assert!(!rendered.lines().any(
+            |line| line.contains("operation=\"get\"") && line.contains("object_type=\"mixed\"")
+        ));
         for value in [
             "supervisor_session_owner",
             "supervisor_pool_member",

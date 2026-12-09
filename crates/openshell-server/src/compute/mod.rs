@@ -8349,13 +8349,13 @@ fn driver_condition_from_public(condition: &SandboxCondition) -> DriverCondition
 }
 impl ObjectType for Sandbox {
     fn object_type() -> &'static str {
-        "sandbox"
+        openshell_core::object_types::SANDBOX
     }
 }
 
 impl ObjectType for SandboxWorkloadTemplate {
     fn object_type() -> &'static str {
-        "sandbox_workload_template"
+        openshell_core::object_types::SANDBOX_WORKLOAD_TEMPLATE
     }
 }
 

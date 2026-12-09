@@ -2758,7 +2758,7 @@ pub(super) fn is_valid_env_key(key: &str) -> bool {
 
 impl ObjectType for Provider {
     fn object_type() -> &'static str {
-        "provider"
+        openshell_core::object_types::PROVIDER
     }
 }
 

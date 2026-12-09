@@ -38,7 +38,7 @@ const ALGORITHM: &str = "AES-256-GCM";
 const DEFAULT_KEY_ENCRYPTION_KEY_FILE: &str = "key-encryption-key.bin";
 
 pub const DRIVER_NAME: &str = "openshell-driver-db-credstore";
-pub const OBJECT_TYPE: &str = "credential.gateway-encrypted";
+pub use openshell_core::object_types::ENCRYPTED_GATEWAY_CREDENTIAL as OBJECT_TYPE;
 const CONFLICT_RETRY_LIMIT: u32 = 3;
 
 #[derive(Debug, Clone)]

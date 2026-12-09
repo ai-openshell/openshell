@@ -50,7 +50,7 @@ const SWEEP_PAGE_SIZE: u32 = 1000;
 
 impl ObjectType for StoredWorkspaceSecret {
     fn object_type() -> &'static str {
-        "workspace_secret"
+        openshell_core::object_types::WORKSPACE_SECRET
     }
 }
 

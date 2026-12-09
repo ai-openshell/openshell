@@ -125,10 +125,10 @@ use crate::persistence::current_time_ms;
 // ---------------------------------------------------------------------------
 
 /// Internal object type for durable gateway-global settings.
-const GLOBAL_SETTINGS_OBJECT_TYPE: &str = "gateway_settings";
+const GLOBAL_SETTINGS_OBJECT_TYPE: &str = openshell_core::object_types::GATEWAY_SETTINGS;
 const GLOBAL_SETTINGS_NAME: &str = "global";
 /// Internal object type for durable sandbox-scoped settings.
-pub const SANDBOX_SETTINGS_OBJECT_TYPE: &str = "sandbox_settings";
+pub const SANDBOX_SETTINGS_OBJECT_TYPE: &str = openshell_core::object_types::SANDBOX_SETTINGS;
 const PROVIDER_COMPOSITION_VALIDATION_PAGE_SIZE: u32 = 1000;
 /// Reserved settings key used to store global policy payload.
 pub(super) const POLICY_SETTING_KEY: &str = "policy";

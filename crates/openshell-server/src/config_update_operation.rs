@@ -26,7 +26,7 @@ use crate::persistence::{ObjectRecord, ObjectType, PersistenceError, Store, Writ
 use crate::storage_proto::StoredConfigUpdateOperation;
 
 /// Object-store namespace shared by configuration completion resources.
-pub const CONFIG_UPDATE_OPERATION_OBJECT_TYPE: &str = "config_update_operation";
+pub use openshell_core::object_types::CONFIG_UPDATE_OPERATION as CONFIG_UPDATE_OPERATION_OBJECT_TYPE;
 const MAX_TRANSITION_RETRIES: usize = 8;
 
 impl ObjectType for StoredConfigUpdateOperation {

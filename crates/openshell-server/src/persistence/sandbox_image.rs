@@ -10,11 +10,12 @@
 use super::{PersistenceError, PersistenceResult, Store, current_time_ms, map_db_error};
 use crate::storage_proto::{StoredSandboxImageState, StoredSandboxImageUpdate};
 use openshell_core::SetResourceVersion;
+use openshell_core::object_types::SANDBOX;
 use openshell_core::proto::{Sandbox, SandboxPhase, SandboxProvisioning};
 use prost::Message;
 use sqlx::{Postgres, Sqlite, Transaction};
 
-const IMAGE_STATE_OBJECT_TYPE: &str = "sandbox_image_state";
+const IMAGE_STATE_OBJECT_TYPE: &str = openshell_core::object_types::SANDBOX_IMAGE_STATE;
 const IMAGE_STATE_ID_PREFIX: &str = "sandbox-image-state:";
 
 fn state_id(sandbox_id: &str) -> String {
@@ -58,7 +59,7 @@ fn decode_sandbox(
             "invalid sandbox resource version".into(),
         ));
     }
-    let payload = super::legacy_time_wire::migrate("sandbox", payload)?;
+    let payload = super::legacy_time_wire::migrate(SANDBOX, payload)?;
     let mut sandbox = Sandbox::decode(payload.as_slice())
         .map_err(|error| PersistenceError::Decode(error.to_string()))?;
     if sandbox
@@ -372,7 +373,7 @@ ORDER BY id LIMIT $2",
         }
         let image_state_id = state_id(sandbox_id);
         for (object_type, id) in [
-            ("sandbox", sandbox_id),
+            (SANDBOX, sandbox_id),
             (IMAGE_STATE_OBJECT_TYPE, image_state_id.as_str()),
         ] {
             match &mut tx {

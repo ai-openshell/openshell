@@ -31,7 +31,7 @@ use tracing::warn;
 use crate::ServerState;
 use crate::persistence::{ObjectListQuery, ObjectType, Store};
 
-const ENDPOINT_OBJECT_TYPE: &str = "service_endpoint";
+const ENDPOINT_OBJECT_TYPE: &str = openshell_core::object_types::SERVICE_ENDPOINT;
 const ROUTING_RULE_NAME: &str = "sandbox_service_routing";
 const ROUTING_RULE_TYPE: &str = "gateway";
 const RELAY_RULE_NAME: &str = "sandbox_service_relay";

@@ -12,8 +12,9 @@
 
 use super::{PersistenceResult, WriteResult, current_time_ms};
 
-pub const ADMISSION_OBJECT_TYPE: &str = "mutation_admission_v1";
-pub(super) const COUNTER_OBJECT_TYPE: &str = "mutation_admission_count_v1";
+pub const ADMISSION_OBJECT_TYPE: &str = openshell_core::object_types::MUTATION_ADMISSION_V1;
+pub(super) const COUNTER_OBJECT_TYPE: &str =
+    openshell_core::object_types::MUTATION_ADMISSION_COUNT_V1;
 /// Counter `status` while deleted admissions are not yet reflected in its count.
 pub(super) const RECOUNT_STATUS: &str = "recount";
 const RECOUNT_INTERVAL_MS: i64 = 60_000;

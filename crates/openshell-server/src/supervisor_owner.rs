@@ -5,6 +5,7 @@
 
 use crate::persistence::{AtomicWrite, ObjectRecord, PersistenceError, Store, WriteCondition};
 use openshell_core::jwt::CredentialEpoch;
+use openshell_core::object_types::SANDBOX;
 use openshell_core::proto::Sandbox;
 use openshell_core::time::now_ms;
 use openshell_core::{GetResourceVersion, SetResourceVersion};
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+pub use openshell_core::object_types::SUPERVISOR_SESSION_OWNER as OWNER_OBJECT_TYPE;
 
 /// Last admitted process claim, retained after its control session disappears.
 pub const SUPERVISOR_INSTANCE_ANNOTATION: &str = "internal.openshell.ai/supervisor-instance";
@@ -243,7 +244,7 @@ impl SupervisorOwnerIndex {
         let mut attempts = 0;
         let (resource_version, sandbox_fence_changed) = loop {
             attempts += 1;
-            let sandbox = self.store.get("sandbox", sandbox_id).await?;
+            let sandbox = self.store.get(SANDBOX, sandbox_id).await?;
             let expected_version = match self.read(sandbox_id).await? {
                 None => None,
                 Some(existing)
@@ -390,14 +391,14 @@ impl SupervisorOwnerIndex {
                 writes.to_string(),
             );
             AtomicWrite::Update {
-                object_type: "sandbox".into(),
+                object_type: SANDBOX.into(),
                 id: sandbox_id.into(),
                 payload: sandbox.encode_to_vec(),
                 expected_version: sandbox_version,
             }
         } else {
             AtomicWrite::CheckVersion {
-                object_type: "sandbox".into(),
+                object_type: SANDBOX.into(),
                 id: sandbox_id.into(),
                 expected_version: sandbox_version,
             }
