@@ -303,25 +303,13 @@ lock held longer than 10 seconds.
 
 ## Scale the Gateway
 
-The chart initially requests `500m` CPU and `512Mi` memory per gateway, with
-limits of `2` CPUs and `2Gi` memory. These are starting budgets, not resources
-for the pool's maximum sandbox count. Size `resources` for your traffic,
-sandbox count, and the sessions a surviving replica takes over during failover.
-Gateway memory also grows as per-sandbox log tails fill; a full tail can retain
-about `4Mi` of heap per sandbox in addition to connections and runtime overhead.
-Monitor container memory and CPU throttling when increasing load.
-
-Override individual requests or limits in your values file. Helm merges maps,
-so `resources: {}` retains these defaults. Use `resources.limits: null` to
-remove the limits, or `resources: null` to remove the whole budget. Removing
-requests also requires disabling any HPA utilization targets that depend on them.
-
-Before upgrading an existing release, check its gateway memory usage. Installs
-that never set `resources` gain the `2Gi` memory limit when adopting these
-defaults and can be OOM-killed if their usage exceeds it. Requests-only
-overrides also retain default limits: `resources.requests.memory: 4Gi` with
-the default `2Gi` limit produces an invalid Pod. Set matching limits for your
-workload or remove them explicitly before upgrading.
+The chart sets no gateway resource requests or limits. For production, set
+`resources` for your traffic, sandbox count, and the sessions a surviving
+replica takes over during failover; `500m` CPU and `512Mi` memory requests suit
+an initial deployment. Gateway memory also grows as per-sandbox log tails fill;
+a full tail can retain about `4Mi` of heap per sandbox in addition to
+connections and runtime overhead. Monitor container memory when increasing
+load. If you set limits, keep each at or above its request.
 
 Scale the gateway by changing a fixed replica count or by letting a
 HorizontalPodAutoscaler choose one. In both cases, keep at least two ready
@@ -545,44 +533,26 @@ during the upgrade, the older replicas serialize every mutation across the
 fleet. Mutations can be slower and can briefly fail under load until the
 rollout finishes.
 
-### Activate Sandbox Updates
+### Sandbox Update Upgrades and Rollbacks
 
-Sandbox configuration updates default to disabled. Setting
-`[openshell.gateway] enable_sandbox_updates = true` is an operator
-attestation that the deployment uniformly supports the image-update protocol.
-Use this sequence before activating the
-[separate update service](/how-it-works/sandboxes/overview#update-the-image-of-a-stopped-sandbox).
+Do not submit [sandbox compute updates](/how-it-works/sandboxes/overview#update-the-image-of-a-stopped-sandbox)
+during a mixed-version rollout. Before resuming updates, retire every
+incompatible gateway that can write to the database, including unregistered
+processes and Jobs. Let their outstanding driver operations finish. Pin
+compatible images and remove launch configurations that could bring old
+writers back.
 
-1. Keep the setting false throughout the rolling upgrade. Drain and retire
-   every incompatible gateway, including unregistered processes and Jobs, and
-   settle all outstanding driver operations they started. A completed
-   Kubernetes rollout alone does not establish this.
-2. Prevent incompatible gateways from returning. Pin compatible images and
-   retire old rollback targets, Jobs, and other launch configurations that could
-   reconnect to the database.
-3. Confirm live gateway membership records advertise sandbox-update protocol 1.
-   Missing or incompatible capabilities, malformed records, and truncated
-   membership reads reject updates. These observations are not durable proof
-   of fleet compatibility. Expiry or absence of a membership record does not
-   prove that its process and driver work have stopped.
-4. Activate the flag only after completing retirement and preventing old
-   gateways from returning. See the exact
-   [TOML, environment, process flag, and Helm forms](/how-it-works/gateways/configuration#sandbox-updates).
+With PostgreSQL, the gateway rejects new compute updates if a live member
+record lacks sandbox-update protocol 1 or if the membership read is malformed or
+truncated. The check cannot prove old writers have retired or prevent them from
+returning. An absent or expired record is not proof that a process has stopped.
+Metadata-only updates do not use this check.
 
-A pending image update atomically sets the existing
-`provisioning.driver_operation_pending` and `provisioning.driver_operation_id`
-fields alongside private image intent. Start, stop, and provisioning-retry paths honor this per-sandbox barrier, including after a
-legacy public record round-trip. Successful reconciliation preserves current
-provisioning diagnostics and clocks, clears the pending flag, and retains the
-new operation ID to fence delayed callbacks. Previously absent provisioning
-remains absent unless concurrent writes added diagnostics or clocks. This
-barrier does not replace the deployment activation checklist.
-Image intent and revision are not new public `SandboxStatus` fields.
-
-Do not downgrade while updates are pending or retained sandboxes require the
-private revision protocol. SQLite supports one gateway process only. For a
-SQLite gateway, activation attests that the old process has stopped; a shared
-SQLite file is not an HA deployment.
+Before rolling back to an incompatible release, stop submitting compute updates
+and let pending updates finish. Do not roll back while any retained sandbox
+still requires the private update revision protocol. Setting the legacy opt-in
+to `false` does not block new updates. For SQLite, stop the old gateway before
+starting its replacement; sharing a SQLite file between gateways is unsupported.
 
 ## (Experimental) Multi-tenant supervisor
 
@@ -723,19 +693,16 @@ helm install openshell <chart> -n openshell \
   --set server.externalDbSecret=<secret> --set supervisor.replicas=80
 ```
 
-Supervisor memory grows with the sandboxes it runs. For the default of 128
-sandboxes per supervisor, `supervisor.resources` requests `250m` CPU and
-`768Mi` memory, with limits of `1` CPU and `1.5Gi` memory. Increase the budget
-with `maxInstancesPerMember`, and leave capacity for a member failure. Use
-`supervisor.resources.limits: null` to remove limits or
-`supervisor.resources: null` to omit the budget.
+Supervisor memory grows with the sandboxes it runs. The chart sets no
+`supervisor.resources` by default. For 128 sandboxes per supervisor, request
+`250m` CPU and `768Mi` memory, scale memory with `maxInstancesPerMember`, and
+leave capacity for a member failure.
 
 The chart ships `values-scale-10k.yaml` as a starting point for about 10,000
 sandboxes: 2 gateway replicas with up to 40 supervisors each, and a supervisor
 HPA from 10 to 80 replicas at 128 sandboxes each. It needs an external
-database. The profile removes the initial gateway limits; set measured gateway
-requests and limits for your workload before production use. Pull the chart
-to get the file, then install from the extracted copy:
+database. Set measured gateway requests for your workload before production
+use. Pull the chart to get the file, then install from the extracted copy:
 
 ```shell
 helm pull oci://quay.io/ai-openshell/charts/openshell --version <version> --untar

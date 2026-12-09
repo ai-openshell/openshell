@@ -42,9 +42,12 @@ Refer to [Protocol Negotiation](/extensibility/overview#protocol-negotiation) fo
 contract. Your driver must also acknowledge the gateway's
 [resource admission policy](/how-it-works/gateways/configuration#external-resource-admission).
 
-Run your driver as a separate service listening on a Unix domain socket. The
-gateway does not start or supervise it. Restrict socket access to the gateway
-user and make the socket accessible from the gateway's host or container.
+Run your driver as a separate service listening on a Unix domain socket, or on
+Windows a local named pipe. The gateway does not start or supervise it.
+Restrict access to the gateway user and make the endpoint accessible from the
+gateway's host or container. On Windows, set `socket_path` to the pipe, for
+example `\\.\pipe\example-compute`; only local pipes are accepted, and the driver
+owns the pipe's access list.
 
 Select a name that is not reserved by a built-in driver, then add it and the
 socket path to your existing `gateway.toml`:
@@ -60,6 +63,24 @@ compute_driver = "example-compute"
 socket_path = "/run/openshell/example-compute.sock"
 ```
 
+On Windows, write the pipe in a TOML literal string, in single quotes, so the
+backslashes are not read as escapes:
+
+```toml
+[openshell.drivers.example-compute]
+socket_path = '\\.\pipe\example-compute'
+```
+
+The gateway checks who owns the pipe each time it opens it, and connects only to
+a pipe owned by the account the gateway runs as. A pipe owned by any other
+account is refused at once, with an error that names the owner, and is not
+retried. The trusted account is the gateway's own; it cannot be changed yet.
+
+Run the driver as the same account as the gateway, and create the pipe with that
+account as its owner and with an access list that allows only that account. A
+pipe created from an elevated prompt is owned by the Administrators group unless
+the driver sets the owner explicitly, and the gateway then refuses it.
+
 Start the driver, then start or restart the gateway with this configuration. Use
 `openshell gateway info` from a CLI connected to that gateway to verify the
 active driver and negotiated capabilities. See the
@@ -68,21 +89,7 @@ for configuration details.
 
 ### Shared Supervision for External Drivers
 
-An external compute driver can place sandboxes on the gateway's shared
-supervisor pool instead of running a supervisor per sandbox. The driver lists
-`openshell.compute.shared-supervision` in its required extension capabilities
-and serves the `SharedSupervisionBridge` service from
-[`compute_shared_supervision.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/compute_shared_supervision.proto)
-on the same Unix socket as `ComputeDriver`.
-
-The gateway then serves the pool's assignment streams, mints the supervisor
-token, and opens a bridge stream to the driver. The gateway keeps ownership of
-the assignment set, validates launch material, and accepts only the runtime
-generation its sandbox record names. The driver persists launch material
-before requesting an assignment, delivers the supervisor token that the
-gateway pushes over the bridge, and runs a recovery pass after every new bridge
-stream. Shared supervision requires gateway TLS and `gateway_jwt` signing
-material. A gateway without the bridge refuses drivers that require it.
+An external compute driver can place sandboxes on the gateway's shared supervisor pool by listing `openshell.compute.shared-supervision` among its extension capabilities and serving the `SharedSupervisionBridge` service from [`compute_shared_supervision.proto`](https://github.com/ai-openshell/openshell/blob/main/proto/compute_shared_supervision.proto) on the same endpoint as `ComputeDriver`. The bridge is off by default: set `enable_external_shared_supervision = true` in `[openshell.gateway]`, and configure gateway TLS and `gateway_jwt` signing material. The driver stores each generation's launch material, which holds sandbox credentials, so keep its storage on encrypted media.
 
 ## Credential Drivers
 

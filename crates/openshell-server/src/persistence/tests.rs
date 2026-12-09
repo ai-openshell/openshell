@@ -10,6 +10,84 @@ use openshell_core::proto::{ObjectForTest, Sandbox, SandboxPolicy, SandboxSpec};
 use prost::Message;
 use std::collections::HashMap as StdHashMap;
 
+async fn object_stamps_are_batched_and_scoped(store: &Store) {
+    let names: Vec<_> = (0..=super::OBJECT_STAMPS_BATCH_SIZE)
+        .map(|index| format!("route-{index}"))
+        .collect();
+    for name in &names {
+        store
+            .put("watched", name, name, "workspace-a", b"payload", None)
+            .await
+            .unwrap();
+    }
+    store
+        .put(
+            "watched",
+            "other-workspace",
+            &names[0],
+            "workspace-b",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            "other-type",
+            "other-type-id",
+            &names[0],
+            "workspace-a",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put_if(
+            "watched",
+            &names[0],
+            &names[0],
+            "workspace-a",
+            b"updated",
+            None,
+            super::WriteCondition::Unconditional,
+        )
+        .await
+        .unwrap();
+    let mut requested = names.clone();
+    requested.extend(["missing".into(), "' OR 1=1 --".into(), names[0].clone()]);
+    let stamps = store
+        .object_stamps("watched", "workspace-a", &requested)
+        .await
+        .unwrap();
+    assert_eq!(stamps.len(), names.len());
+    assert_eq!(stamps[&names[0]].id, names[0]);
+    assert_eq!(stamps[&names[0]].resource_version, 2);
+    assert_eq!(stamps[names.last().unwrap()].resource_version, 1);
+    assert!(
+        store
+            .object_stamps("watched", "workspace-a", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_object_stamps_are_batched_and_scoped() {
+    object_stamps_are_batched_and_scoped(&test_store().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_object_stamps_are_batched_and_scoped() {
+    let schema = super::test_postgres::TestSchema::create("object_stamps").await;
+    let store = schema.connect_store().await;
+    object_stamps_are_batched_and_scoped(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]
@@ -3143,6 +3221,11 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
         id: id.to_string(),
         expected_version,
     };
+    let check = |id: &str, expected_version| AtomicWrite::CheckVersion {
+        object_type: "atomic_test".to_string(),
+        id: id.to_string(),
+        expected_version,
+    };
     let results = store
         .write_atomically(&[create("x", "x"), create("b", "b"), create("a", "a")])
         .await
@@ -3176,6 +3259,15 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
         create("y", "x"),
         // A delete at a stale version.
         delete("x", 7),
+        check("x", 7),
+        check("z", 1),
+        // A recreated row can have the same version but different contents.
+        AtomicWrite::CheckExact {
+            object_type: "atomic_test".into(),
+            id: "x".into(),
+            expected_version: 1,
+            expected_payload: b"replacement".to_vec(),
+        },
     ];
     for last in failing_last {
         let unique = matches!(last, AtomicWrite::Create { .. });
@@ -3198,13 +3290,36 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
     }
 
     // A group whose conditions hold applies every write.
+    let checked = store.get("atomic_test", "x").await.unwrap().unwrap();
     let applied = store
-        .write_atomically(&[delete("b", 1), update("a", 1), create("c", "c")])
+        .write_atomically(&[
+            delete("b", 1),
+            update("a", 1),
+            create("c", "c"),
+            check("x", 1),
+            AtomicWrite::CheckExact {
+                object_type: "atomic_test".into(),
+                id: "x".into(),
+                expected_version: 1,
+                expected_payload: b"one".to_vec(),
+            },
+        ])
         .await
         .unwrap();
     assert!(applied[0].is_none());
     assert_eq!(applied[1].as_ref().unwrap().resource_version, 2);
     assert_eq!(applied[2].as_ref().unwrap().resource_version, 1);
+    assert!(applied[3].is_none());
+    assert!(applied[4].is_none());
+    let after = store.get("atomic_test", "x").await.unwrap().unwrap();
+    assert_eq!(
+        (after.resource_version, after.updated_at_ms, after.payload),
+        (
+            checked.resource_version,
+            checked.updated_at_ms,
+            checked.payload
+        )
+    );
     assert!(store.get("atomic_test", "b").await.unwrap().is_none());
     assert!(store.get("atomic_test", "c").await.unwrap().is_some());
     let a = store.get("atomic_test", "a").await.unwrap().unwrap();
