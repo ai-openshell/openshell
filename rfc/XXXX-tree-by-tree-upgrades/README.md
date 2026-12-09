@@ -33,7 +33,7 @@ RFC 0018 notes that in the per-gateway supervisor model, "gateway rollouts and s
 - **Downgrade after contract migrations.** Once destructive schema changes run, going back requires a database restore.
 - **Single-host drivers.** Docker, Podman, and VM deployments keep today's upgrade flow.
 - **Dedicated supervisors.** The one-supervisor-per-sandbox topology has no takeover; its upgrade path is a later decision.
-- **A Kubernetes operator.** Helm plus gateway-driven draining is enough for the first version.
+- **A Kubernetes operator or rollout tool.** Upgrades use plain Helm commands. The gateway drains its own predecessor, and `helm test` checks the health gates.
 - **Public API rules.** RFC 0014 compatibility rules for the public API, CLI, and SDK are unchanged.
 
 ## Proposal
@@ -112,12 +112,12 @@ stateDiagram-v2
   Draining --> Active: rollback before contract
 ```
 
-1. The operator installs a new generation for one slot. It starts with no sandboxes.
+1. `helm install` creates a new generation for one slot. It starts with no sandboxes.
 2. When it passes its readiness checks, it updates the slot record with compare-and-swap. It becomes `active`, and the previous generation becomes `draining`.
 3. The active generation's mover pulls the slot's sandboxes from the draining generation at a configured rate.
-4. When the draining generation hosts no sandboxes, it reports `retired` and the operator removes it.
+4. When the draining generation hosts no sandboxes, it reports `retired`, and `helm uninstall` removes its release.
 
-Each slot is self-driving: the new generation drains its own predecessor. No global orchestrator decides which sandboxes move.
+Each slot is self-driving: the new generation drains its own predecessor. No orchestrator decides which sandboxes move. Uninstalling a draining generation early is safe: its supervisors announce that they are leaving, and the active generation adopts their sandboxes through the same takeover path.
 
 ### 3. Moving a sandbox
 
@@ -183,7 +183,7 @@ gantt
     contract migration    :crit, f1, after b2, 15m
 ```
 
-Between slots, health gates check move failures, the time agents spend frozen, error rates, and capacity headroom. A breach pauses the rollout automatically. A paused fleet with mixed slots is a supported steady state, so operators can stop for as long as the compatibility window allows.
+Health gates check move failures, the time agents spend frozen, error rates, and capacity headroom. Within a slot, the mover pauses itself when a gate is breached. Between slots, the new generation's `helm test` hook passes only after its predecessor is retired and the gates hold, so a failing test stops the sequence before the next slot. A paused fleet with mixed slots is a supported steady state, so a rollout can stop for as long as the compatibility window allows.
 
 Rollback works per slot before the contract migration: reinstall the previous generation if it was already removed, make it active, and move the sandboxes back.
 
@@ -227,7 +227,7 @@ Inside a tree there is no version skew. Across trees, a rollout runs slots of th
 | Kubernetes CRDs | Versioned with conversion, so every slot reads them. |
 | Public API, CLI, SDK | RFC 0014 rules |
 
-The **compatibility window** is the set of version pairs these contracts cover. A rollout can jump several releases at once if the jump stays inside the window. Before a new slot installs, gateways in the new generation check the oldest version among live slots and refuse to install outside the window.
+The **compatibility window** is the set of version pairs these contracts cover. A rollout can jump several releases at once if the jump stays inside the window. A new generation's gateways check the oldest version among live slots and stay unready outside the window, so `helm install --wait` fails before any sandbox moves.
 
 Shared state stays in one PostgreSQL: sandboxes, policies, providers, credentials, settings, and sessions. All slots share one CA, JWT signing keys, credential encryption key, and database credentials, so tokens minted in one slot verify in all of them.
 
@@ -261,13 +261,16 @@ flowchart TB
 ```
 
 - The chart splits into a base release, installed once, and one release per slot generation. Installing a generation never re-renders another slot's Deployments.
-- A helper command drives the loop: install the next generation, wait for `retired`, uninstall the old one, check the health gate, and continue.
+- One release for all slots does not work: each slot must stay on the chart version that matches its binary, and a chart upgrade re-renders every slot with the new templates.
+- Replacing one slot takes three Helm commands. Chart and value names are notional:
 
   ```shell
-  openshell-gateway upgrade-slots --to 0.3.0 --order canary,zone,least-loaded --concurrency 1
+  helm install slot-02-v2 openshell/openshell-slot --version 0.3.0 --set slot=slot-02 --wait
+  helm test slot-02-v2 --timeout 2h
+  helm uninstall slot-02-v1
   ```
 
-  This command is notional.
+- A shell script or CI pipeline runs these commands slot by slot in the chosen order, running `k` slots in parallel for concurrency. GitOps tools that order Helm releases, such as Argo CD sync waves or Flux `dependsOn`, can express the same sequence.
 
 ## Implementation plan
 
@@ -281,19 +284,19 @@ The work lands incrementally. Each phase is useful on its own, and the slot mode
    - Add slot records and generations, key the ring by slot ID, and attach supervisors only within their tree.
    - Gateways up to 0.1.9 read every membership record and would mix trees. Ship this phase as a bridge release installed with today's rolling upgrade.
 3. **Mover.** Add a planned release of one sandbox, takeover across generations, rate limits, pause and resume, and restart for incompatible runtimes.
-4. **Helm split and helper.** Add the base and per-slot charts, plus the `upgrade-slots` helper with order, concurrency, and health gates.
+4. **Helm split.** Add the base and per-slot charts, and a `helm test` hook that passes once the predecessor is retired and the health gates hold.
 5. **Compatibility enforcement.**
    - Add the expand/contract migration rule.
    - Add CI that runs the old binary on the new schema and tests peer forwarding across version pairs.
    - Add the window check at install.
-6. **Qualification and docs.** Add an upgrade-by-slot lane to release qualification (RFC 0014, row U06), with rollback, and publish operator documentation.
+6. **Qualification and docs.** Add an upgrade-by-slot lane to release qualification (RFC 0014, row U06), with rollback, and publish the Helm upgrade procedure.
 
 ## Risks
 
 - **Long mixed-version windows.** A rollout over many slots can last hours or days. The database, peer forwarding, and runtime protocol must stay compatible for that whole time. Mitigations are health gates, the install-time window check, and CI over version pairs.
 - **Visible moves.** Every moved sandbox freezes briefly and loses open connections. At 100K this is a lot of user-visible churn per rollout. Mitigations are rate limits, per-workspace maintenance windows, and upgrading less often by skipping releases.
 - **Control-path failures.** A tree with one gateway loses control access to its sandboxes while that gateway is down. Two gateways per tree avoid this, at the cost of more Pods.
-- **Operational load.** Many Helm releases and a long-running helper are more to operate than one release. An operator could replace the helper later.
+- **Operational load.** Many Helm releases are more to track than one, and someone must run the sequence. A rollout that stops halfway is safe but needs a person or pipeline to resume it.
 - **Capacity surge.** Each concurrent replacement adds one tree and its PostgreSQL connections. Concurrency `k` bounds this, and connection limits must be sized for it.
 - **Fixed slot count.** Adding or removing slots changes the ring and moves about 1/N of sandboxes. Changing the slot count should stay rare and separate from upgrades.
 
@@ -311,6 +314,10 @@ Build a complete second fleet, flip all new placements to it, and move every san
 
 Build a separate ring from the new version's gateways and switch to it once enough of them exist. Every sandbox's ring position changes, so all sandboxes move at the switch, and the switch threshold is arbitrary. A ring keyed by stable slots avoids both problems.
 
+### A Kubernetes operator
+
+RFC 0031 ([#5847](https://github.com/ai-openshell/openshell/issues/5847)) proposes a Deployment Operator for installs and upgrades. An operator could sequence slots and watch gates continuously, but it adds a controller to install, upgrade, and secure. Helm is enough because the gateway does the hard part, moving sandboxes. Since every step is a plain Helm command, an operator can run the same steps later if one is accepted.
+
 ### Cells
 
 Split the fleet into cells, each with its own database. Cells bound blast radius and remove the shared-database coupling, but they need a directory service and listings that span cells. They solve a scale problem beyond this RFC's 100K target and can adopt tree-by-tree upgrades inside each cell later.
@@ -325,9 +332,9 @@ Split the fleet into cells, each with its own database. Cells bound blast radius
 ## Open questions
 
 - **Tree size.** How many gateways and supervisors should a tree have by default: one gateway for density, or two for control-path availability?
-- **Order policy.** Should the default order be canary, then zone, then least loaded, and should operators be able to supply their own order?
-- **Driver of the rollout.** Is a helper command enough, or do we need a Kubernetes operator from the start?
+- **Order policy.** Should the documented order be canary, then zone, then least loaded, and should we ship a reference script for it?
+- **Gate checks in `helm test`.** Is a test hook expressive enough for the health gates, or should gate results also be exposed through the CLI?
 - **Compatibility window.** Should the window be the current and previous minor release (N-1), matching RFC 0014 maintenance, or wider?
 - **Health gates.** Which metrics and thresholds pause a rollout by default?
-- **Slot count.** Is the slot count fixed at install, and how should operators change it outside an upgrade?
+- **Slot count.** Is the slot count fixed at install, and how should it change outside an upgrade?
 - **Dedicated supervisors.** What upgrade path should the one-supervisor-per-sandbox topology get, where a lost supervisor freezes the agent for 30 s and then restarts it?
