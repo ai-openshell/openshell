@@ -1,65 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from refresh_maintainer_approval import refresh_action
+import pytest
+import refresh_maintainer_approval as refresh
 
 
-def test_refresh_only_an_approved_head():
-    assert refresh_action(False, None) == "wait"
-    assert refresh_action(True, None) == "review"
-    assert (
-        refresh_action(True, {"status": "completed", "conclusion": "failure"})
-        == "rerun"
-    )
-    assert refresh_action(True, {"status": "in_progress"}) == "wait"
-    assert (
-        refresh_action(True, {"status": "completed", "conclusion": "success"}) == "wait"
-    )
-
-
-def test_selects_this_pr_from_runs_sharing_a_head(tmp_path, monkeypatch):
-    import refresh_maintainer_approval as refresh
-
-    head = "a" * 40
-    for key, value in {
-        "HEAD_SHA": head,
-        "PR_NUMBER": "12",
-        "GITHUB_REPOSITORY": "example/repo",
-        "GITHUB_OUTPUT": str(tmp_path / "output"),
-    }.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "MAINTAINERS.md").write_text(
-        "| A | [@purp](https://github.com/purp) | X |\n"
-    )
-    reviews = [{"user": {"login": "purp", "id": 1}, "state": "APPROVED"}]
-    runs = [
-        {
-            "id": number,
-            "run_number": number,
-            "pull_requests": [],
-            "display_title": f"Maintainer Approval for PR #{number}",
-            "status": "completed",
-            "conclusion": "failure",
-        }
-        for number in (12, 13)
-    ]
+@pytest.mark.parametrize(
+    ("force", "runs", "expected"),
+    [
+        (False, ["old"], False),
+        (True, [], False),
+        (True, ["old"], True),
+        (True, ["old", "new"], False),
+        (True, ["new"], False),
+    ],
+)
+def test_force_push_refresh(monkeypatch, force, runs, expected):
+    event = {
+        "before": "old",
+        "after": "new",
+        "repository": {"full_name": "test/repo"},
+        "pull_request": {
+            "number": 3,
+            "created_at": "2026-12-01",
+            "head": {"ref": "branch", "repo": {"id": 1}},
+        },
+    }
 
     def api(path, *_args):
-        if path.endswith("/pulls/12"):
-            return {"state": "open", "head": {"sha": head}}
-        if path.endswith("/reviews"):
-            return [reviews]
-        assert f"event=pull_request_review&head_sha={head}" in path
-        return [{"workflow_runs": runs}]
+        if path == "graphql":
+            nodes = (
+                [{"beforeCommit": {"oid": "old"}, "afterCommit": {"oid": "new"}}]
+                if force
+                else []
+            )
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "headRefOid": "new",
+                            "timelineItems": {"nodes": nodes},
+                        }
+                    }
+                }
+            }
+        assert force and path.endswith("maintainer-approval.yml/runs")
+        return [
+            {
+                "workflow_runs": [
+                    {
+                        "head_repository": {"id": 1},
+                        "pull_requests": [{"number": 3}],
+                        "head_sha": sha,
+                    }
+                    for sha in runs
+                ]
+            }
+        ]
 
     monkeypatch.setattr(refresh, "api", api)
-    refresh.main()
-    assert (tmp_path / "output").read_text() == "action=rerun\nrun_id=12\n"
-    runs.pop(0)
-    (tmp_path / "output").write_text("")
-    refresh.main()
-    assert (tmp_path / "output").read_text() == "action=review\n"
-    reviews.append({"id": 2, "user": reviews[0]["user"], "state": "DISMISSED"})
-    (tmp_path / "output").write_text("")
-    refresh.main()
-    assert (tmp_path / "output").read_text() == ""
+    assert refresh.needs_refresh(event) is expected

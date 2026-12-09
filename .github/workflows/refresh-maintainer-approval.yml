@@ -8,11 +8,11 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  actions: write
+  actions: read
 
 concurrency:
   group: refresh-maintainer-approval-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   refresh:
@@ -24,8 +24,6 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
-            MAINTAINERS.md
-            tasks/scripts/check_maintainer_approval.py
             tasks/scripts/refresh_maintainer_approval.py
           sparse-checkout-cone-mode: false
 
@@ -33,14 +31,7 @@ jobs:
         run: python3 tasks/scripts/refresh_maintainer_approval.py
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
-      - if: steps.select.outputs.action == 'rerun'
-        run: gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.select.outputs.run_id }}
 
       - if: steps.select.outputs.action == 'review'
         id: app
