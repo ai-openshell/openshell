@@ -553,5 +553,5 @@ in
 {
   package = runner;
   unwrapped = tmachine;
-  inherit config testRunner;
+  inherit config testRunner testRunnerUnwrapped;
 }

@@ -154,7 +154,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   to set provider config. Build the profile with `testkit::Profile` and
   `testkit::Credential`, whose setters are named after the profile YAML
   fields; `policy::Endpoint` configures its endpoints. `profile.to_yaml()`
-  renders it for these calls.
+  renders it for these calls. `cx.provider_refresh(provider, key)` runs
+  `provider refresh configure`, `rotate` and `status` for one credential.
 - `testkit::YamlFile` for YAML a CLI command reads from a file.
 - `cx.service_get(service_url, headers)` to request an exposed sandbox
   service. It connects to the gateway's endpoint and sends the service URL's
@@ -322,9 +323,9 @@ in one CI environment, keep it in the row and skip it there instead of using
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
-   [E2E matrix row](../../.github/workflows/e2e-suites.yml)
-   (`<environment>/<installer>`, such as `ubuntu-k3s/k3s-ha`) or a host lane
-   (`docker`, `podman`, `kubernetes` or `vm`).
+   `<environment>/<installer>` pair from the
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s/k3s-ha`, or a
+   host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 
 CI validates the entries and passes those for each row as

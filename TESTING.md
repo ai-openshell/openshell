@@ -55,8 +55,8 @@ find the gateway and CLI.
 
 **tmachine** boots a VM, sets up the engine and any add-ons, and installs
 OpenShell. **`openshell-test-runner`** runs your selected suite in that VM
-using nextest. A [CI matrix row](.github/workflows/e2e-suites.yml) pairs
-the environment and installer with the family and, for features, the package.
+using nextest. The [CI matrix](tests/suites/ci-matrix.yaml) lists the suites
+CI runs and the environment and installer of each run (a row).
 
 On a host with virtualization support, build the installer inputs once with
 `nix run .#build-artifacts`. Then run a feature or driver suite:
@@ -69,6 +69,13 @@ nix run .#openshell-test-runner -- run \
 nix run .#openshell-test-runner -- run \
   --environment fedora-podman-rootful-userns-default --installer rpm \
   --family drivers/podman
+```
+
+To run a suite with the settings CI uses, name it in the CI matrix instead:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
 ```
 
 Results and logs go to `artifacts/test-results/` by default. See
@@ -314,8 +321,8 @@ is one. CI rows can opt in with `test_threads`.
 
 The runner terminates a test after two minutes, or after 15 minutes for
 `--program`. `--test-timeout <secs>` sets the limit (below the run's 45-minute
-limit) for a built or `--bundle` run, and CI rows set it with
-`test_timeout_secs`. The limit applies to every test in the row, so a
+limit) for a built or `--bundle` run, and CI suites set it with
+`test_timeout`. The limit applies to every test in the row, so a
 row runs at its slowest test's limit: put slow tests in rows of their own.
 Keep it above the test's own step timeouts, so those report first.
 
@@ -331,11 +338,16 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 
-**CI.** `.github/workflows/e2e-suites.yml` lists the environments and suites as
-an explicit matrix and runs the runner once per row. Branch E2E calls it once
-per family when the `test:e2e` label is set, and a failure fails the Core E2E
-result. Release Dev and Release Qualification run the conformance and feature
-families. To run a suite in another environment on CI, add a row.
+**CI.** `tests/suites/ci-matrix.yaml` names each suite by the `run` flags it
+takes (`family`, `package`, `test_threads` and so on) and lists the rows: a
+suite, an environment and an installer. `.github/workflows/e2e-suites.yml`
+runs one job per row: `openshell-test-runner matrix` lists them, rejecting
+undefined names and flags `run` would refuse, and each job runs
+`run --matrix`. The workflow, not the file, picks the
+machine. Branch E2E calls it once per family when the `test:e2e` label is set,
+and a failure fails the Core E2E result. Release Dev and Release Qualification
+run the conformance and feature families. To run a suite in another
+environment on CI, add a row.
 
 ### Adding a feature suite
 
@@ -353,7 +365,9 @@ suite, with a name that says what the suite tests.
    tests/suites/features/Cargo.toml`, then
    `uv run tasks/scripts/check_cargo_lockfile_alignment.py --fix`. `cargo fmt`
    and `cargo clippy` already cover every package in the workspace.
-4. Add a row for the suite to the matrix in `.github/workflows/e2e-suites.yml`.
+4. In `tests/suites/ci-matrix.yaml`, add
+   `features/<name>: { family: features, package: <name> }` under `suites` and
+   a row for each environment it runs in.
 
 If the feature only needs the gateway, run the suite in an existing
 environment such as `ubuntu-docker-rootful`, and skip the rest of this
@@ -412,7 +426,8 @@ or `ubuntu-docker-rootful-cdi`. Each feature is a file,
 `tests/tmachine/features/<feature>.nix`, that lists the feature's setup
 playbooks, the inputs they read, and the bases it supports. To add one, add a
 file there (`git add` it, since the flake only sees tracked files) and use the
-generated environment name in the suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
+generated environment name in the suite's rows in
+`tests/suites/ci-matrix.yaml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
@@ -479,13 +494,13 @@ phases instead, the test is a continuity scenario.
 Each test calls `testkit::require_disposable_gateway()` first. It fails unless
 `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, which every tmachine environment sets, so
 a destructive test never runs against a shared gateway. Restore anything the
-test changes, even when it fails, with `cx.on_cleanup`. Each package gets its
-own CI row with `"test_threads":1`, so its tests never overlap:
+test changes, even when it fails, with `cx.on_cleanup`. Each package is its own
+suite in `tests/suites/ci-matrix.yaml` with `test_threads: 1`, so its tests
+never overlap:
 
 ```shell
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-ha \
-  --family destructive --package kubernetes-ha --test-threads 1
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-ha --environment ubuntu-k3s --installer k3s-ha
 ```
 
 ### E2E Python image (`e2e/workload/`)
@@ -701,11 +716,9 @@ runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `credential-drivers` on `k3s-credentials-secrets` and
 `k3s-credentials-vault`, `spire` on `k3s-spire`, `shared-supervisor` on
 `k3s-shared-supervisor`, `trace-export` on `k3s-otlp`, whose collector the
-gateway exports its traces to, and `additional-ca` on `k3s-additional-ca`. Conformance also runs on `k3s-workspace-managed` and
-both credential installers, but not on `k3s-workspace-operator`, where a
-workspace needs a namespace an operator provisioned (#2971). Every k3s
-installer publishes the cluster's kubeconfig and the release namespace for
-`tests/support/kube`.
+gateway exports its traces to, and `additional-ca` on `k3s-additional-ca`.
+Conformance doesn't run on these installers. Every k3s installer publishes the
+cluster's kubeconfig and the release namespace for `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
