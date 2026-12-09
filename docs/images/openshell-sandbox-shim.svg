@@ -71,8 +71,8 @@
   <rect x="772" y="96" width="276" height="160" rx="6" class="card-ink"/>
   <text x="794" y="130" class="heading" style="fill:#ffffff">Agent workload</text>
   <text x="794" y="151" class="mono-muted" style="fill:#a1a1aa">untrusted process</text>
-  <text x="794" y="180" class="body" style="fill:#d4d4d8">Confined to approved files and</text>
-  <text x="794" y="199" class="body" style="fill:#d4d4d8">syscalls. Direct network egress</text>
+  <text x="794" y="180" class="body" style="fill:#d4d4d8">Confined by kernel rules and</text>
+  <text x="794" y="199" class="body" style="fill:#d4d4d8">seccomp. Direct network egress</text>
   <text x="794" y="218" class="body" style="fill:#d4d4d8">is blocked by the runtime.</text>
 
   <!-- Bottom: Linux Kernel Strip -->
@@ -81,7 +81,7 @@
   <text x="588" y="336" class="mono-muted" style="fill:#a1a1aa">host in container · guest in VM</text>
 
   <rect x="814" y="319" width="72" height="24" rx="4" class="pill-k"/>
-  <text x="850" y="335" text-anchor="middle" class="mono-light">Landlock</text>
+  <text x="850" y="335" text-anchor="middle" class="mono-light">BPF LSM</text>
   <rect x="894" y="319" width="112" height="24" rx="4" class="pill-k"/>
   <text x="950" y="335" text-anchor="middle" class="mono-light">seccomp_unotify</text>
   <rect x="1014" y="319" width="46" height="24" rx="4" class="pill-k"/>
