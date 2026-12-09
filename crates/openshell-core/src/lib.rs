@@ -10,9 +10,13 @@
 //! - Build version metadata
 
 pub mod activity;
+pub mod app_listener;
 pub mod auth;
+pub mod color;
+pub mod compute;
 pub mod config;
 pub mod container_paths;
+pub mod create_retry;
 pub mod denial;
 pub mod driver_mounts;
 pub mod driver_utils;
@@ -40,10 +44,12 @@ pub mod mcp;
 pub mod metadata;
 pub mod middleware;
 pub mod net;
+pub mod network_trust;
 #[cfg(feature = "oauth")]
 pub mod oauth;
 pub mod paths;
 pub mod policy;
+pub mod policy_l7;
 pub use openshell_policy_schema::yaml;
 pub mod policy_identity;
 pub mod progress;
@@ -56,29 +62,35 @@ pub mod resource_admission;
 pub mod rpc_error;
 pub mod sandbox_env;
 pub mod sandbox_generation;
+pub mod sandbox_identity;
 pub mod sandbox_session;
+pub mod sandbox_update;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
-pub mod spiffe;
+pub mod ssh_handoff;
+pub mod ssh_host_key;
 pub mod telemetry;
 pub mod time;
+pub mod token_endpoint;
 pub mod token_grant_failure;
 pub mod transport_errors;
 pub mod upload;
 
 pub use config::{
-    AppArmorProfile, Config, GatewayAuthConfig, GatewayInterceptorBindingOverride,
-    GatewayInterceptorBindingPolicy, GatewayInterceptorConfig, GatewayInterceptorFailurePolicy,
-    GatewayInterceptorPhaseConfig, GatewayJwtConfig, GatewayProviderProfileSourceConfig,
-    ImagePullPolicy, MtlsAuthConfig, OidcConfig, PolicyValidationFailureMode, TlsConfig,
-    UpstreamProxyConfig,
+    AppArmorProfile, Config, ExtensionBindingPolicy, GatewayAuditConfig, GatewayAuthConfig,
+    GatewayInterceptorBindingOverride, GatewayInterceptorBindingPolicy, GatewayInterceptorConfig,
+    GatewayInterceptorFailurePolicy, GatewayInterceptorPhaseConfig, GatewayJwtConfig,
+    GatewayProviderProfileSourceConfig, ImagePullPolicy, MetricsTlsConfig, MtlsAuthConfig,
+    OidcConfig, PolicyDnsIpv6Egress, PolicyValidationFailureMode, SupervisorIpv6EgressConfig,
+    TlsConfig, UpstreamProxyConfig,
 };
 pub use dynamic_string_allowlist::DynamicStringAllowlist;
 pub use error::{ComputeDriverError, Error, Result};
 pub use metadata::{
     GetResourceVersion, ObjectId, ObjectLabels, ObjectName, ObjectWorkspace, SetResourceVersion,
 };
+pub use network_trust::NetworkSupervisorTrustBundle;
 pub use sandbox_session::{SandboxSessionId, SandboxSessionIdError};
 
 /// Build version string derived from git metadata.

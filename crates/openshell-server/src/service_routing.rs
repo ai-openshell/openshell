@@ -9,24 +9,27 @@ use axum::{
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use openshell_core::ObjectId;
+pub use openshell_core::app_listener::service_route_hash_label;
+use openshell_core::app_listener::service_route_label;
 use openshell_core::config::ServiceRoutingConfig;
 use openshell_core::proto::{
-    Sandbox, SandboxPhase, ServiceAuthorizationMode, ServiceEndpoint, TcpRelayTarget, relay_open,
+    Sandbox, SandboxPhase, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
+    TcpRelayTarget, relay_open,
 };
+use openshell_core::{ObjectId, ObjectWorkspace};
 use openshell_ocsf::{
     ActionId, ActivityId, ConfigStateChangeBuilder, DispositionId, Endpoint, EventContext,
     HttpActivityBuilder, HttpRequest, HttpResponse as OcsfHttpResponse, NetworkActivityBuilder,
     OcsfEvent, SeverityId, StateId, StatusId, Url as OcsfUrl,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
 use crate::ServerState;
-use crate::persistence::{ObjectType, Store};
+use crate::persistence::{ObjectListQuery, ObjectType, Store};
 
 const ENDPOINT_OBJECT_TYPE: &str = "service_endpoint";
 const ROUTING_RULE_NAME: &str = "sandbox_service_routing";
@@ -161,7 +164,16 @@ pub fn endpoint_url(
     sandbox: &str,
     service: &str,
 ) -> Option<String> {
-    let host = endpoint_host(&config.service_routing, workspace, sandbox, service)?;
+    if !config.service_routing.enabled {
+        return None;
+    }
+    let host = endpoint_host(
+        config.service_routing_discriminator(),
+        &config.service_routing,
+        workspace,
+        sandbox,
+        service,
+    )?;
     let scheme = endpoint_scheme(config);
     let port = config.bind_address.port();
     let include_port = !matches!((scheme, port), ("https", 443) | ("http", 80));
@@ -175,7 +187,8 @@ pub fn endpoint_url(
 fn endpoint_scheme(config: &openshell_core::Config) -> &'static str {
     if config.tls.is_none()
         || (config.bind_address.ip().is_loopback()
-            && config.service_routing.enable_loopback_service_http)
+            && config.service_routing.enable_loopback_service_http
+            && !config.service_routing.enable_gateway_service_auth)
     {
         "http"
     } else {
@@ -184,17 +197,213 @@ fn endpoint_scheme(config: &openshell_core::Config) -> &'static str {
 }
 
 fn endpoint_host(
+    discriminator: Option<&str>,
     config: &ServiceRoutingConfig,
     workspace: &str,
     sandbox: &str,
     service: &str,
 ) -> Option<String> {
     let base_domain = config.base_domains.first()?;
-    Some(if service.is_empty() {
-        format!("{workspace}--{sandbox}.{base_domain}")
-    } else {
-        format!("{workspace}--{sandbox}--{service}.{base_domain}")
-    })
+    Some(format!(
+        "{}.{base_domain}",
+        service_route_label(discriminator, workspace, sandbox, service)
+    ))
+}
+
+/// A resolved service-route destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceRouteTarget {
+    pub workspace: String,
+    pub sandbox: String,
+    pub service: Option<String>,
+}
+
+impl ServiceRouteTarget {
+    fn new(workspace: &str, sandbox: &str, service: &str) -> Self {
+        Self {
+            workspace: workspace.to_string(),
+            sandbox: sandbox.to_string(),
+            service: (!service.is_empty()).then(|| service.to_string()),
+        }
+    }
+}
+
+/// A collision between two service routes with the same hashed hostname.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CollisionError {
+    label: String,
+}
+
+impl std::fmt::Display for CollisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "service routing hostname hash collision for {}",
+            self.label
+        )
+    }
+}
+
+impl std::error::Error for CollisionError {}
+
+/// Debounce window for miss-triggered index rebuilds on the request path.
+///
+/// A miss-triggered rebuild scans every persisted service endpoint across all
+/// workspaces, and misses happen before authentication: without a debounce,
+/// a stream of unauthenticated requests carrying random well-formed hash
+/// labels would amplify into a full store scan per request. With the
+/// debounce, the worst case is one scan per window.
+pub const SERVICE_ROUTE_REBUILD_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// In-memory lookup table for opaque service-routing host labels.
+#[derive(Debug)]
+pub struct ServiceRouteIndex {
+    gateway_name: Option<String>,
+    entries: Arc<RwLock<HashMap<String, ServiceRouteTarget>>>,
+    /// Timestamp of the last rebuild attempt, gating miss-triggered
+    /// rebuilds. `None` means the index has never been rebuilt and the
+    /// first miss may trigger one immediately.
+    last_rebuild: RwLock<Option<Instant>>,
+    rebuild_debounce: Duration,
+}
+
+impl ServiceRouteIndex {
+    pub fn new(gateway_name: Option<String>) -> Self {
+        Self {
+            gateway_name,
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            last_rebuild: RwLock::new(None),
+            rebuild_debounce: SERVICE_ROUTE_REBUILD_DEBOUNCE,
+        }
+    }
+
+    /// Override the miss-triggered rebuild debounce (tests only).
+    pub fn set_rebuild_debounce(&mut self, debounce: Duration) {
+        self.rebuild_debounce = debounce;
+    }
+
+    fn route_label(&self, target: &ServiceRouteTarget) -> Option<String> {
+        self.gateway_name.as_deref().map(|gateway_name| {
+            service_route_hash_label(
+                gateway_name,
+                &target.workspace,
+                &target.sandbox,
+                target.service.as_deref(),
+            )
+        })
+    }
+
+    pub fn register(
+        &self,
+        workspace: &str,
+        sandbox: &str,
+        service: &str,
+    ) -> Result<(), CollisionError> {
+        self.reserve(workspace, sandbox, service).map(|_| ())
+    }
+
+    /// Reserves a route and returns whether this call inserted it.
+    pub(crate) fn reserve(
+        &self,
+        workspace: &str,
+        sandbox: &str,
+        service: &str,
+    ) -> Result<bool, CollisionError> {
+        let target = ServiceRouteTarget::new(workspace, sandbox, service);
+        let Some(label) = self.route_label(&target) else {
+            return Ok(false);
+        };
+        let mut entries = self.entries.write().unwrap();
+        if let Some(existing) = entries.get(&label) {
+            return if existing == &target {
+                Ok(false)
+            } else {
+                Err(CollisionError { label })
+            };
+        }
+        entries.insert(label, target);
+        Ok(true)
+    }
+
+    pub fn remove(&self, workspace: &str, sandbox: &str, service: &str) {
+        let target = ServiceRouteTarget::new(workspace, sandbox, service);
+        let Some(label) = self.route_label(&target) else {
+            return;
+        };
+        let mut entries = self.entries.write().unwrap();
+        if entries.get(&label) == Some(&target) {
+            entries.remove(&label);
+        }
+    }
+
+    pub fn lookup(&self, label: &str) -> Option<ServiceRouteTarget> {
+        self.entries.read().unwrap().get(label).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, label: String, target: ServiceRouteTarget) {
+        self.entries.write().unwrap().insert(label, target);
+    }
+
+    /// Rebuild from durable state unconditionally. Startup hydration and
+    /// explicit refresh paths use this; the request path uses
+    /// [`Self::rebuild_if_stale`].
+    pub async fn rebuild(&self, store: &Store) -> Result<(), CollisionError> {
+        *self.last_rebuild.write().unwrap() = Some(Instant::now());
+        self.rebuild_inner(store).await
+    }
+
+    /// Rebuild from durable state only when the previous rebuild attempt is
+    /// older than the debounce window. Returns `Ok(false)` when the rebuild
+    /// was skipped. The timestamp is stamped on the attempt, so a failing
+    /// store cannot be retried more than once per window either.
+    pub async fn rebuild_if_stale(&self, store: &Store) -> Result<bool, CollisionError> {
+        {
+            let mut last = self.last_rebuild.write().unwrap();
+            if last.is_some_and(|at| at.elapsed() < self.rebuild_debounce) {
+                return Ok(false);
+            }
+            *last = Some(Instant::now());
+        }
+        self.rebuild_inner(store).await.map(|()| true)
+    }
+
+    async fn rebuild_inner(&self, store: &Store) -> Result<(), CollisionError> {
+        let Some(gateway_name) = self.gateway_name.as_deref() else {
+            return Ok(());
+        };
+        let endpoints = store
+            .collect_messages::<ServiceEndpoint>(ObjectListQuery::AllWorkspaces)
+            .await
+            .map_err(|error| {
+                warn!(error = %error, "failed to rebuild service routing index");
+                CollisionError {
+                    label: "persistence error".to_string(),
+                }
+            })?;
+        let mut rebuilt = HashMap::new();
+        for endpoint in endpoints {
+            let target = ServiceRouteTarget::new(
+                endpoint.object_workspace(),
+                &endpoint.sandbox,
+                &endpoint.name,
+            );
+            let label = service_route_hash_label(
+                gateway_name,
+                &target.workspace,
+                &target.sandbox,
+                target.service.as_deref(),
+            );
+            if let Some(existing) = rebuilt.get(&label)
+                && existing != &target
+            {
+                return Err(CollisionError { label });
+            }
+            rebuilt.insert(label, target);
+        }
+        *self.entries.write().unwrap() = rebuilt;
+        Ok(())
+    }
 }
 
 // The `--` delimiter is unambiguous because both workspace and sandbox name
@@ -231,22 +440,117 @@ pub fn parse_host(host: &str, config: &ServiceRoutingConfig) -> Option<(String, 
     None
 }
 
+/// Resolve either a legacy readable service host or an opaque hashed host.
+pub async fn resolve_service_host(state: &ServerState, host: &str) -> Option<ServiceRouteTarget> {
+    if let Some((workspace, sandbox, service)) = parse_host(host, &state.config.service_routing) {
+        return Some(ServiceRouteTarget::new(&workspace, &sandbox, &service));
+    }
+
+    let gateway_name = state.config.service_routing_discriminator()?;
+    let label = service_host_label(host, &state.config.service_routing)?;
+    if !is_hash_label(label) {
+        return None;
+    }
+    if let Some(target) = state.service_route_index.lookup(label) {
+        return Some(target);
+    }
+
+    // A gateway can begin receiving traffic before an endpoint is exposed on
+    // this replica, so reload from durable state before treating it as a
+    // normal, non-service request — but at most once per debounce window.
+    // Unknown labels reach this point before authentication, and without the
+    // debounce each one would trigger a full all-workspace endpoint scan.
+    if let Err(error) = state
+        .service_route_index
+        .rebuild_if_stale(&state.store)
+        .await
+    {
+        warn!(error = %error, gateway_name, "failed to refresh service routing index");
+        return None;
+    }
+    state.service_route_index.lookup(label)
+}
+
+fn service_host_label<'a>(host: &'a str, config: &ServiceRoutingConfig) -> Option<&'a str> {
+    let host = host.split_once(':').map_or(host, |(name, _)| name);
+    for base_domain in &config.base_domains {
+        let suffix = format!(".{base_domain}");
+        if let Some(label) = host.strip_suffix(&suffix)
+            && !label.is_empty()
+            && !label.contains('.')
+        {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn is_hash_label(label: &str) -> bool {
+    label.len() == 16
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'2'..=b'7'))
+}
+
+#[cfg(test)]
 pub fn is_sandbox_service_request<B>(req: &Request<B>, config: &ServiceRoutingConfig) -> bool {
     request_host(req).is_some_and(|host| parse_host(host, config).is_some())
 }
 
+pub fn service_request_host<B>(req: &Request<B>) -> Option<String> {
+    request_host(req).map(str::to_string)
+}
+
+pub async fn is_sandbox_service_request_with_state(
+    host: Option<String>,
+    state: &ServerState,
+) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    resolve_service_host(state, &host).await.is_some()
+}
+
 pub async fn proxy_sandbox_service_request(
     state: Arc<ServerState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> impl IntoResponse {
-    let Some(host) = request_host(&req) else {
+    if !state.config.service_routing.enabled {
+        return service_error_response(
+            StatusCode::NOT_FOUND,
+            "Gateway service routing is disabled",
+        );
+    }
+    let Some(host) = request_host(&req).map(str::to_string) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((workspace, sandbox_name, service_name)) =
-        parse_host(host, &state.config.service_routing)
-    else {
+    let Some(target) = resolve_service_host(&state, &host).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let ServiceRouteTarget {
+        workspace,
+        sandbox: sandbox_name,
+        service,
+    } = target;
+    let service_name = service.unwrap_or_default();
+
+    if state.config.service_routing.enable_gateway_service_auth {
+        if req
+            .uri()
+            .path()
+            .starts_with(crate::auth::service_session::PREFIX)
+        {
+            return match crate::auth::service_session::handle(&state, &mut req, &workspace).await {
+                Ok(response) => response,
+                Err(error) => crate::auth::service_session::request_error(&state, &req, &error),
+            };
+        }
+        if let Err(error) =
+            crate::auth::service_session::authorize_request(&state, &mut req, &workspace).await
+        {
+            return crate::auth::service_session::request_error(&state, &req, &error);
+        }
+    }
 
     match proxy_to_endpoint(state, req, &workspace, sandbox_name, service_name).await {
         Ok(response) => response.into_response(),
@@ -349,7 +653,11 @@ async fn proxy_to_endpoint(
             return Err(err);
         }
     };
-    if !endpoint.domain || endpoint.target_port == 0 || endpoint.target_port > u32::from(u16::MAX) {
+    if !endpoint.domain
+        || endpoint.target_port == 0
+        || endpoint.target_port > u32::from(u16::MAX)
+        || endpoint.backend_http_version() == ServiceBackendHttpVersion::Http2
+    {
         let err = ServiceRouteError::endpoint_unavailable();
         emit_service_http_failure(
             &state,
@@ -444,6 +752,16 @@ async fn proxy_to_endpoint(
         return Err(err);
     }
 
+    let upgrade_authorization = state
+        .config
+        .service_routing
+        .enable_gateway_service_auth
+        .then(|| {
+            req.extensions()
+                .get::<crate::auth::service_session::UpgradeAuthorization>()
+                .cloned()
+        })
+        .flatten();
     let websocket_upgrade = is_websocket_upgrade(&req);
     let downstream_upgrade = websocket_upgrade.then(|| hyper::upgrade::on(&mut req));
 
@@ -461,7 +779,13 @@ async fn proxy_to_endpoint(
         None => open_upstream(&state, &sandbox, &endpoint, target_port, websocket_upgrade).await?,
     };
 
-    let upstream = build_upstream_request(req, target_port, websocket_upgrade, authorization_mode)?;
+    let upstream = build_upstream_request(
+        req,
+        target_port,
+        websocket_upgrade,
+        authorization_mode,
+        state.config.service_routing.enable_gateway_service_auth,
+    )?;
     let replay = reused.then(|| replayable_request(&upstream)).flatten();
     let first_attempt = if reused {
         sender.try_send_request(upstream).await.map_err(|mut err| {
@@ -506,12 +830,24 @@ async fn proxy_to_endpoint(
             emit_service_relay_failure(&endpoint, target_port, "websocket upgrade unavailable");
             err
         })?;
+        let upgrade_state = state.clone();
         tokio::spawn(async move {
             match (downstream_upgrade.await, upstream_upgrade.await) {
                 (Ok(downstream), Ok(upstream)) => {
                     let mut downstream = TokioIo::new(downstream);
                     let mut upstream = TokioIo::new(upstream);
-                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                    let authorization = async {
+                        match upgrade_authorization {
+                            Some(authorization) => {
+                                authorization.until_invalid(&upgrade_state).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {},
+                        () = authorization => {},
+                    }
                     let _ = downstream.shutdown().await;
                     let _ = upstream.shutdown().await;
                 }
@@ -524,11 +860,17 @@ async fn proxy_to_endpoint(
             }
         });
 
-        let (parts, _) = response.into_parts();
+        let (mut parts, _) = response.into_parts();
+        if state.config.service_routing.enable_gateway_service_auth {
+            crate::auth::service_session::strip_response_cookies(&mut parts.headers);
+        }
         return Ok(Response::from_parts(parts, Body::empty()));
     }
 
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    if state.config.service_routing.enable_gateway_service_auth {
+        crate::auth::service_session::strip_response_cookies(&mut parts.headers);
+    }
     Ok(Response::from_parts(parts, Body::new(body)))
 }
 
@@ -642,6 +984,7 @@ fn build_upstream_request(
     target_port: u16,
     preserve_upgrade_headers: bool,
     authorization_mode: ServiceAuthorizationMode,
+    enable_gateway_service_auth: bool,
 ) -> Result<Request<Body>, ServiceRouteError> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
@@ -660,12 +1003,12 @@ fn build_upstream_request(
     for (name, value) in &parts.headers {
         if (is_hop_by_hop_header(name)
             && !(preserve_upgrade_headers && is_websocket_hop_by_hop_header(name)))
-            || is_gateway_auth_header(name, authorization_mode)
+            || is_gateway_auth_header(name, authorization_mode, enable_gateway_service_auth)
         {
             continue;
         }
         if name == header::COOKIE {
-            if let Some(cookie) = sanitize_cookie_header(value) {
+            if let Some(cookie) = sanitize_cookie_header(value, enable_gateway_service_auth) {
                 headers.append(name, cookie);
             }
             continue;
@@ -804,9 +1147,16 @@ fn is_bearer_token68(value: &str) -> bool {
 fn is_gateway_auth_header(
     name: &header::HeaderName,
     authorization_mode: ServiceAuthorizationMode,
+    enable_gateway_service_auth: bool,
 ) -> bool {
     match name.as_str() {
         "authorization" => authorization_mode != ServiceAuthorizationMode::BearerPassthrough,
+        "x-openshell-authorization"
+        | "x-openshell-auth-source"
+        | "x-openshell-principal"
+        | "x-openshell-user"
+        | "x-openshell-roles"
+        | "cf-access-authenticated-user-email" => enable_gateway_service_auth,
         "cf-access-jwt-assertion"
         | "x-forwarded-client-cert"
         | "x-ssl-client-cert"
@@ -815,14 +1165,17 @@ fn is_gateway_auth_header(
     }
 }
 
-fn sanitize_cookie_header(value: &HeaderValue) -> Option<HeaderValue> {
+fn sanitize_cookie_header(
+    value: &HeaderValue,
+    enable_gateway_service_auth: bool,
+) -> Option<HeaderValue> {
     let value = value.to_str().ok()?;
     let cookies = value
         .split(';')
         .filter_map(|cookie| {
             let cookie = cookie.trim();
             let (name, _) = cookie.split_once('=')?;
-            (!is_gateway_auth_cookie(name.trim())).then_some(cookie)
+            (!is_gateway_auth_cookie(name.trim(), enable_gateway_service_auth)).then_some(cookie)
         })
         .collect::<Vec<_>>();
 
@@ -833,8 +1186,11 @@ fn sanitize_cookie_header(value: &HeaderValue) -> Option<HeaderValue> {
     HeaderValue::from_str(&cookies.join("; ")).ok()
 }
 
-fn is_gateway_auth_cookie(name: &str) -> bool {
-    name.eq_ignore_ascii_case("CF_Authorization") || name.eq_ignore_ascii_case("cf-authorization")
+fn is_gateway_auth_cookie(name: &str, enable_gateway_service_auth: bool) -> bool {
+    name.eq_ignore_ascii_case("CF_Authorization")
+        || name.eq_ignore_ascii_case("cf-authorization")
+        || (enable_gateway_service_auth
+            && openshell_core::app_listener::is_gateway_service_auth_cookie(name.as_bytes()))
 }
 
 pub fn emit_service_endpoint_config_event(endpoint: &ServiceEndpoint, url: &str, created: bool) {
@@ -851,8 +1207,11 @@ pub fn emit_cross_origin_service_http_rejection(state: &ServerState, req: &Reque
     let Some(host) = request_host(req) else {
         return;
     };
-    let Some((_workspace, sandbox_name, service_name)) =
-        parse_host(host, &state.config.service_routing)
+    // `parse_host` only understands readable hosts; hashed service hosts
+    // recover their identity from the route index instead.
+    let Some((sandbox_name, service_name)) = parse_host(host, &state.config.service_routing)
+        .map(|(_, sandbox, service)| (sandbox, service))
+        .or_else(|| hashed_host_event_identity(state, host))
     else {
         return;
     };
@@ -862,6 +1221,32 @@ pub fn emit_cross_origin_service_http_rejection(state: &ServerState, req: &Reque
         "cross-origin service request rejected",
     );
     emit_service_http_failure(state, req, &sandbox_name, &service_name, None, &err);
+}
+
+/// Recover the sandbox/service identity of a hashed service host for
+/// cross-origin rejection events.
+///
+/// Mirrors the hashed-host half of `resolve_service_host`, but consults only
+/// the in-memory route index: this emitter runs on the request path, and
+/// `resolve_service_host` rebuilds the index from durable state on a miss —
+/// a step a hostile client must not be able to trigger per rejected request.
+fn hashed_host_event_identity(state: &ServerState, host: &str) -> Option<(String, String)> {
+    // Hashed service hosts only exist when hashed hostname format is
+    // enabled; without it a hash-shaped label is an ordinary hostname.
+    state.config.service_routing_discriminator()?;
+    let label = service_host_label(host, &state.config.service_routing)?;
+    if !is_hash_label(label) {
+        return None;
+    }
+    Some(match state.service_route_index.lookup(label) {
+        Some(target) => (target.sandbox, target.service.unwrap_or_default()),
+        // Unknown label (e.g. the endpoint was removed after the request was
+        // classified as a service request). Attribute the event to the raw
+        // label so the rejection stays visible: a hashed host carries no
+        // readable sandbox/service split, and the full hostname is already
+        // recorded in the event's dst_endpoint.
+        None => (label.to_string(), String::new()),
+    })
 }
 
 fn emit_service_http_failure(
@@ -1060,6 +1445,722 @@ fn http_activity_for_method(method: &Method) -> ActivityId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openshell_core::config::ServiceHostnameFormat;
+
+    #[tokio::test]
+    async fn disabled_gateway_routing_does_not_rebuild_the_hashed_index() {
+        use tower::ServiceExt as _;
+
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config.service_routing.enabled = false;
+        inner.config.name = "gateway-a".into();
+        inner.config.service_routing.service_hostname_format = ServiceHostnameFormat::Hashed;
+        inner.service_route_index = Arc::new(ServiceRouteIndex::new(Some("gateway-a".into())));
+
+        for router in [
+            crate::http_router(state.clone()),
+            crate::service_http_router(state.clone()),
+        ] {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/app")
+                        .header(header::HOST, "enh47uqyj7bpyttz.openshell.localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(
+                state
+                    .service_route_index
+                    .last_rebuild
+                    .read()
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn application_login_requires_gateway_routing_and_auth() {
+        use tower::ServiceExt as _;
+
+        for routing_enabled in [false, true] {
+            for enable_gateway_service_auth in [false, true] {
+                let mut state = crate::grpc::test_support::test_server_state().await;
+                let config = &mut Arc::get_mut(&mut state).unwrap().config;
+                config.service_routing.enabled = routing_enabled;
+                config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
+                let response = crate::http_router(state)
+                    .oneshot(
+                        Request::builder()
+                            .uri("/auth/services")
+                            .header(header::HOST, "gateway.example.com")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if routing_enabled && enable_gateway_service_auth {
+                    assert_ne!(response.status(), StatusCode::NOT_FOUND);
+                } else {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_gateway_routing_rejects_http_and_websocket_on_both_routers() {
+        use tower::ServiceExt as _;
+
+        for enable_gateway_service_auth in [false, true] {
+            for hashed in [false, true] {
+                for listener_enabled in [false, true] {
+                    let mut state = crate::grpc::test_support::test_server_state().await;
+                    let inner = Arc::get_mut(&mut state).unwrap();
+                    inner.config.service_routing.enabled = false;
+                    inner.config.service_routing.enable_gateway_service_auth =
+                        enable_gateway_service_auth;
+                    inner.config.supervisor_app_listener.enabled = listener_enabled;
+                    inner.config.name = "gateway-a".into();
+                    inner.config.service_routing.service_hostname_format = if hashed {
+                        ServiceHostnameFormat::Hashed
+                    } else {
+                        ServiceHostnameFormat::Readable
+                    };
+                    inner.service_route_index =
+                        Arc::new(ServiceRouteIndex::new(Some("gateway-a".into())));
+                    inner
+                        .service_route_index
+                        .register("default", "my-sandbox", "web")
+                        .unwrap();
+                    let host = if hashed {
+                        "enh47uqyj7bpyttz.openshell.localhost"
+                    } else {
+                        "default--my-sandbox--web.openshell.localhost"
+                    };
+                    for service_only in [false, true] {
+                        for websocket in [false, true] {
+                            let router = if service_only {
+                                crate::service_http_router(state.clone())
+                            } else {
+                                crate::http_router(state.clone())
+                            };
+                            let mut request =
+                                Request::builder().uri("/app").header(header::HOST, host);
+                            if websocket {
+                                request = request
+                                    .header(header::CONNECTION, "upgrade")
+                                    .header(header::UPGRADE, "websocket")
+                                    .header("sec-websocket-version", "13")
+                                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+                            }
+                            let response = router
+                                .oneshot(request.body(Body::empty()).unwrap())
+                                .await
+                                .unwrap();
+                            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_service_auth_leaves_application_paths_unreserved_with_either_listener_mode() {
+        use tower::ServiceExt;
+        for enabled in [false, true] {
+            let mut state = crate::grpc::test_support::test_server_state().await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.config.service_routing = config();
+            inner.config.supervisor_app_listener.enabled = enabled;
+            inner.config.mtls_auth.enabled = true;
+            inner.config.auth.allow_unauthenticated_users = false;
+            assert!(!inner.config.service_routing.enable_gateway_service_auth);
+            for router in [
+                crate::http::http_router(state.clone()),
+                crate::http::service_http_router(state.clone()),
+            ] {
+                for path in ["/", "/.openshell/service-auth/start"] {
+                    for websocket in [false, true] {
+                        let mut req = Request::builder()
+                            .uri(path)
+                            .header(header::HOST, "default--unknown.dev.openshell.localhost")
+                            .header("X-OpenShell-Authorization", "not-a-gateway-token")
+                            .header(header::COOKIE, "__Host-openshell-app=application-cookie");
+                        if websocket {
+                            req = req
+                                .header(header::CONNECTION, "upgrade")
+                                .header(header::UPGRADE, "websocket");
+                        }
+                        let response = router
+                            .clone()
+                            .oneshot(req.body(Body::empty()).unwrap())
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            response.status(),
+                            StatusCode::NOT_FOUND,
+                            "auth must be skipped and endpoint lookup reached"
+                        );
+                    }
+                }
+            }
+            let response = crate::http::http_router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/auth/services")
+                        .header(header::HOST, "gateway.example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "browser login is disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_service_auth_preserves_application_owned_headers_and_cookies() {
+        for enabled in [false, true] {
+            let req = Request::builder().uri("/.openshell/service-auth/start")
+                .header(header::AUTHORIZATION, "Bearer application-token")
+                .header("x-openshell-authorization", "application-header")
+                .header("cf-access-authenticated-user-email", "application-value")
+                .header(header::COOKIE, "__Host-openshell-app=app-value; __HOST-OPENSHELL-SERVICE-SESSION=reserved; ordinary=retained; cf-authorization=edge-value")
+                .body(Body::empty()).unwrap();
+            let upstream = build_upstream_request(
+                req,
+                8080,
+                false,
+                ServiceAuthorizationMode::BearerPassthrough,
+                enabled,
+            )
+            .unwrap();
+            assert_eq!(
+                upstream.headers()[header::AUTHORIZATION],
+                "Bearer application-token"
+            );
+            assert_eq!(
+                upstream.headers().contains_key("x-openshell-authorization"),
+                !enabled
+            );
+            assert_eq!(
+                upstream
+                    .headers()
+                    .contains_key("cf-access-authenticated-user-email"),
+                !enabled
+            );
+            let cookies = upstream.headers()[header::COOKIE].to_str().unwrap();
+            assert!(cookies.contains("__Host-openshell-app"));
+            assert_eq!(
+                cookies.contains("__HOST-OPENSHELL-SERVICE-SESSION"),
+                !enabled
+            );
+            assert!(cookies.contains("ordinary=retained"));
+            assert!(!cookies.contains("cf-authorization"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_application_auth_gates_http_and_websocket_on_both_routers() {
+        use crate::auth::{
+            identity::{Identity, IdentityProvider},
+            service_access::ServicePeer,
+        };
+        use crate::grpc::test_support::test_server_state;
+        use tower::ServiceExt;
+
+        let mut state = test_server_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config.supervisor_app_listener.enabled = true;
+        inner.config.mtls_auth.enabled = true;
+        inner.config.auth.allow_unauthenticated_users = false;
+        inner.config.service_routing = config();
+        inner.config.service_routing.enable_gateway_service_auth = true;
+        let peer = ServicePeer {
+            identity: Some(Identity {
+                subject: "verified-user".into(),
+                display_name: None,
+                roles: vec![],
+                scopes: vec![],
+                provider: IdentityProvider::Mtls,
+            }),
+            ..Default::default()
+        };
+        for router in [
+            crate::http::http_router(state.clone()),
+            crate::http::service_http_router(state.clone()),
+        ] {
+            for path in ["/", "/auth/login", "/grpc.health.v1.Health/Check"] {
+                for websocket in [false, true] {
+                    let mut request = Request::builder()
+                        .uri(path)
+                        .header(header::HOST, "default--unknown.dev.openshell.localhost")
+                        .header("x-forwarded-client-cert", "forged-user");
+                    if websocket {
+                        request = request
+                            .header(header::CONNECTION, "upgrade")
+                            .header(header::UPGRADE, "websocket");
+                    }
+                    let response = router
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+                }
+            }
+            let request = || {
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "default--unknown.dev.openshell.localhost")
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            // A verified peer passes the auth gate and reaches endpoint lookup.
+            let response = router
+                .clone()
+                .layer(axum::Extension(peer.clone()))
+                .oneshot(request())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        Arc::get_mut(&mut state).unwrap().admin_role = "openshell-admin".into();
+        let response = crate::http::http_router(state.clone())
+            .layer(axum::Extension(peer))
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "default--unknown.dev.openshell.localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "workspace authorization precedes endpoint lookup"
+        );
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .supervisor_app_listener
+            .enabled = false;
+        let response = crate::http::http_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "default--unknown.dev.openshell.localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "listener-disabled gateways enforce configured authentication"
+        );
+    }
+
+    #[test]
+    fn authenticated_gateway_never_forwards_gateway_credentials() {
+        let request = || {
+            Request::builder()
+                .uri("/")
+                .header(header::AUTHORIZATION, "Bearer gateway-secret")
+                .header("cf-access-jwt-assertion", "edge-secret")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mode = effective_authorization_mode(ServiceAuthorizationMode::Strip as i32);
+        let upstream = build_upstream_request(request(), 8080, false, mode, true).unwrap();
+        assert!(!upstream.headers().contains_key(header::AUTHORIZATION));
+        assert!(!upstream.headers().contains_key("cf-access-jwt-assertion"));
+        let mode = effective_authorization_mode(ServiceAuthorizationMode::BearerPassthrough as i32);
+        let upstream = build_upstream_request(request(), 8080, false, mode, true).unwrap();
+        assert_eq!(
+            upstream.headers()[header::AUTHORIZATION],
+            "Bearer gateway-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_service_auth_opt_in_preserves_forwarding_in_all_listener_modes() {
+        use crate::auth::{
+            identity::{Identity, IdentityProvider},
+            service_access::ServicePeer,
+        };
+        use crate::grpc::test_support::test_server_state;
+        use http_body_util::BodyExt;
+        use hyper::service::service_fn;
+        use tower::ServiceExt;
+
+        for (enable_gateway_service_auth, listener_enabled) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut state = test_server_state().await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.config.supervisor_app_listener.enabled = listener_enabled;
+            inner.config.mtls_auth.enabled = true;
+            inner.config.auth.allow_unauthenticated_users = false;
+            inner.config.service_routing = config();
+            inner.config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
+            let mut endpoint = endpoint();
+            endpoint.authorization_mode = ServiceAuthorizationMode::BearerPassthrough as i32;
+            state.store.put_message(&endpoint).await.unwrap();
+            let mut sandbox = Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sandbox-id".into(),
+                    name: "my-sandbox".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sandbox.set_phase(SandboxPhase::Ready as i32);
+            state.store.put_message(&sandbox).await.unwrap();
+
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let server = tokio::spawn(async move {
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(server_io),
+                        service_fn(move |request: Request<hyper::body::Incoming>| async move {
+                            assert_eq!(request.method(), Method::POST);
+                            assert_eq!(request.uri().path(), "/app");
+                            assert!(!request.headers().contains_key(header::AUTHORIZATION));
+                            assert!(!request.headers().contains_key("x-forwarded-client-cert"));
+                            assert!(!request.headers().contains_key("cf-access-jwt-assertion"));
+                            assert_eq!(
+                                request.headers()[header::COOKIE],
+                                "__Host-openshell-owned=application-cookie"
+                            );
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let mut response = Response::new(Body::from(body));
+                            response.headers_mut().insert(
+                                header::SET_COOKIE,
+                                "__Host-openshell-owned=application-cookie; Secure; Path=/"
+                                    .parse()
+                                    .unwrap(),
+                            );
+                            Ok::<_, std::convert::Infallible>(response)
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                    .await
+                    .unwrap();
+            let connection = tokio::spawn(connection);
+            sender.ready().await.unwrap();
+            state
+                .service_upstreams
+                .put(&upstream_pool_key("endpoint-id", 8080), sender);
+            let peer = ServicePeer {
+                identity: Some(Identity {
+                    subject: "verified-user".into(),
+                    display_name: None,
+                    roles: vec![],
+                    scopes: vec![],
+                    provider: IdentityProvider::Mtls,
+                }),
+                ..Default::default()
+            };
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/app")
+                .header(
+                    header::ORIGIN,
+                    "https://default--my-sandbox--web.dev.openshell.localhost",
+                )
+                .header(
+                    header::HOST,
+                    "default--my-sandbox--web.dev.openshell.localhost",
+                )
+                .header(header::COOKIE, "__Host-openshell-owned=application-cookie")
+                .header("x-forwarded-client-cert", "forged-user")
+                .header("cf-access-jwt-assertion", "edge-token")
+                .body(Body::from("application-payload"))
+                .unwrap();
+            if enable_gateway_service_auth {
+                request.extensions_mut().insert(peer);
+            }
+            let response = crate::http::http_router(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert!(response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "application-payload"
+            );
+            connection.abort();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_bearer_and_browser_sessions_forward_only_application_credentials() {
+        use crate::auth::service_session::{
+            COOKIE, GATEWAY_AUTH,
+            tests::{browser_login, fixture},
+        };
+        use http_body_util::BodyExt;
+        use hyper::service::service_fn;
+        use tower::ServiceExt;
+        let (_issuer, state, token) = fixture().await;
+        let cookie = browser_login(&state, &token).await;
+        let mut endpoint = endpoint();
+        endpoint.sandbox = "demo".into();
+        endpoint.metadata.as_mut().unwrap().name = "demo--web".into();
+        endpoint.authorization_mode = ServiceAuthorizationMode::BearerPassthrough.into();
+        state.store.put_message(&endpoint).await.unwrap();
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sandbox-id".into(),
+                name: "demo".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Ready.into());
+        state.store.put_message(&sandbox).await.unwrap();
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(server_io),
+                    service_fn(|request: Request<hyper::body::Incoming>| async move {
+                        assert_eq!(request.method(), Method::POST);
+                        assert_eq!(
+                            request.headers()[header::COOKIE],
+                            "application_session=app-cookie"
+                        );
+                        assert!(!request.headers().contains_key(GATEWAY_AUTH));
+                        assert!(!request.headers().contains_key("x-openshell-auth-source"));
+                        assert!(
+                            request
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .is_none_or(|v| v == "Bearer application-token")
+                        );
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let mut response = Response::new(Body::from(body));
+                        response.headers_mut().append(
+                            header::SET_COOKIE,
+                            "application_session=updated; HttpOnly".parse().unwrap(),
+                        );
+                        response.headers_mut().append(
+                            header::SET_COOKIE,
+                            format!("{COOKIE}=forged; Secure; HttpOnly; Path=/")
+                                .parse()
+                                .unwrap(),
+                        );
+                        Ok::<_, std::convert::Infallible>(response)
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        sender.ready().await.unwrap();
+        state
+            .service_upstreams
+            .put(&upstream_pool_key("endpoint-id", 8080), sender);
+        for method in ["session", "separate-header", "authorization"] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/application")
+                .header(header::HOST, "default--demo--web.services.example.com")
+                .header(
+                    header::ORIGIN,
+                    "https://default--demo--web.services.example.com",
+                )
+                .header("x-openshell-auth-source", "forged");
+            if method == "session" {
+                request = request
+                    .header(
+                        header::COOKIE,
+                        format!("{cookie}; application_session=app-cookie"),
+                    )
+                    .header(header::AUTHORIZATION, "Bearer application-token");
+            } else {
+                request = request.header(header::COOKIE, "application_session=app-cookie");
+                request = if method == "separate-header" {
+                    request
+                        .header(GATEWAY_AUTH, format!("Bearer {token}"))
+                        .header(header::AUTHORIZATION, "Bearer application-token")
+                } else {
+                    request.header(header::AUTHORIZATION, format!("Bearer {token}"))
+                };
+            }
+            let mut request = request.body(Body::from("payload")).unwrap();
+            request
+                .extensions_mut()
+                .insert(crate::auth::service_access::ServicePeer {
+                    secure: true,
+                    ..Default::default()
+                });
+            let response = crate::http::http_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .count(),
+                1
+            );
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("application_session=")
+            );
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "payload"
+            );
+        }
+        connection.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENSHELL_BROWSER_E2E_CHROME and Node.js"]
+    async fn gateway_service_auth_real_browser_cross_site_login() {
+        use crate::auth::service_session::tests::fixture;
+        use http_body_util::BodyExt;
+        use hyper::service::service_fn;
+        let (_issuer, mut state, token) = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::tls_test_utils::generate_test_certs_with_ca(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config.bind_address = addr;
+        inner.config.service_routing.service_auth_login_origins =
+            vec![format!("https://gateway.example.test:{}", addr.port())];
+        inner.config.tls = Some(openshell_core::TlsConfig {
+            cert_path: dir.path().join("server-cert.pem"),
+            key_path: dir.path().join("server-key.pem"),
+            client_ca_path: None,
+            require_client_auth: false,
+            external_cert_path: None,
+            external_key_path: None,
+            external_server_names: vec![],
+        });
+        let mut endpoint = endpoint();
+        endpoint.sandbox = "demo".into();
+        endpoint.metadata.as_mut().unwrap().name = "demo--web".into();
+        state.store.put_message(&endpoint).await.unwrap();
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sandbox-id".into(),
+                name: "demo".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Ready.into());
+        state.store.put_message(&sandbox).await.unwrap();
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let application = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server_io),service_fn(|request:Request<hyper::body::Incoming>|async move {
+                assert!(!request.headers().contains_key(header::AUTHORIZATION));
+                assert!(request.headers().get(header::COOKIE).is_none_or(|v|!v.to_str().unwrap().contains("__Host-openshell-")));
+                let _=request.into_body().collect().await.unwrap();
+                let mut response=Response::new(Body::from("<!doctype html><title>Sandbox application</title><link rel=\"icon\" href=\"data:,\"><p id=\"application\">Application reached</p>"));
+                response.headers_mut().insert(header::CONTENT_TYPE,"text/html".parse().unwrap());
+                response.headers_mut().insert(header::SET_COOKIE,"application_session=app-cookie; Secure; HttpOnly; SameSite=Strict".parse().unwrap());
+                Ok::<_,std::convert::Infallible>(response)
+            })).await.unwrap();
+        });
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        sender.ready().await.unwrap();
+        state
+            .service_upstreams
+            .put(&upstream_pool_key("endpoint-id", 8080), sender);
+        let acceptor = crate::TlsAcceptor::from_files(
+            &dir.path().join("server-cert.pem"),
+            &dir.path().join("server-key.pem"),
+            None,
+            false,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(crate::serve_gateway_listener(
+            crate::BoundGatewayListener {
+                listener,
+                address: addr,
+            },
+            crate::multiplex::MultiplexService::new(state),
+            Some(acceptor),
+            false,
+            rx,
+        ));
+        let mut child = tokio::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/browser-service-auth.cjs"
+            ))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&serde_json::to_vec(&serde_json::json!({"gateway":format!("https://gateway.example.test:{}",addr.port()),"application":format!("https://default--demo--web.services.example.com:{}",addr.port()),"token":token})).unwrap()).await.unwrap();
+        drop(stdin);
+        let output = tokio::time::timeout(Duration::from_secs(75), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = shutdown.send(true);
+        server.await.unwrap();
+        connection.abort();
+        application.abort();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("PASS browser cross-site login"));
+    }
 
     fn endpoint() -> ServiceEndpoint {
         ServiceEndpoint {
@@ -1079,6 +2180,7 @@ mod tests {
             target_port: 8080,
             domain: true,
             authorization_mode: ServiceAuthorizationMode::Strip as i32,
+            backend_http_version: 0,
         }
     }
 
@@ -1114,6 +2216,50 @@ mod tests {
             endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
             Some("http://default--my-sandbox--web.dev.openshell.localhost:8080/")
         );
+    }
+
+    #[test]
+    fn authenticated_gateway_url_preserves_tls_on_loopback() {
+        let cfg = openshell_core::Config::new(Some(tls_config()))
+            .with_bind_address("127.0.0.1:8080".parse().unwrap())
+            .with_server_sans(["*.dev.openshell.localhost"])
+            .with_service_auth(true);
+        assert_eq!(
+            endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
+            Some("https://default--my-sandbox--web.dev.openshell.localhost:8080/")
+        );
+    }
+
+    #[test]
+    fn configured_gateway_auth_does_not_change_the_disabled_service_auth_scheme() {
+        for mode in ["mtls", "operator", "oidc"] {
+            let mut cfg = openshell_core::Config::new(Some(tls_config()))
+                .with_bind_address("127.0.0.1:8080".parse().unwrap())
+                .with_server_sans(["*.dev.openshell.localhost"]);
+            match mode {
+                "mtls" => cfg.mtls_auth.enabled = true,
+                "operator" => cfg.mtls_auth.operator_enabled = true,
+                "oidc" => {
+                    cfg.oidc = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "issuer": "https://issuer.example.com",
+                            "audience": "openshell"
+                        }))
+                        .unwrap(),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
+                Some("http://default--my-sandbox--web.dev.openshell.localhost:8080/")
+            );
+            cfg.service_routing.enable_gateway_service_auth = true;
+            assert_eq!(
+                endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
+                Some("https://default--my-sandbox--web.dev.openshell.localhost:8080/")
+            );
+        }
     }
 
     #[test]
@@ -1163,6 +2309,345 @@ mod tests {
             endpoint_url(&cfg, "staging", "my-sandbox", "web").as_deref(),
             Some("http://staging--my-sandbox--web.dev.openshell.localhost:8080/")
         );
+    }
+
+    #[test]
+    fn switching_ingress_preserves_public_urls_in_both_hostname_modes() {
+        for format in [
+            ServiceHostnameFormat::Readable,
+            ServiceHostnameFormat::Hashed,
+        ] {
+            let mut cfg = openshell_core::Config::new(Some(tls_config()))
+                .with_bind_address("0.0.0.0:443".parse().unwrap())
+                .with_server_sans(["*.apps.example.com"])
+                .with_name("gateway-a")
+                .with_service_hostname_format(format);
+            cfg.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+                enabled: true,
+                port: 9443,
+                base_url: Some("https://apps.example.com".into()),
+                ..Default::default()
+            };
+            for workspace in ["default", "team-a"] {
+                for service in ["", "web"] {
+                    let application_url = cfg
+                        .supervisor_app_listener
+                        .service_url(
+                            workspace,
+                            "my-sandbox",
+                            service,
+                            cfg.service_routing_discriminator(),
+                        )
+                        .unwrap();
+                    // Switching to gateway ingress removes listener configuration,
+                    // but preserves the installation identity and public origin.
+                    let listener = std::mem::take(&mut cfg.supervisor_app_listener);
+                    let gateway_url = endpoint_url(&cfg, workspace, "my-sandbox", service).unwrap();
+                    assert_eq!(
+                        application_url, gateway_url,
+                        "{format:?}: {workspace}/{service}"
+                    );
+                    cfg.supervisor_app_listener = listener;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn service_route_hash_label_uses_stable_fixed_vectors() {
+        assert_eq!(
+            service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web")),
+            "enh47uqyj7bpyttz"
+        );
+        assert_eq!(
+            service_route_hash_label("gateway-a", "default", "my-sandbox", None),
+            "eiud2z5apv3yeucg"
+        );
+        assert_eq!(
+            service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web")),
+            service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"))
+        );
+    }
+
+    #[test]
+    fn endpoint_url_uses_hash_label_when_gateway_name_is_configured() {
+        let cfg = openshell_core::Config::new(Some(tls_config()))
+            .with_bind_address("127.0.0.1:8080".parse().unwrap())
+            .with_server_sans(["*.dev.openshell.localhost"])
+            .with_name("gateway-a")
+            .with_service_hostname_format(ServiceHostnameFormat::Hashed);
+
+        assert_eq!(
+            endpoint_url(&cfg, "default", "my-sandbox", "web").as_deref(),
+            Some("http://enh47uqyj7bpyttz.dev.openshell.localhost:8080/")
+        );
+        assert_eq!(
+            endpoint_url(&cfg, "default", "my-sandbox", "").as_deref(),
+            Some("http://eiud2z5apv3yeucg.dev.openshell.localhost:8080/")
+        );
+    }
+
+    #[test]
+    fn service_route_index_is_idempotent_and_removes_matching_target() {
+        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        index.register("default", "my-sandbox", "web").unwrap();
+        index.register("default", "my-sandbox", "web").unwrap();
+        let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+        assert!(index.lookup(&label).is_some());
+        index.remove("default", "other-sandbox", "web");
+        assert!(index.lookup(&label).is_some());
+        index.remove("default", "my-sandbox", "web");
+        assert!(index.lookup(&label).is_none());
+    }
+
+    #[tokio::test]
+    async fn service_route_index_rebuilds_persisted_endpoints() {
+        use prost::Message;
+
+        let store = crate::persistence::test_store().await;
+        let endpoint = endpoint();
+        store
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                "my-sandbox--web",
+                "default",
+                &endpoint.encode_to_vec(),
+                None,
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        index.rebuild(&store).await.unwrap();
+        let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+        assert_eq!(
+            index.lookup(&label),
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+    }
+
+    #[tokio::test]
+    async fn miss_triggered_rebuilds_are_debounced() {
+        use prost::Message;
+
+        let store = crate::persistence::test_store().await;
+        let endpoint = endpoint();
+        store
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                "my-sandbox--web",
+                "default",
+                &endpoint.encode_to_vec(),
+                None,
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+        let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+
+        let mut index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        // A long debounce makes the test deterministic without a clock.
+        index.set_rebuild_debounce(Duration::from_mins(10));
+
+        // The first miss-triggered rebuild runs: the index never rebuilt.
+        assert!(index.rebuild_if_stale(&store).await.unwrap());
+        assert_eq!(
+            index.lookup(&label),
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+
+        // Remove the entry in memory; a second miss within the window must
+        // not trigger another full-store rebuild.
+        index.remove("default", "my-sandbox", "web");
+        assert!(!index.rebuild_if_stale(&store).await.unwrap());
+        assert_eq!(index.lookup(&label), None);
+
+        // An explicit rebuild bypasses the debounce.
+        index.rebuild(&store).await.unwrap();
+        assert_eq!(
+            index.lookup(&label),
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+    }
+
+    #[tokio::test]
+    async fn miss_triggered_rebuild_runs_when_the_debounce_is_zero() {
+        use prost::Message;
+
+        let store = crate::persistence::test_store().await;
+        let endpoint = endpoint();
+        store
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                "my-sandbox--web",
+                "default",
+                &endpoint.encode_to_vec(),
+                None,
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+        let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+
+        let mut index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        index.set_rebuild_debounce(Duration::ZERO);
+        assert!(index.rebuild_if_stale(&store).await.unwrap());
+        index.remove("default", "my-sandbox", "web");
+        // Zero debounce: every miss may rebuild from durable state.
+        assert!(index.rebuild_if_stale(&store).await.unwrap());
+        assert_eq!(
+            index.lookup(&label),
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+    }
+
+    #[test]
+    fn service_route_index_rejects_seeded_collision() {
+        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+        index
+            .entries
+            .write()
+            .unwrap()
+            .insert(label, ServiceRouteTarget::new("other", "sandbox", "web"));
+        assert!(index.register("default", "my-sandbox", "web").is_err());
+    }
+
+    async fn hashed_gateway_state() -> Arc<ServerState> {
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.config = state_mut
+            .config
+            .clone()
+            .with_server_sans(["*.dev.openshell.localhost"])
+            .with_name("gateway-a")
+            .with_service_hostname_format(ServiceHostnameFormat::Hashed);
+        state_mut.service_route_index =
+            Arc::new(ServiceRouteIndex::new(Some("gateway-a".to_string())));
+        state
+    }
+
+    #[tokio::test]
+    async fn hashed_hosts_resolve_and_unknown_hashes_are_not_service_requests() {
+        let state = hashed_gateway_state().await;
+        state
+            .service_route_index
+            .register("default", "my-sandbox", "web")
+            .unwrap();
+
+        let hash = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+        assert_eq!(
+            resolve_service_host(&state, &format!("{hash}.dev.openshell.localhost")).await,
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+        assert_eq!(
+            resolve_service_host(&state, "aaaaaaaaaaaaaaaa.dev.openshell.localhost").await,
+            None
+        );
+        assert_eq!(
+            resolve_service_host(&state, "default--my-sandbox--web.dev.openshell.localhost").await,
+            Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_rejection_for_hashed_service_host_emits_ocsf_event() {
+        let state = hashed_gateway_state().await;
+        state
+            .service_route_index
+            .register("default", "my-sandbox", "web")
+            .unwrap();
+
+        let hash = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/private")
+            .header(header::HOST, format!("{hash}.dev.openshell.localhost"))
+            .body(Body::empty())
+            .unwrap();
+
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        {
+            let _guard = capture.install();
+            emit_cross_origin_service_http_rejection(&state, &request);
+        }
+
+        let seen = capture.json_events();
+        assert_eq!(seen.len(), 1, "hashed-host rejection must emit one event");
+        assert_eq!(seen[0]["class_uid"], 4002);
+        assert_eq!(seen[0]["http_response"]["code"], 403);
+        assert_eq!(
+            seen[0]["message"],
+            "Cross-origin service request rejected: my-sandbox/web"
+        );
+        assert_eq!(
+            seen[0]["dst_endpoint"]["domain"],
+            format!("{hash}.dev.openshell.localhost")
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_rejection_for_unknown_hashed_label_emits_ocsf_event() {
+        let state = hashed_gateway_state().await;
+        // Nothing is registered: the label is hash-shaped but unknown.
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/private")
+            .header(header::HOST, "aaaaaaaaaaaaaaaa.dev.openshell.localhost")
+            .body(Body::empty())
+            .unwrap();
+
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        {
+            let _guard = capture.install();
+            emit_cross_origin_service_http_rejection(&state, &request);
+        }
+
+        let seen = capture.json_events();
+        assert_eq!(seen.len(), 1, "an unknown hashed label must still emit");
+        assert_eq!(
+            seen[0]["message"],
+            "Cross-origin service request rejected: aaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_rejection_skips_non_service_hosts() {
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.config = state_mut
+            .config
+            .clone()
+            .with_server_sans(["*.dev.openshell.localhost"]);
+
+        for host in [
+            "api.dev.openshell.localhost",
+            // Hash-shaped, but hashed service hosts require a gateway name.
+            "aaaaaaaaaaaaaaaa.dev.openshell.localhost",
+            "127.0.0.1:8080",
+        ] {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap();
+
+            let capture = openshell_ocsf::test_support::OcsfCapture::default();
+            {
+                let _guard = capture.install();
+                emit_cross_origin_service_http_rejection(&state, &request);
+            }
+
+            assert!(
+                capture.events().is_empty(),
+                "{host} is not a service host and must not emit"
+            );
+        }
     }
 
     #[test]
@@ -1401,7 +2886,8 @@ mod tests {
             .unwrap();
 
         let upstream =
-            build_upstream_request(request, 8080, false, ServiceAuthorizationMode::Strip).unwrap();
+            build_upstream_request(request, 8080, false, ServiceAuthorizationMode::Strip, true)
+                .unwrap();
 
         assert_eq!(upstream.uri(), "/path");
         assert!(!upstream.headers().contains_key(header::AUTHORIZATION));
@@ -1424,7 +2910,7 @@ mod tests {
 
         let mode = effective_authorization_mode(ServiceAuthorizationMode::Unspecified as i32);
         validate_application_authorization(&request, mode).unwrap();
-        let upstream = build_upstream_request(request, 8080, false, mode).unwrap();
+        let upstream = build_upstream_request(request, 8080, false, mode, true).unwrap();
 
         assert_eq!(mode, ServiceAuthorizationMode::Strip);
         assert!(!upstream.headers().contains_key(header::AUTHORIZATION));
@@ -1447,7 +2933,7 @@ mod tests {
 
         let mode = ServiceAuthorizationMode::BearerPassthrough;
         validate_application_authorization(&request, mode).unwrap();
-        let upstream = build_upstream_request(request, 8080, false, mode).unwrap();
+        let upstream = build_upstream_request(request, 8080, false, mode, true).unwrap();
 
         assert_eq!(
             upstream.headers()[header::AUTHORIZATION],
@@ -1468,7 +2954,7 @@ mod tests {
 
         let mode = ServiceAuthorizationMode::BearerPassthrough;
         validate_application_authorization(&request, mode).unwrap();
-        let upstream = build_upstream_request(request, 8080, false, mode).unwrap();
+        let upstream = build_upstream_request(request, 8080, false, mode, true).unwrap();
 
         assert!(!upstream.headers().contains_key(header::AUTHORIZATION));
     }
@@ -1578,7 +3064,8 @@ mod tests {
             .unwrap();
 
         let upstream =
-            build_upstream_request(request, 8080, true, ServiceAuthorizationMode::Strip).unwrap();
+            build_upstream_request(request, 8080, true, ServiceAuthorizationMode::Strip, true)
+                .unwrap();
 
         assert_eq!(upstream.uri(), "/chat?session=main");
         assert_eq!(upstream.headers()[header::CONNECTION], "Upgrade");
@@ -1601,7 +3088,7 @@ mod tests {
 
         let mode = ServiceAuthorizationMode::BearerPassthrough;
         validate_application_authorization(&request, mode).unwrap();
-        let upstream = build_upstream_request(request, 8080, true, mode).unwrap();
+        let upstream = build_upstream_request(request, 8080, true, mode, true).unwrap();
 
         assert_eq!(
             upstream.headers()[header::AUTHORIZATION],
@@ -1632,6 +3119,7 @@ mod tests {
             target_port: 8080,
             domain: true,
             authorization_mode: ServiceAuthorizationMode::Strip as i32,
+            backend_http_version: 0,
         };
         store.put_message(&ep).await.unwrap();
 

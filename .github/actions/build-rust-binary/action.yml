@@ -36,11 +36,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/setup-rust
-      with:
-        cache-key: binaries-v2-${{ inputs.binary }}-${{ inputs.triple }}
-        save-cache: "true"
-
     - name: Set version
       shell: nix develop -c bash -euo pipefail {0}
       env:

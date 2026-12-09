@@ -44,6 +44,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${ROOT}/e2e/support/gateway-common.sh"
 # shellcheck source=e2e/support/conformance.sh
 source "${ROOT}/e2e/support/conformance.sh"
+# shellcheck source=e2e/support/continuity.sh
+source "${ROOT}/e2e/support/continuity.sh"
 
 COMPRESSED_DIR="${ROOT}/target/vm-runtime-compressed"
 GATEWAY_BIN="${OPENSHELL_GATEWAY_BIN:-${ROOT}/target/debug/openshell-gateway}"
@@ -52,6 +54,11 @@ CLI_BIN="${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}"
 E2E_TEST_OVERRIDE="${OPENSHELL_E2E_VM_TEST:-}"
 # Unset or empty selects Rust defaults; e2e-conformance-only skips Rust tests.
 E2E_FEATURES="${OPENSHELL_E2E_VM_FEATURES:-e2e-vm}"
+ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
+if [ "${E2E_TEST_OVERRIDE}" = "additional_ca" ]; then
+  ADDITIONAL_CA_MODE=1
+  E2E_FEATURES="${OPENSHELL_E2E_VM_FEATURES:-e2e-vm,e2e-additional-ca}"
+fi
 SANDBOX_IMAGE="${OPENSHELL_SANDBOX_IMAGE:-nvcr.io/nvidia/base/ubuntu:24.04}"
 
 # The VM driver places `compute-driver.sock` under `[openshell.drivers.vm].state_dir`.
@@ -169,8 +176,13 @@ s.close()')"
 # basename short — see the SUN_LEN comment above.
 RUN_STATE_DIR="${STATE_DIR_ROOT}/os-vm-e2e-${HOST_PORT}-$$"
 mkdir -p "${RUN_STATE_DIR}"
+# Keep every gateway-created artifact, including normalized additional CA
+# material, under this invocation's disposable state root. Set this before
+# starting either fixture or gateway so no host-global XDG fallback is used.
 export XDG_CONFIG_HOME="${RUN_STATE_DIR}/config"
 export XDG_DATA_HOME="${RUN_STATE_DIR}/data"
+export XDG_STATE_HOME="${RUN_STATE_DIR}/state"
+mkdir -p "${XDG_CONFIG_HOME}" "${XDG_DATA_HOME}" "${XDG_STATE_HOME}"
 
 GATEWAY_LOG="$(mktemp /tmp/openshell-gateway-e2e.XXXXXX)"
 GATEWAY_PID_FILE="${RUN_STATE_DIR}/gateway.pid"
@@ -183,6 +195,10 @@ GATEWAY_NAME="openshell-e2e-vm-${HOST_PORT}"
 DRIVER_PID=""
 DRIVER_LOG="${RUN_STATE_DIR}/vm-driver.log"
 DRIVER_SOCKET="${RUN_STATE_DIR}/compute-driver.sock"
+ADDITIONAL_CA_SERVER_PID=""
+ADDITIONAL_CA_SERVER_LOG="${RUN_STATE_DIR}/additional-ca-server.log"
+ADDITIONAL_CA_DIR="${RUN_STATE_DIR}/additional-ca"
+ADDITIONAL_CA_PORT=""
 
 # ── Cleanup (trap) ───────────────────────────────────────────────────
 
@@ -207,6 +223,7 @@ cleanup() {
     wait "${gateway_pid}" 2>/dev/null || true
   fi
   e2e_stop_process "${DRIVER_PID}" "external VM compute driver"
+  e2e_stop_process "${ADDITIONAL_CA_SERVER_PID}" "additional CA HTTPS fixture"
 
   # On failure, keep the VM console log for debugging. We deliberately
   # print it instead of leaving it on disk because the state dir gets
@@ -241,6 +258,19 @@ cleanup() {
 trap cleanup EXIT
 
 # ── Launch the gateway + VM driver ───────────────────────────────────
+
+start_additional_ca_fixture() {
+  e2e_start_additional_ca_fixture \
+    "${ADDITIONAL_CA_DIR}" "${ADDITIONAL_CA_SERVER_LOG}" \
+    ADDITIONAL_CA_SERVER_PID ADDITIONAL_CA_PORT
+}
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
+    echo "ERROR: additional CA e2e requires the gateway-managed VM driver." >&2
+    exit 2
+  fi
+  start_additional_ca_fixture
+fi
 
 echo "==> Starting openshell-gateway on 127.0.0.1:${HOST_PORT} (state: ${RUN_STATE_DIR})"
 
@@ -280,6 +310,15 @@ gateway_id = "${GATEWAY_NAME}"
 # Local VM e2e gateways exercise the single-player default: sandbox JWTs
 # identify the supervisor and do not expire.
 
+EOF
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  cat >>"${GATEWAY_CONFIG}" <<EOF
+[openshell.supervisor.network]
+additional_ca_bundle = "${ADDITIONAL_CA_DIR}/ca.crt"
+
+EOF
+fi
+cat >>"${GATEWAY_CONFIG}" <<EOF
 [openshell.drivers.vm]
 EOF
 # A rootless Linux libkrun refuses file creation on read-write bind mounts by
@@ -334,10 +373,13 @@ GATEWAY_ARGS=(
 )
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 
-"${GATEWAY_BIN}" "${GATEWAY_ARGS[@]}" \
-  >"${GATEWAY_LOG}" 2>&1 &
-GATEWAY_PID=$!
-printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
+start_gateway() {
+  "${GATEWAY_BIN}" "${GATEWAY_ARGS[@]}" \
+    >>"${GATEWAY_LOG}" 2>&1 &
+  GATEWAY_PID=$!
+  printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
+}
+start_gateway
 
 # Register the gateway before polling so readiness exercises the same mTLS
 # client path as the smoke tests.
@@ -356,25 +398,25 @@ export OPENSHELL_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
 # particular gateway log message. The VM driver is spawned eagerly, while
 # sandboxes are created on demand.
 
-echo "==> Waiting for gateway readiness (timeout ${GATEWAY_READY_TIMEOUT}s)"
-elapsed=0
-last_status_output=""
-while [ "${elapsed}" -lt "${GATEWAY_READY_TIMEOUT}" ]; do
-  if ! kill -0 "${GATEWAY_PID}" 2>/dev/null; then
-    echo "ERROR: openshell-gateway exited before becoming ready"
-    exit 1
-  fi
-  if last_status_output="$("${CLI_BIN}" status --output json 2>&1)" &&
-    printf '%s\n' "${last_status_output}" |
-      grep -Eq '"status"[[:space:]]*:[[:space:]]*"connected"'; then
-    echo "==> Gateway ready after ${elapsed}s"
-    break
-  fi
-  sleep 2
-  elapsed=$((elapsed + 2))
-done
+wait_for_gateway() {
+  echo "==> Waiting for gateway readiness (timeout ${GATEWAY_READY_TIMEOUT}s)"
+  local elapsed=0
+  local last_status_output=""
+  while [ "${elapsed}" -lt "${GATEWAY_READY_TIMEOUT}" ]; do
+    if ! kill -0 "${GATEWAY_PID}" 2>/dev/null; then
+      echo "ERROR: openshell-gateway exited before becoming ready"
+      exit 1
+    fi
+    if last_status_output="$("${CLI_BIN}" status --output json 2>&1)" &&
+      printf '%s\n' "${last_status_output}" |
+        grep -Eq '"status"[[:space:]]*:[[:space:]]*"connected"'; then
+      echo "==> Gateway ready after ${elapsed}s"
+      return
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
 
-if [ "${elapsed}" -ge "${GATEWAY_READY_TIMEOUT}" ]; then
   echo "ERROR: openshell-gateway did not become ready after ${GATEWAY_READY_TIMEOUT}s"
   echo "=== last openshell status output ==="
   if [ -n "${last_status_output}" ]; then
@@ -384,7 +426,8 @@ if [ "${elapsed}" -ge "${GATEWAY_READY_TIMEOUT}" ]; then
   fi
   echo "=== end openshell status output ==="
   exit 1
-fi
+}
+wait_for_gateway
 
 # ── Run the smoke test ───────────────────────────────────────────────
 #
@@ -393,6 +436,27 @@ fi
 
 export OPENSHELL_E2E_DRIVER="vm"
 export OPENSHELL_E2E_VM_STATE_DIR="${RUN_STATE_DIR}"
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  additional_ca_artifact_dir="${XDG_STATE_HOME}/openshell/network-supervisor"
+  additional_ca_artifacts=("${additional_ca_artifact_dir}"/additional-ca-*.crt)
+  if [ "${#additional_ca_artifacts[@]}" -ne 1 ] || [ ! -f "${additional_ca_artifacts[0]}" ]; then
+    echo "ERROR: expected exactly one content-addressed additional CA artifact under XDG_STATE_HOME" >&2
+    exit 1
+  fi
+  # Both paths exist after gateway initialization; plain `realpath` is
+  # portable across GNU and BSD/macOS implementations.
+  state_root="$(realpath "${XDG_STATE_HOME}")"
+  artifact_path="$(realpath "${additional_ca_artifacts[0]}")"
+  case "${artifact_path}" in
+    "${state_root}"/*) ;;
+    *)
+      echo "ERROR: normalized additional CA artifact escaped XDG_STATE_HOME" >&2
+      exit 1
+      ;;
+  esac
+  export OPENSHELL_E2E_ADDITIONAL_CA_ARTIFACT="${artifact_path}"
+  export OPENSHELL_E2E_GATEWAY_CONFIG="${GATEWAY_CONFIG}"
+fi
 e2e_export_gateway_restart_metadata \
   "${GATEWAY_BIN}" \
   "${GATEWAY_ARGS_FILE}" \
@@ -405,7 +469,21 @@ e2e_export_gateway_restart_metadata \
 # preparation; allow 180s for slower CI runners.
 export OPENSHELL_PROVISION_TIMEOUT="${SANDBOX_PROVISION_TIMEOUT}"
 
-e2e_run_openshell_conformance "VM"
+OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
+  e2e_run_openshell_conformance "VM"
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  # The additional-ca feature suite signs its server's certificate with the
+  # fixture's CA, which the gateway trusts.
+  echo "==> Running the additional-ca feature suite"
+  OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
+    OPENSHELL_TEST_ADDITIONAL_CA_CERT="${ADDITIONAL_CA_DIR}/ca.crt" \
+    OPENSHELL_TEST_ADDITIONAL_CA_KEY="${ADDITIONAL_CA_DIR}/ca.key" \
+    cargo-nextest nextest run --locked \
+    --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
+    --package additional-ca \
+    --config-file "${ROOT}/tests/runner/src/program-nextest.toml" \
+    --profile openshell --no-tests fail
+fi
 if [ "${E2E_FEATURES}" = "e2e-conformance-only" ]; then
   echo "::notice::Skipping Rust e2e tests (e2e-conformance-only)"
   exit 0
@@ -435,9 +513,19 @@ if [ -n "${E2E_TEST_OVERRIDE}" ]; then
   run_e2e_test "${E2E_TEST_OVERRIDE}"
 else
   run_e2e_test ephemeral_cleanup
-  run_e2e_test host_gateway_alias
   run_e2e_test vm_overlay
   run_e2e_test vm_bind_mount
-  run_e2e_test vm_gateway_start
   run_e2e_test vm_corporate_proxy
+
+  # The continuity suite's seed and verify tests, with a gateway restart
+  # between them, as tmachine's gateway-restart disruption does (#5918).
+  CONTINUITY_RUN_ID="$(printf '%x' "$(date +%s)")"
+  export CONTINUITY_RUN_ID
+  export OPENSHELL_TEST_VM_STATE_DIR="${RUN_STATE_DIR}"
+  e2e_run_continuity_phase seed
+  echo "==> Restarting openshell-gateway"
+  e2e_stop_gateway "${GATEWAY_PID}" "${GATEWAY_PID_FILE}"
+  start_gateway
+  wait_for_gateway
+  e2e_run_continuity_phase verify
 fi

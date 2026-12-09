@@ -19,7 +19,7 @@ use openshell_core::proto::{
 };
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_isolation_interface::contract::ProviderEnvironmentInstallation;
-use openshell_supervisor_network::opa::PolicyGenerationGuard;
+use openshell_supervisor_network::policy_types::PolicyGenerationGuard;
 use tokio::sync::watch;
 
 /// Authority captured before consuming a provider response's credential fields.
@@ -283,7 +283,7 @@ impl Tracker {
     /// Report while the owner holds this handle; reconnects use the accepted session.
     pub(crate) fn start_reporter(
         &self,
-        endpoint: String,
+        gateway: openshell_core::grpc_client::GatewayEndpoint,
         sandbox_id: String,
         credentials: ProviderCredentialState,
         sessions: watch::Receiver<Option<String>>,
@@ -297,7 +297,7 @@ impl Tracker {
                     sessions,
                     boundary,
                     GatewayReporter {
-                        endpoint,
+                        gateway,
                         sandbox_id,
                     },
                 )
@@ -399,7 +399,7 @@ trait ReportClient: Send + Sync {
 }
 
 struct GatewayReporter {
-    endpoint: String,
+    gateway: openshell_core::grpc_client::GatewayEndpoint,
     sandbox_id: String,
 }
 
@@ -409,7 +409,7 @@ impl ReportClient for GatewayReporter {
         observation: ProviderReadinessObservation,
     ) -> miette::Result<ReportProviderReadinessResponse> {
         openshell_core::grpc_client::report_provider_readiness(
-            &self.endpoint,
+            &self.gateway,
             &self.sandbox_id,
             observation,
         )
@@ -821,6 +821,47 @@ mod tests {
         assert_eq!(observed.policy_hash, "rejected");
         assert!(!observed.credentials_installed);
         assert!(!observed.launch_environment_installed);
+    }
+
+    #[cfg(feature = "experimental")]
+    /// A Cedar sandbox's configuration guard is pinned to the middleware
+    /// generation; a quarantine must stale it as it stales a YAML guard.
+    #[test]
+    fn cedar_quarantine_invalidates_installed_policy_evidence() {
+        use openshell_policy_cedar_runtime::CedarOnlyEngine;
+        use openshell_supervisor_network::policy_engine::PolicyEngine;
+
+        let tracker = Tracker::new();
+        let credentials = ProviderCredentialState::from_child_env_snapshot(6, HashMap::new());
+        let policy = openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"pypi.org:443");"#
+                    .to_string(),
+            }),
+            ..Default::default()
+        };
+        let engine = PolicyEngine::from(Arc::new(CedarOnlyEngine::from_proto(&policy).unwrap()));
+        tracker.credentials_installed(identity(), &credentials, None);
+        tracker.policy_activated(
+            &identity(),
+            12,
+            engine.configuration_generation_guard().unwrap(),
+        );
+        assert!(tracker.observation(&credentials).policy_active);
+
+        engine.enter_fail_closed("test quarantine").unwrap();
+        assert!(!tracker.observation(&credentials).policy_active);
+
+        tracker.policy_activated(
+            &identity(),
+            12,
+            engine.configuration_generation_guard().unwrap(),
+        );
+        assert!(tracker.observation(&credentials).policy_active);
+        engine.exit_fail_closed().unwrap();
+        assert!(!tracker.observation(&credentials).policy_active);
     }
 
     #[test]

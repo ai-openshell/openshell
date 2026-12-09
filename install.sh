@@ -11,7 +11,7 @@
 set -e
 
 APP_NAME="openshell"
-REPO="NVIDIA/OpenShell"
+REPO="ai-openshell/openshell"
 GITHUB_URL="https://github.com/${REPO}"
 RELEASE_TAG="${OPENSHELL_VERSION:-}"
 RELEASE_ASSET_DIR=""
@@ -22,6 +22,8 @@ HOMEBREW_FORMULA_NAME="openshell"
 HOMEBREW_CLI_ASSET="openshell-aarch64-apple-darwin.tar.gz"
 HOMEBREW_GATEWAY_ASSET="openshell-gateway-aarch64-apple-darwin.tar.gz"
 HOMEBREW_DRIVER_VM_ASSET="openshell-driver-vm-aarch64-apple-darwin.tar.gz"
+HOMEBREW_DRIVER_PODMAN_ASSET="openshell-driver-podman-aarch64-apple-darwin.tar.gz"
+HOMEBREW_DRIVER_DOCKER_ASSET="openshell-driver-docker-aarch64-apple-darwin.tar.gz"
 HOMEBREW_PROVER_ASSET="openshell-prover-aarch64-apple-darwin.tar.gz"
 BREAKING_RELEASE_VERSION="0.0.37"
 LINUX_PACKAGE_GLIBC_MIN_VERSION="2.28"
@@ -45,10 +47,10 @@ usage() {
 install.sh - Install OpenShell
 
 USAGE:
-    curl -fsSL https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh -o install.sh
+    curl -fsSL https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh -o install.sh
     sh install.sh
 
-    curl -fsSL https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 
 OPTIONS:
     --help       Print this help message
@@ -73,8 +75,8 @@ NOTES:
     x86_64/aarch64, depending on the host package manager. Set
     OPENSHELL_INSTALL_METHOD=snap to install the OpenShell snap instead; hosts
     that already have the OpenShell snap keep refreshing it. snap installs use
-    latest/stable by default and latest/edge for dev, and do not support
-    explicit release tags or prereleases. The OpenShell snap requires a running
+    latest/stable by default, latest/beta for pre, and latest/edge for dev. They
+    do not support explicit release tags. The OpenShell snap requires a running
     Docker Engine installed from a system package or Docker's package
     repository. The Docker snap is not currently compatible with OpenShell.
     macOS installs the release Homebrew formula on Apple Silicon and starts a
@@ -324,7 +326,7 @@ After cleanup, rerun this installer or follow the installation guide:
 
 If you have already backed up and cleaned up the old runtime, rerun with:
 
-    curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
+    curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
 
 EOF
 }
@@ -377,7 +379,7 @@ installation before continuing. For package and service instructions, see:
 
 If you have already backed up and cleaned up the non-snap installation, rerun with:
 
-    curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
+    curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_ACK_BREAKING_UPGRADE=1 sh
 
 EOF
 }
@@ -612,6 +614,20 @@ user_home() {
   echo "/home/${_user}"
 }
 
+# Config dir the openshell CLI will use, resolved in the same environment the CLI
+# runs in. The CLI takes $XDG_CONFIG_HOME when set and $HOME/.config otherwise,
+# so asking through as_target_user covers both cases: the same-user branch
+# inherits the caller's XDG_CONFIG_HOME, while the sudo and runuser branches
+# reset the environment and fall back to the target user's home.
+#
+# An empty XDG_CONFIG_HOME falls back to $HOME/.config, per the XDG base
+# directory spec. openshell_core::paths::xdg_config_dir() does the same, so the
+# installer and the CLI agree on every value.
+target_openshell_config_dir() {
+  # shellcheck disable=SC2016
+  as_target_user sh -c 'printf "%s\n" "${XDG_CONFIG_HOME:-$HOME/.config}/openshell"'
+}
+
 as_target_user() {
   if [ "${PLATFORM:-}" = "darwin" ]; then
     if [ "$(id -u)" -eq "$TARGET_UID" ]; then
@@ -778,24 +794,18 @@ find_rpm_asset() {
   _package="$3"
 
   case "$_package" in
-    openshell)
-      _dev_name="openshell-dev-${_arch}.rpm"
-      _fallback_re="^openshell-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
-    openshell-gateway)
-      _dev_name="openshell-gateway-dev-${_arch}.rpm"
-      _fallback_re="^openshell-gateway-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
-    openshell-prover)
-      _dev_name="openshell-prover-dev-${_arch}.rpm"
-      _fallback_re="^openshell-prover-[0-9].*\\.${_arch}\\.rpm$"
-      ;;
+    openshell|openshell-gateway|openshell-prover) ;;
     *)
       error "unknown RPM package selector: ${_package}"
       ;;
   esac
 
-  awk -v dev_name="$_dev_name" -v fallback_re="$_fallback_re" '
+  # Build the regex inside awk: -v values have their escapes processed.
+  awk -v package="$_package" -v arch="$_arch" '
+    BEGIN {
+      dev_name = package "-dev-" arch ".rpm"
+      fallback_re = "^" package "-[0-9].*\\." arch "\\.rpm$"
+    }
     {
       name = $2
       sub("^\\*", "", name)
@@ -904,7 +914,7 @@ patch_prerelease_homebrew_formula_urls() {
   _formula_file="$1"
   [ -n "$RELEASE_ASSET_DIR" ] || return 0
 
-  for _asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_PROVER_ASSET"; do
+  for _asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
     if [ ! -f "${RELEASE_ASSET_DIR}/${_asset}" ]; then
       error "prerelease artifact is missing the required macOS asset: ${_asset}"
     fi
@@ -917,6 +927,8 @@ patch_prerelease_homebrew_formula_urls() {
     -e "s#${_release_asset_url}/${HOMEBREW_CLI_ASSET}#${_local_asset_url}/${HOMEBREW_CLI_ASSET}#g" \
     -e "s#${_release_asset_url}/${HOMEBREW_GATEWAY_ASSET}#${_local_asset_url}/${HOMEBREW_GATEWAY_ASSET}#g" \
     -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#g" \
+    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_PODMAN_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_PODMAN_ASSET}#g" \
+    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_DOCKER_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_DOCKER_ASSET}#g" \
     -e "s#${_release_asset_url}/${HOMEBREW_PROVER_ASSET}#${_local_asset_url}/${HOMEBREW_PROVER_ASSET}#g" \
     "$_formula_file" >"$_patched_file"
   mv "$_patched_file" "$_formula_file"
@@ -1043,7 +1055,7 @@ wait_for_local_gateway_listener() {
   _last_output=""
   _service_failed=0
   _probe_url="$(local_gateway_endpoint)/"
-  _mtls_dir="${TARGET_HOME}/.config/openshell/gateways/openshell/mtls"
+  _mtls_dir="$(target_openshell_config_dir)/gateways/openshell/mtls"
 
   info "waiting for local gateway listener to become reachable..."
   while [ "$_elapsed" -lt "$_timeout" ]; do
@@ -1119,7 +1131,7 @@ remove_local_gateway_registration_from() {
 }
 
 remove_local_gateway_registration() {
-  remove_local_gateway_registration_from "${TARGET_HOME}/.config/openshell"
+  remove_local_gateway_registration_from "$(target_openshell_config_dir)"
 }
 
 remove_snap_gateway_registration() {
@@ -1257,6 +1269,7 @@ install_linux_rpm() {
 openshell_snap_channel() {
   case "${OPENSHELL_VERSION:-}" in
     dev) printf '%s\n' "latest/edge" ;;
+    pre) printf '%s\n' "latest/beta" ;;
     '') printf '%s\n' "latest/stable" ;;
     *) error "snap installs do not support OPENSHELL_VERSION=${OPENSHELL_VERSION}; use a native package" ;;
   esac

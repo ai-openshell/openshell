@@ -4,9 +4,11 @@
 //! Gateway-minted session and extension JWTs.
 //!
 //! [`SandboxSessionJwtAuthority`] mints and verifies generation-bound sandbox
-//! session tokens. [`ExtensionJwtIssuer`] mints explicitly typed credentials
-//! for supervisor middleware and gateway interceptors and publishes the
-//! corresponding JWKS metadata.
+//! session tokens, and with the same key the shared supervisor's token for
+//! the private assignment stream (its own `typ` and claims, see
+//! [`super::supervisor_token`]). [`ExtensionJwtIssuer`] mints explicitly
+//! typed credentials for supervisor middleware and gateway interceptors and
+//! publishes the corresponding JWKS metadata.
 //!
 //! Algorithm: `EdDSA` (Ed25519). Pinned via `Validation::algorithms` to
 //! prevent algorithm-confusion attacks.
@@ -14,6 +16,7 @@
 use super::authenticator::{AuthFailureReason, AuthMechanism};
 use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_credential};
 use super::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+use super::sandbox_session::PreparedRuntimeIdentity;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, decode_header};
@@ -22,10 +25,10 @@ pub use openshell_extension_core::{
     EXTENSION_JWT_TYP, ExtensionAudience, ExtensionCallerKind, ExtensionJwtClaims,
     MAX_EXTENSION_TOKEN_TTL,
 };
+use rustls::pki_types::pem::{PemObject, SectionKind};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use std::{
-    io::Cursor,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -35,9 +38,10 @@ use x509_parser::{oid_registry::OID_SIG_ED25519, prelude::FromDer, x509::Subject
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{
-    AuthenticatedSandboxSession, CredentialEpoch, GATEWAY_SESSION_JWT_TYPE, SandboxId,
-    SandboxLaunchAuthentication, SandboxRuntimeIdentity, SessionJwtError, SessionJwtIssuer,
-    SessionJwtVerifier, SessionTokenProfile, SessionVerificationKey, SupervisorAuthBundle,
+    AuthenticatedSandboxSession, AuthenticatedSupervisor, CredentialEpoch,
+    GATEWAY_SESSION_JWT_TYPE, MintedSessionToken, SandboxId, SandboxLaunchAuthentication,
+    SandboxRuntimeIdentity, SessionJwtError, SessionJwtIssuer, SessionJwtVerifier,
+    SessionTokenProfile, SessionVerificationKey, SupervisorAuthBundle, SupervisorJwtVerifier,
     SystemJwtClock,
 };
 use openshell_core::sandbox_generation::SandboxGenerationId;
@@ -102,6 +106,7 @@ pub struct MintedToken {
 pub struct SandboxSessionJwtAuthority {
     issuer: SessionJwtIssuer,
     gateway_verifier: SessionJwtVerifier,
+    supervisor_verifier: SupervisorJwtVerifier,
     gateway_id: String,
     verification_keys: Vec<SessionVerificationKey>,
 }
@@ -124,6 +129,17 @@ impl std::fmt::Debug for SandboxSessionJwtAuthority {
 }
 
 impl SandboxSessionJwtAuthority {
+    pub(crate) fn warm_runtime_trust(
+        &self,
+    ) -> openshell_supervisor_control::warm_pool::WarmRuntimeTrust {
+        openshell_supervisor_control::warm_pool::WarmRuntimeTrust {
+            gateway_id: self.gateway_id.clone(),
+            verification_keys: self.verification_keys.clone(),
+            auth_epoch: CredentialEpoch::new(1).expect("nonzero epoch"),
+            session_rotation: openshell_core::jwt::SessionRotation::new(1)
+                .expect("nonzero rotation"),
+        }
+    }
     pub fn from_pem(
         signing_key_pem: &[u8],
         public_key_pem: &[u8],
@@ -148,12 +164,16 @@ impl SandboxSessionJwtAuthority {
             gateway_id,
             SessionTokenProfile::Gateway,
             verification_keys.clone(),
-            clock,
+            clock.clone(),
         )
         .map_err(|error| error.to_string())?;
+        let supervisor_verifier =
+            SupervisorJwtVerifier::new(gateway_id, verification_keys.clone(), clock)
+                .map_err(|error| error.to_string())?;
         Ok(Self {
             issuer,
             gateway_verifier,
+            supervisor_verifier,
             gateway_id: gateway_id.to_string(),
             verification_keys,
         })
@@ -177,6 +197,7 @@ impl SandboxSessionJwtAuthority {
             identity.auth_epoch,
             identity.gateway_token_id,
             token_metadata,
+            identity.prepared_runtime.as_ref(),
         )
     }
 
@@ -194,6 +215,7 @@ impl SandboxSessionJwtAuthority {
             auth_epoch,
             gateway_token_id,
             None,
+            None,
         )
     }
 
@@ -205,6 +227,7 @@ impl SandboxSessionJwtAuthority {
         auth_epoch: CredentialEpoch,
         gateway_token_id: uuid::Uuid,
         token_metadata: Option<(uuid::Uuid, i64)>,
+        prepared: Option<&PreparedRuntimeIdentity>,
     ) -> Result<SandboxLaunchAuthentication, Status> {
         // Derive the session from durable launch identity, not token IDs or
         // minting time. Retries and credential renewal retain this session;
@@ -216,30 +239,29 @@ impl SandboxSessionJwtAuthority {
         digest.update(runtime_generation.as_str().as_bytes());
         let mut session_bytes = [0_u8; 16];
         session_bytes.copy_from_slice(&digest.finalize()[..16]);
-        let session_id = uuid::Uuid::from_bytes(session_bytes)
+        let derived_session_id = uuid::Uuid::from_bytes(session_bytes)
             .to_string()
             .parse::<SandboxSessionId>()
             .map_err(|_| Status::internal("invalid derived sandbox session identity"))?;
+        let session_id = prepared.map_or(derived_session_id, PreparedRuntimeIdentity::session_id);
         let identity = SandboxRuntimeIdentity {
             sandbox_id: SandboxId::parse(sandbox_id)
                 .map_err(|_| Status::invalid_argument("sandbox ID is invalid"))?,
             runtime_generation: runtime_generation.clone(),
             auth_epoch,
         };
-        let pair = token_metadata
-            .map_or_else(
-                || {
-                    self.issuer
-                        .mint_pair_with_gateway_token_id(&identity, gateway_token_id)
-                },
-                |(sandbox_token_id, issued_at)| {
-                    self.issuer.mint_pair_with_token_metadata(
-                        &identity,
-                        gateway_token_id,
-                        sandbox_token_id,
-                        issued_at,
-                    )
-                },
+        let (sandbox_token_id, issued_at) =
+            token_metadata.unwrap_or_else(|| (uuid::Uuid::new_v4(), now_secs()));
+        let pair = self
+            .issuer
+            .mint_bound_pair_with_token_metadata(
+                &identity,
+                gateway_token_id,
+                sandbox_token_id,
+                issued_at,
+                prepared
+                    .map(|prepared| prepared.resource_claims().clone())
+                    .unwrap_or_default(),
             )
             .map_err(|error| {
                 warn!(%error, "failed to mint launch-scoped sandbox credentials");
@@ -257,7 +279,13 @@ impl SandboxSessionJwtAuthority {
                 sandbox_token: pair.sandbox.token,
                 sandbox_expires_at: pair.sandbox.expires_at,
                 ssh_host_private_key: None,
+                traces_otlp_headers: None,
                 ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
             },
             gateway_id: self.gateway_id.clone(),
             verification_keys: self.verification_keys.clone(),
@@ -273,6 +301,76 @@ impl SandboxSessionJwtAuthority {
                 AuthMechanism::SandboxJwt,
                 session_failure_reason(&error),
                 Status::unauthenticated(format!("invalid gateway session: {error}")),
+            )
+        })
+    }
+
+    /// Inspect gateway-owned launch material after the physical supervisor has
+    /// authenticated. Preserve signature, profile and lineage checks even when
+    /// the originally issued pair needs replacing before its first delivery.
+    pub(crate) fn stored_launch_principal(
+        &self,
+        auth: &SupervisorAuthBundle,
+    ) -> Result<(AuthenticatedSandboxSession, bool), SessionJwtError> {
+        struct AtExpiry(i64);
+        impl openshell_core::jwt::JwtClock for AtExpiry {
+            fn now_unix_seconds(&self) -> i64 {
+                self.0
+            }
+        }
+        let token = auth.gateway_token.expose_secret();
+        let expires = auth.gateway_expires_at;
+        if expires == 0 || expires > now_secs() {
+            return self.gateway_verifier.verify(token).map(|p| (p, false));
+        }
+        let verifier = SessionJwtVerifier::new(
+            &self.gateway_id,
+            SessionTokenProfile::Gateway,
+            self.verification_keys.clone(),
+            Arc::new(AtExpiry(expires)),
+        )?;
+        let principal = verifier.verify(token)?;
+        if principal.expires_at != expires {
+            return Err(SessionJwtError::InvalidLifetime);
+        }
+        Ok((principal, true))
+    }
+
+    /// Mint the shared supervisor's token for the assignment stream. Its
+    /// lifetime is bounded on its own; the session lifetime may be
+    /// non-expiring.
+    pub fn mint_supervisor_token(
+        &self,
+        ttl: Duration,
+    ) -> Result<MintedSessionToken, SessionJwtError> {
+        self.issuer.mint_supervisor_token(ttl)
+    }
+
+    /// Mint the takeover grant of one supervisor term of a shared pool
+    /// instance. The caller has already advanced the sandbox's persisted
+    /// credential epoch to the grant's.
+    pub fn mint_supervisor_takeover(
+        &self,
+        takeover: &openshell_core::jwt::SupervisorTakeover,
+        ttl: Duration,
+    ) -> Result<MintedSessionToken, SessionJwtError> {
+        self.issuer.mint_supervisor_takeover(takeover, ttl)
+    }
+
+    /// Verify a presented supervisor token.
+    pub fn verify_supervisor_token(
+        &self,
+        token: &str,
+    ) -> Result<AuthenticatedSupervisor, AuthRejection> {
+        self.supervisor_verifier.verify(token).map_err(|error| {
+            let reason = match error {
+                SessionJwtError::SubjectMismatch => AuthFailureReason::AudienceOrIssuerMismatch,
+                ref other => session_failure_reason(other),
+            };
+            AuthRejection::new(
+                AuthMechanism::SupervisorToken,
+                reason,
+                Status::unauthenticated(format!("invalid supervisor token: {error}")),
             )
         })
     }
@@ -330,6 +428,7 @@ impl Authenticator for SandboxSessionJwtAuthenticator {
                 sandbox_id: authenticated.sandbox_id.to_string(),
                 source: SandboxIdentitySource::BootstrapJwt {
                     issuer: "launch-session".to_string(),
+                    auth_epoch: Some(authenticated.auth_epoch),
                 },
                 trust_domain: Some("openshell".to_string()),
             },
@@ -486,9 +585,11 @@ impl ExtensionJwtIssuer {
 
 impl GatewayJwks {
     fn from_public_key_pem(public_key_pem: &[u8], kid: String) -> Result<Self, String> {
-        let item = rustls_pemfile::read_one(&mut Cursor::new(public_key_pem))
+        let item = <(SectionKind, Vec<u8>)>::pem_slice_iter(public_key_pem)
+            .next()
+            .transpose()
             .map_err(|e| format!("failed to parse Ed25519 public key PEM for JWKS: {e}"))?;
-        let Some(rustls_pemfile::Item::SubjectPublicKeyInfo(der)) = item else {
+        let Some((SectionKind::PublicKey, der)) = item else {
             return Err("Ed25519 public key PEM does not contain a PUBLIC KEY block".into());
         };
         let (remainder, spki) = SubjectPublicKeyInfo::from_der(der.as_ref())
@@ -590,6 +691,105 @@ mod tests {
         assert_ne!(
             first.supervisor.session_id,
             next_launch.supervisor.session_id
+        );
+    }
+
+    #[test]
+    fn prepared_launch_binding_survives_refresh_replay_and_new_generation_clears_it() {
+        use crate::auth::sandbox_session::{
+            PersistedSandboxIdentity, PreparedRuntimeIdentity, RefreshRequestHash,
+        };
+        let key = generate_jwt_key().unwrap();
+        let authority = SandboxSessionJwtAuthority::from_pem(
+            key.signing_key_pem.as_bytes(),
+            key.public_key_pem.as_bytes(),
+            key.kid,
+            "test-gateway",
+            Some(Duration::from_mins(15)),
+        )
+        .unwrap();
+        let verifier = SessionJwtVerifier::new(
+            "test-gateway",
+            SessionTokenProfile::Sandbox,
+            authority.verification_keys.clone(),
+            Arc::new(SystemJwtClock),
+        )
+        .unwrap();
+        let mut identity = PersistedSandboxIdentity::new().unwrap();
+        let session = SandboxSessionId::new();
+        let claims = std::collections::BTreeMap::from([(
+            "kubernetes.workload_pod_uid".into(),
+            "pod-uid".into(),
+        )]);
+        identity.prepared_runtime =
+            Some(PreparedRuntimeIdentity::new(session, claims.clone()).unwrap());
+        let launch = authority
+            .mint_persisted_launch("sandbox-a", &identity)
+            .unwrap();
+        assert_eq!(launch.supervisor.session_id, session);
+        assert_eq!(
+            verifier
+                .verify(launch.supervisor.sandbox_token.expose_secret())
+                .unwrap()
+                .resource_binding,
+            claims
+        );
+        assert!(
+            authority
+                .verify_gateway_token(launch.supervisor.gateway_token.expose_secret())
+                .unwrap()
+                .resource_binding
+                .is_empty()
+        );
+
+        let successor = identity
+            .next_gateway_token(
+                RefreshRequestHash::from_extension_services(&[]).unwrap(),
+                now_secs(),
+                60,
+            )
+            .unwrap();
+        let mut annotations = std::collections::HashMap::new();
+        successor.write(&mut annotations);
+        let reloaded = PersistedSandboxIdentity::read(&annotations).unwrap();
+        let refreshed = authority
+            .mint_persisted_launch("sandbox-a", &reloaded)
+            .unwrap();
+        let replay = authority
+            .mint_persisted_launch("sandbox-a", &reloaded)
+            .unwrap();
+        assert_eq!(refreshed.supervisor.session_id, session);
+        assert_eq!(
+            refreshed.supervisor.sandbox_token.expose_secret(),
+            replay.supervisor.sandbox_token.expose_secret()
+        );
+        assert_eq!(
+            refreshed.supervisor.gateway_token.expose_secret(),
+            replay.supervisor.gateway_token.expose_secret()
+        );
+        assert_eq!(
+            verifier
+                .verify(refreshed.supervisor.sandbox_token.expose_secret())
+                .unwrap()
+                .resource_binding,
+            claims
+        );
+
+        PersistedSandboxIdentity::new()
+            .unwrap()
+            .write(&mut annotations);
+        let restarted = PersistedSandboxIdentity::read(&annotations).unwrap();
+        assert!(restarted.prepared_runtime.is_none());
+        let cold = authority
+            .mint_persisted_launch("sandbox-a", &restarted)
+            .unwrap();
+        assert_ne!(cold.supervisor.session_id, session);
+        assert!(
+            verifier
+                .verify(cold.supervisor.sandbox_token.expose_secret())
+                .unwrap()
+                .resource_binding
+                .is_empty()
         );
     }
 

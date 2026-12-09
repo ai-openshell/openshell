@@ -9,7 +9,7 @@
 
 use crate::config_file;
 use crate::defaults::LocalTlsPaths;
-use openshell_core::{Error, Result};
+use openshell_core::{Error, NetworkSupervisorTrustBundle, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -67,6 +67,14 @@ impl GuestTlsPaths {
 pub struct DriverStartupContext<'a> {
     pub file: Option<&'a config_file::ConfigFile>,
     pub guest_tls: Option<&'a GuestTlsPaths>,
+    /// A staged artifact for runtime driver construction. This is deliberately
+    /// absent during effective-config preflight.
+    pub network_trust: Option<&'a NetworkSupervisorTrustBundle>,
+    /// Whether destination trust sources were configured and normalized.
+    ///
+    /// This remains available during preflight so selection can reject a
+    /// driver that cannot propagate trust, without fabricating an artifact.
+    pub network_trust_configured: bool,
     pub gateway_port: u16,
     pub gateway_tls_enabled: bool,
     pub endpoint_overrides: &'a BTreeMap<String, PathBuf>,
@@ -131,6 +139,30 @@ where
     T: Default + serde::de::DeserializeOwned,
 {
     driver_config_from_file(context.file, driver_name)
+}
+
+/// The selected driver's merged table as TOML text, for a driver that parses
+/// its own configuration. The gateway checks no field of it beyond the
+/// gateway-owned guest TLS paths.
+pub fn driver_table_from_context(
+    context: DriverStartupContext<'_>,
+    driver_name: &str,
+) -> Result<toml::map::Map<String, toml::Value>> {
+    let Some(file) = context.file else {
+        return Ok(toml::map::Map::new());
+    };
+    let merged = config_file::driver_table(
+        driver_name,
+        &file.openshell.gateway,
+        file.openshell.drivers.get(driver_name),
+    );
+    reject_driver_owned_guest_tls_fields(&merged)?;
+    match merged {
+        toml::Value::Table(table) => Ok(table),
+        _ => Err(Error::config(format!(
+            "invalid [openshell.drivers.{driver_name}] table"
+        ))),
+    }
 }
 
 fn driver_config_from_file<T>(
@@ -216,6 +248,8 @@ mod tests {
         DriverStartupContext {
             file,
             guest_tls: None,
+            network_trust: None,
+            network_trust_configured: false,
             gateway_port: openshell_core::config::DEFAULT_SERVER_PORT,
             gateway_tls_enabled: false,
             endpoint_overrides,
