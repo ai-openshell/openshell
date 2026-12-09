@@ -82,7 +82,7 @@ pub struct Killed {
     pub pod: String,
     pub container: String,
     pub hook: String,
-    /// When the kill started.
+    /// When the kill command finished.
     pub at: Instant,
 }
 
@@ -206,7 +206,6 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
             ))
         })?;
     let what = format!("{hook} {container} for supervisor {pod}");
-    let at = Instant::now();
     let output = with_deadline(&what, KILL_TIMEOUT, async {
         tokio::process::Command::new(&hook)
             .arg(&container)
@@ -223,6 +222,7 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    let at = Instant::now();
     cluster
         .api::<Pod>()
         .delete(pod, &DeleteParams::default().grace_period(0))
