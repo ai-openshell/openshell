@@ -14,7 +14,7 @@ prepare_agent_image_transport() {
       puts drivers.first
     ')" || fail "gateway '$GATEWAY' did not report exactly one compute driver"
     case "$GATEWAY_DRIVER" in
-        docker|podman|kubernetes) ;;
+        docker|podman|kubernetes|vm) ;;
         *) fail "unsupported agent compute driver: $GATEWAY_DRIVER" ;;
     esac
 
@@ -63,6 +63,12 @@ prepare_agent_image_transport() {
 
 set_agent_build_engine() {
     local engine="$1"
+    if [[ "$engine" == vm ]]; then
+        # The VM driver resolves a local image from the Docker or Podman engine
+        # on the gateway host, so any local engine may build it.
+        source "$ROOT_DIR/tasks/scripts/container-engine.sh"
+        return
+    fi
     if [[ -n "${CONTAINER_ENGINE:-}" && "$(printf '%s' "$CONTAINER_ENGINE" | tr '[:upper:]' '[:lower:]')" != "$engine" ]]; then
         fail "CONTAINER_ENGINE=$CONTAINER_ENGINE conflicts with required image build engine '$engine'"
     fi
