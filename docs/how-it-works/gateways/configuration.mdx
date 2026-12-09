@@ -2626,6 +2626,8 @@ from successful replacements. `expires_at` is a refresh hint, not a supervisor
 serving deadline. Consumers choose cache retention during API errors; an error
 does not mean the workspace has no routes. Watches end after one minute; reconnect and
 relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
+The [Envoy proxy example](https://github.com/ai-openshell/openshell/tree/main/examples/envoy-sandbox-proxy)
+demonstrates a discovery consumer that routes application TLS to supervisors.
 
 Discovery limits apply per gateway process: 4 MiB of installation payloads per
 workspace and 4 MiB per combined snapshot, with a ten-second request deadline.

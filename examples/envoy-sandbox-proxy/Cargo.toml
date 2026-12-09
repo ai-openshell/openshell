@@ -11,6 +11,7 @@ rust-version = "1.95"
 license = "Apache-2.0"
 description = "Example Envoy dynamic module for OpenShell L4 TLS passthrough via ORIGINAL_DST"
 publish = false
+autobins = false
 
 [lib]
 name = "openshell_envoy_proxy"

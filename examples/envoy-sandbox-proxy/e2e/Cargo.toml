@@ -17,6 +17,7 @@ path = "../src/bin/e2e_harness.rs"
 openshell-core = { path = "../../../crates/openshell-core" }
 openshell-crypto = { path = "../../../crates/openshell-crypto" }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
+tempfile = "3"
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tonic = "0.14"

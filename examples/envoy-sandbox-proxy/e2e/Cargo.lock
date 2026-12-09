@@ -2081,6 +2081,7 @@ dependencies = [
  "openshell-core",
  "openshell-crypto",
  "rustls",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

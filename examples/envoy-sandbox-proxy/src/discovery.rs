@@ -146,6 +146,24 @@ async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(),
     }
 }
 
+/// Hard errors withdraw only this subscription; transient failures keep its view.
+pub(crate) fn handle_discovery_error(
+    cfg: &ProxyConfig,
+    registry: &RouteRegistry,
+    code: Code,
+) -> Option<usize> {
+    matches!(
+        code,
+        Code::NotFound
+            | Code::PermissionDenied
+            | Code::Unauthenticated
+            | Code::InvalidArgument
+            | Code::FailedPrecondition
+            | Code::DataLoss
+    )
+    .then(|| registry.clear_and_revoke(cfg))
+}
+
 async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -154,15 +172,7 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
                 backoff = Duration::from_secs(1);
             }
             Err(err) => {
-                if matches!(
-                    err.code(),
-                    Code::PermissionDenied
-                        | Code::Unauthenticated
-                        | Code::InvalidArgument
-                        | Code::FailedPrecondition
-                        | Code::DataLoss
-                ) {
-                    let revoked = registry.clear_and_revoke(&cfg);
+                if let Some(revoked) = handle_discovery_error(&cfg, &registry, err.code()) {
                     envoy_log_warn!(
                         "openshell-envoy-proxy: hard discovery error ({:?}), cleared subscription and revoked {} connection(s)",
                         err.code(),
