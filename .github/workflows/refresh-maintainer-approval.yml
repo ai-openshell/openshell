@@ -36,8 +36,8 @@ jobs:
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
-          client-id: ${{ vars.APPROVAL_REFRESH_CLIENT_ID }}
-          private-key: ${{ secrets.APPROVAL_REFRESH_PRIVATE_KEY }}
+          client-id: Iv23liXeS0Vd5XOUzVgN # gator-review-bot, as in .agents/agents/gator/agent.yaml
+          private-key: ${{ secrets.GATOR_GITHUB_APP_PRIVATE_KEY }}
           permission-pull-requests: write
 
       - if: steps.select.outputs.refresh == 'true'
