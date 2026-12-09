@@ -1,6 +1,7 @@
 ---
 authors:
   - "@FrostGod"
+  - "@pimlock"
 state: draft
 links:
   - https://github.com/ai-openshell/openshell/issues/6385
