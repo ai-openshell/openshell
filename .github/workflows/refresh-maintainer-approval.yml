@@ -32,8 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-
-      - if: steps.select.outputs.action == 'review'
+      - if: steps.select.outputs.refresh == 'true'
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
@@ -41,10 +40,9 @@ jobs:
           private-key: ${{ secrets.APPROVAL_REFRESH_PRIVATE_KEY }}
           permission-pull-requests: write
 
-      - if: steps.select.outputs.action == 'review'
+      - if: steps.select.outputs.refresh == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          APP_SLUG: ${{ steps.app.outputs.app-slug }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -52,9 +50,4 @@ jobs:
           pr="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
           [[ "$(gh api "$pr" --jq .head.sha)" == "$HEAD_SHA" ]] || exit 0
           body="Rechecking Maintainer Approval for $HEAD_SHA."
-          pages=$(gh api "$pr/reviews" --paginate --slurp)
-          if jq -e --arg bot "${APP_SLUG}[bot]" --arg body "$body" --arg head "$HEAD_SHA" \
-            'any(.[][]; .user.login == $bot and .body == $body and .commit_id == $head)' <<< "$pages" >/dev/null; then
-            exit 0
-          fi
           gh api "$pr/reviews" -f event=COMMENT -f commit_id="$HEAD_SHA" -f body="$body" --silent

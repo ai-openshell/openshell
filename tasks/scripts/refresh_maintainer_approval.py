@@ -38,60 +38,30 @@ def needs_refresh(event):
     ):
         return False
 
-    # GitHub can omit pull_requests on fork runs. For older runs without our
-    # PR-specific title, match the head repository/branch only if unambiguous.
-    root = f"repos/{repo}"
-    branch = pr["head"]["ref"]
     pages = api(
-        f"{root}/actions/workflows/maintainer-approval.yml/runs",
-        "-X",
+        f"repos/{repo}/actions/workflows/maintainer-approval.yml/runs",
+        "--method",
         "GET",
         "-f",
-        f"branch={branch}",
-        "-f",
-        f"created=>={pr['created_at']}",
-        "-F",
-        "per_page=100",
+        f"branch={pr['head']['ref']}",
         "--paginate",
         "--slurp",
     )
-    unique_branch = None
-    runs = (run for page in pages for run in page["workflow_runs"])
-    for run in sorted(runs, key=lambda run: run["run_number"], reverse=True):
-        if (run["head_repository"] or {}).get("id") != pr["head"]["repo"]["id"]:
-            continue
-        links = run["pull_requests"]
-        if links:
-            if not any(link["number"] == number for link in links):
-                continue
-        elif run["display_title"] != f"Maintainer Approval for PR #{number}":
-            if unique_branch is None:
-                siblings = api(
-                    f"{root}/pulls",
-                    "-X",
-                    "GET",
-                    "-f",
-                    "state=all",
-                    "-f",
-                    f"head={pr['head']['repo']['owner']['login']}:{branch}",
-                    "-F",
-                    "per_page=100",
-                    "--paginate",
-                    "--slurp",
-                )
-                unique_branch = all(
-                    p["number"] == number
-                    for group in siblings
-                    for p in group
-                    if not p["closed_at"] or p["closed_at"] >= pr["created_at"]
-                )
-            if not unique_branch:
-                continue
-        return run["head_sha"] != head
-    return False
+    runs = (
+        run
+        for page in pages
+        for run in page["workflow_runs"]
+        if any(link["number"] == number for link in run["pull_requests"])
+        or (
+            not run["pull_requests"]
+            and run["display_title"] == f"Maintainer Approval for PR #{number}"
+        )
+    )
+    latest = max(runs, key=lambda run: run["run_number"], default=None)
+    return latest is not None and latest["head_sha"] != head
 
 
 if __name__ == "__main__":
     if needs_refresh(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-            print("action=review", file=output)
+            print("refresh=true", file=output)
