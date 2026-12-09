@@ -25,6 +25,7 @@ fn ctx() -> EventContext {
         container_image: "nvcr.io/nvidia/base/ubuntu:24.04".to_string(),
         container_image_uid: None,
         workload_user: std::sync::Arc::default(),
+        device_uid: None,
         hostname: "openshell-sb-7f3a9c2e14b8".to_string(),
         product_version: "0.42.1".to_string(),
         proxy_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
