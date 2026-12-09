@@ -91,6 +91,9 @@ pub fn parse_policy_str(source: &str) -> Result<ContainmentPolicy, ParsePolicyEr
         network_policies,
         landlock,
         process,
+        // UI is a startup contract enforced by the compute driver. It grants no
+        // filesystem or network access, so containment analysis does not model it.
+        ui: _,
         network_middlewares,
         endpoint_settings,
     } = document;
@@ -2259,12 +2262,22 @@ mod tests {
 
     #[test]
     fn unknown_policy_controls_are_not_silently_omitted_from_containment_checks() {
-        for control in ["ui", "unsupported_control"] {
-            let source = format!("version: 1\n{control}: {{}}\n");
-            let error =
-                parse_policy_str(&source).expect_err("unknown policy authority must fail closed");
-            assert!(error.to_string().contains(control));
-        }
+        let control = "unsupported_control";
+        let source = format!("version: 1\n{control}: {{}}\n");
+        let error =
+            parse_policy_str(&source).expect_err("unknown policy authority must fail closed");
+        assert!(error.to_string().contains(control));
+    }
+
+    #[test]
+    fn ui_policy_is_accepted_and_grants_no_containment_access() {
+        let with_ui = parse("version: 1\nui:\n  allow_graphical_ui: true\n  clipboard: all\n");
+        let without_ui = parse("version: 1\n");
+        assert_eq!(
+            format!("{with_ui:?}"),
+            format!("{without_ui:?}"),
+            "the startup UI contract must not change the modeled filesystem or network access"
+        );
     }
 
     fn options() -> CheckOptions {
