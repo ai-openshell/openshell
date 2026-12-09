@@ -59,7 +59,9 @@ identifies the service being exposed.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions
-  are platform provider-profile scope and authenticated sandbox bootstrap.
+  are platform provider-profile scope, authenticated sandbox bootstrap, and
+  the experimental requests a sandbox makes for its own children through the
+  gateway's `/mcp` endpoint, which act in the sandbox's own workspace.
 
 ## Field and message design
 

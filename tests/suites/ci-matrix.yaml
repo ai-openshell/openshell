@@ -48,6 +48,7 @@ suites:
   drivers/podman:                     { family: drivers/podman }
   features/additional-ca:             { family: features, package: additional-ca }
   features/cdi:                       { family: features, package: cdi }
+  features/child-sandboxes:           { family: features, package: child-sandboxes, test_timeout: 300 }
   features/connect-ssh-supervision:   { family: features, package: connect-ssh-supervision }
   features/corporate-proxy:           { family: features, package: corporate-proxy }
   features/driver-config:             { family: features, package: driver-config }
@@ -90,6 +91,7 @@ rows:
   - { suite: features/additional-ca,             environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
   - { suite: features/provider-rotation,         environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
   - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: deb }
+  - { suite: features/child-sandboxes,           environment: ubuntu-docker-rootful-child-sandboxes,       installer: deb }
   - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: deb }
   - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: deb }
   - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: deb }

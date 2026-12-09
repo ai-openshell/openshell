@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Turn child sandboxes on, and have the gateway write its OCSF events as
+# JSONL, where the child-sandboxes suite reads the audit events of MCP tool
+# calls.
+#
+# Adds `[openshell.gateway] experimental_enable_child_sandboxes = true` to the
+# gateway overrides (the gateway_overrides role), which the `binaries`, `deb`
+# and `rpm` installers apply to the gateway's configuration (k3s installers
+# ignore it).
+#
+# The gateway writes the JSONL log only when OPENSHELL_OCSF_JSON asks for it.
+# The packaged gateway is a systemd user service whose installer rewrites
+# gateway.env, and the binaries installer runs a system service, so a drop-in
+# for each unit sets the variable, as spiffe.yaml does. The drop-in also names
+# the log's directory, the gateway's default one in its user's state
+# directory, so the variable published below can't differ from it. Only the
+# gateway's user can read the log, and the tests run as tmachine, so this
+# setup works where the gateway runs as tmachine too. The suite
+# (tests/suites/features/child-sandboxes) reads the variable published below.
+---
+- name: Child sandboxes for tests
+  hosts: all
+  gather_facts: false
+  vars:
+    child_sandboxes_ocsf_directory: /home/tmachine/.local/state/openshell/logs
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Turn child sandboxes on
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: child-sandboxes
+        gateway_overrides_content: |
+          [openshell.gateway]
+          experimental_enable_child_sandboxes = true
+
+    - name: Create the gateway unit drop-in directories
+      become: true
+      ansible.builtin.file:
+        path: "{{ item }}/openshell-gateway.service.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [/etc/systemd/user, /etc/systemd/system]
+
+    - name: Write the gateway's OCSF events as JSONL
+      become: true
+      ansible.builtin.copy:
+        dest: "{{ item }}/openshell-gateway.service.d/ocsf-jsonl.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Service]
+          Environment=OPENSHELL_OCSF_JSON=1
+          Environment=OPENSHELL_OCSF_LOG_DIR={{ child_sandboxes_ocsf_directory }}
+      loop: [/etc/systemd/user, /etc/systemd/system]
+
+    - name: Publish child sandbox test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: child-sandboxes
+        test_env_vars:
+          OPENSHELL_TEST_GATEWAY_OCSF_DIR: "{{ child_sandboxes_ocsf_directory }}"
