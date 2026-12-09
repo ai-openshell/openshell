@@ -566,26 +566,6 @@ impl SandboxGuard {
         Ok(combined)
     }
 
-    /// Spawn `openshell forward start` as a background process.
-    ///
-    /// Returns the child process handle. The caller is responsible for killing
-    /// it (or it will be killed on drop since `kill_on_drop(true)` is set).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned.
-    pub fn spawn_forward(&self, port: u16) -> Result<tokio::process::Child, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("forward")
-            .arg("start")
-            .arg(port.to_string())
-            .arg(&self.name);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn port forward: {e}"))
-    }
-
     /// Delete the sandbox explicitly.
     ///
     /// Also kills the background child process if one exists. This is called
@@ -658,9 +638,8 @@ impl Drop for SandboxGuard {
 
         // A detached thread here would get killed along with the test
         // process before the delete command finishes, leaking the sandbox.
-        // Use a blocking std::process::Command instead, matching the
-        // ManagedCleanup pattern in workspace_namespace_managed.rs, so
-        // cleanup completes before this function returns.
+        // Use a blocking std::process::Command instead, so cleanup completes
+        // before this function returns.
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }

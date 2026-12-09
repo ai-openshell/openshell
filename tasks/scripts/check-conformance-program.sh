@@ -19,8 +19,9 @@ trap 'rm -rf "${work}"' EXIT
 
 # Cargo metadata includes auto-discovered integration targets, but not their
 # harness settings. Check the manifest for the explicit opt-out.
-# The conformance binary registers tests from its library, not its own crate.
-printf '%s\n' conformance > "${work}/crates"
+# The conformance and continuity binaries register tests from their
+# libraries, not their own crates.
+printf '%s\n' conformance continuity > "${work}/crates"
 for manifest in "${manifests[@]}"; do
     # shellcheck disable=SC2016 # $manifest inside the yq expression is a yq variable.
     cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest}" \
@@ -55,9 +56,8 @@ while IFS= read -r test_name; do
 done < "${work}/entries"
 
 # Accept tmachine rows of every family and the host lanes.
-known="$(yq '.jobs.select.steps[] | select(.id == "rows") | .run' "${root}/.github/workflows/e2e-suites.yml" \
-    | sed -n "/rows='\[/,/^ *\]'/p" | sed "1s/.*rows='//; \$s/'.*//" \
-    | yq -o=json -I=0 'map(.environment + "/" + .installer) + ["docker", "podman", "kubernetes", "vm"]')"
+known="$(yq -o=json -I=0 '[.rows[] | .environment + "/" + .installer]
+    + ["docker", "podman", "kubernetes", "vm"]' "${suites}/ci-matrix.yaml")"
 # shellcheck disable=SC2016 # $name is a yq variable.
 unknown="$(known="${known}" yq -r '[.[].environments[]] | unique | .[]
     | select(. as $name | env(known) | any_c(. == $name) | not)' "${unsupported_file}")"
@@ -95,6 +95,22 @@ if [[ ! -s "${work}/nextest" ]] || ! diff -u "${work}/nextest" "${work}/program"
     exit 1
 fi
 echo "openshell-conformance lists the same $(wc -l < "${work}/program" | tr -d ' ') tests as nextest"
+
+# Check the same inventory from a renamed prebuilt binary without Cargo on PATH.
+messages="$(cargo build --locked --manifest-path "${conformance}" --bin openshell-conformance --message-format json)"
+program="$(jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable' <<< "${messages}")"
+cp "${program}" "${work}/test-program"
+"${work}/test-program" nextest-metadata "${work}/metadata"
+nextest="$(command -v cargo-nextest)"
+(
+    cd "${work}/metadata"
+    PATH=/usr/bin:/bin OPENSHELL_TEST_UNSUPPORTED="${unsupported}" \
+        "${nextest}" nextest list --color never --run-ignored all \
+        --cargo-metadata cargo-metadata.json --binaries-metadata binaries-metadata.json \
+        --message-format oneline
+) > "${work}/prebuilt"
+grep -q '^conformance::bin/openshell-conformance ' "${work}/prebuilt"
+awk '{print $2}' "${work}/prebuilt" | sort | diff -u "${work}/program" -
 
 if [[ -n "${unsupported}" ]]; then
     for manifest in "${manifests[@]}"; do

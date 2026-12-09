@@ -7,13 +7,24 @@ name = "continuity"
 description = "Continuity suite: state survives a disruption of the gateway or its environment"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
+# `openshell-continuity` is the test target, with testkit's libtest interface
+# as its harness, so it applies OPENSHELL_TEST_UNSUPPORTED like conformance.
+[lib]
+test = false
+
+[[bin]]
+name = "openshell-continuity"
+path = "src/main.rs"
+harness = false
+
 [dependencies]
 openshell-testkit = { path = "../../testkit/testkit" }
 tokio = { version = "1", features = ["time"] }
+vm-support = { path = "../../support/vm" }
 
 [workspace]

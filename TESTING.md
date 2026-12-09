@@ -3,7 +3,7 @@
 ## Running Tests
 
 ```bash
-mise run test          # Rust + Python unit tests
+mise run test          # Rust unit tests and Python script tests
 mise run e2e           # End-to-end tests (starts a Docker-backed gateway)
 mise run ci            # Everything: lint, compile checks, and tests
 ```
@@ -13,14 +13,74 @@ mise run ci            # Everything: lint, compile checks, and tests
 ```text
 crates/*/src/          # Inline #[cfg(test)] modules
 crates/*/tests/        # Rust integration tests
-python/openshell/      # Python unit tests (*_test.py suffix)
-e2e/python/            # Python E2E tests (test_*.py prefix)
+e2e/workload/          # E2E Python image the sandboxes run python3, curl, and git from
 e2e/rust/              # Rust CLI E2E tests
 tests/testkit/         # Support library for SDK-driven E2E suites
 tests/suites/          # E2E suites, grouped by test family
 tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
 tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
 ```
+
+## E2E suite quickstart
+
+The suites in `tests/suites/` run against a real OpenShell gateway. Tests use
+`#[testkit::test]` to get a gateway client, run CLI commands, and clean up
+sandboxes. Testkit doesn't install the gateway or its dependencies.
+
+- **Conformance** checks public behavior that must work on every driver.
+  Tests [share a gateway](#what-a-conformance-test-may-assert) and run with
+  four nextest workers in CI, except on the VM host lane.
+- **Feature suites** check behavior that needs a service or gateway setting,
+  such as Keycloak. Each feature is a package in the `features` workspace.
+- **Driver suites** check behavior specific to one compute driver. Each driver
+  suite is its own workspace, such as `drivers/podman`.
+
+See [Where a new test goes](#where-a-new-test-goes) before adding coverage.
+
+### Run against a local gateway
+
+With Docker available, `mise run e2e:testkit` starts a gateway and runs
+conformance. To use a gateway you've already set up, select it with
+`OPENSHELL_GATEWAY` (or use the active gateway) and run conformance with nextest:
+
+```shell
+cargo nextest run --locked --manifest-path tests/suites/conformance/Cargo.toml --test-threads 1
+```
+
+For a feature with extra dependencies, you must also provide its settings and
+fixtures. The [testkit README](tests/testkit/README.md) explains how tests
+find the gateway and CLI.
+
+### Run in the same environment as CI
+
+**tmachine** boots a VM, sets up the engine and any add-ons, and installs
+OpenShell. **`openshell-test-runner`** runs your selected suite in that VM
+using nextest. The [CI matrix](tests/suites/ci-matrix.yaml) lists the suites
+CI runs and the environment and installer of each run (a row).
+
+On a host with virtualization support, build the installer inputs once with
+`nix run .#build-artifacts`. Then run a feature or driver suite:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful-keycloak --installer deb \
+  --family features --package keycloak-provider-refresh
+
+nix run .#openshell-test-runner -- run \
+  --environment fedora-podman-rootful-userns-default --installer rpm \
+  --family drivers/podman
+```
+
+To run a suite with the settings CI uses, name it in the CI matrix instead:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
+```
+
+Results and logs go to `artifacts/test-results/` by default. See
+[Running suites in a tmachine environment](#running-suites-in-a-tmachine-environment-testsrunner)
+for prerequisites and options.
 
 ## Rust Tests
 
@@ -51,6 +111,18 @@ mise run test:rust     # cargo test --workspace
 ```
 
 Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
+
+### TCP ports in tests
+
+Let test servers bind port `0` and keep the resulting listener alive. Binding a
+temporary listener, reading its port, and dropping it lets a parallel test claim
+the port before the test uses it.
+
+For a generic connection failure, use destination `127.0.0.1:0`: port zero cannot
+host a TCP listener. The error kind differs by OS, so do not assert a specific
+refusal error. For handshake or acquisition timeouts, keep a listener bound and
+never serve its connections. When a separate process must bind a selected port,
+retry only bind collisions with a fresh port and a bounded attempt count.
 
 ### PostgreSQL-backed tests
 
@@ -122,29 +194,12 @@ Windows token-file tests explicitly skip POSIX
 mode-bit assertions; those skips do not establish Windows ACL protection.
 Use a checkout with LF text files when running Unix-shell fixture checks.
 
-## Python Unit Tests
+## Python Script Tests
 
-Python unit tests use the `*_test.py` suffix convention (not `test_*` prefix)
-and live alongside the source in `python/openshell/`. They use mock-based
-patterns with fake gRPC stubs:
-
-```python
-def test_exec_python_serializes_callable_payload() -> None:
-    stub = _FakeStub()
-    client = _client_with_fake_stub(stub)
-
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    result = client.exec_python("sandbox-1", add, args=(2, 3))
-    assert result.exit_code == 0
-```
-
-Run Python unit tests only:
-
-```bash
-mise run test:python   # uv run pytest python/
-```
+Tests for the repository's Python scripts use the `*_test.py` suffix and live
+next to the script they test. `mise run test:python-scripts` runs the release,
+RPM, E2E gateway config, and license header script tests; other script tests
+have their own `test:*` tasks in `tasks/test.toml`.
 
 ## E2E Tests
 
@@ -175,8 +230,7 @@ by `OPENSHELL_BIN`. See
 tests.
 
 To run Python in a testkit sandbox, use `Sandbox::run_python` with a sandbox
-from `testkit::python_image()`, not the Python SDK's `exec_python` described
-under Python E2E. [Writing a sandbox client](tests/testkit/README.md#writing-a-sandbox-client)
+from `testkit::python_image()`. [Writing a sandbox client](tests/testkit/README.md#writing-a-sandbox-client)
 covers scripts that probe the network from inside a sandbox.
 
 The conformance crate also builds `openshell-conformance`, a program that
@@ -202,6 +256,12 @@ re-locks a workspace from the root lockfile. Add new testkit workspaces to
 `ALIGNED_WORKSPACES` in that script.
 
 #### What a conformance test may assert
+
+Conformance tests must work concurrently on a shared gateway. Use
+`Context::name` (or testkit's sandbox builder) for gateway resource names,
+use test-unique selector values and host fixtures, and scope assertions and
+cleanup to resources the test owns. Do not change gateway-wide settings or
+routes.
 
 Conformance tests run on every compute driver, so they check the public
 contract and nothing a driver is free to change.
@@ -251,10 +311,20 @@ prebuilt testkit program, such as a static `openshell-conformance` for the
 guest's architecture, instead of building the family's tests; it can't be
 combined with `--package`. With it, `--filter` (repeatable) takes parts of test
 names, as the program does, such as `--filter policy_advisor::`, rather than a
-nextest filterset. The runner runs the program's `ready`
-and `run` commands in the guest and still writes `junit.xml` and `nextest.log`
-(the program's output) to the results directory. Branch E2E builds
+nextest filterset. The runner runs the program's `ready` command in the
+guest, then uses nextest to run the prebuilt binary. It writes `junit.xml`
+and `nextest.log` to the results directory. Branch E2E builds
 `openshell-conformance` once and passes it to every conformance row this way.
+`--test-threads N` runs up to N tests concurrently in the guest, whether
+the runner builds the suite or uses `--bundle` or `--program`. The default
+is one. CI rows can opt in with `test_threads`.
+
+The runner terminates a test after two minutes, or after 15 minutes for
+`--program`. `--test-timeout <secs>` sets the limit (below the run's 45-minute
+limit) for a built or `--bundle` run, and CI suites set it with
+`test_timeout`. The limit applies to every test in the row, so a
+row runs at its slowest test's limit: put slow tests in rows of their own.
+Keep it above the test's own step timeouts, so those report first.
 
 `openshell-test-runner build --family <family> --out <dir>` builds a family's
 test bundle for the guest without booting a VM, and `run --bundle <dir>` runs
@@ -268,11 +338,16 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
 
-**CI.** `.github/workflows/e2e-suites.yml` lists the environments and suites as
-an explicit matrix and runs the runner once per row. Branch E2E calls it once
-per family when the `test:e2e` label is set, and a failure fails the Core E2E
-result. Release Dev and Release Qualification run the conformance and feature
-families. To run a suite in another environment on CI, add a row.
+**CI.** `tests/suites/ci-matrix.yaml` names each suite by the `run` flags it
+takes (`family`, `package`, `test_threads` and so on) and lists the rows: a
+suite, an environment and an installer. `.github/workflows/e2e-suites.yml`
+runs one job per row: `openshell-test-runner matrix` lists them, rejecting
+undefined names and flags `run` would refuse, and each job runs
+`run --matrix`. The workflow, not the file, picks the
+machine. Branch E2E calls it once per family when the `test:e2e` label is set,
+and a failure fails the Core E2E result. Release Dev and Release Qualification
+run the conformance and feature families. To run a suite in another
+environment on CI, add a row.
 
 ### Adding a feature suite
 
@@ -281,8 +356,8 @@ suite, with a name that says what the suite tests.
 `tests/suites/features/keycloak-provider-refresh` is the example to copy.
 
 1. Add a crate under `tests/suites/features/<name>` that depends on
-   `openshell-testkit`, and add it to `members` in
-   `tests/suites/features/Cargo.toml`.
+   `openshell-testkit`. The workspace picks up every directory under
+   `tests/suites/features`, so the crate needs no `members` entry.
 2. Write the tests in `tests/*.rs` as `#[testkit::test]` functions and use
    [testkit's harness](tests/testkit/README.md#unsupported-tests) so the suite
    can skip unsupported tests per environment.
@@ -290,7 +365,9 @@ suite, with a name that says what the suite tests.
    tests/suites/features/Cargo.toml`, then
    `uv run tasks/scripts/check_cargo_lockfile_alignment.py --fix`. `cargo fmt`
    and `cargo clippy` already cover every package in the workspace.
-4. Add a row for the suite to the matrix in `.github/workflows/e2e-suites.yml`.
+4. In `tests/suites/ci-matrix.yaml`, add
+   `features/<name>: { family: features, package: <name> }` under `suites` and
+   a row for each environment it runs in.
 
 If the feature only needs the gateway, run the suite in an existing
 environment such as `ubuntu-docker-rootful`, and skip the rest of this
@@ -302,7 +379,7 @@ it. The environment and the suite share a contract: a set of
 `OPENSHELL_TEST_<SERVICE>_*` environment variables that say how to reach the
 service.
 
-- **Environment.** Add an environment to `tests/tmachine/config.nix` whose
+- **Environment.** Add a feature environment, described below, whose
   setup playbook starts the service (with a restart policy, since setup is
   cached as a disk) and writes the variables as `KEY=VALUE` lines to
   `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
@@ -313,14 +390,17 @@ service.
   without quoting.
 - **Fixture.** Put the service's fixture in a support crate under
   `tests/support/<service>`, named `<service>-support`, so any suite can
-  depend on it, or reuse the existing one. It defines the variable names as constants and a
+  depend on it, or reuse the existing one. The `tests/support` workspace picks
+  up every directory, so the crate needs no `members` entry. It defines the variable names as constants and a
   `<Service>Context::new(cx)` that reads them, waits for the service, and
   wraps the testkit `Context`. Each test calls it on its first line.
   Nextest runs each test in its own process, so the fixture builds its
   clients there from the variables. A missing variable fails the test; it
   never skips it.
-- **Documentation.** Document the variables in the fixture's module docs, so
-  anyone can run the suite against their own deployment by setting them.
+- **Documentation.** Document the variables, and the environment that sets
+  them, in the fixture's module docs, so anyone can run the suite against
+  their own deployment by setting them. Don't add them to a shared list; see
+  the [environment contract](tests/support/README.md#environment-contract).
 
 The Keycloak fixture is `tests/support/keycloak`. Run the suite that uses it
 with:
@@ -331,12 +411,23 @@ nix run .#openshell-test-runner -- run \
   --family features --package keycloak-provider-refresh
 ```
 
+The `oidc-auth` suite runs in `ubuntu-docker-rootful-oidc`, which adds a gateway
+that trusts the Keycloak realm and gives testkit an operator client certificate:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful-oidc --installer deb \
+  --family features --package oidc-auth
+```
+
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
-or `ubuntu-docker-rootful-cdi`. `features` in `tests/tmachine/config.nix` lists
-each feature's setup playbooks, the inputs they read, and the bases it supports.
-To add one, add an entry there and use the generated environment name in the
-suite's row in `.github/workflows/e2e-suites.yml`. The CDI suite
+or `ubuntu-docker-rootful-cdi`. Each feature is a file,
+`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
+playbooks, the inputs they read, and the bases it supports. To add one, add a
+file there (`git add` it, since the flake only sees tracked files) and use the
+generated environment name in the suite's rows in
+`tests/suites/ci-matrix.yaml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
 tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
@@ -345,6 +436,11 @@ expects. Any environment that creates matching devices and sets the variable
 can run the suite. The expectations characterize the sandbox's behavior today,
 not a specification, and the `echo-socket` check needs `perl` in the workload
 image, which the default image has.
+
+The `<base>-driver-config` environments let callers pass driver config with
+volume and bind mounts, and turn off resource admission, which blocks bind
+mounts. The driver-config suite (`tests/suites/features/driver-config`) runs
+there on Docker and Podman.
 
 ### Continuity suites (`tests/suites/continuity/`)
 
@@ -367,13 +463,20 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption gateway-restart
 ```
 
+tmachine doesn't run the VM driver yet (#5918), so `mise run e2e:vm` runs the
+`seed` tests, restarts its gateway, and runs the `verify` tests itself. It sets
+`OPENSHELL_TEST_VM_STATE_DIR` for checks on the VM driver's state.
+
 The `upgrade` disruption installs the candidate over a released package. Use the
-`deb-upgrade-source` installer, which installs the latest release as the baseline.
+`deb-upgrade-source` installer, or `rpm-upgrade-source` on `fedora-podman-rootless` or
+`fedora-podman-rootful`, which installs the latest release as the baseline.
 The candidate is this checkout's `nix run .#build-artifacts` output, which CI also
 builds. CI downloads the baseline; locally, put the release's Debian package at
 `artifacts/upgrade/deb/source/openshell.deb` and its sandbox and supervisor images,
 saved with `docker save`, at
-`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`.
+`artifacts/upgrade/source-images/openshell-{sandbox,supervisor}-tmachine.tar`. For
+`rpm-upgrade-source`, the packages go at `artifacts/upgrade/rpm/source/openshell.rpm`
+and `artifacts/upgrade/rpm/source/openshell-gateway.rpm`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -381,75 +484,41 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption upgrade
 ```
 
-### Python E2E (`e2e/python/`)
+### E2E Python image (`e2e/workload/`)
 
-`mise run e2e:python` builds `openshell/e2e-python:dev` from
-`e2e/python/Dockerfile.workload` and selects it only for the test gateway.
-This Noble-based fixture supplies the `sandbox` user, Python tooling, Git,
-and a writable `/sandbox/.venv`. Its Python version comes from `.python-version`
-so cloudpickle code objects match the test runner. The production workload
-default remains the unmodified NVIDIA Ubuntu image.
+`mise run e2e:python-image:build` builds `openshell/e2e-python:dev` from
+`e2e/workload/Dockerfile`; `testkit::python_image()` and the Rust Docker
+harness select it for tests that need Python, Git, curl, openssl, or the
+`sandbox` user. This Noble-based fixture also has a writable `/sandbox/.venv`.
+Its Python version comes from `.python-version`. The production workload
+default remains the unmodified NVIDIA Ubuntu image. The GPU workload images
+in `e2e/gpu/` are separate; `mise run e2e:workloads:build` builds them.
 
-The Rust Docker harness also selects this fixture for tests that need tools
-or the named user. Explicit `--from` or `--template` arguments and the default-image
-tests retain their own image selection. Docker sandbox and support-container
-fixtures use the fixed image name; no workload-image override is needed.
-Podman, VM, and Kubernetes retain their existing pinned, pullable fixture and
-image setup. Conformance-only runs do not need the Docker fixture.
-Build the Docker fixture separately with `mise run e2e:workload:build`.
+Explicit `--from` or `--template` arguments and the default-image tests retain
+their own image selection. Docker sandbox and support-container fixtures use
+the fixed image name; no workload-image override is needed. Podman, VM, and
+Kubernetes retain their existing pinned, pullable fixture and image setup.
 
-Tests use the `sandbox` fixture from `conftest.py` to create real sandboxes:
+Core has no Python E2E suite. The Python SDK's own E2E suite lives in
+[ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) and runs
+against published core gateways.
 
-```python
-def test_exec_returns_stdout(sandbox):
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec(["echo", "hello"])
-        assert result.exit_code == 0
-        assert "hello" in result.stdout
-```
+### Where a new test goes
 
-#### `Sandbox.exec_python`
+| If the test needs… | Put it here |
+|---|---|
+| A public contract that applies to every driver | `tests/suites/conformance` |
+| A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
+| Driver-specific behavior | `tests/suites/drivers/<driver>`; use the Podman suite as a model. |
+| State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
 
-`exec_python` serializes a Python callable with `cloudpickle`, sends it to the
-sandbox, and returns the result. Because cloudpickle serializes module-level
-functions by reference (which fails inside the sandbox), use one of these
-patterns:
-
-**Closures from factory functions:**
-
-```python
-def _make_adder():
-    def add(a, b):
-        return a + b
-    return add
-
-def test_addition(sandbox):
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec_python(_make_adder(), args=(2, 3))
-        assert result.stdout.strip() == "5"
-```
-
-**Bound methods on local classes:**
-
-```python
-def test_multiply(sandbox):
-    class Calculator:
-        def multiply(self, a, b):
-            return a * b
-
-    with sandbox(delete_on_exit=True) as sb:
-        result = sb.exec_python(Calculator().multiply, args=(6, 7))
-        assert result.stdout.strip() == "42"
-```
-
-#### Shared Fixtures (`e2e/python/conftest.py`)
-
-| Fixture | Scope | Purpose |
-|---|---|---|
-| `sandbox_client` | session | gRPC client connected to the active gateway |
-| `sandbox` | function | Factory returning a `Sandbox` context manager |
+If your test needs an environment or suite that doesn't exist yet, ask a
+maintainer where to add it.
 
 ### Rust CLI E2E (`e2e/rust/`)
+
+Do not add new tests to `e2e/rust/`. You can edit or remove existing tests.
+See [Where a new test goes](#where-a-new-test-goes) for alternatives.
 
 Rust-based e2e tests that exercise the `openshell` CLI binary as a subprocess.
 They live in the `openshell-e2e` crate and use a shared harness for sandbox
@@ -489,7 +558,8 @@ Suites:
 - Common suite (`--features e2e`) - driver-neutral CLI behavior, sandbox lifecycle, sync, port forwarding, policy, and provider tests.
 - Conformance (`tests/suites/conformance`) - the testkit `conformance` crate:
   lifecycle, the CLI, persistent workspaces, file transfer, the policy
-  advisor, and credential gating. Driver E2E runs it with
+  advisor, credential gating, policy validation and enforcement (Landlock and
+  denied connections), and provider credential placement. Driver E2E runs it with
   `openshell-conformance` against the lane's gateway and writes a JUnit report
   under `results/`; set `OPENSHELL_CONFORMANCE_BIN` to use a prebuilt program,
   as Branch E2E does with the static build it makes once per architecture.
@@ -501,9 +571,8 @@ Suites:
 - Driver suites (`--features e2e-docker`, `e2e-podman`, `e2e-kubernetes`, or
   `e2e-vm`) - conformance plus the common and driver-specific coverage for
   the selected deployment.
-- Docker suite (`--features e2e-docker`) - includes Docker-only coverage such as Dockerfile image builds, Docker preflight checks, and managed Docker gateway start.
+- Docker suite (`--features e2e-docker`) - includes Docker-only coverage such as Dockerfile image builds and Docker preflight checks.
 - Docker GPU suite (`--features e2e-docker-gpu`) - Docker suite plus GPU sandbox smoke coverage.
-- Configuration push suite (`--features e2e-config-push`) - conformance and the policy tests against a Docker gateway with `config_delivery_mode = "push"`. Run it with `mise run e2e:rust:push`.
 - VM suite (`--features e2e-vm`) - runs e2e tests on a VM.
 - Kubernetes credential-driver suite (`--features e2e-kubernetes-credential-drivers`) - targeted Kubernetes Secrets and Vault provider credential storage coverage.
 
@@ -514,6 +583,9 @@ feature variable (`OPENSHELL_E2E_DOCKER_FEATURES`, `OPENSHELL_E2E_PODMAN_FEATURE
 `e2e-conformance-only` to skip the Rust tests; the runner logs a notice when
 it skips them. Unset or empty values select the driver's default Rust
 features. The selector is handled by the runner; it is not a Cargo feature.
+The wrappers use nextest, which runs one test per CPU by default. Set
+`NEXTEST_TEST_THREADS` to change the worker count. For a standalone run without nextest,
+invoke `openshell-conformance run` directly.
 
 ```shell
 OPENSHELL_E2E_KUBERNETES_FEATURES=e2e-conformance-only mise run e2e:kubernetes
@@ -603,8 +675,7 @@ nix run .#generate-podman-e2e-ci-tests
 The `e2e-podman` testsuite runs a nextest archive built with the corresponding
 Rust feature and preloads its Python workload image into the rootless Podman
 store. The E2E archive excludes binaries that still depend on wrapper-owned
-gateway controls, SPIFFE fixtures, the caller driver-config setting, or other
-guest setup. `tests/tmachine/artifacts.nix` keeps the follow-up exclusions explicit and uses
+gateway controls, SPIFFE fixtures, or other guest setup. `tests/tmachine/artifacts.nix` keeps the follow-up exclusions explicit and uses
 the same filter for the generated inventory, so excluded binaries cannot appear
 as false passes or silently re-enter the archive.
 
@@ -612,9 +683,37 @@ Driver suites live in `tests/suites/drivers/<driver>`, with the package named
 after the driver. Each driver suite is its own workspace with its own lockfile,
 so a change to one driver's tests or dependencies doesn't touch another's. Add
 a new one to the `rust:format`, `rust:format:check` and `rust:lint` tasks, the
-matching lines in `branch-checks.yml`, and `ALIGNED_WORKSPACES`. The Podman
-driver suite (`tests/suites/drivers/podman`) compares OpenShell and direct
-Podman user-namespace mappings.
+matching lines in `branch-checks.yml`, `ALIGNED_WORKSPACES`, and the bundle
+builds in `branch-e2e.yml` and `rust-cache.yml`. The Docker and Podman driver
+suites (`tests/suites/drivers/{docker,podman}`) check what the driver does with
+a sandbox's containers when its workload stops or an ephemeral sandbox
+finishes. The Podman suite also compares OpenShell and direct Podman
+user-namespace mappings. The Kubernetes driver suite
+(`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
+sandbox. Each of its packages needs one way of installing the chart: `runtime`
+runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
+`workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
+and `credential-drivers` on `k3s-credentials-secrets` and
+`k3s-credentials-vault`. Conformance doesn't run on these installers. Every k3s
+installer publishes the cluster's kubeconfig and the release namespace for
+`tests/support/kube`.
+
+A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
+playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
+depends on, such as PostgreSQL or OpenBao, then Helm values files applied in
+order, mTLS, and variables published to tests. Add a variant there rather than
+a new playbook. CI rebuilds installer layers on every run but caches the
+`ubuntu-k3s` setup layer, so `ansible/playbooks/k3s.yaml` stages the Agent
+Sandbox manifest, the fixture charts and the images they use. A fixture that
+deploys a new image adds its manifest or chart there, so installers need no
+network.
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s-workspace-managed \
+  --family drivers/kubernetes --package workspace-managed
+```
+
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
 the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
 with every installer; CI runs it with `rpm`:
@@ -627,29 +726,44 @@ nix run .#openshell-test-runner -- run \
 
 #### Gateway overrides in an environment
 
-An environment overrides gateway settings by writing the tables to change to
-`/etc/openshell-test/gateway-overrides.toml` in a playbook that runs before the
-installer. The file holds whole tables, such as `[openshell.gateway]` or
-`[openshell.drivers.podman]`, and is not a complete configuration. Each
-installer applies it to the gateway's own file:
+An environment overrides gateway settings with the `gateway_overrides` role,
+which takes a name and the tables to change, such as `[openshell.gateway]` or
+`[openshell.drivers.podman]`:
 
-- `binaries` applies it to the `/etc/openshell/gateway.toml` it generates.
-- `deb` and `rpm` apply it to the service user's
+```yaml
+- name: Push configuration to supervisors
+  ansible.builtin.include_role:
+    name: gateway_overrides
+  vars:
+    gateway_overrides_name: config-push
+    gateway_overrides_content: |
+      [openshell.gateway]
+      config_delivery_mode = "push"
+```
+
+The role writes each name as its own file in
+`/etc/openshell-test/gateway-overrides.d/<name>.toml`, so writers keep each
+other's settings, and `gateway_overrides_state: absent` removes a name's file.
+The role also writes the `[openshell] version = 2` header the gateway requires,
+so callers leave it out. Don't write files directly. Each installer installs
+them as drop-in configs `gateway.d/90-test-overrides-<name>.toml` next to the
+gateway's own `gateway.toml`, and the gateway merges them over that file in
+lexical order (including different keys within the same table). The base file
+is never edited:
+
+- `binaries` installs them beside the `/etc/openshell/gateway.toml` it generates.
+- `deb` and `rpm` install them beside the service user's
   `~/.config/openshell/gateway.toml`, the file the packaged service reads. The
-  file starts as a copy of the rpm's
-  `/usr/share/openshell-gateway/gateway.toml.default`, where the service would
-  seed it on first start, or as a minimal `version = 2` file when the package
-  has no default. No environment replaces the packaged file, and an environment
-  with no overrides leaves it untouched.
-- `k3s` installers ignore the file.
+  rpm still seeds that file from
+  `/usr/share/openshell-gateway/gateway.toml.default` on first start. A package
+  with no default runs on the drop-in configs alone. An environment with no
+  overrides leaves the packaged configuration untouched.
+- `k3s` installers ignore the directory.
 
-`tests/tmachine/ansible/roles/openshell_gateway/files/merge-gateway-toml.py`
-does the work. Each key in the overrides replaces the same key in the table, or
-is added to it, and a table the file lacks is appended. The rest of the file,
-comments included, stays. The script parses the result and fails the setup,
-leaving the file unchanged, when it isn't valid TOML. It can't remove a key.
-Settings that the packaged service reads from `gateway.env` instead of the
-TOML are not covered.
+A key in the drop-in config replaces the same key in the base file's table, or is
+added to it, and a table the base lacks is added. Arrays replace the base
+array. A drop-in config can't remove a key. Settings that the packaged service reads
+from `gateway.env` instead of the TOML are not covered.
 
 The `oci-image` feature suite (`tests/suites/features/oci-image`) checks OCI
 image identity and working-directory behavior shared by the Docker and Podman
@@ -686,24 +800,52 @@ rootful and rootless, and the `k3s` and `k3s-ha` installers. The tests run on
 the K3s node, so the K3s installers set the chart's `server.hostGatewayIP` to
 the node's address.
 
+The `routable-host-ip` feature suite (`tests/suites/features/routable-host-ip`)
+checks that a policy endpoint whose host is an IP literal reaches that address,
+with or without `allowed_ips`. The test reaches a host server by
+`host.openshell.internal`, then uses the address that request arrived at, or
+the host's outbound address when it arrived on loopback from a host-network
+supervisor. The address must be one the supervisor lets an IP literal reach.
+Rootless Podman's is link-local and always blocked, so CI runs the suite on
+Docker rootful, Podman rootful, and the `k3s` and `k3s-ha` installers.
+
+The `policy-dns-ipv6` feature suite (`tests/suites/features/policy-dns-ipv6`)
+checks that policy DNS answers AAAA queries with a synthetic address that
+reaches only the policy endpoint's server. CI runs it on `ubuntu-k3s-ipv6`, an
+IPv6-only cluster where sandboxes have no IPv4 route, so the default
+`policy_dns_ipv6_egress = "auto"` turns on. The K3s installers set
+`server.hostGatewayIP` to the node's IPv6 address there.
+
 The `connect-ssh-supervision` feature suite
 (`tests/suites/features/connect-ssh-supervision`) checks how `sandbox connect`
 supervises its `ssh` process: it reconnects after losing the SSH transport and
 forwards a SIGTERM to `ssh`. The tests find those processes in `/proc`, so they
 need a Linux test host. CI runs them on Docker rootful.
 
+The `gateway-mtls` feature suite (`tests/suites/features/gateway-mtls`) checks
+an mTLS gateway's user boundary: a client certificate from the gateway's CA
+authenticates a user, a CA-only client reaches only Health, and a foreign
+certificate or plaintext connection is refused. CI runs it against the deb
+gateway on Docker rootful:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-docker-rootful --installer deb \
+  --family features --package gateway-mtls
+```
+
+The `service-exposure` feature suite (`tests/suites/features/service-exposure`)
+exposes a service in a sandbox and checks how the gateway forwards the client's
+`Authorization` header. The test sends requests to the gateway's endpoint with
+the service URL's host as the Host header, so the test machine doesn't resolve
+service hosts. CI runs it on Docker rootful and Podman rootful and rootless. The
+Helm chart turns gateway service routing off, so the K3s installers have no
+service URLs.
+
 Run the VM-backed Rust CLI e2e suite:
 
 ```shell
 mise run e2e:vm
-```
-
-Run the targeted Kubernetes credential-driver e2e suite. This deploys an
-OpenBao fixture for the Vault-compatible driver path and validates Kubernetes
-Secrets and Vault storage backends one at a time:
-
-```shell
-mise run e2e:kubernetes:credential-drivers
 ```
 
 ### Kubernetes E2E (`e2e/rust/e2e-kubernetes.sh`)
@@ -759,7 +901,7 @@ The conformance suite's `credential_gating` tests need the alias to reach that
 machine too, and the feature selection doesn't skip them, so they fail on a
 remote cluster. [#5409](https://github.com/ai-openshell/openshell/issues/5409)
 tracks handling that.
-Left enabled, the `host_gateway_alias` suite fails because
+Left enabled, the tests it selects fail because
 `host.openshell.internal` does not resolve inside the pod, so the gateway
 SSRF-denies the request (`DNS resolution failed` / `ssrf_denied`) — a networking
 property of remote pods, not a gateway or transport fault. Override
@@ -811,8 +953,8 @@ branch CLI needs a newer feature, pin the SHA of your branch's base instead.
 Confirm a tag exists before relying on it (set `TAG` to the tag you plan to use):
 
 ```shell
-TAG=0.0.115
-skopeo inspect "docker://ghcr.io/nvidia/openshell/gateway:${TAG}"
+TAG=0.1.10
+skopeo inspect "docker://quay.io/ai-openshell/gateway:${TAG}"
 ```
 
 `IMAGE_TAG` sets the default tag for the gateway/supervisor image pair; the CLI
@@ -857,9 +999,6 @@ Available task variants:
 | `e2e:kubernetes` | Default Rust e2e against Helm-deployed gateway |
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
-| `e2e:kubernetes:credential-drivers` | Kubernetes Secrets and Vault credential storage |
-| `e2e:kubernetes:workspace-managed` | Managed workspace mode (auto-created namespaces) |
-| `e2e:kubernetes:workspace-operator` | Operator workspace mode (pre-provisioned namespaces) |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
 | `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
@@ -894,7 +1033,7 @@ cargo test --manifest-path e2e/rust/Cargo.toml --features e2e --test sync
 Run a single Docker-only test directly with cargo:
 
 ```shell
-cargo test --manifest-path e2e/rust/Cargo.toml --features e2e-docker --test docker_corporate_proxy
+cargo test --manifest-path e2e/rust/Cargo.toml --features e2e-docker --test provider_readiness
 ```
 
 The harness (`e2e/rust/src/harness/`) provides:
@@ -915,6 +1054,5 @@ The harness (`e2e/rust/src/harness/`) provides:
 | `OPENSHELL_GATEWAY` | Override active gateway name for E2E tests |
 | `OPENSHELL_GATEWAY_ENDPOINT` | Run E2E tests against an existing plaintext HTTP gateway endpoint |
 | `OPENSHELL_E2E_DRIVER` | Driver name exported by the e2e gateway wrapper (`docker`, `podman`, or `vm`) |
-| `OPENSHELL_E2E_CREDENTIAL_DRIVERS` | Enables the Kubernetes credential-driver fixture path in `e2e/with-kube-gateway.sh` |
 | `OPENSHELL_E2E_KUBE_CONTEXT` | kubectl context for Kubernetes e2e (skips ephemeral k3d) |
 | `OPENSHELL_E2E_KUBE_TEST` | Scope Kubernetes e2e to a single test by name |

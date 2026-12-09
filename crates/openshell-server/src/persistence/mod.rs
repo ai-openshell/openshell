@@ -9,6 +9,7 @@ mod legacy_time_wire;
 pub mod lock_order;
 mod mutation_admission;
 pub mod mutation_lock;
+pub mod object_view;
 mod postgres;
 #[cfg(test)]
 mod refresh_lock_tests;
@@ -82,6 +83,8 @@ pub enum PersistenceError {
     /// was never sent.
     #[error("database unavailable: {0}")]
     Unavailable(String),
+    #[error("object view cache budget exceeded")]
+    ViewCapacity,
 }
 
 impl PersistenceError {
@@ -133,6 +136,16 @@ pub struct ObjectRecord {
     /// Incremented on each update for compare-and-swap operations.
     pub resource_version: u64,
 }
+
+/// Identifies one persisted object revision, including replacement of its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStamp {
+    pub id: String,
+    pub resource_version: u64,
+}
+
+/// Keep version observations below both backends' bind-parameter limits.
+const OBJECT_STAMPS_BATCH_SIZE: usize = 256;
 
 /// Stable position in the global object-listing order.
 ///
@@ -195,9 +208,15 @@ pub struct MessagePage<T> {
 
 const FULL_SCAN_PAGE_SIZE: u32 = 1000;
 
-/// One conditional write of a [`Store::write_atomically`] group.
+/// One operation of a [`Store::write_atomically`] group.
 #[derive(Debug, Clone)]
 pub enum AtomicWrite {
+    /// Require the object at `expected_version` without changing it.
+    CheckVersion {
+        object_type: String,
+        id: String,
+        expected_version: u64,
+    },
     /// Insert a new object at resource version 1; the group fails when it
     /// exists (or its name is taken).
     Create {
@@ -225,7 +244,10 @@ pub enum AtomicWrite {
 impl AtomicWrite {
     fn key(&self) -> (&str, &str) {
         match self {
-            Self::Create {
+            Self::CheckVersion {
+                object_type, id, ..
+            }
+            | Self::Create {
                 object_type, id, ..
             }
             | Self::Update {
@@ -337,7 +359,7 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
+pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
@@ -717,10 +739,10 @@ impl Store {
 
     /// Apply conditional writes to several objects all together or not at
     /// all, in one transaction on one connection. A create whose object or
-    /// name exists fails the group with `UniqueViolation`; an update or delete
-    /// whose object is absent or at another version fails it with `Conflict`
-    /// (with no current version). Returns each write's result in input order,
-    /// `None` for deletes.
+    /// name exists fails the group with `UniqueViolation`. A version check,
+    /// update, or delete whose object is absent or at another version fails
+    /// it with `Conflict` (with no current version). Returns each operation's
+    /// result in input order, `None` for checks and deletes.
     #[tracing::instrument(
         name = "store",
         level = "debug",
@@ -921,6 +943,22 @@ impl Store {
         store_dispatch_traced!(self.get_by_name(object_type, workspace, name))
     }
 
+    /// Read only row identities and versions for the requested names. Missing
+    /// names are omitted; a failed batch fails the entire observation.
+    #[tracing::instrument(
+        name = "store", level = "debug", skip_all,
+        fields(otel.name = "store.object_stamps", otel.status_code = tracing::field::Empty,
+            object_type = %object_type, workspace = %workspace)
+    )]
+    pub(crate) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<HashMap<String, ObjectStamp>> {
+        store_dispatch_traced!(self.object_stamps(object_type, workspace, names))
+    }
+
     /// Delete an object by id.
     #[tracing::instrument(
         name = "store",
@@ -1101,6 +1139,15 @@ impl Store {
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
         store_dispatch_traced!(self.list_by_type_after(object_type, after, limit))
+    }
+
+    pub(crate) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit))
     }
 
     /// Return one keyset page for an explicit query shape.

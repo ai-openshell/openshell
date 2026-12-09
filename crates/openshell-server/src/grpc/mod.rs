@@ -12,6 +12,7 @@ mod provider_credentials;
 pub mod provider_readiness;
 mod sandbox;
 pub mod secret;
+pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
 mod service;
@@ -77,7 +78,7 @@ use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
     InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, ListSecretsRequest,
     ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, SecretResponse,
-    UpdateSecretRequest,
+    SetSecretRefreshUseRequest, UpdateSecretRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -114,7 +115,7 @@ pub fn persistence_error_to_status(
             current_resource_version,
         ),
         PersistenceError::LockTimeout(_) => openshell_core::rpc_error::unavailable(
-            "MUTATION_LOCK_TIMEOUT",
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
             format!("{operation} timed out waiting for a concurrent mutation; retry the request"),
             std::time::Duration::from_secs(1),
         ),
@@ -173,7 +174,7 @@ const MAX_ENVIRONMENT_ENTRIES: usize = 128;
 /// Maximum length for an environment map key (bytes).
 const MAX_MAP_KEY_LEN: usize = 256;
 /// Maximum length for an environment map value (bytes).
-const MAX_MAP_VALUE_LEN: usize = 8192;
+pub const MAX_MAP_VALUE_LEN: usize = 8192;
 /// Maximum length for template string fields.
 const MAX_TEMPLATE_STRING_LEN: usize = 1024;
 /// Maximum number of entries in template map fields.
@@ -979,6 +980,20 @@ impl OpenShell for OpenShellService {
         mutation_audit::audited(targets, secret::handle_reveal_secret(&self.state, request)).await
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        request: Request<SetSecretRefreshUseRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
     // --- Config / Policy ---
 
     async fn get_sandbox_config(
@@ -1117,7 +1132,11 @@ impl OpenShell for OpenShellService {
                 ],
             )
         };
-        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+        Box::pin(mutation_audit::audited(
+            targets,
+            mutation_replay::run(&self.state, request),
+        ))
+        .await
     }
 
     async fn reject_draft_chunk(
@@ -1478,13 +1497,17 @@ pub mod test_support {
             .config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Push;
     }
 
-    /// Configuration stream features advertised by a test supervisor hello.
+    /// Session features advertised by a test supervisor hello.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StreamFeatures {
         /// Predates streamed configuration and keeps polling.
         Legacy,
         /// Applies and acknowledges streamed configuration.
         Apply,
+        /// Applies streamed configuration but cannot enforce Cedar policies.
+        ApplyWithoutCedar,
+        /// Sends service installation reports while polling for configuration.
+        AdvertiseServices,
     }
 
     /// Serve `state` on loopback and open a supervisor stream whose hello
@@ -1545,14 +1568,21 @@ pub mod test_support {
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
-                    supports_service_advertisements: false,
+                    supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
-                    supports_config_push: features == StreamFeatures::Apply,
+                    supports_config_push: matches!(
+                        features,
+                        StreamFeatures::Apply | StreamFeatures::ApplyWithoutCedar
+                    ),
                     connection_epoch,
                     supports_provider_readiness: false,
                     redirected: false,
                     supports_session_redirect: false,
+                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                        features == StreamFeatures::Apply,
+                    ),
                 })),
             })
             .await
@@ -1588,6 +1618,24 @@ pub mod test_support {
                 provider: IdentityProvider::Oidc,
             },
         }));
+        req
+    }
+
+    /// Wrap a proto message in a `Request` from a verified mTLS operator.
+    pub fn operator_request<T>(inner: T) -> Request<T> {
+        let mut req = Request::new(inner);
+        req.extensions_mut().insert(Principal::Operator(
+            crate::auth::principal::OperatorPrincipal {
+                identity: Identity {
+                    subject: "operator".to_string(),
+                    display_name: None,
+                    roles: vec!["operator".to_string()],
+                    scopes: vec![],
+                    provider: IdentityProvider::Mtls,
+                },
+                certificate_sha256: "00".to_string(),
+            },
+        ));
         req
     }
 
@@ -1729,6 +1777,21 @@ pub mod test_support {
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
+    }
+
+    /// A Cedar policy that permits one network endpoint and loads without
+    /// warnings.
+    #[cfg(not(feature = "experimental"))]
+    pub fn cedar_policy() -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                resource == Sandbox::NetworkEndpoint::"pypi.org:443");"#
+                    .to_string(),
+            }),
+            ..Default::default()
+        }
     }
 }
 
