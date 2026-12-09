@@ -62,7 +62,7 @@ impl Tokens {
 /// A refresh strategy under test and the resource its credential reaches on
 /// the test host.
 pub struct Case<'a> {
-    /// The provider and sandbox name prefix.
+    /// The provider name prefix.
     pub name: &'a str,
     pub token_env: &'a str,
     pub strategy: proto::ProviderCredentialRefreshStrategy,
@@ -135,7 +135,9 @@ pub async fn check_rotations_and_revocation(
     .enforce()
     .path(case.path);
     let sandbox = cx
-        .sandbox(case.name)
+        // The gateway allows sandbox names of at most 5 characters after the
+        // `test-<run-id>-` prefix.
+        .sandbox("probe")
         .image(testkit::python_image())
         .providers([provider.as_str()])
         .policy(sandbox_policy)
