@@ -251,12 +251,16 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // Installation acknowledgements and peer discovery invalidation extend
+    // control protocols without changing durable schemas or discovery fields.
+    // The unused legacy lease message and envelope field are deprecated.
+    // Peer discovery notifications now carry an explicit workspace selector.
     // ProviderCredentialRefreshStrategy gains the three OCI principal values
     // (8, 9, 10). The enum is stored in refresh state, so the durable
     // inventory moves with the public one; the overlap set is unchanged.
     // Prior payloads carry only the earlier values and decode exactly as before.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "48c4ba0d44f8fd5aaddf1dd466f5a804396a4f47633aa0dc10dbd4367fca5036";
+        "ee9a283b6153fd83c05a8d9cca19499c7a426338cef34b7f845394af7f98652b";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -753,7 +757,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -763,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -773,7 +777,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -824,7 +828,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
+                (371, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
