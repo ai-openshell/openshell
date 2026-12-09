@@ -3,97 +3,97 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Inside the Sandbox Binary"
 sidebar-title: "Sandbox Binary"
-description: "How the openshell-sandbox shim enforces filesystem, process, and network controls on Linux, why container sandboxes run capability-free, and what the host kernel must provide."
+description: "How the openshell-sandbox shim confines agents on Linux, why container sandboxes run without privileges, and what the host kernel needs to support."
 keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, Kubernetes, Pod Security"
 ---
 
-The `openshell-sandbox` binary runs as a lightweight **sandbox shim** inside the workload boundary, sitting between the trusted supervisor and the untrusted agent. Like a container runtime shim, it owns the agent's process lifecycle (launch, exec, terminal streams, signals, and exit status), applies Linux kernel confinement before handing control to the agent, and mediates network operations back to the supervisor.
+`openshell-sandbox` is a small **sandbox shim** that runs inside the workload alongside the agent. Like a container runtime shim, it sits between the trusted supervisor and the untrusted agent: it starts the agent, manages exec, terminal streams, signals, and exit codes, locks down what the agent can touch, and forwards network requests to the supervisor.
 
-Because container sandboxes share a host kernel with other workloads while VM-backed sandboxes run inside a dedicated guest kernel, the shim separates its **shared network mediation layer** from the **container enforcement model** that confines untrusted code without elevated host privileges.
+Container sandboxes share a host kernel with other workloads, while VM sandboxes get their own guest kernel. Because of that, the shim splits its job into two parts: **network mediation** (which works the same everywhere) and **container enforcement** (which locks down shared-kernel containers without asking for root or Linux capabilities).
 
 ## How Network Mediation Works
 
-Across runtimes, the shim never makes policy decisions and holds no provider credentials. It intercepts outbound network operations, attaches trusted process identity, and forwards requests to the supervisor over the authenticated Sandbox Protocol.
+The shim never decides policy and never holds credentials. Its job is to catch outbound network activity, identify which program made the request, and hand it to the supervisor over the authenticated Sandbox Protocol.
 
-### Seccomp User Notification (`seccomp_unotify`)
+### Intercepting Traffic with `seccomp_unotify`
 
-The shim installs a seccomp user-notification filter on the agent process to intercept TCP and DNS syscalls. When the agent opens a connection, the kernel pauses the syscall and notifies the shim, which forwards the request to the supervisor for policy evaluation before any traffic leaves the workload. This avoids requiring `CAP_NET_ADMIN` or in-container iptables rules.
+The shim attaches a seccomp user-notification filter to the agent process to catch TCP and DNS syscalls. When the agent tries to open a connection, the Linux kernel pauses the syscall and wakes up the shim. The shim asks the supervisor whether the connection is allowed before any packet leaves the workload. This avoids needing `CAP_NET_ADMIN` or iptables rules inside the container.
 
-### Binary Identity Inspection
+### Knowing Which Program Made the Call
 
-For each intercepted connection, the shim resolves the calling executable through trusted `/proc` observations rather than command-line arguments. The supervisor pins each authorized executable path to its first runtime-observed SHA-256 digest (trust on first use) and denies connections if the digest changes. Policy can therefore authorize specific binaries rather than granting network access to every process in the workload.
+When a connection is intercepted, the shim checks `/proc` to see the real executable behind the syscall instead of trusting command-line arguments. The supervisor pins each allowed executable path to the SHA-256 hash it first saw at runtime (trust on first use) and blocks the connection if the binary changes on disk. That lets policy allow specific tools—like `git` or `curl`—instead of opening an endpoint to every process in the sandbox.
 
-### Reading Child Syscall Arguments
+### Why the Shim Reads Child Memory
 
-Under `seccomp_unotify`, the kernel delivers scalar syscall arguments in the notification struct, while pointer arguments (such as `connect` socket addresses and `openat` paths) remain in the notifying child's virtual memory. To inspect those destinations and paths, the shim copies bounded memory slices from the child process it spawned.
+With `seccomp_unotify`, the kernel passes simple numbers directly in the notification, but pointer arguments like a `connect` destination address or an `openat` file path still live in the child process's memory. To see where the agent is trying to connect, the shim has to copy those bytes out of the child process it started.
 
-This memory access is narrow by construction:
+That access is tightly scoped:
 
-- **Same UID only:** The shim and agent share the same non-root UID.
-- **Parent-to-child only:** The shim reads only from dumpable child processes it spawned.
-- **Read-only and bounded:** The shim never writes to child memory and caps each copy at 64 KiB.
+- **Same UID only:** The shim and the agent run as the same non-root user.
+- **Parent-to-child only:** The shim only reads from child processes it spawned.
+- **Read-only and capped:** The shim never writes to child memory and reads at most 64 KiB at a time.
 
-The shim tries `process_vm_readv` first. Under Kubernetes `RuntimeDefault` seccomp profiles, `process_vm_readv` returns `EPERM`, which is expected. The shim then falls back to reading `/proc/<tid>/mem` for the notifying child thread.
+The shim tries `process_vm_readv` first. Under Kubernetes `RuntimeDefault` seccomp, `process_vm_readv` returns `EPERM`, which is normal. The shim then falls back to opening `/proc/<tid>/mem` for that child thread.
 
 ## Container Enforcement (Capability-Free)
 
-On shared-kernel container runtimes (Docker, Podman, and standard Kubernetes pods), giving the workload container root privileges, Linux capabilities (`CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`), or host-level permissions expands the blast radius if an agent escapes its container.
+On Docker, Podman, and standard Kubernetes pods, the container shares the host kernel with other workloads. Giving the sandbox root, `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, or `CAP_SYS_PTRACE` increases the risk if an agent breaks out of its container.
 
-OpenShell therefore runs the shim with zero Linux capabilities under Kubernetes Restricted Pod Security Standards:
+Instead, OpenShell runs the shim with zero Linux capabilities under Kubernetes Restricted Pod Security Standards:
 
-- **Process ownership and self-protection:** The shim runs as a single non-root UID/GID with `no_new_privs=1`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Before handling bootstrap material or launching the agent, the shim sets `PR_SET_DUMPABLE(0)` on itself so the child process cannot inspect or attach to the shim's memory.
-- **Filesystem confinement (Landlock):** Before executing the agent, the shim applies a Landlock LSM ruleset (ABI v3 or newer) to the child process. Landlock restricts which paths the agent can read, write, execute, or truncate without mount namespaces or `CAP_SYS_ADMIN`. Once applied, the child cannot relax the ruleset, so filesystem policy changes require recreating the sandbox.
-- **Static syscall filtering (seccomp BPF):** In addition to `seccomp_unotify`, the shim blocks dangerous syscalls on the child process, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and nested seccomp filter replacement.
-- **Outer network fence:** The container runtime denies direct workload egress (for example, a zero-egress Kubernetes `NetworkPolicy` allowing only supervisor ingress to the workload's boundary port).
+- **Unprivileged process and self-protection:** The shim runs as a non-root UID/GID with `no_new_privs=1`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Before touching bootstrap data or starting the agent, it calls `PR_SET_DUMPABLE(0)` on itself so the child process cannot inspect the shim's memory.
+- **Filesystem rules (Landlock):** Before starting the agent, the shim applies a Landlock LSM ruleset (ABI v3 or newer) to the child. Landlock controls which paths the agent can read, write, execute, or truncate without mount namespaces or `CAP_SYS_ADMIN`. Once applied, the child cannot loosen those rules, so changing filesystem policy requires recreating the sandbox.
+- **Blocked syscalls (seccomp BPF):** Alongside `seccomp_unotify`, the shim blocks risky syscalls in the child, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and replacing the seccomp filter.
+- **Outer network fence:** The runtime blocks direct egress from the workload. On Kubernetes, a `NetworkPolicy` allows only the paired supervisor pod to reach the workload's boundary port and drops all other traffic.
 
 ## Host Kernel and Node Requirements
 
-On startup, the shim runs a qualification probe to verify that the host kernel, container runtime, and pod specification provide every primitive required for capability-free container enforcement.
+At startup, the shim runs a quick self-check to make sure the kernel, container runtime, and pod spec support everything container enforcement needs.
 
 | Requirement | Expected value | Why the shim needs it |
 |---|---|---|
-| Non-root, capability-free pod | `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `RuntimeDefault` seccomp | Matches Kubernetes Restricted Pod Security Standards and keeps the workload boundary unprivileged. |
-| Landlock LSM | ABI v3 or newer | Enforces filesystem read, write, execute, and file truncation rules without `CAP_SYS_ADMIN`. |
-| Seccomp user notification | Enabled (`SECCOMP_RET_USER_NOTIF`, `addfd`) | Intercepts and mediates workload TCP and DNS operations without `CAP_NET_ADMIN`. |
-| Same-UID parent-to-child `/proc/<tid>/mem` | Readable (`kernel.yama.ptrace_scope <= 1`) | Copies pointer arguments for `seccomp_unotify` when `process_vm_readv` is blocked by `RuntimeDefault`. |
-| Safe unprivileged-port sysctl | `net.ipv4.ip_unprivileged_port_start=0` | Lets the workload-local DNS relay bind `127.0.0.53:53` without `CAP_NET_BIND_SERVICE`. |
-| No service account token | `automountServiceAccountToken: false` | Prevents the workload pod from calling the Kubernetes API. |
+| Restricted pod security | `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `RuntimeDefault` seccomp | Runs under Kubernetes Restricted Pod Security Standards with no elevated privileges. |
+| Landlock LSM | ABI v3 or newer | Enforces filesystem read, write, execute, and truncate rules without `CAP_SYS_ADMIN`. |
+| Seccomp user notification | Enabled (`SECCOMP_RET_USER_NOTIF`, `addfd`) | Catches and mediates TCP and DNS connections without `CAP_NET_ADMIN`. |
+| Parent-to-child `/proc/<tid>/mem` | Readable (`kernel.yama.ptrace_scope <= 1`) | Reads syscall pointer arguments for `seccomp_unotify` when `process_vm_readv` is blocked by `RuntimeDefault`. |
+| Unprivileged port bind | `net.ipv4.ip_unprivileged_port_start=0` | Lets the local DNS relay listen on `127.0.0.53:53` without `CAP_NET_BIND_SERVICE`. |
+| No service account token | `automountServiceAccountToken: false` | Keeps the workload pod from talking to the Kubernetes API. |
 
-### Diagnosing Task-Memory Failures on Hardened Nodes
+### Troubleshooting Task-Memory Errors on Hardened Nodes
 
-If a container sandbox fails startup qualification with a task-memory error, inspect the two errors reported in the startup log:
+If a container sandbox fails startup with a task-memory error, look at both errors in the log:
 
-- `process_vm_readv failed: EPERM` is normal under a `RuntimeDefault` seccomp profile.
-- `/proc/<tid>/mem failed: EACCES` means the node restricts parent-to-child memory reads past standard Linux and Kubernetes defaults.
+- `process_vm_readv failed: EPERM` is expected under `RuntimeDefault` seccomp.
+- `/proc/<tid>/mem failed: EACCES` means the node is locked down past standard Linux and Kubernetes defaults.
 
-Check the active Yama ptrace setting on a worker node:
+Check the node's Yama ptrace setting:
 
 ```shell
 cat /proc/sys/kernel/yama/ptrace_scope
 ```
 
-| Value | Behavior | Container sandbox compatibility |
+| Value | What it does | Works with container sandboxes? |
 |---|---|---|
-| `0` | Any same-UID process can inspect another same-UID process. | Supported. |
-| `1` (Linux default) | Restricted ptrace: only a parent process can inspect its own children. | Supported. |
-| `2` | Admin-only ptrace: requires `CAP_SYS_PTRACE`. | Fails `/proc/<tid>/mem` probe on shared-kernel containers. |
-| `3` | No attach: blocks all ptrace and `/proc/<tid>/mem` access. | Fails `/proc/<tid>/mem` probe on shared-kernel containers. |
+| `0` | Any same-UID process can inspect another same-UID process. | Yes. |
+| `1` (Linux default) | Only a parent process can inspect its own children. | Yes. |
+| `2` | Requires `CAP_SYS_PTRACE` to inspect any process. | No (`/proc/<tid>/mem` fails on shared-kernel containers). |
+| `3` | Blocks all ptrace and `/proc/<tid>/mem` access. | No (`/proc/<tid>/mem` fails on shared-kernel containers). |
 
-If `ptrace_scope` is `1` and `/proc/<tid>/mem` still returns `EACCES`, check whether a node-level AppArmor profile, SELinux policy, or container runtime policy blocks `/proc/<tid>/mem` inside pods.
+If `ptrace_scope` is `1` and `/proc/<tid>/mem` still returns `EACCES`, check whether an AppArmor profile, SELinux policy, or container runtime policy on the node is blocking `/proc/<tid>/mem` inside pods.
 
-## Running on Hardened Hosts and Clusters
+## Running on Hardened Clusters
 
-On clusters where shared worker nodes enforce `kernel.yama.ptrace_scope` of `2` or `3` or restrict `/proc/<tid>/mem` via an LSM, choose one of two deployment patterns:
+If your shared worker nodes enforce `kernel.yama.ptrace_scope` of `2` or `3` (or block `/proc/<tid>/mem` with an LSM), you have two options:
 
-| Option | How it works | When to use |
+| Option | How it works | When to use it |
 |---|---|---|
-| **MicroVM `RuntimeClass` (Recommended)** | Run workload pods on a microVM runtime such as Kata Containers using `runtime_class_name` in driver config or a `SandboxTemplate`. | Keep host nodes maximally locked down. Each sandbox runs inside its own guest kernel behind a hypervisor boundary, avoiding host sysctl relaxation. |
-| **Dedicated sandbox node pool** | Schedule sandbox workload pods onto a dedicated node pool configured with Linux default `kernel.yama.ptrace_scope=1` and Restricted Pod Security Standards. | Run standard containerd or CRI-O pods without a microVM runtime while keeping stricter sysctls on non-sandbox nodes. |
+| **MicroVM `RuntimeClass` (Recommended)** | Run workload pods on a microVM runtime like Kata Containers via `runtime_class_name` in driver config or a `SandboxTemplate`. | Keep host nodes locked down as-is. Each sandbox gets its own guest kernel behind a hypervisor boundary, so you don't need to relax host sysctls. |
+| **Dedicated sandbox node pool** | Put sandbox workload pods on a dedicated node pool running Linux default `kernel.yama.ptrace_scope=1` and Restricted Pod Security Standards. | Stick with standard containerd or CRI-O pods while keeping stricter sysctls on the rest of the cluster. |
 
-In both options, Kubernetes runs the trusted supervisor in its own paired pod rather than as a sidecar container. Keeping the supervisor in a separate pod gives it an independent network namespace and lifecycle, while the workload pod remains fenced by a zero-egress `NetworkPolicy`.
+In both setups, Kubernetes runs the trusted supervisor in its own paired pod instead of a sidecar container. Keeping it in a separate pod gives it its own network namespace and lifecycle while the workload pod stays behind a zero-egress `NetworkPolicy`.
 
 ## Next Steps
 
-- [Architecture](/about/architecture): Review the system-level trust boundaries between the gateway, supervisor, and sandbox.
+- [Architecture](/about/architecture): See how the gateway, supervisor, and sandbox fit together.
 - [Sandbox Runtimes](/how-it-works/sandboxes/runtimes): Configure `runtime_class_name` and compute driver options.
-- [Security Best Practices](/security/best-practices): Review every configurable policy control and its defaults.
+- [Security Best Practices](/security/best-practices): Review every policy control and its defaults.
