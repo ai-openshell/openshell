@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Turn on the Docker driver's persistent workspaces: each sandbox keeps its
+# workspace in a volume the driver owns, which is what lets a stopped sandbox's
+# image be replaced. The setting goes to the gateway overrides (the
+# gateway_overrides role), which every installer applies to the gateway's
+# configuration.
+---
+- name: Persistent workspaces for image updates
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Persist the workspace of every sandbox
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: image-update
+        gateway_overrides_content: |
+          [openshell.drivers.{{ environment_driver }}]
+          persist_workspace = true

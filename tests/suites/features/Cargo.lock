@@ -1750,6 +1750,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-update"
+version = "0.0.0"
+dependencies = [
+ "openshell-testkit",
+ "tokio",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
