@@ -3504,9 +3504,9 @@ mod tests {
     }
 
     /// The CLI's edge tunnel proxy carries gRPC over `/_ws_tunnel` to the
-    /// production gateway listener when the tunnel is enabled. The tunnel
-    /// feeds an in-memory connection, so the listener's TLS mode doesn't
-    /// change the path.
+    /// production gateway listener when the tunnel is enabled. The listener
+    /// is plaintext: the proxy trusts only the system store, so it can't
+    /// reach a listener with a test CA.
     #[tokio::test]
     async fn edge_tunnel_proxy_reaches_grpc_through_websocket_tunnel() {
         let (addr, shutdown, handle) =
@@ -3558,14 +3558,7 @@ mod tests {
 
     async fn start_plaintext_gateway_listener()
     -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-        start_plaintext_gateway_listener_with_service_routing(true).await
-    }
-
-    async fn start_plaintext_gateway_listener_with_service_routing(
-        enabled: bool,
-    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-        start_plaintext_gateway_listener_with(|config| config.service_routing.enabled = enabled)
-            .await
+        start_plaintext_gateway_listener_with(|config| config.service_routing.enabled = true).await
     }
 
     async fn start_plaintext_gateway_listener_with(
@@ -3595,7 +3588,8 @@ mod tests {
     #[tokio::test]
     async fn gateway_routing_opt_out_keeps_control_plane_available() {
         let (addr, shutdown, handle) =
-            start_plaintext_gateway_listener_with_service_routing(false).await;
+            start_plaintext_gateway_listener_with(|config| config.service_routing.enabled = false)
+                .await;
         let mut client = OpenShellClient::connect(format!("http://{addr}"))
             .await
             .unwrap();

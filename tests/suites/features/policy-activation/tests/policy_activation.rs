@@ -30,26 +30,18 @@ fn main() -> std::process::ExitCode {
 const MARKER: &str = "/sandbox/activation-count";
 const WORKLOAD: &str =
     "echo \"started $(date +%s)\" >> /sandbox/activation-count; exec sleep infinity";
-/// The policy the image embeds: an L4 endpoint with no protocol. Valid alone,
+/// The endpoint the image policy allows: L4, with no protocol. Valid alone,
 /// unsafe once a provider injects credentials for the same endpoint.
-const POLICY: &str = "version: 1
-filesystem_policy:
-  include_workdir: true
-  read_only: [/usr, /lib, /lib64, /proc, /etc, /dev/urandom]
-  read_write: [/sandbox, /tmp, /dev/null]
-landlock:
-  compatibility: best_effort
-process:
-  run_as_user: sandbox
-  run_as_group: sandbox
-network_policies:
-  image_api:
-    endpoints:
-      - host: api.example.com
+const L4_ENDPOINT: &str = "      - host: api.example.com
         port: 443
-    binaries:
-      - path: /usr/bin/curl
 ";
+/// The repair: the same endpoint with L7 inspection.
+const REST_ENDPOINT: &str = "      - host: api.example.com
+        port: 443
+        protocol: rest
+        access: full
+";
+
 /// The provider credential's environment variable and value. The value must
 /// never appear in the sandbox's details.
 const TOKEN_ENV: &str = "ACTIVATION_TOKEN";
@@ -59,8 +51,9 @@ const REJECTION: &str = "credentialed endpoint 'api.example.com:443'";
 /// How long the supervisor may take to report the rejection, and the CLI to
 /// finish the create once the policy is repaired.
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long the test watches the rejected sandbox for a launch or a relaunch
-/// before repairing it.
+/// How long the test watches the rejected sandbox before repairing it. The
+/// supervisor logs an unchanged rejection once; a supervisor that crashed and
+/// restarted in this window would log it again.
 const QUARANTINE_OBSERVATION: Duration = Duration::from_secs(3);
 
 /// A sandbox whose image policy conflicts with its provider is held in
@@ -72,7 +65,7 @@ async fn invalid_image_provider_bundle_waits_for_repair_before_launch(
     cx: &mut Context,
 ) -> testkit::Result {
     let image = Engine::from_env()?
-        .build_test_image(cx, "policy-activation", &containerfile())
+        .build_test_image(cx, "policy-activation", &containerfile()?)
         .await?;
 
     // Without a provider the image policy is valid and the command launches.
@@ -138,10 +131,7 @@ async fn invalid_image_provider_bundle_waits_for_repair_before_launch(
         "the supervisor loaded the rejected policy:\n{logs}"
     );
 
-    let repaired = YamlFile::new(&POLICY.replace(
-        "        port: 443\n",
-        "        port: 443\n        protocol: rest\n        access: full\n",
-    ))?;
+    let repaired = YamlFile::new(&policy(REST_ENDPOINT))?;
     let repaired_at = unix_seconds();
     cx.cli(["policy", "set", &name, "--policy", repaired.path()?])
         .await?
@@ -159,7 +149,7 @@ async fn invalid_image_provider_bundle_waits_for_repair_before_launch(
     );
 
     // An unsafe replacement must not displace the admitted policy.
-    let unsafe_policy = YamlFile::new(POLICY)?;
+    let unsafe_policy = YamlFile::new(&policy(L4_ENDPOINT))?;
     cx.cli(["policy", "set", &name, "--policy", unsafe_policy.path()?])
         .await?
         .failure()
@@ -184,11 +174,38 @@ async fn invalid_image_provider_bundle_waits_for_repair_before_launch(
     Ok(())
 }
 
-/// An image that runs as `sandbox` and embeds [`POLICY`] at
-/// `/etc/openshell/policy.yaml`.
-fn containerfile() -> String {
-    let policy = POLICY.replace('\n', "\\n");
+/// A sandbox policy that allows `endpoint` for curl.
+fn policy(endpoint: &str) -> String {
     format!(
+        "version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /lib64, /proc, /etc, /dev/urandom]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  image_api:
+    endpoints:
+{endpoint}    binaries:
+      - path: /usr/bin/curl
+"
+    )
+}
+
+/// An image that runs as `sandbox` and embeds the L4 policy at
+/// `/etc/openshell/policy.yaml`, written with `printf`.
+fn containerfile() -> Result<String> {
+    let policy = policy(L4_ENDPOINT);
+    testkit::ensure!(
+        !policy.contains(['%', '\'', '\\']),
+        "the image policy can't be written with printf: {policy}"
+    );
+    let policy = policy.replace('\n', "\\n");
+    Ok(format!(
         "FROM {}
 RUN groupadd sandbox && useradd -m -g sandbox sandbox \\
     && mkdir -p /sandbox /etc/openshell && chown sandbox:sandbox /sandbox \\
@@ -197,7 +214,7 @@ WORKDIR /sandbox
 USER sandbox
 ",
         testkit::base_image()
-    )
+    ))
 }
 
 /// A provider profile `id` with a credentialed REST endpoint on the host the
@@ -293,5 +310,6 @@ async fn launch_times(sandbox: &Sandbox) -> Result<Vec<u64>> {
 fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+        .expect("the clock is after the Unix epoch")
+        .as_secs()
 }
