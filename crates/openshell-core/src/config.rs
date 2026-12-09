@@ -389,11 +389,6 @@ pub struct Config {
     /// Disabled for local gateways by default.
     pub enable_websocket_tunnel: bool,
 
-    /// Operator activation after all gateways and outstanding legacy driver
-    /// operations have been drained onto the configuration-update-compatible protocol.
-    /// Disabled by default; not a license to run mixed-version writers.
-    pub enable_sandbox_updates: bool,
-
     /// Workspace secret activation and reveal settings.
     pub workspace_secrets: WorkspaceSecretsConfig,
 
@@ -814,6 +809,8 @@ pub struct GatewayAuthConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscoveryLimits {
+    /// Maximum accounted object-index bytes per cached workspace.
+    pub max_workspace_cache_bytes: usize,
     pub max_watches: usize,
     pub max_watches_per_principal: usize,
 }
@@ -821,6 +818,7 @@ pub struct DiscoveryLimits {
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
+            max_workspace_cache_bytes: 64 * 1024 * 1024,
             max_watches: 128,
             max_watches_per_principal: 64,
         }
@@ -1383,7 +1381,6 @@ impl Config {
             oidc: None,
             auth: GatewayAuthConfig::default(),
             enable_websocket_tunnel: false,
-            enable_sandbox_updates: false,
             workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
