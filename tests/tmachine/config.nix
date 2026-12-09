@@ -312,7 +312,7 @@ let
       (k3sInstaller {
         name = "k3s-additional-ca";
         fixtures = [ "additional-ca" ];
-        values = [ (chartValues "values-additional-ca.yaml") ];
+        values = [ "ansible/playbooks/files/k3s-values-additional-ca.yaml" ];
       })
       # A gateway exporting traces to an OTLP collector.
       (k3sInstaller {

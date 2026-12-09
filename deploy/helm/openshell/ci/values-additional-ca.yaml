@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-
-# Trust the tmachine k3s-additional-ca.yaml fixture's CA for sandbox egress.
-supervisor:
-  network:
-    additionalCaConfigMapName: openshell-test-additional-ca
