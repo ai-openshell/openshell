@@ -91,10 +91,15 @@ key (`server.disableTls` is rejected; the gateway refuses to start without
 `gateway_jwt`). New sandbox generations run as sandbox instances in that
 process. The chart starts `--mode=shared`, sets `--gateway-endpoint` to the
 gateway gRPC URL, mounts the token at `--token-file`, and binds `--address`
-(5501) to a plain TCP health listener for the `tcpSocket` probes; nothing
-dials the supervisor but sandbox runtimes (5500) and the kubelet. Build the gateway, supervisor, and sandbox
-images from the same branch: all three must support the routed runtime
-connection and the assignment stream. `workspace` is reserved and rejected.
+(5501) to a plain TCP health listener for the `tcpSocket` probes. Sandbox
+runtimes connect on port 5500.
+Enable `supervisor.metrics.enabled` and allow the scraper through NetworkPolicy
+to collect shared supervisor metrics. The chart sets `OPENSHELL_METRICS_PORT`
+and the listener uses the IP address from `--runtime-listen`. Set
+`OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
+Build the gateway, supervisor, and sandbox images from the same branch so all
+three support the routed runtime connection and the assignment stream.
+`workspace` is reserved and rejected.
 Omit the field to disable it. `mise run
 e2e:kubernetes:shared-supervisor` runs the focused e2e
 (`ci/values-supervisor.yaml`). The task prepends that overlay to any
@@ -255,9 +260,10 @@ Discovery returns the acknowledged owner's Pod IP and app port; no headless app
 Service is needed. Exercise HTTP/WebSocket reconnection through graceful downscale
 and abrupt loss, preserving workload generation/PID/in-memory state and the public
 hostname. Verify stale-owner rejection independently of the replacement's success.
-Shared serving leases expire within fifteen seconds of issuance and do not renew
-from configuration alone. Do not claim seamless socket migration or infer external
-ingress readiness from an advertisement.
+Installed routes and application streams survive gateway outages. Verify explicit
+withdrawal and sandbox-attachment ownership changes independently of control-session
+liveness. Do not claim seamless socket migration or infer external ingress readiness
+from an advertisement.
 
 ### 2. Deploy OpenShell
 
@@ -500,24 +506,15 @@ The separate `docker-updates` testkit suite qualifies the full Docker path
 through an owned mTLS gateway, including SSH exec, image replacement, restart,
 credential-publication repair and deletion. Follow
 `tests/suites/features/docker-updates/README.md`; the wrapper's
-`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` opts in only its fresh gateway and refuses
-an existing endpoint. On Docker Desktop without host networking, select the
-documented bridge override rather than changing engine settings.
+`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` configures a fresh gateway with Docker
+workspace persistence and refuses an existing endpoint. On Docker Desktop without
+host networking, select the documented bridge override rather than changing
+engine settings.
 
-Image updates default to disabled outside test fixtures. The e2e wrapper opts
-in only for a fresh gateway fixture that it owns; set
-`OPENSHELL_E2E_KUBE_IMAGE_UPDATES=0` to prevent that opt-in. Do not propagate
-activation to an existing shared gateway or enable it during a mixed-version
-rollout. For manual testing, follow the retirement and activation checklist in
-`docs/kubernetes/high-availability.mdx` before setting
-`gatewayConfig: {"openshell.gateway": {enable_sandbox_updates: true}}`.
-The gateway process equivalents are `--enable-sandbox-updates true` and
-`OPENSHELL_ENABLE_SANDBOX_UPDATES=true`. Retire every old process and Job,
-settle outstanding driver work, prevent old binaries returning, and do not
-treat PostgreSQL connection markers or membership TTL expiry as retirement
-proof. SQLite testing supports one gateway process only. Image-update clients
-must call the separate `SandboxUpdates` service on the existing gateway
-listener, not add a method to the baseline `OpenShell` service or inspect new
+Sandbox updates do not require a gateway setting. For mixed-version deployments,
+follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
+Image-update clients must call the separate `SandboxUpdates` service on the
+existing gateway listener, not add a method to the baseline `OpenShell` service or inspect new
 public `SandboxStatus` image fields. Resume a pending operation with
 `SandboxUpdates.UpdateSandbox`, the current resource version, and no selected
 fields, following the documented request-ID semantics.
@@ -527,7 +524,7 @@ For the opt-in application listener, build/import matching branch images and run
 `mise run e2e:kubernetes:app-listener`; see `e2e/kubernetes/app-listener/README.md`
 for image, topology, delivery-mode and takeover inputs. The task owns an isolated
 Helm release/namespace, temporary TLS material, in-cluster clients, teardown and
-evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage expiry and disabled-listener
+evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage route retention and disabled-listener
 gateway compatibility, without discovery or a proxy. CI runs four cases under
 `test:e2e` and includes them in `Core E2E result`. Its reusable kind setup installs
 pinned Calico only for this lane; other jobs retain kindnet. Local k3s already

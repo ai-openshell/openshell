@@ -4,7 +4,8 @@
 //! backend: a Kubernetes Secret in the release's namespace with
 //! `kubernetes-secrets`, or a KV entry in OpenBao with `vault`. The test
 //! looks for the credential's unique value among the entries the driver
-//! manages, so it doesn't depend on how the driver names them.
+//! manages, so it doesn't depend on how the driver names them, then checks
+//! that the entry it found is gone once the provider is deleted.
 //!
 //! The environment names the driver in `OPENSHELL_TEST_CREDENTIAL_DRIVER`.
 //! With `vault` it also publishes the OpenBao pod, whose KV API the test
@@ -21,7 +22,8 @@ use kube_support::kube::api::ListParams;
 use kube_support::kube::client::Body;
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi, kube};
 use serde_json::Value;
-use testkit::{Context, Credential, Error, Profile, ResultExt as _};
+use testkit::policy::{Access, Endpoint as _};
+use testkit::{Context, Credential, Error, Profile, ResultExt as _, is_placeholder_for};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -64,8 +66,9 @@ impl Backend {
         }
     }
 
-    /// Whether any entry the driver manages stores `value`.
-    async fn stores(&self, value: &str) -> testkit::Result<bool> {
+    /// The name of the entry the driver manages that stores `value`: a
+    /// Secret's name, or a KV path under [`VAULT_CREDENTIALS`].
+    async fn find(&self, value: &str) -> testkit::Result<Option<String>> {
         match self {
             Self::KubernetesSecrets(cluster) => {
                 let secrets = cluster
@@ -73,13 +76,16 @@ impl Backend {
                     .list(&ListParams::default().labels(MANAGED_SECRETS))
                     .await
                     .kube_context(format!("list Secrets labelled {MANAGED_SECRETS}"))?;
-                Ok(secrets.items.into_iter().any(|secret| {
-                    secret
-                        .data
-                        .unwrap_or_default()
-                        .values()
-                        .any(|stored| stored.0 == value.as_bytes())
-                }))
+                Ok(secrets
+                    .items
+                    .into_iter()
+                    .find(|secret| {
+                        secret
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data.values().any(|s| s.0 == value.as_bytes()))
+                    })
+                    .and_then(|secret| secret.metadata.name))
             }
             Self::Vault(openbao) => {
                 let Some(listed) = openbao
@@ -89,7 +95,7 @@ impl Backend {
                     ))
                     .await?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let keys = listed["data"]["keys"].as_array().ok_or_else(|| {
                     Error::msg(format!(
@@ -97,16 +103,30 @@ impl Backend {
                     ))
                 })?;
                 for key in keys.iter().filter_map(Value::as_str) {
-                    if let Some(entry) = openbao
-                        .get(&kv_path("data", &format!("{VAULT_CREDENTIALS}/{key}")))
-                        .await?
+                    let path = format!("{VAULT_CREDENTIALS}/{key}");
+                    if let Some(entry) = openbao.get(&kv_path("data", &path)).await?
                         && entry["data"]["data"]["value"].as_str() == Some(value)
                     {
-                        return Ok(true);
+                        return Ok(Some(path));
                     }
                 }
-                Ok(false)
+                Ok(None)
             }
+        }
+    }
+
+    /// Whether the entry [`Backend::find`] named still exists.
+    async fn exists(&self, entry: &str) -> testkit::Result<bool> {
+        match self {
+            Self::KubernetesSecrets(cluster) => Ok(cluster
+                .api::<Secret>()
+                .get_opt(entry)
+                .await
+                .kube_context(format!("get Secret {entry}"))?
+                .is_some()),
+            // The driver deletes the entry's metadata, which removes every
+            // version, so reading its data answers 404.
+            Self::Vault(openbao) => Ok(openbao.get(&kv_path("data", entry)).await?.is_some()),
         }
     }
 }
@@ -170,8 +190,8 @@ impl OpenBao {
 }
 
 /// A provider's credential is stored in the configured backend, `provider
-/// get` does not show it, and deleting the provider deletes it from the
-/// backend.
+/// get` does not show it, a sandbox gets a placeholder for it rather than
+/// the value, and deleting the provider deletes the backend's entry.
 #[testkit::test]
 async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
@@ -179,12 +199,19 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
     let provider = cx.name("cred");
     let value = format!("example-e2e-{}", cx.run_id());
 
+    // The endpoint binds the static credential so the gateway injects its
+    // placeholder into the sandbox; nothing connects to it.
     let profile = Profile::new(&provider)
         .credential(
             Credential::new("api_key")
                 .env_var(CREDENTIAL_KEY)
-                .required(),
+                .required()
+                .auth_style("header")
+                .header_name("x-api-key"),
         )
+        .endpoint("api.backend.example", 443, |ep| {
+            ep.rest(Access::Full);
+        })
         .to_yaml()?;
     cx.install_provider(&provider, &profile, &[(CREDENTIAL_KEY, &value)])
         .await?;
@@ -193,18 +220,39 @@ async fn provider_credential_is_stored_in_backend(cx: &mut Context) -> testkit::
         !shown.stdout.contains(&value) && !shown.stderr.contains(&value),
         "provider get {provider} exposed the credential value"
     );
+    let entry = backend.find(&value).await?.ok_or_else(|| {
+        Error::msg(format!(
+            "the backend has no entry with the credential of provider {provider}"
+        ))
+    })?;
+
+    // The sandbox resolves the credential through the backend, so this
+    // checks the driver's read path as well as its write path.
+    let sandbox = cx
+        .sandbox("cred")
+        .providers([provider.as_str()])
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    let env = sandbox.env_var(CREDENTIAL_KEY).await?;
     testkit::ensure!(
-        backend.stores(&value).await?,
-        "the backend has no entry with the credential of provider {provider}"
+        !env.contains(&value),
+        "the sandbox has the raw credential in {CREDENTIAL_KEY}"
     );
+    testkit::ensure!(
+        is_placeholder_for(&env, CREDENTIAL_KEY),
+        "expected a placeholder for {CREDENTIAL_KEY} in the sandbox; got {env:?}"
+    );
+    // The gateway refuses to delete a provider a sandbox still uses.
+    sandbox.delete().await?;
 
     cx.cli(["provider", "delete", &provider])
         .await?
         .success()
         .context(format!("delete provider {provider}"))?;
     testkit::ensure!(
-        !backend.stores(&value).await?,
-        "the backend still has the credential of deleted provider {provider}"
+        !backend.exists(&entry).await?,
+        "the backend still has entry {entry} of deleted provider {provider}"
     );
     Ok(())
 }
