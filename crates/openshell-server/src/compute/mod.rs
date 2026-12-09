@@ -8940,6 +8940,7 @@ fn public_condition_from_driver(condition: &DriverCondition) -> SandboxCondition
 
 fn public_platform_event_from_driver(event: &DriverPlatformEvent) -> PlatformEvent {
     PlatformEvent {
+        provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
         event_time: event.event_time,
         source: event.source.clone(),
         r#type: event.r#type.clone(),

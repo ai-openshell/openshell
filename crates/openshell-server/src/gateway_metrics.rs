@@ -72,7 +72,7 @@ const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 9] = [
+const BUCKETED_HISTOGRAMS: [&str; 11] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
@@ -82,6 +82,8 @@ const BUCKETED_HISTOGRAMS: [&str; 9] = [
     warm_pool::CLAIM_DURATION_SECONDS,
     crate::persistence::metrics::OPERATION_DURATION,
     crate::persistence::metrics::POOL_WAIT,
+    "openshell_log_forward_queue_wait_seconds",
+    "openshell_log_forward_duration_seconds",
 ];
 
 /// Existing Prometheus summaries that already use explicit OTLP buckets.
@@ -335,6 +337,7 @@ pub fn describe_and_initialize(
         "Configured database backend; always one for this process."
     );
     gauge!("openshell_server_database_info", "backend" => database_backend).set(1.0);
+    crate::record_forwarder::describe_metrics();
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -998,6 +1001,8 @@ mod tests {
 
         histogram!(crate::persistence::metrics::OPERATION_DURATION).record(sample);
         histogram!(crate::persistence::metrics::POOL_WAIT).record(sample);
+        histogram!("openshell_log_forward_queue_wait_seconds").record(sample);
+        histogram!("openshell_log_forward_duration_seconds").record(sample);
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
             assert!(

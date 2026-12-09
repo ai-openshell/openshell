@@ -11,8 +11,105 @@ use tokio::sync::mpsc;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::{Layer, layer::Context};
 
-type Delivery = (String, SandboxStreamEvent);
+pub(crate) fn describe_metrics() {
+    metrics::describe_counter!(
+        "openshell_log_forward_submitted_total",
+        metrics::Unit::Count,
+        "Gateway-origin records offered to the forwarding pipeline, including enqueue rejections."
+    );
+    metrics::describe_counter!(
+        "openshell_log_forward_records_total",
+        metrics::Unit::Count,
+        "Terminal forwarding outcomes; unconfirmed does not prove loss or lack of supervisor storage."
+    );
+    metrics::describe_counter!(
+        "openshell_log_forward_submitted_bytes_total",
+        metrics::Unit::Bytes,
+        "Encoded protobuf event bytes offered for forwarding."
+    );
+    metrics::describe_counter!(
+        "openshell_log_forward_acknowledged_bytes_total",
+        metrics::Unit::Bytes,
+        "Encoded event bytes whose supervisor append returned success; not an fsync guarantee."
+    );
+    for name in [
+        "openshell_log_forward_queue_wait_seconds",
+        "openshell_log_forward_duration_seconds",
+    ] {
+        metrics::describe_histogram!(
+            name,
+            metrics::Unit::Seconds,
+            "Gateway forwarding queue wait or enqueue-to-terminal-outcome duration."
+        );
+    }
+    for (name, value) in [
+        ("openshell_log_forward_queue_depth", 0.0),
+        ("openshell_log_forward_in_flight", 0.0),
+        ("openshell_log_forward_queue_capacity", 64.0),
+        ("openshell_log_forward_concurrency_limit", 8.0),
+    ] {
+        metrics::describe_gauge!(
+            name,
+            metrics::Unit::Count,
+            "Gateway forwarding transport occupancy or configured capacity, shared across sandboxes."
+        );
+        metrics::gauge!(name).set(value);
+    }
+}
+
+#[derive(Debug)]
+struct GaugeGuard(metrics::Gauge);
+impl GaugeGuard {
+    fn new(name: &'static str) -> Self {
+        let gauge = metrics::gauge!(name);
+        gauge.increment(1.0);
+        Self(gauge)
+    }
+}
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        self.0.decrement(1.0);
+    }
+}
+#[derive(Debug)]
+struct Delivery {
+    id: String,
+    event: SandboxStreamEvent,
+    queued_at: std::time::Instant,
+    kind: &'static str,
+    bytes: u64,
+    queued: GaugeGuard,
+}
+
+fn terminal(kind: &'static str, outcome: &'static str, stage: &'static str, code: tonic::Code) {
+    metrics::counter!("openshell_log_forward_records_total", "kind" => kind, "outcome" => outcome, "stage" => stage, "code" => format!("{code:?}")).increment(1);
+    if outcome != "acknowledged" {
+        metrics::counter!("openshell_log_forward_dropped_total", "reason" => stage).increment(1);
+    }
+}
+
 type Destination = Arc<Mutex<Option<mpsc::Sender<Delivery>>>>;
+
+struct ForwardAttempt {
+    kind: &'static str,
+    queued_at: std::time::Instant,
+    finished: bool,
+    _inflight: GaugeGuard,
+}
+impl ForwardAttempt {
+    fn finish(&mut self, outcome: &'static str, stage: &'static str, code: tonic::Code) {
+        self.finished = true;
+        terminal(self.kind, outcome, stage, code);
+        metrics::histogram!("openshell_log_forward_duration_seconds", "kind" => self.kind, "outcome" => outcome).record(self.queued_at.elapsed().as_secs_f64());
+    }
+}
+impl Drop for ForwardAttempt {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish("unconfirmed", "cancelled", tonic::Code::Cancelled);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SandboxRecordForwarder {
@@ -56,16 +153,38 @@ impl SandboxRecordForwarder {
                 tokio::select! {
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                     delivery = rx.recv(), if tasks.len() < 8 => {
-                        let Some((id, event)) = delivery else { break; };
-                        let Some(state) = state.upgrade() else { break; };
+                        let Some(delivery) = delivery else { break; };
+                        let Delivery { id, event, queued_at, kind, bytes, queued } = delivery;
+                        drop(queued);
+                        metrics::histogram!("openshell_log_forward_queue_wait_seconds", "kind" => kind).record(queued_at.elapsed().as_secs_f64());
+                        let Some(state) = state.upgrade() else {
+                            terminal(kind, "rejected", "shutdown", tonic::Code::Cancelled);
+                            break;
+                        };
+                        let mut attempt = ForwardAttempt { kind, queued_at, finished: false, _inflight: GaugeGuard::new("openshell_log_forward_in_flight") };
                         tasks.spawn(async move {
                             let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), crate::log_proxy::append(&state, &id, event)).await;
-                            if !matches!(outcome, Ok(Ok(()))) {
-                                metrics::counter!("openshell_log_forward_dropped_total", "reason" => "owner_unavailable").increment(1);
+                            let (outcome, failure_stage, code) = match outcome {
+                                Ok(Ok(())) => ("acknowledged", "reply", tonic::Code::Ok),
+                                Ok(Err(error)) => (if error.stage == "no_owner" { "rejected" } else { "unconfirmed" }, error.stage, error.status.code()),
+                                Err(_) => ("unconfirmed", "forward_timeout", tonic::Code::DeadlineExceeded),
+                            };
+                            attempt.finish(outcome, failure_stage, code);
+                            if outcome == "acknowledged" {
+                                metrics::counter!("openshell_log_forward_acknowledged_bytes_total", "kind" => kind).increment(bytes);
                             }
                         });
                     }
                 }
+            }
+            rx.close();
+            while let Ok(delivery) = rx.try_recv() {
+                terminal(
+                    delivery.kind,
+                    "rejected",
+                    "shutdown",
+                    tonic::Code::Cancelled,
+                );
             }
         });
     }
@@ -100,18 +219,39 @@ impl PlatformEventForwarder {
 
 fn deliver(destination: &Destination, id: &str, mut event: SandboxStreamEvent) {
     event.cursor.clear();
-    if event.encoded_len() > 64 * 1024 {
-        metrics::counter!("openshell_log_forward_dropped_total", "reason" => "oversize")
-            .increment(1);
+    let kind = match event.payload.as_ref() {
+        Some(openshell_core::proto::sandbox_stream_event::Payload::Log(_)) => "log",
+        Some(openshell_core::proto::sandbox_stream_event::Payload::Event(_)) => "event",
+        _ => "other",
+    };
+    let bytes = event.encoded_len() as u64;
+    metrics::counter!("openshell_log_forward_submitted_total", "kind" => kind).increment(1);
+    metrics::counter!("openshell_log_forward_submitted_bytes_total", "kind" => kind)
+        .increment(bytes);
+    if bytes > 64 * 1024 {
+        terminal(kind, "rejected", "oversize", tonic::Code::ResourceExhausted);
         return;
     }
     let destination = destination.lock().expect("record destination lock");
-    if destination
-        .as_ref()
-        .is_none_or(|tx| tx.try_send((id.to_owned(), event)).is_err())
-    {
-        metrics::counter!("openshell_log_forward_dropped_total", "reason" => "queue_unavailable")
-            .increment(1);
+    let Some(tx) = destination.as_ref() else {
+        terminal(kind, "rejected", "not_started", tonic::Code::Unavailable);
+        return;
+    };
+    let delivery = Delivery {
+        id: id.to_owned(),
+        event,
+        queued_at: std::time::Instant::now(),
+        kind,
+        bytes,
+        queued: GaugeGuard::new("openshell_log_forward_queue_depth"),
+    };
+    if let Err(error) = tx.try_send(delivery) {
+        let reason = if matches!(error, mpsc::error::TrySendError::Full(_)) {
+            "queue_full"
+        } else {
+            "queue_closed"
+        };
+        terminal(kind, "rejected", reason, tonic::Code::ResourceExhausted);
     }
 }
 
@@ -154,6 +294,7 @@ where
 
         let ts = openshell_core::time::now_ms();
         let log = SandboxLogLine {
+            provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
             sandbox_id: sandbox_id.clone(),
             event_time: openshell_core::time::timestamp_from_millis(ts).ok(),
             level,
@@ -211,6 +352,83 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     #[test]
+    fn forwarding_metrics_distinguish_queue_rejection_and_cancelled_delivery() {
+        let metrics = crate::gateway_metrics::MetricsCapture::install();
+        let forwarder = SandboxRecordForwarder::new();
+        let line = || SandboxLogLine {
+            sandbox_id: "sb-a".into(),
+            message: "hello".into(),
+            ..Default::default()
+        };
+        forwarder.publish_external(line());
+        let (tx, mut rx) = mpsc::channel(1);
+        *forwarder.destination.lock().unwrap() = Some(tx);
+        forwarder.publish_external(line());
+        forwarder.publish_external(line());
+        assert_eq!(metrics.value("openshell_log_forward_queue_depth"), Some(1));
+        drop(rx.try_recv().unwrap());
+        assert_eq!(metrics.value("openshell_log_forward_queue_depth"), Some(0));
+        drop(rx);
+        forwarder.publish_external(line());
+        let attempt = ForwardAttempt {
+            kind: "log",
+            queued_at: std::time::Instant::now(),
+            finished: false,
+            _inflight: GaugeGuard::new("openshell_log_forward_in_flight"),
+        };
+        drop(attempt);
+        assert_eq!(metrics.value("openshell_log_forward_in_flight"), Some(0));
+        let text = metrics.render();
+        for reason in ["not_started", "queue_full", "queue_closed", "cancelled"] {
+            assert!(
+                text.contains(&format!(
+                    "openshell_log_forward_dropped_total{{reason=\"{reason}\"}} 1"
+                )),
+                "{reason}: {text}"
+            );
+        }
+        assert!(text.contains("outcome=\"unconfirmed\""));
+        assert!(text.contains("code=\"Cancelled\""));
+    }
+
+    #[test]
+    fn missing_owner_is_a_confirmed_rejection_not_a_reply_timeout() {
+        let metrics = crate::gateway_metrics::MetricsCapture::install();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = crate::grpc::test_support::test_server_state().await;
+                let error = crate::log_proxy::append(
+                    &state,
+                    "absent-sandbox",
+                    SandboxStreamEvent::default(),
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(error.stage, "no_owner");
+                assert_eq!(error.status.code(), tonic::Code::Unavailable);
+                let forwarder = SandboxRecordForwarder::new();
+                forwarder.start(&state);
+                forwarder.publish_external(SandboxLogLine {
+                    sandbox_id: "absent-sandbox".into(),
+                    ..Default::default()
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !metrics.render().contains("stage=\"no_owner\"") {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(metrics.render().contains("outcome=\"rejected\""));
+                assert_eq!(metrics.value("openshell_log_forward_in_flight"), Some(0));
+            });
+    }
+
+    #[test]
     fn forwarding_has_one_bounded_transport_queue_and_no_cursor_state() {
         let forwarder = SandboxRecordForwarder::new();
         let (tx, mut rx) = mpsc::channel(1);
@@ -222,7 +440,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        let (id, event) = rx.try_recv().unwrap();
+        let Delivery { id, event, .. } = rx.try_recv().unwrap();
         assert_eq!(id, "sb-a");
         assert!(event.cursor.is_empty());
         assert!(rx.try_recv().is_err());
@@ -238,7 +456,7 @@ mod tests {
             tracing::info!(target: "openshell_server::supervisor_session", sandbox_id = "sb-a", "relay opened");
             tracing::info!(target: "openshell_server::grpc::policy", sandbox_id = "sb-a", "policy changed");
         });
-        let (_, record) = rx.try_recv().unwrap();
+        let record = rx.try_recv().unwrap().event;
         let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(line)) = record.payload
         else {
             panic!("expected log")

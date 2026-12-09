@@ -17,6 +17,15 @@ failure-output = "immediate-final"
 # Flag slow tests after 60s and terminate them after five minutes.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Logging recovery changes the shared supervisor pool of its test release.
+[test-groups]
+kubernetes-shared-supervisor-pool = { max-threads = 1 }
+
+[[profile.e2e-kubernetes.overrides]]
+filter = "test(/^kubernetes_history_follow_resume_and_supervisor_recovery$/)"
+test-group = "kubernetes-shared-supervisor-pool"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # Relative to the profile store dir (`e2e/rust/target/nextest/e2e-kubernetes/`).
 [profile.e2e-kubernetes.junit]
 path = "../../../../../results/e2e-kubernetes.xml"

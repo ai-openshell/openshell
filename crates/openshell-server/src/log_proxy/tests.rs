@@ -157,6 +157,111 @@ async fn public_history_and_follow_read_from_the_supervisor() {
 }
 
 #[tokio::test]
+async fn history_follow_and_append_cross_a_real_gateway_peer_relay() {
+    let mut source = test_server_state().await;
+    Arc::get_mut(&mut source).unwrap().replica_id = "log-requester".into();
+    seed(&source).await;
+    let mut destination = test_server_state().await;
+    Arc::get_mut(&mut destination).unwrap().replica_id = "log-owner".into();
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&destination, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        source: "sandbox".into(),
+        level: "INFO".into(),
+        message: "peer history".into(),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let peer_server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .tcp_nodelay(true)
+            .add_service(
+                openshell_core::proto::open_shell_server::OpenShellServer::with_interceptor(
+                    OpenShellService::new(destination.clone()),
+                    |mut request: tonic::Request<()>| {
+                        request
+                            .extensions_mut()
+                            .insert(crate::auth::principal::Principal::Peer(
+                                crate::auth::principal::PeerPrincipal {
+                                    replica_id: "log-requester".into(),
+                                    pod_uid: "test-pod".into(),
+                                },
+                            ));
+                        Ok(request)
+                    },
+                ),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    source.peer_routes.seed_peer_auth_for_test();
+    crate::supervisor_owner::SupervisorOwnerIndex::new(
+        source.store.clone(),
+        Duration::from_secs(30),
+    )
+    .publish(
+        "sb-a",
+        "log-session",
+        "owner-instance",
+        1,
+        &destination.replica_id,
+        &endpoint,
+    )
+    .await
+    .unwrap();
+    let service = OpenShellService::new(source.clone());
+    let response = service
+        .get_sandbox_logs(authed_request(history_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.logs[0].message, "peer history");
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let replay = stream.next().await.unwrap().unwrap();
+    append(
+        &source,
+        "sb-a",
+        SandboxStreamEvent {
+            cursor: String::new(),
+            payload: Some(Payload::Log(SandboxLogLine {
+                sandbox_id: "sb-a".into(),
+                source: "gateway".into(),
+                level: "WARN".into(),
+                message: "peer append".into(),
+                ..Default::default()
+            })),
+        },
+    )
+    .await
+    .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(live.cursor > replay.cursor);
+    let Some(Payload::Log(appended)) = live.payload else {
+        panic!("expected appended log");
+    };
+    assert_eq!(appended.message, "peer append");
+    assert_eq!(appended.source, "gateway");
+    drop(stream);
+    peer_server.abort();
+}
+
+#[tokio::test]
 async fn missing_and_incompatible_owners_never_fall_back_to_gateway_history() {
     let state = test_server_state().await;
     seed(&state).await;

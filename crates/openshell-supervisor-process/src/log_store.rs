@@ -21,18 +21,38 @@ use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 1;
 
+pub mod budget;
+pub mod integrity;
+mod restore;
 pub mod runtime;
 
 /// Byte limits include the serialized envelope and its terminating newline.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_record_bytes: usize,
     pub memory_bytes: usize,
     pub segment_bytes: u64,
     pub disk_bytes: u64,
     pub max_segments: usize,
+    #[serde(rename = "segment_age_secs", with = "duration_seconds")]
     pub segment_age: Duration,
     pub broadcast_capacity: usize,
+}
+
+mod duration_seconds {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(
+        value: &std::time::Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(value.as_secs())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::time::Duration, D::Error> {
+        u64::deserialize(deserializer).map(std::time::Duration::from_secs)
+    }
 }
 
 impl Default for Limits {
@@ -50,7 +70,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> io::Result<()> {
         if self.max_record_bytes == 0
             || self.max_record_bytes > self.memory_bytes
             || self.max_record_bytes as u64 > self.segment_bytes
@@ -59,6 +79,8 @@ impl Limits {
             || self.segment_age.is_zero()
             || self.broadcast_capacity == 0
             || self.broadcast_capacity > 1024
+            || self.max_record_bytes > 64 * 1024
+            || self.memory_bytes > 64 * 1024 * 1024
         {
             return Err(invalid_input("invalid supervisor log storage limits"));
         }
@@ -106,6 +128,10 @@ pub struct Record {
     pub sequence: u64,
     pub ingested_at_ms: i64,
     pub entry: Entry,
+    #[serde(default)]
+    pub recovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<integrity::Seal>,
 }
 
 impl Record {
@@ -152,8 +178,13 @@ pub struct LocalLogStore {
     active: Option<File>,
     memory: VecDeque<(Arc<Record>, usize)>,
     memory_bytes: usize,
+    importing: bool,
     sender: Option<broadcast::Sender<Arc<Record>>>,
     failed: bool,
+    budget: Option<Arc<budget::DiskBudget>>,
+    pub(crate) evicted_records: u64,
+    reported_evictions: u64,
+    integrity_key: Option<integrity::IntegrityKey>,
     _lock: File,
 }
 
@@ -161,6 +192,15 @@ impl LocalLogStore {
     /// `root` must be an operator-owned directory outside the workload boundary.
     /// One child directory is used per immutable sandbox ID, never a user path.
     pub fn open(root: &Path, sandbox_id: &str, limits: Limits) -> io::Result<Self> {
+        Self::open_with_budget(root, sandbox_id, limits, None)
+    }
+
+    pub fn open_with_budget(
+        root: &Path,
+        sandbox_id: &str,
+        limits: Limits,
+        budget: Option<Arc<budget::DiskBudget>>,
+    ) -> io::Result<Self> {
         limits.validate()?;
         if !root.is_absolute()
             || sandbox_id.is_empty()
@@ -178,6 +218,10 @@ impl LocalLogStore {
         private_directory(&directory)?;
         let lock = private_file(&directory.join("writer.lock"), false)?;
         lock.try_lock().map_err(io::Error::other)?;
+        let owned = check_store_identity(&directory, sandbox_id)?;
+        if owned {
+            restore::repair(&directory, budget.as_ref())?;
+        }
         let mut store = Self {
             directory,
             sandbox_id: sandbox_id.to_owned(),
@@ -188,13 +232,90 @@ impl LocalLogStore {
             active: None,
             memory: VecDeque::new(),
             memory_bytes: 0,
+            importing: false,
             sender: None,
             failed: false,
+            budget,
+            evicted_records: 0,
+            reported_evictions: 0,
+            integrity_key: None,
             _lock: lock,
         };
         store.recover()?;
         store.trim_disk()?;
+        if !owned {
+            let mut marker = private_file(&store.directory.join("store.identity"), true)?;
+            marker.write_all(store_identity(sandbox_id).as_bytes())?;
+            marker.sync_all()?;
+            store.sync()?;
+        }
         Ok(store)
+    }
+
+    /// Account a process-owned root's retained segments before accepting writes.
+    pub fn set_budget(&mut self, budget: Arc<budget::DiskBudget>) {
+        self.budget = Some(budget);
+    }
+
+    pub fn install_integrity(&mut self, private_identity: &str) -> io::Result<()> {
+        self.integrity_key = Some(integrity::IntegrityKey::derive(
+            &self.sandbox_id,
+            private_identity,
+        )?);
+        Ok(())
+    }
+
+    pub fn mirror(&self) -> io::Result<Vec<u8>> {
+        self.integrity_key
+            .as_ref()
+            .ok_or_else(|| invalid_input("log integrity identity unavailable"))?
+            .snapshot(self.tail(integrity::MAX_MIRROR_RECORDS))
+    }
+
+    pub fn import_mirror(&mut self, data: &[u8]) -> io::Result<usize> {
+        let records = self
+            .integrity_key
+            .as_ref()
+            .ok_or_else(|| invalid_input("log integrity identity unavailable"))?
+            .recover(data)?;
+        let count = records.len();
+        if !records.is_empty() {
+            self.restore_records(records)?;
+        }
+        Ok(count)
+    }
+
+    pub fn report_retention_evictions(&mut self) -> io::Result<()> {
+        let count = self.evicted_records.saturating_sub(self.reported_evictions);
+        if count == 0 {
+            return Ok(());
+        }
+        self.reported_evictions = self.evicted_records;
+        metrics::counter!("openshell_supervisor_log_evicted_records_total").increment(count);
+        let message = format!("Local retention evicted {count} log/event records");
+        let event_time =
+            openshell_core::time::timestamp_from_millis(openshell_core::time::now_ms()).ok();
+        self.append_log(
+            SandboxLogLine {
+                sandbox_id: self.sandbox_id.clone(),
+                source: "sandbox".into(),
+                level: "WARN".into(),
+                target: "log_history".into(),
+                message: format!("LogRetentionEviction: {message}"),
+                event_time,
+                ..Default::default()
+            },
+            None,
+        )?;
+        self.append_platform(PlatformEvent {
+            source: "supervisor".into(),
+            r#type: "Warning".into(),
+            reason: "LogRetentionEviction".into(),
+            message,
+            event_time,
+            ..Default::default()
+        })?;
+        Ok(())
     }
 
     pub fn append_log(
@@ -249,7 +370,7 @@ impl LocalLogStore {
                 "log store requires recovery after an I/O failure",
             ));
         }
-        let record = Arc::new(Record {
+        let record = Record {
             schema_version: SCHEMA_VERSION,
             sandbox_id: self.sandbox_id.clone(),
             epoch: self.epoch.clone(),
@@ -259,14 +380,47 @@ impl LocalLogStore {
                 .ok_or_else(|| io::Error::other("log sequence exhausted"))?,
             ingested_at_ms: openshell_core::time::now_ms(),
             entry,
-        });
+            recovered: false,
+            integrity: None,
+        };
+        let started = std::time::Instant::now();
+        let kind = match &record.entry {
+            Entry::Log { .. } => "log",
+            Entry::Platform { .. } => "event",
+        };
+        let result = self.append_record(record);
+        metrics::histogram!("openshell_supervisor_log_append_duration_seconds", "kind" => kind, "outcome" => if result.is_ok() { "written" } else { "failed" }).record(started.elapsed().as_secs_f64());
+        if result.is_ok() && !self.importing {
+            metrics::counter!("openshell_supervisor_log_written_records_total", "kind" => kind)
+                .increment(1);
+            // The record envelope, integrity seal and newline are included.
+            let bytes = self.memory.back().expect("appended record retained").1;
+            metrics::counter!("openshell_supervisor_log_written_bytes_total", "kind" => kind)
+                .increment(bytes as u64);
+        }
+        if let Err(error) = &result {
+            metrics::counter!("openshell_supervisor_log_write_failures_total", "kind" => kind, "reason" => format!("{:?}", error.kind())).increment(1);
+        }
+        result
+    }
+
+    fn append_record(&mut self, mut record: Record) -> io::Result<Arc<Record>> {
+        if let Some(key) = &self.integrity_key {
+            let previous = self
+                .memory
+                .back()
+                .and_then(|(r, _)| r.integrity.as_ref())
+                .map_or_else(String::new, |seal| seal.tag.clone());
+            key.sign(&mut record, previous)?;
+        }
+        let record = Arc::new(record);
         let mut encoded = serde_json::to_vec(record.as_ref())?;
         encoded.push(b'\n');
         if encoded.len() > self.limits.max_record_bytes {
             return Err(invalid_input("log record exceeds the byte limit"));
         }
         if let Err(error) = self.write_record(&record, &encoded) {
-            self.failed = true;
+            self.failed |= error.kind() != io::ErrorKind::StorageFull;
             return Err(error);
         }
         self.sequence = record.sequence;
@@ -278,6 +432,26 @@ impl LocalLogStore {
     }
 
     fn write_record(&mut self, record: &Record, encoded: &[u8]) -> io::Result<()> {
+        if let Some(budget) = self.budget.clone() {
+            while let Err(error) = budget.reserve(encoded.len() as u64) {
+                if self.segments.len() <= 1 {
+                    return Err(error);
+                }
+                self.evict_front_segment()?;
+            }
+        }
+        // Keep a failed write's reservation conservatively until root recovery;
+        // partial writes must never cause aggregate accounting to undercount.
+        let result = self.write_reserved_record(record, encoded);
+        if result.is_err() {
+            // Physical ENOSPC may leave a partial record. Only a quota refusal
+            // before writing is safe to retry without reopening the store.
+            self.failed = true;
+        }
+        result
+    }
+
+    fn write_reserved_record(&mut self, record: &Record, encoded: &[u8]) -> io::Result<()> {
         let rotate = self.segments.back().is_none_or(|s| {
             s.bytes + encoded.len() as u64 > self.limits.segment_bytes
                 || (u128::try_from(record.ingested_at_ms.saturating_sub(s.opened_at_ms))
@@ -445,13 +619,7 @@ impl LocalLogStore {
         while self.segments.len() > 1
             && (bytes > self.limits.disk_bytes || self.segments.len() > self.limits.max_segments)
         {
-            let segment = self.segments.front().expect("segments are nonempty");
-            fs::remove_file(&segment.path)?;
-            bytes -= self
-                .segments
-                .pop_front()
-                .expect("segments are nonempty")
-                .bytes;
+            bytes -= self.evict_front_segment()?;
         }
         let first = self.segments.front().map_or(1, |s| s.first);
         while self
@@ -462,6 +630,21 @@ impl LocalLogStore {
             self.memory_bytes -= self.memory.pop_front().expect("memory is nonempty").1;
         }
         Ok(())
+    }
+
+    fn evict_front_segment(&mut self) -> io::Result<u64> {
+        let segment = self.segments.front().expect("segments are nonempty");
+        fs::remove_file(&segment.path)?;
+        let next_first = self.segments.get(1).expect("more than one segment").first;
+        self.evicted_records += next_first.saturating_sub(segment.first);
+        if let Some(budget) = &self.budget {
+            budget.release(segment.bytes);
+        }
+        Ok(self
+            .segments
+            .pop_front()
+            .expect("segments are nonempty")
+            .bytes)
     }
 
     fn recover(&mut self) -> io::Result<()> {
@@ -579,6 +762,43 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn store_identity(sandbox_id: &str) -> String {
+    format!("openshell-sandbox-log-store-v1\n{sandbox_id}\n")
+}
+
+fn segment_name(name: &str) -> bool {
+    name.strip_prefix("segment-")
+        .and_then(|s| s.strip_suffix(".jsonl"))
+        .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn check_store_identity(directory: &Path, sandbox_id: &str) -> io::Result<bool> {
+    match private_read(&directory.join("store.identity")) {
+        Ok(file) => {
+            let mut identity = String::new();
+            file.take(256).read_to_string(&mut identity)?;
+            if identity != store_identity(sandbox_id) {
+                return Err(invalid_data("foreign supervisor log directory identity"));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Legacy local stores may be adopted only after their record identities
+            // pass recovery; arbitrary pre-existing directories are never adopted.
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name != "writer.lock" && !segment_name(&name) {
+                    return Err(invalid_data("unowned supervisor log directory"));
+                }
+            }
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -621,6 +841,29 @@ fn invalid_data(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn metrics_include_platform_events_and_exact_ndjson_bytes() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = open(root.path(), Limits::default());
+            let first = store.append_log(line("hello"), None).unwrap();
+            let bytes = serde_json::to_vec(first.as_ref()).unwrap().len() + 1;
+            store.append_platform(PlatformEvent::default()).unwrap();
+            let text = handle.render();
+            assert!(
+                text.contains("openshell_supervisor_log_written_records_total{kind=\"log\"} 1")
+            );
+            assert!(
+                text.contains("openshell_supervisor_log_written_records_total{kind=\"event\"} 1")
+            );
+            assert!(text.contains(&format!(
+                "openshell_supervisor_log_written_bytes_total{{kind=\"log\"}} {bytes}\n"
+            )));
+        });
+    }
 
     fn line(message: &str) -> SandboxLogLine {
         SandboxLogLine {
@@ -875,6 +1118,47 @@ mod tests {
                 .unwrap()
                 .sequence,
             2
+        );
+    }
+
+    #[test]
+    fn a_quota_refusal_can_be_retried_after_other_storage_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open(root.path(), Limits::default());
+        let budget = budget::DiskBudget::for_root(root.path(), 1024).unwrap();
+        budget.reserve(1024).unwrap();
+        store.set_budget(budget.clone());
+        assert_eq!(
+            store
+                .append_log(line("quota refusal"), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(!store.failed);
+        budget.release(1024);
+        assert_eq!(store.append_log(line("retried"), None).unwrap().sequence, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn physical_disk_full_requires_recovery_before_any_further_append() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open(root.path(), Limits::default());
+        store.append_log(line("before full disk"), None).unwrap();
+        store.active = Some(OpenOptions::new().write(true).open("/dev/full").unwrap());
+        assert_eq!(
+            store.append_log(line("failed"), None).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(store.failed);
+        assert_eq!(store.sequence, 1);
+        assert!(
+            store
+                .append_log(line("must reopen"), None)
+                .unwrap_err()
+                .to_string()
+                .contains("requires recovery")
         );
     }
 

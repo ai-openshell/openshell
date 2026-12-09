@@ -6,11 +6,11 @@ description: "Collect OpenShell shared supervisor egress latency, app-listener, 
 position: 4
 ---
 
-Each shared supervisor reports egress latency, app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
+Each supervisor reports managed sandbox count and logging activity. Shared supervisors also report egress latency, app-listener inventory, registration changes, and discovery report outcomes across their assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
 
 ## Configure Collection
 
-Prometheus scraping and OTLP export are independently opt-in. When launching a supervisor with `--mode=shared`, set `--metrics-port` or `OPENSHELL_METRICS_PORT` to serve `GET /metrics` on the `--runtime-listen` IP address. The default port is `0`, which disables scraping. Set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to override both the IP and port. For local collection, use `--metrics-bind-address 127.0.0.1:9090`.
+Prometheus scraping and OTLP export are independently opt-in. Dedicated and shared supervisors accept `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to serve `GET /metrics` on a separate HTTP listener. For local collection, use `--metrics-bind-address 127.0.0.1:9090`. Shared supervisors also accept `--metrics-port` or `OPENSHELL_METRICS_PORT` to bind on the `--runtime-listen` IP address. The default port is `0`, which disables scraping. An explicit metrics bind address overrides the shared metrics port.
 
 In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port. The chart reserves `OPENSHELL_METRICS_PORT` and `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`.
 
@@ -107,6 +107,7 @@ Names have the `openshell_supervisor_` prefix. A logical service is identified b
 
 | Suffix | Type | Meaning |
 | --- | --- | --- |
+| `sandboxes_managed` | Gauge | Distinct sandbox IDs admitted to this replica, including starting and removing instances until their slots are released. Excludes unclaimed warm runtimes. Dedicated supervisors report zero or one. |
 | `app_listener_services_registered` | Gauge | Locally installed logical services. |
 | `app_listener_services_advertised` | Gauge | Locally installed services in the current configuration whose complete report the gateway acknowledged. |
 | `app_listener_service_additions_total` | Counter | Newly installed service names. Identical replays and report retries leave this count unchanged. |
@@ -124,6 +125,49 @@ Suspending and reinstalling an identical configuration requires a fresh acknowle
 An attempt is `failed` with reason `ack_timeout` when the retry deadline passes without an acknowledgement. A closed outbound channel reports `send_failed`, and superseded or closed sessions report `superseded` or `session_closed`. Successful reports use `reason="none"`. The report duration histogram has explicit buckets through five minutes.
 
 Use `openshell_server_service_discovery_report_failures_total` to identify gateway rejections and processing timeouts. Adding it to the supervisor's `ack_timeout` count can count the same attempt twice. See [Gateway Metrics](/observability/gateway-metrics#service-discovery-metrics).
+
+### Logging
+
+These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `append`, `history`, `watch`, or `invalid`; `code` is the gRPC status name.
+
+| Suffix | Type | Meaning |
+| --- | --- | --- |
+| `log_written_records_total{kind}` | Counter | Successful live appends from supervisor capture, gateway forwarding, and internal diagnostics. Excludes recovered history and startup replay. |
+| `log_written_bytes_total{kind}` | Counter | Encoded NDJSON bytes written for those appends, including envelope and newline. Successful writes do not guarantee fsync. |
+| `log_write_failures_total{kind,reason}` | Counter | Append I/O errors by bounded error kind. Overlaps drop diagnostics. |
+| `log_dropped_total{reason}` | Counter | Capture or storage failures, including `oversize`, `capture_queue_full`, `capture_queue_closed`, `storage_write`, `storage_access`, and `capture_or_storage`. |
+| `log_append_duration_seconds{kind,outcome}` | Histogram | Append duration for `written` or `failed` attempts, including recovery replay attempts. |
+| `log_storage_wait_seconds` | Histogram | Wait for a shared storage operation slot. |
+| `log_requests_total{operation,code}` | Counter | Completed or cancelled requests. |
+| `log_request_duration_seconds{operation,code}` | Histogram | Request lifetime; for a watch, the entire stream lifetime. |
+| `log_active_requests{operation}` | Gauge | Requests currently running. |
+| `log_reader_skipped_records_total` | Counter | Broadcast deliveries missed by lagging watchers. Counts across watchers, not unique records lost from storage. |
+| `log_disk_bytes` | Gauge | Current accounted local log bytes. |
+| `log_evicted_records_total` | Counter | Records evicted by retention. |
+| `log_recovered_records_total` | Counter | Imported recovery records. |
+| `log_recovery_total{outcome}` | Counter | Recovery failures classified as `missing_identity`, `rejected`, or `unavailable`. |
+| `log_mirror_total{outcome}` | Counter | Mirror attempts classified as `written` or `failed`. |
+| `log_directories_collected_total` | Counter | Expired log directories collected. |
+| `log_collection_errors_total` | Counter | Log directory collection failures. |
+
+The existing `log_records_total{origin="capture"}` counts successful capture-worker appends only. Use `log_written_records_total` to measure all live log and event volume. Do not add overlapping write, drop, and forwarding counters to estimate unique lost records.
+
+Measure aggregate records per second per managed sandbox:
+
+```promql
+sum(rate(openshell_supervisor_log_written_records_total[5m]))
+  / clamp_min(sum(openshell_supervisor_sandboxes_managed), 1)
+```
+
+Sum `sandboxes_managed` across scrape targets for the fleet count. During handoff, two replicas can temporarily count the same sandbox. The gauge measures admitted ownership, not readiness.
+
+Calculate fleet append p95 from combined histogram buckets:
+
+```promql
+histogram_quantile(0.95,
+  sum by (le) (rate(openshell_supervisor_log_append_duration_seconds_bucket[5m]))
+)
+```
 
 ### Egress Latency
 
