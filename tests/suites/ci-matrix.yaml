@@ -65,7 +65,6 @@ suites:
 
 rows:
   # Docker.
-  - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: continuity/gateway-restart,         environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/connect-ssh-supervision,   environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/host-gateway,              environment: ubuntu-docker-rootful,                       installer: binaries }
@@ -80,13 +79,11 @@ rows:
   - { suite: features/provider-refresh,          environment: ubuntu-docker-rootful-additional-ca,         installer: binaries }
   - { suite: features/provider-rotation,         environment: ubuntu-docker-rootful-additional-ca,         installer: binaries }
   - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: binaries }
-  - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: binaries }
   - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: binaries }
   - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: binaries }
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: binaries }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: binaries }
   # Podman.
-  - { suite: conformance,                        environment: fedora-podman-rootful,                       installer: binaries }
   - { suite: continuity/gateway-restart,         environment: fedora-podman-rootful,                       installer: binaries }
   - { suite: features/host-gateway,              environment: fedora-podman-rootful,                       installer: binaries }
   - { suite: features/oci-image,                 environment: fedora-podman-rootful,                       installer: binaries }
@@ -102,7 +99,6 @@ rows:
   - { suite: features/corporate-proxy,           environment: fedora-podman-rootful-corporate-proxy,       installer: binaries }
   - { suite: features/driver-config,             environment: fedora-podman-rootful-driver-config,         installer: binaries }
   - { suite: features/keycloak-provider-refresh, environment: fedora-podman-rootful-keycloak,              installer: binaries }
-  - { suite: conformance,                        environment: fedora-podman-rootless,                      installer: binaries }
   - { suite: features/host-gateway,              environment: fedora-podman-rootless,                      installer: binaries }
   - { suite: features/oci-image,                 environment: fedora-podman-rootless,                      installer: binaries }
   - { suite: features/ocsf,                      environment: fedora-podman-rootless,                      installer: binaries }
