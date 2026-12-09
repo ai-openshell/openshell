@@ -1419,7 +1419,7 @@ impl Config {
             mutation_admission_limit_per_caller: DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER,
             mutation_replay_window_seconds: DEFAULT_MUTATION_REPLAY_WINDOW_SECONDS,
             enable_child_sandboxes: false,
-            max_concurrent_children: 10,
+            max_concurrent_children: 100,
             grpc_rate_limit_requests: None,
             grpc_rate_limit_window_secs: None,
             service_routing: ServiceRoutingConfig::default(),

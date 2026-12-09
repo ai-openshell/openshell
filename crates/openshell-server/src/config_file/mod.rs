@@ -202,7 +202,7 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub experimental_enable_child_sandboxes: Option<bool>,
     /// Most children one parent may have at once, counting every child that
-    /// exists. Experimental. Omit for the default of 10; 0 allows none; at
+    /// exists. Experimental. Omit for the default of 100; 0 allows none; at
     /// most 1000.
     #[serde(default)]
     pub experimental_max_concurrent_children: Option<u32>,

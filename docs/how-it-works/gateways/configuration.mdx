@@ -383,7 +383,7 @@ mutation_replay_window_seconds = 86400
 experimental_enable_child_sandboxes = false
 # Experimental. Most children one parent may have at once; 0 allows none.
 # At most 1000.
-experimental_max_concurrent_children = 10
+experimental_max_concurrent_children = 100
 
 # Reject invalid policy generations securely by default. Set
 # "retain_last_valid" only when availability takes priority.
@@ -947,13 +947,13 @@ Delete children before you turn the setting off.
 
 `experimental_max_concurrent_children` limits how many children one parent may have at
 once. Every existing child counts, whatever its state, until it is deleted.
-The default is 10, `0` allows none, and the gateway refuses to start with a
+The default is 100, `0` allows none, and the gateway refuses to start with a
 value above 1000.
 
 ```toml
 [openshell.gateway]
 experimental_enable_child_sandboxes = true
-experimental_max_concurrent_children = 10
+experimental_max_concurrent_children = 100
 ```
 
 The gateway reads both settings at startup. Refer to

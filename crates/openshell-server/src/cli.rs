@@ -6219,8 +6219,8 @@ mem_mib = "not-a-number"
                 let state = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
                 let config_path = state.join("gateway.toml");
                 let cases = [
-                    ("", false, 10),
-                    ("experimental_enable_child_sandboxes = true\n", true, 10),
+                    ("", false, 100),
+                    ("experimental_enable_child_sandboxes = true\n", true, 100),
                     ("experimental_max_concurrent_children = 0\n", false, 0),
                     (
                         "experimental_enable_child_sandboxes = true\nexperimental_max_concurrent_children = 1000\n",
