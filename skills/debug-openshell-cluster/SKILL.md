@@ -446,7 +446,9 @@ For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an
 `OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
-`ContainerExited` is provisional while the supervisor stays connected.
+`PodFailed` resolves 30 seconds after the supervisor disconnects, once a live
+read confirms the container stopped; gateway logs show
+`Sandbox runtime terminated without a main-process result`.
 `Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if
 the deadline passes without a transition to `Ready`. Docker, Podman,
