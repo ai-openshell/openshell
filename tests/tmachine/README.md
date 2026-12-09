@@ -54,6 +54,16 @@ Large static container tarballs (K3s airgap images + `agent-sandbox`/`postgres`/
    - Run `git add` on new files so Nix flakes can see them.
 2. Reference `<base>-<feature>` in `tests/suites/ci-matrix.yaml`.
 
+## When a layer isn't enough
+
+Setup layers only add files: `.deb`/`.rpm` payloads are unpacked without running maintainer scripts or triggers, and `dpkg`/`rpm` don't list those packages. If a feature needs something to run, use the cheapest of:
+
+1. **Boot-time unit in a layer.** Ship the package or script as a file and run it from a oneshot unit with `requiredBy = [ "tmachine-ready.target" ]`. It runs on every boot (session disks are discarded), so keep it fast and idempotent.
+2. **Environment `install` hook.** Return `install = { playbooks = [ ... ]; inputs = { ... }; }` from the feature, as `features/middleware-http-hooks.nix` does. The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change.
+3. **Cached VM-provisioned setup step.** If that work is slow and doesn't depend on the commit, add an optional per-environment setup playbook step using `cached_layer` (`src/qemu/layer.rs`, which already provisions install disks), keyed by `tmachine layer-key` plus the playbooks. Like the pre-Nix setup layers, it is cached per machine, not in Cachix.
+
+Packages installed by these steps are registered with `dpkg`/`rpm`; packages unpacked in layers are not. If an installed package depends on one from a layer, install both in the same step.
+
 ## Common commands
 
 ```shell
