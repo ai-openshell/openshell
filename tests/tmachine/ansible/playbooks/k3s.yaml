@@ -46,9 +46,26 @@
         state: directory
         mode: "0755"
 
+    # QEMU user networking assigns 10.0.2.15 to the guest NIC, whose predictable
+    # name varies by architecture and PCI topology. Look it up so Flannel uses
+    # that interface directly instead of requiring an IPv4 default route during
+    # offline builds (restrict=on omits the DHCPv4 default router while still
+    # advertising IPv6 RA).
+    - name: Find the guest IPv4 interface
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -eu
+          - -c
+          - "ip -4 -o addr show | awk '$4 ~ /^10\\.0\\.2\\.15\\// { print $2; exit }'"
+      register: k3s_ipv4_iface
+      changed_when: false
+      until: k3s_ipv4_iface.rc == 0 and (k3s_ipv4_iface.stdout | trim | length > 0)
+      retries: 15
+      delay: 2
+
     # Pin the base cluster to IPv4 so K3s does not fall back to IPv6 when
-    # offline builds run under QEMU user networking with restrict=on (which
-    # omits the DHCPv4 default router while still advertising IPv6 RA).
+    # offline builds run under QEMU user networking with restrict=on.
     # Playbooks for IPv6 clusters (k3s-ipv6.yaml) overwrite this file.
     - name: Write the IPv4 K3s configuration
       ansible.builtin.copy:
@@ -60,6 +77,7 @@
           node-ip: 10.0.2.15
           cluster-cidr: 10.42.0.0/16
           service-cidr: 10.43.0.0/16
+          flannel-iface: {{ k3s_ipv4_iface.stdout | trim }}
 
     - name: Install K3s
       ansible.builtin.command:
@@ -87,6 +105,19 @@
       until: k3s_ready.rc == 0
       retries: 12
       delay: 5
+
+    - name: Wait for Flannel subnet configuration
+      ansible.builtin.wait_for:
+        path: /run/flannel/subnet.env
+        timeout: 60
+
+    - name: Verify K3s stays active with Flannel configured
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - k3s
+      changed_when: false
 
     - name: Verify K3s node registered with the IPv4 address
       ansible.builtin.command:
