@@ -61,3 +61,28 @@ tests:
     asserts:
       - notExists:
           path: spec.ports[0].appProtocol
+
+  - it: keeps appProtocol grpc on the gateway Service when values from an older release lack the key
+    template: templates/service.yaml
+    set:
+      service.appProtocol: null
+    asserts:
+      - equal:
+          path: spec.ports[0].appProtocol
+          value: grpc
+
+  - it: keeps appProtocol grpc on replica Services when values from an older release lack the key
+    template: templates/replica-services.yaml
+    set:
+      grpcRoute.enabled: true
+      grpcRoute.replicaRouting.enabled: true
+      replicaCount: 2
+      workload.allowMultiReplicaStatefulSet: true
+      server.externalDbSecret: db
+      service.appProtocol: null
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.ports[0].appProtocol
+          value: grpc

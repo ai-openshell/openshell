@@ -16,7 +16,7 @@ spec:
       targetPort: grpc
       protocol: TCP
       name: grpc
-      {{- with $.Values.service.appProtocol }}
+      {{- with include "openshell.serviceAppProtocol" $ }}
       appProtocol: {{ . | quote }}
       {{- end }}
   selector:
