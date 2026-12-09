@@ -22,7 +22,9 @@
 - name: Find environment gateway override files
   ansible.builtin.find:
     paths: /etc/openshell-test/gateway-overrides.d
-    patterns: "*.toml"
+    # The names the gateway_overrides role accepts.
+    patterns: '^[a-z0-9][a-z0-9-]*\.toml$'
+    use_regex: true
     file_type: file
   register: openshell_gateway_override_files
   when:
@@ -41,7 +43,10 @@
   become_user: "{{ openshell_gateway_merge_user | default('root') }}"
   ansible.builtin.find:
     paths: "{{ openshell_gateway_merge_target | dirname }}/gateway.d"
-    patterns: "90-test-overrides*.toml"
+    # Only the names this file installs: the legacy single file and one per
+    # valid override name. Other drop-ins sharing the prefix are left alone.
+    patterns: '^90-test-overrides(-[a-z0-9][a-z0-9-]*)?\.toml$'
+    use_regex: true
     file_type: file
   register: openshell_gateway_installed_overrides
   when:
