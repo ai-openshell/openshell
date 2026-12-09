@@ -76,18 +76,14 @@
   <text x="794" y="218" class="body" style="fill:#d4d4d8">is blocked by the runtime.</text>
 
   <!-- Bottom: Linux Kernel Strip -->
-  <rect x="434" y="316" width="642" height="58" rx="6" fill="#18181b"/>
-  <text x="456" y="350" class="heading" style="font-size:14px; fill:#ffffff">03 / Linux Kernel</text>
-  <text x="588" y="350" class="mono-muted" style="fill:#a1a1aa">host in container · guest in VM</text>
+  <rect x="434" y="302" width="642" height="58" rx="6" fill="#18181b"/>
+  <text x="456" y="336" class="heading" style="font-size:14px; fill:#ffffff">03 / Linux Kernel</text>
+  <text x="588" y="336" class="mono-muted" style="fill:#a1a1aa">host in container · guest in VM</text>
 
-  <rect x="814" y="333" width="72" height="24" rx="4" class="pill-k"/>
-  <text x="850" y="349" text-anchor="middle" class="mono-light">Landlock</text>
-  <rect x="894" y="333" width="112" height="24" rx="4" class="pill-k"/>
-  <text x="950" y="349" text-anchor="middle" class="mono-light">seccomp_unotify</text>
-  <rect x="1014" y="333" width="46" height="24" rx="4" class="pill-k"/>
-  <text x="1037" y="349" text-anchor="middle" class="mono-light">/proc</text>
-
-  <!-- Kernel mediation connectors -->
-  <line x1="550" y1="258" x2="550" y2="312" stroke="#5a8f00" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arr4-g)"/>
-  <line x1="910" y1="258" x2="910" y2="312" stroke="#18181b" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arr4-k)"/>
+  <rect x="814" y="319" width="72" height="24" rx="4" class="pill-k"/>
+  <text x="850" y="335" text-anchor="middle" class="mono-light">Landlock</text>
+  <rect x="894" y="319" width="112" height="24" rx="4" class="pill-k"/>
+  <text x="950" y="335" text-anchor="middle" class="mono-light">seccomp_unotify</text>
+  <rect x="1014" y="319" width="46" height="24" rx="4" class="pill-k"/>
+  <text x="1037" y="335" text-anchor="middle" class="mono-light">/proc</text>
 </svg>
