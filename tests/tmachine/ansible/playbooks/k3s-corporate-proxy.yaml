@@ -55,8 +55,8 @@
 
     # The supervisor reaches the proxy by its URL's host name through cluster
     # DNS, as it would a real corporate proxy: the driver gives supervisor
-    # Pods no host aliases. So cluster DNS resolves the name to the node,
-    # through a server block CoreDNS imports from coredns-custom.
+    # Pods no host aliases (#6407). So cluster DNS resolves the name to the
+    # node, through a server block CoreDNS imports from coredns-custom.
     - name: Discover the K3s node address
       become: true
       ansible.builtin.command:
