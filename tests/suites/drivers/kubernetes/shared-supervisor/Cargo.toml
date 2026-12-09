@@ -11,7 +11,7 @@ repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
 [[test]]
-name = "kubernetes-shared-supervisor"
+name = "kubernetes-shared-supervisor-isolation"
 path = "tests/shared_supervisor.rs"
 harness = false
 

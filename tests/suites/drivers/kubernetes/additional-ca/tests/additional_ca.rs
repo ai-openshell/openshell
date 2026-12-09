@@ -42,46 +42,60 @@ async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
         .command(["sleep", "infinity"])
         .create_ready()
         .await?;
-    let namespace = cluster
-        .sandbox_object(sandbox.name())
-        .await?
+    let object = cluster.sandbox_object(sandbox.name()).await?;
+    let namespace = object
         .metadata
         .namespace
+        .clone()
         .ok_or_else(|| Error::msg("the Sandbox object has no namespace"))?;
     let pods = cluster
         .api_in::<Pod>(&namespace)
-        .list(&ListParams::default().labels(&format!("{SANDBOX_ID_LABEL}={}", sandbox.id())))
+        .list(&ListParams::default())
         .await
-        .kube_context(format!("list the Pods of {}", sandbox.name()))?
+        .kube_context(format!("list the Pods in {namespace}"))?
         .items;
-    let supervisor = with_role(&pods, "supervisor")?;
-    let workload = with_role(&pods, "workload")?;
+    // The driver labels the supervisor Pod with the sandbox ID. The Agent
+    // Sandbox controller creates the workload Pod, named after and owned by
+    // the Sandbox object.
+    let supervisor = with_role(
+        pods.iter()
+            .filter(|pod| label(pod, SANDBOX_ID_LABEL) == Some(sandbox.id())),
+        "supervisor",
+    )?;
+    let workload = with_role(
+        pods.iter().filter(|pod| {
+            pod.metadata.name == object.metadata.name
+                || pod
+                    .metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .any(|owner| Some(owner.uid.as_str()) == object.metadata.uid.as_deref())
+        }),
+        "workload",
+    )?;
 
     let config_map_name = expect_supervisor_mount(supervisor)?;
     expect_absent_from_workload(workload)?;
     let config_map = cluster
         .get_in::<ConfigMap>(&namespace, &config_map_name)
         .await?;
-    let gateway = supervisor
-        .metadata
-        .labels
-        .as_ref()
-        .and_then(|labels| labels.get(GATEWAY_ID))
+    let gateway = label(supervisor, GATEWAY_ID)
         .ok_or_else(|| Error::msg("the supervisor Pod has no gateway label"))?;
     expect_managed(&config_map, gateway)
 }
 
-fn with_role<'a>(pods: &'a [Pod], role: &str) -> Result<&'a Pod> {
+fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
+    pod.metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(key))
+        .map(String::as_str)
+}
+
+fn with_role<'a>(pods: impl Iterator<Item = &'a Pod>, role: &str) -> Result<&'a Pod> {
     let matching: Vec<&Pod> = pods
-        .iter()
-        .filter(|pod| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(BOUNDARY_ROLE))
-                .map(String::as_str)
-                == Some(role)
-        })
+        .filter(|pod| label(pod, BOUNDARY_ROLE) == Some(role))
         .collect();
     match matching.as_slice() {
         [pod] => Ok(pod),

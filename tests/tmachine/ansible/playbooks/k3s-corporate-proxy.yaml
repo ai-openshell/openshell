@@ -2,7 +2,8 @@
 
 # A k3s installer fixture: the corporate proxy (roles/corporate_proxy) on the
 # node, its credentials in a Secret and its CA in a ConfigMap in the release
-# namespace, which files/k3s-values-corporate-proxy.yaml points the gateway at.
+# namespace, which deploy/helm/openshell/ci/values-corporate-proxy.yaml points
+# the gateway at.
 # The corporate-proxy fixture (tests/support/corporate-proxy) reads the
 # variables published below.
 ---

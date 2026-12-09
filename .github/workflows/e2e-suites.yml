@@ -111,7 +111,7 @@ jobs:
             {"environment":"ubuntu-docker-rootful-corporate-proxy","installer":"deb","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootful-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootless-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s-corporate-proxy","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s-corporate-proxy","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04","test_timeout_secs":300},
             {"environment":"ubuntu-docker-rootful-additional-ca","installer":"deb","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootful-additional-ca","installer":"rpm","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},
             {"environment":"fedora-podman-rootless-additional-ca","installer":"rpm","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},

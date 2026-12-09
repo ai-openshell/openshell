@@ -305,7 +305,7 @@ let
       (k3sInstaller {
         name = "k3s-corporate-proxy";
         fixtures = [ "corporate-proxy" ];
-        values = [ "ansible/playbooks/files/k3s-values-corporate-proxy.yaml" ];
+        values = [ (chartValues "values-corporate-proxy.yaml") ];
       })
       # A gateway trusting an additional destination CA whose key the tests
       # read.
