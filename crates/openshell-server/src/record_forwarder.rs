@@ -160,7 +160,7 @@ pub(crate) async fn forward_record(
         })
 }
 
-pub(crate) async fn handle_peer_record(
+pub(crate) fn handle_peer_record(
     state: &Arc<crate::ServerState>,
     request: tonic::Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
 ) -> Result<tonic::Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, tonic::Status>
@@ -667,7 +667,7 @@ mod tests {
                 ));
             request
         };
-        handle_peer_record(&state, request()).await.unwrap();
+        handle_peer_record(&state, request()).unwrap();
         let Some(openshell_core::proto::gateway_message::Payload::ForwardedRecord(record)) =
             rx.try_recv().unwrap().payload
         else {
@@ -676,10 +676,7 @@ mod tests {
         assert!(record.cursor.is_empty());
         drop(rx);
         assert_eq!(
-            handle_peer_record(&state, request())
-                .await
-                .unwrap_err()
-                .code(),
+            handle_peer_record(&state, request()).unwrap_err().code(),
             tonic::Code::Unavailable
         );
     }
@@ -702,7 +699,6 @@ mod tests {
         };
         assert_eq!(
             handle_peer_record(&state, tonic::Request::new(body.clone()))
-                .await
                 .unwrap_err()
                 .code(),
             tonic::Code::PermissionDenied
@@ -717,10 +713,7 @@ mod tests {
                 },
             ));
         assert_eq!(
-            handle_peer_record(&state, request)
-                .await
-                .unwrap_err()
-                .code(),
+            handle_peer_record(&state, request).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
     }
