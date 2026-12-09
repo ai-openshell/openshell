@@ -2282,6 +2282,17 @@ where
                 .exit_code
                 .map_or_else(|| "-".to_string(), |code| code.to_string())
         );
+        if let Some(last_termination) = status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "LastTermination")
+        {
+            println!(
+                "  {} {}",
+                "Last termination:".dimmed(),
+                last_termination.message
+            );
+        }
         println!("  {} {}", "Restart count:".dimmed(), status.restart_count);
         println!(
             "  {} {}",
