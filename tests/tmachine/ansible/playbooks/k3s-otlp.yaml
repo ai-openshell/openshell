@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A k3s installer fixture: an OpenTelemetry Collector the gateway exports
-# traces to (files/k3s-values-otlp.yaml), writing what it receives to a log on
+# traces to (deploy/helm/openshell/ci/values-otlp.yaml), writing what it receives to a log on
 # the node that tests read (tests/support/otlp). The setup layer (k3s.yaml)
 # staged the manifest and its image.
 ---

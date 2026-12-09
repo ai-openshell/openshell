@@ -1070,6 +1070,42 @@ mod tests {
         .expect("render supervisor Pod")
     }
 
+    /// A supervisor Pod whose upstream proxy is `https_proxy`, with
+    /// credentials in `auth_secret` (Secret name, key).
+    fn supervisor_pod_with_upstream_proxy(https_proxy: &str, auth_secret: (&str, &str)) -> Pod {
+        supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Disabled,
+            "{}",
+            "info",
+            600,
+            Some(https_proxy),
+            None,
+            Some(auth_secret),
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod")
+    }
+
     fn tls_env_and_volumes(pod: &Pod) -> (BTreeMap<String, String>, Vec<String>) {
         let spec = pod.spec.as_ref().expect("Pod spec");
         let env = spec.containers[0]
@@ -1225,37 +1261,10 @@ mod tests {
     /// fall back to connecting directly: the Secret volume is required.
     #[test]
     fn supervisor_pod_requires_the_upstream_proxy_auth_secret() {
-        let pod = supervisor_pod(
-            "sandbox",
-            &SandboxRuntimeNames::new("pair"),
-            "pair",
-            "demo",
-            "gateway",
-            "supervisor:latest",
-            None,
-            "sandbox-sa",
-            1000,
-            1000,
-            &[],
-            "https://gateway:8080",
-            SupervisorClientTls::Disabled,
-            "{}",
-            "info",
-            600,
-            Some("https://proxy.example:3128"),
-            None,
-            Some(("corp-proxy-auth", "proxy-auth")),
-            false,
-            false,
-            false,
-            &[],
-            None,
-            None,
-            owner(),
-            &[],
-            None,
-        )
-        .expect("render supervisor Pod");
+        let pod = supervisor_pod_with_upstream_proxy(
+            "https://proxy.example:3128",
+            ("corp-proxy-auth", "proxy-auth"),
+        );
         let spec = pod.spec.expect("Pod spec");
         let volume = spec
             .volumes

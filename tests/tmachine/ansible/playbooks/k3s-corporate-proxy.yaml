@@ -16,6 +16,15 @@
   pre_tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
+
+    # Cluster DNS resolves the proxy's host name below; an IP needs no entry,
+    # and the entry would do nothing.
+    - name: Require a host name for the proxy
+      ansible.builtin.assert:
+        that:
+          - corporate_proxy_host is not match('^[0-9.]+$')
+          - "':' not in corporate_proxy_host"
+        fail_msg: corporate_proxy_host must be a host name for the cluster DNS entry
   roles:
     - corporate_proxy
   tasks:
@@ -31,12 +40,10 @@
       register: k3s_corporate_proxy_ca_pem
 
     - name: Give the gateway the proxy credentials and CA
-      become: true
-      ansible.builtin.command:
-        argv: [/usr/local/bin/k3s, kubectl, --namespace, openshell, apply, --filename, "-"]
-        stdin: "{{ manifests | to_nice_yaml }}"
+      ansible.builtin.include_tasks: k3s-apply.yaml
       vars:
-        manifests:
+        k3s_apply_namespace: openshell
+        k3s_apply_manifest:
           apiVersion: v1
           kind: List
           items:
@@ -73,12 +80,10 @@
       delay: 2
 
     - name: Resolve the proxy host name to the node in cluster DNS
-      become: true
-      ansible.builtin.command:
-        argv: [/usr/local/bin/k3s, kubectl, --namespace, kube-system, apply, --filename, "-"]
-        stdin: "{{ manifest | to_nice_yaml }}"
+      ansible.builtin.include_tasks: k3s-apply.yaml
       vars:
-        manifest:
+        k3s_apply_namespace: kube-system
+        k3s_apply_manifest:
           apiVersion: v1
           kind: ConfigMap
           metadata:

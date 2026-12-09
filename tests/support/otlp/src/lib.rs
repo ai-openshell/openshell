@@ -36,6 +36,8 @@ pub use openshell_otel_test_support::relay::{
 
 pub const LOG_ENV: &str = "OPENSHELL_TEST_OTLP_LOG";
 pub const ENDPOINT_ENV: &str = "OPENSHELL_TEST_OTLP_ENDPOINT";
+/// OTLP's `Status.code` for an error.
+const STATUS_CODE_ERROR: i64 = 2;
 
 /// String resource attributes, keyed by name.
 pub type Attributes = HashMap<String, String>;
@@ -52,7 +54,7 @@ pub struct Span {
     pub error: bool,
     /// The string attributes of the resource the span arrived with. A
     /// duplicated key keeps its last value.
-    pub attributes: Attributes,
+    pub resource_attributes: Attributes,
     /// Keys that resource carried more than once.
     pub duplicate_resource_keys: Vec<String>,
 }
@@ -177,8 +179,9 @@ fn collect_spans(request: &Value, names: &[&str], spans: &mut Vec<Span>) {
                         span_attributes: string_attributes(&span["attributes"]),
                         // OTLP/JSON writes the code as a number; accept its
                         // enum name too.
-                        error: code == 2 || code == "STATUS_CODE_ERROR",
-                        attributes: attributes.clone(),
+                        error: code.as_i64() == Some(STATUS_CODE_ERROR)
+                            || code.as_str() == Some("STATUS_CODE_ERROR"),
+                        resource_attributes: attributes.clone(),
                         duplicate_resource_keys: duplicate_resource_keys.clone(),
                     });
                 }
@@ -241,7 +244,10 @@ mod tests {
             panic!("expected two spans: {spans:?}");
         };
         assert_eq!(failed.trace_id, "0af7651916cd43dd8448eb211c80319c");
-        assert_eq!(failed.attributes["service.name"], "openshell-gateway");
+        assert_eq!(
+            failed.resource_attributes["service.name"],
+            "openshell-gateway"
+        );
         assert_eq!(
             failed.span_attributes,
             Attributes::from([("sandbox.name".to_string(), "demo".to_string())])

@@ -11,10 +11,10 @@
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
-use kube_support::kube::Api;
 use kube_support::kube::api::ListParams;
+use kube_support::kube::{Api, Resource};
 use kube_support::{Cluster, KubeResultExt as _, SANDBOX_ID_LABEL, k8s_openapi};
-use testkit::{Context, Poll, ResultExt as _, poll_until};
+use testkit::{Context, Poll, ResultExt as _, Sandbox, poll_until};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -33,8 +33,10 @@ async fn detached_no_keep_sandbox_leaves_no_kubernetes_objects(
 ) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
-    let mut sandboxes = Vec::new();
+    let mut ephemerals = Vec::new();
     for (suffix, code) in [("ez", 0), ("ef", 17)] {
+        // The builder knows the sandbox's name before it exists, so the main
+        // command can wait for a file named after it.
         let builder = cx.cli_sandbox(suffix);
         let release_path = format!("/sandbox/.ephemeral-release-{}", builder.name());
         let script =
@@ -44,28 +46,41 @@ async fn detached_no_keep_sandbox_leaves_no_kubernetes_objects(
             .command(["sh", "-c", &script])
             .create()
             .await?;
-        sandboxes.push((sandbox, release_path, code));
+        ephemerals.push(Ephemeral {
+            sandbox,
+            release_path,
+            code,
+        });
     }
 
     let mut ids = Vec::new();
-    for (sandbox, release_path, _) in &sandboxes {
-        sandbox.wait_ready().await?;
-        ids.push(sandbox.id().to_string());
-        sandbox
-            .exec(["touch", release_path.as_str()])
+    for ephemeral in &ephemerals {
+        ephemeral.sandbox.wait_ready().await?;
+        ids.push(ephemeral.sandbox.id().to_string());
+        ephemeral
+            .sandbox
+            .exec(["touch", ephemeral.release_path.as_str()])
             .await?
             .success()?;
     }
-    for ((sandbox, _, code), id) in sandboxes.iter().zip(&ids) {
-        sandbox
+    for (ephemeral, id) in ephemerals.iter().zip(&ids) {
+        let exited = format!("ephemeral sandbox exited {}", ephemeral.code);
+        ephemeral
+            .sandbox
             .wait_absent(CLEANUP_TIMEOUT)
             .await
-            .context(format!("ephemeral sandbox exited {code}"))?;
-        expect_no_objects(&cluster, id)
-            .await
-            .context(format!("ephemeral sandbox exited {code}"))?;
+            .context(exited.clone())?;
+        expect_no_objects(&cluster, id).await.context(exited)?;
     }
     Ok(())
+}
+
+/// A `--no-keep` sandbox whose main command exits `code` once
+/// `release_path` exists.
+struct Ephemeral {
+    sandbox: Sandbox,
+    release_path: String,
+    code: i32,
 }
 
 /// Wait until no Pod or `Sandbox` object in any namespace carries the
@@ -79,25 +94,19 @@ async fn expect_no_objects(cluster: &Cluster, id: &str) -> testkit::Result {
         CLEANUP_TIMEOUT,
         Duration::from_secs(1),
         async || {
-            let mut left: Vec<String> = pods
+            let pods = pods
                 .list(&selector)
                 .await
                 .kube_context(format!("list Pods of sandbox {id}"))?
-                .items
-                .into_iter()
-                .filter_map(|pod| pod.metadata.name.map(|name| format!("Pod {name}")))
+                .items;
+            let objects = objects
+                .list(&selector)
+                .await
+                .kube_context(format!("list Sandbox objects of sandbox {id}"))?
+                .items;
+            let left: Vec<String> = named("Pod", pods)
+                .chain(named("Sandbox", objects))
                 .collect();
-            left.extend(
-                objects
-                    .list(&selector)
-                    .await
-                    .kube_context(format!("list Sandbox objects of sandbox {id}"))?
-                    .items
-                    .into_iter()
-                    .filter_map(|object| {
-                        object.metadata.name.map(|name| format!("Sandbox {name}"))
-                    }),
-            );
             Ok(if left.is_empty() {
                 Poll::Ready(())
             } else {
@@ -106,4 +115,15 @@ async fn expect_no_objects(cluster: &Cluster, id: &str) -> testkit::Result {
         },
     )
     .await
+}
+
+/// `kind name` for each named object in `objects`.
+fn named<K: Resource>(kind: &str, objects: Vec<K>) -> impl Iterator<Item = String> {
+    objects.into_iter().filter_map(move |object| {
+        object
+            .meta()
+            .name
+            .clone()
+            .map(|name| format!("{kind} {name}"))
+    })
 }

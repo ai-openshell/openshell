@@ -11,6 +11,7 @@
 //! dropped (#5917).
 
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube_support::kube::api::ListParams;
 use kube_support::{Cluster, KubeResultExt as _, SANDBOX_ID_LABEL, k8s_openapi};
 use testkit::{Context, Error, Result};
@@ -59,7 +60,7 @@ async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
     // the Sandbox object.
     let supervisor = with_role(
         pods.iter()
-            .filter(|pod| label(pod, SANDBOX_ID_LABEL) == Some(sandbox.id())),
+            .filter(|pod| label(&pod.metadata, SANDBOX_ID_LABEL) == Some(sandbox.id())),
         "supervisor",
     )?;
     let workload = with_role(
@@ -80,13 +81,13 @@ async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
     let config_map = cluster
         .get_in::<ConfigMap>(&namespace, &config_map_name)
         .await?;
-    let gateway = label(supervisor, GATEWAY_ID)
+    let gateway = label(&supervisor.metadata, GATEWAY_ID)
         .ok_or_else(|| Error::msg("the supervisor Pod has no gateway label"))?;
     expect_managed(&config_map, gateway)
 }
 
-fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
-    pod.metadata
+fn label<'a>(metadata: &'a ObjectMeta, key: &str) -> Option<&'a str> {
+    metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(key))
@@ -95,7 +96,7 @@ fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
 
 fn with_role<'a>(pods: impl Iterator<Item = &'a Pod>, role: &str) -> Result<&'a Pod> {
     let matching: Vec<&Pod> = pods
-        .filter(|pod| label(pod, BOUNDARY_ROLE) == Some(role))
+        .filter(|pod| label(&pod.metadata, BOUNDARY_ROLE) == Some(role))
         .collect();
     match matching.as_slice() {
         [pod] => Ok(pod),
@@ -212,16 +213,10 @@ fn mounts_ca(container: &Container) -> bool {
 /// the CA, and its generation is the CA's digest.
 fn expect_managed(config_map: &ConfigMap, gateway: &str) -> Result {
     let name = config_map.metadata.name.as_deref().unwrap_or_default();
-    let label = |key: &str| {
-        config_map
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.get(key))
-            .map(String::as_str)
-    };
+    let metadata = &config_map.metadata;
     testkit::ensure!(
-        label("openshell.ai/managed-by") == Some("openshell") && label(GATEWAY_ID) == Some(gateway),
+        label(metadata, "openshell.ai/managed-by") == Some("openshell")
+            && label(metadata, GATEWAY_ID) == Some(gateway),
         "ConfigMap {name} should be labelled as managed by gateway {gateway}: {:?}",
         config_map.metadata.labels
     );
@@ -248,15 +243,7 @@ fn expect_managed(config_map: &ConfigMap, gateway: &str) -> Result {
             )));
         }
     };
-    let digest = openshell_crypto::sha256(ca.as_bytes())
-        .map_err(|error| Error::msg(format!("hash the CA: {error}")))?;
-    let expected = format!(
-        "sha256:{}",
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    let expected = generation_of(ca)?;
     let generation = config_map
         .metadata
         .annotations
@@ -267,4 +254,13 @@ fn expect_managed(config_map: &ConfigMap, gateway: &str) -> Result {
         "ConfigMap {name} generation {generation:?} is not the digest of its CA, {expected}"
     );
     Ok(())
+}
+
+/// The generation the gateway records for a CA bundle, `sha256:<hex>`,
+/// computed here independently of the driver.
+fn generation_of(ca: &str) -> Result<String> {
+    let digest = openshell_crypto::sha256(ca.as_bytes())
+        .map_err(|error| Error::msg(format!("hash the CA: {error}")))?;
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("sha256:{hex}"))
 }

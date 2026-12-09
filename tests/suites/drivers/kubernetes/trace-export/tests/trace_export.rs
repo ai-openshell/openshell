@@ -42,36 +42,10 @@ async fn gateway_and_driver_spans_reach_the_collector(cx: &mut Context) -> testk
         Duration::from_secs(1),
         async || {
             let spans = collector.spans(&[GATEWAY_REQUEST, DRIVER_RPC, DRIVER_PROVISION])?;
-            let Some(provision) = spans.iter().find(|span| {
-                is(span, DRIVER_SERVICE, DRIVER_PROVISION)
-                    && span.span_attributes.get("sandbox.name").map(String::as_str)
-                        == Some(sandbox.name())
-            }) else {
-                return Ok(Poll::Pending(format!(
-                    "no {DRIVER_SERVICE} span {DRIVER_PROVISION} for the sandbox"
-                )));
-            };
-            let Some(client) = spans.iter().find(|span| {
-                is(span, GATEWAY_SERVICE, DRIVER_RPC) && span.trace_id == provision.trace_id
-            }) else {
-                return Ok(Poll::Pending(format!(
-                    "no {GATEWAY_SERVICE} span {DRIVER_RPC} in trace {}",
-                    provision.trace_id
-                )));
-            };
-            let Some(request) = spans
-                .iter()
-                .find(|span| is(span, GATEWAY_SERVICE, GATEWAY_REQUEST))
-            else {
-                return Ok(Poll::Pending(format!(
-                    "no {GATEWAY_SERVICE} span {GATEWAY_REQUEST}"
-                )));
-            };
-            Ok(Poll::Ready((
-                provision.clone(),
-                client.clone(),
-                request.clone(),
-            )))
+            Ok(match find_spans(&spans, sandbox.name()) {
+                Ok(found) => Poll::Ready(found),
+                Err(missing) => Poll::Pending(missing),
+            })
         },
     )
     .await?;
@@ -82,13 +56,44 @@ async fn gateway_and_driver_spans_reach_the_collector(cx: &mut Context) -> testk
     Ok(())
 }
 
-fn is(span: &Span, service: &str, name: &str) -> bool {
-    span.name == name && span.attributes.get("service.name").map(String::as_str) == Some(service)
+/// The driver's provision span for `sandbox`, the gateway's driver RPC
+/// client span in the same trace, and the gateway's request span, or which
+/// one hasn't arrived.
+fn find_spans(spans: &[Span], sandbox: &str) -> Result<(Span, Span, Span), String> {
+    let provision = find(spans, DRIVER_SERVICE, DRIVER_PROVISION, |span| {
+        span.span_attributes.get("sandbox.name").map(String::as_str) == Some(sandbox)
+    })?;
+    let client = find(spans, GATEWAY_SERVICE, DRIVER_RPC, |span| {
+        span.trace_id == provision.trace_id
+    })?;
+    let request = find(spans, GATEWAY_SERVICE, GATEWAY_REQUEST, |_| true)?;
+    Ok((provision.clone(), client.clone(), request.clone()))
+}
+
+/// The first `service` span named `name` that `matches`.
+fn find<'a>(
+    spans: &'a [Span],
+    service: &str,
+    name: &str,
+    matches: impl Fn(&Span) -> bool,
+) -> Result<&'a Span, String> {
+    spans
+        .iter()
+        .find(|span| {
+            span.name == name
+                && span
+                    .resource_attributes
+                    .get("service.name")
+                    .map(String::as_str)
+                    == Some(service)
+                && matches(span)
+        })
+        .ok_or_else(|| format!("no matching {service} span {name} yet"))
 }
 
 /// `span` succeeded and carries the resource of a Kubernetes gateway.
 fn expect_exported(span: &Span) -> testkit::Result {
-    let resource = &span.attributes;
+    let resource = &span.resource_attributes;
     let non_empty = |key: &str| resource.get(key).is_some_and(|value| !value.is_empty());
     if span.error {
         return Err(Error::msg(format!(

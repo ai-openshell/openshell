@@ -312,13 +312,13 @@ let
       (k3sInstaller {
         name = "k3s-additional-ca";
         fixtures = [ "additional-ca" ];
-        values = [ "ansible/playbooks/files/k3s-values-additional-ca.yaml" ];
+        values = [ (chartValues "values-additional-ca.yaml") ];
       })
       # A gateway exporting traces to an OTLP collector.
       (k3sInstaller {
         name = "k3s-otlp";
         fixtures = [ "otlp" ];
-        values = [ "ansible/playbooks/files/k3s-values-otlp.yaml" ];
+        values = [ (chartValues "values-otlp.yaml") ];
       })
       # A one-member shared supervisor pool that tests scale with Helm.
       (k3sInstaller {
