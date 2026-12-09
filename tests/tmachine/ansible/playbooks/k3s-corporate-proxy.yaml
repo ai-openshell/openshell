@@ -53,6 +53,63 @@
               data:
                 ca.crt: "{{ k3s_corporate_proxy_ca_pem.content | b64decode }}"
 
+    # The supervisor reaches the proxy by its URL's host name through cluster
+    # DNS, as it would a real corporate proxy: the driver gives supervisor
+    # Pods no host aliases. So cluster DNS resolves the name to the node,
+    # through a server block CoreDNS imports from coredns-custom.
+    - name: Discover the K3s node address
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: k3s_corporate_proxy_node
+      changed_when: false
+      until: k3s_corporate_proxy_node.rc == 0 and k3s_corporate_proxy_node.stdout.split() | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Resolve the proxy host name to the node in cluster DNS
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, kubectl, --namespace, kube-system, apply, --filename, "-"]
+        stdin: "{{ manifest | to_nice_yaml }}"
+      vars:
+        manifest:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: coredns-custom
+          data:
+            openshell-corporate-proxy.server: |
+              {{ corporate_proxy_host }}:53 {
+                  hosts {
+                      {{ k3s_corporate_proxy_node.stdout.split()[0] }} {{ corporate_proxy_host }}
+                  }
+              }
+
+    - name: Restart CoreDNS to load the server block
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, kubectl, --namespace, kube-system, rollout, restart, deployment/coredns]
+
+    - name: Wait for CoreDNS
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace
+          - kube-system
+          - rollout
+          - status
+          - deployment/coredns
+          - --timeout=180s
+      changed_when: false
+
     - name: Publish corporate proxy test variables
       ansible.builtin.include_tasks: test-env.yaml
       vars:
