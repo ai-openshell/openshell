@@ -7,7 +7,7 @@ description: "How the openshell-sandbox shim confines agents on Linux across con
 keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, BPF LSM, Kubernetes, MicroVM"
 ---
 
-`openshell-sandbox` is a small shim that runs inside the workload alongside the agent. It sits between the trusted supervisor and the untrusted agent: it starts the agent, manages exec, terminal streams, signals, and exit codes, locks down what the agent can touch, and forwards network requests to the supervisor.
+`openshell-sandbox` is a small shim that runs inside the workload alongside the agent. Like a container runtime shim (such as `containerd-shim` or `conmon`), it sits between the control side and the workload process: it starts the agent, owns its lifecycle (exec, terminal streams, signals, and exit codes), and stays alive as its parent. Inside OpenShell, it also applies Linux kernel confinement and forwards network requests to the trusted supervisor.
 
 ![OpenShell sandbox shim diagram showing the trusted supervisor connected over the Sandbox Protocol to the openshell-sandbox shim inside a container or VM isolation boundary, where the shim spawns and mediates the agent workload.](../../images/openshell-sandbox-shim.svg)
 
