@@ -8,7 +8,23 @@
   layers,
   ...
 }:
+let
+  layer = layers.mkLayer {
+    name = "feature-config-push";
+    spec = {
+      files = [
+        (layers.gatewayOverrideFile "config-push" ''
+          [openshell.gateway]
+          config_delivery_mode = "push"
+        '')
+        (layers.testEnvFile "config-push" {
+          OPENSHELL_TEST_CONFIG_DELIVERY_MODE = "push";
+        })
+      ];
+    };
+  };
+in
 {
   bases = dockerBases;
-  layers = [ layers.featureConfigPush ];
+  layers = _: [ layer ];
 }

@@ -21,8 +21,6 @@ pub struct Machine {
     pub kernel: PathBuf,
     pub initrd: PathBuf,
     pub rootfs_layer: PathBuf,
-    #[serde(default)]
-    pub selinux: bool,
 }
 
 #[derive(Clone, Deserialize)]

@@ -4,6 +4,7 @@
 {
   e2fsprogs,
   lib,
+  libarchive,
   rustPlatform,
 }:
 
@@ -22,7 +23,10 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
-  nativeCheckInputs = [ e2fsprogs ];
+  nativeCheckInputs = [
+    e2fsprogs
+    libarchive
+  ];
   # `qemu::cleanup::tests` sends SIGHUP to the test process.
   checkFlags = [ "--test-threads=1" ];
 }

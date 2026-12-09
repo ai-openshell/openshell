@@ -21,10 +21,6 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    - name: Import OpenBao image into K3s
-      ansible.builtin.shell:
-        cmd: gzip -dc /mnt/tmachine-inputs/openbao.tar.gz | /usr/local/bin/k3s ctr --namespace k8s.io images import -
-
     - name: Create the fixture namespaces
       ansible.builtin.include_tasks: k3s-namespace.yaml
       vars:

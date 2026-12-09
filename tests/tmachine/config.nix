@@ -77,6 +77,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       driver = "docker";
+      rootless = false;
       layers = [
         layers.bootCommon
         layers.bootUbuntu
@@ -95,6 +96,7 @@ let
     fedora-podman-rootful = {
       machine = "fedora";
       driver = "podman";
+      rootless = false;
       layers = [
         layers.bootCommon
         layers.bootFedora
@@ -104,6 +106,7 @@ let
     fedora-podman-rootless = {
       machine = "fedora";
       driver = "podman";
+      rootless = true;
       layers = [
         layers.bootCommon
         layers.bootFedora
@@ -119,12 +122,13 @@ let
 
   envOf =
     name: base: extra:
+    assert pkgs.lib.assertMsg (
+      !(extra ? inputsDisk && base ? inputsDisk)
+    ) "environment ${name}: both base and feature specify inputsDisk";
     {
       inherit name;
       inherit (base) machine;
-      layers = map (p: "${p}") (
-        base.layers ++ (extra.layers or [ ]) ++ (if extra ? layersFor then extra.layersFor base else [ ])
-      );
+      layers = map (p: "${p}") (base.layers ++ (if extra ? layers then extra.layers base else [ ]));
     }
     // pkgs.lib.optionalAttrs (extra ? inputsDisk || base ? inputsDisk) {
       inputs_disk = "${extra.inputsDisk or base.inputsDisk}";
@@ -135,7 +139,7 @@ let
 
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # Each feature is a file, features/<feature>.nix, that returns the bases it
-  # supports plus either Nix file layers (and optional inputsDisk) or an
+  # supports plus `layers = base: [...]` (and optional `inputsDisk`) or an
   # install-time playbook hook for commit-under-test binaries.
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
@@ -145,6 +149,8 @@ let
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
       import (./features + "/${file}") {
         inherit
+          pkgs
+          guestInputs
           dockerBases
           podmanBases
           muslTarget
@@ -165,23 +171,48 @@ let
   # applies the mode through /etc/openshell-test/gateway-overrides.d. They
   # also configure an additional destination CA, whose delivery the Podman
   # driver suite in ai-openshell/desktop checks in each mode.
-  podmanUsernsModes = [
-    "default"
-    "auto"
-    "keep-id"
-    "private"
-  ];
+  podmanUsernsSettings = {
+    default = null;
+    auto = ''
+      [openshell.drivers.podman]
+      userns = "auto"
+    '';
+    keep-id = ''
+      [openshell.drivers.podman]
+      userns = "keep-id"
+    '';
+    private = ''
+      [openshell.drivers.podman]
+      userns = "private"
+      uidmap = ["0:0:1", "1:1:65535"]
+      gidmap = ["0:0:1", "1:1:65535"]
+    '';
+  };
+  podmanUsernsLayerFor =
+    mode:
+    let
+      settings = podmanUsernsSettings.${mode};
+    in
+    layers.mkLayer {
+      name = "feature-podman-userns-${mode}";
+      spec = {
+        files =
+          pkgs.lib.optional (settings != null) (layers.gatewayOverrideFile "podman-userns" settings)
+          ++ [
+            (layers.testEnvFile "podman-userns" {
+              OPENSHELL_TEST_PODMAN_USERNS = mode;
+            })
+          ];
+      };
+    };
   podmanUsernsEnvironments = pkgs.lib.concatMap (
     baseName:
     map (
       userns:
       envOf "${baseName}-userns-${userns}" bases.${baseName} {
-        layers = [
-          (layers.featurePodmanUsernsFor userns)
-          layers.featureAdditionalCa
-        ];
+        layers = base: [ (podmanUsernsLayerFor userns) ] ++ features.additional-ca.layers base;
       }
-    ) podmanUsernsModes
+    ) (builtins.attrNames podmanUsernsSettings)
   ) podmanBases;
 
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
@@ -191,14 +222,12 @@ let
         kernel = "${images.ubuntu}/vmlinuz";
         initrd = "${images.ubuntu}/initrd";
         rootfs_layer = "${images.ubuntu}/rootfs.tar.zst";
-        selinux = false;
       }
       {
         name = "fedora";
         kernel = "${images.fedora}/vmlinuz";
         initrd = "${images.fedora}/initrd";
         rootfs_layer = "${images.fedora}/rootfs.tar.zst";
-        selinux = true;
       }
     ];
 
@@ -360,8 +389,8 @@ let
       pkgs.ansible
       pkgs.e2fsprogs
       pkgs.git
+      pkgs.libarchive
       pkgs.sshpass
-      pkgs.zstd
     ];
     text = ''
       root=$(git rev-parse --show-toplevel)
@@ -384,8 +413,8 @@ let
       pkgs.coreutils
       pkgs.e2fsprogs
       pkgs.git
+      pkgs.libarchive
       pkgs.sshpass
-      pkgs.zstd
       rustToolchain
     ];
     runtimeEnv =

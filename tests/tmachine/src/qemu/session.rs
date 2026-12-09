@@ -56,9 +56,9 @@ const SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 const SSH_READY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long one probe for SSH readiness may take.
 const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `tmachine-ready.target` has to reach active after SSH comes up.
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(300);
-const GUEST_READY_INTERVAL: Duration = Duration::from_secs(1);
+/// How long `sudo systemctl start tmachine-ready.target` may block (slightly
+/// above `JobTimeoutSec=300` on the target so systemd's timeout fires first).
+const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// The longest [`Session::exec`] and the file copies wait for a command.
 /// Use [`Session::exec_timeout`] for commands that run longer, such as a
@@ -186,63 +186,43 @@ async fn wait_for_ssh(vm: &mut QemuVm) -> Result<()> {
     }
 }
 
-const CHECK_READY_SCRIPT: &str = r#"
-state=$(systemctl is-active tmachine-ready.target 2>/dev/null || true)
-if [ "$state" = "active" ]; then
-  exit 0
-fi
-if [ "$state" = "activating" ]; then
-  exit 10
-fi
-for unit in $(systemctl list-dependencies --plain --no-legend tmachine-ready.target 2>/dev/null); do
-  if [ "$(systemctl is-failed "$unit" 2>/dev/null || true)" = "failed" ]; then
-    echo "FAILED_UNIT:$unit"
-    sudo -n journalctl -u "$unit" --no-pager -n 50 2>&1 || true
-    exit 20
-  fi
-done
-echo "STATE:$state"
-exit 10
-"#;
-
 async fn wait_for_ready_target(vm: &mut QemuVm) -> Result<()> {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = vm.try_wait() {
-            bail!("QEMU exited with {status} while waiting for tmachine-ready.target");
-        }
-        let output = ssh_exec_timeout(&["sh", "-c", CHECK_READY_SCRIPT], SSH_PROBE_TIMEOUT).await?;
-        match output.status.code() {
-            Some(0) => return Ok(()),
-            Some(20) => {
-                bail!(
-                    "tmachine-ready.target dependency failed:\n{}",
-                    String::from_utf8_lossy(&output.stdout).trim()
-                );
-            }
-            _ if started.elapsed() < GUEST_READY_TIMEOUT => {
-                tokio::time::sleep(GUEST_READY_INTERVAL).await;
-            }
-            _ => {
-                let diag = ssh_exec_timeout(
-                    &[
-                        "sh",
-                        "-c",
-                        "systemctl status tmachine-ready.target --no-pager; systemctl list-jobs --no-pager",
-                    ],
-                    SSH_PROBE_TIMEOUT,
-                )
-                .await
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-                bail!(
-                    "tmachine-ready.target did not become active within {GUEST_READY_TIMEOUT:?}:\n{}",
-                    diag.trim()
-                );
-            }
-        }
+    let output = ssh_exec_timeout(
+        &["sudo", "-n", "systemctl", "start", "tmachine-ready.target"],
+        GUEST_READY_TIMEOUT,
+    )
+    .await;
+    if let Some(status) = vm.try_wait() {
+        bail!("QEMU exited with {status} while waiting for tmachine-ready.target");
     }
+    let output = output?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let diag = ssh_exec_timeout(
+        &[
+            "sudo",
+            "-n",
+            "sh",
+            "-c",
+            "systemctl --failed --no-pager; \
+             systemctl status tmachine-ready.target --no-pager; \
+             for u in $(systemctl --failed --plain --no-legend | awk '{print $1}'); do \
+               echo \"=== $u ===\"; journalctl -u \"$u\" --no-pager -n 50; \
+             done",
+        ],
+        SSH_PROBE_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    .unwrap_or_default();
+    bail!(
+        "tmachine-ready.target failed ({}): {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim(),
+        diag.trim()
+    );
 }
 
 /// Request a clean systemd power-off over SSH so cached layers flush all
@@ -341,37 +321,72 @@ async fn scp(src: &str, dst: &str) -> Result<()> {
     Ok(())
 }
 
-/// Quote an argument for a POSIX shell.
+/// Quote an argument for the remote POSIX shell that SSH runs commands in.
 fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':' | b'=')
-        })
-    {
-        return arg.to_string();
+    let safe = !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@,+%".contains(&b));
+    if safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
     }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::*;
 
     #[test]
-    fn shell_quote_handles_plain_empty_and_special_args() {
-        assert_eq!(shell_quote("plain-arg_1/2:3=4"), "plain-arg_1/2:3=4");
+    fn leaves_plain_arguments_unquoted() {
+        assert_eq!(shell_quote("cargo-nextest"), "cargo-nextest");
+        assert_eq!(shell_quote("/var/lib/x.tar.zst"), "/var/lib/x.tar.zst");
+        assert_eq!(shell_quote("KEY=value"), "KEY=value");
+    }
+
+    #[test]
+    fn quotes_shell_metacharacters() {
+        assert_eq!(
+            shell_quote("binary(a) | binary(b)"),
+            "'binary(a) | binary(b)'"
+        );
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
         assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("two words"), "'two words'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn escapes_single_quotes() {
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn the_askpass_script_prints_the_guest_password() {
+        let script = askpass_script().unwrap();
+        let output = std::process::Command::new(script).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), SSH_PASSWORD);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_that_outlives_its_timeout_is_an_error_and_is_killed() {
+        let mut command = Command::new("sleep");
+        command.arg("60").kill_on_drop(true);
+        let started = Instant::now();
+        let error = output_within(command, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_within_its_timeout_returns_its_output() {
+        let mut command = Command::new("echo");
+        command.arg("hi");
+        let output = output_within(command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
     }
 }

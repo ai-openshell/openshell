@@ -57,17 +57,7 @@ def main() -> None:
     spec_edits = data.get("cdi_scenario_spec_edits", {})
     common_checks = data.get("cdi_scenario_common_checks", [])
 
-    dirs = [
-        {"path": FIXTURE_ROOT.lstrip("/"), "mode": "0755"},
-        {"path": FIXTURE_FILES_ROOT.lstrip("/"), "mode": "0755"},
-        {"path": SCENARIO_DIR.lstrip("/"), "mode": "0755"},
-        {"path": "etc/cdi", "mode": "0755"},
-        {"path": "etc/openshell-test", "mode": "0755"},
-        {"path": "etc/openshell-test/gateway-overrides.d", "mode": "0755"},
-        {"path": "etc/openshell-test/env.d", "mode": "0755"},
-        {"path": "etc/systemd/system/multi-user.target.wants", "mode": "0755"},
-        {"path": "etc/systemd/system/tmachine-ready.target.requires", "mode": "0755"},
-    ]
+    dirs = []
     files = []
     fifos = []
 
@@ -138,7 +128,7 @@ def main() -> None:
     # Host device node + SELinux socket directory label preparation unit
     device_unit = f"""[Unit]
 Description=OpenShell tmachine CDI host device node fixture
-After=local-fs.target
+After=local-fs.target systemd-tmpfiles-setup.service
 Before=openshell-cdi-echo.service tmachine-ready.target
 
 [Service]
@@ -192,7 +182,7 @@ Before=tmachine-ready.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for _ in $(seq 1 150); do [ -c /dev/tmachine-cdi-null ] && [ -S {SCENARIO_DIR}/socket/echo.sock ] && exit 0; sleep 0.1; done; exit 1'
+ExecStart=/usr/local/libexec/openshell-test/wait-for socket {SCENARIO_DIR}/socket/echo.sock --timeout 15
 
 [Install]
 WantedBy=tmachine-ready.target

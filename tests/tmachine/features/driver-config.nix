@@ -9,7 +9,26 @@
   layers,
   ...
 }:
+let
+  layerFor =
+    driver:
+    layers.mkLayer {
+      name = "feature-driver-config-${driver}";
+      spec = {
+        files = [
+          (layers.gatewayOverrideFile "driver-config" ''
+            [openshell.drivers.${driver}]
+            allow_driver_config = true
+            enable_bind_mounts = true
+
+            [openshell.drivers.${driver}.resource_admission]
+            enabled = false
+          '')
+        ];
+      };
+    };
+in
 {
   bases = dockerBases ++ podmanBases;
-  layersFor = base: [ (layers.featureDriverConfigFor base.driver) ];
+  layers = base: [ (layerFor base.driver) ];
 }

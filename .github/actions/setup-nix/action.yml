@@ -9,10 +9,6 @@ inputs:
     description: Token used to write build outputs to Cachix
     required: false
     default: ""
-  skip-push:
-    description: Configure Cachix auth without starting automatic post-build pushes
-    required: false
-    default: "false"
 
   prepare-shell:
     description: Prepare the development shell, retrying once on failure
@@ -40,7 +36,7 @@ runs:
       with:
         name: openshell
         authToken: ${{ inputs.cachix-auth-token }}
-        skipPush: ${{ inputs.cachix-auth-token == '' || inputs.skip-push == 'true' }}
+        skipPush: ${{ inputs.cachix-auth-token == '' }}
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'

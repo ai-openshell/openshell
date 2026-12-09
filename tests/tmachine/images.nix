@@ -59,10 +59,6 @@ let
             cp "$VMLINUZ" /mnt/out/vmlinuz
           fi
 
-          if [ -f "/boot/config-''${KVER}" ]; then
-            cp "/boot/config-''${KVER}" /mnt/out/kconfig
-          fi
-
           if command -v dracut >/dev/null 2>&1; then
             INITRD_SRC="/boot/initramfs-''${KVER}.img"
             if [ -f "$INITRD_SRC" ] && command -v lsinitrd >/dev/null 2>&1 && lsinitrd "$INITRD_SRC" | grep -q 'ext4\.ko'; then
@@ -77,10 +73,6 @@ let
           else
             INITRD_SRC="$(find /boot -maxdepth 2 \( -name 'initrd*' -o -name 'initramfs*' \) -type f | head -n1)"
             cp "$INITRD_SRC" /mnt/out/initrd
-          fi
-
-          if [ -f /etc/selinux/targeted/contexts/files/file_contexts ]; then
-            cp /etc/selinux/targeted/contexts/files/file_contexts /mnt/out/file_contexts
           fi
 
           for _ in $(seq 1 10); do
@@ -114,6 +106,7 @@ let
             --exclude='./var/cache/libdnf5/*' \
             --exclude='./var/log/journal/*' \
             --exclude='./var/log/*.log' \
+            --exclude='./etc/NetworkManager/system-connections/*' \
             -C / \
             -cf /mnt/out/rootfs.tar . || tar_rc=$?
 
@@ -220,11 +213,6 @@ let
 
         debugfs -R "dump /vmlinuz $out/vmlinuz" out.ext4
         debugfs -R "dump /initrd $out/initrd" out.ext4
-        for opt in file_contexts kconfig; do
-          if debugfs -R "stat /$opt" out.ext4 2>/dev/null | grep -q "Inode:"; then
-            debugfs -R "dump /$opt $out/$opt" out.ext4
-          fi
-        done
 
         debugfs -R "dump /rootfs.tar rootfs.tar" out.ext4
         zstd -T0 -3 -f rootfs.tar -o "$out/rootfs.tar.zst"

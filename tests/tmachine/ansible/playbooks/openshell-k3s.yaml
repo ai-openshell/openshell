@@ -66,10 +66,6 @@
         - supervisor
         - e2e-python
 
-    - name: Import Agent Sandbox image into K3s
-      ansible.builtin.shell:
-        cmd: gzip -dc /mnt/tmachine-inputs/agent-sandbox.tar.gz | /usr/local/bin/k3s ctr --namespace k8s.io images import -
-
     - name: Copy OpenShell Helm chart
       ansible.builtin.copy:
         src: "{{ openshell_helm_chart }}"

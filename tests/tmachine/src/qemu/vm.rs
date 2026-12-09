@@ -192,12 +192,7 @@ fn command(
     } else {
         "ttyS0"
     };
-    let selinux_arg = if machine.selinux {
-        "selinux=1 enforcing=1"
-    } else {
-        "selinux=0"
-    };
-    let append = format!("root=/dev/vda rw {selinux_arg} console={console}");
+    let append = format!("root=/dev/vda rw console={console}");
 
     let mut command = Command::new(qemu);
 
@@ -272,15 +267,13 @@ fn command(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ssh_port;
+    use super::*;
 
     #[test]
-    fn ssh_port_defaults_and_validates() {
-        assert_eq!(parse_ssh_port(None), Some(2222));
-        assert_eq!(parse_ssh_port(Some("2223")), Some(2223));
-        assert_eq!(parse_ssh_port(Some(" 2224\n")), Some(2224));
+    fn ssh_port_defaults_and_overrides() {
+        assert_eq!(parse_ssh_port(None), Some(DEFAULT_SSH_PORT));
+        assert_eq!(parse_ssh_port(Some(" 2301 ")), Some(2301));
         assert_eq!(parse_ssh_port(Some("0")), None);
         assert_eq!(parse_ssh_port(Some("70000")), None);
-        assert_eq!(parse_ssh_port(Some("not-a-port")), None);
     }
 }

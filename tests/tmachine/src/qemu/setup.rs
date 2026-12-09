@@ -62,16 +62,14 @@ pub async fn setup(machine: &Machine, environment: &Environment) -> Result<PathB
 /// The cache key that names the environment's local ext4 rootfs
 /// (`disks/setup/<key>.ext4`).
 ///
-/// Keyed solely by the assembler version, virtual disk size, SELinux flag, and
-/// Nix store paths of the layer tarballs (which are already content-addressed
-/// by Nix).
+/// Keyed solely by the assembler version, virtual disk size, and Nix store
+/// paths of the layer tarballs (which are already content-addressed by Nix).
 pub fn setup_layer_key(machine: &Machine, environment: &Environment) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(ASSEMBLER_VERSION.as_bytes());
     hasher.update(b"\0");
     hasher.update(DEFAULT_DISK_SIZE.as_bytes());
     hasher.update(b"\0");
-    hasher.update(&[u8::from(machine.selinux)]);
 
     let update_path = |hasher: &mut Hasher, path: &std::path::Path| {
         let bytes = path.as_os_str().as_encoded_bytes();

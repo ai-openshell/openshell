@@ -53,8 +53,9 @@
           cargo-nextest
           # Assemble Debian artifacts on macOS and Linux.
           dpkg
-          # Build and inspect ext4 images in VM driver tests.
+          # Build and inspect ext4 images in VM driver and tmachine tests.
           e2fsprogs
+          libarchive
           git
           # Required to find packages.
           pkg-config
