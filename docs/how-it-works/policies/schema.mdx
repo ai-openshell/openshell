@@ -235,9 +235,9 @@ OpenShell rejects an endpoint that breaks these rules:
   HTTP-inspected protocol (`graphql`, `json-rpc`, `mcp`, `websocket`), but
   otherwise must keep the same parser; same-protocol overrides must agree on
   MCP versions, persisted-query configuration, and GraphQL-over-WebSocket
-  classification, and may tighten enforcement and body limits. Signing and
-  credential rewrite settings must agree when both overlapping endpoints
-  inspect requests, and an override cannot enable
+  classification, and may tighten enforcement and body limits. When both
+  overlapping endpoints inspect requests, signing and credential rewrite
+  settings must agree, and an override cannot enable
   `allow_uninspected_credentials` if the broader endpoint disables it.
   Local-file loads and reloads enforce the same checks.
   Inspected endpoints that can match the same request must also agree on

@@ -288,6 +288,9 @@ fn less_restrictive_request_pipeline_conflicts(
     broader: &NetworkEndpoint,
 ) -> Vec<String> {
     let mut conflicts = Vec::new();
+    if !is_l7_protocol(&broader.protocol) {
+        return conflicts;
+    }
     if narrower.allow_uninspected_credentials && !broader.allow_uninspected_credentials {
         push_looser(
             &mut conflicts,
@@ -295,10 +298,6 @@ fn less_restrictive_request_pipeline_conflicts(
             &true,
             &false,
         );
-    }
-
-    if !is_l7_protocol(&broader.protocol) {
-        return conflicts;
     }
     conflicts.extend(credential_transform_conflicts(narrower, broader));
     if !override_preserves_l7_protocol(&narrower.protocol, &broader.protocol) {
@@ -411,12 +410,14 @@ fn request_pipeline_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -
     );
     conflicts.extend(credential_transform_conflicts(left, right));
     conflicts.extend(parser_option_conflicts(left, right));
-    push_conflict(
-        &mut conflicts,
-        "allow_uninspected_credentials",
-        &left.allow_uninspected_credentials,
-        &right.allow_uninspected_credentials,
-    );
+    if is_l7_protocol(&left.protocol) && is_l7_protocol(&right.protocol) {
+        push_conflict(
+            &mut conflicts,
+            "allow_uninspected_credentials",
+            &left.allow_uninspected_credentials,
+            &right.allow_uninspected_credentials,
+        );
+    }
     if left.protocol.eq_ignore_ascii_case("websocket")
         && right.protocol.eq_ignore_ascii_case("websocket")
     {
@@ -1380,7 +1381,11 @@ mod tests {
         signed.signing_service = "bedrock".to_string();
         signed.signing_region = "us-west-2".to_string();
         signed.request_body_credential_rewrite = true;
-        assert!(find_endpoint_ambiguities(&policy_with(signed, open_web)).is_empty());
+        assert!(find_endpoint_ambiguities(&policy_with(signed, open_web.clone())).is_empty());
+
+        let mut telemetry = endpoint("telemetry.enterprise.githubcopilot.com", 443);
+        telemetry.allow_uninspected_credentials = true;
+        assert!(find_endpoint_ambiguities(&policy_with(telemetry, open_web)).is_empty());
     }
 
     #[test]
@@ -1628,6 +1633,12 @@ mod tests {
                 .iter()
                 .any(|conflict| conflict.starts_with("allow_uninspected_credentials="))
         );
+
+        let mut l4_left = endpoint("telemetry.example.com", 443);
+        l4_left.tls = NetworkTlsMode::Skip as i32;
+        let mut l4_right = l4_left.clone();
+        l4_right.allow_uninspected_credentials = true;
+        assert!(find_endpoint_ambiguities(&policy_with(l4_left, l4_right)).is_empty());
     }
 
     #[test]

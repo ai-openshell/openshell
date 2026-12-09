@@ -195,7 +195,8 @@ endpoint:
   `graphql`.
 - Uses `enforcement: audit` when the broader endpoint enforces.
 - Relaxes encoded-slash handling, body limits, MCP tool-name validation, or the
-  guard against uninspected credential traffic.
+  guard against uninspected credential traffic when the broader endpoint
+  inspects requests.
 
 When both overlapping endpoints inspect requests, they must keep signing and
 credential rewrite settings equal. When they share a protocol, they must also
