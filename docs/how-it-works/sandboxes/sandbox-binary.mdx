@@ -53,20 +53,7 @@ Instead, OpenShell runs the shim with zero Linux capabilities under Kubernetes R
 - **Blocked syscalls (seccomp BPF):** Alongside `seccomp_unotify`, the shim blocks risky syscalls in the child, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and replacing the seccomp filter.
 - **Outer network fence:** The runtime blocks direct egress from the workload. On Kubernetes, a `NetworkPolicy` allows only the paired supervisor pod to reach the workload's boundary port and drops all other traffic.
 
-## VM Enforcement (BPF LSM Seal)
-
-<Note>
-VM-native BPF LSM enforcement is actively rolling out for VM-backed sandboxes (starting with Kubernetes configured with a VM `RuntimeClass` such as Kata Containers and the standalone VM driver). Until your runtime enables it, VM-backed sandboxes use the capability-free model above.
-</Note>
-
-Because a VM gives each sandbox its own guest kernel behind a hypervisor boundary, the shim does not need to force the workload into a single non-root UID with zero capabilities to protect the host. That lets VM sandboxes run workloads that need real guest root (`UID 0`), mounts, or nested namespaces (such as `bwrap`, Chromium, or SWE-bench images) while keeping the same supervisor policy guarantees:
-
-- **Namespace isolation:** The shim isolates the workload inside dedicated PID, mount (`pivot_root`), cgroup, and loopback-only network namespaces.
-- **Boot-once frozen BPF LSM seal:** At guest boot, the shim loads and freezes (`BPF_MAP_FREEZE`) a set of BPF LSM hooks inside the guest kernel. Those hooks protect the shim process itself, block tampering (`bpf()`, `AF_VSOCK`, `init_net`, and runtime mounts), and enforce live-reloadable filesystem policy (`read_only`, `read_write`, and shadow-mount prevention).
-- **Minimal capability drop and seccomp:** The shim drops only kernel-escape capabilities (`CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_PERFMON`, `CAP_BPF`) while keeping standard root capabilities for the workload. A minimal child seccomp filter blocks `io_uring_*` and nested `seccomp_unotify` listeners.
-- **Same network mediation:** Outbound TCP and DNS traffic still flows through networking-only `seccomp_unotify` (`ADDFD`) and binary identity checks back to the supervisor.
-
-## Host Kernel and Node Requirements
+### Host Kernel and Node Requirements
 
 For container sandboxes, the shim runs a quick self-check at startup to make sure the host kernel, container runtime, and pod spec support everything capability-free enforcement needs.
 
@@ -100,6 +87,21 @@ cat /proc/sys/kernel/yama/ptrace_scope
 | `3` | Blocks all ptrace and `/proc/<tid>/mem` access. | No (`/proc/<tid>/mem` fails on shared-kernel containers). |
 
 If `ptrace_scope` is `1` and `/proc/<tid>/mem` still returns `EACCES`, check whether an AppArmor profile, SELinux policy, or container runtime policy on the node is blocking `/proc/<tid>/mem` inside pods.
+
+## VM Enforcement (BPF LSM Seal)
+
+<Note>
+VM-native BPF LSM enforcement is actively rolling out for VM-backed sandboxes (starting with Kubernetes configured with a VM `RuntimeClass` such as Kata Containers and the standalone VM driver). Until your runtime enables it, VM-backed sandboxes use the capability-free model above.
+</Note>
+
+Because a VM gives each sandbox its own guest kernel behind a hypervisor boundary, the shim does not need to force the workload into a single non-root UID with zero capabilities to protect the host. That lets VM sandboxes run workloads that need real guest root (`UID 0`), mounts, or nested namespaces (such as `bwrap`, Chromium, or SWE-bench images) while keeping the same supervisor policy guarantees:
+
+- **Namespace isolation:** The shim isolates the workload inside dedicated PID, mount (`pivot_root`), cgroup, and loopback-only network namespaces.
+- **Boot-once frozen BPF LSM seal:** At guest boot, the shim loads and freezes (`BPF_MAP_FREEZE`) a set of BPF LSM hooks inside the guest kernel. Those hooks protect the shim process itself, block tampering (`bpf()`, `AF_VSOCK`, `init_net`, and runtime mounts), and enforce live-reloadable filesystem policy (`read_only`, `read_write`, and shadow-mount prevention).
+- **Minimal capability drop and seccomp:** The shim drops only kernel-escape capabilities (`CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_PERFMON`, `CAP_BPF`) while keeping standard root capabilities for the workload. A minimal child seccomp filter blocks `io_uring_*` and nested `seccomp_unotify` listeners.
+- **Same network mediation:** Outbound TCP and DNS traffic still flows through networking-only `seccomp_unotify` (`ADDFD`) and binary identity checks back to the supervisor.
+
+These controls run entirely inside the guest kernel (requiring BPF LSM and `seccomp_unotify` in the guest image), with no host sysctl changes required.
 
 ## Running on Hardened Clusters
 
