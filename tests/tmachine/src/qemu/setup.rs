@@ -86,7 +86,7 @@ pub(super) async fn pin_store_path(nix_bin: &Path, store_path: &Path) -> Result<
     Ok(RootedPath::new(canonical, root_dir))
 }
 
-async fn realise_nix_path_with(
+pub(super) async fn realise_nix_path_with(
     store_path: &Path,
     installable: &str,
     nix_bin: &Path,

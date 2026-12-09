@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,10 +11,10 @@ use serde::Serialize;
 use tempfile::{Builder, tempdir};
 use tokio::process::Command;
 
-use crate::config::{Environment, Installer};
+use crate::config::{Environment, Installer, Stage};
 
 use super::setup::{
-    RootedPath, find_repo_root, first_output_line, pin_store_path, realise_nix_path_rooted,
+    RootedPath, find_repo_root, first_output_line, pin_store_path, realise_nix_path_with,
     setup_rooted, verify_rooted_path,
 };
 
@@ -62,27 +62,15 @@ pub(super) async fn install_rooted(
         return Ok(setup_disk);
     }
 
-    let mut raw_inputs = environment.install.inputs.clone();
-    raw_inputs.extend(installer.stage.inputs.clone());
-
     let mut held_roots = Vec::new();
-    let mut staged_inputs = prepare_inputs(Path::new("nix"), &raw_inputs, &mut held_roots).await?;
-    for (name, nix_input) in environment
-        .install
-        .nix_inputs
-        .iter()
-        .chain(installer.stage.nix_inputs.iter())
-    {
-        let rooted = realise_nix_path_rooted(
-            &nix_input.path,
-            &format!(".#tmachine-inputs.{}", nix_input.attr),
-        )
-        .await
-        .with_context(|| format!("realise nix input {name:?} ({})", nix_input.attr))?;
-        let path_str = path_to_utf8(rooted.path(), name)?;
-        held_roots.push(rooted);
-        staged_inputs.insert(name.clone(), SpecInput::StorePath { value: path_str });
-    }
+    let staged_inputs = resolve_install_inputs_with(
+        Path::new("nix"),
+        &environment.install,
+        &installer.stage,
+        Path::new("/nix/store"),
+        &mut held_roots,
+    )
+    .await?;
 
     let backing = path_to_utf8(setup_disk.path(), "setup disk")?;
     held_roots.push(setup_disk);
@@ -166,12 +154,38 @@ async fn build_install_layer_with(
     Ok(RootedPath::new(canonical, boot_root_dir))
 }
 
-async fn prepare_inputs(
+async fn resolve_install_inputs_with(
     nix_bin: &Path,
-    inputs: &BTreeMap<String, PathBuf>,
+    env_install: &Stage,
+    installer_stage: &Stage,
+    store_prefix: &Path,
     held_roots: &mut Vec<RootedPath>,
 ) -> Result<BTreeMap<String, SpecInput>> {
-    prepare_inputs_with_store_prefix(nix_bin, inputs, Path::new("/nix/store"), held_roots).await
+    // Apply input precedence before preparing or validating any paths:
+    // installer overrides environment, and lazy nix_inputs override ordinary
+    // inputs so a shadowed local artifact path is never accessed.
+    let mut merged_nix_inputs = env_install.nix_inputs.clone();
+    merged_nix_inputs.extend(installer_stage.nix_inputs.clone());
+
+    let mut merged_inputs = env_install.inputs.clone();
+    merged_inputs.extend(installer_stage.inputs.clone());
+    merged_inputs.retain(|name, _| !merged_nix_inputs.contains_key(name));
+
+    let mut staged =
+        prepare_inputs_with_store_prefix(nix_bin, &merged_inputs, store_prefix, held_roots).await?;
+    for (name, nix_input) in merged_nix_inputs {
+        let rooted = realise_nix_path_with(
+            &nix_input.path,
+            &format!(".#tmachine-inputs.{}", nix_input.attr),
+            nix_bin,
+        )
+        .await
+        .with_context(|| format!("realise nix input {name:?} ({})", nix_input.attr))?;
+        let path_str = path_to_utf8(rooted.path(), &name)?;
+        held_roots.push(rooted);
+        staged.insert(name, SpecInput::StorePath { value: path_str });
+    }
+    Ok(staged)
 }
 
 async fn prepare_inputs_with_store_prefix(
@@ -183,26 +197,28 @@ async fn prepare_inputs_with_store_prefix(
     let mut staged = BTreeMap::new();
     for (name, path) in inputs {
         let entry = if path.starts_with(store_prefix) {
-            let rooted = pin_store_path(nix_bin, path)
+            let canonical = pin_store_input(nix_bin, path, store_prefix, held_roots)
                 .await
                 .with_context(|| format!("pin Nix store input {name:?} from {}", path.display()))?;
-            let value = path_to_utf8(rooted.path(), name)?;
-            held_roots.push(rooted);
-            SpecInput::StorePath { value }
+            SpecInput::StorePath {
+                value: path_to_utf8(&canonical, name)?,
+            }
         } else if path.exists() {
             let canonical = std::fs::canonicalize(path)
                 .with_context(|| format!("resolve input {name:?} from {}", path.display()))?;
             if canonical.starts_with(store_prefix) {
-                let rooted = pin_store_path(nix_bin, &canonical).await.with_context(|| {
-                    format!(
-                        "pin Nix store input {name:?} resolved from {} ({})",
-                        path.display(),
-                        canonical.display()
-                    )
-                })?;
-                let value = path_to_utf8(rooted.path(), name)?;
-                held_roots.push(rooted);
-                SpecInput::StorePath { value }
+                let pinned = pin_store_input(nix_bin, &canonical, store_prefix, held_roots)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "pin Nix store input {name:?} resolved from {} ({})",
+                            path.display(),
+                            canonical.display()
+                        )
+                    })?;
+                SpecInput::StorePath {
+                    value: path_to_utf8(&pinned, name)?,
+                }
             } else {
                 SpecInput::LocalPath {
                     value: path_to_utf8(&canonical, name)?,
@@ -224,6 +240,55 @@ async fn prepare_inputs_with_store_prefix(
     Ok(staged)
 }
 
+/// Pin the containing Nix store object for `path` (which may be a top-level
+/// store object or a file/directory nested inside a directory-valued output)
+/// and return the full canonical path so the install spec preserves subpaths.
+async fn pin_store_input(
+    nix_bin: &Path,
+    path: &Path,
+    store_prefix: &Path,
+    held_roots: &mut Vec<RootedPath>,
+) -> Result<PathBuf> {
+    let store_obj = store_object_path(path, store_prefix)?;
+    let rooted = pin_store_path(nix_bin, &store_obj).await?;
+    let pinned_obj = rooted.path().to_path_buf();
+    held_roots.push(rooted);
+
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("resolve Nix store input {}", path.display()))?;
+    ensure!(
+        canonical.starts_with(store_prefix),
+        "Nix store input {} resolved outside {} to {}",
+        path.display(),
+        store_prefix.display(),
+        canonical.display()
+    );
+    let canonical_obj = store_object_path(&canonical, store_prefix)?;
+    if canonical_obj != pinned_obj {
+        let target_root = pin_store_path(nix_bin, &canonical_obj).await?;
+        held_roots.push(target_root);
+    }
+    Ok(canonical)
+}
+
+fn store_object_path(path: &Path, store_prefix: &Path) -> Result<PathBuf> {
+    let rel = path.strip_prefix(store_prefix).with_context(|| {
+        format!(
+            "path {} is not inside Nix store {}",
+            path.display(),
+            store_prefix.display()
+        )
+    })?;
+    let Some(Component::Normal(entry)) = rel.components().next() else {
+        bail!(
+            "path {} does not name a Nix store object under {}",
+            path.display(),
+            store_prefix.display()
+        );
+    };
+    Ok(store_prefix.join(entry))
+}
+
 fn install_build_expr(repo_root: &Path, spec_path: &Path) -> Result<String> {
     let flake_uri = git_file_flake_uri(repo_root)?;
     let spec_path = path_to_utf8(spec_path, "install spec path")?;
@@ -241,7 +306,10 @@ fn git_file_flake_uri(repo_root: &Path) -> Result<String> {
         "repo root {} is not an absolute path",
         repo_root.display()
     );
-    Ok(format!("git+file://{}", percent_encode_url_path(&raw)))
+    Ok(format!(
+        "git+file://{}?shallow=1",
+        percent_encode_url_path(&raw)
+    ))
 }
 
 fn percent_encode_url_path(path: &str) -> String {
@@ -332,11 +400,11 @@ mod tests {
     fn git_file_flake_uri_percent_encodes_spaces_and_reserved_chars() {
         assert_eq!(
             git_file_flake_uri(Path::new("/tmp/OpenShell Dev")).unwrap(),
-            "git+file:///tmp/OpenShell%20Dev"
+            "git+file:///tmp/OpenShell%20Dev?shallow=1"
         );
         assert_eq!(
             git_file_flake_uri(Path::new("/tmp/OpenShell Dev #1 %20?a=b")).unwrap(),
-            "git+file:///tmp/OpenShell%20Dev%20%231%20%2520%3Fa%3Db"
+            "git+file:///tmp/OpenShell%20Dev%20%231%20%2520%3Fa%3Db?shallow=1"
         );
     }
 
@@ -349,7 +417,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             expr,
-            r#"(builtins.getFlake "git+file:///Users/dev/OpenShell%20Dev").legacyPackages.${builtins.currentSystem}.tmachine-install "/tmp/spec.json""#
+            r#"(builtins.getFlake "git+file:///Users/dev/OpenShell%20Dev?shallow=1").legacyPackages.${builtins.currentSystem}.tmachine-install "/tmp/spec.json""#
         );
     }
 
@@ -367,9 +435,14 @@ mod tests {
         inputs.insert("environment_driver".to_string(), PathBuf::from("docker"));
 
         let mut held_roots = Vec::new();
-        let staged = prepare_inputs(&nix_stub, &inputs, &mut held_roots)
-            .await
-            .unwrap();
+        let staged = prepare_inputs_with_store_prefix(
+            &nix_stub,
+            &inputs,
+            Path::new("/nix/store"),
+            &mut held_roots,
+        )
+        .await
+        .unwrap();
         assert!(held_roots.is_empty());
         assert_eq!(
             staged.get("openshell_deb"),
@@ -432,6 +505,129 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn prepare_inputs_pins_containing_store_object_for_nested_file() {
+        let dir = tempdir().unwrap();
+        let store_prefix = dir.path().join("fake-nix-store");
+        std::fs::create_dir_all(&store_prefix).unwrap();
+        let canonical_prefix = std::fs::canonicalize(&store_prefix).unwrap();
+
+        let store_dir = canonical_prefix.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fixtures");
+        let fixture = store_dir.join("sub").join("postgres-fixture.yaml");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::write(&fixture, b"kind: ConfigMap\n").unwrap();
+
+        let local_link = dir.path().join("linked-fixture.yaml");
+        std::os::unix::fs::symlink(&fixture, &local_link).unwrap();
+
+        let nix_stub = dir.path().join("nix-pin-stub");
+        write_executable(
+            &nix_stub,
+            "#!/bin/sh\nset -eu\n# args: build --out-link <link> --print-out-paths <store_path>\nln -s \"$5\" \"$3\"\nprintf '%s\\n' \"$5\"\n",
+        );
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("direct_fixture".to_string(), fixture.clone());
+        inputs.insert("linked_fixture".to_string(), local_link);
+
+        let mut held_roots = Vec::new();
+        let staged = prepare_inputs_with_store_prefix(
+            &nix_stub,
+            &inputs,
+            &canonical_prefix,
+            &mut held_roots,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(held_roots.len(), 2);
+        assert!(held_roots.iter().all(|root| root.path() == store_dir));
+        let expected = SpecInput::StorePath {
+            value: fixture.to_str().unwrap().to_string(),
+        };
+        assert_eq!(staged.get("direct_fixture"), Some(&expected));
+        assert_eq!(staged.get("linked_fixture"), Some(&expected));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_install_inputs_applies_lazy_precedence_before_validating_local_paths() {
+        use crate::config::NixInput;
+
+        let dir = tempdir().unwrap();
+        let store_prefix = dir.path().join("fake-nix-store");
+        std::fs::create_dir_all(&store_prefix).unwrap();
+        let canonical_prefix = std::fs::canonicalize(&store_prefix).unwrap();
+
+        let env_lazy = canonical_prefix.join("cccccccccccccccccccccccccccccccc-env-lazy.tar");
+        let inst_lazy = canonical_prefix.join("dddddddddddddddddddddddddddddddd-inst-lazy.tar");
+        std::fs::write(&env_lazy, b"env").unwrap();
+        std::fs::write(&inst_lazy, b"inst").unwrap();
+
+        let nix_stub = dir.path().join("nix-stub");
+        write_executable(
+            &nix_stub,
+            "#!/bin/sh\nset -eu\n# args: build --out-link <link> --print-out-paths <store_path>\nln -s \"$5\" \"$3\"\nprintf '%s\\n' \"$5\"\n",
+        );
+
+        let mut env_install = Stage::default();
+        env_install.inputs.insert(
+            "shadowed_artifact".to_string(),
+            PathBuf::from("../../artifacts/does-not-exist.tar"),
+        );
+        env_install.nix_inputs.insert(
+            "shadowed_artifact".to_string(),
+            NixInput {
+                attr: "env-lazy".to_string(),
+                path: env_lazy.clone(),
+            },
+        );
+        env_install.nix_inputs.insert(
+            "overridden_lazy".to_string(),
+            NixInput {
+                attr: "env-lazy".to_string(),
+                path: env_lazy.clone(),
+            },
+        );
+
+        let mut installer_stage = Stage::default();
+        installer_stage.inputs.insert(
+            "overridden_lazy".to_string(),
+            PathBuf::from("../../artifacts/also-missing.tar"),
+        );
+        installer_stage.nix_inputs.insert(
+            "overridden_lazy".to_string(),
+            NixInput {
+                attr: "inst-lazy".to_string(),
+                path: inst_lazy.clone(),
+            },
+        );
+
+        let mut held_roots = Vec::new();
+        let staged = resolve_install_inputs_with(
+            &nix_stub,
+            &env_install,
+            &installer_stage,
+            &canonical_prefix,
+            &mut held_roots,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(held_roots.len(), 2);
+        assert_eq!(
+            staged.get("shadowed_artifact"),
+            Some(&SpecInput::StorePath {
+                value: env_lazy.to_str().unwrap().to_string(),
+            })
+        );
+        assert_eq!(
+            staged.get("overridden_lazy"),
+            Some(&SpecInput::StorePath {
+                value: inst_lazy.to_str().unwrap().to_string(),
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn prepare_inputs_fails_fast_on_missing_file_path() {
         let dir = tempdir().unwrap();
         let nix_stub = dir.path().join("nix-stub");
@@ -444,9 +640,14 @@ mod tests {
         );
 
         let mut held_roots = Vec::new();
-        let err = prepare_inputs(&nix_stub, &inputs, &mut held_roots)
-            .await
-            .unwrap_err();
+        let err = prepare_inputs_with_store_prefix(
+            &nix_stub,
+            &inputs,
+            Path::new("/nix/store"),
+            &mut held_roots,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("references missing file"),
             "unexpected error: {err:#}"

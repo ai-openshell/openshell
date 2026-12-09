@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           has_layers=$(nix eval --impure --raw --expr \
-            'let f = builtins.getFlake ("git+file://" + toString ./.); lp = f.legacyPackages or {}; sys = builtins.currentSystem; in if builtins.hasAttr sys lp && builtins.hasAttr "tmachine-layers" (builtins.getAttr sys lp) then "yes" else "no"')
+            'let f = builtins.getFlake ("git+file://" + toString ./. + "?shallow=1"); lp = f.legacyPackages or {}; sys = builtins.currentSystem; in if builtins.hasAttr sys lp && builtins.hasAttr "tmachine-layers" (builtins.getAttr sys lp) then "yes" else "no"')
           if [[ "${has_layers}" == "yes" ]]; then
             nix build -L --no-link ".#tmachine-layers.${ENVIRONMENT}" ||
               nix build -L --no-link ".#tmachine-layers.${ENVIRONMENT}"

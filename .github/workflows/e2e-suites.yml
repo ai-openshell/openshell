@@ -238,7 +238,7 @@ jobs:
           set -euo pipefail
           installables_raw=$(nix eval --impure --raw --expr '
             let
-              f = builtins.getFlake ("git+file://" + toString ./.);
+              f = builtins.getFlake ("git+file://" + toString ./. + "?shallow=1");
               lp = f.legacyPackages or {};
               sys = builtins.currentSystem;
               env = builtins.getEnv "ENVIRONMENT";
