@@ -2566,7 +2566,8 @@ On Kubernetes, provide a TLS Secret with `tls.crt` and `tls.key` matching
 `*.services.example.com` in each supervisor namespace, and allow your ingress
 clients to reach the app port through NetworkPolicy. The driver mounts the Secret
 only in supervisor containers. Restart supervisors after changing certificates.
-Service discovery uses shared supervisors (`supervisor_topology = "gateway"`).
+Service discovery is experimental and supports only shared supervisors
+(`supervisor_topology = "gateway"`).
 Each supervisor registers its app listener once per host process; later service
 installation reports use the gateway's assignment and attachment records without
 looking up each Kubernetes Sandbox resource. The listener is exposed directly
@@ -2575,6 +2576,10 @@ configured app port. The driver creates no Kubernetes Service for application
 traffic; ingress integrations manage any routing resources they need.
 Existing supervisor processes retain their startup listener configuration until
 restarted.
+
+When upgrading from per-sandbox endpoint resolution to supervisor endpoint
+registration, recreate existing sandboxes. Restarting gateways or supervisors
+does not migrate existing sandbox assignments.
 
 Expose services with the existing commands. For direct listener testing, an
 unnamed service on sandbox `demo` in workspace `default` uses SNI and Host
@@ -2606,8 +2611,10 @@ The discovery API supplies accepted supervisor endpoints. Configure `base_url`
 to publish the application origin; otherwise CLI URLs retain the gateway path.
 
 Enabled supervisors report installed service routes on change and reconnect, and
-retry until acknowledged. The gateway checks declarations and ownership and
-resolves the endpoint through the compute driver. Acknowledged routes have no
+retry until acknowledged. The gateway checks declarations, ownership, and
+attachment evidence, then uses the supervisor's registered app endpoint. The
+compute driver validates that endpoint during supervisor host registration,
+rather than for each service installation report. Acknowledged routes have no
 serving-lease deadline. Reports do not establish application health or external
 ingress readiness, and require no additional reporting port or credentials.
 
