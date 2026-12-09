@@ -1431,7 +1431,11 @@ mod tests {
             ["Bearer token-sandbox-beta"]
         );
         for (instance, sandbox) in [(&mut alpha, "sandbox-alpha"), (&mut beta, "sandbox-beta")] {
-            let line = instance.logs.try_recv().expect("instance log line").line;
+            let openshell_supervisor_process::log_capture::CapturedLine::Native { line, .. } =
+                instance.logs.try_recv().expect("instance log line")
+            else {
+                panic!("expected a native instance log line");
+            };
             assert_eq!(line.sandbox_id, sandbox);
             assert_eq!(line.message, format!("emitted by {sandbox}"));
             assert!(instance.logs.try_recv().is_err());
