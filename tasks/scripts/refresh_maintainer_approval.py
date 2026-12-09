@@ -5,50 +5,25 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import urlencode
 
 
-def api(endpoint, *args):
-    return json.loads(subprocess.check_output(["gh", "api", endpoint, *args]))
+def api(endpoint):
+    return json.loads(subprocess.check_output(["gh", "api", endpoint]))
 
 
 def needs_refresh(event):
     pr = event["pull_request"]
     repo = event["repository"]["full_name"]
     head = event["after"]
-    query = """
-      query($id:ID!) {
-        node(id:$id) { ... on PullRequest {
-          headRefOid
-          timelineItems(last:1,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
-            nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } }
-          }
-        } }
-      }
-    """
-    live = api("graphql", "-f", f"query={query}", "-f", f"id={pr['node_id']}")["data"][
-        "node"
-    ]
-    pushes = live["timelineItems"]["nodes"]
-    if (
-        live["headRefOid"] != head
-        or not pushes
-        or pushes[0]
-        != {"beforeCommit": {"oid": event["before"]}, "afterCommit": {"oid": head}}
-    ):
+    comparison = api(f"repos/{repo}/compare/{event['before']}...{head}?per_page=1")
+    if comparison["status"] not in {"behind", "diverged"}:
         return False
 
-    latest = api(
-        f"repos/{repo}/actions/workflows/maintainer-approval.yml/runs",
-        "--method",
-        "GET",
-        "-f",
-        f"branch={pr['head']['ref']}",
-        "-F",
-        "per_page=1",
-        "--jq",
-        ".workflow_runs[0] // {}",
-    )
-    return bool(latest) and latest["head_sha"] != head
+    query = urlencode({"branch": pr["head"]["ref"], "per_page": 1})
+    runs = api(f"repos/{repo}/actions/workflows/maintainer-approval.yml/runs?{query}")
+    latest = runs["workflow_runs"]
+    return bool(latest) and latest[0]["head_sha"] != head
 
 
 if __name__ == "__main__":
