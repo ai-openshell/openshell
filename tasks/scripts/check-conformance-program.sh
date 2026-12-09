@@ -12,11 +12,17 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 suites="${root}/tests/suites"
-# Program suites: each is a crate whose library registers tests and whose
-# binary is the sole test target (`[lib] test = false`, `[[bin]] harness = false`).
+# Program suites whose binary is the sole test target (`[lib] test = false`,
+# `[[bin]] harness = false`). `continuity` also ships a testkit program plus
+# regular integration tests (such as `tests/probe.rs`), so it is checked for
+# its harness settings and unsupported crate name, not whole-manifest parity.
 program_suites=(
     "conformance:openshell-conformance"
     "workloads:openshell-workloads"
+)
+program_manifests=(
+    "${program_suites[@]}"
+    "continuity:openshell-continuity"
 )
 manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml)
 work="$(mktemp -d)"
@@ -25,7 +31,7 @@ trap 'rm -rf "${work}"' EXIT
 # Cargo metadata includes auto-discovered integration targets, but not their
 # harness settings. Check every suite manifest for the explicit opt-out.
 : > "${work}/crates"
-for entry in "${program_suites[@]}"; do
+for entry in "${program_manifests[@]}"; do
     crate="${entry%%:*}"
     bin="${entry#*:}"
     manifest="${suites}/${crate}/Cargo.toml"
@@ -76,9 +82,8 @@ while IFS= read -r test_name; do
 done < "${work}/entries"
 
 # Accept tmachine rows of every family and the host lanes.
-known="$(yq '.jobs.select.steps[] | select(.id == "rows") | .run' "${root}/.github/workflows/e2e-suites.yml" \
-    | sed -n "/rows='\[/,/^ *\]'/p" | sed "1s/.*rows='//; \$s/'.*//" \
-    | yq -o=json -I=0 'map(.environment + "/" + .installer) + ["docker", "podman", "kubernetes", "vm"]')"
+known="$(yq -o=json -I=0 '[.rows[] | .environment + "/" + .installer]
+    + ["docker", "podman", "kubernetes", "vm"]' "${suites}/ci-matrix.yaml")"
 # shellcheck disable=SC2016 # $name is a yq variable.
 unknown="$(known="${known}" yq -r '[.[].environments[]] | unique | .[]
     | select(. as $name | env(known) | any_c(. == $name) | not)' "${unsupported_file}")"
