@@ -1223,6 +1223,9 @@ impl KubernetesComputeDriver {
                 "dedicated warm supervision cannot place shared generations".into(),
             ));
         }
+        config
+            .validate_dedicated_warm_supervision()
+            .map_err(KubernetesDriverError::Precondition)?;
         Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
 
@@ -1255,12 +1258,6 @@ impl KubernetesComputeDriver {
         supervision: Option<SharedSupervision>,
         network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     ) -> Result<Self, KubernetesDriverError> {
-        if config.warm_pool.enabled && supervision.is_none() {
-            return Err(KubernetesDriverError::Precondition(
-                "warm_pool.enabled requires gateway TLS, launch signing and in-process supervision"
-                    .into(),
-            ));
-        }
         config
             .validate_warm_pools()
             .map_err(KubernetesDriverError::Precondition)?;

@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::config::WarmPoolConfig;
-use openshell_supervisor_control::warm_pool::{
-    WarmPoolEntry, WarmPoolPolicy, WarmPoolState, WarmPoolUpdate,
-};
+use openshell_supervisor_control::warm_pool::{WarmPoolEntry, WarmPoolState, WarmPoolUpdate};
 use std::collections::BTreeSet;
 
 const BURST: usize = 4;
@@ -25,7 +23,7 @@ pub struct WarmPoolReport {
     pub attempted: usize,
     pub failed: usize,
     pub conflicted: bool,
-    pub suspended: bool,
+    pub paused: bool,
 }
 
 #[derive(Clone)]
@@ -42,15 +40,6 @@ fn now_ms() -> i64 {
             .as_millis(),
     )
     .unwrap_or(i64::MAX)
-}
-
-pub(super) fn policy(pool: &WarmPoolConfig) -> WarmPoolPolicy {
-    WarmPoolPolicy {
-        target_size: pool.target_size,
-        max_size: pool.max_size,
-        max_age_secs: pool.max_age_secs,
-        preparation_timeout_secs: pool.preparation_timeout_secs,
-    }
 }
 
 pub(super) fn spec(pool: &WarmPoolConfig) -> SandboxSpec {
@@ -203,12 +192,13 @@ fn plan(
     (actions, report)
 }
 
-/// Every replica reconciles every pool, so each one reports the whole
-/// inventory. Pools whose pass failed keep no stale contribution.
+/// Only the lease holder reports inventory; other replicas report zero, so a
+/// sum across replicas is the whole inventory. Pools whose pass failed keep no
+/// stale contribution.
 fn record_pass(reports: &[WarmPoolReport]) {
     use openshell_supervisor_control::warm_pool::metrics::{
-        LABEL_STATE, OBSERVATION_INCOMPLETE, SPARES, STATE_PENDING, STATE_READY, STATE_RETIRING,
-        SUSPENDED_POOLS,
+        LABEL_STATE, OBSERVATION_INCOMPLETE, PAUSED_POOLS, SPARES, STATE_PENDING, STATE_READY,
+        STATE_RETIRING,
     };
     let total = |count: fn(&WarmPoolReport) -> usize| {
         f64::from(
@@ -225,7 +215,7 @@ fn record_pass(reports: &[WarmPoolReport]) {
     metrics::gauge!(SPARES, LABEL_STATE => STATE_READY).set(total(|r| r.ready));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_PENDING).set(total(|r| r.pending));
     metrics::gauge!(SPARES, LABEL_STATE => STATE_RETIRING).set(total(|r| r.retiring));
-    metrics::gauge!(SUSPENDED_POOLS).set(total(|r| usize::from(r.suspended)));
+    metrics::gauge!(PAUSED_POOLS).set(total(|r| usize::from(r.paused)));
     metrics::gauge!(OBSERVATION_INCOMPLETE).set(if reports.iter().any(|r| r.conflicted) {
         1.0
     } else {
@@ -240,7 +230,7 @@ impl KubernetesComputeDriver {
     ) -> Result<Vec<WarmPoolConfig>, KubernetesDriverError> {
         let settings = &self.config.warm_pool;
         self.warm_supervision()?
-            .warm_pool_targets(sandbox_id, !settings.enabled)
+            .warm_pool_targets(sandbox_id)
             .await
             .map_err(KubernetesDriverError::Message)
             .map(|targets| {
@@ -249,12 +239,8 @@ impl KubernetesComputeDriver {
                     .map(|target| WarmPoolConfig {
                         name: target.pool_id,
                         workspace: target.workspace,
-                        revision: if target.spec.is_none() {
-                            u64::MAX
-                        } else {
-                            settings.revision
-                        },
-                        target_size: if settings.enabled {
+                        draining: target.spec.is_none(),
+                        target_size: if target.spec.is_some() {
                             target.target.min(settings.max_size)
                         } else {
                             0
@@ -335,7 +321,7 @@ impl KubernetesComputeDriver {
         let operator_revoked = namespace.is_none();
         if operator_revoked && snapshot.is_none() {
             return Ok(WarmPoolReport {
-                suspended: true,
+                paused: true,
                 ..Default::default()
             });
         }
@@ -435,12 +421,11 @@ impl KubernetesComputeDriver {
         let mut state = match snapshot {
             Some(snapshot) => snapshot.state,
             None => WarmPoolState {
-                revision: pool.revision,
                 fingerprint: fingerprint
                     .as_ref()
                     .map_err(|error| invalid(&error.to_string()))?
                     .clone(),
-                policy: Some(policy(pool)),
+                draining: pool.draining,
                 entries: Vec::new(),
             },
         };
@@ -448,49 +433,24 @@ impl KubernetesComputeDriver {
             .entries
             .extract_if(.., |entry| reserved.contains(&entry.session_id))
             .collect();
-        let compatible = fingerprint
-            .as_ref()
-            .is_ok_and(|value| *value == state.fingerprint);
-        let desired_policy = policy(pool);
-        if state.revision < pool.revision && (fingerprint.is_ok() || pool.target_size == 0) {
-            if !compatible {
-                for entry in &mut state.entries {
-                    entry.retiring = true;
-                }
+        // The lease holder's configuration is authoritative: a different
+        // runtime digest replaces every unclaimed spare.
+        if let Ok(fingerprint) = &fingerprint
+            && *fingerprint != state.fingerprint
+        {
+            for entry in &mut state.entries {
+                entry.retiring = true;
             }
-            state.revision = pool.revision;
-            if let Ok(fingerprint) = &fingerprint {
-                state.fingerprint.clone_from(fingerprint);
-            }
-            state.policy = Some(desired_policy.clone());
+            state.fingerprint.clone_from(fingerprint);
         }
-        let suspended = operator_revoked
-            || !fingerprint
-                .as_ref()
-                .is_ok_and(|value| *value == state.fingerprint)
-            || state.revision != pool.revision
-            || state.policy.as_ref() != Some(&desired_policy);
-        if suspended {
+        state.draining |= pool.draining;
+        let paused = operator_revoked || fingerprint.is_err();
+        if paused {
             warn!(workspace = %pool.workspace, pool = %pool.name,
-                stored_revision = state.revision, local_revision = pool.revision,
                 error = ?fingerprint.as_ref().err(),
-                "warm provisioning suspended: configuration changed; deploy a higher warm_pool.revision; recorded cleanup continues");
+                "warm provisioning paused; recorded cleanup continues");
         }
-        // A mismatching replica uses the recorded policy only for cleanup. It
-        // cannot refill, resume preparations, or impose its own expiry settings.
         let mut effective = pool.clone();
-        if let Some(policy) = &state.policy {
-            effective.target_size = policy.target_size;
-            effective.max_size = policy.max_size;
-            effective.max_age_secs = policy.max_age_secs;
-            effective.preparation_timeout_secs = policy.preparation_timeout_secs;
-        } else {
-            // Legacy journals have no authoritative lifetime policy. Only finish
-            // existing retirements until an operator publishes a new revision.
-            effective.target_size = u32::MAX;
-            effective.max_age_secs = u64::MAX / 1000;
-            effective.preparation_timeout_secs = u64::MAX / 1000;
-        }
         for entry in &mut state.entries {
             if entry.auth_epoch.is_none() {
                 entry.auth_epoch = preparations
@@ -515,7 +475,7 @@ impl KubernetesComputeDriver {
         effective.max_size = effective
             .max_size
             .saturating_sub(u32::try_from(reserved_entries.len()).unwrap_or(u32::MAX));
-        let prepare = if suspended {
+        let prepare = if paused || state.draining {
             None
         } else {
             trust.as_ref().ok().map(|t| t.auth_epoch)
@@ -535,8 +495,8 @@ impl KubernetesComputeDriver {
                 .get_or_insert_with(|| fallback_namespace.to_owned());
         }
         state.entries.extend(reserved_entries);
-        report.suspended = suspended;
-        let finish_drain = pool.revision == u64::MAX
+        report.paused = paused;
+        let finish_drain = state.draining
             && state.entries.is_empty()
             && actions.is_empty()
             && !recovering
@@ -556,7 +516,7 @@ impl KubernetesComputeDriver {
             // The proposed inventory never committed; do not export it.
             return Ok(WarmPoolReport {
                 conflicted: true,
-                suspended,
+                paused,
                 ..Default::default()
             });
         }
@@ -759,6 +719,8 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    /// Runs on every replica but acts only while this replica holds the
+    /// gateway's reconciler lease, so one writer owns every pool journal.
     pub(in crate::driver) fn spawn_warm_pool_reconciler(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -779,11 +741,13 @@ impl KubernetesComputeDriver {
                 tokio::select! {
                     result = shutdown.changed() => { if result.is_err() || *shutdown.borrow() { break; } }
                     _ = sweep.tick() => {
+                        if !supervision.is_reconciler_leader() { continue; }
                         if let Err(error) = driver.sweep_unjournaled_spares(&supervision).await {
                             warn!(%error, "warm orphan discovery deferred");
                         }
                     }
                     _ = interval.tick() => {
+                        if !supervision.is_reconciler_leader() { record_pass(&[]); continue; }
                         let pools = match driver.template_warm_pools(None).await {
                             Ok(pools) => pools,
                             Err(error) => { warn!(%error, "warm template inventory unavailable"); continue; }

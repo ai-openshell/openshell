@@ -7,7 +7,7 @@ fn pool() -> WarmPoolConfig {
     WarmPoolConfig {
         workspace: "team".into(),
         name: "agents".into(),
-        revision: 1,
+        draining: false,
         target_size: 8,
         max_size: 10,
         max_age_secs: 600,
@@ -25,9 +25,8 @@ fn pool() -> WarmPoolConfig {
 
 fn state() -> WarmPoolState {
     WarmPoolState {
-        revision: 1,
         fingerprint: "a".repeat(64),
-        policy: Some(policy(&pool())),
+        draining: false,
         entries: Vec::new(),
     }
 }
@@ -112,7 +111,7 @@ fn refill_per_pass_bounds_new_spares_and_operations() {
 fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use openshell_supervisor_control::warm_pool::metrics::{
-        OBSERVATION_INCOMPLETE, SPARES, SUSPENDED_POOLS,
+        OBSERVATION_INCOMPLETE, PAUSED_POOLS, SPARES,
     };
 
     let recorder = DebuggingRecorder::new();
@@ -132,13 +131,13 @@ fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let expected = |ready, pending, retiring, suspended| {
+    let expected = |ready, pending, retiring, paused| {
         let spares = |state: &str| (SPARES.to_string(), Some(state.to_string()));
         BTreeMap::from([
             (spares("ready"), ready),
             (spares("pending"), pending),
             (spares("retiring"), retiring),
-            ((SUSPENDED_POOLS.to_string(), None), suspended),
+            ((PAUSED_POOLS.to_string(), None), paused),
             ((OBSERVATION_INCOMPLETE.to_string(), None), 0.0),
         ])
     };
@@ -152,7 +151,7 @@ fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
             WarmPoolReport {
                 ready: 1,
                 retiring: 3,
-                suspended: true,
+                paused: true,
                 ..Default::default()
             },
         ]);
@@ -266,6 +265,11 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     invalid = valid.clone();
     invalid.preparation_timeout_secs = 601;
     assert!(invalid.validate().is_err());
+    invalid = valid.clone();
+    invalid.draining = true;
+    assert!(invalid.validate().is_err());
+    invalid.target_size = 0;
+    invalid.validate().unwrap();
     for rate in [0, 65] {
         invalid = valid.clone();
         invalid.refill_per_pass = rate;
@@ -278,7 +282,6 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     assert!(config.validate_warm_pools().is_ok());
     config.workspace_mode = WorkspaceMode::Managed;
     assert!(config.validate_warm_pools().is_ok());
-    assert!(!config.warm_pool.enabled);
     config.warm_pool.max_size = 257;
     assert!(config.validate_warm_pools().is_err());
     config.warm_pool.max_size = 16;

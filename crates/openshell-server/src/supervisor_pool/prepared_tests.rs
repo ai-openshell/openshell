@@ -76,9 +76,8 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
     let expected_version = previous.as_ref().map(|snapshot| snapshot.resource_version);
     let mut state = previous.map_or_else(
         || WarmPoolState {
-            revision: 1,
             fingerprint: "a".repeat(64),
-            policy: None,
+            draining: false,
             entries: Vec::new(),
         },
         |snapshot| snapshot.state,
