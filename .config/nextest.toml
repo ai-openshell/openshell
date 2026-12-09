@@ -32,8 +32,13 @@ test-group = "kubernetes-ha"
 # they kill members or gateways, or scale the pool. Never run them at once.
 # Test names, not binary(), for the reason above.
 [[profile.e2e-kubernetes.overrides]]
-filter = "test(/^(losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them|scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running|pool_sessions_follow_their_supervisors_gateway|shared_supervisor_acts_as_each_sandboxs_stable_spiffe_identity|supervisors_spread_evenly_across_gateways)$/)"
+filter = "test(/^(losing_a_supervisor_pod_moves_its_sandboxes_without_restarting_them|scaling_a_supervisor_pool_up_and_down_keeps_its_sandboxes_running|pool_sessions_follow_their_supervisors_gateway|shared_supervisor_acts_as_each_sandboxs_stable_spiffe_identity|supervisors_spread_evenly_across_gateways|kubernetes_history_follow_resume_and_supervisor_recovery)$/)"
 test-group = "kubernetes-shared-supervisor-pool"
+
+# Four logging checks include gateway and supervisor recovery waits.
+[[profile.e2e-kubernetes.overrides]]
+filter = "test(/^kubernetes_history_follow_resume_and_supervisor_recovery$/)"
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # Scaling the pool runs two bounded Helm upgrades (up to 6 minutes each), waits
 # for each member to join or leave, and creates sandboxes until one lands on

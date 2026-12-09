@@ -196,6 +196,10 @@ struct Args {
     )]
     log_directory: PathBuf,
 
+    /// JSON supervisor log limits and inactive-history retention settings.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_LOG_SETTINGS", default_value = "{}")]
+    log_settings: String,
+
     /// OTLP collector endpoint for supervisor trace export.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_ENDPOINT)]
     otlp_endpoint: Option<String>,
@@ -218,7 +222,7 @@ struct Args {
     #[arg(long, default_value_t = 0, env = "OPENSHELL_METRICS_PORT")]
     metrics_port: u16,
 
-    /// Explicit address for the shared supervisor's Prometheus /metrics listener.
+    /// Explicit address for the supervisor's Prometheus /metrics listener.
     #[arg(long, env = "OPENSHELL_METRICS_BIND_ADDRESS")]
     metrics_bind_address: Option<std::net::SocketAddr>,
 
@@ -619,6 +623,8 @@ fn main() -> Result<()> {
     );
 
     let mut args = Args::parse();
+    openshell_supervisor_process::log_store::runtime::configure(&args.log_settings)
+        .into_diagnostic()?;
     openshell_supervisor_process::log_store::runtime::set_directory(args.log_directory.clone())
         .into_diagnostic()?;
     if args.mode == SupervisorMode::Shared {
@@ -750,6 +756,43 @@ fn main() -> Result<()> {
     let otlp_layer_provider = otlp_provider.clone();
     let ocsf_layer = ocsf_export.as_ref().map(openshell_otel::OcsfOtlp::layer);
 
+    let metrics_instance_id = args
+        .otlp_metrics_instance_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let metrics_config = args.otlp_metrics_endpoint.as_deref().and_then(|endpoint| {
+        let tls = match openshell_otel::OtlpTls::from_files(
+            args.otlp_metrics_ca_file.as_deref(),
+            args.otlp_metrics_cert_file.as_deref(),
+            args.otlp_metrics_key_file.as_deref(),
+        ) {
+            Ok(tls) => tls,
+            Err(error) => {
+                tracing::warn!(%error, "Supervisor OTLP metrics TLS could not be configured");
+                return None;
+            }
+        };
+        Some(openshell_supervisor::metrics::OtlpMetricsConfig {
+            endpoint,
+            transport: openshell_otel::CollectorTransport {
+                protocol: args.otlp_metrics_protocol.into(),
+                headers: args
+                    .otlp_metrics_headers
+                    .as_ref()
+                    .map_or_else(http::HeaderMap::new, |headers| {
+                        openshell_otel::parse_otlp_headers(headers.expose_secret())
+                    }),
+                tls,
+            },
+            gateway_name: args.gateway_name.as_deref(),
+            instance_id: &metrics_instance_id,
+        })
+    });
+    let metrics = runtime.block_on(openshell_supervisor::metrics::Exporters::start(
+        args.metrics_bind_address,
+        metrics_config.as_ref(),
+    ))?;
+    openshell_supervisor::metrics::set_managed_sandboxes(usize::from(args.sandbox_id.is_some()));
     let exit_code = runtime.block_on(async move {
         openshell_crypto::tls::ensure_default_provider();
         let log_capture_state = if let Some(sandbox_id) = &args.sandbox_id {
@@ -759,6 +802,16 @@ fn main() -> Result<()> {
                     sandbox_id,
                 )
                 .into_diagnostic()?;
+            if let Some(identity) = isolation_inputs
+                .as_ref()
+                .and_then(|(_, _, auth, _, _)| auth.ssh_host_private_key.as_ref())
+            {
+                sink.runtime
+                    .as_ref()
+                    .expect("prepared runtime")
+                    .install_integrity(identity.expose_secret())
+                    .into_diagnostic()?;
+            }
             let layer =
                 openshell_supervisor_process::log_capture::LogLayer::from_sink(sink.clone());
             Some((sink, layer, tokio::spawn(worker.run())))
@@ -947,6 +1000,8 @@ fn main() -> Result<()> {
             }
         }
     });
+    openshell_supervisor::metrics::set_managed_sandboxes(0);
+    runtime.block_on(metrics.shutdown());
     // Flush spans and OCSF records before `process::exit` skips destructors.
     if let Some(export) = ocsf_export {
         runtime.block_on(export.shutdown());

@@ -1780,6 +1780,14 @@ pub fn build_isolation_specs(
         dest: crate::isolation::CONTROL_ROOT.into(),
         options: vec!["rw".into(), "z".into()],
     });
+    supervisor.volumes.push(NamedVolume {
+        name: String::new(),
+        dest: "/var/log/openshell-history".into(),
+        // Initialize ownership for the driver-selected non-root identity.
+        // Buildah may create the image directory as root-owned 0755 even
+        // when COPY --chmod is set on the directory's contents.
+        options: vec!["rw".into(), "z".into(), "U".into()],
+    });
     supervisor.mounts.retain(|mount| {
         trusted_mount(&mount.destination)
             && mount.destination != openshell_core::container_paths::NETNS_MOUNT_ROOT
@@ -2257,7 +2265,23 @@ mod tests {
         assert_eq!(specs.supervisor.secrets.len(), 1);
         assert_eq!(specs.supervisor.secrets[0].source, "jwt");
         assert_eq!(specs.supervisor.secrets[0].uid, 1000);
-        assert_eq!(specs.supervisor.volumes.len(), 2);
+        assert_eq!(specs.supervisor.volumes.len(), 3);
+        let history = specs
+            .supervisor
+            .volumes
+            .iter()
+            .find(|volume| volume.dest == "/var/log/openshell-history")
+            .unwrap();
+        assert!(history.name.is_empty());
+        assert!(history.options.contains(&"rw".into()));
+        assert!(history.options.contains(&"U".into()));
+        assert!(
+            specs
+                .workload
+                .volumes
+                .iter()
+                .all(|volume| volume.dest != history.dest)
+        );
         assert!(specs.workload.volumes[0].options.contains(&"rw".into()));
         assert!(!specs.workload.volumes[0].options.contains(&"nocopy".into()));
         assert!(specs.supervisor.volumes[0].options.contains(&"ro".into()));

@@ -72,7 +72,7 @@ const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 7] = [
+const BUCKETED_HISTOGRAMS: [&str; 9] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
@@ -80,6 +80,8 @@ const BUCKETED_HISTOGRAMS: [&str; 7] = [
     MUTATION_LOCK_WAIT_SECONDS,
     MUTATION_LOCK_HOLD_SECONDS,
     warm_pool::CLAIM_DURATION_SECONDS,
+    "openshell_log_forward_queue_wait_seconds",
+    "openshell_log_forward_duration_seconds",
 ];
 
 /// Existing Prometheus summaries that already use explicit OTLP buckets.
@@ -321,6 +323,7 @@ pub fn install_global_recorder(
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
 /// and `rate()` need.
 pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: Option<u32>) {
+    crate::record_forwarder::describe_metrics();
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -959,6 +962,8 @@ mod tests {
         )
         .record(sample);
 
+        histogram!("openshell_log_forward_queue_wait_seconds").record(sample);
+        histogram!("openshell_log_forward_duration_seconds").record(sample);
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
             assert!(

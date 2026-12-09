@@ -797,7 +797,12 @@ fn log_stream_notice(level: &str, message: String) -> LogLine {
 }
 
 /// Convert a proto `SandboxLogLine` to our display `LogLine`.
-fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
+fn proto_to_log_line(mut log: openshell_core::proto::SandboxLogLine) -> LogLine {
+    if log.provenance == openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32 {
+        log.message = format!("[RECOVERED/UNVERIFIED] {}", log.message);
+        log.fields
+            .insert("log_provenance".into(), "recovered_unverified".into());
+    }
     let source = if log.source.is_empty() {
         "gateway".to_string()
     } else {
@@ -814,6 +819,20 @@ fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
         target: log.target,
         message: log.message,
         fields: log.fields,
+    }
+}
+
+#[cfg(test)]
+mod log_provenance_tests {
+    #[test]
+    fn recovered_logs_are_identifiable_in_the_log_panel_and_fields() {
+        let log = super::proto_to_log_line(openshell_core::proto::SandboxLogLine {
+            message: "historical record".into(),
+            provenance: openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32,
+            ..Default::default()
+        });
+        assert_eq!(log.message, "[RECOVERED/UNVERIFIED] historical record");
+        assert_eq!(log.fields["log_provenance"], "recovered_unverified");
     }
 }
 

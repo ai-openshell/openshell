@@ -352,6 +352,44 @@ warm-hit rate is `sum(rate(openshell_warm_pool_claims_total{outcome="warm"}[5m])
 divided by the same expression without the `outcome` filter. Pools whose pass
 failed are left out of that pass's gauges.
 
+## Sandbox Record Forwarding
+
+Gateway-origin sandbox logs and driver/platform events are forwarded to the owning
+supervisor. Supervisor-generated logs stay local to the supervisor. These metrics
+describe the bounded forwarding transport, which holds no sandbox history.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `openshell_log_forward_submitted_total{kind}` | Counter | Records offered, including enqueue rejections. |
+| `openshell_log_forward_submitted_bytes_total{kind}` | Counter | Encoded protobuf event bytes offered. |
+| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Terminal delivery outcomes. |
+| `openshell_log_forward_acknowledged_bytes_total{kind}` | Counter | Encoded event bytes acknowledged by the supervisor; not an fsync guarantee. |
+| `openshell_log_forward_queue_wait_seconds{kind}` | Histogram | Queue wait for dequeued records. |
+| `openshell_log_forward_duration_seconds{kind,outcome}` | Histogram | Enqueue-to-terminal duration for attempted deliveries, including queue wait. |
+| `openshell_log_forward_queue_depth` | Gauge | Queued records across all sandboxes. |
+| `openshell_log_forward_in_flight` | Gauge | Active append attempts. |
+| `openshell_log_forward_queue_capacity` | Gauge | Queue capacity, currently 64 records per gateway process. |
+| `openshell_log_forward_concurrency_limit` | Gauge | Append concurrency limit, currently 8 per gateway process. |
+| `openshell_log_forward_dropped_total{reason}` | Counter | Compatibility counter for rejected or unconfirmed outcomes. Overlaps terminal outcomes. |
+
+`kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
+`outcome="acknowledged"` means the append returned success.
+`outcome="rejected"` means the record was rejected before delivery: `oversize`,
+`not_started`, `queue_full`, `queue_closed`, `shutdown`, or `no_owner`.
+`outcome="unconfirmed"` covers failures at `owner_lookup`, `relay_open`,
+`relay_wait`, or `reply`, plus `forward_timeout` and `cancelled`.
+An unconfirmed record may already be stored by the supervisor.
+
+The compatibility counter's `reason` now uses these stage names; the former
+`queue_unavailable` and `owner_unavailable` groups are split to identify the
+failure. Do not add this counter to terminal outcomes. A failure fraction measures
+unacknowledged attempts, not proven lost records:
+
+```promql
+sum(rate(openshell_log_forward_records_total{outcome!="acknowledged"}[5m]))
+  / clamp_min(sum(rate(openshell_log_forward_records_total[5m])), 0.000001)
+```
+
 ## OCSF Log Metrics
 
 Gateways that write an

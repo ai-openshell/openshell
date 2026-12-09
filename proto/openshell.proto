@@ -1460,6 +1460,8 @@ message PlatformEvent {
   string message = 5;
   // Optional metadata as key-value pairs.
   map<string, string> metadata = 6;
+  // Supervisor-recorded origin; recovered records do not prove freshness.
+  SandboxLogProvenance provenance = 7;
 }
 
 // Create sandbox request.
@@ -2389,6 +2391,15 @@ message SandboxLogLine {
   string source = 6;
   // Structured key-value fields from the tracing event (e.g. dst_host, action).
   map<string, string> fields = 7;
+  // Supervisor-recorded origin; recovered records do not prove freshness.
+  SandboxLogProvenance provenance = 8;
+}
+
+// Recovery authenticates a bounded snapshot, but cannot establish freshness or completeness.
+enum SandboxLogProvenance {
+  SANDBOX_LOG_PROVENANCE_UNSPECIFIED = 0;
+  SANDBOX_LOG_PROVENANCE_LIVE = 1;
+  SANDBOX_LOG_PROVENANCE_RECOVERED_UNVERIFIED = 2;
 }
 
 // Recoverable loss notification on a watch stream. Emitted when the server

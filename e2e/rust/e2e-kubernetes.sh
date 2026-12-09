@@ -37,6 +37,10 @@ if [ "${OPENSHELL_E2E_KUBE_TEST:-}" = "additional_ca" ]; then
   E2E_FEATURES="${E2E_FEATURES},e2e-additional-ca"
 fi
 
+if [ "${OPENSHELL_E2E_KUBE_TEST:-}" = "kubernetes_logging" ]; then
+  export OPENSHELL_E2E_KUBE_RESTART_PORT_FORWARD=1
+fi
+
 # Fixed output path of the `e2e-kubernetes` nextest profile (`.config/nextest.toml`).
 JUNIT_XML="${ROOT}/results/e2e-kubernetes.xml"
 

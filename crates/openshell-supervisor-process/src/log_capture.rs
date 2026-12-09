@@ -45,7 +45,7 @@ impl LogSink {
                 .is_some_and(|value| value.to_string().len() > 32 * 1024)
         {
             if let Some(runtime) = &self.runtime {
-                runtime.record_drop();
+                runtime.record_drop_reason("oversize");
             }
             return;
         }
@@ -58,9 +58,15 @@ impl LogSink {
                 }
                 permit.send(CapturedLine { line: log, ocsf });
             }
-            Err(_) => {
+            Err(error) => {
                 if let Some(runtime) = &self.runtime {
-                    runtime.record_drop();
+                    runtime.record_drop_reason(
+                        if matches!(error, mpsc::error::TrySendError::Full(())) {
+                            "capture_queue_full"
+                        } else {
+                            "capture_queue_closed"
+                        },
+                    );
                 }
             }
         }
@@ -170,6 +176,7 @@ fn push_event(sink: &LogSink, event: &Event<'_>) {
     let is_ocsf = meta.target() == openshell_ocsf::OCSF_TARGET;
 
     let log = SandboxLogLine {
+        provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
         sandbox_id: sink.sandbox_id.to_string(),
         event_time: openshell_core::time::timestamp_from_millis(ts).ok(),
         level: if is_ocsf {

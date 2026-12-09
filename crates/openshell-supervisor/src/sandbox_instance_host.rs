@@ -208,6 +208,15 @@ impl ChangeNotifier {
     }
 }
 
+fn report_managed_sandboxes(instances: &HashMap<String, HostedSandboxInstance>) {
+    let ids: std::collections::HashSet<_> = instances
+        .values()
+        .map(|instance| instance.sandbox_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    crate::metrics::set_managed_sandboxes(ids.len());
+}
+
 fn lock(instances: &Instances) -> MutexGuard<'_, HashMap<String, HostedSandboxInstance>> {
     instances
         .lock()
@@ -325,6 +334,7 @@ impl SandboxInstanceHost {
                 removal: None,
             },
         );
+        report_managed_sandboxes(&instances);
         self.changes.notify();
         Ok(SandboxInstanceAdmitted::Created)
     }
@@ -520,6 +530,7 @@ impl Removal {
         match cleanup {
             Ok(()) => {
                 instances.remove(&self.key);
+                report_managed_sandboxes(&instances);
             }
             Err(error) => {
                 tracing::warn!(%error, "could not delete removed sandbox instance files; keeping its key reserved");
@@ -748,6 +759,14 @@ pub fn sandbox_instance_launch(
                 .ok_or_else(|| miette::miette!("missing log identity"))?,
         )
         .into_diagnostic()?;
+    if let Some(identity) = config.auth_bundle.ssh_host_private_key.as_ref() {
+        log_sink
+            .runtime
+            .as_ref()
+            .expect("prepared runtime")
+            .install_integrity(identity.expose_secret())
+            .into_diagnostic()?;
+    }
     let bindings = SandboxInstanceBindings {
         gateway_credentials,
         event_context: Arc::new(config.event_context()),
@@ -981,6 +1000,60 @@ mod tests {
             alive,
             credentials,
         }
+    }
+
+    #[test]
+    fn managed_gauge_tracks_unique_admitted_sandboxes_and_release() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (_root, host) = private_host();
+                    crate::metrics::set_managed_sandboxes(0);
+                    let body = || -> SandboxInstanceBody {
+                        Box::new(|controls| {
+                            Box::pin(async move {
+                                controls.shutdown.await;
+                                Ok(0)
+                            })
+                        })
+                    };
+                    let check = |count| {
+                        assert!(handle.render().lines().any(|line| line
+                            == format!("openshell_supervisor_sandboxes_managed {count}")));
+                    };
+                    check(0);
+                    assert_eq!(
+                        admit(&host, "a", "sandbox-a", 0, unbound(), body()),
+                        Ok(SandboxInstanceAdmitted::Created)
+                    );
+                    check(1);
+                    assert_eq!(
+                        admit(&host, "a", "sandbox-a", 0, unbound(), body()),
+                        Ok(SandboxInstanceAdmitted::Unchanged)
+                    );
+                    assert_eq!(
+                        admit(&host, "a-next", "sandbox-a", 0, unbound(), body()),
+                        Ok(SandboxInstanceAdmitted::Created)
+                    );
+                    check(1);
+                    assert_eq!(
+                        admit(&host, "b", "sandbox-b", 0, unbound(), body()),
+                        Ok(SandboxInstanceAdmitted::Created)
+                    );
+                    check(2);
+                    host.remove("a", Duration::from_secs(1)).await;
+                    check(2);
+                    host.remove("a-next", Duration::from_secs(1)).await;
+                    check(1);
+                    host.remove("b", Duration::from_secs(1)).await;
+                    check(0);
+                });
+        });
     }
 
     async fn wait_supervising(host: &SandboxInstanceHost, key: &str) {

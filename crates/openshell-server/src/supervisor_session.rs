@@ -205,6 +205,13 @@ struct CachedOwner {
 }
 
 impl PeerRouteCache {
+    #[cfg(test)]
+    pub(crate) fn seed_peer_auth_for_test(&self) {
+        *self.token.lock().unwrap() = Some(CachedPeerToken {
+            token: "test-peer-token".into(),
+            refresh_at: Instant::now() + Duration::from_mins(5),
+        });
+    }
     /// Cloning a `Channel` shares the existing connection, so concurrent relays
     /// to the same peer multiplex as HTTP/2 streams instead of dialing again.
     async fn channel(&self, endpoint: &str) -> Result<Channel, Status> {

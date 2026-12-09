@@ -1146,7 +1146,7 @@ openshift_register_route_gateway() {
     "${pki_dir}"
 }
 
-# Preserve the test endpoint when node-local coverage relocates the gateway.
+# Preserve the test endpoint when restart coverage replaces the gateway.
 # The wrapper owns its kubectl child and stops it on cleanup.
 gateway_portforward_loop() (
   trap - EXIT
@@ -1157,7 +1157,10 @@ gateway_portforward_loop() (
     forward_pid=$!
     wait "$forward_pid" || true
     forward_pid=""
-    [ "${OPENSHELL_E2E_KUBE_SPIRE_NODE_LOCAL:-0}" = "1" ] || return 0
+    if [ "${OPENSHELL_E2E_KUBE_SPIRE_NODE_LOCAL:-0}" != "1" ] \
+       && [ "${OPENSHELL_E2E_KUBE_RESTART_PORT_FORWARD:-0}" != "1" ]; then
+      return 0
+    fi
     sleep 1
   done
 )

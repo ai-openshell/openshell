@@ -55,7 +55,19 @@ The supervisor owns each sandbox's log and platform-event history. The gateway a
 
 The supervisor keeps a recent tail bounded by 512 KiB of encoded records and writes versioned NDJSON segments under `/var/log/openshell-history/<sandbox-id>/`. The VM driver places this history under the sandbox's driver-state `logs/` directory. Segments rotate at 4 MiB or one hour and retain at most eight segments and 32 MiB per sandbox. These limits apply to the structured history, separately from shorthand and OCSF JSONL file rotation. Writes and capture queues are bounded and can drop records; readers receive loss warnings. Local files require a surviving backing filesystem and do not guarantee complete audit history.
 
-Set the supervisor process's `--log-directory` or `OPENSHELL_SUPERVISOR_LOG_DIRECTORY` to select another absolute directory. Dedicated and shared supervisors use the same setting. Mount persistent storage into that directory when history must survive container or pod replacement; Docker/Podman's default `/var/log` tmpfs and Kubernetes pod-local storage do not provide that persistence. Storage behavior is selected by the configured path and mount, not by the compute-driver name. Object storage and sandbox-mirror recovery are separate follow-up work.
+Set the supervisor process's `--log-directory` or `OPENSHELL_SUPERVISOR_LOG_DIRECTORY` to select another absolute directory. Dedicated and shared supervisors use the same setting. Docker and Podman mount a container-managed volume at the default history directory; Kubernetes uses the supervisor Pod's `/var/log` `emptyDir`. These mounts retain history across an in-place supervisor container restart, but history is removed when the container or Pod is deleted. This does not add automatic supervisor restart or replacement recovery. Storage behavior follows the configured path and mount. Built-in object storage is not available.
+
+Use `--log-settings` or `OPENSHELL_SUPERVISOR_LOG_SETTINGS` to set bounded retention and mirror settings as JSON. For example:
+
+```shell
+export OPENSHELL_SUPERVISOR_LOG_SETTINGS='{"total_disk_bytes":1073741824,"inactive_retention_secs":86400,"mirror_bytes":131072,"mirror_interval_secs":5}'
+```
+
+The defaults cap the history root at 1 GiB per supervisor process and collect inactive sandbox directories after 24 hours. Active stores are protected from collection. The optional `limits` object adjusts per-sandbox `memory_bytes`, `max_record_bytes`, `segment_bytes`, `segment_age_secs`, `disk_bytes`, and `max_segments`; invalid or unknown settings fail startup. Disk exhaustion and capture overflow can drop records and produce warnings.
+
+The supervisor mirrors a recent window into sandbox memory every five seconds when the sandbox protocol supports it. A replacement supervisor with the same private sandbox identity can authenticate and import that window if it has no retained local history. Recovery is best-effort: a sandbox can withhold the mirror or replay an older authentic snapshot. Recovered records appear as `[RECOVERED/UNVERIFIED]` in the CLI and TUI and carry recovered provenance in the API and history files. Surviving supervisor history always takes precedence. This mirror is not durable storage.
+
+Set `--metrics-bind-address` to expose optional Prometheus logging counters at `/metrics`. The listener is disabled by default; bind it to an operator-controlled interface. Counters cover captured records, drops, recovered records, mirror outcomes, collection errors, and root disk usage without per-sandbox labels.
 
 A log-only request without a live supervisor returns `UNAVAILABLE`. An incompatible supervisor returns `UNIMPLEMENTED`; there is no gateway-history fallback. Watches used during sandbox creation keep reporting status while the supervisor attaches and warn that logs are temporarily unavailable. Platform events emitted before an owner is available are not retained by the gateway; use the compute platform's native events for those startup diagnostics. After the supervisor is removed, inspect surviving files or externally collected logs.
 
@@ -78,7 +90,7 @@ The stream distinguishes recoverable from unrecoverable loss:
 - **Recoverable lag.** When a consumer falls behind live supervisor delivery, the stream emits a warning event and keeps running. Resume from the last received cursor to replay any skipped records still retained on disk.
 - **Unrecoverable gap.** When a client asks to resume after a cursor outside the supervisor's retained history, the stream ends with an `OUT_OF_RANGE` status. Restart observation and check collected logs for missing lines. Those sources may also have gaps.
 
-A cursor is bound to the sandbox's supervisor-owned history. Reopening the same retained history preserves its cursor space; restarting a gateway does not allocate a new one. Losing that history or moving to a supervisor without access to it starts a new space. Foreign, expired, and future positions return `OUT_OF_RANGE`; malformed positions return `INVALID_ARGUMENT`.
+A cursor is bound to the sandbox's supervisor-owned history. Reopening the same retained history preserves its cursor space; restarting a gateway does not allocate a new one. Successful mirror recovery preserves the recovered cursor space. Losing both local history and the authenticated mirror starts a new space. Foreign, expired, and future positions return `OUT_OF_RANGE`; malformed positions return `INVALID_ARGUMENT`.
 
 `OUT_OF_RANGE` is terminal for that cursor. Restart observation with an empty resume cursor and investigate any gap in collected files or your log backend. Replaying with the same rejected cursor fails again.
 
@@ -91,7 +103,7 @@ The supervisor writes shorthand logs to `/var/log/openshell.YYYY-MM-DD.log` and,
 | Compute driver | Supervisor log location | Local storage lifetime |
 |---|---|---|
 | Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume, removed with the pod. |
-| Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, lost when the container stops. |
+| Docker / Podman | `/var/log` in the separate supervisor container; structured history in `/var/log/openshell-history` | Native shorthand/OCSF files use tmpfs. Structured history uses a container-managed volume retained across in-place restarts and removed with the supervisor container. |
 | VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
 | Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-json-export#windows-mxc-gateways). |
 

@@ -25,6 +25,26 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 #[test]
+fn supervisor_history_has_a_private_volume_outside_the_workload_mounts() {
+    let config = docker_supervisor_host_config(
+        Vec::new(),
+        "http://127.0.0.1:8080",
+        DockerSupervisorNetworkMode::Bridge,
+        None,
+    );
+    assert_eq!(config.readonly_rootfs, Some(true));
+    let mounts = config.mounts.unwrap();
+    let history = mounts
+        .iter()
+        .find(|mount| mount.target.as_deref() == Some("/var/log/openshell-history"))
+        .unwrap();
+    assert_eq!(history.typ, Some(MountTypeEnum::VOLUME));
+    assert_eq!(history.source, None);
+    assert_eq!(history.read_only, Some(false));
+    assert!(config.tmpfs.unwrap().contains_key("/var/log"));
+}
+
+#[test]
 fn startup_error_log_tails_fit_grpc_header_budget() {
     // Multibyte text exercises both the UTF-8 cut and worst-case gRPC message
     // percent encoding. Preserve the supervisor's final diagnostic.
