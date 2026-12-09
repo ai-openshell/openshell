@@ -9,6 +9,19 @@ keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landloc
 
 `openshell-sandbox` is a small **sandbox shim** that runs inside the workload alongside the agent. Like a container runtime shim, it sits between the trusted supervisor and the untrusted agent: it starts the agent, manages exec, terminal streams, signals, and exit codes, locks down what the agent can touch, and forwards network requests to the supervisor.
 
+```mermaid
+flowchart LR
+  Sup["Supervisor<br/>(Policy, credentials, upstream egress)"]
+
+  subgraph Boundary["Isolation boundary (Container or VM)"]
+    Shim["Sandbox shim<br/>(openshell-sandbox)"]
+    Workload["Agent workload<br/>(Landlock + seccomp)"]
+    Shim -->|"Spawns and mediates<br/>(seccomp_unotify, /proc)"| Workload
+  end
+
+  Sup <-->|"Sandbox Protocol<br/>(only allowed egress)"| Shim
+```
+
 Container sandboxes share a host kernel with other workloads, while VM sandboxes get their own guest kernel. Because of that, the shim splits its job into two parts: **network mediation** (which works the same everywhere) and **container enforcement** (which locks down shared-kernel containers without asking for root or Linux capabilities).
 
 ## How Network Mediation Works
