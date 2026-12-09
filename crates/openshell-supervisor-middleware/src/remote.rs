@@ -291,8 +291,8 @@ mod tests {
         http_response_hook_event, http_response_hook_result,
     };
     use openshell_extension_core::call_with_retries;
-    use std::collections::HashMap;
     use openshell_otel_test_support::{SpanCapture, span_attribute as attribute};
+    use std::collections::HashMap;
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -743,6 +743,7 @@ mod tests {
                     CountingMiddleware {
                         handled: Arc::default(),
                         received: None,
+                        runs_per_call: Arc::default(),
                         fail,
                     },
                     move |request: Request<()>| {
