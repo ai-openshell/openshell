@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="410" viewBox="0 0 1120 410" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="394" viewBox="0 0 1120 394" role="img" aria-labelledby="title desc">
   <title id="title">OpenShell sandbox shim — Swiss cross-section</title>
   <desc id="desc">Swiss technical cross-section showing the trusted supervisor on the left, the openshell-sandbox shim straddling the wall of the container or VM isolation boundary, the agent workload inside, and the Linux kernel primitives underneath.</desc>
   <defs>
@@ -28,7 +28,7 @@
     </style>
   </defs>
 
-  <rect width="1120" height="410" rx="10" fill="#fafafa" stroke="#e4e4e7" stroke-width="1"/>
+  <rect width="1120" height="394" rx="10" fill="#fafafa" stroke="#e4e4e7" stroke-width="1"/>
 
   <!-- Left: Trusted Supervisor -->
   <text x="44" y="48" class="eyebrow">01 / TRUSTED CONTROL</text>
