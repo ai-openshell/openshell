@@ -26,6 +26,11 @@ pub const CONTAINER_IMAGE: &str = "OPENSHELL_CONTAINER_IMAGE";
 /// Immutable workload image ID resolved by the compute driver at launch.
 pub const CONTAINER_IMAGE_UID: &str = "OPENSHELL_CONTAINER_IMAGE_UID";
 
+/// Stable identifier of the isolation instance (VM, container, or pod) that
+/// hosts the sandbox, supplied by the compute driver and recorded as OCSF
+/// `device.uid` in supervisor events.
+pub const ISOLATION_INSTANCE_UID: &str = "OPENSHELL_ISOLATION_INSTANCE_UID";
+
 /// Filesystem path to the UNIX socket used for the in-sandbox SSH server.
 pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 
