@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -128,6 +129,8 @@ fn route_snapshot(
 struct EnvoyGuard {
     container_name: String,
     child: Child,
+    // Removed after Drop has stopped Envoy and released its bootstrap mount.
+    _bootstrap_dir: tempfile::TempDir,
 }
 
 impl Drop for EnvoyGuard {
@@ -182,6 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let discovery_listener = TcpListener::bind("127.0.0.1:0").await?;
     let discovery_addr = discovery_listener.local_addr()?;
 
+    let original_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let initial = route_snapshot(
         "rev-1",
         "demo.example.com",
@@ -267,8 +271,15 @@ static_resources:
 "#
     );
 
-    let tmp_cfg = std::env::temp_dir().join(format!("openshell-envoy-{envoy_port}.yaml"));
+    let bootstrap_dir = tempfile::Builder::new()
+        .prefix("openshell-envoy-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let tmp_cfg = bootstrap_dir.path().join("envoy.yaml");
     std::fs::write(&tmp_cfg, &envoy_yaml)?;
+    // The private parent directory prevents host-side replacement; Envoy's
+    // container UID must be able to read the bind-mounted file itself.
+    std::fs::set_permissions(&tmp_cfg, std::fs::Permissions::from_mode(0o644))?;
 
     let container_name = format!("openshell-envoy-e2e-{envoy_port}");
     println!(
@@ -294,6 +305,7 @@ static_resources:
     }
     docker_args.extend([
         envoy_image,
+        "--disable-hot-restart".to_string(),
         "-c".to_string(),
         "/etc/envoy/envoy.yaml".to_string(),
         "--log-level".to_string(),
@@ -303,6 +315,7 @@ static_resources:
     let _guard = EnvoyGuard {
         container_name,
         child,
+        _bootstrap_dir: bootstrap_dir,
     };
 
     // Wait for Envoy listener to accept connections + initial discovery snapshot.
@@ -350,6 +363,7 @@ static_resources:
     assert_eq!(&resp, b"hello-from-owner-1");
 
     // Lease-only renewal (same version & endpoint) must keep live stream open.
+    let renewed_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
     discovery_state.publish(route_snapshot(
         "rev-2",
         "demo.example.com",
@@ -357,10 +371,11 @@ static_resources:
         "owner-1",
         14_000,
     ));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep_until(original_deadline + Duration::from_millis(500)).await;
+    assert!(tokio::time::Instant::now() < renewed_deadline);
     peer1.write_all(b"still-alive").await?;
     let mut alive = [0u8; 11];
-    client1.read_exact(&mut alive).await?;
+    tokio::time::timeout(Duration::from_secs(1), client1.read_exact(&mut alive)).await??;
     assert_eq!(&alive, b"still-alive");
     println!("  PASS: ClientHello preserved verbatim and lease renewal kept stream open");
 
@@ -397,7 +412,6 @@ static_resources:
     assert_closed(&mut client2, "route withdrawal").await;
     println!("  PASS: active stream severed on route withdrawal");
 
-    let _ = std::fs::remove_file(&tmp_cfg);
     println!("All Envoy dynamic-module ORIGINAL_DST e2e checks passed!");
     Ok(())
 }

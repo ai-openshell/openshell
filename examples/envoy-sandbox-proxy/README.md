@@ -18,10 +18,12 @@ Use HTTPS with `gateway_ca` and either `discovery_client_cert` /
 `discovery_client_key` or `discovery_token_file`. Credential files are reread when
 the watch reconnects. The watch begins with a complete snapshot, so initialization
 does not perform a separate snapshot RPC.
+See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
+for listener setup and discovery authentication.
 
 Route withdrawal, installation-version changes, and endpoint changes close active
-connections. Authorization failures and invalid discovery data clear the affected
-subscription's view.
+connections. Missing workspaces, authorization failures, and invalid discovery
+data clear the affected subscription's view.
 Timely lease renewals preserve existing connections. Deadlines use the gateway's
 absolute expiry and a monotonic clock anchor; clock rollback cannot extend a lease.
 
@@ -84,8 +86,9 @@ cp target/x86_64-unknown-linux-gnu/release/libopenshell_envoy_proxy.so \
 mise run example:envoy-proxy:image -- REGISTRY/envoy-sandbox-proxy:TAG
 ```
 
-The standalone harness runs the real Envoy image against mock discovery and two
+The manual smoke-test harness runs the real Envoy image against mock discovery and two
 backends. Keeping its manifest separate lets it link without Envoy's host symbols.
+It runs independently of the Locust performance suite and CI.
 
 ```shell
 cargo run --manifest-path examples/envoy-sandbox-proxy/e2e/Cargo.toml -- \

@@ -518,6 +518,65 @@ mod tests {
     }
 
     #[test]
+    fn missing_workspace_withdraws_its_view_even_when_retaining_stale_routes() {
+        use crate::discovery::handle_discovery_error;
+        use tonic::Code;
+
+        let reg = RouteRegistry::new(2, 8, Duration::from_secs(15), true, 2);
+        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["default","team-b"]}"#).unwrap();
+        let scopes = cfg.subscriptions();
+        reg.replace_snapshot(make_snapshot("owner-1", 10_000), &scopes[0])
+            .unwrap();
+        assert!(!reg.is_ready());
+        assert_eq!(
+            handle_discovery_error(&scopes[1], &reg, Code::NotFound),
+            Some(0)
+        );
+        assert!(reg.is_ready());
+
+        // A missing workspace may recover on the next watch attempt.
+        let mut second = make_snapshot("owner-2", 10_000);
+        second.routes[0].workspace = "team-b".into();
+        second.routes[0].hostname = "other.example.com".into();
+        reg.replace_snapshot(second.clone(), &scopes[1]).unwrap();
+        let a = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(AtomicU64::new(0));
+        let _a = reg
+            .checkout_and_register(1, "demo.example.com", || Box::new(TestScheduler(a.clone())))
+            .unwrap();
+        let _b = reg
+            .checkout_and_register(2, "other.example.com", || {
+                Box::new(TestScheduler(b.clone()))
+            })
+            .unwrap();
+        assert_eq!(
+            handle_discovery_error(&scopes[1], &reg, Code::Unavailable),
+            None
+        );
+        assert_eq!(b.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            handle_discovery_error(&scopes[1], &reg, Code::NotFound),
+            Some(1)
+        );
+        assert_eq!(b.load(Ordering::SeqCst), REVOKE_EVENT_ID);
+        assert_eq!(a.load(Ordering::SeqCst), 0);
+        assert!(reg.is_ready());
+        assert!(
+            reg.checkout_and_register(3, "other.example.com", || {
+                panic!("withdrawn route must not register a connection")
+            })
+            .is_err()
+        );
+        reg.replace_snapshot(second, &scopes[1]).unwrap();
+        assert!(
+            reg.checkout_and_register(4, "other.example.com", || {
+                Box::new(TestScheduler(b.clone()))
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn workspace_watches_replace_and_revoke_only_their_own_routes() {
         let reg = RouteRegistry::new(2, 8, Duration::from_secs(15), false, 2);
         let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["default","team-b"]}"#).unwrap();
