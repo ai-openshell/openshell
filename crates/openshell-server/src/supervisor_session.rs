@@ -710,6 +710,37 @@ impl SupervisorSessionRegistry {
             .map(|s| s.tx.clone())
     }
 
+    /// Best-effort delivery on the existing authenticated control stream.
+    /// Holding the registry lock through `try_send` prevents a concurrent replacement
+    /// from accepting a record into a superseded session's queue.
+    pub(crate) fn try_forward_record(
+        &self,
+        sandbox_id: &str,
+        record: openshell_core::proto::SandboxStreamEvent,
+    ) -> Result<(), Status> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(sandbox_id)
+            .filter(|session| session.shutdown.is_some())
+            .ok_or_else(|| Status::unavailable("sandbox has no live supervisor session"))?;
+        if !session.supports_log_retrieval {
+            return Err(Status::unimplemented("supervisor log storage unavailable"));
+        }
+        session
+            .tx
+            .try_send(GatewayMessage {
+                payload: Some(gateway_message::Payload::ForwardedRecord(record)),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    Status::resource_exhausted("supervisor control queue full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    Status::unavailable("supervisor control stream closed")
+                }
+            })
+    }
+
     pub fn has_session(&self, sandbox_id: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(sandbox_id)
     }
@@ -1609,6 +1640,19 @@ pub(crate) async fn forward_config_notify_to_peer(
         .peer_notify_config_update(request)
         .await
         .map(Response::into_inner)
+        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
+pub(crate) async fn forward_record_to_peer(
+    state: &Arc<ServerState>,
+    endpoint: &str,
+    request: openshell_core::proto::PeerForwardSandboxRecordRequest,
+) -> Result<(), Status> {
+    let mut client = peer_rpc_client(state, endpoint).await?;
+    client
+        .peer_forward_sandbox_record(request)
+        .await
+        .map(|_| ())
         .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
 }
 

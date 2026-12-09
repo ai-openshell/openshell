@@ -384,31 +384,34 @@ describe the bounded forwarding transport, which holds no sandbox history.
 | --- | --- | --- |
 | `openshell_log_forward_submitted_total{kind}` | Counter | Records offered, including enqueue rejections. |
 | `openshell_log_forward_submitted_bytes_total{kind}` | Counter | Encoded protobuf event bytes offered. |
-| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Terminal delivery outcomes. |
-| `openshell_log_forward_acknowledged_bytes_total{kind}` | Counter | Encoded event bytes acknowledged by the supervisor; not an fsync guarantee. |
+| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Control-stream handoff or forwarding failure outcomes. |
+| `openshell_log_forward_sent_bytes_total{kind}` | Counter | Encoded event bytes handed to the supervisor control stream; not a receipt or storage guarantee. |
 | `openshell_log_forward_queue_wait_seconds{kind}` | Histogram | Queue wait for dequeued records. |
 | `openshell_log_forward_duration_seconds{kind,outcome}` | Histogram | Enqueue-to-terminal duration for attempted deliveries, including queue wait. |
 | `openshell_log_forward_queue_depth` | Gauge | Queued records across all sandboxes. |
-| `openshell_log_forward_in_flight` | Gauge | Active append attempts. |
+| `openshell_log_forward_in_flight` | Gauge | Active forwarding attempts. |
 | `openshell_log_forward_queue_capacity` | Gauge | Queue capacity, currently 64 records per gateway process. |
-| `openshell_log_forward_concurrency_limit` | Gauge | Append concurrency limit, currently 8 per gateway process. |
+| `openshell_log_forward_concurrency_limit` | Gauge | Forwarding concurrency limit, currently 8 per gateway process. |
 | `openshell_log_forward_dropped_total{reason}` | Counter | Compatibility counter for rejected or unconfirmed outcomes. Overlaps terminal outcomes. |
 
 `kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
-`outcome="acknowledged"` means the append returned success.
-`outcome="rejected"` means the record was rejected before delivery: `oversize`,
-`not_started`, `queue_full`, `queue_closed`, `shutdown`, or `no_owner`.
-`outcome="unconfirmed"` covers failures at `owner_lookup`, `relay_open`,
-`relay_wait`, or `reply`, plus `forward_timeout` and `cancelled`.
-An unconfirmed record may already be stored by the supervisor.
+`outcome="sent"` means the owning gateway accepted the record into its supervisor
+control-stream queue. It does not confirm supervisor receipt or storage. Records
+use the existing authenticated stream without a per-record acknowledgment or
+reverse relay. A remote owner is reached through an authenticated gateway-peer
+request; its response confirms queue admission only.
 
-The compatibility counter's `reason` now uses these stage names; the former
-`queue_unavailable` and `owner_unavailable` groups are split to identify the
-failure. Do not add this counter to terminal outcomes. A failure fraction measures
-unacknowledged attempts, not proven lost records:
+`outcome="rejected"` covers validation, unavailable owners, full/closed queues,
+and shutdown. `outcome="unconfirmed"` covers peer transport failures, forwarding
+timeouts, or cancellation where queue admission may already have happened.
+The compatibility drop counter overlaps these failure outcomes. Compare sender
+handoffs with supervisor receipt, stored-record, and drop counters; do not add
+these overlapping counters as unique lost records.
+
+A forwarding failure fraction is:
 
 ```promql
-sum(rate(openshell_log_forward_records_total{outcome!="acknowledged"}[5m]))
+sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
   / clamp_min(sum(rate(openshell_log_forward_records_total[5m])), 0.000001)
 ```
 

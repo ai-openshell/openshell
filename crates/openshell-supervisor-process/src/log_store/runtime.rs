@@ -37,6 +37,15 @@ pub fn describe_metrics() {
         );
     }
     metrics::describe_counter!(
+        "openshell_supervisor_log_forward_received_total",
+        metrics::Unit::Count,
+        "Gateway records received on the control stream, before validation or queue admission."
+    );
+    for kind in ["log", "event"] {
+        metrics::counter!("openshell_supervisor_log_forward_received_total", "kind" => kind)
+            .increment(0);
+    }
+    metrics::describe_counter!(
         "openshell_supervisor_log_written_records_total",
         metrics::Unit::Count,
         "Successful live log/event appends, excluding recovered history and transactional startup replay."
@@ -54,12 +63,12 @@ pub fn describe_metrics() {
     metrics::describe_counter!(
         "openshell_supervisor_log_requests_total",
         metrics::Unit::Count,
-        "Completed or cancelled history/watch/append requests by gRPC status."
+        "Completed or cancelled history/watch requests by gRPC status."
     );
     metrics::describe_gauge!(
         "openshell_supervisor_log_active_requests",
         metrics::Unit::Count,
-        "Active history/watch/append requests."
+        "Active history/watch requests."
     );
     metrics::describe_counter!(
         "openshell_supervisor_log_reader_skipped_records_total",
@@ -145,6 +154,8 @@ pub fn directory() -> std::path::PathBuf {
 
 #[derive(Clone)]
 pub struct LogRuntime {
+    sandbox_id: Arc<str>,
+    input: mpsc::WeakSender<crate::log_capture::CapturedLine>,
     store: Arc<Mutex<LocalLogStore>>,
     pub(crate) submitted: Arc<AtomicU64>,
     processed: Arc<AtomicU64>,
@@ -199,7 +210,10 @@ impl LogRuntime {
             Some(budget),
         )?;
         let had_history = store.sequence != 0;
+        let (tx, input) = mpsc::channel(crate::log_capture::LOG_QUEUE_LINES);
         let runtime = Self {
+            sandbox_id: Arc::from(sandbox_id),
+            input: tx.downgrade(),
             store: Arc::new(Mutex::new(store)),
             submitted: Arc::new(AtomicU64::new(0)),
             processed: Arc::new(AtomicU64::new(0)),
@@ -209,10 +223,50 @@ impl LogRuntime {
             readers: Arc::new(Semaphore::new(16)),
             recovery_attempted: Arc::new(AtomicBool::new(had_history)),
         };
-        let (tx, input) = mpsc::channel(crate::log_capture::LOG_QUEUE_LINES);
         let mut sink = LogSink::new(sandbox_id, tx);
         sink.runtime = Some(runtime.clone());
         Ok((sink, LogWorker { runtime, input }))
+    }
+
+    /// Receive a one-way record without blocking the control stream on disk I/O.
+    pub fn forward_record(&self, mut event: SandboxStreamEvent) -> bool {
+        use prost::Message as _;
+        let kind = match event.payload.as_ref() {
+            Some(Payload::Log(_)) => "log",
+            Some(Payload::Event(_)) => "event",
+            _ => "other",
+        };
+        metrics::counter!("openshell_supervisor_log_forward_received_total", "kind" => kind)
+            .increment(1);
+        let valid = match event.payload.as_ref() {
+            Some(Payload::Log(line)) => line.sandbox_id == self.sandbox_id.as_ref(),
+            Some(Payload::Event(_)) => true,
+            _ => false,
+        };
+        if !valid || event.encoded_len() > 64 * 1024 {
+            self.record_drop_reason("forward_invalid");
+            return false;
+        }
+        event.cursor.clear();
+        let Some(input) = self.input.upgrade() else {
+            self.record_drop_reason("forward_queue_closed");
+            return false;
+        };
+        match input.try_reserve() {
+            Ok(permit) => {
+                self.submitted.fetch_add(1, Ordering::Release);
+                permit.send(crate::log_capture::CapturedLine::Forwarded(Box::new(event)));
+                true
+            }
+            Err(error) => {
+                self.record_drop_reason(if matches!(error, mpsc::error::TrySendError::Full(())) {
+                    "forward_queue_full"
+                } else {
+                    "forward_queue_closed"
+                });
+                false
+            }
+        }
     }
 
     pub fn install_integrity(&self, private_identity: &str) -> io::Result<()> {
@@ -444,7 +498,6 @@ impl LogRuntime {
 
     pub async fn serve(&self, request: SupervisorLogRequest, mut stream: tokio::io::DuplexStream) {
         let operation = match request.operation.as_ref() {
-            Some(Operation::Append(_)) => "append",
             Some(Operation::History(_)) => "history",
             Some(Operation::Watch(_)) => "watch",
             None => "invalid",
@@ -485,26 +538,6 @@ impl LogRuntime {
             .operation
             .ok_or_else(|| Status::invalid_argument("missing log operation"))?
         {
-            Operation::Append(event) => {
-                let result = self
-                    .access(move |store| {
-                        let result = match event.payload {
-                            Some(Payload::Log(line)) => store.append_log(line, None).map(|_| ()),
-                            Some(Payload::Event(event)) => store.append_platform(event).map(|_| ()),
-                            _ => Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "unsupported log record",
-                            )),
-                        };
-                        let _ = store.report_retention_evictions();
-                        result
-                    })
-                    .await;
-                if result.is_err() {
-                    self.record_drop();
-                }
-                result?;
-            }
             Operation::History(req) => {
                 validate_time(req.since_time.as_ref())?;
                 let limit = if req.lines == 0 {
@@ -698,11 +731,23 @@ impl LogWorker {
             let result = self
                 .runtime
                 .access(move |store| {
-                    for line in lines {
-                        if store.append_log(line.line, line.ocsf).is_err() {
+                    for record in lines {
+                        let (result, origin) = match record {
+                            crate::log_capture::CapturedLine::Native { line, ocsf } =>
+                                (store.append_log(line, ocsf).map(|_| ()), "capture"),
+                            crate::log_capture::CapturedLine::Forwarded(event) => {
+                                let result = match event.payload {
+                                    Some(Payload::Log(line)) => store.append_log(line, None).map(|_| ()),
+                                    Some(Payload::Event(event)) => store.append_platform(event).map(|_| ()),
+                                    _ => unreachable!("forwarded records are validated before enqueue"),
+                                };
+                                (result, "forwarded")
+                            }
+                        };
+                        if result.is_err() {
                             runtime.record_drop_reason("storage_write");
                         } else {
-                            metrics::counter!("openshell_supervisor_log_records_total", "origin" => "capture").increment(1);
+                            metrics::counter!("openshell_supervisor_log_records_total", "origin" => origin).increment(1);
                         }
                     }
                     if store.report_retention_evictions().is_err() { runtime.record_drop(); }

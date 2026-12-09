@@ -772,6 +772,15 @@ service OpenShell {
     };
   }
 
+  // Internal best-effort forwarding to the gateway owning a supervisor session.
+  // Success means queued on its control stream, not supervisor receipt or storage.
+  rpc PeerForwardSandboxRecord(PeerForwardSandboxRecordRequest)
+      returns (PeerForwardSandboxRecordResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "peer"
+    };
+  }
+
   // Watch a sandbox and stream updates.
   //
   // This stream can include:
@@ -3554,6 +3563,9 @@ message GatewayMessage {
     ConfigUpdate config_update = 7;
     ServiceRouteLease service_route_lease = 8 [deprecated = true];
     ServiceAdvertisementAck service_advertisement_ack = 9;
+    // One-way gateway record; the authenticated session binds its sandbox.
+    // The supervisor queues it locally and assigns its cursor without a reply.
+    SandboxStreamEvent forwarded_record = 10;
   }
 }
 
@@ -3725,11 +3737,11 @@ message SshRelayTarget {}
 // Internal reverse-relay operations, bound to the authenticated supervisor's
 // sandbox. Public authorization and name resolution happen at the gateway.
 message SupervisorLogRequest {
+  reserved 3;
+  reserved "append";
   oneof operation {
     GetSandboxLogsRequest history = 1;
     WatchSandboxRequest watch = 2;
-    // Gateway-originated log or platform event; the supervisor assigns its cursor.
-    SandboxStreamEvent append = 3;
   }
 }
 
@@ -3786,6 +3798,14 @@ message PeerRelayFrame {
     bytes data = 2;
   }
 }
+
+// Gateway-peer transport only. Records are never authorized by a workload bearer.
+message PeerForwardSandboxRecordRequest {
+  string sandbox_id = 1;
+  SandboxStreamEvent record = 2;
+}
+
+message PeerForwardSandboxRecordResponse {}
 
 message PeerConfigSandboxTarget {
   string sandbox_id = 1;

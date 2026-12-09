@@ -1147,6 +1147,13 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
                 context.sandbox_id,
             );
         }
+        Some(gateway_message::Payload::ForwardedRecord(record)) => {
+            if let Some(runtime) = context.logs {
+                runtime.forward_record(record.clone());
+            } else {
+                metrics::counter!("openshell_supervisor_log_dropped_total", "reason" => "forward_storage_unavailable").increment(1);
+            }
+        }
         Some(gateway_message::Payload::RelayOpen(open)) => {
             let channel_id = open.channel_id.clone();
             let relay_open = open.clone();

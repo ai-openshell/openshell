@@ -20,7 +20,7 @@ pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
         "openshell_log_forward_records_total",
         metrics::Unit::Count,
-        "Terminal forwarding outcomes; unconfirmed does not prove loss or lack of supervisor storage."
+        "Records handed to a control stream or rejected; sent does not confirm supervisor receipt or storage."
     );
     metrics::describe_counter!(
         "openshell_log_forward_submitted_bytes_total",
@@ -28,9 +28,9 @@ pub(crate) fn describe_metrics() {
         "Encoded protobuf event bytes offered for forwarding."
     );
     metrics::describe_counter!(
-        "openshell_log_forward_acknowledged_bytes_total",
+        "openshell_log_forward_sent_bytes_total",
         metrics::Unit::Bytes,
-        "Encoded event bytes whose supervisor append returned success; not an fsync guarantee."
+        "Encoded event bytes handed to the owning supervisor control stream; not a receipt or storage guarantee."
     );
     for name in [
         "openshell_log_forward_queue_wait_seconds",
@@ -83,9 +83,110 @@ struct Delivery {
 
 fn terminal(kind: &'static str, outcome: &'static str, stage: &'static str, code: tonic::Code) {
     metrics::counter!("openshell_log_forward_records_total", "kind" => kind, "outcome" => outcome, "stage" => stage, "code" => format!("{code:?}")).increment(1);
-    if outcome != "acknowledged" {
+    if outcome != "sent" {
         metrics::counter!("openshell_log_forward_dropped_total", "reason" => stage).increment(1);
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ForwardError {
+    stage: &'static str,
+    status: tonic::Status,
+}
+
+fn validate_record(id: &str, event: &SandboxStreamEvent) -> Result<(), tonic::Status> {
+    use openshell_core::proto::sandbox_stream_event::Payload;
+    if id.is_empty() || event.encoded_len() > 64 * 1024 {
+        return Err(tonic::Status::invalid_argument(
+            "invalid forwarded record size or sandbox",
+        ));
+    }
+    match &event.payload {
+        Some(Payload::Log(line)) if line.sandbox_id == id => Ok(()),
+        Some(Payload::Event(_)) => Ok(()),
+        _ => Err(tonic::Status::invalid_argument(
+            "forwarded record does not match its sandbox",
+        )),
+    }
+}
+
+pub(crate) async fn forward_record(
+    state: &Arc<crate::ServerState>,
+    id: &str,
+    mut event: SandboxStreamEvent,
+) -> Result<(), ForwardError> {
+    validate_record(id, &event).map_err(|status| ForwardError {
+        stage: "invalid_record",
+        status,
+    })?;
+    event.cursor.clear();
+    if let Some(owner) = crate::supervisor_session::remote_supervisor_owner(state, id)
+        .await
+        .map_err(|status| ForwardError {
+            stage: "owner_lookup",
+            status,
+        })?
+    {
+        return crate::supervisor_session::forward_record_to_peer(
+            state,
+            &owner.owner_peer_endpoint,
+            openshell_core::proto::PeerForwardSandboxRecordRequest {
+                sandbox_id: id.into(),
+                record: Some(event),
+            },
+        )
+        .await
+        .map_err(|status| ForwardError {
+            stage: "peer",
+            status,
+        });
+    }
+    state
+        .supervisor_sessions
+        .try_forward_record(id, event)
+        .map_err(|status| ForwardError {
+            stage: if state.supervisor_sessions.has_session(id) {
+                "control_stream"
+            } else {
+                "no_owner"
+            },
+            status,
+        })
+}
+
+pub(crate) async fn handle_peer_record(
+    state: &Arc<crate::ServerState>,
+    request: tonic::Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
+) -> Result<tonic::Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, tonic::Status>
+{
+    if !matches!(
+        request
+            .extensions()
+            .get::<crate::auth::principal::Principal>(),
+        Some(crate::auth::principal::Principal::Peer(_))
+    ) {
+        return Err(tonic::Status::permission_denied(
+            "gateway peer principal required",
+        ));
+    }
+    let request = request.into_inner();
+    let mut record = request
+        .record
+        .ok_or_else(|| tonic::Status::invalid_argument("missing forwarded record"))?;
+    validate_record(&request.sandbox_id, &record)?;
+    record.cursor.clear();
+    if crate::supervisor_session::remote_supervisor_owner(state, &request.sandbox_id)
+        .await?
+        .is_some()
+    {
+        return Err(tonic::Status::unavailable("supervisor owner changed"));
+    }
+    state
+        .supervisor_sessions
+        .try_forward_record(&request.sandbox_id, record)?;
+    Ok(tonic::Response::new(
+        openshell_core::proto::PeerForwardSandboxRecordResponse {},
+    ))
 }
 
 type Destination = Arc<Mutex<Option<mpsc::Sender<Delivery>>>>;
@@ -163,15 +264,15 @@ impl SandboxRecordForwarder {
                         };
                         let mut attempt = ForwardAttempt { kind, queued_at, finished: false, _inflight: GaugeGuard::new("openshell_log_forward_in_flight") };
                         tasks.spawn(async move {
-                            let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), crate::log_proxy::append(&state, &id, event)).await;
+                            let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), forward_record(&state, &id, event)).await;
                             let (outcome, failure_stage, code) = match outcome {
-                                Ok(Ok(())) => ("acknowledged", "reply", tonic::Code::Ok),
-                                Ok(Err(error)) => (if error.stage == "no_owner" { "rejected" } else { "unconfirmed" }, error.stage, error.status.code()),
+                                Ok(Ok(())) => ("sent", "control_stream", tonic::Code::Ok),
+                                Ok(Err(error)) => (if error.stage == "peer" { "unconfirmed" } else { "rejected" }, error.stage, error.status.code()),
                                 Err(_) => ("unconfirmed", "forward_timeout", tonic::Code::DeadlineExceeded),
                             };
                             attempt.finish(outcome, failure_stage, code);
-                            if outcome == "acknowledged" {
-                                metrics::counter!("openshell_log_forward_acknowledged_bytes_total", "kind" => kind).increment(bytes);
+                            if outcome == "sent" {
+                                metrics::counter!("openshell_log_forward_sent_bytes_total", "kind" => kind).increment(bytes);
                             }
                         });
                     }
@@ -400,10 +501,18 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let state = crate::grpc::test_support::test_server_state().await;
-                let error = crate::log_proxy::append(
+                let error = forward_record(
                     &state,
                     "absent-sandbox",
-                    SandboxStreamEvent::default(),
+                    SandboxStreamEvent {
+                        payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                            SandboxLogLine {
+                                sandbox_id: "absent-sandbox".into(),
+                                ..Default::default()
+                            },
+                        )),
+                        cursor: String::new(),
+                    },
                 )
                 .await
                 .err()
@@ -464,5 +573,96 @@ mod tests {
         assert_eq!(line.source, "gateway");
         assert_eq!(line.message, "policy changed");
         assert!(rx.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn control_stream_delivery_needs_no_reverse_relay_or_acknowledgment() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        state.supervisor_sessions.register(
+            "sb-a".into(),
+            "session-a".into(),
+            tx,
+            tokio::sync::oneshot::channel().0,
+        );
+        state
+            .supervisor_sessions
+            .set_log_retrieval("sb-a", "session-a", true);
+        let record = || SandboxStreamEvent {
+            payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                SandboxLogLine {
+                    sandbox_id: "sb-a".into(),
+                    message: "renewed gateway sandbox JWT".into(),
+                    ..Default::default()
+                },
+            )),
+            cursor: "gateway-must-not-assign-cursors".into(),
+        };
+        // The receiver remains unread and sends no acknowledgment. No sandbox
+        // bearer or reverse relay is involved in completing this operation.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            forward_record(&state, "sb-a", record()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = forward_record(&state, "sb-a", record()).await.unwrap_err();
+        assert_eq!(error.status.code(), tonic::Code::ResourceExhausted);
+        let Some(openshell_core::proto::gateway_message::Payload::ForwardedRecord(event)) =
+            rx.try_recv().unwrap().payload
+        else {
+            panic!("expected a one-way control message, not a relay open");
+        };
+        assert!(event.cursor.is_empty());
+        drop(rx);
+        assert_eq!(
+            forward_record(&state, "sb-a", record())
+                .await
+                .unwrap_err()
+                .status
+                .code(),
+            tonic::Code::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_forwarding_requires_peer_identity_and_matching_sandbox() {
+        use openshell_core::proto::PeerForwardSandboxRecordRequest;
+        let state = crate::grpc::test_support::test_server_state().await;
+        let body = PeerForwardSandboxRecordRequest {
+            sandbox_id: "sb-a".into(),
+            record: Some(SandboxStreamEvent {
+                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                    SandboxLogLine {
+                        sandbox_id: "sb-b".into(),
+                        ..Default::default()
+                    },
+                )),
+                cursor: String::new(),
+            }),
+        };
+        assert_eq!(
+            handle_peer_record(&state, tonic::Request::new(body.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        let mut request = tonic::Request::new(body);
+        request
+            .extensions_mut()
+            .insert(crate::auth::principal::Principal::Peer(
+                crate::auth::principal::PeerPrincipal {
+                    replica_id: "peer".into(),
+                    pod_uid: "peer-pod".into(),
+                },
+            ));
+        assert_eq!(
+            handle_peer_record(&state, request)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

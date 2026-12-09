@@ -128,10 +128,11 @@ Use `openshell_server_service_discovery_report_failures_total` to identify gatew
 
 ### Logging
 
-These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `append`, `history`, `watch`, or `invalid`; `code` is the gRPC status name.
+These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `history`, `watch`, or `invalid`; `code` is the gRPC status name.
 
 | Suffix | Type | Meaning |
 | --- | --- | --- |
+| `log_forward_received_total{kind}` | Counter | Gateway records received on the control stream, before validation and queue admission. |
 | `log_written_records_total{kind}` | Counter | Successful live appends from supervisor capture, gateway forwarding, and internal diagnostics. Excludes recovered history and startup replay. |
 | `log_written_bytes_total{kind}` | Counter | Encoded NDJSON bytes written for those appends, including envelope and newline. Successful writes do not guarantee fsync. |
 | `log_write_failures_total{kind,reason}` | Counter | Append I/O errors by bounded error kind. Overlaps drop diagnostics. |
@@ -150,7 +151,7 @@ These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`
 | `log_directories_collected_total` | Counter | Expired log directories collected. |
 | `log_collection_errors_total` | Counter | Log directory collection failures. |
 
-The existing `log_records_total{origin="capture"}` counts successful capture-worker appends only. Use `log_written_records_total` to measure all live log and event volume. Do not add overlapping write, drop, and forwarding counters to estimate unique lost records.
+`log_records_total{origin="capture"}` counts successful native capture appends; `origin="forwarded"` counts successful gateway log/event appends. Received records can be rejected by the bounded queue (`forward_queue_full` or `forward_queue_closed`) or validation (`forward_invalid`), or fail during storage. No per-record acknowledgment is sent to the gateway. Use `log_written_records_total` to measure all live log and event volume. Do not add overlapping write, drop, and forwarding counters to estimate unique lost records.
 
 Measure aggregate records per second per managed sandbox:
 

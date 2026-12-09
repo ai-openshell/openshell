@@ -195,6 +195,7 @@ fn log_event(seq: u64, msg: &str) -> proto::SandboxStreamEvent {
                 message: msg.into(),
                 source: "sandbox".into(),
                 fields: HashMap::new(),
+                provenance: 0,
             },
         )),
         cursor: test_cursor(seq),
@@ -271,6 +272,13 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<proto::GetSandboxProviderAccessTokenRequest>,
     ) -> Result<Response<proto::GetSandboxProviderAccessTokenResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<proto::PeerForwardSandboxRecordResponse>, Status> {
         Err(Status::unimplemented("not used by this test server"))
     }
 

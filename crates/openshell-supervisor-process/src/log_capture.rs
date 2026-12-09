@@ -10,9 +10,15 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-pub struct CapturedLine {
-    pub line: SandboxLogLine,
-    pub ocsf: Option<serde_json::Value>,
+// Keep native capture inline without an allocation per line; box the much larger
+// forwarded event so it does not inflate every slot in the bounded queue.
+#[allow(clippy::large_enum_variant)]
+pub enum CapturedLine {
+    Native {
+        line: SandboxLogLine,
+        ocsf: Option<serde_json::Value>,
+    },
+    Forwarded(Box<openshell_core::proto::SandboxStreamEvent>),
 }
 
 /// One sandbox's bounded local capture queue.
@@ -56,7 +62,7 @@ impl LogSink {
                         .submitted
                         .fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
-                permit.send(CapturedLine { line: log, ocsf });
+                permit.send(CapturedLine::Native { line: log, ocsf });
             }
             Err(error) => {
                 if let Some(runtime) = &self.runtime {
@@ -272,7 +278,10 @@ mod tests {
 
         let mut out = Vec::new();
         while let Ok(line) = rx.try_recv() {
-            out.push(line.line);
+            let CapturedLine::Native { line, .. } = line else {
+                panic!("expected capture")
+            };
+            out.push(line);
         }
         out
     }
@@ -318,7 +327,10 @@ mod tests {
         };
         let subscriber = tracing_subscriber::registry().with(layer);
         tracing::subscriber::with_default(subscriber, || ocsf_emit!(event));
-        assert_eq!(rx.try_recv().unwrap().ocsf, Some(expected));
+        let CapturedLine::Native { ocsf, .. } = rx.try_recv().unwrap() else {
+            panic!("expected capture")
+        };
+        assert_eq!(ocsf, Some(expected));
     }
 
     #[test]
