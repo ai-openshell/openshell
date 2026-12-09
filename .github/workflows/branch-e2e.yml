@@ -636,10 +636,6 @@ jobs:
             agent_sandbox_version: v0.4.6
             job_name: Kubernetes E2E (Rust smoke, Agent Sandbox v1alpha1)
             test_name: ""
-          - agent_sandbox_api: v1beta1
-            agent_sandbox_version: v0.5.0
-            job_name: Kubernetes E2E (additional destination CA, Agent Sandbox v1beta1)
-            test_name: additional_ca
     permissions:
       actions: read
       contents: read

@@ -58,7 +58,7 @@ required-features = ["e2e-vm"]
 [[test]]
 name = "additional_ca"
 path = "tests/additional_ca.rs"
-required-features = ["e2e-additional-ca"]
+required-features = ["e2e-additional-ca", "e2e-vm"]
 
 [[test]]
 name = "ephemeral_cleanup"

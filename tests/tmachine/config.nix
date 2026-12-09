@@ -307,6 +307,13 @@ let
         fixtures = [ "corporate-proxy" ];
         values = [ "ansible/playbooks/files/k3s-values-corporate-proxy.yaml" ];
       })
+      # A gateway trusting an additional destination CA whose key the tests
+      # read.
+      (k3sInstaller {
+        name = "k3s-additional-ca";
+        fixtures = [ "additional-ca" ];
+        values = [ "ansible/playbooks/files/k3s-values-additional-ca.yaml" ];
+      })
       # A gateway exporting traces to an OTLP collector.
       (k3sInstaller {
         name = "k3s-otlp";
