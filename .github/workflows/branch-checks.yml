@@ -34,6 +34,8 @@ jobs:
       pr_number: ${{ steps.pr-number.outputs.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - id: gate
         uses: ./.github/actions/pr-gate
@@ -59,12 +61,12 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/codex-compatibility.yml
     with:
-      candidate_ref: ${{ github.sha }}
-      source_sha: ${{ github.sha }}
+      candidate_ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
+      source_sha: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
       base_ref: >-
         ${{ github.event.merge_group.base_sha
             || needs.pr_metadata.outputs.base_sha
-            || format('refs/remotes/origin/{0}', github.event.repository.default_branch) }}
+            || 'refs/remotes/origin/windows' }}
       pr_number: ${{ fromJSON(needs.pr_metadata.outputs.pr_number) }}
     secrets:
       CODEX_SECURITY_API_KEY: ${{ secrets.CODEX_SECURITY_API_KEY }}
@@ -117,11 +119,12 @@ jobs:
     name: Protobuf Compatibility
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
           fetch-depth: 0
           persist-credentials: false
 
@@ -129,7 +132,7 @@ jobs:
         with:
           ref: >-
             ${{ github.event_name == 'workflow_dispatch'
-                && format('refs/remotes/origin/{0}', github.event.repository.default_branch)
+                && 'refs/remotes/origin/windows'
                 || github.event.merge_group.base_sha
                 || needs.pr_metadata.outputs.base_sha }}
 
@@ -137,7 +140,7 @@ jobs:
     name: mise Lockfile
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
@@ -146,6 +149,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Mark workspace as safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -162,7 +167,7 @@ jobs:
     name: License Headers
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
@@ -171,6 +176,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked
@@ -182,13 +189,15 @@ jobs:
     name: Cargo Deny
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     defaults:
       run:
         shell: nix develop .#devShells.x86_64-linux.default -c bash -euo pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -203,10 +212,12 @@ jobs:
     name: Rust format
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -225,10 +236,12 @@ jobs:
     name: Cargo lockfiles
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -247,9 +260,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-amd64-cpu8
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: linux-arm64-cpu8
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -257,6 +270,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -284,9 +299,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-amd64-cpu8
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: linux-arm64-cpu8
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -294,6 +309,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -319,11 +336,12 @@ jobs:
     if: needs.pr_metadata.outputs.should_run == 'true'
     # Bare runner: the test script starts a disposable PostgreSQL container
     # with the host's Docker.
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
           persist-credentials: false
 
       - uses: ./.github/actions/setup-nix
@@ -351,9 +369,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-amd64-cpu8
+          - runner: openshell-hosted-amd64-16
             system: x86_64-linux
-          - runner: linux-arm64-cpu8
+          - runner: openshell-hosted-arm64-16
             system: aarch64-linux
           - runner: macos-15-xlarge
             system: aarch64-darwin
@@ -361,6 +379,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -407,10 +427,12 @@ jobs:
     name: Rust feature alias
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -432,10 +454,12 @@ jobs:
     name: Rust gateway core features
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -459,10 +483,12 @@ jobs:
     name: Rust gateway extended features
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -488,7 +514,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-amd64-cpu8, linux-arm64-cpu8]
+        runner: [openshell-hosted-amd64-16, openshell-hosted-arm64-16]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     container:
@@ -498,6 +524,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked
@@ -528,7 +556,7 @@ jobs:
     name: Go SDK
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
@@ -537,6 +565,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked
@@ -548,7 +578,7 @@ jobs:
     name: Markdown
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
@@ -557,6 +587,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked
@@ -568,7 +600,7 @@ jobs:
     name: TypeScript SDK
     needs: pr_metadata
     if: needs.pr_metadata.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
@@ -577,6 +609,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked

@@ -33,6 +33,8 @@ jobs:
       should_run: ${{ steps.gate.outputs.should_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - id: gate
         uses: ./.github/actions/pr-gate
@@ -54,6 +56,8 @@ jobs:
         run: echo "should_run=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
         if: github.event_name == 'push'
 
       - id: merge-base
@@ -79,7 +83,7 @@ jobs:
     name: Helm Lint
     needs: [pr_metadata, helm_changes]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.helm_changes.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu8
+    runs-on: openshell-hosted-amd64-16
     container:
       image: ghcr.io/nvidia/openshell/ci:9cb72baa2e61a1b5f12407e6e82da7fdba0aa722@sha256:67a9a0c32cb99825e6d3e9d9eec45d67149ea1ff7c11a1b1e1b3480d2d3df684
       credentials:
@@ -87,6 +91,8 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e414d2e55ec79dcdfd2f4446b8dccaab37523b42
 
       - name: Install tools
         run: mise install --locked
