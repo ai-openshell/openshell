@@ -188,11 +188,11 @@ endpoint's `allowed_ips`. OpenShell rejects the policy if the more selective
 endpoint:
 
 - Sets `tls: skip` or `protocol: tcp` when the broader endpoint does not.
-- Omits `protocol`, replaces inspection with `sql` passthrough, or drops a
-  specialized parser (`graphql`, `json-rpc`, `mcp`, `websocket`) when the
-  broader endpoint inspects requests. A more selective endpoint may specialize
-  a broader `rest` endpoint to another HTTP-inspected protocol such as
-  `graphql`.
+- Omits `protocol`, replaces HTTP inspection with `sql` passthrough, or
+  switches away from a specialized parser (`graphql`, `json-rpc`, `mcp`,
+  `websocket`) that defines `deny_rules`. A more selective endpoint may
+  otherwise select another HTTP-inspected protocol (`rest`, `graphql`,
+  `json-rpc`, `mcp`, `websocket`).
 - Uses `enforcement: audit` when the broader endpoint enforces.
 - Relaxes encoded-slash handling, body limits, MCP tool-name validation, or the
   guard against uninspected credential traffic when the broader endpoint

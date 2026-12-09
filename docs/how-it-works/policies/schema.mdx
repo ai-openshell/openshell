@@ -231,9 +231,10 @@ OpenShell rejects an endpoint that breaks these rules:
   it uses its own `allowed_ips` (or hostname resolution if omitted) and must
   not drop TLS termination, inspection, or enforcement. A more specific path
   must likewise preserve the restrictions of every broader path it overlaps.
-  Inspected overrides may specialize a broader `rest` endpoint to another
-  HTTP-inspected protocol (`graphql`, `json-rpc`, `mcp`, `websocket`), but
-  otherwise must keep the same parser; same-protocol overrides must agree on
+  Inspected overrides may select another HTTP-inspected protocol (`rest`,
+  `graphql`, `json-rpc`, `mcp`, `websocket`), unless the broader endpoint uses
+  a specialized parser with `deny_rules`, and cannot drop inspection or switch
+  to `sql`; same-protocol overrides must agree on
   MCP versions, persisted-query configuration, and GraphQL-over-WebSocket
   classification, and may tighten enforcement and body limits. When both
   overlapping endpoints inspect requests, signing and credential rewrite

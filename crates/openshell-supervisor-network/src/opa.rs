@@ -9682,12 +9682,9 @@ process:
 
         assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
         assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert_eq!(authorization.endpoint_configs[0].host, "example.com");
         assert_eq!(
-            get_str(&authorization.endpoint_configs[0], "host").as_deref(),
-            Some("example.com")
-        );
-        assert_eq!(
-            get_str_array(&authorization.endpoint_configs[0], "allowed_ips"),
+            authorization.endpoint_configs[0].allowed_ips,
             vec!["172.66.147.243"]
         );
     }
@@ -9698,9 +9695,9 @@ process:
 
         assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
         assert_eq!(authorization.endpoint_configs.len(), 1);
-        assert_eq!(get_str(&authorization.endpoint_configs[0], "host"), None);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
         assert_eq!(
-            get_str_array(&authorization.endpoint_configs[0], "allowed_ips"),
+            authorization.endpoint_configs[0].allowed_ips,
             vec!["172.0.0.0/6", "192.0.0.0/2"]
         );
     }
@@ -9711,7 +9708,7 @@ process:
 
         assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
         assert_eq!(authorization.endpoint_configs.len(), 1);
-        assert_eq!(get_str(&authorization.endpoint_configs[0], "host"), None);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
     }
 
     #[test]
@@ -9720,7 +9717,7 @@ process:
 
         assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
         assert_eq!(authorization.endpoint_configs.len(), 1);
-        assert_eq!(get_str(&authorization.endpoint_configs[0], "host"), None);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
     }
 
     #[test]
@@ -9731,7 +9728,7 @@ process:
         assert!(authorization.exact_declared_endpoint_host);
         assert_eq!(authorization.endpoint_configs.len(), 1);
         assert_eq!(
-            get_str_array(&authorization.endpoint_configs[0], "allowed_ips"),
+            authorization.endpoint_configs[0].allowed_ips,
             vec!["172.66.147.243"]
         );
     }
@@ -9815,7 +9812,6 @@ process:
             ("enforcement", serde_json::json!("audit")),
             ("allow_uninspected_credentials", serde_json::json!(true)),
             ("request_body_credential_rewrite", serde_json::json!(true)),
-            ("websocket_credential_rewrite", serde_json::json!(true)),
         ] {
             let mut candidate = safe.clone();
             candidate[key] = value;
@@ -9878,10 +9874,7 @@ process:
                         cmdline_paths: vec![],
                     })
                     .unwrap();
-                assert_eq!(
-                    get_str_array(&configs[0], "allowed_ips"),
-                    vec!["172.66.147.243"]
-                );
+                assert_eq!(configs[0].allowed_ips, vec!["172.66.147.243"]);
             }
         }
         engine.reload(TEST_POLICY, HOST_PRECEDENCE_DATA).unwrap();

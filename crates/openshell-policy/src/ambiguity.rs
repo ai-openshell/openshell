@@ -238,14 +238,19 @@ fn is_http_l7_protocol(protocol: &str) -> bool {
 /// A broader `rest` endpoint matches HTTP method, path, and query, which
 /// remain available on every HTTP-inspected L7 protocol (`graphql`,
 /// `json-rpc`, `mcp`, `websocket`), so narrowing `rest` to one of those keeps
-/// broader REST deny rules active. Specialized parsers and SQL passthrough
-/// require an exact protocol match.
-fn override_preserves_l7_protocol(narrower: &str, broader: &str) -> bool {
-    if !is_l7_protocol(narrower) {
+/// broader REST deny rules active. Switching away from another HTTP-inspected
+/// protocol is allowed only when the broader endpoint carries no `deny_rules`
+/// whose protocol-specific fields the new parser would omit.
+fn override_preserves_l7_protocol(narrower: &NetworkEndpoint, broader: &NetworkEndpoint) -> bool {
+    if !is_l7_protocol(&narrower.protocol) {
         return false;
     }
-    narrower.eq_ignore_ascii_case(broader)
-        || (broader.eq_ignore_ascii_case("rest") && is_http_l7_protocol(narrower))
+    if narrower.protocol.eq_ignore_ascii_case(&broader.protocol) {
+        return true;
+    }
+    is_http_l7_protocol(&narrower.protocol)
+        && (broader.protocol.eq_ignore_ascii_case("rest")
+            || (is_http_l7_protocol(&broader.protocol) && broader.deny_rules.is_empty()))
 }
 
 /// A host-naming endpoint owns its host's `allowed_ips` and supplies the
@@ -300,7 +305,7 @@ fn less_restrictive_request_pipeline_conflicts(
         );
     }
     conflicts.extend(credential_transform_conflicts(narrower, broader));
-    if !override_preserves_l7_protocol(&narrower.protocol, &broader.protocol) {
+    if !override_preserves_l7_protocol(narrower, broader) {
         push_looser(
             &mut conflicts,
             "protocol",
@@ -1132,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn more_specific_path_may_specialize_rest_to_http_l7_but_not_drop_specialized_parser() {
+    fn more_specific_path_may_select_another_http_l7_protocol_but_not_drop_inspection() {
         let mut rest = endpoint("api.example.com", 443);
         rest.protocol = "rest".to_string();
         rest.enforcement = NetworkEnforcementMode::Enforce as i32;
@@ -1144,12 +1149,20 @@ mod tests {
         assert!(find_endpoint_ambiguities(&policy_with(rest.clone(), graphql.clone())).is_empty());
         assert!(find_endpoint_ambiguities(&policy_with(graphql, rest.clone())).is_empty());
 
-        let mut broader_graphql = endpoint("api.example.com", 443);
-        broader_graphql.protocol = "graphql".to_string();
-        broader_graphql.enforcement = NetworkEnforcementMode::Enforce as i32;
+        let mut broader_jsonrpc = endpoint("api.example.com", 443);
+        broader_jsonrpc.protocol = "json-rpc".to_string();
+        broader_jsonrpc.enforcement = NetworkEnforcementMode::Enforce as i32;
         let mut narrower_rest = rest;
         narrower_rest.path = "/v1/**".to_string();
-        assert_less_restrictive(narrower_rest, broader_graphql, "protocol");
+        assert!(
+            find_endpoint_ambiguities(&policy_with(broader_jsonrpc.clone(), narrower_rest))
+                .is_empty()
+        );
+
+        let mut narrower_sql = endpoint("api.example.com", 443);
+        narrower_sql.path = "/v1/**".to_string();
+        narrower_sql.protocol = "sql".to_string();
+        assert_less_restrictive(narrower_sql, broader_jsonrpc, "protocol");
     }
 
     #[test]
