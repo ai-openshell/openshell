@@ -321,6 +321,14 @@ shapes, such as an exact endpoint a ceiling names, without the solver. A
 check that is busy, times out, or has no solver sends the proposal to a
 human; it never blocks delivery or enforcement.
 
+An automatic approval is bound to the inputs it checked: the version of each
+ceiling, the schema, the permit, and the solver. It records them, and cached
+answers are keyed by them. The grant commits only if those ceiling versions
+are still current, in the same transaction as the revision; otherwise the
+gateway checks again or sends the proposal to a human. The rest of the
+sandbox's policy is not an input, because the check covers only the new
+permit.
+
 Lowering a ceiling can leave existing grants outside it. By default the
 gateway flags them for review; a ceiling can instead ask for them to be
 denied automatically, through the denial layer.
