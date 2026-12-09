@@ -288,6 +288,7 @@ pub fn install_global_recorder(
     prometheus: bool,
     otlp: Option<OtlpRecorder>,
     relay: RelayCapacity,
+    database_backend: &'static str,
     mutation_lock_connections: Option<u32>,
 ) -> anyhow::Result<Option<PrometheusHandle>> {
     if !prometheus && otlp.is_none() {
@@ -313,21 +314,25 @@ pub fn install_global_recorder(
         (None, Some(otlp)) => metrics::set_global_recorder(otlp)?,
         (None, None) => {}
     }
-    describe_and_initialize(relay, mutation_lock_connections);
+    describe_and_initialize(relay, database_backend, mutation_lock_connections);
     Ok(handle)
 }
 
 /// Emit HELP metadata, create every fixed-label series at 0, and publish the relay caps and,
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
 /// and `rate()` need.
-pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: Option<u32>) {
+pub fn describe_and_initialize(
+    relay: RelayCapacity,
+    database_backend: &'static str,
+    mutation_lock_connections: Option<u32>,
+) {
     crate::persistence::metrics::describe();
     describe_gauge!(
         "openshell_server_database_info",
         Unit::Count,
         "Configured database backend; always one for this process."
     );
-    gauge!("openshell_server_database_info", "backend" => if mutation_lock_connections.is_some() { "postgres" } else { "sqlite" }).set(1.0);
+    gauge!("openshell_server_database_info", "backend" => database_backend).set(1.0);
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -770,7 +775,7 @@ mod tests {
     #[test]
     fn describe_and_initialize_exports_capacity_and_zero_series() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, Some(4));
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
 
         for (series, expected) in [
             ("openshell_server_database_info{backend=\"postgres\"}", 1),
@@ -866,9 +871,27 @@ mod tests {
     }
 
     #[test]
+    fn database_info_uses_explicit_backend_independently_of_lock_pool() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "test-backend", Some(4));
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"test-backend\"}"),
+            Some(1)
+        );
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"postgres\"}"),
+            None
+        );
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
+            None
+        );
+    }
+
+    #[test]
     fn describe_and_initialize_without_a_lock_pool_omits_lock_connection_gauges() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
 
         assert_eq!(
             metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
@@ -896,7 +919,7 @@ mod tests {
             }
         }
         RoutedRequestTimer::relay(RelayKind::Tcp, RelayRoute::Peer).finish(&Ok::<(), Status>(()));
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
 
         for kind in ["ssh", "tcp"] {
             for route in ["local", "peer"] {
@@ -1014,7 +1037,7 @@ mod tests {
                     .with_reader(PeriodicReader::builder(exporter.clone()).build())
                     .build();
                 let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test"), OTLP_HISTOGRAM_BUCKETS));
-                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, None).unwrap();
+                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, "sqlite", None).unwrap();
                 let requests = counter!("openshell_server_grpc_requests_total", "method" => "ListSandboxes", "code" => "0");
                 requests.increment(2);
                 requests.absolute(3);

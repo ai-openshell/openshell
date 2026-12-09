@@ -270,15 +270,21 @@ on the [shared supervisor](/observability/supervisor-metrics#metric-catalog).
 
 The gateway also records API requests, logical persistence operations and its
 background database check. Database operation labels use fixed method names and
-an allowlist of object types; unknown types become `other`, and atomic writes
-across object types use `mixed`. IDs, workspaces, SQL text and parameters are not
-metric labels. Operation outcomes are `success`, `conflict`, `unique_violation`,
+an allowlist of object types; unknown types and empty atomic batches become
+`other`. Atomic batches with one object type retain that type's label; batches
+across object types and reads of arbitrary IDs use `mixed`. IDs, workspaces, SQL
+text and parameters are not metric labels. Operation outcomes are `success`, `conflict`, `unique_violation`,
 `unavailable`, `lock_timeout`, `error` and `cancelled`. A missing object is a
 successful read. Pool outcomes are `success`, `timeout`, `closed`, `error` and
 `cancelled`. Cancellation means the caller dropped the operation; it does not
 prove that a database transaction rolled back. Pool timing is currently available
 for PostgreSQL; operation timing covers both PostgreSQL and SQLite. These metrics
 use the same Prometheus and OTLP exports as the other gateway metrics.
+Object read/write counts apply once per backend-facing store call, including keyset pages,
+object-view queries and image-state operations. Typed helpers and scan helpers
+inherit these observations; a scan that fetches several pages records each page.
+Connectivity probes and mutation-lock acquisition retain their dedicated
+readiness and lock metrics.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|

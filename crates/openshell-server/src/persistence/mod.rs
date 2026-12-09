@@ -388,9 +388,9 @@ macro_rules! store_dispatch {
 /// unless the error is one the caller is expected to act on.
 macro_rules! store_dispatch_traced {
     ($self:ident . $method:ident ( $($arg:expr),* ), $object_type:expr) => {{
-        let mut observation = metrics::OperationTimer::new($self, stringify!($method), $object_type);
-        let result = store_dispatch!($self.$method($($arg),*));
-        observation.finish(&result);
+        let result = metrics::observe($self.backend_name(), stringify!($method), $object_type, async {
+            store_dispatch!($self.$method($($arg),*))
+        }).await;
         if let Err(err) = &result
             && !err.is_expected()
         {
@@ -401,6 +401,14 @@ macro_rules! store_dispatch_traced {
 }
 
 impl Store {
+    /// Stable identifier supplied to backend-independent instrumentation.
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Postgres(_) => "postgres",
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+
     /// Returns `true` for single-replica backends (`SQLite`) where no lease
     /// coordination is needed, `false` for multi-replica backends (`Postgres`).
     pub fn is_single_replica(&self) -> bool {
@@ -750,7 +758,8 @@ impl Store {
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
-        store_dispatch_traced!(self.write_atomically(writes), "mixed")
+        let object_type = metrics::batch_object_label(writes.iter().map(|write| write.key().0));
+        store_dispatch_traced!(self.write_atomically(writes), object_type)
     }
 
     /// Insert or update a generic named object with an application-owned scope.
@@ -1190,18 +1199,10 @@ impl Store {
         let fetch_size = page_size.checked_add(1).ok_or_else(|| {
             PersistenceError::Pagination("page size overflow while probing next page".into())
         })?;
-        let mut records = match self {
-            Self::Postgres(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-        }?;
+        let mut records = store_dispatch_traced!(
+            self.list_object_page(object_type, query, after, fetch_size),
+            object_type
+        )?;
         let has_more = records.len()
             > usize::try_from(page_size)
                 .map_err(|_| PersistenceError::Pagination("page size does not fit usize".into()))?;

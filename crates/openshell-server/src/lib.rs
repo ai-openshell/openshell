@@ -1216,6 +1216,7 @@ pub(crate) async fn run_server(
         config.metrics_bind_address.is_some(),
         metrics_recorder,
         supervisor_session::RELAY_CAPACITY,
+        store.backend_name(),
         store.mutation_lock_connections(),
     )
     .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
