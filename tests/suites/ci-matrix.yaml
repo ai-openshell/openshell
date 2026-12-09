@@ -30,13 +30,21 @@ installers:
   rpm:                        {}
   rpm-upgrade-source:         { upgrade_package: rpm }
   k3s:                        {}
+  k3s-credentials-secrets:    {}
+  k3s-credentials-vault:      {}
   k3s-ha:                     {}
+  k3s-workspace-managed:      {}
+  k3s-workspace-operator:     {}
 
 suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
   continuity/upgrade:                 { family: continuity, disruption: upgrade }
   drivers/docker:                     { family: drivers/docker }
+  drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
+  drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime }
+  drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
+  drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
   drivers/podman:                     { family: drivers/podman }
   features/additional-ca:             { family: features, package: additional-ca }
   features/cdi:                       { family: features, package: cdi }
@@ -53,6 +61,8 @@ suites:
   features/otlp-relay:                { family: features, package: otlp-relay }
   features/otlp-relay-inactive:       { family: features, package: otlp-relay-inactive }
   features/policy-dns-ipv6:           { family: features, package: policy-dns-ipv6 }
+  features/provider-refresh:          { family: features, package: provider-refresh }
+  features/provider-rotation:         { family: features, package: provider-rotation }
   features/provider-token-exchange:   { family: features, package: provider-token-exchange }
   features/resource-limits:           { family: features, package: resource-limits }
   features/routable-host-ip:          { family: features, package: routable-host-ip }
@@ -71,6 +81,7 @@ rows:
   - { suite: features/oci-image,                 environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/ocsf,                      environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/otlp-relay-inactive,       environment: ubuntu-docker-rootful,                       installer: deb }
+  - { suite: features/provider-refresh,          environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/resource-limits,           environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/routable-host-ip,          environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/service-exposure,          environment: ubuntu-docker-rootful,                       installer: deb }
@@ -78,6 +89,7 @@ rows:
   - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: deb-external-docker-driver }
   - { suite: continuity/upgrade,                 environment: ubuntu-docker-rootful,                       installer: deb-upgrade-source }
   - { suite: features/additional-ca,             environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
+  - { suite: features/provider-rotation,         environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
   - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: deb }
   - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: deb }
   - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: deb }
@@ -92,12 +104,14 @@ rows:
   - { suite: features/host-gateway,              environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/oci-image,                 environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/ocsf,                      environment: fedora-podman-rootful,                       installer: rpm }
+  - { suite: features/provider-refresh,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/resource-limits,           environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/routable-host-ip,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/service-exposure,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/transparent-tcp,           environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: continuity/upgrade,                 environment: fedora-podman-rootful,                       installer: rpm-upgrade-source }
   - { suite: features/additional-ca,             environment: fedora-podman-rootful-additional-ca,         installer: rpm }
+  - { suite: features/provider-rotation,         environment: fedora-podman-rootful-additional-ca,         installer: rpm }
   - { suite: features/cdi,                       environment: fedora-podman-rootful-cdi,                   installer: rpm }
   - { suite: features/corporate-proxy,           environment: fedora-podman-rootful-corporate-proxy,       installer: rpm }
   - { suite: features/driver-config,             environment: fedora-podman-rootful-driver-config,         installer: rpm }
@@ -110,6 +124,7 @@ rows:
   - { suite: features/host-gateway,              environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/oci-image,                 environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/ocsf,                      environment: fedora-podman-rootless,                      installer: rpm }
+  - { suite: features/provider-refresh,          environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/resource-limits,           environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/service-exposure,          environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/transparent-tcp,           environment: fedora-podman-rootless,                      installer: rpm }
@@ -127,10 +142,16 @@ rows:
   - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-private,       installer: rpm }
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
+  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: drivers/kubernetes/workspace-managed, environment: ubuntu-k3s,                                installer: k3s-workspace-managed }
+  - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }
   - { suite: conformance,                        environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
   - { suite: features/policy-dns-ipv6,           environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
