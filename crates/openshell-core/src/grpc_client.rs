@@ -1784,7 +1784,10 @@ impl SandboxProviderTokenClient {
 
     /// Obtain only the final access token; the gateway selects and verifies
     /// the sandbox identity and resolves all grant parameters from its
-    /// configuration.
+    /// configuration. `upstream_origin` is the origin of the upstream being
+    /// called, sent whenever known. The gateway uses it only for a grant whose
+    /// RFC 8707 `resource` is `upstream`, accepts it only within the
+    /// credential's endpoint selector, and refuses such a grant without it.
     ///
     /// One deadline bounds connection readiness and the call. Network failures
     /// do not serialize channel initialization for concurrent requests.
@@ -1792,6 +1795,7 @@ impl SandboxProviderTokenClient {
     pub async fn get_access_token(
         &self,
         credential_key: &str,
+        upstream_origin: Option<&str>,
         request_id: Option<&str>,
     ) -> std::result::Result<ProviderSubjectTokenExchangeResult, TokenGrantFailure> {
         let (endpoint, gateway) = self.gateway.as_ref().map_err(|failure| *failure)?;
@@ -1803,12 +1807,7 @@ impl SandboxProviderTokenClient {
         }
         let key = crate::dynamic_credential_key::unscoped_owned_key(credential_key)
             .ok_or_else(|| gateway_grant_failure(TokenGrantFailureKind::Configuration))?;
-        let mut request = tonic::Request::new(crate::proto::GetSandboxProviderAccessTokenRequest {
-            credential_key: key,
-        });
-        if let Some(value) = request_id.and_then(|value| value.parse().ok()) {
-            request.metadata_mut().insert("x-request-id", value);
-        }
+        let request = access_token_request(key, upstream_origin, request_id);
         let response = tokio::time::timeout(self.deadline, async {
             let mut client = self
                 .client
@@ -1857,6 +1856,23 @@ fn provider_subject_token_exchange_request(
     let mut request = tonic::Request::new(body);
     if let Some(request_id) = request_id.and_then(|value| value.parse().ok()) {
         request.metadata_mut().insert("x-request-id", request_id);
+    }
+    request
+}
+
+/// Build the access-token request: the credential key, the upstream origin
+/// when known, and the request ID as `x-request-id` metadata when valid.
+fn access_token_request(
+    credential_key: String,
+    upstream_origin: Option<&str>,
+    request_id: Option<&str>,
+) -> tonic::Request<crate::proto::GetSandboxProviderAccessTokenRequest> {
+    let mut request = tonic::Request::new(crate::proto::GetSandboxProviderAccessTokenRequest {
+        credential_key,
+        upstream_origin: upstream_origin.unwrap_or_default().to_string(),
+    });
+    if let Some(value) = request_id.and_then(|value| value.parse().ok()) {
+        request.metadata_mut().insert("x-request-id", value);
     }
     request
 }
@@ -1960,6 +1976,22 @@ mod token_grant_exchange_tests {
     }
 
     #[test]
+    fn access_token_request_carries_the_upstream_origin_whenever_known() {
+        let key = "api.greendale.edu\t443\t/\towner\tprovider:token";
+        for (origin, want) in [
+            (
+                Some("https://api.greendale.edu"),
+                "https://api.greendale.edu",
+            ),
+            (None, ""),
+        ] {
+            let request = access_token_request(key.to_string(), origin, None);
+            assert_eq!(request.get_ref().credential_key, key);
+            assert_eq!(request.get_ref().upstream_origin, want);
+        }
+    }
+
+    #[test]
     fn grant_gateway_endpoint_rejects_sensitive_components() {
         for endpoint in [
             "https://user:SECRET@localhost/",
@@ -1993,8 +2025,8 @@ mod token_grant_exchange_tests {
         );
         let started = tokio::time::Instant::now();
         let results: [_; 2] = tokio::join!(
-            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None),
-            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None),
+            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None, None),
+            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None, None),
         )
         .into();
         for result in results {
@@ -2016,7 +2048,11 @@ mod token_grant_exchange_tests {
                 TokenSource::Env,
             ),
         ));
-        let failure = invalid.get_access_token("key", None).await.err().unwrap();
+        let failure = invalid
+            .get_access_token("key", None, None)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(failure.kind(), TokenGrantFailureKind::Configuration);
     }
 

@@ -17,6 +17,7 @@ use openshell_core::endpoint_failure::EndpointFailure;
 use openshell_core::endpoint_status::EndpointObservationContext;
 use openshell_core::proto::{ProviderCredentialTokenGrant, ProviderProfileCredential};
 use openshell_core::provider_credentials::{ProviderCredentialSnapshot, ProviderCredentialState};
+use openshell_core::resource_indicator::Resource;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
@@ -38,12 +39,32 @@ pub struct TokenGrantRequest<'a> {
     pub jwt_svid_audience: &'a str,
     pub client_assertion_type: &'a str,
     pub audience: &'a str,
+    /// The grant's raw `resource` setting. A resolver that performs the final
+    /// exchange itself resolves it with [`TokenGrantRequest::resource`]; the
+    /// gateway resolver ignores it, since the gateway resolves its own grant.
+    pub resource_setting: &'a str,
+    /// Canonical origin of the upstream being called, when it forms one.
+    /// The gateway resolver forwards it for the gateway to judge; a resolver
+    /// that exchanges itself reads it only through [`TokenGrantRequest::resource`].
+    pub upstream_origin: Option<&'a str>,
     pub scopes: &'a [String],
     pub cache_ttl: Option<std::time::Duration>,
     pub grant_type: i32,
     pub requested_token_type: &'a str,
     /// Supervisor-minted ID of the HTTP exchange that needs the token.
     pub request_id: &'a str,
+}
+
+impl<'a> TokenGrantRequest<'a> {
+    /// Resolve the RFC 8707 resource for a resolver that performs the final
+    /// exchange itself.
+    ///
+    /// # Errors
+    /// Returns a configuration failure for an invalid setting, or for
+    /// `upstream` when no upstream origin is known.
+    pub fn resource(&self) -> Result<Option<&'a str>, TokenGrantFailure> {
+        Resource::from_setting(self.grant_type, self.resource_setting)?.value(self.upstream_origin)
+    }
 }
 
 /// Resolves credentials without retaining arbitrary upstream diagnostics in failures.
@@ -444,6 +465,8 @@ async fn inject_selected(
     // A request that cannot carry a header never acquires a credential.
     parse_header_block(&req.raw_header).map_err(TokenGrantInjectionError::new)?;
 
+    let upstream_origin =
+        openshell_core::resource_indicator::origin(ctx.request_scheme(), &ctx.host, ctx.port);
     // Release the credential snapshot lock before acquisition. Keep all token values
     // local until every selected grant and header has been validated, so a later
     // failure cannot expose a partially authenticated request to a relay caller.
@@ -454,8 +477,13 @@ async fn inject_selected(
             .token_grant
             .as_ref()
             .ok_or_else(|| refused(injection_configuration_failure()))?;
-        let request =
-            token_grant_request(provider_key, token_grant, request_id).map_err(refused)?;
+        let request = token_grant_request(
+            provider_key,
+            token_grant,
+            request_id,
+            upstream_origin.as_deref(),
+        )
+        .map_err(refused)?;
         let access_token = resolver.obtain(request).await.map_err(refused)?;
         crate::token_grant::validate_access_token(&access_token)
             .map_err(|failure| refused(failure.at_stage(TokenGrantStage::Injection)))?;
@@ -583,6 +611,7 @@ fn token_grant_request<'a>(
     provider_key: &'a str,
     token_grant: &'a ProviderCredentialTokenGrant,
     request_id: &'a str,
+    upstream_origin: Option<&'a str>,
 ) -> Result<TokenGrantRequest<'a>, TokenGrantFailure> {
     let cache_ttl = token_grant
         .cache_ttl
@@ -601,6 +630,8 @@ fn token_grant_request<'a>(
         jwt_svid_audience: &token_grant.jwt_svid_audience,
         client_assertion_type: &token_grant.client_assertion_type,
         audience: &token_grant.audience,
+        resource_setting: &token_grant.resource,
+        upstream_origin,
         scopes: &token_grant.scopes,
         cache_ttl,
         grant_type: token_grant.grant_type,
@@ -809,6 +840,7 @@ pub mod test_support {
         jwt_svid_audience: String,
         client_assertion_type: String,
         audience: String,
+        resource: Option<String>,
         scopes: Vec<String>,
         cache_ttl: Option<std::time::Duration>,
         grant_type: i32,
@@ -841,6 +873,24 @@ pub mod test_support {
 
         pub fn success_token_exchange(key: &str, token: &str) -> Self {
             Self::new_with_grant(key, Ok(token), token_exchange_grant())
+        }
+
+        /// A grant of `grant_type` whose `resource` setting is `resource`.
+        pub fn success_with_resource(
+            key: &str,
+            token: &str,
+            grant_type: ProviderCredentialTokenGrantType,
+            resource: &str,
+        ) -> Self {
+            Self::new_with_grant(
+                key,
+                Ok(token),
+                ProviderCredentialTokenGrant {
+                    grant_type: grant_type as i32,
+                    resource: resource.to_string(),
+                    ..token_exchange_grant()
+                },
+            )
         }
 
         pub fn failure(key: &str, failure: TokenGrantFailure) -> Self {
@@ -1026,6 +1076,16 @@ pub mod test_support {
             assert!(request.requested_token_type.is_empty());
         }
 
+        /// The resource of every acquisition, in order.
+        pub fn requested_resources(&self) -> Vec<Option<String>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.resource.clone())
+                .collect()
+        }
+
         pub fn assert_one_token_exchange_request(&self, expected_provider_key: &str) {
             let requests = self
                 .requests
@@ -1074,6 +1134,7 @@ pub mod test_support {
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials as i32,
             subject_token: None,
             requested_token_type: String::new(),
+            resource: String::new(),
         }
     }
 
@@ -1097,12 +1158,17 @@ pub mod test_support {
             &'a self,
             request: TokenGrantRequest<'a>,
         ) -> Pin<Box<dyn Future<Output = Result<String, TokenGrantFailure>> + Send + 'a>> {
+            let resource = match request.resource() {
+                Ok(resource) => resource,
+                Err(failure) => return Box::pin(async move { Err(failure) }),
+            };
             let owned = OwnedTokenGrantRequest {
                 provider_key: request.provider_key.to_string(),
                 token_endpoint: request.token_endpoint.to_string(),
                 jwt_svid_audience: request.jwt_svid_audience.to_string(),
                 client_assertion_type: request.client_assertion_type.to_string(),
                 audience: request.audience.to_string(),
+                resource: resource.map(str::to_string),
                 scopes: request.scopes.to_vec(),
                 cache_ttl: request.cache_ttl,
                 grant_type: request.grant_type,
@@ -1163,6 +1229,7 @@ mod tests {
         EndpointConfigVersion, EndpointObservationSender, EndpointStatusReceiver,
         EndpointStatusTracker, endpoint_status_channel,
     };
+    use openshell_core::proto::ProviderCredentialTokenGrantType;
 
     const REQUEST_ID: &str = "6a1f0e2d-3c4b-4a59-8e7f-0123456789ab";
 
@@ -1531,6 +1598,180 @@ mod tests {
         fixture.assert_one_token_exchange_request(
             "api.example.com\t443\t/v1/**\tprovider:access_token",
         );
+    }
+
+    #[tokio::test]
+    async fn token_exchange_resolves_the_resource_for_each_upstream() {
+        #[derive(Clone, Copy)]
+        struct Case {
+            key: &'static str,
+            host: &'static str,
+            port: u16,
+            default_port: Option<u16>,
+            grant_type: ProviderCredentialTokenGrantType,
+            setting: &'static str,
+            want_resource: Option<&'static str>,
+        }
+        let base = Case {
+            key: "api.greendale.edu\t443\t/v1/**\tprovider:access_token",
+            host: "api.greendale.edu",
+            port: 443,
+            default_port: None,
+            grant_type: ProviderCredentialTokenGrantType::TokenExchange,
+            setting: "upstream",
+            want_resource: Some("https://api.greendale.edu"),
+        };
+        let wildcard = "*.greendale.edu\t443\t\tprovider:access_token";
+        let tests = HashMap::from([
+            ("upstream sends the upstream origin", base),
+            (
+                "omitted sends nothing",
+                Case {
+                    setting: "",
+                    want_resource: None,
+                    ..base
+                },
+            ),
+            (
+                "wildcard host uses the host actually called",
+                Case {
+                    key: wildcard,
+                    host: "annie.greendale.edu",
+                    want_resource: Some("https://annie.greendale.edu"),
+                    ..base
+                },
+            ),
+            (
+                "the origin is canonical",
+                Case {
+                    host: "API.Greendale.edu",
+                    ..base
+                },
+            ),
+            (
+                "non-default port is part of the origin",
+                Case {
+                    key: "api.greendale.edu\t8443\t/v1/**\tprovider:access_token",
+                    port: 8443,
+                    want_resource: Some("https://api.greendale.edu:8443"),
+                    ..base
+                },
+            ),
+            (
+                "plaintext upstream uses http",
+                Case {
+                    key: "api.greendale.edu\t80\t/v1/**\tprovider:access_token",
+                    port: 80,
+                    default_port: Some(80),
+                    want_resource: Some("http://api.greendale.edu"),
+                    ..base
+                },
+            ),
+            (
+                "absolute URI is sent as given",
+                Case {
+                    setting: "https://mcp.greendale.edu/mcp",
+                    want_resource: Some("https://mcp.greendale.edu/mcp"),
+                    ..base
+                },
+            ),
+            (
+                "client credentials never carry a resource",
+                Case {
+                    grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
+                    setting: "upstream",
+                    want_resource: None,
+                    ..base
+                },
+            ),
+        ]);
+
+        for (name, tc) in tests {
+            let fixture = TokenGrantTestFixture::success_with_resource(
+                tc.key,
+                "grant-token",
+                tc.grant_type,
+                tc.setting,
+            );
+            let mut ctx = grant_context(&fixture);
+            ctx.host = tc.host.into();
+            ctx.port = tc.port;
+            ctx.request_default_port = tc.default_port;
+
+            inject_if_needed(grant_request(), &ctx, REQUEST_ID)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            assert_eq!(
+                fixture.requested_resources(),
+                [tc.want_resource.map(str::to_string)],
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_exchange_refuses_an_invalid_resource_before_acquiring() {
+        for setting in ["troy-barnes", "none"] {
+            let fixture = TokenGrantTestFixture::success_with_resource(
+                KEY,
+                "grant-token",
+                ProviderCredentialTokenGrantType::TokenExchange,
+                setting,
+            );
+
+            let err = inject_if_needed(grant_request(), &grant_context(&fixture), REQUEST_ID)
+                .await
+                .expect_err("an invalid resource must not reach the token service");
+
+            assert_eq!(
+                err.failure().kind(),
+                TokenGrantFailureKind::Configuration,
+                "{setting}"
+            );
+            assert_eq!(err.credential(), Some(("provider", "access_token")));
+            fixture.assert_no_requests();
+        }
+    }
+
+    #[test]
+    fn only_a_resolver_that_exchanges_itself_refuses_an_unrecognised_setting() {
+        // A setting a newer gateway knows and this supervisor does not.
+        let grant = ProviderCredentialTokenGrant {
+            grant_type: ProviderCredentialTokenGrantType::TokenExchange as i32,
+            resource: "upstream_path".to_string(),
+            ..Default::default()
+        };
+
+        let request =
+            token_grant_request(KEY, &grant, REQUEST_ID, Some("https://annie.greendale.edu"))
+                .expect("the shared resolver forwards the request without judging the setting");
+
+        assert_eq!(request.upstream_origin, Some("https://annie.greendale.edu"));
+        let failure = request
+            .resource()
+            .expect_err("a dedicated resolver refuses it");
+        assert_eq!(failure.kind(), TokenGrantFailureKind::Configuration);
+    }
+
+    #[tokio::test]
+    async fn upstream_resource_without_a_known_origin_is_refused_before_acquiring() {
+        let fixture = TokenGrantTestFixture::success_with_resource(
+            "*.greendale.edu\t443\t/v1/**\tprovider:access_token",
+            "grant-token",
+            ProviderCredentialTokenGrantType::TokenExchange,
+            "upstream",
+        );
+        let mut ctx = grant_context(&fixture);
+        // Userinfo in the host means no canonical origin exists.
+        ctx.host = "troy@annie.greendale.edu".into();
+
+        let err = inject_if_needed(grant_request(), &ctx, REQUEST_ID)
+            .await
+            .expect_err("an upstream resource needs an origin");
+
+        assert_eq!(err.failure().kind(), TokenGrantFailureKind::Configuration);
+        fixture.assert_no_requests();
     }
 
     #[tokio::test]

@@ -331,6 +331,8 @@ impl GrantObservations {
 /// The gateway's and the supervisor's token exchanges. The gateway trades
 /// the stored subject token for an intermediate token addressed to the
 /// supervisor's SPIFFE ID; the supervisor trades that for the final token.
+/// Only the final exchange carries the RFC 8707 `resource`, which the
+/// profile's `upstream` setting makes the origin the sandbox called.
 fn exchange_token(request: &Request, observations: &GrantObservations) -> Response {
     let form = token_form(request);
     let field = |name: &str| form.get(name).map_or("", String::as_str);
@@ -348,10 +350,12 @@ fn exchange_token(request: &Request, observations: &GrantObservations) -> Respon
         if field("subject_token") == format!("{USER_SUBJECT_TOKEN}-{instance}")
             && field("audience") == SUPERVISOR_SUBJECT
             && field("scope").is_empty()
+            && !form.contains_key("resource")
         {
             access_token = Some(format!("{INTERMEDIATE_TOKEN}-{instance}"));
         } else if field("subject_token") == format!("{INTERMEDIATE_TOKEN}-{instance}")
             && field("scope") == "service.read"
+            && field("resource").starts_with(&format!("http://{TEST_HOST}:"))
         {
             if field("audience") == format!("service-{instance}") {
                 observations.service_issued[index].fetch_add(1, Ordering::SeqCst);
@@ -380,6 +384,7 @@ fn issue_identity(
             && field("grant_type") == "client_credentials"
             && field("client_assertion_type") == IDENTITY_ASSERTION_TYPE
             && field("scope") == "identity.read"
+            && !form.contains_key("resource")
             && bundle.verify_supervisor_svid(
                 field("client_assertion"),
                 &identity_jwt_audience(instance),
@@ -501,8 +506,9 @@ except urllib.error.HTTPError as error:
 }
 
 /// A profile with two grants for one request: a token-exchange bearer token
-/// and a client-credentials JWT-SVID header. Each has a path whose audience
-/// the token endpoints deny.
+/// that sends the upstream origin as its RFC 8707 `resource`, and a
+/// client-credentials JWT-SVID header. Each has a path whose audience the
+/// token endpoints deny.
 fn grants_profile(
     profile_type: &str,
     token_port: u16,
@@ -520,6 +526,7 @@ fn grants_profile(
                 .header_name("Authorization")
                 .token_grant(proto::ProviderCredentialTokenGrant {
                     audience: format!("service-{instance}"),
+                    resource: "upstream".to_string(),
                     scopes: vec!["service.read".to_string()],
                     audience_overrides: vec![audience_override(
                         &format!("/deny-service/{instance}"),
@@ -656,11 +663,13 @@ fn route_token(request: &Request, state: &RouteGrantState) -> Response {
     };
     let supervisor = subject.starts_with("intermediate-");
     // The gateway's exchange targets the supervisor's SPIFFE ID; the
-    // supervisor's targets the route's audience.
+    // supervisor's targets the route's audience. The route profiles omit
+    // `resource`, so neither exchange sends one.
     let valid = !route.is_empty()
         && is_post(request, "/token")
         && !field("client_assertion").is_empty()
         && !field("audience").is_empty()
+        && !form.contains_key("resource")
         && (!supervisor || field("audience") == format!("audience-{route}"));
     let fail = if valid && supervisor {
         state

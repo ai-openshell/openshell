@@ -107,6 +107,7 @@ async fn post_oauth_token_request(
     token_endpoint: &str,
     mut form_params: Vec<(&str, &str)>,
     audience: &str,
+    resource: Option<&str>,
     scopes: &[String],
     request_id: Option<&str>,
 ) -> Result<OAuthTokenResponse, TokenGrantFailure> {
@@ -119,6 +120,10 @@ async fn post_oauth_token_request(
     if !audience.is_empty() {
         audience_param = audience.to_string();
         form_params.push(("audience", &audience_param));
+    }
+
+    if let Some(resource) = resource {
+        form_params.push(("resource", resource));
     }
 
     let scope_param;
@@ -198,6 +203,7 @@ pub async fn post_oauth_token_grant(
         token_endpoint,
         form_params,
         params.audience,
+        None,
         params.scopes,
         request_id,
     )
@@ -213,6 +219,8 @@ pub struct TokenExchangeParams<'a> {
     pub subject_token: &'a str,
     pub subject_token_type: &'a str,
     pub audience: &'a str,
+    /// RFC 8707 resource indicator, sent as `resource` when present.
+    pub resource: Option<&'a str>,
     pub scopes: &'a [String],
     pub requested_token_type: &'a str,
 }
@@ -221,8 +229,8 @@ pub struct TokenExchangeParams<'a> {
 ///
 /// Assembles the standard token-exchange form fields, applies defaults for
 /// `client_assertion_type`, `subject_token_type`, and `requested_token_type`,
-/// and conditionally includes `audience` and `scope`. A `request_id` is sent
-/// as the `x-openshell-request-id` header.
+/// and conditionally includes `audience`, `resource` and `scope`. A
+/// `request_id` is sent as the `x-openshell-request-id` header.
 pub async fn post_oauth_token_exchange(
     client: &TokenGrantClient,
     token_endpoint: &str,
@@ -245,6 +253,7 @@ pub async fn post_oauth_token_exchange(
         token_endpoint,
         form_params,
         params.audience,
+        params.resource,
         params.scopes,
         request_id,
     )
@@ -423,6 +432,16 @@ fn classify_http_failure(
     let Ok(response) = serde_json::from_slice::<OAuthErrorResponse>(body) else {
         return endpoint_failure(default, status);
     };
+    // RFC 8693 section 2.2.2 and RFC 8707 section 2: the service rejected the
+    // requested `audience` or `resource`, with or without the OpenShell
+    // contract. Only an authenticated service can make that claim about our
+    // request.
+    if authenticated
+        && status == reqwest::StatusCode::BAD_REQUEST
+        && response.error.as_deref() == Some("invalid_target")
+    {
+        return endpoint_failure(TokenGrantFailureKind::Configuration, status);
+    }
     if response.openshell_error_contract.as_deref() != Some(ERROR_CONTRACT) {
         return endpoint_failure(default, status);
     }
@@ -890,6 +909,7 @@ mod tests {
                 subject_token: "subject-access-token",
                 subject_token_type: ACCESS_TOKEN_TYPE,
                 audience: "api://resource",
+                resource: Some("https://api.greendale.edu"),
                 scopes: &scopes,
                 requested_token_type: "urn:ietf:params:oauth:token-type:id_token",
             },
@@ -933,6 +953,10 @@ mod tests {
             Some("api://resource")
         );
         assert_eq!(
+            request.form.get("resource").map(String::as_str),
+            Some("https://api.greendale.edu")
+        );
+        assert_eq!(
             request.form.get("scope").map(String::as_str),
             Some("read write")
         );
@@ -957,6 +981,7 @@ mod tests {
                 subject_token: "subject-token",
                 subject_token_type: "",
                 audience: "",
+                resource: None,
                 scopes: &[],
                 requested_token_type: "",
             },
@@ -983,8 +1008,60 @@ mod tests {
             Some(ACCESS_TOKEN_TYPE)
         );
         assert!(!request.form.contains_key("audience"));
+        assert!(!request.form.contains_key("resource"));
         assert!(!request.form.contains_key("scope"));
         assert_eq!(request.request_id, None);
+    }
+
+    #[tokio::test]
+    async fn client_credentials_grant_never_sends_resource() {
+        let (endpoint, request) =
+            token_endpoint_once("200 OK", r#"{"access_token":"granted-token"}"#).await;
+
+        post_oauth_token_grant(&test_client(), &endpoint, &empty_grant_params(), None)
+            .await
+            .expect("grant should succeed");
+
+        assert!(
+            !request
+                .await
+                .expect("endpoint task")
+                .form
+                .contains_key("resource")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_target_from_an_authenticated_service_is_a_configuration_failure() {
+        let body = r#"{"error":"invalid_target","error_description":"no such resource"}"#;
+        let (endpoint, client, request) = tls_token_endpoint_once("400 Bad Request", body).await;
+
+        let failure = post_oauth_token_exchange(
+            &client,
+            &endpoint,
+            &TokenExchangeParams {
+                client_assertion: "jwt-svid-token",
+                client_assertion_type: "",
+                subject_token: "subject-token",
+                subject_token_type: "",
+                audience: "",
+                resource: Some("https://api.greendale.edu"),
+                scopes: &[],
+                requested_token_type: "",
+            },
+            None,
+        )
+        .await
+        .expect_err("invalid_target should fail");
+        request.await.expect("TLS fixture");
+
+        assert_eq!(failure.kind(), TokenGrantFailureKind::Configuration);
+        assert_eq!(failure.stage(), TokenGrantStage::TokenEndpoint);
+        assert_eq!(failure.upstream_status(), Some(400));
+        assert_eq!(
+            failure.recovery(),
+            crate::proto::ProviderCredentialRefreshRecoveryAction::FixConfiguration
+        );
     }
 
     #[test]
@@ -1064,12 +1141,21 @@ mod tests {
         let provider = adopted_failure_body("provider_authorization_required");
         let workload = adopted_failure_body("workload_identity_rejected");
         let configuration = adopted_failure_body("configuration_error");
+        let invalid_target = r#"{"error":"invalid_target"}"#.to_string();
+        let contract_invalid_target = adopted_failure_body("invalid_target");
         let cases = [
             // Contract codes with their defined status over verified HTTPS.
             (&provider, 409, true, Kind::ProviderAuthorizationRequired),
             (&workload, 401, true, Kind::WorkloadIdentityRejected),
             (&workload, 403, true, Kind::WorkloadIdentityRejected),
             (&configuration, 400, true, Kind::Configuration),
+            // RFC 8707 invalid_target needs no contract, only an authenticated 400.
+            (&invalid_target, 400, true, Kind::Configuration),
+            (&invalid_target, 400, false, Kind::Unclassified),
+            (&invalid_target, 401, true, Kind::Unclassified),
+            (&invalid_target, 500, true, Kind::Unavailable),
+            (&contract_invalid_target, 400, true, Kind::Configuration),
+            (&contract_invalid_target, 400, false, Kind::Unclassified),
             // Without verified HTTPS or with a contradicting status, nothing is claimed.
             (&provider, 409, false, Kind::Unclassified),
             (&provider, 503, true, Kind::Unclassified),

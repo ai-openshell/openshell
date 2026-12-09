@@ -2008,6 +2008,9 @@ fn resolved_dynamic_credential(
             if !override_config.scopes.is_empty() {
                 token_grant.scopes.clone_from(&override_config.scopes);
             }
+            if !override_config.resource.is_empty() {
+                token_grant.resource.clone_from(&override_config.resource);
+            }
         }
         token_grant.audience_overrides.clear();
     }
@@ -2809,6 +2812,8 @@ const DEFAULT_INTERMEDIATE_TOKEN_CACHE_TTL_SECONDS: i64 = 300;
 const MAX_INTERMEDIATE_TOKEN_CACHE_TTL_SECONDS: i64 = 3600;
 const INTERMEDIATE_TOKEN_CACHE_EXPIRY_SKEW_SECONDS: i64 = 30;
 const MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES: usize = 1024;
+/// Final access tokens one sandbox may hold in the shared gateway cache.
+const MAX_ACCESS_TOKENS_PER_SANDBOX: usize = 64;
 
 static TOKEN_EXCHANGE_HTTP_CLIENT: LazyLock<Result<TokenGrantClient, TokenGrantFailure>> =
     LazyLock::new(TokenGrantClient::new);
@@ -2826,6 +2831,8 @@ struct CachedIntermediateToken {
     access_token: String,
     token_type: String,
     expires_at_ms: i64,
+    /// Owner whose share of the cache bounds this entry, when partitioned.
+    partition: Option<String>,
 }
 
 struct IntermediateTokenCache {
@@ -2859,28 +2866,64 @@ impl IntermediateTokenCache {
         Some((token, cached.expires_at_ms))
     }
 
-    fn set(&self, key: String, token: &oauth::OAuthTokenResponse, expires_at_ms: i64) {
-        if let Ok(mut tokens) = self.tokens.write() {
-            let now_ms = crate::persistence::current_time_ms();
-            tokens.retain(|_, cached| cached.expires_at_ms > now_ms);
-            if tokens.len() >= MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES
-                && let Some(evict_key) = tokens
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.expires_at_ms)
-                    .map(|(k, _)| k.clone())
-            {
-                tokens.remove(&evict_key);
-            }
-            tokens.insert(
-                key,
-                CachedIntermediateToken {
-                    access_token: token.access_token.clone(),
-                    token_type: token.token_type.clone(),
-                    expires_at_ms,
-                },
-            );
+    /// Store `token` under `key` until `expires_at_ms`, dropping expired
+    /// entries first.
+    ///
+    /// A new key needs room. When `partition` already holds
+    /// `MAX_ACCESS_TOKENS_PER_SANDBOX` entries, its own soonest-expiring entry
+    /// makes room, so no partition grows past that. Otherwise a full cache
+    /// gives up its soonest-expiring entry, whichever partition owns it.
+    fn set(
+        &self,
+        partition: Option<&str>,
+        key: String,
+        token: &oauth::OAuthTokenResponse,
+        expires_at_ms: i64,
+    ) {
+        let Ok(mut tokens) = self.tokens.write() else {
+            return;
+        };
+        let now_ms = crate::persistence::current_time_ms();
+        tokens.retain(|_, cached| cached.expires_at_ms > now_ms);
+        if !tokens.contains_key(&key)
+            && let Some(evict_key) = token_cache_eviction(&tokens, partition)
+        {
+            tokens.remove(&evict_key);
+        }
+        tokens.insert(
+            key,
+            CachedIntermediateToken {
+                access_token: token.access_token.clone(),
+                token_type: token.token_type.clone(),
+                expires_at_ms,
+                partition: partition.map(str::to_owned),
+            },
+        );
+    }
+}
+
+/// The entry to give up before inserting a new key on behalf of `partition`.
+fn token_cache_eviction(
+    tokens: &HashMap<String, CachedIntermediateToken>,
+    partition: Option<&str>,
+) -> Option<String> {
+    let soonest = |entries: &mut dyn Iterator<Item = (&String, &CachedIntermediateToken)>| {
+        entries
+            .min_by_key(|(_, cached)| cached.expires_at_ms)
+            .map(|(key, _)| key.clone())
+    };
+    if let Some(partition) = partition {
+        let owned = |(_, cached): &(&String, &CachedIntermediateToken)| {
+            cached.partition.as_deref() == Some(partition)
+        };
+        if tokens.iter().filter(owned).count() >= MAX_ACCESS_TOKENS_PER_SANDBOX {
+            return soonest(&mut tokens.iter().filter(owned));
         }
     }
+    if tokens.len() < MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES {
+        return None;
+    }
+    soonest(&mut tokens.iter())
 }
 
 async fn authorize_and_resolve_profile_workspace(
@@ -4978,6 +5021,7 @@ async fn exchange_provider_subject_token_inner(
             subject_token: &stored_subject_token,
             subject_token_type: &subject_token.subject_token_type,
             audience: &supervisor_claims.sub,
+            resource: None,
             scopes: &[],
             requested_token_type: &token_grant.requested_token_type,
         },
@@ -4991,7 +5035,12 @@ async fn exchange_provider_subject_token_inner(
         supervisor_claims.exp,
     );
     if cache_expires_at_ms > crate::persistence::current_time_ms() {
-        INTERMEDIATE_TOKEN_CACHE.set(intermediate_cache_key, &token_response, cache_expires_at_ms);
+        INTERMEDIATE_TOKEN_CACHE.set(
+            None,
+            intermediate_cache_key,
+            &token_response,
+            cache_expires_at_ms,
+        );
     }
 
     Ok(Response::new(ExchangeProviderSubjectTokenResponse {
@@ -6618,6 +6667,7 @@ pub(super) mod tests {
             let mut request = Request::new(
                 openshell_core::proto::GetSandboxProviderAccessTokenRequest {
                     credential_key: SECRET.to_string(),
+                    upstream_origin: String::new(),
                 },
             );
             request
@@ -6829,6 +6879,7 @@ pub(super) mod tests {
                 subject_token: SECRET,
                 subject_token_type: "",
                 audience: SECRET,
+                resource: None,
                 scopes: &[],
                 requested_token_type: "",
             };
@@ -6966,6 +7017,7 @@ pub(super) mod tests {
                 subject_token: None,
                 scopes: vec!["openid".to_string()],
                 requested_token_type: String::new(),
+                resource: String::new(),
                 cache_ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
                 audience_overrides: service_audiences
                     .iter()
@@ -6976,6 +7028,7 @@ pub(super) mod tests {
                             path: String::new(),
                             audience: (*audience).to_string(),
                             scopes: vec![(*audience).to_string()],
+                            resource: String::new(),
                         },
                     )
                     .collect(),
@@ -7026,6 +7079,71 @@ pub(super) mod tests {
             let grant = credential.token_grant.as_ref().unwrap();
             assert_eq!(grant.audience, audience);
             assert_eq!(grant.scopes, vec![audience.to_string()]);
+            assert!(grant.audience_overrides.is_empty());
+        }
+    }
+
+    #[test]
+    fn dynamic_credentials_resolve_resource_overrides_per_endpoint() {
+        let profile = openshell_providers::parse_profile_yaml(
+            r"
+id: greendale-resource
+display_name: Greendale Resource
+credentials:
+  - name: HUMAN_BEING_TOKEN
+  - name: access_token
+    auth_style: bearer
+    header_name: Authorization
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://idp.greendale.edu/token
+      audience: greendale-api
+      resource: upstream
+      subject_token:
+        source: provider_credential
+        credential: HUMAN_BEING_TOKEN
+      audience_overrides:
+        - host: mcp.greendale.edu
+          path: /mcp/**
+          resource: https://mcp.greendale.edu/mcp
+        - host: legacy.greendale.edu
+          audience: greendale-legacy
+endpoints:
+  - host: '*.greendale.edu'
+    port: 443
+    protocol: rest
+    access: full
+",
+        )
+        .expect("profile should parse");
+
+        let mut dynamic_creds = HashMap::new();
+        insert_dynamic_credentials_for_profile(
+            &mut dynamic_creds,
+            &profile,
+            "greendale",
+            "provider-uid",
+        )
+        .expect("valid token grant keys");
+
+        let grant = |selector: &str| {
+            let (_, credential) = dynamic_creds
+                .iter()
+                .find(|(key, _)| key.starts_with(selector))
+                .unwrap_or_else(|| panic!("no credential for {selector}"));
+            credential.token_grant.clone().unwrap()
+        };
+        let wildcard = grant("*.greendale.edu\t443");
+        let mcp = grant("mcp.greendale.edu\t443\t/mcp/**");
+        let legacy = grant("legacy.greendale.edu\t443");
+        // Each override sets only the fields it names and inherits the rest.
+        assert_eq!(wildcard.resource, "upstream");
+        assert_eq!(wildcard.audience, "greendale-api");
+        assert_eq!(mcp.resource, "https://mcp.greendale.edu/mcp");
+        assert_eq!(mcp.audience, "greendale-api");
+        assert_eq!(legacy.resource, "upstream");
+        assert_eq!(legacy.audience, "greendale-legacy");
+        for grant in [wildcard, mcp, legacy] {
             assert!(grant.audience_overrides.is_empty());
         }
     }
@@ -8332,6 +8450,7 @@ pub(super) mod tests {
                     nanos: 0,
                 }),
                 audience_overrides: Vec::new(),
+                resource: String::new(),
             }),
         }
     }

@@ -372,14 +372,21 @@ endpoint-bound configured credential key; sandbox identity comes from the
 verified, currently authorized session JWT. The key must equal one of the
 gateway's configured keys, including its endpoint owner, once the supervisor's
 revision and installation are removed. Provider attachment and profile
-configuration determine the endpoint, audience, and scopes. The gateway performs
-RFC 7523 or both RFC 8693 exchanges and returns only the final access token.
-Its bounded cache is isolated by sandbox generation, credential epoch, provider
-revision, the matched configured key and grant, and the subject token, which is
-resolved before every lookup so its revocation or rotation also applies to
-cached tokens. Concurrent misses for one cache key wait for a single
-acquisition, then use its cached token. A token is served until the usual skew
-before the earliest of its `expires_in`, its JWT `exp`, and the session,
+configuration determine the endpoint, audience, and scopes. For a grant whose
+RFC 8707 `resource` is `upstream`, the gateway uses the upstream origin the
+supervisor reports with every request, accepts it only within the matched
+credential's endpoint selector, and refuses the grant without it. The gateway
+performs RFC 7523 or both RFC 8693 exchanges and returns only the final access
+token. Its bounded cache is isolated by sandbox generation, credential epoch,
+provider revision, the matched configured key and grant, the subject token, and
+the effective `resource`. An `upstream` grant on a wildcard endpoint therefore
+requests and caches one token per host. Each sandbox holds at most 64 entries:
+a new key beyond that evicts the sandbox's own soonest-expiring entry. When the
+whole cache is full, a new key evicts the soonest-expiring entry of any sandbox.
+The subject token is resolved before every lookup so its revocation or rotation
+also applies to cached tokens. Concurrent misses for one cache key wait for a
+single acquisition, then use its cached token. A token is served until the usual
+skew before the earliest of its `expires_in`, its JWT `exp`, and the session,
 identity assertion, and subject expiries, and no longer than the default cache lifetime; a
 configured cache TTL can only shorten that. The response reports the remaining
 lifetime. The session is authorized again around each SPIRE and

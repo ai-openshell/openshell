@@ -145,6 +145,8 @@ struct Exchange {
     /// Whether the subject token was the stored user token (the gateway's
     /// intermediate exchange) rather than an intermediate token.
     intermediate: bool,
+    /// RFC 8707 `resource` parameter, when sent.
+    resource: Option<String>,
 }
 
 /// RFC 8693 token service that binds each intermediate token to the SPIFFE ID
@@ -259,6 +261,7 @@ async fn answer_token_request(
         let mut state = state.lock().unwrap();
         let subject_token = field("subject_token");
         let audience = field("audience");
+        let resource = fields.get("resource").cloned();
         if !well_formed {
             None
         } else if subject_token == stored {
@@ -270,6 +273,7 @@ async fn answer_token_request(
                 assertion_subject,
                 audience,
                 intermediate: true,
+                resource,
             });
             Some(token)
         } else if state.intermediates.get(&subject_token) == Some(&assertion_subject) {
@@ -280,6 +284,7 @@ async fn answer_token_request(
                 assertion_subject,
                 audience,
                 intermediate: false,
+                resource,
             });
             Some(token)
         } else {
@@ -440,6 +445,7 @@ credentials:
       grant_type: token_exchange
       token_endpoint: {token_endpoint}
       audience: e2e-service
+      resource: upstream
       jwt_svid_audience: {token_endpoint}
       client_assertion_type: {CLIENT_ASSERTION_TYPE}
       requested_token_type: {TOKEN_TYPE_ACCESS_TOKEN}
@@ -463,6 +469,13 @@ binaries:
   - /**
 "
     ))
+}
+
+/// Origin of the protected target as the sandbox calls it, which shared
+/// supervisors report and the gateway sends as the profile's `upstream`
+/// RFC 8707 resource.
+fn target_origin(port: u16) -> String {
+    format!("http://{TEST_HOST}:{port}")
 }
 
 /// What the sandbox saw calling the protected target: `SAW:<sandbox-id>`,
@@ -912,11 +925,14 @@ struct BrokerProbe {
     client: OpenShellClient<Channel>,
     bearer: SecretJwt,
     credential_key: String,
+    /// The upstream origin the sandbox's own requests report, so the probe
+    /// shares their gateway cache entry.
+    upstream_origin: String,
     epoch: u64,
 }
 
 impl BrokerProbe {
-    async fn capture(sandbox_id: &str) -> Self {
+    async fn capture(sandbox_id: &str, target_port: u16) -> Self {
         #[derive(serde::Deserialize)]
         struct LaunchMaterial {
             auth: SupervisorAuthBundle,
@@ -973,6 +989,7 @@ impl BrokerProbe {
             client: OpenShellClient::new(channel),
             bearer: launch.auth.gateway_token,
             credential_key: String::new(),
+            upstream_origin: target_origin(target_port),
             epoch: launch.auth.auth_epoch.get(),
         };
         let request = probe.request(GetSandboxProviderEnvironmentRequest {
@@ -1009,6 +1026,7 @@ impl BrokerProbe {
     async fn access_token(&mut self) -> Result<(String, Duration), tonic::Status> {
         let request = self.request(GetSandboxProviderAccessTokenRequest {
             credential_key: self.credential_key.clone(),
+            upstream_origin: self.upstream_origin.clone(),
         });
         self.client
             .get_sandbox_provider_access_token(request)
@@ -1042,7 +1060,7 @@ async fn assert_provider_failover(
     let process = main_process(sandbox)
         .await
         .expect("main process before failover");
-    let mut probe = BrokerProbe::capture(&id).await;
+    let mut probe = BrokerProbe::capture(&id, target.port).await;
     let (old_token, lifetime) = probe
         .access_token()
         .await
@@ -1360,9 +1378,16 @@ async fn shared_supervisor_acts_as_each_sandboxs_stable_spiffe_identity() {
     // Identifiers only: the exchanges' tokens are never printed.
     for exchange in tokens.exchanges() {
         eprintln!(
-            "token exchange: intermediate={} assertion_subject={} audience={}",
-            exchange.intermediate, exchange.assertion_subject, exchange.audience
+            "token exchange: intermediate={} assertion_subject={} audience={} resource={:?}",
+            exchange.intermediate, exchange.assertion_subject, exchange.audience, exchange.resource
         );
+    }
+    // Across failover, restart, and recreate, the gateway sent the origin the
+    // sandbox called as the `upstream` RFC 8707 resource, on final exchanges
+    // only.
+    for exchange in tokens.exchanges() {
+        let want = (!exchange.intermediate).then(|| target_origin(target.port));
+        assert_eq!(exchange.resource, want, "resource of {exchange:?}");
     }
 
     recreated.cleanup().await;
