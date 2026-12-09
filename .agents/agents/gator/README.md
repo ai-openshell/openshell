@@ -9,7 +9,7 @@ The agent-root entry point is `.agents/agents/gator/run.sh`.
 - `gh` is authenticated on the host and has access to `ai-openshell/openshell`.
 - For `--harness codex`, `codex login` has created `auth.json` under `$CODEX_HOME`, or `$HOME/.codex` when `CODEX_HOME` is unset.
 - For `--harness codex`, local Codex auth must include an access token, refresh token, and account ID.
-- A Docker, Podman, or Kubernetes gateway is available. Local builds require
+- A Docker, Podman, VM, or Kubernetes gateway is available. Local builds require
   Docker or Podman; a prebuilt image does not require a local container engine.
 
 ## Usage
@@ -29,6 +29,15 @@ Without `--image`, the launcher builds and tags an image for each invocation,
 but task-only or supervision-setting changes reuse identical tooling build
 inputs. Docker and Podman builds use the gateway's engine; an explicit
 `CONTAINER_ENGINE` must match it.
+
+## VM image delivery
+
+A VM gateway resolves the built image from the Docker or Podman engine on the
+gateway host, so a local build needs one of them there. `CONTAINER_ENGINE`
+selects the build engine; otherwise the launcher detects one. `--image` with a
+digest-pinned registry reference needs no local engine. The VM guest must
+provide `/dev/stdin`, which older VM drivers omit (fixed in
+[ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48)).
 
 ## Kubernetes image delivery
 

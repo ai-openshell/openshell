@@ -125,7 +125,7 @@ TEST_PUBLISH=registry.test/team/gator:tag TEST_PUSH_STATUS=1 expect_failure run_
 TEST_PUBLISH=registry.test/team/gator:tag TEST_INSPECT_REPOSITORY=other.test/gator expect_failure run_transport
 TEST_PUBLISH='implicit-tag' expect_failure run_transport
 TEST_PUBLISH=implicit/repository:tag expect_failure run_transport
-TEST_DRIVER=vm expect_failure run_transport
+TEST_DRIVER=windows expect_failure run_transport
 echo 'ok - ambiguous targets, conflicting options, and failed delivery fail closed'
 
 TEST_DRIVER=docker run_transport > "$tmp/out"
@@ -134,3 +134,8 @@ echo 'ok - Docker delivery retains the local-engine path'
 TEST_DRIVER=podman TEST_ENGINE=podman run_transport > "$tmp/out"
 grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
 echo 'ok - Podman delivery retains the local-engine path'
+TEST_DRIVER=vm run_transport > "$tmp/out"
+grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
+TEST_DRIVER=vm TEST_ENGINE=podman run_transport > "$tmp/out"
+grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
+echo 'ok - VM delivery builds with a local engine the driver can resolve'
