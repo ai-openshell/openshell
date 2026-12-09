@@ -3,8 +3,13 @@
 
 # A TLS-intercepting corporate proxy with Basic auth that the gateway's
 # driver sends sandbox egress through, for the corporate-proxy suite.
-{ dockerBases, podmanBases, ... }:
+{
+  dockerBases,
+  podmanBases,
+  layers,
+  ...
+}:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/corporate-proxy.yaml" ];
+  layersFor = base: [ (layers.featureCorporateProxyFor base.driver) ];
 }

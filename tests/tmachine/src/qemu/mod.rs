@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod ansible_hash;
+mod assemble;
 mod cleanup;
 mod img;
 mod install;

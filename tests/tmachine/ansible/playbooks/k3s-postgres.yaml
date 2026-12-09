@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A k3s installer fixture: the PostgreSQL database an HA gateway shares
-# between its replicas. The setup layer (k3s.yaml) staged the manifest and its
-# image.
+# between its replicas. baseK3s stages the manifest and inputsDisks.k3s stages
+# the image (tests/tmachine/layers.nix).
 ---
 - name: Stage PostgreSQL for the gateway
   hosts: all
@@ -17,16 +17,15 @@
       vars:
         k3s_namespace: openshell
 
+    - name: Import PostgreSQL image into K3s
+      ansible.builtin.shell:
+        cmd: gzip -dc /mnt/tmachine-inputs/postgres.tar.gz | /usr/local/bin/k3s ctr --namespace k8s.io images import -
+
+    # The pinned postgres image tarball is already imported by tag; stripping
+    # the multi-arch manifest-list digest lets kubelet match it offline.
     - name: Apply PostgreSQL fixture
-      ansible.builtin.command:
-        argv:
-          - /usr/local/bin/k3s
-          - kubectl
-          - --namespace
-          - openshell
-          - apply
-          - --filename
-          - /var/lib/openshell/k3s/postgres.yaml
+      ansible.builtin.shell:
+        cmd: sed -E 's/@sha256:[0-9a-f]+//g' /var/lib/openshell/k3s/postgres.yaml | /usr/local/bin/k3s kubectl --namespace openshell apply --filename -
 
     # Gateway Pods that start before the database crash-loop with growing backoff.
     - name: Wait for PostgreSQL

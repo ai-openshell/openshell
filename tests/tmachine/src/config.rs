@@ -18,21 +18,33 @@ pub struct Config {
 #[derive(Clone, Deserialize)]
 pub struct Machine {
     pub name: String,
-    pub base_image: PathBuf,
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub rootfs_layer: PathBuf,
+    #[serde(default)]
+    pub selinux: bool,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct Environment {
     pub name: String,
     pub machine: String,
-    pub setup: Setup,
+    /// Ordered Nix-built OCI-style `.tar.zst` layers applied on top of
+    /// `Machine::rootfs_layer`.
+    #[serde(default)]
+    pub layers: Vec<PathBuf>,
+    /// Optional read-only ext4 inputs disk attached as `/dev/vdb`.
+    #[serde(default)]
+    pub inputs_disk: Option<PathBuf>,
+    /// Optional install-time Ansible hook for environment fixtures built from
+    /// the commit under test (e.g., `middleware-http-hooks`).
+    #[serde(default)]
+    pub install: Option<EnvironmentInstall>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Setup {
-    pub use_galaxy: bool,
+pub struct EnvironmentInstall {
     pub playbooks: Vec<PathBuf>,
-    /// Files the setup playbooks read, such as a service's fixture data.
     #[serde(default)]
     pub inputs: BTreeMap<String, PathBuf>,
 }
@@ -40,7 +52,6 @@ pub struct Setup {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
-    pub use_galaxy: bool,
     pub playbooks: Vec<PathBuf>,
     pub inputs: BTreeMap<String, PathBuf>,
 }

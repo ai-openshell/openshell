@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Hardware-free CDI fixtures, for the cdi suite.
-{ dockerBases, podmanBases, ... }:
+{
+  dockerBases,
+  podmanBases,
+  layers,
+  ...
+}:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/cdi.yaml" ];
+  layersFor = base: [ (layers.featureCdiFor base.driver) ];
 }

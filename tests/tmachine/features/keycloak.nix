@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Keycloak, for the keycloak-provider-refresh suite.
-{ dockerBases, podmanBases, ... }:
+{
+  dockerBases,
+  podmanBases,
+  layers,
+  ...
+}:
 {
   bases = dockerBases ++ podmanBases;
-  setup = {
-    playbooks = [ "ansible/playbooks/keycloak.yaml" ];
-    inputs.keycloak_realm_file = "../../scripts/keycloak-realm.json";
-  };
+  layers = [ layers.featureKeycloak ];
+  inputsDisk = layers.inputsDisks.keycloak;
 }

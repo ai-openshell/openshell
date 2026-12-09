@@ -17,7 +17,7 @@ e2e/workload/          # E2E Python image the sandboxes run python3, curl, and g
 e2e/rust/              # Rust CLI E2E tests
 tests/testkit/         # Support library for SDK-driven E2E suites
 tests/suites/          # E2E suites, grouped by test family
-tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
+tests/tmachine/        # QEMU test machines (Nix file-level layers, Layer 2 Ansible installers, Session API)
 tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
 ```
 
@@ -379,15 +379,15 @@ it. The environment and the suite share a contract: a set of
 `OPENSHELL_TEST_<SERVICE>_*` environment variables that say how to reach the
 service.
 
-- **Environment.** Add a feature environment, described below, whose
-  setup playbook starts the service (with a restart policy, since setup is
-  cached as a disk) and writes the variables as `KEY=VALUE` lines to
-  `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
-  through the environment's setup `inputs`; they are part of the setup layer's
-  hash, which CI's disk cache keys on too. The runner rejects names without
-  the `OPENSHELL_TEST_` prefix, and the tests get the variables in the guest,
-  so values never appear in a runner command. Values are taken literally,
-  without quoting.
+- **Environment.** Add a feature environment, described below, whose Nix
+  layer installs a systemd service wired into `tmachine-ready.target.requires/`
+  and writes the variables as `KEY=VALUE` lines to
+  `/etc/openshell-test/env.d/<service>.env` (via `testEnvFile` in
+  `tests/tmachine/layers.nix`). Large static container tarballs go on a
+  read-only ext4 inputs disk mounted at `/mnt/tmachine-inputs`. The runner
+  rejects names without the `OPENSHELL_TEST_` prefix, and the tests get the
+  variables in the guest, so values never appear in a runner command. Values
+  are taken literally, without quoting.
 - **Fixture.** Put the service's fixture in a support crate under
   `tests/support/<service>`, named `<service>-support`, so any suite can
   depend on it, or reuse the existing one. The `tests/support` workspace picks
@@ -423,8 +423,10 @@ nix run .#openshell-test-runner -- run \
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
 or `ubuntu-docker-rootful-cdi`. Each feature is a file,
-`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
-playbooks, the inputs they read, and the bases it supports. To add one, add a
+`tests/tmachine/features/<feature>.nix`, that selects its Nix layers (defined
+in `tests/tmachine/layers.nix`), optional read-only inputs disk, optional
+Layer 2 install playbooks, and the bases it supports; see
+[tests/tmachine/README.md](tests/tmachine/README.md). To add one, add a
 file there (`git add` it, since the flake only sees tracked files) and use the
 generated environment name in the suite's rows in
 `tests/suites/ci-matrix.yaml`. The CDI suite
@@ -434,8 +436,8 @@ tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
 path of a document that names the device kind, each scenario and the checks it
 expects. Any environment that creates matching devices and sets the variable
 can run the suite. The expectations characterize the sandbox's behavior today,
-not a specification, and the `echo-socket` check needs `perl` in the workload
-image, which the default image has.
+not a specification, and the `echo-socket` check needs `perl` or `python3` in
+the workload image, which the default image has.
 
 The `<base>-driver-config` environments let callers pass driver config with
 volume and bind mounts, and turn off resource admission, which blocks bind
@@ -702,11 +704,10 @@ A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
 depends on, such as PostgreSQL or OpenBao, then Helm values files applied in
 order, mTLS, and variables published to tests. Add a variant there rather than
-a new playbook. CI rebuilds installer layers on every run but caches the
-`ubuntu-k3s` setup layer, so `ansible/playbooks/k3s.yaml` stages the Agent
-Sandbox manifest, the fixture charts and the images they use. A fixture that
-deploys a new image adds its manifest or chart there, so installers need no
-network.
+a new playbook. `baseK3s` and `inputsDisks.k3s` in `tests/tmachine/layers.nix`
+(with pinned sources in `tests/tmachine/guest-inputs.nix`) stage the Agent
+Sandbox manifest, the fixture charts, and the container tarballs they use, so
+installers need no network.
 
 ```shell
 nix run .#openshell-test-runner -- run \

@@ -3,8 +3,13 @@
 
 # An OTLP collector for the gateway and the agent trace relay, for the
 # otlp-relay suite. Its endpoint names Podman's host alias.
-{ podmanBases, ... }:
+{
+  podmanBases,
+  layers,
+  ...
+}:
 {
   bases = podmanBases;
-  setup.playbooks = [ "ansible/playbooks/otlp.yaml" ];
+  layers = [ layers.featureOtlp ];
+  inputsDisk = layers.inputsDisks.otlp;
 }

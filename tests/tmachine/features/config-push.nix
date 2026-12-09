@@ -3,8 +3,12 @@
 
 # A gateway that pushes configuration to supervisors
 # (`config_delivery_mode = "push"`), for the conformance family.
-{ dockerBases, ... }:
+{
+  dockerBases,
+  layers,
+  ...
+}:
 {
   bases = dockerBases;
-  setup.playbooks = [ "ansible/playbooks/config-push.yaml" ];
+  layers = [ layers.featureConfigPush ];
 }

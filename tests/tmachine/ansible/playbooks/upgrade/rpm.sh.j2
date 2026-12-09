@@ -83,7 +83,7 @@ invocation_of() {
 }
 invocation=$(invocation_of)
 
-sudo -n dnf --assumeyes install --allowerasing \
+sudo -n dnf --assumeyes --disablerepo='*' install --allowerasing \
   "${stage}/openshell.rpm" "${stage}/openshell-gateway.rpm"
 
 after=$(versions_of openshell openshell-gateway)

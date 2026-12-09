@@ -66,6 +66,10 @@
         - supervisor
         - e2e-python
 
+    - name: Import Agent Sandbox image into K3s
+      ansible.builtin.shell:
+        cmd: gzip -dc /mnt/tmachine-inputs/agent-sandbox.tar.gz | /usr/local/bin/k3s ctr --namespace k8s.io images import -
+
     - name: Copy OpenShell Helm chart
       ansible.builtin.copy:
         src: "{{ openshell_helm_chart }}"
@@ -79,7 +83,7 @@
     # networking gives every boot the same guest address (10.0.2.15), so the
     # value stays valid when the disk is reused.
     # The first address is IPv4, or IPv6 on an IPv6-only cluster
-    # (playbooks/k3s-ipv6.yaml).
+    # (the k3s-ipv6 feature layer).
     - name: Discover the K3s node address
       ansible.builtin.command:
         argv:
@@ -150,7 +154,7 @@
         mode: "0600"
       loop: "{{ k3s_values }}"
 
-    # Staged by the setup layer (k3s.yaml).
+    # Staged by baseK3s in tests/tmachine/layers.nix.
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv:

@@ -14,7 +14,7 @@
 //!   publishes the paths of its PEM certificate and key in
 //!   `OPENSHELL_TEST_ADDITIONAL_CA_CERT` and `OPENSHELL_TEST_ADDITIONAL_CA_KEY`.
 //!   tmachine environments do that
-//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`), and so does
+//!   (`featureAdditionalCa` in `tests/tmachine/layers.nix`), and so does
 //!   `e2e/rust/e2e-vm.sh` in its additional-CA mode.
 
 use std::path::Path;

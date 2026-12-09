@@ -3,8 +3,13 @@
 
 # Caller driver config with volume and bind mounts, for the driver-config
 # suite.
-{ dockerBases, podmanBases, ... }:
+{
+  dockerBases,
+  podmanBases,
+  layers,
+  ...
+}:
 {
   bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/driver-config.yaml" ];
+  layersFor = base: [ (layers.featureDriverConfigFor base.driver) ];
 }

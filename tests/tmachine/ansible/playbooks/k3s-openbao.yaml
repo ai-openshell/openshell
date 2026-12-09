@@ -6,8 +6,8 @@
 # ConfigMap openbao-ca, and lets ServiceAccount openshell/openshell log in with
 # role openshell-gateway. Tests boot the disk cached after this runs, so the
 # server keeps its data on the node and unseals itself (see
-# tests/support/kube/fixtures/openbao-values.yaml). The setup layer (k3s.yaml)
-# staged the chart, its values and its image.
+# tests/support/kube/fixtures/openbao-values.yaml). baseK3s stages the chart
+# and values, and inputsDisks.k3s stages its image (tests/tmachine/layers.nix).
 ---
 - name: Stage OpenBao for the Vault credential driver
   hosts: all
@@ -20,6 +20,10 @@
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
+
+    - name: Import OpenBao image into K3s
+      ansible.builtin.shell:
+        cmd: gzip -dc /mnt/tmachine-inputs/openbao.tar.gz | /usr/local/bin/k3s ctr --namespace k8s.io images import -
 
     - name: Create the fixture namespaces
       ansible.builtin.include_tasks: k3s-namespace.yaml
