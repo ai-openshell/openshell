@@ -24,6 +24,7 @@ pub mod host;
 pub mod identity;
 pub mod identity_source;
 pub mod l7;
+pub mod metrics;
 mod network_middleware;
 pub mod opa;
 pub(crate) mod policy_data;

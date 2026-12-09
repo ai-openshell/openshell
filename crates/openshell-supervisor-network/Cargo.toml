@@ -40,6 +40,7 @@ glob = { workspace = true }
 hex = "0.4"
 hickory-proto = "0.26.1"
 ipnet = "2"
+metrics = { workspace = true }
 miette = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
@@ -78,6 +79,7 @@ experimental = ["openshell-policy/experimental"]
 [dev-dependencies]
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
 openshell-policy-cedar-runtime = { path = "../openshell-policy-cedar-runtime" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 
