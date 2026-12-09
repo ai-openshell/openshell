@@ -5,17 +5,15 @@ import refresh_maintainer_approval as refresh
 
 
 @pytest.mark.parametrize(
-    ("force", "runs", "expected"),
+    ("force", "latest", "expected"),
     [
-        (False, ["old"], False),
-        (True, [], False),
-        (True, ["old"], True),
-        (True, ["old", "new"], False),
-        (True, ["new"], False),
-        (True, ["new", "old"], True),
+        (False, {"head_sha": "old"}, False),
+        (True, {}, False),
+        (True, {"head_sha": "old"}, True),
+        (True, {"head_sha": "new"}, False),
     ],
 )
-def test_force_push_refresh(monkeypatch, force, runs, expected):
+def test_force_push_refresh(monkeypatch, force, latest, expected):
     event = {
         "before": "old",
         "after": "new",
@@ -28,7 +26,7 @@ def test_force_push_refresh(monkeypatch, force, runs, expected):
         },
     }
 
-    def api(path, *_args):
+    def api(path, *args):
         if path == "graphql":
             nodes = (
                 [{"beforeCommit": {"oid": "old"}, "afterCommit": {"oid": "new"}}]
@@ -41,19 +39,8 @@ def test_force_push_refresh(monkeypatch, force, runs, expected):
                 }
             }
         assert force and path.endswith("maintainer-approval.yml/runs")
-        return [
-            {
-                "workflow_runs": [
-                    {
-                        "head_repository": {"id": 1},
-                        "pull_requests": [{"number": 3}],
-                        "head_sha": sha,
-                        "run_number": n,
-                    }
-                    for n, sha in enumerate(runs)
-                ]
-            }
-        ]
+        assert "branch=branch" in args and "per_page=1" in args
+        return latest
 
     monkeypatch.setattr(refresh, "api", api)
     assert refresh.needs_refresh(event) is expected

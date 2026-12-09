@@ -13,7 +13,6 @@ def api(endpoint, *args):
 
 def needs_refresh(event):
     pr = event["pull_request"]
-    number = pr["number"]
     repo = event["repository"]["full_name"]
     head = event["after"]
     query = """
@@ -38,27 +37,18 @@ def needs_refresh(event):
     ):
         return False
 
-    pages = api(
+    latest = api(
         f"repos/{repo}/actions/workflows/maintainer-approval.yml/runs",
         "--method",
         "GET",
         "-f",
         f"branch={pr['head']['ref']}",
-        "--paginate",
-        "--slurp",
+        "-F",
+        "per_page=1",
+        "--jq",
+        ".workflow_runs[0] // {}",
     )
-    runs = (
-        run
-        for page in pages
-        for run in page["workflow_runs"]
-        if any(link["number"] == number for link in run["pull_requests"])
-        or (
-            not run["pull_requests"]
-            and run["display_title"] == f"Maintainer Approval for PR #{number}"
-        )
-    )
-    latest = max(runs, key=lambda run: run["run_number"], default=None)
-    return latest is not None and latest["head_sha"] != head
+    return bool(latest) and latest["head_sha"] != head
 
 
 if __name__ == "__main__":

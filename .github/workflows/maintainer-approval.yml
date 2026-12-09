@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Maintainer Approval
-run-name: 'Maintainer Approval for PR #${{ github.event.pull_request.number || github.ref }}'
 
 on:
   merge_group:
