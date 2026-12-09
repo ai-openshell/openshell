@@ -1,0 +1,99 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Inside the Sandbox Binary"
+sidebar-title: "Sandbox Binary"
+description: "How the openshell-sandbox binary enforces filesystem, process, and network controls on Linux, why container sandboxes run capability-free, and what the host kernel must provide."
+keywords: "Generative AI, Cybersecurity, AI Agents, Sandboxing, Seccomp, Landlock, Kubernetes, Pod Security"
+---
+
+The `openshell-sandbox` binary runs inside the workload boundary alongside the agent. It launches the agent as an owned child process, confines filesystem and syscall access using Linux kernel primitives, and forwards network requests to the trusted supervisor for policy evaluation.
+
+Because container sandboxes share a host kernel with other workloads while VM-backed sandboxes run inside a dedicated guest kernel, `openshell-sandbox` separates the **shared network mediation layer** from the **container enforcement model** that confines untrusted code without elevated host privileges.
+
+## How Network Mediation Works
+
+Across runtimes, `openshell-sandbox` never makes policy decisions and holds no provider credentials. It intercepts outbound network operations, attaches trusted process identity, and forwards requests to the supervisor over the authenticated Sandbox Protocol.
+
+### Seccomp User Notification (`seccomp_unotify`)
+
+`openshell-sandbox` installs a seccomp user-notification filter on the agent process to intercept TCP and DNS syscalls. When the agent opens a connection, the kernel pauses the syscall and notifies the sandbox broker, which forwards the request to the supervisor for policy evaluation before any traffic leaves the workload. This avoids requiring `CAP_NET_ADMIN` or in-container iptables rules.
+
+### Binary Identity Inspection
+
+For each intercepted connection, `openshell-sandbox` resolves the calling executable through trusted `/proc` observations rather than command-line arguments. The supervisor pins each authorized executable path to its first runtime-observed SHA-256 digest (trust on first use) and denies connections if the digest changes. Policy can therefore authorize specific binaries rather than granting network access to every process in the workload.
+
+### Reading Child Syscall Arguments
+
+Under `seccomp_unotify`, the kernel delivers scalar syscall arguments in the notification struct, while pointer arguments—such as `connect` socket addresses and `openat` paths—remain in the notifying child's virtual memory. To inspect those destinations and paths, `openshell-sandbox` copies bounded memory slices from the child process it spawned.
+
+This memory access is narrow by construction:
+
+- **Same UID only:** The broker and agent share the same non-root UID.
+- **Parent-to-child only:** The broker reads only from dumpable child processes it spawned.
+- **Read-only and bounded:** The broker never writes to child memory and caps each copy at 64 KiB.
+
+`openshell-sandbox` tries `process_vm_readv` first. Under Kubernetes `RuntimeDefault` seccomp profiles, `process_vm_readv` returns `EPERM`, which is expected. The binary then falls back to reading `/proc/<tid>/mem` for the notifying child thread.
+
+## Container Enforcement (Capability-Free)
+
+On shared-kernel container runtimes (Docker, Podman, and standard Kubernetes pods), giving the workload container root privileges, Linux capabilities (`CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`), or host-level permissions expands the blast radius if an agent escapes its container.
+
+OpenShell therefore enforces container sandboxes with zero Linux capabilities under Kubernetes Restricted Pod Security Standards:
+
+- **Process ownership and self-protection:** `openshell-sandbox` runs as a single non-root UID/GID with `no_new_privs=1`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Before handling bootstrap material or launching the agent, the broker sets `PR_SET_DUMPABLE(0)` on itself so the child process cannot inspect or attach to the broker's memory.
+- **Filesystem confinement (Landlock):** Before executing the agent, `openshell-sandbox` applies a Landlock LSM ruleset (ABI v3 or newer) to the child process. Landlock restricts which paths the agent can read, write, execute, or truncate without mount namespaces or `CAP_SYS_ADMIN`. Once applied, the child cannot relax the ruleset, so filesystem policy changes require recreating the sandbox.
+- **Static syscall filtering (seccomp BPF):** In addition to `seccomp_unotify`, `openshell-sandbox` blocks dangerous syscalls on the child process, including `ptrace`, `process_vm_readv`, `process_vm_writev`, and nested seccomp filter replacement.
+- **Outer network fence:** The container runtime denies direct workload egress (for example, a zero-egress Kubernetes `NetworkPolicy` allowing only supervisor ingress to the workload's boundary port).
+
+## Host Kernel and Node Requirements
+
+On startup, `openshell-sandbox` runs a qualification probe to verify that the host kernel, container runtime, and pod specification provide every primitive required for capability-free container enforcement.
+
+| Requirement | Expected value | Why `openshell-sandbox` needs it |
+|---|---|---|
+| Non-root, capability-free pod | `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `RuntimeDefault` seccomp | Matches Kubernetes Restricted Pod Security Standards and keeps the workload boundary unprivileged. |
+| Landlock LSM | ABI v3 or newer | Enforces filesystem read, write, execute, and file truncation rules without `CAP_SYS_ADMIN`. |
+| Seccomp user notification | Enabled (`SECCOMP_RET_USER_NOTIF`, `addfd`) | Intercepts and mediates workload TCP and DNS operations without `CAP_NET_ADMIN`. |
+| Same-UID parent-to-child `/proc/<tid>/mem` | Readable (`kernel.yama.ptrace_scope <= 1`) | Copies pointer arguments for `seccomp_unotify` when `process_vm_readv` is blocked by `RuntimeDefault`. |
+| Safe unprivileged-port sysctl | `net.ipv4.ip_unprivileged_port_start=0` | Lets the workload-local DNS relay bind `127.0.0.53:53` without `CAP_NET_BIND_SERVICE`. |
+| No service account token | `automountServiceAccountToken: false` | Prevents the workload pod from calling the Kubernetes API. |
+
+### Diagnosing Task-Memory Failures on Hardened Nodes
+
+If a container sandbox fails startup qualification with a task-memory error, inspect the two errors reported in the startup log:
+
+- `process_vm_readv failed: EPERM` is normal under a `RuntimeDefault` seccomp profile.
+- `/proc/<tid>/mem failed: EACCES` means the node restricts parent-to-child memory reads past standard Linux and Kubernetes defaults.
+
+Check the active Yama ptrace setting on a worker node:
+
+```shell
+cat /proc/sys/kernel/yama/ptrace_scope
+```
+
+| Value | Behavior | Container sandbox compatibility |
+|---|---|---|
+| `0` | Any same-UID process can inspect another same-UID process. | Supported. |
+| `1` (Linux default) | Restricted ptrace: only a parent process can inspect its own children. | Supported. |
+| `2` | Admin-only ptrace: requires `CAP_SYS_PTRACE`. | Fails `/proc/<tid>/mem` probe on shared-kernel containers. |
+| `3` | No attach: blocks all ptrace and `/proc/<tid>/mem` access. | Fails `/proc/<tid>/mem` probe on shared-kernel containers. |
+
+If `ptrace_scope` is `1` and `/proc/<tid>/mem` still returns `EACCES`, check whether a node-level AppArmor profile, SELinux policy, or container runtime policy blocks `/proc/<tid>/mem` inside pods.
+
+## Running on Hardened Hosts and Clusters
+
+On clusters where shared worker nodes enforce `kernel.yama.ptrace_scope` of `2` or `3` or restrict `/proc/<tid>/mem` via an LSM, choose one of two deployment patterns:
+
+| Option | How it works | When to use |
+|---|---|---|
+| **MicroVM `RuntimeClass` (Recommended)** | Run workload pods on a microVM runtime such as Kata Containers using `runtime_class_name` in driver config or a `SandboxTemplate`. | Keep host nodes maximally locked down. Each sandbox runs inside its own guest kernel behind a hypervisor boundary, avoiding host sysctl relaxation. |
+| **Dedicated sandbox node pool** | Schedule sandbox workload pods onto a dedicated node pool configured with Linux default `kernel.yama.ptrace_scope=1` and Restricted Pod Security Standards. | Run standard containerd or CRI-O pods without a microVM runtime while keeping stricter sysctls on non-sandbox nodes. |
+
+In both options, Kubernetes runs the trusted supervisor in its own paired pod rather than as a sidecar container. Keeping the supervisor in a separate pod gives it an independent network namespace and lifecycle, while the workload pod remains fenced by a zero-egress `NetworkPolicy`.
+
+## Next Steps
+
+- [Architecture](/about/architecture): Review the system-level trust boundaries between the gateway, supervisor, and sandbox.
+- [Sandbox Runtimes](/how-it-works/sandboxes/runtimes): Configure `runtime_class_name` and compute driver options.
+- [Security Best Practices](/security/best-practices): Review every configurable policy control and its defaults.
