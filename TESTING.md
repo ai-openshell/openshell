@@ -784,7 +784,8 @@ mise run e2e:oci-image
 ```
 
 The task sets `OPENSHELL_TEST_CONTAINER_ENGINE`, the command that builds test
-images into the gateway's image store.
+images into the gateway's image store. To run it on Podman, use the test runner
+command above with `--environment fedora-podman-rootful --installer rpm`.
 
 The `host-gateway` feature suite (`tests/suites/features/host-gateway`) checks
 that a sandbox from the Python test image reaches a server the test runs on the
