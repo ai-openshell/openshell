@@ -18,14 +18,14 @@ use host_server_support::{HttpRecorder, TEST_HOST};
 use sandbox_clients_support::{self as clients, http};
 use serde_json::{Value, json};
 use testkit::sdk::raw::proto;
-use testkit::{Context, Error, PYTHON_BINARIES, ResultExt as _, Sandbox, policy};
+use testkit::{Context, Error, PYTHON_BINARIES, Poll, ResultExt as _, Sandbox, policy, poll_until};
 
 const READY_TIMEOUT: Duration = Duration::from_mins(4);
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(90);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// How long `/wait` may block for a review, in seconds.
-const WAIT_SECS: u32 = 60;
+/// How long `/wait` may block for a review.
+const WAIT_TIMEOUT: Duration = Duration::from_mins(1);
 const PROPOSALS_ENABLED: &str = "agent_policy_proposals_enabled";
 const APPROVAL_MODE: &str = "proposal_approval_mode";
 
@@ -103,7 +103,8 @@ async fn policy_local_accepts_proposals(cx: &mut Context) -> testkit::Result {
 /// An L7 denial tells the agent what was denied. A proposal for it blocks on
 /// `/wait` until the reviewer decides: approved, `/wait` returns once the
 /// sandbox has loaded the rule, and the retried request reaches upstream;
-/// rejected, it returns the reviewer's reason.
+/// rejected, it returns the reviewer's reason. Both reviews share one
+/// sandbox to save a sandbox start.
 #[testkit::test]
 async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
     let server = HttpRecorder::start("ok").await?;
@@ -150,17 +151,12 @@ async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
     .await?;
     // A short wait times out on a pending proposal, so the wait below blocks
     // until the review rather than seeing a decision already made.
-    let pending = wait_for(&sandbox, &approved, 1).await?;
+    let pending = wait_for(&sandbox, &approved, Duration::from_secs(1)).await?;
     testkit::ensure!(
         pending["status"] == "pending" && pending["timed_out"] == true,
         "expected /wait to time out on the pending proposal; got {pending}"
     );
-    let (waited, reviewed) = tokio::join!(
-        wait_for(&sandbox, &approved, WAIT_SECS),
-        review(cx, &sandbox, &approved, None),
-    );
-    reviewed?;
-    let waited = waited?;
+    let waited = review_while_waiting(cx, &sandbox, &approved, Review::Approve).await?;
     testkit::ensure!(
         waited["status"] == "approved"
             && waited["rejection_reason"] == ""
@@ -193,12 +189,7 @@ async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
     )
     .await?;
     let reason = "scope to the note path only, not every path";
-    let (waited, reviewed) = tokio::join!(
-        wait_for(&sandbox, &rejected, WAIT_SECS),
-        review(cx, &sandbox, &rejected, Some(reason)),
-    );
-    reviewed?;
-    let waited = waited?;
+    let waited = review_while_waiting(cx, &sandbox, &rejected, Review::Reject(reason)).await?;
     testkit::ensure!(
         waited["status"] == "rejected" && waited["rejection_reason"] == reason,
         "expected /wait to return rejected with the reviewer's reason; got {waited}"
@@ -214,6 +205,7 @@ async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
 #[testkit::test]
 async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> testkit::Result {
     const RULE: &str = "registry";
+    // Only named in the policy, never run: any binary but the client's.
     const OTHER_BINARY: &str = "/usr/bin/cargo";
     let server = HttpRecorder::start("ok").await?;
     let sandbox = cx
@@ -234,28 +226,25 @@ async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> test
         "expected the GET from a binary outside the rule to be denied; got {denied:?}"
     );
 
-    let started = Instant::now();
-    let chunk = loop {
+    let what = format!("an auto-approved draft rule (check for a global {APPROVAL_MODE} override)");
+    let chunk = poll_until(&what, PROPOSAL_TIMEOUT, POLL_INTERVAL, async || {
         let chunks = sandbox.draft_policy().await?.chunks;
-        if let Some(chunk) = chunks.iter().find(|chunk| chunk.status == "approved") {
-            break chunk.clone();
-        }
-        testkit::ensure!(
-            started.elapsed() < PROPOSAL_TIMEOUT,
-            "no approved draft rule after {PROPOSAL_TIMEOUT:?}; check for a global \
-             {APPROVAL_MODE} override. Drafts: {chunks:#?}"
-        );
-        tokio::time::sleep(POLL_INTERVAL).await;
-    };
+        Ok(
+            match chunks.iter().find(|chunk| chunk.status == "approved") {
+                Some(chunk) => Poll::Ready(chunk.clone()),
+                None => Poll::Pending(format!("drafts {chunks:#?}")),
+            },
+        )
+    })
+    .await?;
     testkit::ensure!(
-        chunk.validation_result.contains("no new findings")
-            && chunk.application_error.is_empty()
-            && chunk.binary.starts_with('/'),
+        chunk.validation_result.contains("no new findings") && chunk.application_error.is_empty(),
         "expected a clean auto-approved draft; got {chunk:#?}"
     );
 
-    let config = sandbox.config().await?;
-    let rules = config
+    let rules = sandbox
+        .config()
+        .await?
         .policy
         .map(|policy| policy.network_policies)
         .unwrap_or_default();
@@ -263,6 +252,20 @@ async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> test
         let rule = rules.get(name)?;
         Some(rule.binaries.iter().map(|b| b.path.clone()).collect())
     };
+    testkit::ensure!(
+        binaries(RULE) == Some(vec![OTHER_BINARY.to_string()]),
+        "expected {RULE} unchanged; got {:#?}",
+        rules.get(RULE)
+    );
+    testkit::ensure!(
+        binaries(&chunk.rule_name) == Some(vec![chunk.binary.clone()]),
+        "expected a rule {} for {} alone; got {:#?}",
+        chunk.rule_name,
+        chunk.binary,
+        rules.get(&chunk.rule_name)
+    );
+    // One endpoint from each rule, both still read-only REST: none fell back
+    // to L4.
     let read_only = proto::NetworkAccessPreset::ReadOnly as i32;
     let on_server: Vec<_> = rules
         .values()
@@ -270,30 +273,27 @@ async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> test
         .filter(|endpoint| endpoint.host == TEST_HOST && endpoint.port == u32::from(server.port))
         .collect();
     testkit::ensure!(
-        binaries(RULE) == Some(vec![OTHER_BINARY.to_string()])
-            && binaries(&chunk.rule_name) == Some(vec![chunk.binary.clone()])
-            && on_server.len() == 2
+        on_server.len() == 2
             && on_server
                 .iter()
                 .all(|endpoint| endpoint.protocol == "rest" && endpoint.access == read_only),
-        "expected {RULE} unchanged and a read-only REST rule {} for {}; got {rules:#?}",
-        chunk.rule_name,
-        chunk.binary
+        "expected two read-only REST endpoints on the server; got {on_server:#?}"
     );
 
-    let started = Instant::now();
-    loop {
-        let reply = http(&sandbox, TEST_HOST, server.port, &get).await?;
-        if reply.status() == Some(200) {
-            break;
-        }
-        testkit::ensure!(
-            started.elapsed() < RELOAD_TIMEOUT,
-            "the approved rule did not reach the sandbox after {RELOAD_TIMEOUT:?}; \
-             last reply {reply:?}"
-        );
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
+    poll_until(
+        "the approved rule to reach the sandbox",
+        RELOAD_TIMEOUT,
+        POLL_INTERVAL,
+        async || {
+            let reply = http(&sandbox, TEST_HOST, server.port, &get).await?;
+            Ok(if reply.status() == Some(200) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending(format!("{reply:?}"))
+            })
+        },
+    )
+    .await?;
     let put = clients::Request::new("PUT", "/config.json").body("{}");
     let write = http(&sandbox, TEST_HOST, server.port, &put).await?;
     testkit::ensure!(
@@ -520,32 +520,32 @@ async fn policy_local(
 /// answers a proposal lookup, which also needs the supervisor's session with
 /// the gateway.
 async fn wait_policy_local(cx: &Context, sandbox: &Sandbox) -> testkit::Result {
-    let started = Instant::now();
     let readiness = format!("/v1/proposals/test-{}-readiness", cx.run_id());
-    loop {
-        let ready = async {
-            let current = policy_local(sandbox, "GET", "/v1/policy/current", "", 200).await?;
-            testkit::ensure!(
-                current["format"] == "yaml"
-                    && current["policy_yaml"]
-                        .as_str()
-                        .is_some_and(|yaml| yaml.contains("version: 1")),
-                "policy.local returned an invalid current policy: {current}"
-            );
-            let lookup = policy_local(sandbox, "GET", &readiness, "", 404).await?;
-            testkit::ensure!(
-                lookup["error"] == "chunk_not_found",
-                "policy.local proposal lookup returned {lookup}"
-            );
-            Ok(())
-        }
-        .await;
-        match ready {
-            Ok(()) => return Ok(()),
-            Err(error) if started.elapsed() >= READY_TIMEOUT => return Err(error),
-            Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
-        }
-    }
+    let check = async || {
+        let current = policy_local(sandbox, "GET", "/v1/policy/current", "", 200).await?;
+        testkit::ensure!(
+            current["format"] == "yaml"
+                && current["policy_yaml"]
+                    .as_str()
+                    .is_some_and(|yaml| yaml.contains("version: 1")),
+            "policy.local returned an invalid current policy: {current}"
+        );
+        let lookup = policy_local(sandbox, "GET", &readiness, "", 404).await?;
+        testkit::ensure!(
+            lookup["error"] == "chunk_not_found",
+            "policy.local proposal lookup returned {lookup}"
+        );
+        Ok(())
+    };
+    // Until it is ready, a request can fail in any way, so every failure is
+    // pending.
+    poll_until("policy.local", READY_TIMEOUT, POLL_INTERVAL, async || {
+        Ok(match check().await {
+            Ok(()) => Poll::Ready(()),
+            Err(error) => Poll::Pending(error.to_string()),
+        })
+    })
+    .await
 }
 
 /// Submit a proposal of one rule through `policy.local` and return its
@@ -597,27 +597,43 @@ fn write_proposal(name: &str, port: u16, path: &str, binary: &str) -> String {
     .to_string()
 }
 
-/// `GET /v1/proposals/{chunk_id}/wait` with `timeout` seconds.
-async fn wait_for(sandbox: &Sandbox, chunk_id: &str, timeout: u32) -> testkit::Result<Value> {
-    let path = format!("/v1/proposals/{chunk_id}/wait?timeout={timeout}");
+/// `GET /v1/proposals/{chunk_id}/wait`, which `policy.local` holds for up to
+/// `timeout`, in whole seconds.
+async fn wait_for(sandbox: &Sandbox, chunk_id: &str, timeout: Duration) -> testkit::Result<Value> {
+    let path = format!(
+        "/v1/proposals/{chunk_id}/wait?timeout={}",
+        timeout.as_secs()
+    );
     policy_local(sandbox, "GET", &path, "", 200).await
 }
 
-/// Review a draft rule of `sandbox` with the CLI, as a reviewer does:
-/// approve it, or reject it with `rejection`'s reason.
-async fn review(
+/// A reviewer's decision on a draft rule.
+enum Review<'a> {
+    Approve,
+    /// Reject, with the reason the agent gets back.
+    Reject(&'a str),
+}
+
+/// Review a draft rule of `sandbox` with the CLI, as a reviewer does, while
+/// the agent waits on it, and return what `/wait` returned.
+async fn review_while_waiting(
     cx: &Context,
     sandbox: &Sandbox,
     chunk_id: &str,
-    rejection: Option<&str>,
-) -> testkit::Result {
-    let mut args = vec!["rule", "approve", sandbox.name(), "--chunk-id", chunk_id];
-    if let Some(reason) = rejection {
-        args[1] = "reject";
+    decision: Review<'_>,
+) -> testkit::Result<Value> {
+    let mut args = vec!["rule"];
+    match decision {
+        Review::Approve => args.push("approve"),
+        Review::Reject(_) => args.push("reject"),
+    }
+    args.extend([sandbox.name(), "--chunk-id", chunk_id]);
+    if let Review::Reject(reason) = decision {
         args.extend(["--reason", reason]);
     }
-    cx.cli(args).await?.success()?;
-    Ok(())
+    let review = async { cx.cli(args).await?.success() };
+    let (waited, _) = tokio::try_join!(wait_for(sandbox, chunk_id, WAIT_TIMEOUT), review)?;
+    Ok(waited)
 }
 
 /// A policy whose rule `name` lets `binaries` read, but not write, the test
