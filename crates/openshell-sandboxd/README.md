@@ -6,11 +6,10 @@
 `openshell-sandboxd` is a Linux host daemon intended to run on Kubernetes as a
 privileged `DaemonSet`. It runs OpenShell sandboxes directly on worker nodes in
 Firecracker microVMs for the gateway's in-process node scheduler
-(`scheduler = "sandboxd"`). Because sandboxes are scheduled over mTLS to
-`openshell-sandboxd` peers discovered via `EndpointSlice` objects with no
-per-sandbox Kubernetes Pods or API writes, it lets you scale sandboxed workloads
-past Kubernetes Pod density and API limits for workloads like RL rollouts or
-agent swarms.
+(`scheduler = "sandboxd"`). Because sandboxes are scheduled directly onto
+`openshell-sandboxd` daemons with no per-sandbox Kubernetes Pods or API writes,
+it lets you scale sandboxed workloads past Kubernetes Pod density and API limits
+for workloads like RL rollouts or agent swarms.
 
 ## Development
 
@@ -204,26 +203,19 @@ scheduler = "sandboxd"
 default_runtime = "firecracker"
 
 [openshell.drivers.kubernetes.sandboxd]
-service_name = "openshell-sandboxd"
-port = 7700
-supervisor_endpoints = ["10.96.239.10:5500"]
-
-[openshell.drivers.kubernetes.sandboxd.tls]
-certificate = "/etc/openshell/sandboxd-client-tls/tls.crt"
-private_key = "/etc/openshell/sandboxd-client-tls/tls.key"
-ca = "/etc/openshell/sandboxd-client-tls/ca.crt"
-server_name = "openshell-sandboxd"
+token_secret_name = "openshell-sandboxd-token"
+service_account_name = "openshell-sandboxd"
 
 [openshell.drivers.kubernetes.runtimes.firecracker]
 type = "firecracker"
 ```
 
-- Requires `supervisor_topology = "gateway"`, a configured `shared_supervisor`,
-  and a fixed IPv4 `supervisor.service.clusterIP` matching
-  `sandboxd.supervisor_endpoints`. Incompatible with `warm_pool.enabled = true`
-  and `type = "pod"` runtimes.
-- Set `service_name` (watches Kubernetes `EndpointSlice` objects in
-  `service_namespace`, defaulting to the driver namespace), `dns`, or
-  `static_nodes` for node discovery.
+- Requires `supervisor_topology = "gateway"` and a configured
+  `shared_supervisor`. Incompatible with `warm_pool.enabled = true` and
+  `type = "pod"` runtimes.
+- `openshell-sandboxd` authenticates to the gateway over an outbound
+  bidirectional stream using the gateway-minted token Secret and its projected
+  Kubernetes ServiceAccount JWT (matching `shared_supervisor`), and the gateway
+  resolves the supervisor endpoint automatically.
 - See [`docs/how-it-works/gateways/configuration.mdx`](../../docs/how-it-works/gateways/configuration.mdx)
   for the full gateway configuration reference.
