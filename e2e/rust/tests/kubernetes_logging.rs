@@ -313,7 +313,7 @@ async fn verify_mirror_recovery(
     let error = timeout(Duration::from_secs(30), async {
         loop {
             match old_epoch.message().await {
-                Ok(Some(_)) => {},
+                Ok(Some(_)) => {}
                 Ok(None) => panic!("old cursor unexpectedly resumed after mirror recovery"),
                 Err(error) => break error,
             }
