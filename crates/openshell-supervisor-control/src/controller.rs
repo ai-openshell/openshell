@@ -1066,6 +1066,9 @@ impl SupervisorHostController {
         let app_endpoint =
             match tokio::time::timeout(APP_ENDPOINT_CACHE_TIMEOUT, cached(hello.clone())).await {
                 Ok(Ok(endpoint)) => endpoint,
+                Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
+                    return Err(status);
+                }
                 _ => None,
             };
         if credential_remaining(expires_at).is_zero() {
@@ -1190,11 +1193,17 @@ impl SupervisorHostController {
             .iter()
             .filter_map(|id| observed.sessions.get(id))
             .find(|session| session.instance_id == hello.instance_id)
-            && hello.connection_epoch <= current.connection_epoch
         {
-            return Err(Status::failed_precondition(
-                "supervisor host connection epoch is not newer than the current session",
-            ));
+            if current.member.runtime_address != member.runtime_address {
+                return Err(Status::failed_precondition(
+                    "supervisor process changed runtime address",
+                ));
+            }
+            if hello.connection_epoch <= current.connection_epoch {
+                return Err(Status::failed_precondition(
+                    "supervisor host connection epoch is not newer than the current session",
+                ));
+            }
         }
         observed.next_session += 1;
         let id = observed.next_session;
@@ -1964,6 +1973,74 @@ mod tests {
                 assert_eq!(calls, expected_calls);
                 assert!(controller.host_connected());
             }
+        }
+
+        #[tokio::test]
+        async fn address_conflicts_never_supersede_a_live_session_even_after_cache_timeout() {
+            for cache_timeout in [false, true] {
+                let controller = SupervisorHostController::new();
+                let (_original_tx, original) =
+                    attach(&controller, identity(), |_| async { Ok(Some(endpoint())) }).await;
+                until(|| controller.connected_members()[0].app_endpoint.is_some()).await;
+                let before = controller.connected_members();
+                let (tx, rx) = mpsc::channel(8);
+                let mut hello = member_hello("host", "process", 2);
+                hello.member.as_mut().unwrap().runtime_address = "10.99.0.2:5500".into();
+                tx.send(Ok(HostMessage {
+                    payload: Some(host_message::Payload::Hello(hello)),
+                }))
+                .await
+                .unwrap();
+                let result = controller
+                    .attach_stream_with_app_endpoint(
+                        identity(),
+                        ReceiverStream::new(rx),
+                        |_, _| None,
+                        move |_| async move {
+                            if cache_timeout {
+                                std::future::pending().await
+                            } else {
+                                Err(Status::failed_precondition(
+                                    "supervisor process changed runtime address",
+                                ))
+                            }
+                        },
+                        |_| async { panic!("a rejected reconnect must not resolve a listener") },
+                    )
+                    .await;
+                assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+                assert_eq!(controller.connected_members(), before);
+                drop(original);
+                until(|| !controller.host_connected()).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn durable_address_conflict_rejects_attach_on_a_new_replica() {
+            let controller = SupervisorHostController::new();
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 2,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let result = controller
+                .attach_stream_with_app_endpoint(
+                    identity(),
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| async {
+                        Err(Status::failed_precondition(
+                            "supervisor process changed runtime address",
+                        ))
+                    },
+                    |_| async { panic!("a conflicting reconnect must not resolve a listener") },
+                )
+                .await;
+            assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            assert!(!controller.host_connected());
         }
 
         #[tokio::test]

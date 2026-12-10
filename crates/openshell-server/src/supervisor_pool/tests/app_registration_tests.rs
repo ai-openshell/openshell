@@ -12,8 +12,9 @@ use openshell_core::proto::compute::v1::{
     SupervisorAppEndpoint, compute_driver_app_endpoints_server::ComputeDriverAppEndpoints,
 };
 use openshell_supervisor_control::proto::{
-    HostHeartbeat, HostHello, HostMessage, PoolMember, host_gateway_message, host_message,
-    supervisor_host_client::SupervisorHostClient, supervisor_host_server::SupervisorHostServer,
+    HostGatewayMessage, HostHeartbeat, HostHello, HostMessage, PoolMember, host_gateway_message,
+    host_message, supervisor_host_client::SupervisorHostClient,
+    supervisor_host_server::SupervisorHostServer,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -59,6 +60,37 @@ async fn snapshot(state: &Arc<crate::ServerState>) -> openshell_core::proto::Ser
     .into_inner()
     .snapshot
     .unwrap()
+}
+
+async fn connect_host(
+    client: &mut SupervisorHostClient<tonic::transport::Channel>,
+    epoch: u64,
+    address: &str,
+) -> (
+    tokio::sync::mpsc::Sender<HostMessage>,
+    Result<tonic::Streaming<HostGatewayMessage>, Status>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(HostMessage {
+        payload: Some(host_message::Payload::Hello(HostHello {
+            instance_id: "host-process".into(),
+            connection_epoch: epoch,
+            member: Some(PoolMember {
+                member_id: "host".into(),
+                runtime_address: address.into(),
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    (
+        tx,
+        client
+            .attach(ReceiverStream::new(rx))
+            .await
+            .map(Response::into_inner),
+    )
 }
 
 #[tokio::test]
@@ -145,25 +177,8 @@ async fn gateway_retries_listener_registration_and_publishes_without_host_reconn
     let mut client = SupervisorHostClient::connect(format!("http://{address}"))
         .await
         .unwrap();
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    tx.send(HostMessage {
-        payload: Some(host_message::Payload::Hello(HostHello {
-            instance_id: "host-process".into(),
-            connection_epoch: 1,
-            member: Some(PoolMember {
-                member_id: "host".into(),
-                runtime_address: "10.0.9.9:5500".into(),
-            }),
-            ..Default::default()
-        })),
-    })
-    .await
-    .unwrap();
-    let mut stream = client
-        .attach(ReceiverStream::new(rx))
-        .await
-        .unwrap()
-        .into_inner();
+    let (tx, stream) = connect_host(&mut client, 1, "10.0.9.9:5500").await;
+    let mut stream = stream.unwrap();
     let Some(host_gateway_message::Payload::Accepted(accepted)) =
         stream.message().await.unwrap().unwrap().payload
     else {
@@ -237,6 +252,24 @@ async fn gateway_retries_listener_registration_and_publishes_without_host_reconn
     assert_eq!(endpoint.host, "10.0.0.7");
     assert_eq!(endpoint.port, 9443);
     assert!(resolver.calls.load(Ordering::SeqCst) >= 2);
+    let before = controller.connected_members();
+    let (_, conflict) = connect_host(&mut client, 2, "10.0.9.10:5500").await;
+    assert_eq!(
+        conflict.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(controller.connected_members(), before);
+    pool.refresh_members().await;
+    let stored = state
+        .store
+        .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: MemberPayload = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(stored.runtime_address, "10.0.9.9:5500");
+    assert_eq!(stored.app_endpoint.unwrap().host, "10.0.0.7");
+    assert_eq!(snapshot(&state).await.routes.len(), 1);
     let members = controller.connected_members();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].process_id, "host-process");
@@ -266,6 +299,21 @@ async fn gateway_retries_listener_registration_and_publishes_without_host_reconn
     })
     .await
     .expect("the original host stream must still process status reports");
+    // A consistent reconnect still succeeds from the cached binding while
+    // the external listener resolver is unavailable.
+    resolver.available.store(false, Ordering::SeqCst);
+    let calls = resolver.calls.load(Ordering::SeqCst);
+    let (_reconnect_tx, reconnect) = connect_host(&mut client, 2, "10.0.9.9:5500").await;
+    let mut reconnect = reconnect.unwrap();
+    let Some(host_gateway_message::Payload::Accepted(reconnected)) =
+        reconnect.message().await.unwrap().unwrap().payload
+    else {
+        panic!("consistent reconnect must succeed during a listener outage");
+    };
+    assert_ne!(accepted.session_id, reconnected.session_id);
+    pool.refresh_members().await;
+    assert_eq!(snapshot(&state).await.routes.len(), 1);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), calls);
     shutdown.send(true).unwrap();
     heartbeat.abort();
     server.abort();

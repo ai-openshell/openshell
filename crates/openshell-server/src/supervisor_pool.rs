@@ -1213,15 +1213,17 @@ impl SupervisorPool {
         {
             return Ok(());
         }
-        // A cache-read failure must not erase a verified binding before the
-        // registration retry can recover it. Replacement processes revalidate.
-        let preserved_endpoint = previous
-            .filter(|previous| {
-                previous.member_id == member.member_id
-                    && previous.process_id == member.process_id
-                    && previous.runtime_address == member.runtime_address
-            })
-            .and_then(|previous| previous.app_endpoint)
+        // A process has one runtime address. A timed-out cache read must not
+        // let a reconnect rewrite that address or its verified listener.
+        // The version condition below fences concurrent membership writes.
+        let same_process = previous.as_ref().filter(|previous| {
+            previous.member_id == member.member_id && previous.process_id == member.process_id
+        });
+        let runtime_address = same_process.map_or(&member.runtime_address, |previous| {
+            &previous.runtime_address
+        });
+        let preserved_endpoint = same_process
+            .and_then(|previous| previous.app_endpoint.clone())
             .filter(|endpoint| {
                 self.app_listener_port.map(u32::from) == Some(endpoint.port)
                     && endpoint.host.parse::<std::net::IpAddr>().is_ok()
@@ -1229,8 +1231,12 @@ impl SupervisorPool {
         let payload = MemberPayload {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
-            runtime_address: member.runtime_address.clone(),
-            app_endpoint: member.app_endpoint.clone().or(preserved_endpoint),
+            runtime_address: runtime_address.clone(),
+            app_endpoint: if *runtime_address == member.runtime_address {
+                member.app_endpoint.clone().or(preserved_endpoint)
+            } else {
+                preserved_endpoint
+            },
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
@@ -5904,7 +5910,7 @@ mod tests {
         for (index, (process, address, port, preserved)) in [
             ("process", "10.0.0.1:5500", Some(9443), true),
             ("replacement", "10.0.0.1:5500", Some(9443), false),
-            ("process", "10.0.0.2:5500", Some(9443), false),
+            ("process", "10.0.0.2:5500", Some(9443), true),
             ("process", "10.0.0.1:5500", Some(9555), false),
             ("process", "10.0.0.1:5500", None, false),
         ]
@@ -5935,6 +5941,24 @@ mod tests {
             pool.write_member(&member).await.unwrap();
             let record = member_record(&fixture, &member.member_id).await;
             assert_eq!(record.app_endpoint.is_some(), preserved, "case {index}");
+            if process == "process" {
+                assert_eq!(record.runtime_address, "10.0.0.1:5500", "case {index}");
+            }
+            if preserved {
+                assert_eq!(record.app_endpoint.as_ref().unwrap().host, "10.0.0.1");
+            }
+            if address != "10.0.0.1:5500" {
+                // A listener returned after the cache timeout cannot replace
+                // the established binding for a conflicting runtime either.
+                member.app_endpoint = Some(openshell_supervisor_control::AppListenerEndpoint {
+                    host: "10.0.0.2".into(),
+                    port: 9443,
+                });
+                pool.write_member(&member).await.unwrap();
+                let record = member_record(&fixture, &member.member_id).await;
+                assert_eq!(record.runtime_address, "10.0.0.1:5500");
+                assert_eq!(record.app_endpoint.unwrap().host, "10.0.0.1");
+            }
         }
     }
 
