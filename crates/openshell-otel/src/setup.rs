@@ -5,7 +5,8 @@
 //!
 //! Compiled only with the `export` feature; see the crate-level documentation.
 
-use crate::tls::{OtlpTls, TlsError, TlsFileError};
+use crate::reload::ReloadableTls;
+use crate::tls::{TlsError, TlsFileError};
 use crate::transport::{self, OtlpHttpClient, signal_url};
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider as _;
@@ -134,11 +135,11 @@ pub struct OtlpExportConfig<'a> {
 }
 
 /// How exports reach a collector: the transport, request headers, and TLS.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct CollectorTransport {
     pub protocol: Protocol,
     pub headers: http::HeaderMap,
-    pub tls: OtlpTls,
+    pub tls: ReloadableTls,
 }
 
 impl std::fmt::Debug for CollectorTransport {
@@ -271,7 +272,7 @@ pub struct OtlpTarget {
     pub(crate) tls: bool,
     pub(crate) protocol: Protocol,
     pub(crate) headers: http::HeaderMap,
-    pub(crate) tls_settings: OtlpTls,
+    pub(crate) tls_settings: ReloadableTls,
     pub(crate) resource: Resource,
 }
 
@@ -298,7 +299,7 @@ impl OtlpTarget {
             tls: uri.scheme() == Some(&http::uri::Scheme::HTTPS),
             protocol: Protocol::Grpc,
             headers: http::HeaderMap::new(),
-            tls_settings: OtlpTls::default(),
+            tls_settings: ReloadableTls::default(),
             resource: resource_for(config),
         })
     }
@@ -329,8 +330,8 @@ impl OtlpTarget {
 
     /// Verify an `https://` collector and authenticate to it with `tls`.
     #[must_use]
-    pub fn with_tls(mut self, tls: OtlpTls) -> Self {
-        self.tls_settings = tls;
+    pub fn with_tls(mut self, tls: impl Into<ReloadableTls>) -> Self {
+        self.tls_settings = tls.into();
         self
     }
 
@@ -402,7 +403,7 @@ impl OtlpTarget {
 
     /// Fails when TLS settings are given for a plaintext endpoint.
     pub(crate) fn check_tls(&self) -> Result<(), SetupError> {
-        if self.tls || self.tls_settings.is_default() {
+        if self.tls || self.tls_settings.current().is_default() {
             Ok(())
         } else {
             Err(SetupError::TlsWithoutHttps {
@@ -736,7 +737,7 @@ mod tests {
     #[tokio::test]
     async fn tls_settings_need_an_https_endpoint() {
         let pki = openshell_otel_test_support::TestPki::generate();
-        let tls = OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
+        let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
         for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
             let target = |endpoint| {
                 OtlpTarget::new(&OtlpExportConfig {

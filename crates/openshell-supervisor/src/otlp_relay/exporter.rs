@@ -110,6 +110,8 @@ impl Exporter {
         headers: http::HeaderMap,
         tls: Option<&openshell_otel::OtlpTls>,
     ) -> Result<Self, EndpointError> {
+        let tls = tls.cloned().map(openshell_otel::ReloadableTls::fixed);
+        let tls = tls.as_ref();
         let transport = match protocol {
             OtlpProtocol::Grpc => Transport::Grpc(Grpc::new(
                 grpc_channel(endpoint, tls).map_err(EndpointError::Setup)?,
@@ -154,7 +156,7 @@ impl Exporter {
 
 fn grpc_channel(
     endpoint: &str,
-    tls: Option<&openshell_otel::OtlpTls>,
+    tls: Option<&openshell_otel::ReloadableTls>,
 ) -> Result<Channel, openshell_otel::SetupError> {
     // Liveness detection for a collector that accepted the TCP connection
     // and then went silent or vanished without a FIN, so the lazy channel

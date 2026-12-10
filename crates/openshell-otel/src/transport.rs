@@ -5,7 +5,7 @@
 //! the gRPC channel OTLP/gRPC exporters use, and the TCP and TLS settings
 //! they share.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -62,12 +62,17 @@ pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<Uri, http::Error>
     Ok(Uri::from_parts(parts)?)
 }
 
+/// A Rustls configuration and the settings it was built from.
+type BuiltConfig = (Option<Arc<crate::OtlpTls>>, Arc<rustls::ClientConfig>);
+
 /// Connects to a collector over TCP, and over TLS for an `https://` one.
+/// Each connection uses the collector's current TLS settings.
 #[derive(Clone, Debug)]
 pub struct CollectorConnector {
     tcp: HttpConnector,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Option<crate::ReloadableTls>,
     alpn: &'static [u8],
+    config: Arc<Mutex<BuiltConfig>>,
     /// Use TLS whatever the scheme of the URI being dialed, which tonic
     /// gives as `http://` so that it does not add TLS of its own.
     always_tls: bool,
@@ -75,12 +80,12 @@ pub struct CollectorConnector {
 
 impl CollectorConnector {
     fn new(
-        tls: Option<&crate::OtlpTls>,
+        tls: Option<&crate::ReloadableTls>,
         alpn: &'static [u8],
         always_tls: bool,
     ) -> Result<Self, crate::TlsError> {
-        let mut config = crate::OtlpTls::http_config_for(tls)?;
-        config.alpn_protocols = vec![alpn.to_vec()];
+        let settings = tls.map(crate::ReloadableTls::current);
+        let config = Self::build(settings.as_deref(), alpn)?;
         let mut tcp = HttpConnector::new();
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
         tcp.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
@@ -90,10 +95,42 @@ impl CollectorConnector {
         tcp.enforce_http(false);
         Ok(Self {
             tcp,
-            tls: Arc::new(config),
+            tls: tls.cloned(),
             alpn,
+            config: Arc::new(Mutex::new((settings, config))),
             always_tls,
         })
+    }
+
+    fn build(
+        tls: Option<&crate::OtlpTls>,
+        alpn: &[u8],
+    ) -> Result<Arc<rustls::ClientConfig>, crate::TlsError> {
+        let mut config = crate::OtlpTls::http_config_for(tls)?;
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Ok(Arc::new(config))
+    }
+
+    /// The Rustls configuration for the current TLS settings.
+    fn current_config(&self) -> Result<Arc<rustls::ClientConfig>, crate::TlsError> {
+        let mut config = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tls) = &self.tls {
+            let settings = tls.current();
+            if !config
+                .0
+                .as_ref()
+                .is_some_and(|built| Arc::ptr_eq(built, &settings))
+            {
+                *config = (
+                    Some(Arc::clone(&settings)),
+                    Self::build(Some(&settings), self.alpn)?,
+                );
+            }
+        }
+        Ok(Arc::clone(&config.1))
     }
 }
 
@@ -125,7 +162,10 @@ impl tower_service::Service<Uri> for CollectorConnector {
         } else {
             uri
         };
-        let connect = HttpsConnector::from((self.tcp.clone(), Arc::clone(&self.tls))).call(uri);
+        let connect = match self.current_config() {
+            Ok(config) => HttpsConnector::from((self.tcp.clone(), config)).call(uri),
+            Err(error) => return Box::pin(async move { Err(error.into()) }),
+        };
         if self.alpn != b"h2" {
             return connect;
         }
@@ -151,7 +191,7 @@ impl tower_service::Service<Uri> for CollectorConnector {
 /// collector connection uses. Fails outside a tokio runtime.
 pub fn grpc_channel(
     endpoint: &str,
-    tls: Option<&crate::OtlpTls>,
+    tls: Option<&crate::ReloadableTls>,
     configure: impl FnOnce(Endpoint) -> Endpoint,
 ) -> Result<Channel, crate::SetupError> {
     let invalid = |source| crate::SetupError::InvalidEndpoint {
@@ -167,7 +207,7 @@ pub fn grpc_channel(
         endpoint: endpoint.to_string(),
         source: error.into(),
     })?;
-    let default = crate::OtlpTls::default();
+    let default = crate::ReloadableTls::default();
     let connector = CollectorConnector::new(https.then(|| tls.unwrap_or(&default)), b"h2", https)?;
     let endpoint = Endpoint::from(dialed)
         .origin(origin)
@@ -190,7 +230,10 @@ impl OtlpHttpClient {
     /// Creates a client bound to the current tokio runtime whose requests
     /// fail after `timeout`. It connects to an `https://` collector with
     /// `tls`; without it, only to `http://` ones. Fails outside a runtime.
-    pub fn new(tls: Option<&crate::OtlpTls>, timeout: Duration) -> Result<Self, crate::SetupError> {
+    pub fn new(
+        tls: Option<&crate::ReloadableTls>,
+        timeout: Duration,
+    ) -> Result<Self, crate::SetupError> {
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| crate::SetupError::NoRuntime)?;
         let connector = CollectorConnector::new(tls, b"http/1.1", false)?;
@@ -369,7 +412,11 @@ mod tests {
         .with_protocol(Protocol::HttpProtobuf)
     }
 
-    fn tls_target(endpoint: &str, protocol: Protocol, tls: crate::OtlpTls) -> OtlpTarget {
+    fn tls_target(
+        endpoint: &str,
+        protocol: Protocol,
+        tls: impl Into<crate::ReloadableTls>,
+    ) -> OtlpTarget {
         OtlpTarget::new(&OtlpExportConfig {
             endpoint,
             service_name: ServiceName::Fixed("openshell-test"),
@@ -444,6 +491,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_exporter_connects_with_replaced_tls_settings() {
+        let (old, new) = (TestPki::generate(), TestPki::generate());
+        let tls_of = |pki: &TestPki| {
+            crate::OtlpTls::from_pem(
+                Some(pki.ca_pem.as_bytes()),
+                Some((
+                    pki.client.cert_pem.as_bytes(),
+                    pki.client.key_pem.as_bytes(),
+                )),
+            )
+            .unwrap()
+        };
+        let export = |provider: opentelemetry_sdk::trace::SdkTracerProvider| async move {
+            provider.tracer("test").in_span("tls-span", |_| {});
+            tokio::task::spawn_blocking(move || provider.force_flush().is_ok())
+                .await
+                .unwrap()
+        };
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            let (tls, replace) = crate::ReloadableTls::replaceable(tls_of(&old));
+            let grpc = OtlpTestServer::start_with_tls(&ServerTls::mutual(&new)).await;
+            let http = OtlpHttpTestServer::start_with_tls(&ServerTls::mutual(&new)).await;
+            let endpoint = match protocol {
+                Protocol::Grpc => grpc.endpoint(),
+                Protocol::HttpProtobuf => http.endpoint(),
+            };
+            let provider = tls_target(endpoint, protocol, tls)
+                .tracer_provider()
+                .unwrap();
+            assert!(
+                !export(provider.clone()).await,
+                "{protocol:?}: old settings"
+            );
+            replace(tls_of(&new));
+            assert!(export(provider).await, "{protocol:?}: replaced settings");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn exports_fail_when_the_certificate_does_not_name_the_host() {
         let pki = TestPki::generate();
         let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
@@ -476,7 +562,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn collector_connections_offer_the_alpn_protocol_of_their_transport() {
         let pki = TestPki::generate();
-        let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
+        let tls = crate::ReloadableTls::fixed(
+            crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap(),
+        );
         let mut collector = AlpnRecorder::start().await;
 
         let next_offer = async |collector: &mut AlpnRecorder| {
@@ -507,7 +595,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn grpc_connections_need_the_collector_to_select_h2() {
         let pki = TestPki::generate();
-        let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
+        let tls = crate::ReloadableTls::fixed(
+            crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap(),
+        );
         for (transport, alpn, selected, connects) in [
             (b"h2".as_slice(), [b"h2".as_slice()].as_slice(), true, true),
             (b"h2", &[], false, false),

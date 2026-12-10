@@ -41,6 +41,8 @@ mod ocsf;
 #[cfg(feature = "export")]
 mod otlp_recorder;
 #[cfg(feature = "export")]
+mod reload;
+#[cfg(feature = "export")]
 mod setup;
 #[cfg(feature = "export")]
 mod tls;
@@ -74,6 +76,8 @@ pub use ocsf::{OcsfOtlp, OcsfOtlpLayer};
 pub use opentelemetry_sdk::metrics::SdkMeterProvider;
 #[cfg(feature = "export")]
 pub use otlp_recorder::{HistogramBuckets, OtlpRecorder};
+#[cfg(feature = "export")]
+pub use reload::{ReloadableTls, TlsFiles, TlsReload};
 #[cfg(feature = "export")]
 pub use tls::{MAX_TLS_FILE_BYTES, OtlpTls, TlsError, TlsFileError};
 #[cfg(feature = "export")]
