@@ -122,3 +122,176 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+
+  - it: grants the least-privilege KubeVirt runtime rules when the kubevirt runtime is configured
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          runtime: kubevirt
+      server:
+        sandboxNamespace: sandbox-ns
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.namespace
+          value: sandbox-ns
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachineinstances"]
+            verbs: ["get", "list", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["create", "delete", "get", "patch", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["services"]
+            verbs: ["create", "get", "delete"]
+      # H4: bootstrap Secrets are immutable per generation — create and
+      # delete only, never get/list/patch.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+      # The workspace PVC, and the one shared image-cache PVC per workload
+      # image reference (patched once with the "prepared" stamp).
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["persistentvolumeclaims"]
+            verbs: ["create", "get", "delete", "patch"]
+      # The image prep Job that turns a sandbox's own OCI image into the
+      # read-only ext4 filesystem the guest mounts.
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["batch"]
+            resources: ["jobs"]
+            verbs: ["create", "get", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            verbs: ["create", "get", "delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["list"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["patch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["list"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes"]
+            verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+
+  - it: grants the least-privilege KubeVirt rules with the kube-virt alias
+    template: templates/role.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          runtime: kube-virt
+      server:
+        sandboxNamespace: sandbox-ns
+    asserts:
+      - hasDocuments:
+          count: 1
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: emits the sandbox RoleBinding when the kubevirt runtime is configured
+    template: templates/rolebinding.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          runtime: kubevirt
+      server:
+        sandboxNamespace: sandbox-ns
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.namespace
+          value: sandbox-ns
+      - equal:
+          path: roleRef.name
+          value: openshell-sandbox
+
+  - it: keeps the pod-path rules when the kubevirt runtime is not configured
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes", "sandboxes/status"]
+            verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
+
+  - it: keeps the pod-path rules when the kubevirt runtime is not configured
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes", "sandboxes/status"]
+            verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["kubevirt.io"]
+            resources: ["virtualmachines"]
+            verbs: ["create", "delete", "get", "list", "patch", "watch"]
