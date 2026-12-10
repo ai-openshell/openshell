@@ -6479,13 +6479,13 @@ impl ComputeRuntime {
         } else {
             self.forget_runtime_termination(sandbox_id);
         }
-        self.set_supervisor_session_state_from_snapshot(
+        Box::pin(self.set_supervisor_session_state_from_snapshot(
             sandbox_id,
             SupervisorSessionStateUpdate::Disconnected {
                 terminal_delivery_finalized,
             },
             existing,
-        )
+        ))
         .await?;
 
         // Ownership can move while the CAS above is in flight. Restore Ready
@@ -6500,7 +6500,7 @@ impl ComputeRuntime {
                 .get_message::<Sandbox>(sandbox_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            self.set_supervisor_session_state_from_snapshot(
+            Box::pin(self.set_supervisor_session_state_from_snapshot(
                 sandbox_id,
                 SupervisorSessionStateUpdate::Connected {
                     instance_id: &instance_id,
@@ -6508,7 +6508,7 @@ impl ComputeRuntime {
                     runtime_ready: true,
                 },
                 existing,
-            )
+            ))
             .await?;
         }
         Ok(())
