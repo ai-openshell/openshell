@@ -6159,9 +6159,11 @@ impl KubernetesComputeDriver {
             return;
         }
         // A create launched after scheduling reports why it failed before its
-        // deletion, which waits out the hold so the gateway can show it.
+        // deletion, which waits out the hold so the gateway can show it. A
+        // released create did launch and is suspended, not deleted: nothing
+        // would clear its failure, which blocks the launch of a later start.
         if !failed
-            && sandbox_runtime_bootstrap_operation(object) == Some("create")
+            && sandbox_runtime_bootstrap_is_unreleased_create(object)
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
             && let Some(name) = object.metadata.name.as_deref()
         {
@@ -6201,7 +6203,8 @@ impl KubernetesComputeDriver {
             .await;
     }
 
-    /// Delete a failed create, or suspend a failed restart.
+    /// Delete a failed create that never released its workload. Suspend a
+    /// released create or a failed restart.
     async fn roll_back_sandbox_runtime_bootstrap(
         &self,
         lookup_api: &AgentSandboxApi,
@@ -11322,6 +11325,40 @@ mod tests {
             bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE]
                 .is_string()
         );
+    }
+
+    #[tokio::test]
+    async fn reaper_suspends_a_stale_released_create_without_recording_a_failure() {
+        for topology in [None, Some(SupervisorTopology::Node)] {
+            let mut config = managed_config(&[]);
+            config.supervisor_topology = topology;
+            let (driver, steps, bodies) = scripted_driver(
+                config,
+                vec![(
+                    http::Method::PATCH,
+                    SCHEDULED_SANDBOX_PATH,
+                    scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Released, 0),
+                )],
+            );
+            driver
+                .reap_stale_sandbox_runtime_bootstrap(
+                    &scheduled_sandbox_api(&driver),
+                    &scheduled_sandbox(SandboxRuntimeBootstrapPhase::Released, 0),
+                )
+                .await;
+            assert!(steps.lock().unwrap().is_empty(), "{topology:?}");
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "{topology:?}");
+            assert_eq!(
+                bodies[0]["spec"]["operatingMode"], "Suspended",
+                "{topology:?}"
+            );
+            assert!(
+                bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE]
+                    .is_null(),
+                "{topology:?}"
+            );
+        }
     }
 
     #[tokio::test]
