@@ -67,10 +67,10 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
     #[arg(long)]
     environment: String,
-    /// The tmachine installer that installs OpenShell, e.g. `deb`.
+    /// The tmachine installer that installs OpenShell, e.g. `k3s`.
     #[arg(long)]
     installer: String,
     /// Run `--suite` from this matrix file, such as
@@ -121,8 +121,8 @@ struct RunArgs {
         value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT.as_secs())
     )]
     test_timeout: Option<u64>,
-    /// The gateway name the installer registers with the CLI. The packaged
-    /// installers register `openshell`.
+    /// The gateway name the installer registers with the CLI. The k3s and
+    /// `binaries` installers register `openshell`.
     #[arg(long, default_value = "openshell")]
     gateway: String,
     /// For a continuity family: run each scenario's `seed` test, apply this

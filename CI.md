@@ -268,7 +268,7 @@ narrow the tests with a nextest filterset:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer binaries \
+  --environment ubuntu-k3s --installer k3s \
   --family conformance --package conformance \
   --filter 'test(/^policy_advisor::/)'
 ```

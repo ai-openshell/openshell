@@ -63,16 +63,19 @@ On a host with virtualization support, build the installer inputs once with
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-keycloak --installer binaries \
-  --family features --package keycloak-provider-refresh
+  --environment ubuntu-k3s --installer k3s \
+  --family features --package host-gateway
 ```
 
 To run a suite with the settings CI uses, name it in the CI matrix instead:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer binaries
+  --suite features/host-gateway --environment ubuntu-k3s --installer k3s
 ```
+
+Docker and Podman environments also need a staged compute driver; see
+[Docker and Podman environments](#docker-and-podman-environments).
 
 Results and logs go to `artifacts/test-results/` by default. See
 [Running suites in a tmachine environment](#running-suites-in-a-tmachine-environment-testsrunner)
@@ -272,7 +275,7 @@ is that name or lies under it.
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer binaries \
+  --environment ubuntu-k3s --installer k3s \
   --family conformance --package conformance
 ```
 
@@ -312,8 +315,10 @@ it instead of building one. `--package` then selects the tests to run from the
 bundle, which must hold those packages. Branch E2E builds the `features`
 bundle once and passes it to their rows this way. Two runs on one host
 need different `TMACHINE_SSH_PORT` values (default 2222). The installer
-inputs, such as the Debian package and the images, come from `artifacts/`,
+inputs, such as the binaries and the images, come from `artifacts/`,
 built by `nix run .#build-artifacts` or downloaded by CI.
+
+#### Docker and Podman environments
 
 Core builds no Docker or Podman compute driver. The `binaries` installer
 installs the driver for the environment's engine from
@@ -358,8 +363,7 @@ suite, with a name that says what the suite tests.
    a row for each environment it runs in.
 
 If the feature only needs the gateway, run the suite in an existing
-environment such as `ubuntu-docker-rootful`, and skip the rest of this
-section.
+environment such as `ubuntu-k3s`, and skip the rest of this section.
 
 **Suites that need a service.** A feature that needs something besides the
 gateway, such as an OIDC issuer, runs in a tmachine environment that provides
@@ -391,7 +395,8 @@ service.
   the [environment contract](tests/support/README.md#environment-contract).
 
 The Keycloak fixture is `tests/support/keycloak`. Run the suite that uses it
-with:
+with the following, after staging the Docker driver (see
+[Docker and Podman environments](#docker-and-podman-environments)):
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -439,7 +444,9 @@ disruption in the guest, waits for the gateway, and runs the `verify` tests.
 Scenarios run under every disruption. The installer provides each disruption as an
 executable in `/var/lib/openshell-qualification/disruptions/<name>`, because how to
 restart OpenShell depends on how it is installed. The runner stops
-before seeding if the installer doesn't provide the one you ask for.
+before seeding if the installer doesn't provide the one you ask for. Only the
+`binaries` installer provides `gateway-restart`, so this needs a staged driver
+(see [Docker and Podman environments](#docker-and-podman-environments)):
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -637,7 +644,8 @@ array. A drop-in config can't remove a key.
 The `oci-image` feature suite (`tests/suites/features/oci-image`) checks OCI
 image identity and working-directory behavior shared by the Docker and Podman
 drivers against the installed gateway on Ubuntu and Fedora. It needs a Docker
-or Podman driver, so core's CI has no row for it:
+or Podman driver, so core's CI has no row for it. Stage one first (see
+[Docker and Podman environments](#docker-and-podman-environments)):
 
 ```shell
 nix run .#openshell-test-runner -- run \

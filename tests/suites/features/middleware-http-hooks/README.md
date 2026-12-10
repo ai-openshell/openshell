@@ -2,7 +2,10 @@
 
 The suite runs in `ubuntu-docker-rootful-middleware-http-hooks`, whose setup
 starts the content-guard example and registers it with the gateway. Build the
-inputs, including the guard binary, with `nix run .#build-artifacts`, then run:
+inputs, including the guard binary, with `nix run .#build-artifacts`, and stage
+the Docker driver (see
+[Docker and Podman environments](../../../../TESTING.md#docker-and-podman-environments)),
+then run:
 
 ```shell
 nix run .#openshell-test-runner -- run \
