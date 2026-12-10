@@ -76,6 +76,7 @@ experimental = ["openshell-policy/experimental"]
 
 [dev-dependencies]
 metrics-exporter-prometheus = { workspace = true }
+openshell-crypto = { workspace = true, features = ["aws-lc"] }
 openshell-policy-cedar-runtime = { path = "../openshell-policy-cedar-runtime" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 

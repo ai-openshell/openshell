@@ -2199,6 +2199,7 @@ dependencies = [
  "h2",
  "hyper",
  "hyper-util",
+ "openshell-crypto",
  "serde",
  "thiserror",
  "tokio",
@@ -2248,6 +2249,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "openshell-core",
+ "openshell-crypto",
  "openshell-policy",
  "prost-types",
  "tokio",

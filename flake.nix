@@ -220,6 +220,10 @@
             packages = [
               rustToolchain
               pkgs.cmakeMinimal
+              # The library-crypto verification task runs through mise, and
+              # both it and the lockfile alignment script use jq.
+              pkgs.mise
+              pkgs.jq
               pkgs.pkg-config
               pkgs.uv
             ];
