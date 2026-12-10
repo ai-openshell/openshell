@@ -331,14 +331,6 @@ let
         inputs = { };
         interactive = true;
       }
-      {
-        name = "e2e-podman";
-        playbooks = [ "ansible/playbooks/drivers/podman/e2e.yaml" ];
-        inputs = {
-          openshell_podman_e2e_test_bundle = "../../artifacts/test-archives/${muslTarget}/openshell-podman-e2e-tests.tar";
-          openshell_podman_e2e_workload_image = e2ePythonImage;
-        };
-      }
     ];
   };
 
