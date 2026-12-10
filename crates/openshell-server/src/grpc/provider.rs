@@ -4786,14 +4786,15 @@ fn token_grant_workload_api_status(error: spiffe::WorkloadApiError, code: tonic:
             TokenGrantFailureKind::WorkloadIdentityRejected
         }
         WorkloadApiError::Transport(spiffe::transport::TransportError::Status(status)) => {
+            use spiffe::transport::GrpcStatusCode;
             match status.code() {
-                tonic::Code::DeadlineExceeded => TokenGrantFailureKind::Timeout,
-                tonic::Code::Unavailable => TokenGrantFailureKind::Unavailable,
-                tonic::Code::InvalidArgument => TokenGrantFailureKind::Configuration,
+                GrpcStatusCode::DeadlineExceeded => TokenGrantFailureKind::Timeout,
+                GrpcStatusCode::Unavailable => TokenGrantFailureKind::Unavailable,
+                GrpcStatusCode::InvalidArgument => TokenGrantFailureKind::Configuration,
                 _ => TokenGrantFailureKind::Unclassified,
             }
         }
-        WorkloadApiError::Transport(spiffe::transport::TransportError::Tonic(_)) => {
+        WorkloadApiError::Transport(spiffe::transport::TransportError::Connect(_)) => {
             TokenGrantFailureKind::Unavailable
         }
         _ => TokenGrantFailureKind::Unclassified,
@@ -5212,8 +5213,9 @@ async fn fetch_gateway_jwt_svid_from(
                 token_grant_workload_api_status(error, tonic::Code::FailedPrecondition)
             })?;
         client
-            .fetch_jwt_token([audience], None)
+            .fetch_jwt_svid([audience])
             .await
+            .map(|svid| svid.token().to_owned())
             .map_err(|error| {
                 token_grant_workload_api_status(error, tonic::Code::FailedPrecondition)
             })
@@ -6743,9 +6745,17 @@ pub(super) mod tests {
         #[test]
         fn workload_api_status_classifies_and_discards_diagnostics() {
             use spiffe::WorkloadApiError;
+
+            fn workload_api_transport_status(
+                code: spiffe::transport::GrpcStatusCode,
+                message: &str,
+            ) -> WorkloadApiError {
+                use spiffe::transport::TransportError;
+                WorkloadApiError::Transport(TransportError::status(code, message))
+            }
             for (error, kind) in [
                 (
-                    WorkloadApiError::from(Status::permission_denied(SECRET)),
+                    WorkloadApiError::PermissionDenied(SECRET.to_string()),
                     TokenGrantFailureKind::WorkloadIdentityRejected,
                 ),
                 (
@@ -6753,15 +6763,24 @@ pub(super) mod tests {
                     TokenGrantFailureKind::WorkloadIdentityRejected,
                 ),
                 (
-                    WorkloadApiError::from(Status::deadline_exceeded(SECRET)),
+                    workload_api_transport_status(
+                        spiffe::transport::GrpcStatusCode::DeadlineExceeded,
+                        SECRET,
+                    ),
                     TokenGrantFailureKind::Timeout,
                 ),
                 (
-                    WorkloadApiError::from(Status::unavailable(SECRET)),
+                    workload_api_transport_status(
+                        spiffe::transport::GrpcStatusCode::Unavailable,
+                        SECRET,
+                    ),
                     TokenGrantFailureKind::Unavailable,
                 ),
                 (
-                    WorkloadApiError::from(Status::invalid_argument(SECRET)),
+                    workload_api_transport_status(
+                        spiffe::transport::GrpcStatusCode::InvalidArgument,
+                        SECRET,
+                    ),
                     TokenGrantFailureKind::Configuration,
                 ),
                 (

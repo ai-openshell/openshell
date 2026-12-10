@@ -399,11 +399,12 @@ async fn fetch_jwt_svid_from_socket(
         .await
         .map_err(workload_api_failure)?;
 
-    // Fetch JWT-SVID with token service audience
-    // None = use the sandbox's default SPIFFE ID
+    // Fetch the JWT-SVID for the token service audience. The default identity
+    // is used: no SPIFFE ID is passed.
     client
-        .fetch_jwt_token([audience], None)
+        .fetch_jwt_svid([audience])
         .await
+        .map(|svid| svid.token().to_owned())
         .map_err(workload_api_failure)
 }
 
@@ -416,14 +417,15 @@ fn workload_api_failure(error: WorkloadApiError) -> TokenGrantFailure {
             TokenGrantFailureKind::WorkloadIdentityRejected
         }
         WorkloadApiError::Transport(spiffe::transport::TransportError::Status(status)) => {
+            use spiffe::transport::GrpcStatusCode;
             match status.code() {
-                tonic::Code::DeadlineExceeded => TokenGrantFailureKind::Timeout,
-                tonic::Code::Unavailable => TokenGrantFailureKind::Unavailable,
-                tonic::Code::InvalidArgument => TokenGrantFailureKind::Configuration,
+                GrpcStatusCode::DeadlineExceeded => TokenGrantFailureKind::Timeout,
+                GrpcStatusCode::Unavailable => TokenGrantFailureKind::Unavailable,
+                GrpcStatusCode::InvalidArgument => TokenGrantFailureKind::Configuration,
                 _ => TokenGrantFailureKind::Unclassified,
             }
         }
-        WorkloadApiError::Transport(spiffe::transport::TransportError::Tonic(_)) => {
+        WorkloadApiError::Transport(spiffe::transport::TransportError::Connect(_)) => {
             TokenGrantFailureKind::Unavailable
         }
         _ => TokenGrantFailureKind::Unclassified,
@@ -998,11 +1000,17 @@ mod tests {
                 TokenGrantFailureKind::WorkloadIdentityRejected,
             ),
             (
-                WorkloadApiError::from(tonic::Status::deadline_exceeded("secret-canary")),
+                WorkloadApiError::Transport(spiffe::transport::TransportError::status(
+                    spiffe::transport::GrpcStatusCode::DeadlineExceeded,
+                    "secret-canary",
+                )),
                 TokenGrantFailureKind::Timeout,
             ),
             (
-                WorkloadApiError::from(tonic::Status::unavailable("secret-canary")),
+                WorkloadApiError::Transport(spiffe::transport::TransportError::status(
+                    spiffe::transport::GrpcStatusCode::Unavailable,
+                    "secret-canary",
+                )),
                 TokenGrantFailureKind::Unavailable,
             ),
         ] {

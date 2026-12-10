@@ -132,7 +132,9 @@ jsonwebtoken = { version = "10", default-features = false, features = ["use_pem"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.3"
 aws-lc-rs = "1.16"
-spiffe = { version = "0.15", default-features = false, features = ["workload-api-jwt", "jwt-verify-aws-lc-rs", "tracing"] }
+# spiffe 0.20 is not published yet; track its merge commit until the release,
+# then flip this back to a version requirement ("0.20"). See the linked issue.
+spiffe = { git = "https://github.com/maxlambrecht/rust-spiffe", rev = "9f94c02081e52db776817f4592aa7b41c8bd6658", default-features = false, features = ["workload-api-jwt", "jwt-verify-aws-lc-rs", "tracing"] }
 
 # Filesystem embedding
 include_dir = "0.7"
