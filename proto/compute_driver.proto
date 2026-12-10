@@ -440,9 +440,9 @@ message DriverRuntimeTermination {
   string reason = 3;
   // When the platform recorded the runtime's termination, when known.
   google.protobuf.Timestamp finished_at = 4;
-  // Gateway runtime generation the terminated runtime was launched for, as
-  // received in the create launch authentication or `StartSandboxRequest`.
-  // The gateway ignores a termination for any other generation.
+  // Gateway runtime generation the terminated runtime was launched for: the
+  // supervisor `runtime_generation` in its launch authentication. The gateway
+  // ignores a termination for any other generation.
   string generation = 5;
 }
 
