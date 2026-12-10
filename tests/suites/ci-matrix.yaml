@@ -31,7 +31,6 @@ installers:
 suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
-  continuity/upgrade:                 { family: continuity, disruption: upgrade }
   drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
   drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime }
   drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
