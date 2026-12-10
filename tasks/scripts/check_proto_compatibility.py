@@ -18,6 +18,8 @@ from release import _parse_prerelease_tag, _parse_semver_tag
 # Accepted migration of the experimental, version-locked application-endpoint
 # extension (#6363). Keep the baseline driver contract checked, including every
 # other field and all wire-type changes. Old numbers/names remain reserved.
+# TODO(#6363): Remove this allowlist and its JSON-diagnostic fallback once the
+# release-train compatibility baseline includes this contract migration.
 APP_ENDPOINT_REMOVALS = {
     ("ResolveSupervisorAppEndpointRequest", 1, "sandbox_id"),
     ("ResolveSupervisorAppEndpointRequest", 2, "name"),
