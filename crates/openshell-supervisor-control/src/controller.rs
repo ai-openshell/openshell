@@ -8,7 +8,7 @@
 //! gateway coordinates. The [`SharedSupervision`](crate::SharedSupervision)
 //! coordinator publishes launches and withdrawals here on behalf of a compute
 //! driver; the gateway's gRPC server hands each member stream authenticated
-//! by a supervisor token to [`SupervisorHostController::attach`], which sends
+//! by a supervisor token to [`SupervisorHostController::attach_with_app_endpoint`], which sends
 //! complete snapshots and records what the member reports. The gateway also
 //! mints that token and publishes each renewal here for the driver to deliver.
 //!
@@ -973,22 +973,6 @@ impl SupervisorHostController {
     /// gateway-to-host stream. `home` sees every member and whether its host
     /// accepts a redirect; a host that does is redirected, without a session,
     /// to the peer endpoint `home` names.
-    pub async fn attach(
-        &self,
-        identity: HostIdentity,
-        inbound: Streaming<HostMessage>,
-        home: impl FnOnce(&str, bool) -> Option<String>,
-    ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
-        self.attach_with_app_endpoint(
-            identity,
-            inbound,
-            home,
-            |_| async { Ok(None) },
-            |_| async { Ok(None) },
-        )
-        .await
-    }
-
     pub async fn attach_with_app_endpoint<
         C: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
         F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
