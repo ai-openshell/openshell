@@ -21,14 +21,12 @@ on:
         required: true
         type: string
         default: driver-specific
+      # No default: the only non-interactive tmachine testsuite, e2e-podman,
+      # needs a Podman driver that core no longer builds.
       test-matrix:
         description: JSON array of environment, installer, and testsuite combinations
         required: true
         type: string
-        default: >-
-          [
-            {"environment":"fedora-podman-rootless","installer":"binaries","testsuite":"e2e-podman"}
-          ]
 
 permissions:
   actions: read

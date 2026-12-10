@@ -20,12 +20,8 @@ on:
         type: string
       test-matrix:
         description: JSON array of environment, installer, and testsuite combinations
-        required: false
+        required: true
         type: string
-        default: >-
-          [
-            {"environment":"fedora-podman-rootless","installer":"binaries","testsuite":"e2e-podman"}
-          ]
 
 permissions:
   actions: read
