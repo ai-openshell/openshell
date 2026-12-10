@@ -16,16 +16,19 @@
 # tasks/scripts/build-cvc5.sh:
 #   deploy/docker/.build/prebuilt-binaries/<arch>/cvc5.tar
 # It is optional: without it the image has no solver and analysis reports
-# itself unavailable.
+# itself unavailable. CVC5=omit leaves a staged solver out; local builds set
+# it from the gateway's build mode, so a stable image never carries one. CI
+# stages the solver only for an experimental gateway.
 
 ARG GATEWAY_BASE_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 ARG CVC5_UNPACK_IMAGE=busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
 
 FROM --platform=$BUILDPLATFORM ${CVC5_UNPACK_IMAGE} AS cvc5
 ARG TARGETARCH
+ARG CVC5=include
 RUN --mount=type=bind,source=deploy/docker/.build/prebuilt-binaries,target=/prebuilt \
     mkdir -p /out/libexec /out/doc \
-    && if [ -f "/prebuilt/${TARGETARCH}/cvc5.tar" ]; then \
+    && if [ "${CVC5}" = "include" ] && [ -f "/prebuilt/${TARGETARCH}/cvc5.tar" ]; then \
          tar -xf "/prebuilt/${TARGETARCH}/cvc5.tar" -C /out/libexec \
          && mv /out/libexec/licenses /out/doc/cvc5; \
        fi
