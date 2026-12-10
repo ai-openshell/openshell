@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Refresh Maintainer Approval
+on:
+  pull_request_target:
+    types: [synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: refresh-maintainer-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            tasks/scripts/refresh_maintainer_approval.py
+          sparse-checkout-cone-mode: false
+
+      - id: select
+        run: python3 tasks/scripts/refresh_maintainer_approval.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - if: steps.select.outputs.refresh == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: Iv23liXeS0Vd5XOUzVgN # gator-review-bot, as in .agents/agents/gator/agent.yaml
+          private-key: ${{ secrets.GATOR_GITHUB_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - if: steps.select.outputs.refresh == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          pr="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          [[ "$(gh api "$pr" --jq .head.sha)" == "$HEAD_SHA" ]] || exit 0
+          body="Rechecking Maintainer Approval for $HEAD_SHA."
+          gh api "$pr/reviews" -f event=COMMENT -f commit_id="$HEAD_SHA" -f body="$body" --silent
