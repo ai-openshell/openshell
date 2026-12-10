@@ -2,7 +2,7 @@ name: Windows signing candidates
 
 on:
   push:
-    branches: [shailendra-nv/windows-security-handoff]
+    branches: [shailendra-nv/windows-release-v0-1-12]
     paths: ['.github/workflows/windows-packages.yml', 'packaging/windows/**']
   workflow_dispatch:
 
@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  SOURCE_SHA: d875be6bfb19fb8a2ee261ab9c41764b2462ba6b
-  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL: 0.1.11
+  SOURCE_SHA: 10526e590f11969c2cf5a3662680a0d70273ec7d
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL: 0.1.12
 
 jobs:
   native:
@@ -26,11 +26,14 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
       OPENSHELL_WINDOWS_STATIC_RUNTIME: '1'
       OPENSHELL_WINDOWS_Z3_SOURCE: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      NEXTEST_TEST_THREADS: '2'
     defaults:
       run:
         shell: pwsh
@@ -75,6 +78,8 @@ jobs:
         run: |
           mise run --skip-tools windows:test:${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows regression tests failed' }
+      - name: Stage real-executor regression fixture
+        run: ../automation/packaging/windows/stage-runtime-tests.ps1 -Architecture ${{ matrix.arch }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: native-${{ matrix.arch }}
@@ -108,9 +113,9 @@ jobs:
           mise run --skip-tools sdk:ts:ci
           mise run --skip-tools test:python
           mkdir sdk-artifacts
-          cp target/wheels/openshell-0.1.11-py3-none-any.whl sdk-artifacts/
+          cp target/wheels/openshell-0.1.12-py3-none-any.whl sdk-artifacts/
           cd sdk/typescript
-          npm version 0.1.11 --no-git-tag-version --ignore-scripts
+          npm version 0.1.12 --no-git-tag-version --ignore-scripts
           npm pack --ignore-scripts --pack-destination ../../sdk-artifacts
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -164,7 +169,7 @@ jobs:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: OpenShell-Windows-0.1.11-signing-candidates
+          name: OpenShell-Windows-0.1.12-signing-candidates
           path: dist/
           if-no-files-found: error
           retention-days: 30

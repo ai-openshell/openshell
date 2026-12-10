@@ -1,15 +1,15 @@
-# OpenShell Windows 0.1.11 (arm64)
+# OpenShell Windows 0.1.12 (arm64)
 
 **Unsigned candidate, not ready for release.** See VALIDATION.md for passed checks and remaining limitations.
 
-This portable kit is built from [ai-openshell/openshell's windows branch](https://github.com/ai-openshell/openshell/tree/@SOURCE_SHA@), commit `@SOURCE_SHA@`. The Rust binaries and SDKs are versioned `0.1.11`. These Windows sources differ from the main-branch `v0.1.11` tag.
+This portable kit is built from [ai-openshell/openshell's windows branch](https://github.com/ai-openshell/openshell/tree/@SOURCE_SHA@), commit `@SOURCE_SHA@`. The Rust binaries and SDKs are versioned `0.1.12`. These Windows sources differ from the main-branch `v0.1.12` tag.
 
 Read KNOWN-LIMITATIONS.md before running workloads. The Windows runtime is under development and is not a production-qualified isolation boundary. Consult release-manifest.json and VALIDATION.md for this kit's actual signing and validation status.
 
 ## Prerequisites
 
 - Windows matching this kit's architecture. x64 means 64-bit Intel/AMD; there is no 32-bit x86 kit.
-- MXC 1.0.0 installed separately outside WindowsApps/MSIX, on a host that passes the native ProcessContainer capability probe.
+- Signed MXC 1.2.0 installed separately outside WindowsApps/MSIX, on a host that passes the native ProcessContainer capability probe. Filesystem policies require fully qualified Windows paths, such as `C:/work/project`; the wire schema remains 1.0.0.
 - OpenSSL on PATH for installation-specific Ed25519 key generation.
 - PowerShell 7.3 or newer for the PowerShell harness example.
 - Node >=20.3 for the TypeScript example, or Python >=3.11 with a compatible grpcio wheel and uv for the Python health example.
@@ -27,7 +27,7 @@ Verify the downloaded ZIP using its GitHub attestation and checksum as described
 .\scripts\Start-OpenShell.ps1
 ```
 
-Initialization creates private per-installation keys and state under `%LOCALAPPDATA%\OpenShell\Windows-0.1.11`. Existing initialization is not overwritten. Use `-StateDirectory` consistently for another installation, and `-Port` during initialization if 17670 is occupied.
+Initialization creates private per-installation keys and state under `%LOCALAPPDATA%\OpenShell\Windows-0.1.12`. Existing initialization is not overwritten. Use `-StateDirectory` consistently for another installation, and `-Port` during initialization if 17670 is occupied.
 
 The foreground gateway listens on `http://127.0.0.1:17670` without user authentication. Any local process can call it. Use only on a trusted development host and do not expose it on a network. Internal supervisor authentication uses the generated keys. Gateway exit ends its sandbox processes, including after a hard kill. The gateway database is in memory; delete sandboxes before stopping the gateway and recreate them after restart. MXC does not recover running workloads after a gateway restart.
 
@@ -49,7 +49,7 @@ For TypeScript:
 
 ```powershell
 Push-Location .\examples\typescript
-npm install ..\..\sdk\nvidia-openshell-sdk-0.1.11.tgz
+npm install ..\..\sdk\nvidia-openshell-sdk-0.1.12.tgz
 node .\harness.mjs
 Pop-Location
 ```
@@ -60,7 +60,7 @@ For the Python health check, select an interpreter supported by grpcio:
 
 ```powershell
 uv venv .venv
-uv pip install --python .venv\Scripts\python.exe .\sdk\openshell-0.1.11-py3-none-any.whl
+uv pip install --python .venv\Scripts\python.exe .\sdk\openshell-0.1.12-py3-none-any.whl
 uv run --no-project --python .venv\Scripts\python.exe .\examples\python\health.py
 ```
 

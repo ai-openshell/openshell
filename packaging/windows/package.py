@@ -11,7 +11,7 @@ import zipfile
 
 ROOT = Path(os.environ['GITHUB_WORKSPACE'])
 SOURCE = os.environ['SOURCE_SHA']
-VERSION = '0.1.11'
+VERSION = '0.1.12'
 RUN = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 TEMPLATES = Path(__file__).parent / 'templates'
 PE_FILES = ('openshell.exe', 'openshell-gateway.exe', 'openshell-supervisor.exe', 'openshell-windows-sandbox.exe')
@@ -92,11 +92,11 @@ for arch, machine in (('arm64', 0xAA64), ('x64', 0x8664)):
         shutil.copy2(binary, kit / 'bin' / name)
         inventory.append({'architecture': arch, 'file': f'{kit.name}/bin/{name}', 'sha256': digest(binary), 'authenticode': 'pending'})
     shutil.copytree(ROOT / 'inputs/sdk', kit / 'sdk')
-    assert sorted(p.name for p in (kit / 'sdk').iterdir()) == ['nvidia-openshell-sdk-0.1.11.tgz', 'openshell-0.1.11-py3-none-any.whl']
+    assert sorted(p.name for p in (kit / 'sdk').iterdir()) == ['nvidia-openshell-sdk-0.1.12.tgz', 'openshell-0.1.12-py3-none-any.whl']
     (kit / 'BUILD.md').write_text(f'''# Build record
 
 Product source: ai-openshell/openshell windows branch, commit `{SOURCE}`.
-Version: {VERSION}, stamped in the workspace manifest. This is different from the main-branch v0.1.11 tag.
+Version: {VERSION}, stamped in the workspace manifest. This is different from the main-branch v0.1.12 tag.
 Workflow: {RUN}
 Automation commit: `{os.environ['GITHUB_SHA']}`.
 
@@ -129,7 +129,7 @@ For finalization, obtain valid timestamped Authenticode signatures on all four E
         'packageStatus': 'unsigned-candidate-not-release-ready',
         'source': {'repository': 'https://github.com/ai-openshell/openshell', 'branch': 'windows', 'commit': SOURCE, 'versionStamp': VERSION},
         'build': {'workflowRun': RUN, 'automationCommit': os.environ['GITHUB_SHA'], 'builtByThisWorkflow': True, 'runtime': 'static-crt-and-z3', 'staticRuntimeAudit': 'passed', 'z3BuildMode': record['z3BuildMode']},
-        'intendedRelease': {'repository': 'ai-openshell/openshell', 'tag': 'v0.1.11', 'matchesReleaseTagSource': False},
+        'intendedRelease': {'repository': 'ai-openshell/openshell', 'tag': 'v0.1.12', 'matchesReleaseTagSource': False},
         'signing': {'authenticode': 'pending', 'githubArchiveAttestation': 'detached-verify-after-download'},
         'validation': {'nativeLaunchChecks': 'passed', 'runtimeReport': 'external-bound-to-sha256', 'finalSignedBytesValidated': False},
         'files': [{'path': p.relative_to(kit).as_posix(), 'size': p.stat().st_size, 'sha256': digest(p)} for p in sorted(kit.rglob('*')) if p.is_file()],

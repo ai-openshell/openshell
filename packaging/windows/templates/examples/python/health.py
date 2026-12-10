@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from openshell.sandbox import SandboxClient
 
-state = Path(os.environ['LOCALAPPDATA']) / 'OpenShell' / 'Windows-0.1.11'
+state = Path(os.environ['LOCALAPPDATA']) / 'OpenShell' / 'Windows-0.1.12'
 settings = json.loads((state / 'settings.json').read_text(encoding='utf-8'))
 endpoint = urlsplit(settings['endpoint'])
 with SandboxClient(f'{endpoint.hostname}:{endpoint.port}') as client:
