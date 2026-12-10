@@ -59,9 +59,7 @@ Requires:       %{name} = %{version}-%{release}
 %description gateway
 OpenShell gateway server providing the control-plane API for sandbox
 lifecycle management. This package installs Podman-oriented defaults in
-gateway TOML. It does not include the Docker, Podman, or VM compute drivers;
-install the driver binaries separately in /usr/libexec/openshell or another
-directory the gateway searches.
+gateway TOML.
 
 # --- Standalone policy prover sub-package ---
 %package prover
