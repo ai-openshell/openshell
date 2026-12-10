@@ -11415,6 +11415,7 @@ network_policies:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         let pid = std::process::id(); // accessible root, leaf paths absent
@@ -12178,6 +12179,7 @@ network_policies:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         // Build engine with our PID (symlink resolution will work via /proc/self/root/)
@@ -12344,6 +12346,7 @@ process:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         // Initial load at pid=0 — no symlink expansion
