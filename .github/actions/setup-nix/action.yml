@@ -37,6 +37,9 @@ runs:
         name: openshell
         authToken: ${{ inputs.cachix-auth-token }}
         skipPush: ${{ inputs.cachix-auth-token == '' }}
+        # tmachine environment disks are sparse multi-GB images that are
+        # quick to assemble locally and are never substituted.
+        pushFilter: "-tmachine-env-"
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'

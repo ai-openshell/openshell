@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::{TempDir, tempdir};
 use tokio::process::Command;
 
-use crate::config::{Environment, Installer, Machine};
+use crate::config::{Environment, Installer};
 
 use super::img::QemuImage;
 use super::install::install;
@@ -81,15 +81,11 @@ impl Session {
     /// Set up and install the environment (reusing cached disks), boot a VM
     /// from a throwaway overlay, and wait until it accepts SSH and
     /// `tmachine-ready.target` is active.
-    pub async fn up(
-        machine: &Machine,
-        environment: &Environment,
-        installer: &Installer,
-    ) -> Result<Self> {
-        let install_disk = install(machine, environment, installer).await?;
+    pub async fn up(environment: &Environment, installer: &Installer) -> Result<Self> {
+        let (env_disk, install_disk) = install(environment, installer).await?;
         let dir = tempdir().context("create session directory")?;
         let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await?;
-        let mut vm = QemuVm::start(machine, &image, environment.inputs_disk.as_deref()).await?;
+        let mut vm = QemuVm::start(&env_disk, &image).await?;
         if let Err(err) = wait_for_guest_ready(&mut vm).await {
             vm.kill().await;
             return Err(err);

@@ -9,31 +9,16 @@ use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
 pub struct Config {
-    pub machines: Vec<Machine>,
     pub environments: Vec<Environment>,
     pub installers: Vec<Installer>,
     pub testsuites: Vec<Testsuite>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Machine {
-    pub name: String,
-    pub kernel: PathBuf,
-    pub initrd: PathBuf,
-    pub rootfs_layer: PathBuf,
-}
-
-#[derive(Clone, Deserialize)]
 pub struct Environment {
+    /// Also names the flake attribute `tmachine-envs.<name>` that builds
+    /// the environment's boot files (see [`crate::EnvironmentDisk`]).
     pub name: String,
-    pub machine: String,
-    /// Ordered Nix-built OCI-style `.tar.zst` layers applied on top of
-    /// `Machine::rootfs_layer`.
-    #[serde(default)]
-    pub layers: Vec<PathBuf>,
-    /// Optional read-only ext4 inputs disk attached as `/dev/vdb`.
-    #[serde(default)]
-    pub inputs_disk: Option<PathBuf>,
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
     #[serde(default)]

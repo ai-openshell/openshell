@@ -127,15 +127,48 @@ let
     ) "environment ${name}: both base and feature specify inputsDisk";
     {
       inherit name;
-      inherit (base) machine;
-      layers = map (p: "${p}") (base.layers ++ (if extra ? layers then extra.layers base else [ ]));
-    }
-    // pkgs.lib.optionalAttrs (extra ? inputsDisk || base ? inputsDisk) {
-      inputs_disk = "${extra.inputsDisk or base.inputsDisk}";
+      disk = environmentDisk {
+        inherit name;
+        image = images.${base.machine};
+        layers = base.layers ++ (if extra ? layers then extra.layers base else [ ]);
+        inputsDisk = extra.inputsDisk or base.inputsDisk or null;
+      };
     }
     // pkgs.lib.optionalAttrs (extra ? install) {
       inherit (extra) install;
     };
+
+  # An environment's boot files: its setup disk, assembled from the distro
+  # base and its layers, plus the kernel, initrd and inputs disk. tmachine
+  # builds `tmachine-envs.<name>` when it starts the environment, so a job
+  # fetches only this environment's base, layers and inputs disk. The disk is
+  # a multi-GB sparse file that is quick to assemble and wouldn't stay sparse
+  # in a binary cache, so it is never substituted or pushed (see the
+  # setup-nix action's push filter).
+  environmentDisk =
+    {
+      name,
+      image,
+      layers,
+      inputsDisk,
+    }:
+    pkgs.runCommand "tmachine-env-${name}"
+      {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+        nativeBuildInputs = [
+          tmachine
+          pkgs.e2fsprogs
+          pkgs.libarchive
+        ];
+      }
+      ''
+        mkdir "$out"
+        tmachine assemble --output "$out/rootfs.ext4" ${image}/rootfs.tar.zst ${pkgs.lib.escapeShellArgs layers}
+        ln -s ${image}/vmlinuz "$out/vmlinuz"
+        ln -s ${image}/initrd "$out/initrd"
+        ${pkgs.lib.optionalString (inputsDisk != null) ''ln -s ${inputsDisk} "$out/inputs.ext4"''}
+      '';
 
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # Each feature is a file, features/<feature>.nix, that returns the bases it
@@ -215,26 +248,15 @@ let
     ) (builtins.attrNames podmanUsernsSettings)
   ) podmanBases;
 
-  config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
-    machines = [
-      {
-        name = "ubuntu";
-        kernel = "${images.ubuntu}/vmlinuz";
-        initrd = "${images.ubuntu}/initrd";
-        rootfs_layer = "${images.ubuntu}/rootfs.tar.zst";
-      }
-      {
-        name = "fedora";
-        kernel = "${images.fedora}/vmlinuz";
-        initrd = "${images.fedora}/initrd";
-        rootfs_layer = "${images.fedora}/rootfs.tar.zst";
-      }
-    ];
+  environments =
+    pkgs.lib.mapAttrsToList (name: base: envOf name base { }) bases
+    ++ featureEnvironments
+    ++ podmanUsernsEnvironments;
 
-    environments =
-      pkgs.lib.mapAttrsToList (name: base: envOf name base { }) bases
-      ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+  config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
+    # Only names and install hooks: each environment's files are built on
+    # demand from `tmachine-envs.<name>`, not pulled in by the config.
+    environments = map (env: removeAttrs env [ "disk" ]) environments;
 
     installers = [
       (k3sInstaller { name = "k3s"; })
@@ -387,9 +409,7 @@ let
     runtimeInputs = [
       qemu
       pkgs.ansible
-      pkgs.e2fsprogs
       pkgs.git
-      pkgs.libarchive
       pkgs.sshpass
     ];
     text = ''
@@ -404,33 +424,47 @@ let
   # (`nix run .#openshell-test-runner -- run --environment ubuntu-docker-rootful
   # --installer deb --family conformance`). It cross-builds guest test bundles
   # and drives tmachine sessions, so it needs the toolchains and the VM tools.
-  testRunner = pkgs.writeShellApplication {
-    name = "openshell-test-runner";
-    runtimeInputs = [
-      qemu
-      pkgs.ansible
-      pkgs.cargo-nextest
-      pkgs.coreutils
-      pkgs.e2fsprogs
-      pkgs.git
-      pkgs.libarchive
-      pkgs.sshpass
-      rustToolchain
-    ];
-    runtimeEnv =
-      pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains)
-      // {
-        TMACHINE_CONFIG = "${config}";
-      };
-    text = ''
-      root=$(git rev-parse --show-toplevel)
-      export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
-      exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
-    '';
-  };
+  # The `prebuilt` variant leaves the toolchains (about 1 GiB) out, for runs
+  # given `--bundle` or `--program`, which build nothing.
+  mkTestRunner =
+    { withToolchains }:
+    pkgs.writeShellApplication {
+      name = "openshell-test-runner";
+      runtimeInputs = [
+        qemu
+        pkgs.ansible
+        pkgs.cargo-nextest
+        pkgs.coreutils
+        pkgs.git
+        pkgs.sshpass
+      ]
+      ++ pkgs.lib.optional withToolchains rustToolchain;
+      runtimeEnv =
+        pkgs.lib.optionalAttrs withToolchains (
+          pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains)
+        )
+        // {
+          TMACHINE_CONFIG = "${config}";
+        };
+      text = ''
+        root=$(git rev-parse --show-toplevel)
+        export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
+        exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
+      '';
+    };
+  testRunner = mkTestRunner { withToolchains = true; };
+  testRunnerPrebuilt = mkTestRunner { withToolchains = false; };
 in
 {
   package = runner;
   unwrapped = tmachine;
-  inherit config testRunner testRunnerUnwrapped;
+  inherit
+    config
+    testRunner
+    testRunnerPrebuilt
+    testRunnerUnwrapped
+    ;
+  environments = pkgs.lib.listToAttrs (
+    map (env: pkgs.lib.nameValuePair env.name env.disk) environments
+  );
 }

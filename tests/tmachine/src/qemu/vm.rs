@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
-use crate::config::Machine;
+use super::setup::EnvironmentDisk;
 
 use super::cleanup;
 use super::img::QemuImage;
@@ -58,11 +58,7 @@ pub(super) struct QemuVm {
 }
 
 impl QemuVm {
-    pub(super) async fn start(
-        machine: &Machine,
-        image: &QemuImage,
-        inputs_disk: Option<&Path>,
-    ) -> Result<Self> {
+    pub(super) async fn start(env_disk: &EnvironmentDisk, image: &QemuImage) -> Result<Self> {
         let port = ssh_port();
         // QEMU reports a taken port only by exiting, and Ansible would then
         // provision whatever VM already holds the port. The check can race
@@ -80,7 +76,7 @@ impl QemuVm {
             "QMP socket path is too long: {} (set TMPDIR to a shorter path)",
             qmp_socket.display()
         );
-        let child = command(machine, image, inputs_disk, &qmp_socket, port)
+        let child = command(env_disk, image, &qmp_socket, port)
             .spawn()
             .context("start QEMU")?;
 
@@ -166,9 +162,8 @@ impl QemuVm {
 }
 
 fn command(
-    machine: &Machine,
+    env_disk: &EnvironmentDisk,
     image: &QemuImage,
-    inputs_disk: Option<&Path>,
     qmp_socket: &Path,
     ssh_port: u16,
 ) -> Command {
@@ -216,9 +211,9 @@ fn command(
         .arg("-qmp")
         .arg(format!("unix:{},server=on,wait=off", qmp_socket.display()))
         .arg("-kernel")
-        .arg(&machine.kernel)
+        .arg(env_disk.kernel())
         .arg("-initrd")
-        .arg(&machine.initrd)
+        .arg(env_disk.initrd())
         .arg("-append")
         .arg(append)
         .arg("-drive")
@@ -229,7 +224,7 @@ fn command(
         .arg("-device")
         .arg("virtio-blk-pci,drive=rootfs");
 
-    if let Some(inputs) = inputs_disk {
+    if let Some(inputs) = env_disk.inputs() {
         command
             .arg("-drive")
             .arg(format!(

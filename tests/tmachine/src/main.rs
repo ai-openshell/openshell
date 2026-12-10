@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tmachine::config::{Config, Environment, Installer, Machine};
-use tmachine::{install, setup, test};
+use tmachine::config::{Config, Environment, Installer};
+use tmachine::{DEFAULT_DISK_SIZE, assemble_ext4, install, setup, test};
 
 #[derive(Parser)]
 #[command(name = "tmachine")]
@@ -32,6 +32,19 @@ enum Command {
         installer: String,
         testsuite: String,
     },
+    /// Stream ordered `.tar`/`.tar.zst` layers into a sparse ext4 image (used
+    /// by the Nix build of each environment's setup disk).
+    #[command(hide = true)]
+    Assemble {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = DEFAULT_DISK_SIZE)]
+        size: String,
+        #[arg(long, default_value = "tmachine-root")]
+        label: String,
+        #[arg(required = true)]
+        layers: Vec<PathBuf>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -44,35 +57,52 @@ async fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let config = Config::load(&cli.config)?;
+    if let Command::Assemble {
+        output,
+        size,
+        label,
+        layers,
+    } = &cli.command
+    {
+        let summary = assemble_ext4(layers, output, size, label)?;
+        eprintln!(
+            "assembled {} entries and {} xattrs into {}",
+            summary.entries,
+            summary.xattrs_applied,
+            output.display()
+        );
+        return Ok(());
+    }
 
+    let config = Config::load(&cli.config)?;
     match cli.command {
         Command::Setup { environment } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
-            setup(&machine, &environment).await?;
+            let disk = setup(&find_environment(&config, &environment)?).await?;
+            println!("{}", disk.path().display());
         }
         Command::Install {
             environment,
             installer,
         } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
+            let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
-            install(&machine, &environment, &installer).await?;
+            install(&environment, &installer).await?;
         }
         Command::Test {
             environment,
             installer,
             testsuite,
         } => {
-            let (machine, environment) = find_environment(&config, &environment)?;
+            let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
             let testsuite = config
                 .testsuites
                 .iter()
                 .find(|candidate| candidate.name == testsuite)
                 .with_context(|| format!("testsuite {testsuite:?} is not defined"))?;
-            test(&machine, &environment, &installer, testsuite).await?;
+            test(&environment, &installer, testsuite).await?;
         }
+        Command::Assemble { .. } => unreachable!("handled above"),
     }
 
     Ok(())
@@ -87,24 +117,11 @@ fn find_installer(config: &Config, name: &str) -> Result<Installer> {
         .cloned()
 }
 
-fn find_environment(config: &Config, name: &str) -> Result<(Machine, Environment)> {
-    let environment = config
+fn find_environment(config: &Config, name: &str) -> Result<Environment> {
+    config
         .environments
         .iter()
         .find(|environment| environment.name == name)
-        .with_context(|| format!("environment {name:?} is not defined"))?
-        .clone();
-    let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.name == environment.machine)
-        .with_context(|| {
-            format!(
-                "machine {:?} referenced by environment {:?} is not defined",
-                environment.machine, environment.name
-            )
-        })?
-        .clone();
-
-    Ok((machine, environment))
+        .with_context(|| format!("environment {name:?} is not defined"))
+        .cloned()
 }

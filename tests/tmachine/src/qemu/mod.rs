@@ -12,9 +12,10 @@ mod setup;
 mod test;
 mod vm;
 
+pub use assemble::{DEFAULT_DISK_SIZE, assemble_ext4};
 pub use cleanup::until_signal;
 pub use install::install;
 pub use session::Session;
-pub use setup::setup;
+pub use setup::{EnvironmentDisk, setup};
 pub use test::test;
 pub use vm::ssh_port;

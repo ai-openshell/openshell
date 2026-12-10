@@ -206,10 +206,16 @@
           tmachine-config = testMachines.config;
           tmachine-unwrapped = testMachines.unwrapped;
           openshell-test-runner = testMachines.testRunner;
+          # The runner without the Rust toolchains, for prebuilt tests.
+          openshell-test-runner-prebuilt = testMachines.testRunnerPrebuilt;
           # The runner without the VM tools `run` and `build` need, for
           # `matrix`, which only reads the matrix file.
           openshell-test-matrix = testMachines.testRunnerUnwrapped;
         };
+
+        # Each tmachine environment's boot files, which tmachine builds on
+        # demand (`nix build .#tmachine-envs.<environment>`).
+        legacyPackages.tmachine-envs = testMachines.environments;
 
         devShells = {
           default = pkgs.mkShellNoCC commonDevShell;

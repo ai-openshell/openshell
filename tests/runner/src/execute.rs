@@ -199,11 +199,6 @@ async fn provision(config: &Config, environment: &str, installer: &str) -> Resul
                 names(&mut config.environments.iter().map(|e| &e.name))
             )
         })?;
-    let machine = config
-        .machines
-        .iter()
-        .find(|candidate| candidate.name == environment.machine)
-        .with_context(|| format!("tmachine machine {:?} is not defined", environment.machine))?;
     let installer = config
         .installers
         .iter()
@@ -214,7 +209,7 @@ async fn provision(config: &Config, environment: &str, installer: &str) -> Resul
                 names(&mut config.installers.iter().map(|i| &i.name))
             )
         })?;
-    Session::up(machine, environment, installer).await
+    Session::up(environment, installer).await
 }
 
 /// Create the results directory, and remove an earlier run's results so they

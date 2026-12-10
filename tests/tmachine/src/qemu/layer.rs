@@ -9,23 +9,18 @@ use anyhow::{Context, Result};
 use blake3::Hasher;
 use directories::ProjectDirs;
 
-use crate::config::{Environment, Machine};
-
 use super::img::QemuImage;
 use super::session::{poweroff_guest, wait_for_guest_ready};
+use super::setup::EnvironmentDisk;
 use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
-/// Where setup rootfs images are materialized locally from Nix file layers.
-pub(super) const SETUP_DISKS: &str = "disks/setup";
 /// Where install layers are kept. They hold the build under test, so CI leaves
 /// them out of its cache.
 pub(super) const INSTALL_DISKS: &str = "disks/install";
 
 pub(super) async fn cached_layer(
     disks: &str,
-    machine: &Machine,
-    environment: &Environment,
-    base_image: &Path,
+    env_disk: &EnvironmentDisk,
     hash: &str,
     playbooks: &[PathBuf],
     inputs: &BTreeMap<String, PathBuf>,
@@ -46,8 +41,8 @@ pub(super) async fn cached_layer(
         std::fs::remove_file(&temporary_disk)?;
     }
 
-    let image = QemuImage::create(base_image, temporary_disk.clone()).await?;
-    let mut vm = QemuVm::start(machine, &image, environment.inputs_disk.as_deref()).await?;
+    let image = QemuImage::create(&env_disk.rootfs(), temporary_disk.clone()).await?;
+    let mut vm = QemuVm::start(env_disk, &image).await?;
     let provision = async {
         wait_for_guest_ready(&mut vm).await?;
         run_playbooks(playbooks, inputs).await?;

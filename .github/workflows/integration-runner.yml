@@ -78,6 +78,7 @@ jobs:
         run: |
           # Retry dependency preparation, then execute the test suite once.
           nix build --no-link .#tmachine || nix build --no-link .#tmachine
+          nix build --no-link ".#tmachine-envs.${ENVIRONMENT}" || nix build --no-link ".#tmachine-envs.${ENVIRONMENT}"
           nix run .#tmachine -- test "${ENVIRONMENT}" "${INSTALLER}" "${TESTSUITE}"
 
       - name: Upload tmachine diagnostics

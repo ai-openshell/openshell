@@ -215,7 +215,16 @@ jobs:
           # Retry dependency preparation, then run the suites once. Without
           # prebuilt tests, the runner builds the suites for the guest, so it
           # needs no prepared archives.
-          nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
+          # Prebuilt tests need no Rust toolchains, so they use the smaller
+          # runner.
+          runner=openshell-test-runner
+          if [ "${PREBUILT}" = "true" ]; then
+            runner=openshell-test-runner-prebuilt
+          fi
+          nix build --no-link ".#${runner}" || nix build --no-link ".#${runner}"
+          # Only this environment's base image, layers and inputs disk; the
+          # runner builds the same attribute and reuses this result.
+          nix build --no-link ".#tmachine-envs.${ENVIRONMENT}" || nix build --no-link ".#tmachine-envs.${ENVIRONMENT}"
           # The row in the matrix file sets the family, package, disruption,
           # test threads and test timeout. A prebuilt program replaces the
           # build, and so the package choice; a prebuilt bundle holds the whole
@@ -229,7 +238,7 @@ jobs:
           elif [ "${PREBUILT}" = "true" ]; then
             selection=(--bundle artifacts/prebuilt-bundle)
           fi
-          nix run .#openshell-test-runner -- run \
+          nix run ".#${runner}" -- run \
             --matrix tests/suites/ci-matrix.yaml \
             --suite "${SUITE}" \
             --environment "${ENVIRONMENT}" \

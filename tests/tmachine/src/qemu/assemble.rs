@@ -19,10 +19,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use tar::{Archive, EntryType};
 
-/// Bump whenever ext4 assembly semantics change to invalidate local setup caches.
-pub const ASSEMBLER_VERSION: &str = "tmachine-assemble-v3";
-
-/// Default virtual size of materialized sparse ext4 root disks.
+/// Default virtual size of the sparse ext4 setup disks.
 pub const DEFAULT_DISK_SIZE: &str = "16G";
 
 #[derive(Debug, Default)]
@@ -143,6 +140,9 @@ pub fn assemble_ext4(
     ensure!(!layers.is_empty(), "at least one layer archive is required");
 
     let mut bsdtar_cmd = Command::new("bsdtar");
+    // bsdtar converts names through the locale and fails on non-ASCII ones
+    // (e.g. CA certificate links) in the C locale Nix builds run in.
+    bsdtar_cmd.env("LC_ALL", "C.UTF-8");
     bsdtar_cmd.args(["--format=pax", "-cf", "-"]);
     for layer in layers {
         let mut arg = OsString::from("@");
