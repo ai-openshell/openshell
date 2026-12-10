@@ -101,6 +101,29 @@ schedule; confirm the configuration took effect with:
 openshell provider refresh status my-slack
 ```
 
+### Share the Client Secret
+
+Each Slack user needs their own provider, because each holds their own
+single-use refresh token, but all of them use the app's client secret. With
+the client secret in every provider's material, rotating it means
+reconfiguring every provider. A
+[workspace secret](/how-it-works/providers/overview#shared-secret-material)
+stores it once. The gateway operator must enable `enable_workspace_secrets`,
+which is off by default.
+
+```shell
+openshell secret create slack-app-secret \
+  --value-env SLACK_CLIENT_SECRET \
+  --allowed-endpoint https://slack.com/api/oauth.v2.access
+```
+
+In the refresh configuration above, replace `--secret-material-env
+client_secret=SLACK_CLIENT_SECRET` with `--material-secret
+client_secret=slack-app-secret`. The refresh token stays in each provider's
+material. After you regenerate the client secret in Slack, run
+`openshell secret update slack-app-secret --value-env SLACK_CLIENT_SECRET`.
+Each provider uses the new value at its next refresh.
+
 ## Failure Handling
 
 Slack reports token endpoint errors with an HTTP 200 status and an `error`
@@ -111,7 +134,7 @@ field. The gateway classifies those like standard OAuth errors:
 | `invalid_refresh_token`, `token_revoked`, `token_expired`, `account_inactive` | `oauth_invalid_grant` | `reauthorize`: the user must authorize the app again. |
 | `invalid_auth` | `oauth_invalid_grant` | `reauthorize`. Slack also returns this error when the request comes from an IP address the workspace does not allow; if the gateway's egress address is restricted, fix the allow list instead. |
 | `accesslimited` | `oauth_access_denied` | `fix_configuration`: Slack restricts the method on the gateway's network. Allow the gateway's egress address in the workspace's network policy. |
-| `invalid_client_id`, `bad_client_secret` | `oauth_invalid_client` | `fix_configuration`: correct the client material. |
+| `invalid_client_id`, `bad_client_secret` | `oauth_invalid_client` | `fix_configuration`: correct the client material. If the client secret comes from a workspace secret, fix it with `openshell secret update`; until then every provider that references it fails. |
 | `internal_error`, `fatal_error` | `oauth_refresh_exchange_uncertain` | `reauthorize`: Slack may have consumed the refresh token before failing, so the gateway does not resend it. |
 | `ratelimited`, `request_timeout`, `service_unavailable` | `oauth_token_endpoint_retryable` | `retry`: the gateway retries automatically. |
 
