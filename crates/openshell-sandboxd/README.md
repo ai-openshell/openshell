@@ -127,16 +127,6 @@ helm upgrade --install openshell deploy/helm/openshell-sandboxd \
   --wait --timeout 5m
 ```
 
-Verify the DaemonSet and guest network fence:
-
-```shell
-kubectl -n openshell rollout status daemonset/openshell-sandboxd
-kubectl -n openshell exec daemonset/openshell-sandboxd -- \
-  openshell-sandboxd check-config --config /etc/openshell-sandboxd/sandboxd.toml
-kubectl -n openshell exec daemonset/openshell-sandboxd -- \
-  openshell-sandboxd fence-selftest --config /etc/openshell-sandboxd/sandboxd.toml
-```
-
 ## Configure the gateway
 
 To enable the node scheduler directly in `gateway.toml` (or via Helm
