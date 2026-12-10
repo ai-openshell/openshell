@@ -2274,42 +2274,79 @@ pub(super) async fn handle_watch_sandbox(
             let mut initial = initial_logs;
             let mut read_request = req.clone();
             let mut warned = false;
+            let mut retry_delay = std::time::Duration::from_millis(500);
             loop {
-                let opened = match initial.take() {
-                    Some(stream) => Ok(stream),
-                    None => {
-                        crate::log_proxy::watch(&state, &sandbox_id, read_request.clone()).await
-                    }
-                };
-                let mut stream = match opened {
-                    Ok(stream) => stream,
-                    Err(error) if req.follow_status && error.code() == tonic::Code::Unavailable => {
-                        if !warned {
-                            tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(openshell_core::proto::SandboxStreamWarning {
-                                message: "Supervisor logs unavailable while its owner is attaching; status observation continues".into(),
-                            })), cursor: String::new() })).await.map_err(|_| Status::cancelled("reader disconnected"))?;
-                            warned = true;
+                let result = async {
+                    let mut stream = match initial.take() {
+                        Some(stream) => stream,
+                        None => {
+                            crate::log_proxy::watch(&state, &sandbox_id, read_request.clone())
+                                .await?
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                loop {
-                    let frame = openshell_core::supervisor_logs::read_reply(&mut stream).await?;
-                    if let Some(event) = frame.event {
-                        if !event.cursor.is_empty()
-                            && event.cursor > read_request.resume_after_cursor
-                        {
-                            read_request.resume_after_cursor.clone_from(&event.cursor);
+                    };
+                    loop {
+                        let frame =
+                            openshell_core::supervisor_logs::read_reply(&mut stream).await?;
+                        if let Some(event) = frame.event {
+                            if !event.cursor.is_empty()
+                                && event.cursor > read_request.resume_after_cursor
+                            {
+                                read_request.resume_after_cursor.clone_from(&event.cursor);
+                            }
+                            tx.send(Ok(event))
+                                .await
+                                .map_err(|_| Status::cancelled("reader disconnected"))?;
+                            warned = false;
+                            retry_delay = std::time::Duration::from_millis(500);
                         }
-                        tx.send(Ok(event))
-                            .await
-                            .map_err(|_| Status::cancelled("reader disconnected"))?;
+                        if frame.end {
+                            return Ok::<_, Status>(());
+                        }
                     }
-                    if frame.end {
-                        return Ok(());
-                    }
+                }
+                .await;
+                if !req.follow_status {
+                    return result;
+                }
+                let retry = result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::Aborted
+                            | tonic::Code::ResourceExhausted
+                    )
+                });
+                if !warned || !retry {
+                    let message = match result {
+                        Err(error) => format!(
+                            "Supervisor logs unavailable ({}); status observation continues{}",
+                            error.code(),
+                            if retry { "; retrying logs" } else { "" },
+                        ),
+                        Ok(()) => {
+                            "Supervisor log stream ended; status observation continues".into()
+                        }
+                    };
+                    tx.send(Ok(SandboxStreamEvent {
+                        payload: Some(
+                            openshell_core::proto::sandbox_stream_event::Payload::Warning(
+                                openshell_core::proto::SandboxStreamWarning { message },
+                            ),
+                        ),
+                        cursor: String::new(),
+                    }))
+                    .await
+                    .map_err(|_| Status::cancelled("reader disconnected"))?;
+                    warned = true;
+                }
+                if retry {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(5));
+                } else {
+                    // Terminal log errors (including a resume gap) disable only
+                    // that branch; provisioning still reports its final status.
+                    return std::future::pending::<Result<(), Status>>().await;
                 }
             }
         };
