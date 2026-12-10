@@ -173,6 +173,7 @@ def main():
                 "gateway": {"image": {"repository": args.registry + "/gateway"}},
                 "supervisor": {
                     "image": {"repository": args.registry + "/supervisor"},
+                    "metrics": {"enabled": args.topology == "shared"},
                     "replicas": 2,
                     "recoveryTimeoutSeconds": 60,
                 },
@@ -196,7 +197,7 @@ def main():
                     "openshell.supervisor.app_listener": {
                         "enabled": True,
                         "port": 9443,
-                        "domain": "services.example.com",
+                        "base_url": "https://services.example.com",
                     },
                     "openshell.drivers.kubernetes.sandbox_runtime.app_listener": {
                         "tls_secret_name": "openshell-app-tls",
@@ -260,9 +261,9 @@ def main():
                 "--network-policy",
             ]
             if args.topology == "shared":
-                command += ["--takeover", args.takeover]
+                command += ["--takeover", args.takeover, "--metrics-port", "9090"]
             else:
-                command += ["--expire-gateway", "statefulset/listener-e2e"]
+                command += ["--outage-gateway", "statefulset/listener-e2e"]
             with (evidence / "enabled.log").open("w") as output:
                 result = subprocess.run(
                     command,
@@ -279,7 +280,10 @@ def main():
                 json.dumps(
                     {
                         "gatewayConfig": {
-                            "openshell.supervisor.app_listener": {"enabled": False}
+                            "openshell.supervisor.app_listener": {"enabled": False},
+                            "openshell.gateway": {
+                                "enable_gateway_service_routing": True
+                            },
                         }
                     }
                 )

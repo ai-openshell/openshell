@@ -89,13 +89,15 @@ assert_contains "$spec" 'ExecStartPre=/usr/bin/openshell-gateway config prefligh
 assert_contains "$spec" '%package prover'
 assert_contains "$spec" '%files prover'
 assert_contains "$spec" '%{_bindir}/%{name}-prover'
+assert_not_contains "$spec" 'driver-podman'
+assert_not_contains "$spec" 'driver-docker'
 assert_not_contains "$spec" '%%S/openshell/tls'
 
 # Installed-package qualification must select the candidate trusted runtime
 # images through the same environment file consumed by preflight and startup,
 # without generating operator-owned gateway TOML.
 assert_contains "$package_qualification" 'dest: "{{ openshell_gateway_home }}/.config/openshell/gateway.env"'
-assert_contains "$package_qualification" 'OPENSHELL_COMPUTE_DRIVER={{ openshell_gateway_driver }}'
+assert_contains "$package_qualification" 'OPENSHELL_COMPUTE_DRIVER={{ openshell_external_driver_name | default(openshell_gateway_driver) }}'
 assert_contains "$package_qualification" 'OPENSHELL_SANDBOX_RUNTIME_IMAGE=docker.io/openshell/sandbox:tmachine'
 assert_contains "$package_qualification" 'OPENSHELL_SUPERVISOR_IMAGE=docker.io/openshell/supervisor:tmachine'
 assert_not_contains "$package_qualification" 'OPENSHELL_GATEWAY_CONFIG='
@@ -116,8 +118,6 @@ assert_not_contains "$development_gateway" 'supervisor_image = "{{ openshell_sup
 # Schema-v2 package startup wiring.
 snap_wrapper="${ROOT}/tasks/scripts/snap-gateway-wrapper.sh"
 snapcraft="${ROOT}/snapcraft.yaml"
-snap_workflow="${ROOT}/.github/workflows/snap-package.yml"
-snap_publish_workflow="${ROOT}/.github/workflows/snap-publish.yml"
 release_publish_workflow="${ROOT}/.github/workflows/release-publish.yml"
 release_prerelease_workflow="${ROOT}/.github/workflows/release-prerelease.yml"
 snap_install_docs="${ROOT}/docs/about/installation.mdx"
@@ -128,8 +128,6 @@ snap_post_refresh_hook="${ROOT}/snap/hooks/post-refresh"
 package_deb="${ROOT}/tasks/scripts/package-deb.sh"
 assert_file_exists "$snap_wrapper"
 assert_file_exists "$snapcraft"
-assert_file_exists "$snap_workflow"
-assert_file_exists "$snap_publish_workflow"
 assert_file_exists "$release_publish_workflow"
 assert_file_exists "$release_prerelease_workflow"
 assert_file_exists "$snap_install_docs"
@@ -211,18 +209,6 @@ assert_not_contains "$ROOT/tasks/scripts/snap-gateway-wrapper.sh" 'OPENSHELL_DIS
 bash "$ROOT/tasks/scripts/test-snap-configure-hook.sh" "$snap_configure_hook"
 bash "$ROOT/tasks/scripts/test-snap-install-hook.sh" "$snap_install_hook"
 bash "$ROOT/tasks/scripts/test-snap-post-refresh-hook.sh" "$snap_post_refresh_hook"
-assert_contains "$snap_workflow" 'name: openshell-prover-${{ matrix.rust_arch }}-unknown-linux-musl'
-assert_contains "$snap_workflow" 'chmod +x prebuilt/prover/openshell-prover'
-assert_contains "$snap_workflow" 'cp prebuilt/prover/openshell-prover snap/prebuilt/openshell-prover'
-assert_contains "$release_publish_workflow" 'uses: ./.github/workflows/snap-publish.yml'
-assert_contains "$release_publish_workflow" 'upload-channel: latest/beta'
-assert_contains "$release_publish_workflow" 'github-environment: latest/beta'
-assert_contains "$release_prerelease_workflow" 'SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}'
-assert_contains "$snap_publish_workflow" 'snapcraft upload --release "${INPUTS_UPLOAD_CHANNEL}"'
-assert_contains "$snap_publish_workflow" 'component_args+=(--component "${component_name}=${comp}")'
-assert_contains "$snap_publish_workflow" 'group: snap-publish-${{ inputs.upload-channel }}-${{ matrix.arch }}'
-assert_contains "$snap_publish_workflow" 'cancel-in-progress: false'
-assert_contains "$snap_publish_workflow" 'queue: max'
 assert_contains "$snapcraft" 'for bin in openshell openshell-prover openshell-gateway openshell-sandbox openshell-gateway-wrapper; do'
 assert_contains "$snapcraft" '"$CRAFT_PART_INSTALL/bin/openshell-prover"'
 if ! awk '
@@ -271,6 +257,7 @@ assert_contains "$snap_install_docs" 'tls-backup-$(date +%s%N)'
 assert_contains "$snap_install_docs" "sudo snap set openshell gateway-mode=user"
 assert_contains "$snap_install_docs" "sudo snap set openshell gateway-mode=system"
 assert_contains "$snapcraft" "gateway-mode=disable"
+assert_not_contains "$snapcraft" 'openshell-driver-docker'
 assert_not_contains "$snap_install_docs" "snap services --user"
 assert_contains "$snap_canary" "install.sh | sh"
 assert_contains "$snap_canary" "ubuntu-snap-system-docker:"
@@ -298,14 +285,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   package_work=$(mktemp -d "${TMPDIR:-/tmp}/openshell-package-assets.XXXXXX")
   trap 'rm -rf "$package_work"' EXIT
   mkdir -p "$package_work/bin" "$package_work/output"
-  for binary in openshell openshell-gateway openshell-prover openshell-driver-vm; do
+  for binary in openshell openshell-gateway openshell-prover; do
     printf '#!/bin/sh\nexit 0\n' >"$package_work/bin/$binary"
     chmod +x "$package_work/bin/$binary"
   done
   OPENSHELL_CLI_BINARY="$package_work/bin/openshell" \
     OPENSHELL_GATEWAY_BINARY="$package_work/bin/openshell-gateway" \
     OPENSHELL_PROVER_BINARY="$package_work/bin/openshell-prover" \
-    OPENSHELL_DRIVER_VM_BINARY="$package_work/bin/openshell-driver-vm" \
     OPENSHELL_DEB_VERSION=0.0.0 \
     OPENSHELL_DEB_ARCH=amd64 \
     OPENSHELL_OUTPUT_DIR="$package_work/output" \
@@ -320,6 +306,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   if ! dpkg-deb --fsys-tarfile "$package_work/output/openshell_0.0.0_amd64.deb" \
     | tar -tf - | grep -x './usr/bin/openshell-prover' >/dev/null; then
     echo "FAIL: package-deb did not stage openshell-prover" >&2
+    exit 1
+  fi
+  if dpkg-deb --fsys-tarfile "$package_work/output/openshell_0.0.0_amd64.deb" \
+    | tar -tf - | grep -q 'openshell-driver-'; then
+    echo "FAIL: package-deb staged a compute driver" >&2
     exit 1
   fi
 else

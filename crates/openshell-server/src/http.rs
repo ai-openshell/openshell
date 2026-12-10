@@ -38,6 +38,16 @@ const DATABASE_INITIALIZING_ERROR: &str = "readiness monitor still initializing"
 const DATABASE_UNAVAILABLE_ERROR: &str = "database unavailable";
 const DATABASE_TIMEOUT_ERROR: &str = "database health check timed out";
 
+/// Serve Prometheus exposition on the gateway metrics listener.
+pub fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route(
+            "/metrics",
+            get(|State(handle): State<PrometheusHandle>| async move { handle.render() }),
+        )
+        .with_state(handle)
+}
+
 #[derive(Clone)]
 struct HealthRouterState {
     health: watch::Receiver<HealthState>,
@@ -166,17 +176,6 @@ pub fn health_router_from_receiver(receiver: watch::Receiver<HealthState>) -> Ro
         .with_state(state)
 }
 
-/// Create the metrics router for the dedicated metrics port.
-pub fn metrics_router(handle: PrometheusHandle) -> Router {
-    Router::new()
-        .route("/metrics", get(render_metrics))
-        .with_state(handle)
-}
-
-async fn render_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
-    handle.render()
-}
-
 /// Create the HTTP router served on the multiplexed gateway port.
 pub fn http_router(state: Arc<crate::ServerState>) -> Router {
     let mut router = crate::auth::router(state.clone());
@@ -204,6 +203,9 @@ async fn sandbox_service_routing_first(
     req: Request,
     next: Next,
 ) -> impl IntoResponse {
+    if !state.config.service_routing.enabled {
+        return next.run(req).await.into_response();
+    }
     let host = crate::service_routing::service_request_host(&req);
     if crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
         return crate::service_routing::proxy_sandbox_service_request(state, req)
@@ -217,6 +219,9 @@ async fn sandbox_service_routing_only(
     State(state): State<Arc<crate::ServerState>>,
     req: Request,
 ) -> impl IntoResponse {
+    if !state.config.service_routing.enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let host = crate::service_routing::service_request_host(&req);
     if !crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
         return StatusCode::NOT_FOUND.into_response();

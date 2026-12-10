@@ -12,9 +12,6 @@ let
   gnuToolchain = toolchains.${if isAarch64 then "aarch64-gnu" else "x86_64-gnu"};
   muslToolchain = toolchains.${if isAarch64 then "aarch64-musl" else "x86_64-musl"};
   dockerArch = if isAarch64 then "arm64" else "amd64";
-  linuxVmRuntime = pkgs.callPackage ../../nix/pkgs/vm-runtime.nix {
-    stdenv = gnuToolchain.stdenv;
-  };
   toolchainEnv = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (
     builtins.attrValues toolchains
   );
@@ -86,38 +83,15 @@ let
   # entry says what it needs. Entries marked "wrapper lane" still run in the
   # wrapper-based Podman lane (`mise run e2e:podman:ci`), so they are covered
   # there until tmachine provides what they need.
-  podmanE2eFollowUpBinaries = [
-    # Needs the caller driver-config settings (`allow_driver_config`,
-    # `enable_bind_mounts`), which the tmachine gateway does not enable. Wrapper
-    # lane.
-    "driver_config_volume"
-    # The next three self-skip without wrapper-owned gateway metadata (restart
-    # and configuration control), so exclude them rather than report false
-    # passes. Wrapper lane.
-    "local_driver_token_restart"
-    "podman_corporate_proxy"
-    "podman_gateway_start"
-    # Its move to conformance is deferred until the isolation work in #4120; see
-    # #4246.
-    "provider_auto_create"
-    # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
-    "provider_token_exchange"
-    # One test times out reaching support-container IPs from the sandbox in the
-    # rootless guest; the other tests in the binary pass. Nextest archive
-    # filters cannot select individual tests, so keep the complete binary here.
-    "proxy_egress_pipeline"
-    # Holds only the on-failure restart test until #5507; the rest moved to
-    # testkit. Nextest archive filters cannot select individual tests, so keep
-    # the complete binary in the follow-up bucket.
-    "sandbox_lifecycle"
-    # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
-    "transparent_tcp"
-  ];
+  podmanE2eFollowUpBinaries = [ ];
   podmanE2eArchiveFilter =
     let
       excludedBinaries = map (binary: "binary(=${binary})") podmanE2eFollowUpBinaries;
     in
-    "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
+    if excludedBinaries == [ ] then
+      "kind(test)"
+    else
+      "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
 
   podmanE2eCiTests = pkgs.writeShellApplication {
     name = "generate-podman-e2e-ci-tests";
@@ -229,58 +203,26 @@ rec {
     '';
   };
 
-  vmDriver = pkgs.writeShellApplication {
-    name = "build-artifacts-vm-driver";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.git
-      pkgs.zstd
-      rustToolchain
-    ];
-    runtimeEnv = toolchainEnv;
-    text = ''
-      root=$(git rev-parse --show-toplevel)
-      cd "$root"
-
-      cargo build --target ${muslToolchain.target} \
-        -p openshell-driver-vm --no-default-features --bin openshell-vm-init
-
-      install -D -m 0755 \
-        target/${muslToolchain.target}/debug/openshell-vm-init \
-        artifacts/binaries/${muslToolchain.target}/openshell-vm-init
-
-      compressed_dir=$(mktemp -d -p /tmp openshell-vm-runtime.XXXXXX)
-      cleanup() {
-        status=$?
-        trap - EXIT
-        rm -rf -- "$compressed_dir"
-        exit "$status"
-      }
-      trap cleanup EXIT
-      cp ${linuxVmRuntime}/compressed/*.zst "$compressed_dir/"
-      zstd -19 -T1 artifacts/binaries/${muslToolchain.target}/openshell-sandbox \
-        -o "$compressed_dir/openshell-sandbox.zst"
-      zstd -19 -T1 artifacts/binaries/${gnuToolchain.target}/openshell-supervisor \
-        -o "$compressed_dir/openshell-supervisor.zst"
-      zstd -19 -T1 artifacts/binaries/${muslToolchain.target}/openshell-vm-init \
-        -o "$compressed_dir/openshell-vm-init.zst"
-      OPENSHELL_VM_RUNTIME_COMPRESSED_DIR="$compressed_dir" \
-        cargo build --target ${gnuToolchain.target} \
-          -p openshell-driver-vm --bin openshell-driver-vm
-
-      install -D -m 0755 \
-        target/${gnuToolchain.target}/debug/openshell-driver-vm \
-        artifacts/binaries/${gnuToolchain.target}/openshell-driver-vm
-    '';
-  };
-
   testArchives = pkgs.writeShellApplication {
     name = "build-artifacts-test-archives";
     runtimeInputs = [
       podmanE2eArchive
+      pkgs.coreutils
+      pkgs.git
+      rustToolchain
     ];
+    runtimeEnv = toolchainEnv;
     text = ''
       build-podman-e2e-test-archive
+
+      root=$(git rev-parse --show-toplevel)
+      cd "$root"
+      cargo build --locked --target ${muslToolchain.target} \
+        --target-dir "$root/target" \
+        --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
+      install -D -m 0755 \
+        target/${muslToolchain.target}/debug/supervisor-middleware-content-guard \
+        artifacts/test-fixtures/${muslToolchain.target}/supervisor-middleware-content-guard
     '';
   };
 
@@ -297,10 +239,10 @@ rec {
 
       docker build \
         --platform linux/${dockerArch} \
-        --file e2e/python/Dockerfile.workload \
+        --file e2e/workload/Dockerfile \
         --build-arg "PYTHON_VERSION=$(cat .python-version)" \
         --tag openshell/e2e-python:dev \
-        e2e/python
+        e2e/workload
 
       mkdir -p artifacts/images
       docker save \
@@ -388,7 +330,6 @@ rec {
       OPENSHELL_CLI_BINARY="$root/artifacts/binaries/${muslToolchain.target}/openshell" \
         OPENSHELL_GATEWAY_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-gateway" \
         OPENSHELL_PROVER_BINARY="$root/artifacts/binaries/${muslToolchain.target}/openshell-prover" \
-        OPENSHELL_DRIVER_VM_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-vm" \
         OPENSHELL_DEB_VERSION="$package_version" \
         OPENSHELL_DEB_ARCH=${dockerArch} \
         OPENSHELL_OUTPUT_DIR="$root/artifacts/packages" \
@@ -497,6 +438,7 @@ rec {
 
       mkdir -p artifacts/helm
       helm package deploy/helm/openshell --destination artifacts/helm
+      helm package deploy/helm/openshell-workspace --destination artifacts/helm
     '';
   };
 
@@ -504,7 +446,6 @@ rec {
     name = "build-artifacts";
     runtimeInputs = [
       binaries
-      vmDriver
       deb
       rpm
       testArchives
@@ -513,7 +454,6 @@ rec {
     ];
     text = ''
       build-artifacts-binaries
-      build-artifacts-vm-driver
       build-artifacts-deb
       build-artifacts-rpm
       build-artifacts-test-archives

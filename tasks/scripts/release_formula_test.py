@@ -18,7 +18,6 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
         "\n".join(
             [
                 "a" * 64 + "  openshell-aarch64-apple-darwin.tar.gz",
-                "b" * 64 + "  openshell-driver-vm-aarch64-apple-darwin.tar.gz",
             ]
         )
         + "\n",
@@ -51,14 +50,9 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     )
 
     formula = output.read_text(encoding="utf-8")
-    assert (
-        "https://github.com/NVIDIA/OpenShell/releases/download/"
-        "v0.1.0-pre.3/openshell-driver-vm-aarch64-apple-darwin.tar.gz"
-    ) in formula
     assert 'version "0.1.0-pre.3"' in formula
-    assert 'sha256 "' + "b" * 64 + '"' in formula
     assert (
-        "https://github.com/NVIDIA/OpenShell/releases/download/"
+        "https://github.com/ai-openshell/openshell/releases/download/"
         "v0.1.0-pre.3/openshell-prover-aarch64-apple-darwin.tar.gz"
     ) in formula
     assert 'sha256 "' + "e" * 64 + '"' in formula
@@ -140,7 +134,8 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     assert "OPENSHELL_DRIVER_DIR:" not in formula
     assert "OPENSHELL_DOCKER_SUPERVISOR_IMAGE:" not in formula
     assert 'OPENSHELL_DOCKER_TLS_CA: "#{var}/openshell/tls/ca.crt"' not in formula
-    assert "entitlements.atomic_write" in formula
+    assert "entitlements" not in formula
+    assert "openshell-driver" not in formula
     assert "brew services restart openshell" in formula
 
 

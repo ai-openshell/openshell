@@ -212,7 +212,7 @@ backing cache:
 nix run .#test-guest-cache -- \
   --distro ubuntu-24-04 \
   --with docker \
-  --repository ghcr.io/nvidia/openshell/test-guest-cache \
+  --repository ghcr.io/ai-openshell/openshell/test-guest-cache \
   --digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
@@ -222,7 +222,7 @@ The command never publishes implicitly. Add `--push` after authenticating ORAS t
 nix run .#test-guest-cache -- \
   --distro ubuntu-24-04 \
   --with docker \
-  --repository ghcr.io/nvidia/openshell/test-guest-cache \
+  --repository ghcr.io/ai-openshell/openshell/test-guest-cache \
   --push
 ```
 
@@ -262,7 +262,6 @@ Package existing ARM64 Linux binaries with the repository's `package:deb:arm64` 
 ```shell
 OPENSHELL_CLI_BINARY="$PWD/target/aarch64-unknown-linux-musl/release/openshell" \
 OPENSHELL_GATEWAY_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-gateway" \
-OPENSHELL_DRIVER_VM_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-driver-vm" \
 OPENSHELL_DEB_VERSION=0.0.0-local \
 OPENSHELL_OUTPUT_DIR="$PWD/artifacts" \
 nix develop --command mise run package:deb:arm64

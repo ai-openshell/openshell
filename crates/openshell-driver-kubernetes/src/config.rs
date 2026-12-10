@@ -220,10 +220,13 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorTopology {
     Gateway,
+    /// One shared supervisor per node, serving the sandboxes whose workload
+    /// Pods run on that node.
+    Node,
     Workspace,
 }
 
-/// The supervisor Helm deploys for the gateway topology.
+/// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -236,6 +239,16 @@ pub struct SharedSupervisorConfig {
     /// gateway-minted supervisor token (key `token`); the supervisor Pod
     /// mounts it and presents the token on its assignment stream.
     pub token_secret_name: String,
+    /// `ServiceAccount` in `service_namespace` the supervisor Pods run as; a
+    /// pod-bound token for it accompanies the supervisor token. Unset, the
+    /// gateway topology accepts the supervisor token alone and refuses a
+    /// pod-bound token it cannot verify.
+    #[serde(default)]
+    pub service_account_name: Option<String>,
+    /// Refuse a supervisor token without the pod-bound token. A present
+    /// token is verified either way.
+    #[serde(default)]
+    pub require_identity_token: bool,
 }
 
 impl SharedSupervisorConfig {
@@ -250,6 +263,15 @@ impl SharedSupervisorConfig {
         }
         if !is_dns_subdomain(&self.token_secret_name) {
             return Err("shared_supervisor token_secret_name must be a DNS subdomain name".into());
+        }
+        if self
+            .service_account_name
+            .as_deref()
+            .is_some_and(|name| !is_dns_subdomain(name))
+        {
+            return Err(
+                "shared_supervisor service_account_name must be a DNS subdomain name".into(),
+            );
         }
         Ok(())
     }
@@ -286,9 +308,77 @@ fn is_dns_label(value: &str) -> bool {
         && !value.ends_with('-')
 }
 
+/// Each pass may run this many Kubernetes operations concurrently per pool.
+pub const MAX_REFILL_PER_PASS: u32 = 64;
+
+/// Operator limits for template-driven spare capacity. Pools stay off until an
+/// operator sets `enabled`; templates then supply the workload and desired count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmPoolSettings {
+    pub enabled: bool,
+    /// Increment when changing pool policy or effective runtime configuration.
+    pub revision: u64,
+    /// Per-template bound, including provisioning and deleting spares.
+    pub max_size: u32,
+    pub max_age_secs: u64,
+    pub preparation_timeout_secs: u64,
+    /// Pool operations (new spares, resumptions, retirements) started per
+    /// template on each reconcile pass. Local pacing, not journal policy.
+    pub refill_per_pass: u32,
+}
+
+impl Default for WarmPoolSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            revision: 1,
+            max_size: 16,
+            max_age_secs: 3600,
+            preparation_timeout_secs: 300,
+            refill_per_pass: 4,
+        }
+    }
+}
+
+/// Internal plan derived from a persisted workload template, never TOML input.
+#[derive(Debug, Clone)]
+pub struct WarmPoolConfig {
+    pub name: String,
+    pub workspace: String,
+    pub revision: u64,
+    pub target_size: u32,
+    pub max_size: u32,
+    pub max_age_secs: u64,
+    pub preparation_timeout_secs: u64,
+    pub refill_per_pass: u32,
+    pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
+}
+
+impl WarmPoolConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_dns_label(&self.name)
+            || !is_dns_label(&self.workspace)
+            || self.revision == 0
+            || self.max_size == 0
+            || self.max_size > 256
+            || self.target_size > self.max_size
+            || !(60..=86_400).contains(&self.max_age_secs)
+            || !(30..=3600).contains(&self.preparation_timeout_secs)
+            || self.preparation_timeout_secs > self.max_age_secs
+            || !(1..=MAX_REFILL_PER_PASS).contains(&self.refill_per_pass)
+        {
+            return Err("invalid template warm-pool plan".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubernetesComputeConfig {
+    /// Template-driven spare capacity, disabled by default.
+    pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
     /// gateway instead of a supervisor Pod per sandbox. Existing generations
     /// keep the topology recorded when they started.
@@ -395,6 +485,12 @@ pub struct KubernetesComputeConfig {
     /// Only meaningful with `https_proxy` set; the bundle must exist and
     /// contain at least one usable trust anchor.
     pub proxy_ca_bundle: Option<String>,
+    /// AAAA handling for the supervisor's mediated policy DNS (`auto`,
+    /// `enabled` or `disabled`). Unset means the supervisor default, `auto`.
+    pub policy_dns_ipv6_egress: Option<openshell_core::PolicyDnsIpv6Egress>,
+    /// NAT64 prefixes (RFC 6052) of the cluster network. The supervisor
+    /// classifies addresses inside them by their embedded IPv4 address.
+    pub nat64_prefixes: Vec<String>,
     pub grpc_endpoint: String,
     /// OTLP exports passed to supervisor pods. The gateway supplies them
     /// from `[otlp]`; driver TOML cannot set them.
@@ -500,6 +596,7 @@ pub const ANNOTATION_SCC_SUPPLEMENTAL_GROUPS: &str = "openshift.io/sa.scc.supple
 impl Default for KubernetesComputeConfig {
     fn default() -> Self {
         Self {
+            warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
             workspace_mode: WorkspaceMode::default(),
@@ -533,6 +630,8 @@ impl Default for KubernetesComputeConfig {
             proxy_auth_allow_insecure: None,
             proxy_connect_by_hostname: None,
             proxy_ca_bundle: None,
+            policy_dns_ipv6_egress: None,
+            nat64_prefixes: Vec::new(),
             grpc_endpoint: String::new(),
             supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
             supervisor_gateway_name: None,
@@ -555,9 +654,31 @@ impl Default for KubernetesComputeConfig {
 }
 
 impl KubernetesComputeConfig {
+    pub fn validate_warm_pools(&self) -> Result<(), String> {
+        let pool = &self.warm_pool;
+        if pool.enabled
+            && self.shared_supervisor.is_none()
+            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+        {
+            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
+        }
+        if pool.revision == 0
+            || pool.revision == u64::MAX
+            || pool.max_size == 0
+            || pool.max_size > 256
+            || !(60..=86_400).contains(&pool.max_age_secs)
+            || !(30..=3600).contains(&pool.preparation_timeout_secs)
+            || pool.preparation_timeout_secs > pool.max_age_secs
+            || !(1..=MAX_REFILL_PER_PASS).contains(&pool.refill_per_pass)
+        {
+            return Err("warm_pool requires a positive revision below u64::MAX, max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
+        }
+        Ok(())
+    }
     /// Validate startup configuration without connecting to Kubernetes.
     pub fn validate_configuration(&self) -> Result<(), String> {
         self.validate_bootstrap_windows()?;
+        self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
         self.validate_workspace_mode()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
@@ -565,7 +686,8 @@ impl KubernetesComputeConfig {
         self.validate_proxy_uid()?;
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
-        self.validate_allowed_pod_labels()
+        self.validate_allowed_pod_labels()?;
+        self.ipv6_egress_config().validate()
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -593,34 +715,45 @@ impl KubernetesComputeConfig {
         match self.supervisor_topology {
             None => {
                 if self.shared_supervisor.is_some() {
-                    return Err("shared_supervisor requires supervisor_topology=gateway".into());
+                    return Err(
+                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
+                    );
                 }
                 Ok(())
             }
             Some(SupervisorTopology::Workspace) => {
                 Err("supervisor_topology=workspace is not implemented".into())
             }
-            Some(SupervisorTopology::Gateway) => {
+            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
+                let topology_name = if topology == SupervisorTopology::Node {
+                    "node"
+                } else {
+                    "gateway"
+                };
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
-                    "supervisor_topology=gateway requires shared_supervisor".to_string()
+                    format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
+                if shared.service_account_name.is_none() {
+                    if topology == SupervisorTopology::Node {
+                        return Err("supervisor_topology=node requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor's node".into());
+                    }
+                    if shared.require_identity_token {
+                        return Err("shared_supervisor.require_identity_token requires shared_supervisor.service_account_name".into());
+                    }
+                }
                 if self.sandbox_runtime.app_listener.common.enabled
                     && self.sandbox_runtime.app_listener.common.port == shared.runtime_port
                 {
                     return Err("supervisor.app_listener.port conflicts with shared_supervisor.runtime_port".into());
                 }
-                if self.provider_spiffe_enabled() {
-                    return Err("supervisor_topology=gateway does not support provider_spiffe_workload_api_socket_path; a shared supervisor has no per-sandbox workload identity".into());
-                }
                 if self.https_proxy.is_some()
                     || self.proxy_auth_secret_name.is_some()
                     || self.proxy_ca_bundle.is_some()
                 {
-                    return Err(
-                        "supervisor_topology=gateway does not support upstream proxy settings"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "supervisor_topology={topology_name} does not support upstream proxy settings"
+                    ));
                 }
                 Ok(())
             }
@@ -645,6 +778,15 @@ impl KubernetesComputeConfig {
     #[must_use]
     pub fn pod_label_allowed(&self, key: &str) -> bool {
         pod_metadata_key_allowed(&self.allowed_pod_labels, key)
+    }
+
+    /// Supervisor IPv6 egress settings in their shared form.
+    #[must_use]
+    pub fn ipv6_egress_config(&self) -> openshell_core::SupervisorIpv6EgressConfig {
+        openshell_core::SupervisorIpv6EgressConfig {
+            policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
+            nat64_prefixes: self.nat64_prefixes.clone(),
+        }
     }
 
     /// Clamp `sa_token_ttl_secs` into the `[MIN_SA_TOKEN_TTL_SECS,
@@ -811,10 +953,15 @@ impl KubernetesComputeConfig {
     pub fn resolve_sandbox_gid(
         &self,
         resolved_uid: u32,
-        _namespace_annotations: Option<&BTreeMap<String, String>>,
+        namespace_annotations: Option<&BTreeMap<String, String>>,
     ) -> u32 {
         self.sandbox_gid
             .or(self.sandbox_uid)
+            .or_else(|| {
+                namespace_annotations?
+                    .get(ANNOTATION_SCC_SUPPLEMENTAL_GROUPS)
+                    .and_then(|range| Self::from_open_shift_supplemental_groups(range))
+            })
             .unwrap_or(resolved_uid)
     }
 
@@ -1178,9 +1325,10 @@ mod tests {
         assert!(!config.app_listener.common.enabled);
         assert!(config.validate().is_ok());
         config.app_listener.common = openshell_core::app_listener::AppListenerConfig {
+            base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
-            domain: "services.example.com".into(),
+            ..Default::default()
         };
         assert!(config.validate().is_ok());
         config.app_listener.common.port = config.boundary_port;
@@ -1191,12 +1339,23 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+        let mut config = KubernetesComputeConfig::default();
+        config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(config.validate_warm_pools().is_ok());
+        config.warm_pool.enabled = true;
+        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
+    }
+
+    #[test]
     fn gateway_supervisor_topology_requires_its_connection_and_refuses_unsupported_inputs() {
         let shared = || SharedSupervisorConfig {
             service_name: "openshell-supervisor".to_string(),
             service_namespace: "openshell".to_string(),
             runtime_port: 8443,
             token_secret_name: "openshell-supervisor-token".to_string(),
+            service_account_name: Some("openshell-supervisor".to_string()),
+            require_identity_token: false,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),
@@ -1228,6 +1387,10 @@ mod tests {
                 token_secret_name: "Not_A_Secret_Name".to_string(),
                 ..shared()
             },
+            SharedSupervisorConfig {
+                service_account_name: Some("Not_A_Name".to_string()),
+                ..shared()
+            },
         ] {
             assert!(
                 gateway(Some(invalid))
@@ -1251,6 +1414,48 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(workspace.validate_supervisor_topology().is_err());
+    }
+
+    #[test]
+    fn shared_supervisor_account_is_required_only_to_verify_pod_identity() {
+        let legacy: KubernetesComputeConfig = toml::from_str(
+            r#"
+            supervisor_topology = "gateway"
+
+            [shared_supervisor]
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            "#,
+        )
+        .expect("a shared_supervisor table without the account parses");
+        let shared = legacy.shared_supervisor.clone().unwrap();
+        assert_eq!(shared.service_account_name, None);
+        assert!(legacy.validate_supervisor_topology().is_ok());
+
+        let node = KubernetesComputeConfig {
+            supervisor_topology: Some(SupervisorTopology::Node),
+            ..legacy.clone()
+        };
+        assert!(
+            node.validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
+        let enforced = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                require_identity_token: true,
+                ..shared
+            }),
+            ..legacy
+        };
+        assert!(
+            enforced
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
     }
 
     #[test]
@@ -1760,6 +1965,32 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(cfg.validate_upstream_proxy_config().is_ok());
+    }
+
+    #[test]
+    fn toml_deserializes_and_validates_ipv6_egress_settings() {
+        let cfg: KubernetesComputeConfig = toml::from_str(
+            r#"
+                policy_dns_ipv6_egress = "enabled"
+                nat64_prefixes = ["64:ff9b:1::/96"]
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(
+            cfg.ipv6_egress_config().supervisor_args(),
+            [
+                "--policy-dns-ipv6-egress",
+                "enabled",
+                "--nat64-prefix",
+                "64:ff9b:1::/96"
+            ]
+        );
+        assert!(cfg.ipv6_egress_config().validate().is_ok());
+        let bad = KubernetesComputeConfig {
+            nat64_prefixes: vec!["64:ff9b:1::/100".to_string()],
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(bad.validate_configuration().is_err());
     }
 
     #[test]

@@ -36,9 +36,8 @@ class Versions:
 HOMEBREW_TARGET = "aarch64-apple-darwin"
 HOMEBREW_CLI_ASSET = f"openshell-{HOMEBREW_TARGET}.tar.gz"
 HOMEBREW_GATEWAY_ASSET = f"openshell-gateway-{HOMEBREW_TARGET}.tar.gz"
-HOMEBREW_DRIVER_VM_ASSET = f"openshell-driver-vm-{HOMEBREW_TARGET}.tar.gz"
 HOMEBREW_PROVER_ASSET = f"openshell-prover-{HOMEBREW_TARGET}.tar.gz"
-GITHUB_RELEASE_DOWNLOADS = "https://github.com/NVIDIA/OpenShell/releases/download"
+GITHUB_RELEASE_DOWNLOADS = "https://github.com/ai-openshell/openshell/releases/download"
 LOCAL_GATEWAY_PORT = 17670
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -310,7 +309,6 @@ def render_homebrew_formula(
     release_tag: str,
     cli_sha256: str,
     gateway_sha256: str,
-    driver_vm_sha256: str,
     prover_sha256: str,
 ) -> str:
     if not _RELEASE_TAG_RE.fullmatch(release_tag):
@@ -324,7 +322,7 @@ def render_homebrew_formula(
 
 class Openshell < Formula
   desc "Safe, private runtime for autonomous AI agents"
-  homepage "https://github.com/NVIDIA/OpenShell"
+  homepage "https://github.com/ai-openshell/openshell"
   url "{_asset_url(release_tag, HOMEBREW_CLI_ASSET)}"
   sha256 "{cli_sha256}"
   version "{version}"
@@ -336,11 +334,6 @@ class Openshell < Formula
   resource "openshell-gateway" do
     url "{_asset_url(release_tag, HOMEBREW_GATEWAY_ASSET)}"
     sha256 "{gateway_sha256}"
-  end
-
-  resource "openshell-driver-vm" do
-    url "{_asset_url(release_tag, HOMEBREW_DRIVER_VM_ASSET)}"
-    sha256 "{driver_vm_sha256}"
   end
 
   resource "openshell-prover" do
@@ -355,10 +348,6 @@ class Openshell < Formula
 
     resource("openshell-gateway").stage do
       bin.install "openshell-gateway"
-    end
-
-    resource("openshell-driver-vm").stage do
-      libexec.install "openshell-driver-vm"
     end
 
     resource("openshell-prover").stage do
@@ -416,7 +405,6 @@ class Openshell < Formula
 
   def post_install
     (var/"openshell/gateway").mkpath
-    (var/"openshell/vm-driver").mkpath
     (var/"log/openshell").mkpath
     system bin/"openshell-gateway", "generate-certs", "--output-dir", var/"openshell/tls", "--server-san", "host.openshell.internal"
 
@@ -451,20 +439,6 @@ class Openshell < Formula
         gateway_config.atomic_write gateway_config_contents
       end
     end
-
-    entitlements = var/"openshell/openshell-driver-vm.entitlements.plist"
-    entitlements.atomic_write <<~XML
-      <?xml version="1.0" encoding="UTF-8"?>
-      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-      <plist version="1.0">
-      <dict>
-          <key>com.apple.security.hypervisor</key>
-          <true/>
-      </dict>
-      </plist>
-    XML
-
-    system "/usr/bin/codesign", "--entitlements", entitlements, "--force", "-s", "-", libexec/"openshell-driver-vm"
   end
 
   service do
@@ -512,11 +486,6 @@ def generate_homebrew_formula(
             gateway_checksums,
             HOMEBREW_GATEWAY_ASSET,
             gateway_checksums_path,
-        ),
-        driver_vm_sha256=_required_checksum(
-            checksums,
-            HOMEBREW_DRIVER_VM_ASSET,
-            checksums_path,
         ),
         prover_sha256=_required_checksum(
             prover_checksums,

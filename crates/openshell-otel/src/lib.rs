@@ -39,6 +39,8 @@ mod metrics;
 #[cfg(feature = "export")]
 mod ocsf;
 #[cfg(feature = "export")]
+mod otlp_recorder;
+#[cfg(feature = "export")]
 mod setup;
 #[cfg(feature = "export")]
 mod tls;
@@ -54,8 +56,9 @@ pub use correlation::current_ocsf_trace_correlation;
 
 #[cfg(feature = "export")]
 pub use driver::{
-    BoxGrpcStream, ComputeDriverTracing, DriverTracingConfig, DriverTracingHandle,
-    IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer, install_driver_tracing,
+    BoxGrpcStream, ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig,
+    DriverTracingConfig, DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
+    install_deferred_driver_tracing, install_driver_tracing,
 };
 #[cfg(feature = "export")]
 pub use grpc::{
@@ -67,6 +70,10 @@ pub use grpc::{
 pub use headers::{encode_otlp_headers, merge_otlp_headers, parse_otlp_headers};
 #[cfg(feature = "export")]
 pub use ocsf::{OcsfOtlp, OcsfOtlpLayer};
+#[cfg(feature = "export")]
+pub use opentelemetry_sdk::metrics::SdkMeterProvider;
+#[cfg(feature = "export")]
+pub use otlp_recorder::{HistogramBuckets, OtlpRecorder};
 #[cfg(feature = "export")]
 pub use tls::{MAX_TLS_FILE_BYTES, OtlpTls, TlsError, TlsFileError};
 #[cfg(feature = "export")]
