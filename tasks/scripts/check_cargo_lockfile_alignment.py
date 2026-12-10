@@ -18,8 +18,9 @@ link against the AWS-LC that Nix provides.
 
 This check fails when an aligned workspace locks a registry crate that the
 root lockfile also contains at a version the root lockfile does not have.
-With `--fix`, it re-locks each aligned workspace starting from the root
-lockfile.
+Deliberate divergences exempt the crates a workspace resolves through its
+own provider choice rather than the root's. With `--fix`, it re-locks each
+aligned workspace starting from the root lockfile.
 """
 
 from __future__ import annotations
@@ -42,7 +43,41 @@ ALIGNED_WORKSPACES = (
     "tests/suites/drivers/docker",
     "tests/suites/drivers/podman",
     "tests/suites/features",
+    "tests/crypto-consumer",
 )
+
+# Crates a workspace intentionally resolves through its own provider choice
+# instead of the root's. The crypto consumer's runtime fixture selects
+# jsonwebtoken's rust_crypto provider and Ring TLS while the root selects
+# AWS-LC, so the fixture locks the RustCrypto signature stack jsonwebtoken
+# pins (ecdsa 0.16 and its dependencies) while the root only ever holds the
+# younger line russh and ssh-key build against. Every other shared crate,
+# including the toolchain-sensitive ones, stays strictly aligned.
+DELIBERATE_DIVERGENCES: dict[str, frozenset[str]] = {
+    "tests/crypto-consumer": frozenset(
+        {
+            "base16ct",
+            "crypto-bigint",
+            "curve25519-dalek",
+            "ecdsa",
+            "ed25519",
+            "ed25519-dalek",
+            "elliptic-curve",
+            "ff",
+            "fiat-crypto",
+            "group",
+            "hkdf",
+            "p256",
+            "p384",
+            "pem-rfc7468",
+            "pkcs1",
+            "primeorder",
+            "rfc6979",
+            "rsa",
+            "sec1",
+        }
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -65,10 +100,13 @@ def registry_versions(lockfile: Path) -> dict[str, set[str]]:
 
 def mismatches(root: Path, workspace: str) -> list[Mismatch]:
     root_versions = registry_versions(root / "Cargo.lock")
+    exempt = DELIBERATE_DIVERGENCES.get(workspace, frozenset())
     found = []
     for name, versions in sorted(
         registry_versions(root / workspace / "Cargo.lock").items()
     ):
+        if name in exempt:
+            continue
         shared = root_versions.get(name)
         if shared is None:
             continue
