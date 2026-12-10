@@ -567,6 +567,8 @@ jobs:
             curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=dev sh
             ```
 
+            This release no longer includes Debian or RPM packages, so the command above works on macOS and with `OPENSHELL_INSTALL_METHOD=snap` on Linux. On other Linux hosts, use the tarball binaries below.
+
           files: |
             release/openshell-x86_64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-unknown-linux-musl.tar.gz
