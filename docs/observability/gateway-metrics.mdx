@@ -408,6 +408,11 @@ The compatibility drop counter overlaps these failure outcomes. Compare sender
 handoffs with supervisor receipt, stored-record, and drop counters; do not add
 these overlapping counters as unique lost records.
 
+`stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
+`no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
+uses the same stage value for rejected and unconfirmed outcomes.
+
 A forwarding failure fraction is:
 
 ```promql
