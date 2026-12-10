@@ -173,7 +173,7 @@ fn git_http_backend(request: &Request, root: &Path) -> Result<Response> {
         .path()
         .split_once('?')
         .unwrap_or((request.path(), ""));
-    let mut child = Command::new("git")
+    let mut child = host_git()
         .arg("http-backend")
         .env("GIT_PROJECT_ROOT", root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
@@ -258,6 +258,7 @@ fn repository() -> Result<TempDir> {
             "user.email=e2e@example.invalid",
             "commit",
             "--quiet",
+            "--no-gpg-sign",
             "-m",
             "Initial fixture",
         ],
@@ -269,8 +270,17 @@ fn repository() -> Result<TempDir> {
     Ok(root)
 }
 
+/// `git` on the test host, ignoring the host's global and system
+/// configuration, such as commit signing, so the fixture doesn't depend on it.
+fn host_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    git
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result {
-    let output = Command::new("git")
+    let output = host_git()
         .args(args)
         .current_dir(dir)
         .output()
