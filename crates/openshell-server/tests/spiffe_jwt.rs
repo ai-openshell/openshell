@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rcgen::PublicKeyData as _;
 use serde_json::json;
-use spiffe::{JwtBundle, JwtBundleSet, JwtSvid, TrustDomain};
+use spiffe::{JwtBundle, JwtBundleSet, TrustDomain};
 
 #[test]
 fn spiffe_verifies_signed_jwt_svids_with_the_selected_crypto_backend() {
@@ -45,20 +45,20 @@ fn spiffe_verifies_signed_jwt_svids_with_the_selected_crypto_backend() {
     let signing_key = EncodingKey::from_ec_pem(key.serialize_pem().unwrap().as_bytes()).unwrap();
     let token = openshell_crypto::jwt::encode(&header, &claims, &signing_key).unwrap();
 
-    let svid = JwtSvid::parse_and_validate(&token, &bundles, &["openshell"]).unwrap();
+    let svid = openshell_crypto::jwt::validate_svid(&token, &bundles, &["openshell"]).unwrap();
     assert_eq!(
         svid.spiffe_id().to_string(),
         "spiffe://example.org/supervisor"
     );
-    assert!(JwtSvid::parse_and_validate(&token, &bundles, &["another-audience"]).is_err());
+    assert!(openshell_crypto::jwt::validate_svid(&token, &bundles, &["another-audience"]).is_err());
 
     let untrusted_key = openshell_crypto::pki::generate_keypair().unwrap();
     let untrusted_key =
         EncodingKey::from_ec_pem(untrusted_key.serialize_pem().unwrap().as_bytes()).unwrap();
     let forged = openshell_crypto::jwt::encode(&header, &claims, &untrusted_key).unwrap();
-    assert!(JwtSvid::parse_and_validate(&forged, &bundles, &["openshell"]).is_err());
+    assert!(openshell_crypto::jwt::validate_svid(&forged, &bundles, &["openshell"]).is_err());
 
     claims["exp"] = json!(now - 300);
     let expired = openshell_crypto::jwt::encode(&header, &claims, &signing_key).unwrap();
-    assert!(JwtSvid::parse_and_validate(&expired, &bundles, &["openshell"]).is_err());
+    assert!(openshell_crypto::jwt::validate_svid(&expired, &bundles, &["openshell"]).is_err());
 }

@@ -125,6 +125,15 @@ pub trait ProtocolBackend: CryptoBackend {
     fn import_keypair_der(&self, der: &[u8]) -> Result<pki::KeyPair, rcgen::Error>;
     /// JWT signing, verification, and JWK operations; claims validation stays in jsonwebtoken.
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider;
+    /// JWT-SVID signature verification run by this backend itself, when it has one.
+    ///
+    /// `Some` hands the backend to `spiffe::JwtSvid::parse_and_validate_with_verifier`
+    /// so the signature operation runs through this backend's module. `None` keeps
+    /// verification on spiffe's compiled-in backend with the process jsonwebtoken
+    /// provider. The verifier must not borrow backend state.
+    fn jwt_svid_verifier(&self) -> Option<&'static dyn spiffe::svid::jwt::JwtSignatureVerifier> {
+        None
+    }
 }
 
 /// Explicit backend context for embedders and contract tests.
