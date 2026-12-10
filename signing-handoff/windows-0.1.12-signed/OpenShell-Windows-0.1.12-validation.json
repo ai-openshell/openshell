@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/ai-openshell/openshell",
+    "branch": "windows",
+    "commit": "10526e590f11969c2cf5a3662680a0d70273ec7d",
+    "versionStamp": "0.1.12"
+  },
+  "intendedRelease": {
+    "repository": "ai-openshell/openshell",
+    "tag": "v0.1.12",
+    "matchesReleaseTagSource": false
+  },
+  "buildRun": "https://github.com/ai-openshell/openshell/actions/runs/48615648559",
+  "buildAutomationCommit": "9a302e97e9f5cd7a40b2ad7a8128fd1ff184d6cf",
+  "nativeRunnerTests": {
+    "arm64": {
+      "passed": 6787,
+      "failed": 0,
+      "skipped": 44
+    },
+    "x64": {
+      "passed": 6787,
+      "failed": 0,
+      "skipped": 44
+    }
+  },
+  "sdkRunnerTests": {
+    "pythonPassed": 229,
+    "typescriptPassed": 196
+  },
+  "architectures": {
+    "arm64": {
+      "file": "OpenShell-Windows-0.1.12-arm64.zip",
+      "sha256": "2d2f79a83e82b043b44b8a6158a655d6be9ebe2412ec99a5f7be77511e57e506",
+      "size": 56704289,
+      "authenticode": {
+        "result": "valid-timestamped",
+        "verifiedFiles": 22,
+        "publisher": "NVIDIA Corporation"
+      },
+      "runtimeLinkage": {
+        "crt": "static",
+        "z3": "static",
+        "z3DllIncluded": false,
+        "signedPeImportAudit": "passed"
+      },
+      "manifestIntegrity": "passed",
+      "executableLaunches": "passed",
+      "launchEnvironment": "native-arm64",
+      "nativeMxcRuntime": {
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "gatewayKillAndRestart": "passed",
+      "sandboxExecAndRestart": "passed",
+      "injectedCaHttps": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      "signedPayloadHashesUnchangedAfterTests": true
+    },
+    "x64": {
+      "file": "OpenShell-Windows-0.1.12-x64.zip",
+      "sha256": "5fb57ad5b4ec623df3514d3b5e6f60b9b3428314c27f9a0a9cc0ff50f6318879",
+      "size": 60554388,
+      "authenticode": {
+        "result": "valid-timestamped",
+        "verifiedFiles": 22,
+        "publisher": "NVIDIA Corporation"
+      },
+      "runtimeLinkage": {
+        "crt": "static",
+        "z3": "static",
+        "z3DllIncluded": false,
+        "signedPeImportAudit": "passed"
+      },
+      "manifestIntegrity": "passed",
+      "executableLaunches": "passed",
+      "launchEnvironment": "x64-emulation-on-arm64",
+      "nativeMxcRuntime": "unqualified-not-tested",
+      "gatewayKillAndRestart": "not-tested",
+      "sandboxExecAndRestart": "not-tested",
+      "injectedCaHttps": "not-tested",
+      "signedPayloadHashesUnchangedAfterTests": true
+    }
+  },
+  "arm64PackageExamples": {
+    "gatewayStartAndInfo": "passed",
+    "initialization": "passed",
+    "typescriptHarness": "passed",
+    "powershellHarness": "passed",
+    "pythonHealth": "blocked-native-dependency-installation"
+  },
+  "realExecutorContractTests": {
+    "passed": 8,
+    "testBinarySha256": "6496ba947bed96caeb520594ff6bd898ee338080f83b21f310d923806019f3fd",
+    "architecture": "arm64",
+    "failed": 0,
+    "pathRegression": "passed",
+    "skipped": 0,
+    "mxc": {
+      "executorSha256": "e068714a4de7d7e1a865cad18b523641e4bd11d383e9bafdd5196b0a094987ac",
+      "version": "1.2.0+d666552e",
+      "architecture": "arm64",
+      "signature": "Valid",
+      "archiveSha256": "0b90248f8bcf84e955ca411dd63b23892a114d5b8819d8c1506caebafa78c79f",
+      "officialReleasePayload": "verified",
+      "release": "https://github.com/microsoft/mxc/releases/tag/v1.2.0"
+    }
+  },
+  "signingVerification": {
+    "signatureVerification": "Windows Authenticode and signtool /pa /all /v",
+    "uniqueSignedPayloads": 26,
+    "payloadIdentityPreserved": true,
+    "signedFilesPerPackage": {
+      "arm64": 22,
+      "x64": 22
+    },
+    "unsignedSourceExampleTypesCoveredByArchiveAttestation": [
+      ".py",
+      ".mjs"
+    ]
+  },
+  "privacyScan": "passed",
+  "limitations": [
+    "Native x64 MXC remains unqualified; x64 signed-package launches were tested under emulation.",
+    "Passing MXC scenarios does not establish exclusive network mediation or live revocation.",
+    "Windows cfg-gated tests and unsupported-package exclusions are outside the Nextest skipped count.",
+    "The source SBOM covers the broader source tree and is not an exact linked-binary inventory.",
+    "Native ARM64 Python health example remains unqualified because its binary dependencies could not be installed."
+  ]
+}
