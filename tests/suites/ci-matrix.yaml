@@ -5,7 +5,7 @@
 # `openshell-test-runner run --matrix` runs a suite the way CI does:
 #
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-#     --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer binaries
+#     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
 #   `external_driver: true` runs the compute driver as an external service,

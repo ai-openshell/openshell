@@ -265,7 +265,8 @@ contract and nothing a driver is free to change.
   sleep and hope.
 - If a behavior isn't documented, open an issue to document it. Don't write a
   test for it. A behavior that only some drivers have belongs in
-  `tests/suites/features`; a behavior of one driver belongs in its own repository.
+  `tests/suites/features`. A behavior of the Docker, Podman or VM driver belongs
+  in `ai-openshell/desktop`.
 - The only way to skip a test is `#[ignore = "<issue link>"]`, for a broken or
   flaky test.
 

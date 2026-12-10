@@ -50,7 +50,6 @@ WORKFLOWS: list[str] = [
     "release-canary.yml",
     "release-dev.yml",
     "release-prerelease.yml",
-    "release-vm-kernel.yml",
     "release.yml",
 ]
 
