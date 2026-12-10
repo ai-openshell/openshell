@@ -28,6 +28,11 @@ built-in `127.0.0.1:17670` default. Host-networked Podman supervisors connect
 to this same loopback listener, so the gateway does not expose another host
 interface.
 
+The RPM does not include the Podman compute driver. Install
+`openshell-driver-podman` in `/usr/libexec/openshell` or
+`/usr/local/libexec/openshell`, or set `driver_dir` in `[openshell.gateway]`,
+before the gateway can create sandboxes.
+
 `compute_driver = "podman"` pins the compute driver to Podman. Without
 this, the gateway auto-detects in order: Kubernetes, Podman, Docker. Pinning
 prevents unexpected driver selection if Docker is also installed on the host.
