@@ -153,7 +153,7 @@ cmd_deploy() {
     --create-namespace \
     --set "supervisor.clusterIP=${SUPERVISOR_CLUSTER_IP}" \
     --set "openshell.supervisor.service.clusterIP=${SUPERVISOR_CLUSTER_IP}" \
-    --set "openshell.gatewayConfig.openshell\.drivers\.kubernetes.sandboxd.supervisor_endpoints[0]=${SUPERVISOR_CLUSTER_IP}:7443" \
+    --set "openshell.gatewayConfig.openshell\.drivers\.kubernetes.sandboxd.supervisor_endpoints[0]=${SUPERVISOR_CLUSTER_IP}:5500" \
     --set "node.hostKernelPath=/opt/openshell-sandboxd/guest/vmlinux" \
     --set "node.firecracker.processMode=direct" \
     --set "node.image.registry=docker.io" \

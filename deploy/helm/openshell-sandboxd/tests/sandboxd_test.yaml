@@ -23,7 +23,7 @@ tests:
       - template: templates/sandboxd-configmap.yaml
         matchRegex:
           path: data["sandboxd.toml"]
-          pattern: 'allowed_supervisor_endpoints = \["10.96.239.10:7443"\]'
+          pattern: 'allowed_supervisor_endpoints = \["10.96.239.10:5500"\]'
       - template: templates/sandboxd-daemonset.yaml
         documentIndex: 0
         isKind:
@@ -68,7 +68,7 @@ tests:
       - template: charts/openshell/templates/gateway-config.yaml
         matchRegex:
           path: data["gateway.toml"]
-          pattern: 'scheduler = "openshell"'
+          pattern: 'scheduler = "sandboxd"'
       - template: charts/openshell/templates/gateway-config.yaml
         matchRegex:
           path: data["gateway.toml"]

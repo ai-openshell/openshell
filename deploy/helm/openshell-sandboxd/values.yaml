@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Opt-in umbrella values for deploying OpenShell with `openshell-sandboxd` host
-# daemons (DaemonSet) and the in-process `openshell` node scheduler.
+# daemons (DaemonSet) and the in-process `sandboxd` node scheduler.
 
 nodeControl:
   # -- TCP port served by `openshell-sandboxd` over mutually authenticated TLS.
@@ -23,7 +23,7 @@ supervisor:
   # cluster's service CIDR.
   clusterIP: "10.96.239.10"
   # -- Routed Sandbox Protocol listener port on the shared supervisor Service.
-  runtimePort: 7443
+  runtimePort: 5500
 
 node:
   image:
@@ -129,12 +129,12 @@ openshell:
   gatewayConfig:
     "openshell.drivers.kubernetes":
       supervisor_topology: gateway
-      scheduler: openshell
+      scheduler: sandboxd
       sandboxd:
         service_name: openshell-sandboxd
         port: 7700
         supervisor_endpoints:
-          - "10.96.239.10:7443"
+          - "10.96.239.10:5500"
         tls:
           certificate: /etc/openshell/sandboxd-client-tls/tls.crt
           private_key: /etc/openshell/sandboxd-client-tls/tls.key

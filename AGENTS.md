@@ -57,7 +57,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-driver-kubernetes-secrets/` | Kubernetes Secrets credential driver | In-process `CredentialDriver` backend for OpenShell-managed K8s Secret storage |
 | `crates/openshell-driver-vault/` | Vault credential driver | In-process `CredentialDriver` backend for Vault-compatible KV storage |
 | `crates/openshell-driver-db-credstore/` | Database credential driver | In-process `CredentialDriver` backend for gateway database credential storage |
-| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods and optional `scheduler = "openshell"` node-daemon scheduling |
+| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods and optional `scheduler = "sandboxd"` node-daemon scheduling |
 | `crates/openshell-sandboxd-common/` | Node shared types | Runtime-neutral boot bundle framing, IDs, `/30` guest IPv4 pool, resource parsing, and `NetworkFenceEvidence` |
 | `crates/openshell-sandboxd-proto/` | Node control protocol | `openshell.sandboxd.v1` `NodeService` gRPC contract, mTLS transport via `openshell-crypto`, and live TLS reload |
 | `crates/openshell-sandboxd-backend-interface/` | Node backend interface | Pluggable `NodeBackend` trait, `WorkloadKind`/`WorkloadMedia`, `FenceEvidenceValidator` + `EvidenceRegistry`, and process adoption |

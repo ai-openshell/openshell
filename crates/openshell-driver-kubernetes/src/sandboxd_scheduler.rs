@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! In-process construction of `openshell-sandboxd-scheduler` for the Kubernetes
-//! compute driver when `scheduler = "openshell"`.
+//! compute driver when `scheduler = "sandboxd"`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use crate::sandboxd_discovery::spawn_endpoint_slice_watcher;
 use crate::shared_supervisor::SharedSupervisor;
 
 /// Build an in-process [`NodeSchedulerService`] configured from
-/// `KubernetesComputeConfig` with `scheduler = "openshell"`.
+/// `KubernetesComputeConfig` with `scheduler = "sandboxd"`.
 ///
 /// Connects to Kubernetes to keep the shared supervisor token Secret current
 /// and (when `node.service_name` is configured) watch `EndpointSlice`s for
@@ -33,19 +33,19 @@ pub async fn build_sandboxd_scheduler_service(
     config
         .validate_configuration()
         .map_err(KubernetesDriverError::Precondition)?;
-    if config.scheduler != KubernetesScheduler::Openshell {
+    if config.scheduler != KubernetesScheduler::Sandboxd {
         return Err(KubernetesDriverError::Precondition(
-            "build_sandboxd_scheduler_service requires scheduler = \"openshell\"".into(),
+            "build_sandboxd_scheduler_service requires scheduler = \"sandboxd\"".into(),
         ));
     }
     let shared_cfg = config.shared_supervisor.clone().ok_or_else(|| {
         KubernetesDriverError::Precondition(
-            "scheduler = \"openshell\" requires shared_supervisor".into(),
+            "scheduler = \"sandboxd\" requires shared_supervisor".into(),
         )
     })?;
     let node_cfg = config.sandboxd.clone().ok_or_else(|| {
         KubernetesDriverError::Precondition(
-            "scheduler = \"openshell\" requires [openshell.drivers.kubernetes.sandboxd]".into(),
+            "scheduler = \"sandboxd\" requires [openshell.drivers.kubernetes.sandboxd]".into(),
         )
     })?;
 

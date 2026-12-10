@@ -1779,10 +1779,10 @@ releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
 enforcement.
 
-#### OpenShell node scheduler (`scheduler = "openshell"`)
+#### Sandboxd node scheduler (`scheduler = "sandboxd"`)
 
 By default the Kubernetes driver schedules sandboxes as Kubernetes Pods
-(`scheduler = "kubernetes"`). Set `scheduler = "openshell"` to schedule
+(`scheduler = "kubernetes"`). Set `scheduler = "sandboxd"` to schedule
 sandboxes directly onto `openshell-sandboxd` DaemonSet daemons over mutually
 authenticated TLS, using the gateway's shared supervisor pool and gateway
 placement persistence.
@@ -1795,12 +1795,12 @@ not support `warm_pool.enabled = true`.
 ```toml
 [openshell.drivers.kubernetes]
 supervisor_topology = "gateway"
-scheduler = "openshell"
+scheduler = "sandboxd"
 
 [openshell.drivers.kubernetes.sandboxd]
 service_name = "openshell-sandboxd"
 port = 7700
-supervisor_endpoints = ["10.96.239.10:7443"]
+supervisor_endpoints = ["10.96.239.10:5500"]
 
 [openshell.drivers.kubernetes.sandboxd.tls]
 certificate = "/etc/openshell/sandboxd-client-tls/tls.crt"

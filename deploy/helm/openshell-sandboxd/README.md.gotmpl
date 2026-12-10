@@ -7,7 +7,7 @@ Edit README.md.gotmpl and values.yaml, then run `mise run helm:docs`.
 
 Opt-in umbrella chart that installs the core [`openshell`](../openshell) chart
 together with the `openshell-sandboxd` DaemonSet, headless discovery Service, and
-`EndpointSlice` RBAC so the gateway runs `scheduler = "openshell"` directly
+`EndpointSlice` RBAC so the gateway runs `scheduler = "sandboxd"` directly
 against host node daemons.
 
 See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/README.md)

@@ -274,7 +274,7 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         // refuse the combination fail-closed rather than silently
         // supervising generations without the operator's trust bundle.
         let network_trust = context.network_trust_bundle().cloned();
-        if config.scheduler == openshell_driver_kubernetes::KubernetesScheduler::Openshell {
+        if config.scheduler == openshell_driver_kubernetes::KubernetesScheduler::Sandboxd {
             if network_trust.is_some() {
                 return Err(openshell_core::Error::execution(
                     "the experimental shared supervisor topology does not support the \

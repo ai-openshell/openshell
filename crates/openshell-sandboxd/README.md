@@ -6,7 +6,7 @@
 `openshell-sandboxd` is a Linux host daemon intended to run on Kubernetes as a
 privileged `DaemonSet`. It runs OpenShell sandboxes directly on worker nodes in
 Firecracker microVMs for the gateway's in-process node scheduler
-(`scheduler = "openshell"`). Because sandboxes are scheduled over mTLS to
+(`scheduler = "sandboxd"`). Because sandboxes are scheduled over mTLS to
 `openshell-sandboxd` peers discovered via `EndpointSlice` objects with no
 per-sandbox Kubernetes Pods or API writes, it lets you scale sandboxed workloads
 past Kubernetes Pod density and API limits for workloads like RL rollouts or
@@ -168,7 +168,7 @@ openshell:
     openshell.drivers.kubernetes:
       sandboxd:
         supervisor_endpoints:
-          - "10.96.239.10:7443"
+          - "10.96.239.10:5500"
 ```
 
 ```shell
@@ -193,18 +193,18 @@ kubectl -n openshell exec daemonset/openshell-sandboxd -- \
 ## Configure the gateway
 
 To enable the node scheduler directly in `gateway.toml` (or via Helm
-`openshell.gatewayConfig`), set `scheduler = "openshell"` under the Kubernetes
+`openshell.gatewayConfig`), set `scheduler = "sandboxd"` under the Kubernetes
 driver:
 
 ```toml
 [openshell.drivers.kubernetes]
 supervisor_topology = "gateway"
-scheduler = "openshell"
+scheduler = "sandboxd"
 
 [openshell.drivers.kubernetes.sandboxd]
 service_name = "openshell-sandboxd"
 port = 7700
-supervisor_endpoints = ["10.96.239.10:7443"]
+supervisor_endpoints = ["10.96.239.10:5500"]
 
 [openshell.drivers.kubernetes.sandboxd.tls]
 certificate = "/etc/openshell/sandboxd-client-tls/tls.crt"

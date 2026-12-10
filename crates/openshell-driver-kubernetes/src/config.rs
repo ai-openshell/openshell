@@ -235,7 +235,7 @@ pub enum KubernetesScheduler {
     Kubernetes,
     /// `OpenShell`'s in-process node scheduler (`openshell-sandboxd-scheduler`)
     /// placing sandboxes directly onto `openshell-sandboxd` `DaemonSet` daemons.
-    Openshell,
+    Sandboxd,
 }
 
 /// Configuration for a `type = "pod"` runtime profile under
@@ -281,7 +281,7 @@ impl<'a> ResolvedRuntime<'a> {
 }
 
 /// Configuration for `[openshell.drivers.kubernetes.sandboxd]` when
-/// `scheduler = "openshell"`.
+/// `scheduler = "sandboxd"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KubernetesSandboxdConfig {
@@ -526,10 +526,10 @@ pub struct KubernetesComputeConfig {
     /// Shared supervisor connection rendered by Helm with the gateway topology.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_supervisor: Option<SharedSupervisorConfig>,
-    /// Sandbox scheduler backend (`kubernetes` default, or `openshell` for
+    /// Sandbox scheduler backend (`kubernetes` default, or `sandboxd` for
     /// `openshell-sandboxd` host daemons).
     pub scheduler: KubernetesScheduler,
-    /// Sandboxd-scheduler settings required when `scheduler = "openshell"`.
+    /// Sandboxd-scheduler settings required when `scheduler = "sandboxd"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandboxd: Option<KubernetesSandboxdConfig>,
     /// Permit caller-supplied driver JSON. Does not waive resource admission.
@@ -980,34 +980,34 @@ impl KubernetesComputeConfig {
         }
     }
 
-    /// Validate `scheduler = "openshell"` and `[openshell.drivers.kubernetes.sandboxd]`.
+    /// Validate `scheduler = "sandboxd"` and `[openshell.drivers.kubernetes.sandboxd]`.
     pub fn validate_sandboxd_scheduler(&self) -> Result<(), String> {
         match self.scheduler {
             KubernetesScheduler::Kubernetes => {
                 if self.sandboxd.is_some() {
                     return Err(
-                        "kubernetes.sandboxd configuration requires scheduler = \"openshell\""
+                        "kubernetes.sandboxd configuration requires scheduler = \"sandboxd\""
                             .into(),
                     );
                 }
                 Ok(())
             }
-            KubernetesScheduler::Openshell => {
+            KubernetesScheduler::Sandboxd => {
                 if self.supervisor_topology != Some(SupervisorTopology::Gateway)
                     || self.shared_supervisor.is_none()
                 {
                     return Err(
-                        "scheduler = \"openshell\" requires supervisor_topology = \"gateway\" and shared_supervisor"
+                        "scheduler = \"sandboxd\" requires supervisor_topology = \"gateway\" and shared_supervisor"
                             .into(),
                     );
                 }
                 if self.warm_pool.enabled {
                     return Err(
-                        "scheduler = \"openshell\" does not support Kubernetes warm_pool".into(),
+                        "scheduler = \"sandboxd\" does not support Kubernetes warm_pool".into(),
                     );
                 }
                 let node = self.sandboxd.as_ref().ok_or_else(|| {
-                    "scheduler = \"openshell\" requires [openshell.drivers.kubernetes.sandboxd]"
+                    "scheduler = \"sandboxd\" requires [openshell.drivers.kubernetes.sandboxd]"
                         .to_string()
                 })?;
                 if let Some(ref service_name) = node.service_name
@@ -2904,15 +2904,15 @@ mod tests {
 
     #[test]
     fn sandboxd_scheduler_validation_enforces_prerequisites() {
-        // sandboxd config without scheduler=openshell is rejected.
+        // sandboxd config without scheduler=sandboxd is rejected.
         let mut cfg = KubernetesComputeConfig {
             sandboxd: Some(sample_node_config()),
             ..KubernetesComputeConfig::default()
         };
         assert!(cfg.validate_configuration().is_err());
 
-        // scheduler=openshell without gateway shared supervisor is rejected.
-        cfg.scheduler = KubernetesScheduler::Openshell;
+        // scheduler=sandboxd without gateway shared supervisor is rejected.
+        cfg.scheduler = KubernetesScheduler::Sandboxd;
         assert!(cfg.validate_configuration().is_err());
 
         // With gateway shared supervisor, it passes.
@@ -2927,7 +2927,7 @@ mod tests {
         });
         assert!(cfg.validate_configuration().is_ok());
 
-        // warm_pool with scheduler=openshell is rejected.
+        // warm_pool with scheduler=sandboxd is rejected.
         cfg.warm_pool.enabled = true;
         assert!(cfg.validate_configuration().is_err());
     }
