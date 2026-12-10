@@ -25,8 +25,9 @@ Create the `kind` cluster (builds/caches the pinned guest kernel under
 mise run sandboxd:dev:up
 ```
 
-Build local `gateway`, `supervisor`, and `node` images, load them into `kind`,
-and install `deploy/helm/openshell-sandboxd` (Firecracker `direct` mode):
+Build local `gateway`, `supervisor`, and `sandboxd` images, load them into
+`kind`, and install `deploy/helm/openshell-sandboxd` (Firecracker `direct`
+mode):
 
 ```shell
 mise run sandboxd:dev:deploy
@@ -194,12 +195,13 @@ kubectl -n openshell exec daemonset/openshell-sandboxd -- \
 
 To enable the node scheduler directly in `gateway.toml` (or via Helm
 `openshell.gatewayConfig`), set `scheduler = "sandboxd"` under the Kubernetes
-driver:
+driver and configure named `sandboxd` runtimes under `runtimes.<name>`:
 
 ```toml
 [openshell.drivers.kubernetes]
 supervisor_topology = "gateway"
 scheduler = "sandboxd"
+default_runtime = "firecracker"
 
 [openshell.drivers.kubernetes.sandboxd]
 service_name = "openshell-sandboxd"
@@ -211,11 +213,15 @@ certificate = "/etc/openshell/sandboxd-client-tls/tls.crt"
 private_key = "/etc/openshell/sandboxd-client-tls/tls.key"
 ca = "/etc/openshell/sandboxd-client-tls/ca.crt"
 server_name = "openshell-sandboxd"
+
+[openshell.drivers.kubernetes.runtimes.firecracker]
+type = "firecracker"
 ```
 
 - Requires `supervisor_topology = "gateway"`, a configured `shared_supervisor`,
   and a fixed IPv4 `supervisor.service.clusterIP` matching
-  `sandboxd.supervisor_endpoints`. Incompatible with `warm_pool.enabled = true`.
+  `sandboxd.supervisor_endpoints`. Incompatible with `warm_pool.enabled = true`
+  and `type = "pod"` runtimes.
 - Set `service_name` (watches Kubernetes `EndpointSlice` objects in
   `service_namespace`, defaulting to the driver namespace), `dns`, or
   `static_nodes` for node discovery.
