@@ -88,24 +88,21 @@ impl VmLaunchPlan {
     }
 }
 
-/// Resolve the trusted `openshell-driver-vm` binary.
+/// Resolve the program that runs the trusted VM driver.
 ///
-/// Resolution order: `driver_dir` from `[openshell.drivers.vm]`, or when it
-/// is unset the conventional install directories, then the directory of the
-/// gateway's own executable so development builds work out of the box.
-pub fn resolve_compute_driver_bin(driver_dir: Option<&Path>) -> Result<PathBuf> {
-    launcher::resolve_binary(
-        DRIVER_BIN_NAME,
-        &launcher::driver_search_dirs(driver_dir),
-        DRIVER_BIN_HINT,
-    )
+/// Resolution order: `openshell-driver-vm` in `driver_dir` from `[openshell.gateway]`; the
+/// multicall executable a host set with [`launcher::set_multicall_executable`]; then the
+/// conventional install directories and the directory of the gateway's own executable, so
+/// development builds work out of the box.
+pub fn resolve_compute_driver(driver_dir: Option<&Path>) -> Result<launcher::DriverProgram> {
+    launcher::resolve_driver("vm", DRIVER_BIN_NAME, driver_dir, DRIVER_BIN_HINT)
 }
 
 /// Validate the table with the driver's own `preflight`, which contacts no
 /// backend and creates no state.
 pub fn validate(plan: &VmLaunchPlan) -> Result<()> {
-    let binary = resolve_compute_driver_bin(plan.driver_dir.as_deref())?;
-    launcher::preflight(&binary, &plan.table).map_err(|failure| match failure {
+    let program = resolve_compute_driver(plan.driver_dir.as_deref())?;
+    launcher::preflight(&program, &plan.table).map_err(|failure| match failure {
         PreflightFailure::InvalidConfig(reason) => {
             Error::config(format!("invalid [openshell.drivers.vm] table: {reason}"))
         }
@@ -183,13 +180,13 @@ pub async fn spawn(
     gateway_log_level: &str,
     inputs: &ConfigureInputs<'_>,
 ) -> Result<AcquiredRemoteDriverEndpoint> {
-    let binary = resolve_compute_driver_bin(plan.driver_dir.as_deref())?;
+    let program = resolve_compute_driver(plan.driver_dir.as_deref())?;
     prepare_vm_state_dir(&plan.state_dir, rustix::process::geteuid().as_raw())?;
     let configure = inputs.configure_call();
     let outcome = launcher::launch(
         LaunchRequest {
             name: "vm",
-            binary: &binary,
+            program: &program,
             table: &plan.table,
             socket_dir: &plan.socket_dir(),
             log_level: gateway_log_level,

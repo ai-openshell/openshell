@@ -9,10 +9,11 @@
 //! `Configure`. The table itself is never parsed here beyond removing the
 //! gateway-owned keys the caller already took out.
 
+use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
@@ -90,10 +91,106 @@ const BLOCKED_ENV_VARS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
 ];
 
+/// What to execute to run a driver: a program and the arguments that come before the
+/// `serve` and `preflight` commands the launcher adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverProgram {
+    pub path: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl DriverProgram {
+    /// A program that is the driver itself.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            args: Vec::new(),
+        }
+    }
+}
+
+impl From<PathBuf> for DriverProgram {
+    fn from(path: PathBuf) -> Self {
+        Self::new(path)
+    }
+}
+
+impl std::fmt::Display for DriverProgram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.path.display())?;
+        for arg in &self.args {
+            write!(f, " {}", arg.to_string_lossy())?;
+        }
+        Ok(())
+    }
+}
+
+/// The drivers one executable can serve, as `<executable> driver <name>`.
+pub const MULTICALL_DRIVERS: [&str; 3] = ["docker", "podman", "vm"];
+/// The command that selects a driver in a multicall executable.
+const MULTICALL_COMMAND: &str = "driver";
+
+static MULTICALL_EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Launch the `docker`, `podman` and `vm` drivers as `<executable> driver <name>`.
+///
+/// A host that carries those drivers in its own executable sets this once at startup instead of
+/// installing `openshell-driver-<name>` files. It returns `false` and keeps the first setting
+/// when one is already in place.
+///
+/// A file in `driver_dir` still takes precedence, so an operator can pin a driver.
+pub fn set_multicall_executable(executable: impl Into<PathBuf>) -> bool {
+    MULTICALL_EXECUTABLE.set(executable.into()).is_ok()
+}
+
+/// The program that runs the driver `name`, whose file name is `bin_name`.
+///
+/// In order: `bin_name` in `driver_dir`; the multicall executable, for the drivers in
+/// [`MULTICALL_DRIVERS`]; then [`resolve_binary`] over the standard locations.
+pub fn resolve_driver(
+    name: &str,
+    bin_name: &str,
+    driver_dir: Option<&Path>,
+    hint: &str,
+) -> Result<DriverProgram> {
+    resolve_driver_with(
+        name,
+        bin_name,
+        driver_dir,
+        MULTICALL_EXECUTABLE.get().map(PathBuf::as_path),
+        hint,
+    )
+}
+
+fn resolve_driver_with(
+    name: &str,
+    bin_name: &str,
+    driver_dir: Option<&Path>,
+    multicall: Option<&Path>,
+    hint: &str,
+) -> Result<DriverProgram> {
+    if let Some(pinned) = driver_dir.map(|dir| dir.join(bin_name))
+        && pinned.is_file()
+    {
+        return Ok(pinned.into());
+    }
+    if let Some(executable) = multicall
+        && MULTICALL_DRIVERS.contains(&name)
+    {
+        return Ok(DriverProgram {
+            path: executable.to_path_buf(),
+            args: vec![MULTICALL_COMMAND.into(), name.into()],
+        });
+    }
+    resolve_binary(bin_name, &driver_search_dirs(driver_dir), hint).map(Into::into)
+}
+
 /// A command that runs a driver, without the variables in
 /// [`BLOCKED_ENV_VARS`]. `preflight` never needs them either.
-fn driver_command(binary: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new(binary);
+fn driver_command(program: &DriverProgram) -> std::process::Command {
+    let mut command = std::process::Command::new(&program.path);
+    command.args(&program.args);
     for name in BLOCKED_ENV_VARS {
         command.env_remove(name);
     }
@@ -352,7 +449,7 @@ pub struct Launched {
 pub struct LaunchRequest<'a> {
     /// The driver name `GetLaunchInfo` must report, such as `vm`.
     pub name: &'a str,
-    pub binary: &'a Path,
+    pub program: &'a DriverProgram,
     /// The driver table as TOML text.
     pub table: &'a str,
     /// A directory the gateway owns, made private (`0700`) for the socket.
@@ -410,7 +507,7 @@ pub fn start(request: &LaunchRequest<'_>) -> Result<StartOutcome> {
     let socket = launch_dir.socket().to_path_buf();
     let stdin = table_stdin(request.table)
         .map_err(|error| Error::execution(format!("failed to stage the driver table: {error}")))?;
-    let mut command = driver_command(request.binary);
+    let mut command = driver_command(request.program);
     command
         .arg("serve")
         .arg("--bind-socket")
@@ -425,7 +522,7 @@ pub fn start(request: &LaunchRequest<'_>) -> Result<StartOutcome> {
     let mut child = spawn_from_long_lived_thread(command).map_err(|error| {
         Error::execution(format!(
             "failed to launch compute driver '{}': {error}",
-            request.binary.display()
+            request.program
         ))
     })?;
     let capture = StdoutCapture::default();
@@ -540,7 +637,7 @@ pub async fn launch(
 ) -> Result<LaunchOutcome> {
     let owned = (
         request.name.to_string(),
-        request.binary.to_path_buf(),
+        request.program.clone(),
         request.table.to_string(),
         request.socket_dir.to_path_buf(),
         request.log_level.to_string(),
@@ -548,7 +645,7 @@ pub async fn launch(
     let outcome = tokio::task::spawn_blocking(move || {
         start(&LaunchRequest {
             name: &owned.0,
-            binary: &owned.1,
+            program: &owned.1,
             table: &owned.2,
             socket_dir: &owned.3,
             log_level: &owned.4,
@@ -698,10 +795,13 @@ pub enum PreflightFailure {
 
 /// Run `<driver> preflight` with the table on stdin. The driver contacts no
 /// backend and creates no state.
-pub fn preflight(binary: &Path, table: &str) -> std::result::Result<(), PreflightFailure> {
+pub fn preflight(
+    program: &DriverProgram,
+    table: &str,
+) -> std::result::Result<(), PreflightFailure> {
     use std::io::Read as _;
 
-    let mut child = driver_command(binary)
+    let mut child = driver_command(program)
         .arg("preflight")
         .stdin(table_stdin(table).map_err(|error| {
             PreflightFailure::Error(format!("failed to stage the driver table: {error}"))
@@ -709,9 +809,7 @@ pub fn preflight(binary: &Path, table: &str) -> std::result::Result<(), Prefligh
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|error| {
-            PreflightFailure::Error(format!("failed to run '{}': {error}", binary.display()))
-        })?;
+        .map_err(|error| PreflightFailure::Error(format!("failed to run '{program}': {error}")))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -728,8 +826,7 @@ pub fn preflight(binary: &Path, table: &str) -> std::result::Result<(), Prefligh
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(PreflightFailure::Error(format!(
-                    "'{}' preflight timed out",
-                    binary.display()
+                    "'{program}' preflight timed out"
                 )));
             }
             Err(error) => return Err(PreflightFailure::Error(error.to_string())),

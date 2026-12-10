@@ -34,7 +34,7 @@ async fn run(binary: &Path, table: &str, dir: &Path) -> Result<LaunchOutcome> {
     launch(
         LaunchRequest {
             name: "fake",
-            binary,
+            program: &DriverProgram::from(binary.to_path_buf()),
             table,
             socket_dir: &dir.join("run"),
             log_level: "info",
@@ -155,7 +155,7 @@ fn a_configured_directory_is_searched_before_the_standard_locations() {
 
 #[test]
 fn a_driver_does_not_inherit_the_collector_header_credentials() {
-    let command = driver_command(Path::new("openshell-driver-fake"));
+    let command = driver_command(&DriverProgram::new("openshell-driver-fake"));
     let removed: Vec<String> = command
         .get_envs()
         .filter(|(_, value)| value.is_none())
@@ -309,7 +309,7 @@ fn a_launch_that_cannot_spawn_leaves_no_directory_behind() {
 
     let error = start(&LaunchRequest {
         name: "fake",
-        binary: Path::new("/nonexistent/openshell-driver-fake"),
+        program: &DriverProgram::new("/nonexistent/openshell-driver-fake"),
         table: "",
         socket_dir: &base,
         log_level: "info",
@@ -540,7 +540,7 @@ fn preflight_maps_its_exit_codes() {
         "accepts",
         &format!("cat > '{}'", stdin.display()),
     );
-    preflight(&accepts, "vcpus = 4\n").unwrap();
+    preflight(&DriverProgram::from(accepts), "vcpus = 4\n").unwrap();
     assert_eq!(std::fs::read_to_string(stdin).unwrap(), "vcpus = 4\n");
 
     let rejects = script(
@@ -549,13 +549,13 @@ fn preflight_maps_its_exit_codes() {
         "printf '{\"result\":\"invalid_config\",\"reason\":\"unknown key\"}\\n'\nexit 78",
     );
     assert_eq!(
-        preflight(&rejects, ""),
+        preflight(&DriverProgram::from(rejects), ""),
         Err(PreflightFailure::InvalidConfig("unknown key".to_string()))
     );
 
     let breaks = script(dir.path(), "breaks", "exit 3");
     assert!(matches!(
-        preflight(&breaks, ""),
+        preflight(&DriverProgram::from(breaks), ""),
         Err(PreflightFailure::Error(_))
     ));
 }
@@ -669,7 +669,7 @@ async fn an_unreachable_backend_is_retried_a_bounded_number_of_times() {
     let outcome = launch_tolerating_unavailable(
         LaunchRequest {
             name: "fake",
-            binary: &binary,
+            program: &DriverProgram::from(binary.clone()),
             table: "",
             socket_dir: &dir.path().join("run"),
             log_level: "info",
@@ -701,7 +701,7 @@ async fn an_invalid_table_or_a_crash_is_not_retried() {
         let _ = launch_tolerating_unavailable(
             LaunchRequest {
                 name: "fake",
-                binary: &binary,
+                program: &DriverProgram::from(binary.clone()),
                 table: "",
                 socket_dir: &dir.path().join(format!("{name}-run")),
                 log_level: "info",
@@ -736,4 +736,85 @@ fn the_configure_call_carries_the_gateways_budget() {
 
     let inputs = inputs.with_configure_timeout(Duration::from_mins(45));
     assert_eq!(inputs.configure_call().timeout, Duration::from_mins(45));
+}
+
+fn executable_file(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_multicall_executable_runs_the_known_drivers_as_a_command() {
+    let multicall = Path::new("/opt/desktop/openshelld");
+    for name in MULTICALL_DRIVERS {
+        let program = resolve_driver_with(
+            name,
+            &format!("openshell-driver-{name}"),
+            None,
+            Some(multicall),
+            "hint",
+        )
+        .unwrap();
+        assert_eq!(program.path, multicall);
+        assert_eq!(program.args, ["driver", name]);
+    }
+}
+
+#[test]
+fn a_multicall_executable_does_not_run_other_drivers() {
+    let error = resolve_driver_with(
+        "kubernetes",
+        "openshell-driver-kubernetes-not-installed",
+        None,
+        Some(Path::new("/opt/desktop/openshelld")),
+        "hint",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("not found"), "{error}");
+}
+
+#[test]
+fn a_file_in_driver_dir_beats_the_multicall_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = executable_file(dir.path(), "openshell-driver-docker");
+    let program = resolve_driver_with(
+        "docker",
+        "openshell-driver-docker",
+        Some(dir.path()),
+        Some(Path::new("/opt/desktop/openshelld")),
+        "hint",
+    )
+    .unwrap();
+    assert_eq!(program, DriverProgram::new(pinned));
+}
+
+#[test]
+fn without_a_multicall_executable_an_absent_driver_file_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = resolve_driver_with(
+        "docker",
+        "openshell-driver-docker-absent",
+        Some(dir.path()),
+        None,
+        "the hint",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("not found"), "{error}");
+    assert!(error.contains("the hint"), "{error}");
+}
+
+#[test]
+fn the_driver_command_puts_the_program_arguments_first() {
+    let program = DriverProgram {
+        path: PathBuf::from("/opt/desktop/openshelld"),
+        args: vec!["driver".into(), "docker".into()],
+    };
+    let command = driver_command(&program);
+    assert_eq!(command.get_program(), "/opt/desktop/openshelld");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["driver", "docker"]);
+    assert_eq!(program.to_string(), "/opt/desktop/openshelld driver docker");
 }

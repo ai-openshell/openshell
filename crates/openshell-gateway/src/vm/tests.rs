@@ -64,15 +64,15 @@ fn resolve_driver_bin_uses_driver_dir_when_binary_present() {
     std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(
-        resolve_compute_driver_bin(Some(dir.path())).unwrap(),
-        driver
+        resolve_compute_driver(Some(dir.path())).unwrap(),
+        launcher::DriverProgram::new(driver)
     );
 }
 
 #[test]
 fn resolve_driver_bin_error_mentions_driver_dir_hint() {
     let dir = tempdir().unwrap();
-    let error = resolve_compute_driver_bin(Some(dir.path()))
+    let error = resolve_compute_driver(Some(dir.path()))
         .unwrap_err()
         .to_string();
     assert!(error.contains("driver_dir"), "{error}");

@@ -27,6 +27,12 @@ mod podman;
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 mod vm;
 
+/// Launch the Docker, Podman and VM drivers as `<executable> driver <name>`, for a host that
+/// carries them in its own executable, instead of looking for `openshell-driver-<name>` files.
+/// See [`launcher::set_multicall_executable`].
+#[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
+pub use launcher::set_multicall_executable;
+
 #[cfg(any(
     all(target_os = "windows", feature = "compute-driver-mxc"),
     all(

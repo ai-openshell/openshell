@@ -80,11 +80,11 @@ impl LocalDriver {
         Ok(LaunchPlan { driver_dir, table })
     }
 
-    fn binary(self, plan: &LaunchPlan) -> Result<PathBuf> {
-        let binary = self.binary_name();
-        launcher::resolve_binary(
-            &binary,
-            &launcher::driver_search_dirs(plan.driver_dir.as_deref()),
+    fn program(self, plan: &LaunchPlan) -> Result<launcher::DriverProgram> {
+        launcher::resolve_driver(
+            self.name,
+            &self.binary_name(),
+            plan.driver_dir.as_deref(),
             "set driver_dir in [openshell.gateway], install it in a conventional libexec path such as ~/.local/libexec/openshell, /usr/libexec/openshell, or /usr/local/libexec{,/openshell}, or place it next to the gateway binary",
         )
     }
@@ -93,7 +93,7 @@ impl LocalDriver {
     /// backend and creates no state.
     pub fn validate(self, plan: &LaunchPlan) -> Result<()> {
         let name = self.name;
-        launcher::preflight(&self.binary(plan)?, &plan.table).map_err(|failure| match failure {
+        launcher::preflight(&self.program(plan)?, &plan.table).map_err(|failure| match failure {
             PreflightFailure::InvalidConfig(reason) => Error::config(format!(
                 "invalid [openshell.drivers.{name}] table: {reason}"
             )),
@@ -116,13 +116,13 @@ impl LocalDriver {
             Ok(plan) => plan,
             Err(error) => return DriverDetection::InvalidConfig(error.to_string()),
         };
-        let binary = match self.binary(&plan) {
-            Ok(binary) => binary,
+        let program = match self.program(&plan) {
+            Ok(program) => program,
             Err(error) => return DriverDetection::Unavailable(error.to_string()),
         };
         match launcher::start(&LaunchRequest {
             name: self.name,
-            binary: &binary,
+            program: &program,
             table: &plan.table,
             socket_dir,
             log_level: context.gateway_log_level,
@@ -155,10 +155,10 @@ impl LocalDriver {
         let launched = if let Some(started) = detected {
             launcher::finish(started, configure, on_exit).await?
         } else {
-            let binary = self.binary(plan)?;
+            let program = self.program(plan)?;
             let request = LaunchRequest {
                 name,
-                binary: &binary,
+                program: &program,
                 table: &plan.table,
                 socket_dir,
                 log_level: gateway_log_level,
