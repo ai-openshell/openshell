@@ -55,9 +55,78 @@ pub fn grpc_status_error(status: Status) -> miette::Report {
     GrpcStatusError(status).into()
 }
 
-/// Channel type after the [`AuthInterceptor`] is applied. Aliased so the
-/// generated client type signatures stay readable.
-pub type AuthedChannel = InterceptedService<Channel, AuthInterceptor>;
+/// Authenticated transport coordinated with this sandbox's credential renewal.
+pub type AuthedChannel = CredentialChannel<InterceptedService<Channel, AuthInterceptor>>;
+
+/// Coordinate RPC authentication with token rotation.
+///
+/// Hold off rotation from bearer selection through RPC response headers.
+/// Authentication has completed at that boundary; streaming bodies must
+/// not hold up renewal for the lifetime of a relay or supervisor session.
+#[derive(Clone)]
+pub struct CredentialChannel<S> {
+    inner: S,
+    rotation: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for CredentialChannel<S>
+where
+    S: tonic::codegen::Service<tonic::codegen::http::Request<B>> + Clone + Send + 'static,
+    S::Future: Send,
+    B: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = std::result::Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        // Use the ready service, rather than its potentially unready clone.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        let rotation = self.rotation.clone();
+        Box::pin(async move {
+            // Refresh callers already hold the exclusive guard through response
+            // validation and slot installation. This marker stays local to the
+            // transport; it is never sent as metadata to the gateway.
+            let _authentication = if request.extensions().get::<CredentialRefresh>().is_some() {
+                None
+            } else {
+                Some(rotation.read().await)
+            };
+            inner.call(request).await
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CredentialRefresh;
+
+#[cfg(test)]
+#[path = "grpc_client/credential_rotation_tests.rs"]
+mod credential_rotation_tests;
+
+async fn credential_refresh_request(
+    rotation: &Arc<tokio::sync::RwLock<()>>,
+    extension_service_names: Vec<String>,
+) -> (
+    tokio::sync::OwnedRwLockWriteGuard<()>,
+    tonic::Request<RefreshSandboxTokenRequest>,
+) {
+    let guard = rotation.clone().write_owned().await;
+    let mut request = tonic::Request::new(RefreshSandboxTokenRequest {
+        extension_service_names,
+    });
+    request.extensions_mut().insert(CredentialRefresh);
+    (guard, request)
+}
 
 /// Largest gateway message a supervisor accepts on its `ConnectSupervisor`
 /// stream. The gateway keeps configuration updates below it.
@@ -87,6 +156,7 @@ pub struct GatewayCredentials {
 
 struct CredentialState {
     bearer: TokenSlot,
+    rotation: Arc<tokio::sync::RwLock<()>>,
     source: TokenSource,
     #[cfg(feature = "jwt")]
     sandbox_bearer: Option<crate::jwt::SessionBearerTokenSlot>,
@@ -125,6 +195,7 @@ impl GatewayCredentials {
         Self {
             inner: Arc::new(CredentialState {
                 bearer: Arc::new(RwLock::new(Some(bearer))),
+                rotation: Arc::new(tokio::sync::RwLock::new(())),
                 source,
                 #[cfg(feature = "jwt")]
                 sandbox_bearer: None,
@@ -146,6 +217,7 @@ impl GatewayCredentials {
         Ok(Self {
             inner: Arc::new(CredentialState {
                 bearer: Arc::new(RwLock::new(Some(bearer))),
+                rotation: Arc::new(tokio::sync::RwLock::new(())),
                 source: TokenSource::File,
                 sandbox_bearer: Some(sandbox_bearer),
                 renewal: std::sync::Mutex::new(Renewal::Idle),
@@ -213,6 +285,7 @@ impl GatewayCredentials {
         let task = tokio::spawn(refresh_token_loop(RenewalTarget {
             channel: channel.clone(),
             bearer: self.inner.bearer.clone(),
+            rotation: self.inner.rotation.clone(),
             #[cfg(feature = "jwt")]
             sandbox_bearer: self.inner.sandbox_bearer.clone(),
             source: self.inner.source,
@@ -231,6 +304,16 @@ impl GatewayCredentials {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             Renewal::Revoked
         )
+    }
+
+    fn authenticate_channel(&self, channel: Channel) -> AuthedChannel {
+        CredentialChannel {
+            inner: InterceptedService::new(
+                channel,
+                AuthInterceptor::new(self.inner.bearer.clone()),
+            ),
+            rotation: self.inner.rotation.clone(),
+        }
     }
 
     fn install_gateway_bearer(&self, bearer: AsciiMetadataValue) {
@@ -612,10 +695,7 @@ async fn connect_channel(gateway: &GatewayEndpoint) -> Result<AuthedChannel> {
         ));
     }
     let channel = build_plain_channel(gateway.url()).await?;
-    let intercepted = InterceptedService::new(
-        channel.clone(),
-        AuthInterceptor::new(gateway.credentials.inner.bearer.clone()),
-    );
+    let intercepted = gateway.credentials.authenticate_channel(channel.clone());
     gateway
         .credentials
         .start_renewal(&intercepted, &channel, gateway.url());
@@ -739,6 +819,7 @@ pub async fn report_provider_readiness(
 struct RenewalTarget {
     channel: AuthedChannel,
     bearer: TokenSlot,
+    rotation: Arc<tokio::sync::RwLock<()>>,
     #[cfg(feature = "jwt")]
     sandbox_bearer: Option<crate::jwt::SessionBearerTokenSlot>,
     source: TokenSource,
@@ -755,6 +836,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
     let RenewalTarget {
         channel,
         bearer: slot,
+        rotation,
         #[cfg(feature = "jwt")]
         sandbox_bearer,
         source,
@@ -768,12 +850,8 @@ async fn refresh_token_loop(target: RenewalTarget) {
             return;
         };
         tokio::time::sleep(sleep).await;
-        match client
-            .refresh_sandbox_token(RefreshSandboxTokenRequest {
-                extension_service_names: Vec::new(),
-            })
-            .await
-        {
+        let (rotation_guard, request) = credential_refresh_request(&rotation, Vec::new()).await;
+        match client.refresh_sandbox_token(request).await {
             Ok(resp) => {
                 let response = resp.into_inner();
                 #[cfg(feature = "jwt")]
@@ -859,6 +937,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     );
                 }
                 warn!(error = %status, "RefreshSandboxToken failed; will retry");
+                drop(rotation_guard);
                 // Backoff so we don't spin against a sustained failure.
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -899,10 +978,10 @@ async fn refresh_extension_credentials_with_client(
         return Ok(HashMap::new());
     }
 
+    let (_rotation, request) =
+        credential_refresh_request(&credentials.inner.rotation, names.clone()).await;
     let response = client
-        .refresh_sandbox_token(RefreshSandboxTokenRequest {
-            extension_service_names: names.clone(),
-        })
+        .refresh_sandbox_token(request)
         .await
         .into_diagnostic()
         .wrap_err("failed to refresh extension service credentials")?
@@ -1814,10 +1893,7 @@ impl SandboxProviderTokenClient {
                 .client
                 .get_or_try_init(|| async {
                     let channel = build_plain_endpoint(gateway.url())?.connect_lazy();
-                    let intercepted = InterceptedService::new(
-                        channel.clone(),
-                        AuthInterceptor::new(gateway.credentials.inner.bearer.clone()),
-                    );
+                    let intercepted = gateway.credentials.authenticate_channel(channel.clone());
                     gateway
                         .credentials
                         .start_renewal(&intercepted, &channel, gateway.url());

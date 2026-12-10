@@ -3,6 +3,15 @@
 Shared types, constants, configuration, and helpers used across OpenShell
 crates.
 
+## Gateway credential renewal
+
+Authenticated transports built from one `GatewayCredentials` share a per-sandbox
+renewal lock. An RPC holds a read guard from bearer selection through response
+headers, so renewal cannot invalidate its token during authentication. Established
+streaming bodies hold no guard. Periodic and extension-credential refresh hold the
+exclusive guard through replacement-token validation and installation. Revocation
+still clears the bearer immediately; renewal cannot restore a revoked slot.
+
 ## Isolation registrations
 
 `isolation_registration` owns the operator registry's backend names, byte-stream
