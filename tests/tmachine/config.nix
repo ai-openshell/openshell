@@ -282,7 +282,7 @@ let
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
       })
-      # A two-member shared supervisor pool behind the HA gateway. The shared
+      # A six-member shared supervisor pool behind the HA gateway. The shared
       # supervisor requires gateway TLS.
       (k3sInstaller {
         name = "k3s-shared-supervisor-ha";
@@ -290,6 +290,7 @@ let
         values = [
           "ansible/playbooks/files/k3s-values-ha.yaml"
           (chartValues "values-supervisor-ha.yaml")
+          "ansible/playbooks/files/k3s-values-supervisor-spread.yaml"
         ];
         tls = true;
       })
