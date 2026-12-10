@@ -54,6 +54,15 @@ fn owner(state: &Arc<ServerState>, root: &std::path::Path) -> Owner {
     let (sink, worker) = LogRuntime::prepare(root, "sb-a").unwrap();
     let runtime = sink.runtime.clone().unwrap();
     let writer = tokio::spawn(worker.run());
+    let relay = owner_relay(state, runtime);
+    Owner {
+        relay,
+        writer,
+        sink,
+    }
+}
+
+fn owner_relay(state: &Arc<ServerState>, runtime: LogRuntime) -> tokio::task::JoinHandle<()> {
     let (tx, mut rx) = mpsc::channel(16);
     state.supervisor_sessions.register(
         "sb-a".into(),
@@ -65,7 +74,7 @@ fn owner(state: &Arc<ServerState>, root: &std::path::Path) -> Owner {
         .supervisor_sessions
         .set_log_retrieval("sb-a", "log-session", true);
     let registry = state.supervisor_sessions.clone();
-    let relay = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut readers = tokio::task::JoinSet::new();
         while let Some(message) = rx.recv().await {
             if let Some(gateway_message::Payload::ForwardedRecord(event)) = message.payload.as_ref()
@@ -84,12 +93,7 @@ fn owner(state: &Arc<ServerState>, root: &std::path::Path) -> Owner {
                 });
             }
         }
-    });
-    Owner {
-        relay,
-        writer,
-        sink,
-    }
+    })
 }
 
 #[tokio::test]
@@ -324,4 +328,163 @@ async fn status_observation_continues_without_a_log_owner() {
         .unwrap()
         .unwrap();
     assert!(matches!(update.payload, Some(Payload::Sandbox(_))));
+}
+
+#[tokio::test]
+async fn disconnected_logs_do_not_end_provisioning_but_log_only_watches_fail() {
+    for follow_status in [true, false] {
+        let state = test_server_state().await;
+        seed(&state).await;
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner(&state, root.path());
+        owner.sink.capture(SandboxLogLine {
+            sandbox_id: "sb-a".into(),
+            message: "before disconnect".into(),
+            ..Default::default()
+        });
+        let service = OpenShellService::new(state.clone());
+        let mut stream = service
+            .watch_sandbox(authed_request(WatchSandboxRequest {
+                sandbox: "demo".into(),
+                workspace_scope: history_request().workspace_scope,
+                follow_status,
+                follow_logs: true,
+                stop_on_terminal: true,
+                log_tail_lines: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let _snapshot = stream.next().await.unwrap().unwrap();
+        let replay = stream.next().await.unwrap().unwrap();
+        assert!(matches!(replay.payload, Some(Payload::Log(_))));
+        owner.relay.abort();
+        state
+            .supervisor_sessions
+            .remove_if_current("sb-a", "log-session");
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if !follow_status {
+            assert_eq!(next.unwrap_err().code(), tonic::Code::Unavailable);
+            continue;
+        }
+        let Some(Payload::Warning(warning)) = next.unwrap().payload else {
+            panic!("expected a log-specific warning");
+        };
+        assert!(warning.message.contains("status observation continues"));
+        state
+            .store
+            .update_message_cas::<Sandbox, _>("sb-a", 0, |sandbox| {
+                sandbox.set_phase(openshell_core::proto::SandboxPhase::Ready as i32);
+            })
+            .await
+            .unwrap();
+        state.sandbox_watch_bus.notify("sb-a");
+        let ready = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Some(Payload::Sandbox(sandbox)) = ready.payload else {
+            panic!("expected final provisioning status");
+        };
+        assert_eq!(
+            sandbox.phase(),
+            openshell_core::proto::SandboxPhase::Ready as i32
+        );
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn terminal_log_resume_error_does_not_end_status_observation() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let root = tempfile::tempdir().unwrap();
+    let _owner = owner(&state, root.path());
+    let service = OpenShellService::new(state.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_status: true,
+            follow_logs: true,
+            resume_after_cursor: format!("sl1:{}:00000000000000000001", uuid::Uuid::new_v4()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let warning = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(warning.payload, Some(Payload::Warning(_))));
+    state.sandbox_watch_bus.notify("sb-a");
+    let update = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(update.payload, Some(Payload::Sandbox(_))));
+}
+
+#[tokio::test]
+async fn combined_watch_reconnects_logs_after_the_last_delivered_cursor() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut owner = owner(&state, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "before reconnect".into(),
+        ..Default::default()
+    });
+    let service = OpenShellService::new(state.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_status: true,
+            follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first.payload, Some(Payload::Log(_))));
+    owner.relay.abort();
+    state
+        .supervisor_sessions
+        .remove_if_current("sb-a", "log-session");
+    let warning = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(warning.payload, Some(Payload::Warning(_))));
+    owner.relay = owner_relay(&state, owner.sink.runtime.clone().unwrap());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "after reconnect".into(),
+        ..Default::default()
+    });
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next.cursor > first.cursor);
+    let Some(Payload::Log(line)) = next.payload else {
+        panic!("expected resumed logs");
+    };
+    assert_eq!(line.message, "after reconnect");
 }

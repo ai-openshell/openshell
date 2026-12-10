@@ -47,7 +47,7 @@ pub async fn read_reply(
     reader
         .read_exact(&mut bytes)
         .await
-        .map_err(|_| Status::data_loss("incomplete supervisor log frame"))?;
+        .map_err(|_| Status::unavailable("supervisor log stream disconnected mid-frame"))?;
     let reply = SupervisorLogReply::decode(bytes.as_slice())
         .map_err(|_| Status::data_loss("invalid supervisor log frame"))?;
     if reply.error_code != 0 {
@@ -120,6 +120,18 @@ mod tests {
         assert_eq!(
             read_reply(&mut reader).await.unwrap_err().code(),
             tonic::Code::DataLoss
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_frame_is_retryable_without_delivering_a_partial_record() {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer.write_u32(8).await.unwrap();
+        writer.write_all(&[1, 2]).await.unwrap();
+        drop(writer);
+        assert_eq!(
+            read_reply(&mut reader).await.unwrap_err().code(),
+            tonic::Code::Unavailable
         );
     }
 
