@@ -556,7 +556,22 @@ For contributor guidance, skills, Markdown, and issue or PR templates, validate 
 
 For code changes, run tests for the affected crates or SDKs and their dependent behavior. For sandbox, policy, or deployment infrastructure changes, run the relevant E2E lane. Broaden verification when the change spans components, focused checks fail, or a concrete regression risk remains.
 
-`mise run ci` runs the full repository checks, and `mise run pre-commit` runs broad formatting and lint checks. Use them when that scope is warranted; they are not blanket prerequisites for every change. Report what actually ran and any relevant limitation in the PR. Stop once the checks needed for the change have passed.
+`mise run pre-commit` selects formatting and lint checks from staged paths. Existing hooks that invoke this task need no reinstall. The mapping lives in `tasks/scripts/pre_commit.py`:
+
+| Staged paths | Checks selected |
+| --- | --- |
+| Markdown (`.md`, `.mdx`) | Markdown format, lint, and Mermaid validation |
+| Rust (`.rs`, `Cargo.toml`, `Cargo.lock`) | Rust format, lockfiles, Clippy, and license headers |
+| Python (`.py`) | Python format, lint (including its proto-generation dependency), and license headers |
+| `deploy/helm/**` | Helm lint, generated chart docs, and license headers; Markdown checks also apply to chart READMEs |
+| Protobuf (`.proto`) | Proto lint, Rust and Python checks, and license headers |
+| Shared check scripts, task/tool configuration, or unrecognized paths | Full formatting and lint checks |
+
+Mixed changes select the union of their checks. Renames consider both paths, deletions still select their area, and an empty staged set runs no checks. Selection reads the Git index directly, ignoring any legacy `STAGED` environment variable.
+
+Inspect selection with `mise run pre-commit --dry-run`. Run all formatting and lint checks with `mise run pre-commit:full`, regardless of staged paths. Selected tasks still operate on their existing working-tree scope and may format unstaged files; this does not validate an isolated snapshot of partially staged content. Review and restage formatting changes before committing. CI checks retain their existing scope.
+
+`mise run ci` runs the full repository checks. Use broad checks when that scope is warranted; they are not blanket prerequisites for every change. Report what actually ran and any relevant limitation in the PR. Stop once the checks needed for the change have passed.
 
 ### Commit Messages
 
