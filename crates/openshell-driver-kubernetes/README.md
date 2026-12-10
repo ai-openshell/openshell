@@ -487,7 +487,6 @@ When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
 
-<<<<<<< HEAD
 #### Node topology
 
 `supervisor_topology = "node"` runs the same shared pool with one supervisor
@@ -522,10 +521,11 @@ scheduled on the node it claims as its pool member ID.
   of a pinned instance only consider its own member, so a lost node
   supervisor's instances wait for it to return. A restart clears the
   annotation, and the new generation records its own node.
-=======
-## KubeVirt Runtime Mode
 
-`runtime = "kubevirt"` in `[openshell.drivers.kubernetes]` provisions
+## KubeVirt Runtime Profile
+
+A `type = "kubevirt"` profile under
+`[openshell.drivers.kubernetes.runtimes.<name>]` provisions
 `kubevirt.io/v1` `VirtualMachine` objects instead of Agent Sandbox CRs: the
 KubeVirt controller owns the VM and its virt-launcher Pod, and the driver owns
 everything the gateway needs around it. It is an alternative substrate, not an
@@ -542,10 +542,20 @@ policy model are the same.
   `no_new_privs`, Landlock, and child seccomp, behind a per-sandbox egress
   fence. The workload identity is `KUBEVIRT_WORKLOAD_UID`/`KUBEVIRT_WORKLOAD_GID`
   (10001:10001), which the guest image provisions as its `sandbox` account.
+- **Selected per sandbox.** `SandboxTemplate.runtime` names the profile;
+  requests that omit it get `default_runtime`. A deployment can mix `pod` and
+  `kubevirt` profiles, so one gateway serves both kinds of sandbox. Get, stop,
+  start, delete and exists carry only a sandbox id, so the driver probes which
+  object exists; every KubeVirt API query is gated on the deployment
+  configuring at least one `kubevirt` profile, and a `kubevirt`-only deployment
+  never calls the Agent Sandbox API. The profile name is stamped on the VM as
+  `openshell.ai/runtime`, and start/stop/delete resolve the profile back from
+  that stamp.
 - **One supervisor per sandbox.** A dedicated supervisor Pod per sandbox,
   reusing the pod path's supervisor Pod, boundary Service, bootstrap Secret,
   and control-policy renderers with `VirtualMachine` owner references.
-  `supervisor_topology = "gateway"` is rejected for this runtime.
+  `supervisor_topology` must stay unset, so the shared (`gateway`/`node`)
+  supervisor topologies are rejected for a `kubevirt` profile.
 - **Objects per generation.** Each create/start generation renders a fresh
   bootstrap Secret (`<vm>-boot-<generation>`, immutable) and a supervisor
   generation whose Pod UID is claimed back by the guest. Stop/start keeps the
@@ -571,10 +581,11 @@ policy model are the same.
 
 The implementation lives in `src/kubevirt.rs` (VirtualMachine rendering,
 lifecycle state machine, resource mapping), `src/kubevirt_boundary.rs`
-(bootstrap, fence, workspace PVC, supervisor Pod), and the `KubeVirt` branches
-in `src/driver.rs`. `tests/` on the crate cover the rendering and the state
-machine.
->>>>>>> origin/kubevirt-compute-driver
+(bootstrap, fence, workspace PVC, supervisor Pod), `src/kubevirt_vm.rs`
+(create, supervisor generation, lookups), `src/kubevirt_lifecycle.rs`
+(start/stop/delete/watch), `src/kubevirt_image.rs` (workload image prep) and
+the per-sandbox dispatch in `src/driver.rs`. `tests/` on the crate cover the
+rendering and the state machine.
 
 ## Sandbox Resource
 

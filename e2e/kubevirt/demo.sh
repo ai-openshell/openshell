@@ -39,6 +39,9 @@ IMAGE_PREP_IMAGE="${OPENSHELL_KUBEVIRT_IMAGE_PREP_IMAGE:-openshell/kubevirt-imag
 # The workload image a sandbox boots when the request carries none. The lane
 # always passes --from; this keeps hand-driven creates behaving.
 DEFAULT_WORKLOAD_IMAGE="${OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE:-ubuntu:24.04}"
+# The deployment's `default_runtime`: the kubevirt profile for the existing
+# lanes (they omit `--runtime`), or `pod` when the mixed lane drives both.
+DEFAULT_RUNTIME="${OPENSHELL_KUBEVIRT_DEFAULT_RUNTIME:-vm}"
 
 RUN_DEMO=0
 case "${1:-}" in
@@ -136,13 +139,20 @@ gateway_id = "kubevirt"
 ttl_secs = 3600
 
 [openshell.drivers.kubernetes]
-runtime = "kubevirt"
 gateway_id = "kubevirt"
 namespace = "${SANDBOX_NAMESPACE}"
 grpc_endpoint = "${GRPC_ENDPOINT}"
 ${DEDICATED_KEYS}
+# The lanes' default runtime. The kubevirt profile runs each sandbox as a
+# VirtualMachine; the pod profile is the plain Agent Sandbox path, selected
+# per request with `openshell sandbox create --runtime pod` (the mixed lane).
+default_runtime = "${DEFAULT_RUNTIME}"
 
-[openshell.drivers.kubernetes.kubevirt]
+[openshell.drivers.kubernetes.runtimes.pod]
+type = "pod"
+
+[openshell.drivers.kubernetes.runtimes.vm]
+type = "kubevirt"
 # The boot-only containerDisk: kernel, initramfs, guest init and the
 # openshell-sandbox boundary. The workload's userland comes from the
 # sandbox's own image (below), never from this one.
