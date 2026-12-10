@@ -142,9 +142,10 @@ let
   # base and its layers, plus the kernel, initrd and inputs disk. tmachine
   # builds `tmachine-envs.<name>` when it starts the environment, so a job
   # fetches only this environment's base, layers and inputs disk. The disk is
-  # a multi-GB sparse file that is quick to assemble and wouldn't stay sparse
-  # in a binary cache, so it is never substituted or pushed (see the
-  # setup-nix action's push filter).
+  # stored as qcow2, which holds only the used blocks of the sparse ext4 image
+  # (Nix reads every byte of an output to hash and scan it). It is quick to
+  # assemble, so it is never substituted or pushed (see the setup-nix
+  # action's push filter).
   environmentDisk =
     {
       name,
@@ -158,13 +159,15 @@ let
         allowSubstitutes = false;
         nativeBuildInputs = [
           tmachine
+          qemu
           pkgs.e2fsprogs
           pkgs.libarchive
         ];
       }
       ''
         mkdir "$out"
-        tmachine assemble --output "$out/rootfs.ext4" ${image}/rootfs.tar.zst ${pkgs.lib.escapeShellArgs layers}
+        tmachine assemble --output rootfs.ext4 ${image}/rootfs.tar.zst ${pkgs.lib.escapeShellArgs layers}
+        qemu-img convert -O qcow2 rootfs.ext4 "$out/rootfs.qcow2"
         ln -s ${image}/vmlinuz "$out/vmlinuz"
         ln -s ${image}/initrd "$out/initrd"
         ${pkgs.lib.optionalString (inputsDisk != null) ''ln -s ${inputsDisk} "$out/inputs.ext4"''}

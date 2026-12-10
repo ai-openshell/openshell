@@ -6,28 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BackingFormat {
-    Raw,
-    Qcow2,
-}
-
-impl BackingFormat {
-    pub(super) fn from_path(path: &Path) -> Self {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("ext4" | "raw" | "img") => Self::Raw,
-            _ => Self::Qcow2,
-        }
-    }
-
-    fn as_qemu_arg(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::Qcow2 => "qcow2",
-        }
-    }
-}
-
 pub(super) struct QemuImage {
     path: PathBuf,
 }
@@ -38,11 +16,10 @@ impl QemuImage {
             return Ok(Self { path });
         }
 
-        let format = BackingFormat::from_path(base_image);
         let base_image = std::fs::canonicalize(base_image)
             .with_context(|| format!("canonicalize backing disk {}", base_image.display()))?;
         let status = Command::new("qemu-img")
-            .args(["create", "-f", "qcow2", "-F", format.as_qemu_arg(), "-b"])
+            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
             .arg(&base_image)
             .arg(&path)
             .status()

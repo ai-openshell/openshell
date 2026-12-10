@@ -10,8 +10,8 @@ use tokio::process::Command;
 use crate::config::Environment;
 
 /// An environment's boot files, built by the flake's
-/// `tmachine-envs.<environment>` attribute: the sparse `rootfs.ext4` setup
-/// disk assembled from its layers, the distro kernel and initrd, and its
+/// `tmachine-envs.<environment>` attribute: the qcow2 setup disk assembled
+/// from its layers, the distro kernel and initrd, and its
 /// read-only inputs disk if it has one.
 #[derive(Clone, Debug)]
 pub struct EnvironmentDisk {
@@ -26,7 +26,7 @@ impl EnvironmentDisk {
     }
 
     pub fn rootfs(&self) -> PathBuf {
-        self.dir.join("rootfs.ext4")
+        self.dir.join("rootfs.qcow2")
     }
 
     pub(super) fn kernel(&self) -> PathBuf {

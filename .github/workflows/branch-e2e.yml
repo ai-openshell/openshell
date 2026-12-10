@@ -358,6 +358,30 @@ jobs:
 
   # Test inputs don't depend on the packages, so build them while the packages
   # build instead of in prepare-integration.
+  # Build tmachine and the runner once and push them to Cachix, so the matrix
+  # jobs substitute them instead of each compiling tmachine (which builds
+  # every environment's setup disk) from source.
+  build-tmachine:
+    name: Build tmachine
+    needs: [pr_metadata]
+    if: needs.pr_metadata.outputs.run_integration == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.pr_metadata.outputs.sha }}
+      - uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Build tmachine and the test runner
+        run: |
+          nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
+            || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
+
   build-tmachine-test-inputs:
     name: Build tmachine test inputs
     needs: [pr_metadata]
@@ -397,7 +421,7 @@ jobs:
           if-no-files-found: error
 
   prepare-integration:
-    needs: [pr_metadata, build-binaries-linux, build-images, build-deb, build-rpm, build-tmachine-test-inputs, build-external-drivers]
+    needs: [pr_metadata, build-binaries-linux, build-images, build-deb, build-rpm, build-tmachine, build-tmachine-test-inputs, build-external-drivers]
     if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
