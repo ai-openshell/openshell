@@ -230,7 +230,7 @@ pub fn install_default_context(context: CryptoContext) -> Result<(), CryptoError
 
 /// Fill bytes using the application backend.
 pub fn fill_random(output: &mut [u8]) -> Result<(), CryptoError> {
-    default_context().backend().fill_random(output)
+    try_default_context()?.backend().fill_random(output)
 }
 
 /// Generate a fixed-size random value.
@@ -242,7 +242,7 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
 
 /// Create an incremental SHA-256 computation.
 pub fn sha256_digest() -> Result<Box<dyn Digest>, CryptoError> {
-    default_context().backend().sha256_digest()
+    try_default_context()?.backend().sha256_digest()
 }
 
 /// Compute SHA-256 using the selected implementation.
