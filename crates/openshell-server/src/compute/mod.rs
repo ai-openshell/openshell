@@ -4,6 +4,8 @@
 //! Gateway-owned compute orchestration over a pluggable compute backend.
 
 pub mod driver_config;
+mod external_shared_supervision;
+pub use external_shared_supervision::ExternalSharedSupervisionOptions;
 mod image_update;
 pub mod lease;
 mod mutation_guard;
@@ -33,8 +35,11 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+#[cfg(test)]
+use openshell_core::extension_protocol::gateway_metadata;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    COMPUTE_SHARED_SUPERVISION, ExtensionFamily, NegotiatedExtension, compute_gateway_metadata,
+    negotiate,
 };
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
@@ -1094,6 +1099,7 @@ struct RemoteComputeDriver {
     app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
+    gateway_metadata: openshell_core::proto::extension::v1::PeerMetadata,
 }
 
 type RemoteComputeDriverClient = ComputeDriverClient<
@@ -1101,12 +1107,16 @@ type RemoteComputeDriverClient = ComputeDriverClient<
 >;
 
 impl RemoteComputeDriver {
-    fn new(channel: Channel) -> Self {
+    fn new(
+        channel: Channel,
+        gateway_metadata: openshell_core::proto::extension::v1::PeerMetadata,
+    ) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
+            gateway_metadata,
         }
     }
 
@@ -1124,7 +1134,7 @@ impl RemoteComputeDriver {
         let current = self
             .client()
             .get_capabilities(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+                gateway: Some(self.gateway_metadata.clone()),
             })
             .await?
             .into_inner();
@@ -1364,6 +1374,7 @@ pub struct ComputeRuntime {
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
     dedicated_warm_supervision: Option<openshell_supervisor_control::SharedSupervision>,
+    external_shared_supervision: Option<external_shared_supervision::ExternalSharedSupervision>,
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
     lifecycle_changed: Arc<OnceLock<LifecycleChanged>>,
     #[cfg(test)]
@@ -1411,7 +1422,33 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let gateway = gateway_metadata(ExtensionFamily::Compute);
+        Self::from_driver_with_external_shared_supervision(
+            driver_name,
+            driver,
+            driver_process,
+            store,
+            sandbox_index,
+            sandbox_watch_bus,
+            tracing_log_bus,
+            supervisor_sessions,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn from_driver_with_external_shared_supervision(
+        driver_name: String,
+        driver: SharedComputeDriver,
+        driver_process: Option<Arc<ManagedDriverProcess>>,
+        store: Arc<Store>,
+        sandbox_index: SandboxIndex,
+        sandbox_watch_bus: SandboxWatchBus,
+        tracing_log_bus: TracingLogBus,
+        supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        external_shared_supervision: Option<ExternalSharedSupervisionOptions>,
+    ) -> Result<Self, ComputeError> {
+        let gateway = compute_gateway_metadata(external_shared_supervision.is_some());
         let capabilities = driver
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway.clone()),
@@ -1429,6 +1466,16 @@ impl ComputeRuntime {
             capabilities.extension.clone(),
         )
         .map_err(|error| ComputeError::Message(error.to_string()))?;
+        let driver_supports_shared_supervision = negotiated_extension
+            .supported_capabilities
+            .iter()
+            .any(|capability| capability == COMPUTE_SHARED_SUPERVISION);
+        let external_shared_supervision = external_shared_supervision
+            .filter(|_| driver_supports_shared_supervision)
+            .map(external_shared_supervision::ExternalSharedSupervision::new);
+        let supervisor_host = external_shared_supervision
+            .as_ref()
+            .map(|supervision| supervision.controller().clone());
         info!(
             configured_driver = %driver_name,
             advertised_driver = %capabilities.driver_name,
@@ -1482,8 +1529,9 @@ impl ComputeRuntime {
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
-            supervisor_host: None,
+            supervisor_host,
             dedicated_warm_supervision: None,
+            external_shared_supervision,
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -1658,6 +1706,7 @@ impl ComputeRuntime {
         self.lifecycle_gates.entry_count()
     }
 
+    #[cfg(test)]
     pub(crate) async fn new_remote_driver(
         endpoint: AcquiredRemoteDriverEndpoint,
         store: Arc<Store>,
@@ -1666,8 +1715,31 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
-        Self::from_driver(
+        Self::new_remote_driver_with_shared_supervision(
+            endpoint,
+            store,
+            sandbox_index,
+            sandbox_watch_bus,
+            tracing_log_bus,
+            supervisor_sessions,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_remote_driver_with_shared_supervision(
+        endpoint: AcquiredRemoteDriverEndpoint,
+        store: Arc<Store>,
+        sandbox_index: SandboxIndex,
+        sandbox_watch_bus: SandboxWatchBus,
+        tracing_log_bus: TracingLogBus,
+        supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        external_shared_supervision: Option<ExternalSharedSupervisionOptions>,
+    ) -> Result<Self, ComputeError> {
+        let gateway = compute_gateway_metadata(external_shared_supervision.is_some());
+        let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel, gateway));
+        Self::from_driver_with_external_shared_supervision(
             endpoint.name,
             driver.clone(),
             endpoint.driver_process,
@@ -1676,6 +1748,7 @@ impl ComputeRuntime {
             sandbox_watch_bus,
             tracing_log_bus,
             supervisor_sessions,
+            external_shared_supervision,
         )
         .await
         .map(|runtime| {
@@ -1791,6 +1864,7 @@ impl ComputeRuntime {
             resume: resume.is_some(),
             restart_if_restore_fails: resume.unwrap_or(false),
             sandbox: Some(driver_sandbox),
+            shared_supervision: None,
         })
     }
 
@@ -2262,10 +2336,54 @@ impl ComputeRuntime {
         {
             spec.sandbox_token = token;
         }
-        if let Some(spec) = driver_sandbox.spec.as_mut() {
-            spec.await_main_process_attachment = await_main_process_attachment;
-            spec.launch_authentication = launch_authentication.unwrap_or_default();
-        }
+        let prepared_shared_launch = if let Some(ext) = self.external_shared_supervision.as_ref() {
+            let encoded = match launch_authentication.as_deref() {
+                Some(bytes) if !bytes.is_empty() => bytes,
+                _ => {
+                    return Err(self
+                        .compensate_failed_create(
+                            &sandbox,
+                            lifecycle_guard,
+                            None,
+                            Status::failed_precondition(
+                                "gateway shared supervision requires gateway launch signing",
+                            ),
+                        )
+                        .await);
+                }
+            };
+            let Ok(authentication) = serde_json::from_slice(encoded) else {
+                return Err(self
+                    .compensate_failed_create(
+                        &sandbox,
+                        lifecycle_guard,
+                        None,
+                        Status::internal("invalid sandbox launch authentication"),
+                    )
+                    .await);
+            };
+            match ext.prepare_launch(&sandbox, &driver_sandbox, authentication) {
+                Ok(prepared) => {
+                    if let Some(spec) = driver_sandbox.spec.as_mut() {
+                        spec.await_main_process_attachment = await_main_process_attachment;
+                        spec.launch_authentication.clear();
+                        spec.shared_supervision = Some(Box::new(prepared.proto()));
+                    }
+                    Some(Box::new(prepared))
+                }
+                Err(status) => {
+                    return Err(self
+                        .compensate_failed_create(&sandbox, lifecycle_guard, None, status)
+                        .await);
+                }
+            }
+        } else {
+            if let Some(spec) = driver_sandbox.spec.as_mut() {
+                spec.await_main_process_attachment = await_main_process_attachment;
+                spec.launch_authentication = launch_authentication.unwrap_or_default();
+            }
+            None
+        };
         let result = Box::pin(self.await_provisioning_operation(
             &sandbox,
             self.driver.call_owned(
@@ -2337,7 +2455,26 @@ impl ComputeRuntime {
                 "image preparation deadline expired",
             ));
         }
-        let runtime_identity = response.into_inner().runtime_identity;
+        let create_response = response.into_inner();
+        let runtime_identity = create_response.runtime_identity;
+        if let (Some(ext), Some(prepared)) = (
+            self.external_shared_supervision.as_ref(),
+            prepared_shared_launch,
+        ) {
+            let Some(shared_runtime) = create_response.shared_supervision else {
+                let status = Status::internal(
+                    "compute driver omitted shared_supervision runtime metadata",
+                );
+                return Err(self
+                    .compensate_failed_create(&sandbox, lifecycle_guard, Some(sandbox_guard), status)
+                    .await);
+            };
+            if let Err(status) = Box::pin(ext.publish_launch(*prepared, shared_runtime)).await {
+                return Err(self
+                    .compensate_failed_create(&sandbox, lifecycle_guard, Some(sandbox_guard), status)
+                    .await);
+            }
+        }
         if let Some(committed) = committed_warm_binding(&sandbox) {
             if committed != runtime_identity {
                 return Err(Status::internal(
@@ -3148,7 +3285,7 @@ impl ComputeRuntime {
         let expected_runtime_identity = sandbox_compute_runtime_identity(&previous);
         // One owned operation covers both calls. A NotFound response alone
         // does not end ownership while the recovery create can still run.
-        let recreate = if provisioning_deadline::timed_out(&previous) {
+        let mut recreate = if provisioning_deadline::timed_out(&previous) {
             let mut driver_sandbox = self.driver_sandbox_for_launch(&starting)?;
             if let Some(spec) = driver_sandbox.spec.as_mut() {
                 spec.launch_authentication
@@ -3162,8 +3299,35 @@ impl ComputeRuntime {
         // The request (including its durable provisioning snapshot) is always
         // reconstructed from the gateway's record; never let a driver derive
         // provisioning input from mutable runtime inspection output.
-        let request =
+        let mut request =
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
+        let prepared_shared_launch = if let Some(ext) = self.external_shared_supervision.as_ref() {
+            ext.withdraw_sandbox(&sandbox_id);
+            if request.launch_authentication.is_empty() {
+                return Err(Status::failed_precondition(
+                    "gateway shared supervision requires gateway launch signing",
+                ));
+            }
+            let authentication = serde_json::from_slice(&request.launch_authentication)
+                .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
+            let driver_sandbox = request
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| Status::internal("start request missing driver sandbox snapshot"))?;
+            let prepared = ext.prepare_launch(&starting, driver_sandbox, authentication)?;
+            let proto = prepared.proto();
+            request.launch_authentication.clear();
+            request.shared_supervision = Some(proto.clone());
+            if let Some(recreate_sandbox) = recreate.as_mut()
+                && let Some(spec) = recreate_sandbox.spec.as_mut()
+            {
+                spec.launch_authentication.clear();
+                spec.shared_supervision = Some(Box::new(proto));
+            }
+            Some(Box::new(prepared))
+        } else {
+            None
+        };
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
         let result = Box::pin(self.await_provisioning_operation(&starting, async move {
@@ -3186,9 +3350,11 @@ impl ComputeRuntime {
                                     .create_sandbox(Request::new(CreateSandboxRequest {
                                         sandbox: Some(driver_sandbox),
                                     }))
-                                    .await?;
+                                    .await?
+                                    .into_inner();
                                 Ok(tonic::Response::new(StartSandboxResponse {
-                                    runtime_identity: response.into_inner().runtime_identity,
+                                    runtime_identity: response.runtime_identity,
+                                    shared_supervision: response.shared_supervision,
                                 }))
                             },
                         )
@@ -3202,7 +3368,36 @@ impl ComputeRuntime {
         match result {
             Ok((response, starting)) => {
                 provisioning_operation::ensure_current_result(&starting, &starting)?;
-                let runtime_identity = response.into_inner().runtime_identity;
+                let start_response = response.into_inner();
+                let runtime_identity = start_response.runtime_identity;
+                if let (Some(ext), Some(prepared)) = (
+                    self.external_shared_supervision.as_ref(),
+                    prepared_shared_launch,
+                ) {
+                    let Some(shared_runtime) = start_response.shared_supervision else {
+                        let status = Status::internal(
+                            "compute driver omitted shared_supervision runtime metadata",
+                        );
+                        return Err(self
+                            .compensate_successful_start(
+                                &lifecycle_guard,
+                                &starting,
+                                &previous,
+                                status,
+                            )
+                            .await);
+                    };
+                    if let Err(status) = Box::pin(ext.publish_launch(*prepared, shared_runtime)).await {
+                        return Err(self
+                            .compensate_successful_start(
+                                &lifecycle_guard,
+                                &starting,
+                                &previous,
+                                status,
+                            )
+                            .await);
+                    }
+                }
                 if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
                     let status =
                         Status::internal("compute driver did not return a runtime identity");
@@ -7059,6 +7254,9 @@ impl ComputeRuntime {
     }
 
     async fn cleanup_sandbox_owned_records(&self, sandbox: &Sandbox) -> Result<(), String> {
+        if let Some(ext) = self.external_shared_supervision.as_ref() {
+            ext.withdraw_sandbox(sandbox.object_id());
+        }
         // Keep private update intent until atomic sandbox removal: a cleanup
         // failure or CAS conflict must leave evidence for the deletion retry.
         self.cleanup_ssh_identity(sandbox)
@@ -7233,6 +7431,9 @@ impl ComputeRuntime {
     }
 
     async fn cleanup_stopped_sandbox_sessions(&self, sandbox: &Sandbox) -> Result<(), String> {
+        if let Some(ext) = self.external_shared_supervision.as_ref() {
+            ext.withdraw_sandbox(sandbox.object_id());
+        }
         // Disconnect first so a store failure cannot leave the stopped
         // sandbox reachable through an existing supervisor stream. Both
         // operations are idempotent and are retried for durable Stopped
@@ -8057,6 +8258,7 @@ pub fn driver_sandbox_spec_from_public(
         }),
         launch_authentication: Vec::new(),
         isolation_backend: None,
+        shared_supervision: None,
     })
 }
 
@@ -9416,6 +9618,7 @@ impl ComputeDriver for NoopTestDriver {
                     .map_or_else(String::new, |(_, runtime_identity)| {
                         runtime_identity.clone()
                     }),
+                shared_supervision: None,
             },
         ))
     }
@@ -9444,6 +9647,7 @@ impl ComputeDriver for NoopTestDriver {
                     .map_or_else(String::new, |(_, runtime_identity)| {
                         runtime_identity.clone()
                     }),
+                shared_supervision: None,
             },
         ))
     }
@@ -9596,6 +9800,7 @@ pub fn new_test_runtime_with_driver(
         supervisor_otlp_tls: Arc::new(OnceLock::new()),
         supervisor_host: None,
         dedicated_warm_supervision: None,
+        external_shared_supervision: None,
         service_route_index: Arc::new(OnceLock::new()),
         lifecycle_changed: Arc::new(OnceLock::new()),
         #[cfg(test)]
@@ -10901,6 +11106,7 @@ mod tests {
                     .lock()
                     .expect("runtime identity lock poisoned")
                     .clone(),
+                shared_supervision: None,
             }))
         }
 
@@ -10992,6 +11198,7 @@ mod tests {
                         .lock()
                         .expect("runtime identity lock poisoned")
                         .clone(),
+                    shared_supervision: None,
                 })),
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
@@ -11140,6 +11347,7 @@ mod tests {
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            external_shared_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             sandbox_update_conflict_hook: Arc::new(
@@ -19902,7 +20110,10 @@ mod tests {
             .await
             .expect("connect over the named pipe");
         assert_eq!(endpoint.name, "pipe-test");
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote = RemoteComputeDriver::new(
+            endpoint.channel,
+            gateway_metadata(ExtensionFamily::Compute),
+        );
         let capabilities = remote
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
@@ -19938,7 +20149,10 @@ mod tests {
             connect_remote_compute_driver_trusting("reconnect-test", Path::new(&pipe), owner)
                 .await
                 .expect("connect over the named pipe");
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote = RemoteComputeDriver::new(
+            endpoint.channel,
+            gateway_metadata(ExtensionFamily::Compute),
+        );
         let capabilities = || {
             remote.get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
@@ -20050,7 +20264,10 @@ mod tests {
         let endpoint = connect_remote_compute_driver("external-test", &socket_path)
             .await
             .unwrap();
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote = RemoteComputeDriver::new(
+            endpoint.channel,
+            gateway_metadata(ExtensionFamily::Compute),
+        );
         let sandbox = DriverSandbox {
             id: "sb-trace".to_string(),
             name: "trace-sandbox".to_string(),
@@ -20684,6 +20901,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             resume: false,
             restart_if_restore_fails: false,
             sandbox: None,
+            shared_supervision: None,
         };
         let with_snapshot = StartSandboxRequest {
             sandbox: Some(DriverSandbox {
@@ -20721,7 +20939,10 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         let endpoint = connect_remote_compute_driver("external-test", &socket_path)
             .await
             .unwrap();
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote = RemoteComputeDriver::new(
+            endpoint.channel,
+            gateway_metadata(ExtensionFamily::Compute),
+        );
         remote
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),

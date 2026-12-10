@@ -171,7 +171,10 @@ impl ComputeDriver for ComputeDriverService {
                         self.driver.create_sandbox(&sandbox).await.map_err(|e| {
                             Status::from(openshell_core::ComputeDriverError::from(e))
                         })?;
-                    Ok(Response::new(CreateSandboxResponse { runtime_identity }))
+                    Ok(Response::new(CreateSandboxResponse {
+                        runtime_identity,
+                        shared_supervision: None,
+                    }))
                 }),
         )
         .await
@@ -228,7 +231,10 @@ impl ComputeDriver for ComputeDriverService {
                     .map_err(|error| {
                         Status::from(openshell_core::ComputeDriverError::from(error))
                     })?;
-                    Ok(Response::new(StartSandboxResponse { runtime_identity }))
+                    Ok(Response::new(StartSandboxResponse {
+                        runtime_identity,
+                        shared_supervision: None,
+                    }))
                 }),
         )
         .await
