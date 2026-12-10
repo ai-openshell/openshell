@@ -64,8 +64,9 @@ pub(super) async fn load_denials(
     sandbox_id: &str,
 ) -> Result<Vec<NetworkDenial>, Status> {
     let limit = u32::try_from(MAX_DENIALS_PER_SANDBOX + 1).unwrap_or(u32::MAX);
-    let records = store
-        .list_by_scope(NETWORK_DENIAL_OBJECT_TYPE, sandbox_id, limit, 0)
+    // Boxed: the store future is large, and every sandbox config read
+    // awaits this one.
+    let records = Box::pin(store.list_by_scope(NETWORK_DENIAL_OBJECT_TYPE, sandbox_id, limit, 0))
         .await
         .map_err(|e| Status::internal(format!("list network denials failed: {e}")))?;
     let mut denials = BTreeSet::new();
