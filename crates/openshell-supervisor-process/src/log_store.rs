@@ -450,11 +450,26 @@ impl LocalLogStore {
 
     fn write_record(&mut self, record: &Record, encoded: &[u8]) -> io::Result<()> {
         if let Some(budget) = self.budget.clone() {
-            while let Err(error) = budget.reserve(encoded.len() as u64) {
-                if self.segments.len() <= 1 {
-                    return Err(error);
+            loop {
+                // A retained segment can exceed a newly lowered quota. Rotate
+                // and reclaim it before reserving, otherwise a sole segment
+                // can prevent all future writes from reaching normal rotation.
+                if self.segments.len() == 1
+                    && self.segments.front().is_some_and(|segment| {
+                        segment.bytes > self.limits.disk_bytes || segment.bytes > budget.limit()
+                    })
+                {
+                    self.rotate_segment(record)?;
+                    self.evict_front_segment()?;
+                    self.trim_disk()?;
                 }
-                self.evict_front_segment()?;
+                match budget.reserve(encoded.len() as u64) {
+                    Ok(()) => break,
+                    Err(error) if self.segments.len() <= 1 => return Err(error),
+                    Err(_) => {
+                        self.evict_front_segment()?;
+                    }
+                }
             }
         }
         // Keep a failed write's reservation conservatively until root recovery;
@@ -476,17 +491,7 @@ impl LocalLogStore {
                     >= self.limits.segment_age.as_millis())
         });
         if rotate {
-            self.sync()?;
-            let path = self
-                .directory
-                .join(format!("segment-{:020}.jsonl", record.sequence));
-            self.active = Some(private_file(&path, true)?);
-            self.segments.push_back(Segment {
-                path,
-                first: record.sequence,
-                bytes: 0,
-                opened_at_ms: record.ingested_at_ms,
-            });
+            self.rotate_segment(record)?;
         }
         self.active
             .as_mut()
@@ -497,6 +502,21 @@ impl LocalLogStore {
             .expect("active segment exists")
             .bytes += encoded.len() as u64;
         self.trim_disk()
+    }
+
+    fn rotate_segment(&mut self, record: &Record) -> io::Result<()> {
+        self.sync()?;
+        let path = self
+            .directory
+            .join(format!("segment-{:020}.jsonl", record.sequence));
+        self.active = Some(private_file(&path, true)?);
+        self.segments.push_back(Segment {
+            path,
+            first: record.sequence,
+            bytes: 0,
+            opened_at_ms: record.ingested_at_ms,
+        });
+        Ok(())
     }
 
     /// Sync the active file. A surviving filesystem is still required for recovery.
@@ -927,6 +947,85 @@ mod tests {
         assert_eq!(store.segments.len(), 1);
         assert!(store.segments[0].bytes <= store.limits.segment_bytes);
         assert_eq!(store.evicted_records, 1);
+    }
+
+    #[test]
+    fn reduced_root_quota_reclaims_an_oversized_sole_segment_before_live_writes() {
+        const ROOT_BYTES: u64 = 1024 * 1024;
+        for reduce_sandbox_limits in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut original = open(root.path(), Limits::default());
+            let first = original.append_log(line(&"x".repeat(4096)), None).unwrap();
+            for _ in 1..320 {
+                original.append_log(line(&"x".repeat(4096)), None).unwrap();
+            }
+            let last = original.tail(1)[0].clone();
+            assert_eq!(original.segments.len(), 1);
+            assert!(original.segments[0].bytes > ROOT_BYTES);
+            original.sync().unwrap();
+            drop(original);
+
+            let limits = if reduce_sandbox_limits {
+                Limits {
+                    segment_bytes: 128 * 1024,
+                    disk_bytes: ROOT_BYTES,
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let budget = budget::DiskBudget::for_root(root.path(), ROOT_BYTES).unwrap();
+            let mut store =
+                LocalLogStore::open_with_budget(root.path(), "sb-a", limits, Some(budget.clone()))
+                    .unwrap();
+            assert!(budget.used() > ROOT_BYTES);
+            let next = store
+                .append_log(line("live after quota reduction"), None)
+                .unwrap();
+            assert_eq!(next.epoch, last.epoch);
+            assert_eq!(next.sequence, last.sequence + 1);
+            assert_eq!(store.segments.len(), 1);
+            assert!(budget.used() <= ROOT_BYTES);
+            assert_eq!(
+                store.read_after(None, 10).unwrap().records[0].cursor(),
+                next.cursor()
+            );
+            assert_eq!(
+                store
+                    .read_after(Some(&first.cursor()), 10)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(store.evicted_records, last.sequence);
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || {
+                store.report_retention_evictions().unwrap();
+                assert!(handle.render().contains(&format!(
+                    "openshell_supervisor_log_evicted_records_total {}",
+                    last.sequence
+                )));
+            });
+            let mut other = LocalLogStore::open_with_budget(
+                root.path(),
+                "sb-b",
+                Limits::default(),
+                Some(budget.clone()),
+            )
+            .unwrap();
+            other.append_platform(PlatformEvent::default()).unwrap();
+            assert!(budget.used() <= ROOT_BYTES);
+            drop(other);
+            drop(store);
+            let reopened = open(root.path(), Limits::default());
+            assert!(
+                reopened
+                    .tail(10)
+                    .iter()
+                    .any(|record| record.cursor() == next.cursor())
+            );
+        }
     }
 
     fn open(root: &Path, limits: Limits) -> LocalLogStore {
