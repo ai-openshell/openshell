@@ -33,7 +33,7 @@ on:
         required: false
         type: string
         default: >-
-          [{"suite":"rust-docker","cmd":"mise run --no-deps --skip-deps e2e:rust","apt_packages":"openssh-client","mcp":false},{"suite":"oci-image","cmd":"mise run --no-deps --skip-deps e2e:oci-image","apt_packages":"openssh-client","mcp":false},{"suite":"mcp","cmd":"mise run --no-deps --skip-deps e2e:mcp","apt_packages":"","mcp":true}]
+          [{"suite":"rust-docker","cmd":"mise run --no-deps --skip-deps e2e:rust","apt_packages":"openssh-client"},{"suite":"oci-image","cmd":"mise run --no-deps --skip-deps e2e:oci-image","apt_packages":"openssh-client"}]
 
 permissions:
   actions: read
@@ -87,15 +87,6 @@ jobs:
         with:
           images: sandbox supervisor
 
-      - name: Check out MCP conformance tests
-        if: matrix.mcp
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: modelcontextprotocol/conformance
-          ref: b9041ea41b0188581803459dbae71bc7e02fd995
-          path: .cache/mcp-conformance
-          persist-credentials: false
-
       - name: Install OS test dependencies
         if: matrix.apt_packages != ''
         shell: bash
@@ -113,5 +104,4 @@ jobs:
       - name: Run tests
         env:
           NEXTEST_TEST_THREADS: "4"
-          OPENSHELL_MCP_CONFORMANCE_CLIENT_IMAGE: ${{ format('openshell-mcp-conformance-client:{0}', inputs.image-tag) }}
         run: ${{ matrix.cmd }}

@@ -302,10 +302,18 @@ rec {
         --tag openshell/e2e-python:dev \
         e2e/workload
 
+      docker build \
+        --platform linux/${dockerArch} \
+        --tag openshell/e2e-mcp-conformance:dev \
+        tests/suites/features/mcp-conformance/image
+
       mkdir -p artifacts/images
       docker save \
         --output artifacts/images/openshell-e2e-python-dev.tar \
         openshell/e2e-python:dev
+      docker save \
+        --output artifacts/images/openshell-e2e-mcp-conformance-dev.tar \
+        openshell/e2e-mcp-conformance:dev
     '';
   };
 

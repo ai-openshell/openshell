@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "mcp-conformance"
+description = "Features suite: the upstream MCP conformance client scenarios through the sandbox MCP proxy"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "mcp-conformance"
+path = "tests/mcp_conformance.rs"
+harness = false
+
+[dependencies]
+container-engine-support = { path = "../../../support/container-engine" }
+host-server-support = { path = "../../../support/host-server" }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

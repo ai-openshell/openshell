@@ -54,6 +54,7 @@ suites:
   features/gateway-mtls:              { family: features, package: gateway-mtls }
   features/host-gateway:              { family: features, package: host-gateway }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
+  features/mcp-conformance:           { family: features, package: mcp-conformance }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
   features/oci-image:                 { family: features, package: oci-image }
   features/ocsf:                      { family: features, package: ocsf }
@@ -94,6 +95,7 @@ rows:
   - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: deb }
   - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: deb }
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: deb }
+  - { suite: features/mcp-conformance,           environment: ubuntu-docker-rootful-mcp-conformance,       installer: deb }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: deb }
   - { suite: features/oidc-auth,                 environment: ubuntu-docker-rootful-oidc,                  installer: deb }
   # Podman.
