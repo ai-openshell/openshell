@@ -206,7 +206,10 @@ Its permits give every Cedar sandbox a baseline, and its forbids are
 fleet-wide guardrails no sandbox can remove: the gateway marks each enforced
 `forbid` `@guardrail` when it composes the layer, and a request a guardrail
 denies is blocked on every path, including a path the sandbox's own policy
-puts in audit mode, where other denials are logged and forwarded. Each format's gateway-wide
+puts in audit mode, where other denials are logged and forwarded. That holds
+when the guardrail matches only one combination of a request's repeated
+query values or one of its GraphQL operations, after another policy denied
+an earlier one. Each format's gateway-wide
 policy applies only to sandboxes of that format, so a Cedar sandbox never
 receives the gateway-wide YAML policy, on first launch, on restart, or while
 it runs, and a sandbox's format holds for its lifetime. Unlike a
@@ -348,12 +351,13 @@ check that is busy, times out, or has no solver sends the proposal to a
 human; it never blocks delivery or enforcement.
 
 An automatic approval is bound to the inputs it checked: the version of each
-ceiling, the schema, the permit, and the solver. It records them, and cached
-answers are keyed by them. The grant commits only if those ceiling versions
-are still current, in the same transaction as the revision; otherwise the
-gateway checks again or sends the proposal to a human. The rest of the
-sandbox's policy is not an input, because the check covers only the new
-permit.
+ceiling, the schema, the permit, and the solver for containment, and the
+sandbox's policy revision for the inspection condition, which reads the
+composed policy. It records them, and cached containment answers are keyed
+by the first four. The grant commits only if those ceiling versions and
+that revision are still current, in the same transaction as the revision it
+writes; otherwise the gateway checks again or sends the proposal to a
+human.
 
 Lowering a ceiling can leave existing grants outside it. By default the
 gateway flags them for review; a ceiling can instead ask for them to be
@@ -382,12 +386,14 @@ and undoing it removes the grant.
   endpoint a `NetworkConnect` permit still allows turns off inspection
   there, so the endpoint's requests are no longer decided. It counts as
   widening.
-- A grant, or a removal that counts as widening, is approved automatically
-  when `proposal_approval_mode` is `auto` and it falls inside every ceiling
-  that applies, and otherwise by an operator.
-- Removing a denial always needs an operator. It proposes no permit for the
-  ceiling check to test, and a denial records an operator's decision to
-  revoke access.
+- A grant is approved automatically when `proposal_approval_mode` is
+  `auto` and it falls inside every ceiling that applies, and otherwise by an
+  operator.
+- A removal that counts as widening, and the removal of a denial, always
+  need an operator. The ceiling check tests the permits a change proposes,
+  and a removal proposes none; a denial also records an operator's decision
+  to revoke access. Whether a grant removal narrows is decided against the
+  sandbox's policy revision when it commits.
 - Every change records its origin (an operator, an MCP caller, or a sandbox
   acting for an agent) in its provenance and in the OCSF configuration
   event.
