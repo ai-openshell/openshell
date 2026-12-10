@@ -170,8 +170,8 @@ enum SharedSupervisionErrorCode {
   // is gone or runs a newer generation); nothing was assigned.
   SHARED_SUPERVISION_ERROR_CODE_STALE_GENERATION = 3;
   // The gateway could not check the request against its durable state, or
-  // a stop or suspend of the generation is in flight and may still be
-  // undone. Do not treat the generation as stale; retry with the same
+  // a stop, suspend or delete of the generation is in flight and may still
+  // be undone. Do not treat the generation as stale; retry with the same
   // material.
   SHARED_SUPERVISION_ERROR_CODE_UNAVAILABLE = 4;
 }
@@ -201,8 +201,8 @@ enum SharedRecoveryOutcome {
   // The pool's records match the listing; `revision` is in force.
   SHARED_RECOVERY_OUTCOME_PUBLISHED = 1;
   // The pool's records are not installed yet, launch material could not be
-  // used, a record could not be written, or a stop or suspend of a listed
-  // generation is in flight; run another pass.
+  // used, a record could not be written, or a stop, suspend or delete of a
+  // listed generation is in flight; run another pass.
   SHARED_RECOVERY_OUTCOME_KEPT = 2;
 }
 

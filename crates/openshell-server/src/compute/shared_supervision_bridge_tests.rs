@@ -272,6 +272,7 @@ impl InstancePlacement for InMemoryPlacement {
     fn record_recovered(
         &self,
         assignment: openshell_supervisor_control::proto::SandboxInstanceAssignment,
+        _member: Option<String>,
     ) -> PlacementFuture {
         self.record(assignment);
         Box::pin(async { Ok(()) })
@@ -1227,7 +1228,6 @@ async fn only_records_that_intend_to_run_authorize_their_generation() {
         (SandboxPhase::Suspended, GenerationIntent::Absent),
         (SandboxPhase::Completed, GenerationIntent::Absent),
         (SandboxPhase::Error, GenerationIntent::Absent),
-        (SandboxPhase::Deleting, GenerationIntent::Absent),
     ] {
         let sandbox = stored_sandbox("sandbox-a", "a", &identity, phase);
         store.put_message(&sandbox).await.unwrap();
@@ -1243,6 +1243,47 @@ async fn only_records_that_intend_to_run_authorize_their_generation() {
             "{phase:?}"
         );
     }
+    // Gateway startup restarts a sandbox whose runtime went away underneath
+    // it with the generation it has, so that generation still runs.
+    let mut restartable = stored_sandbox("sandbox-a", "a", &identity, SandboxPhase::Error);
+    restartable
+        .status
+        .get_or_insert_with(Default::default)
+        .conditions
+        .push(openshell_core::proto::SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "False".to_string(),
+            reason: openshell_core::driver_utils::CONDITION_RUNTIME_RESTART.to_string(),
+            message: String::new(),
+            transition_time: None,
+        });
+    store.put_message(&restartable).await.unwrap();
+    assert_eq!(
+        authority.generation_intent("sandbox-a").await.unwrap(),
+        runnable()
+    );
+    assert_eq!(runnable_generation(&restartable), Some(generation.clone()));
+    // A `Deleting` record carries its version, because whether its generation
+    // is gone depends on the delete that committed that version.
+    let deleting = stored_sandbox("sandbox-a", "a", &identity, SandboxPhase::Deleting);
+    store.put_message(&deleting).await.unwrap();
+    let resource_version = store
+        .get_message::<Sandbox>("sandbox-a")
+        .await
+        .unwrap()
+        .unwrap()
+        .metadata
+        .unwrap()
+        .resource_version;
+    assert_ne!(resource_version, 0);
+    assert_eq!(
+        authority.generation_intent("sandbox-a").await.unwrap(),
+        GenerationIntent::Deleting {
+            generation: generation.clone(),
+            resource_version,
+        }
+    );
+    assert_eq!(runnable_generation(&deleting), None);
     let mut marked = stored_sandbox("sandbox-a", "a", &identity, SandboxPhase::Ready);
     marked.metadata.as_mut().unwrap().deletion_time =
         openshell_core::time::timestamp_from_millis(2_000_000).ok();
@@ -1333,6 +1374,126 @@ async fn a_committed_delete_withdraws_the_instance() {
     assert_eq!(
         error_code(&error),
         SharedSupervisionErrorCode::StaleGeneration
+    );
+}
+
+async fn store_phase(store: &Store, sandbox_id: &str, phase: SandboxPhase) {
+    let mut sandbox = store
+        .get_message::<Sandbox>(sandbox_id)
+        .await
+        .unwrap()
+        .unwrap();
+    sandbox.set_phase(phase as i32);
+    store.put_message(&sandbox).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delete_in_flight_keeps_its_generation_until_it_settles() {
+    let (runtime, bridge, supervision, store, launch, state) = lifecycle_fixture().await;
+    bridge.launch(launch.request()).await.unwrap();
+
+    // The gateway's delete marks the fence, commits `Deleting`, and calls the
+    // driver.
+    let fence = runtime.shared_supervision_fence.clone().unwrap();
+    let delete = fence.begin_delete("sandbox-a");
+    store_phase(&store, "sandbox-a", SandboxPhase::Deleting).await;
+
+    // The driver call may still fail, so the generation is neither assignable
+    // nor stale: a launch is retryable and a pass keeps the assignment.
+    let error = bridge.launch(launch.request()).await.unwrap_err();
+    assert_eq!(error_code(&error), SharedSupervisionErrorCode::Unavailable);
+    let result = recover(&bridge, &state, &[launch.candidate(0)]).await;
+    assert_eq!(result.outcome, i32::from(SharedRecoveryOutcome::Kept));
+    assert!(result.stale.is_empty());
+    assert!(supervision.controller().assignment(&launch.route).is_some());
+
+    // The driver call failed: the delete restored the record, then dropped
+    // its mark. The generation runs again and the next pass publishes it.
+    store_phase(&store, "sandbox-a", SandboxPhase::Ready).await;
+    drop(delete);
+    let result = recover(&bridge, &state, &[launch.candidate(0)]).await;
+    assert_eq!(result.outcome, i32::from(SharedRecoveryOutcome::Published));
+    assert!(result.stale.is_empty());
+    assert!(supervision.controller().assignment(&launch.route).is_some());
+
+    // A record left `Deleting` with no delete in flight (an accepted delete,
+    // or one a gateway restart interrupted) is restored by nothing in this
+    // gateway, so its generation is stale.
+    store_phase(&store, "sandbox-a", SandboxPhase::Deleting).await;
+    let error = bridge.launch(launch.request()).await.unwrap_err();
+    assert_eq!(
+        error_code(&error),
+        SharedSupervisionErrorCode::StaleGeneration
+    );
+    let result = recover(&bridge, &state, &[launch.candidate(0)]).await;
+    assert_eq!(result.outcome, i32::from(SharedRecoveryOutcome::Published));
+    assert_eq!(result.stale.len(), 1);
+}
+
+/// Answers each read with the next scripted intent. `shared` says whether
+/// other gateway replicas write the same records.
+struct ScriptedAuthority {
+    reads: StdMutex<std::collections::VecDeque<GenerationIntent>>,
+    shared: bool,
+}
+
+#[tonic::async_trait]
+impl GenerationAuthority for ScriptedAuthority {
+    async fn generation_intent(&self, _sandbox_id: &str) -> Result<GenerationIntent, String> {
+        self.reads
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| "no scripted intent left".to_string())
+    }
+
+    fn shared_with_other_gateways(&self) -> bool {
+        self.shared
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_settles_between_reads_is_not_reported_stale() {
+    let launch = TestLaunch::new("sandbox-a");
+    let deleting = |resource_version| GenerationIntent::Deleting {
+        generation: launch.generation.clone(),
+        resource_version,
+    };
+    let code_after = |reads: Vec<GenerationIntent>, shared: bool| {
+        let bridge = Bridge::new(
+            SupervisionFence::new(pooled_supervision()),
+            Arc::new(ScriptedAuthority {
+                reads: StdMutex::new(reads.into()),
+                shared,
+            }),
+        );
+        let request = launch.request();
+        async move { error_code(&bridge.launch(request).await.unwrap_err()) }
+    };
+
+    // The delete rolled back and dropped its mark after the first read: the
+    // second read is the restored record, and the first one is out of date.
+    let restored = GenerationIntent::Runnable(launch.generation.clone());
+    assert_eq!(
+        code_after(vec![deleting(7), restored], false).await,
+        SharedSupervisionErrorCode::Unavailable
+    );
+    // The same, when a second delete has already committed `Deleting` again.
+    assert_eq!(
+        code_after(vec![deleting(7), deleting(9)], false).await,
+        SharedSupervisionErrorCode::Unavailable
+    );
+    // The record did not change and no delete is marked: nothing restores it.
+    assert_eq!(
+        code_after(vec![deleting(7), deleting(7)], false).await,
+        SharedSupervisionErrorCode::StaleGeneration
+    );
+    // Another replica may own the delete of a record that replicas share, and
+    // it holds no mark here. One read is enough to answer that it may still
+    // be undone.
+    assert_eq!(
+        code_after(vec![deleting(7)], true).await,
+        SharedSupervisionErrorCode::Unavailable
     );
 }
 

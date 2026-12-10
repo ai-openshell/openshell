@@ -74,6 +74,10 @@ and Git from the flake lockfile.
 It uses Buf's `FILE` policy for the `proto/`
 module, covering SDK descriptors and extension contracts. Storage-only protobufs
 remain subject to their separate durability checks.
+The seven reserved field removals in the experimental application-endpoint
+migration (#6363) are explicitly accepted by the checker. This extension requires
+gateway and driver upgrades together. Other driver changes and public APIs remain
+checked, including wire-type changes and any additional field removals.
 
 Branch Checks compares the prospective merge tree with the PR target commit,
 so additions on the target do not look like deletions in an outdated PR. Merge
@@ -220,8 +224,10 @@ images. Release Dev, Release, and Pre-release use the same package installers.
 The feature suites (`tests/suites/features`) and the Docker and Podman driver
 suites (`tests/suites/drivers/{docker,podman}`) run the same way, on the package
 installers; the Podman driver suite's environments merge their Podman settings
-into the packaged gateway's configuration (see `TESTING.md`). The `e2e-podman`
-lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
+into the packaged gateway's configuration (see `TESTING.md`). The Kubernetes
+driver suite (`tests/suites/drivers/kubernetes`) runs each package on the k3s
+installers that configure the chart the way it needs, such as
+`k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`). The `e2e-podman` lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
 only in `Branch E2E Checks`. The manual Integration Tests workflow runs the
 remaining tmachine testsuites, such as `e2e-podman`, and downloads the packages
 selected by its matrix.
@@ -229,22 +235,23 @@ selected by its matrix.
 Three opt-in labels enable the long-running E2E suites:
 
 - `test:e2e` runs the Docker, rootless Podman, Kubernetes, and VM E2E suites
-  with both managed and standalone compute drivers in `Branch E2E Checks`
+  with both managed and standalone compute drivers, plus the Kubernetes
+  credential-driver suites (Kubernetes Secrets and Vault), in
+  `Branch E2E Checks`
 - `test:e2e-kubernetes` runs Kubernetes E2E with the HA Helm overlay
-  (`replicaCount: 2` and bundled PostgreSQL) and the credential-driver suite
-  (Kubernetes Secrets plus Vault) in `Branch E2E Checks`
+  (`replicaCount: 2` and bundled PostgreSQL) in `Branch E2E Checks`
 - `test:e2e:continuity` runs the continuity suites in `Branch E2E Checks`. Apply it
   with `test:e2e`, whose builds it reuses.
 
 GPU E2E is disabled because GitHub-hosted runners have no GPUs. `e2e-gpu-test.yaml` stays in the tree, but no workflow calls it.
 
 When multiple labels are present, `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Runtime-specific reusable workflows define the Docker, Podman, VM, and Kubernetes lanes. Composite actions own the replaceable Podman, KVM, kind, and mise setup. Each lane depends only on the artifact categories it consumes: VM does not wait for container-driver artifacts or supervisor images. Docker, Podman, Rust, Python, MCP, and VM E2E reuse matching prebuilt gateway and CLI binaries instead of compiling debug binaries in test jobs. Standalone-driver lanes additionally reuse driver-free gateway and compute-driver artifacts. Kubernetes managed-driver lanes consume published gateway and supervisor images, while the standalone-driver lane composes its gateway image from prebuilt binaries.
-The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA and credential-driver behavior are under active iteration: failures are visible in the workflow run but do not publish a required CI gate status. `test:e2e:continuity` is optional too.
+The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA behavior is under active iteration: failures are visible in the workflow run but do not publish a required CI gate status. `test:e2e:continuity` is optional too.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
-a disruption survives it. Each row of `e2e-suites.yml` names one disruption:
-`gateway-restart` restarts the gateway, and `upgrade` installs the candidate package
-over the latest published release: the Debian package on Ubuntu and Docker, and the
+a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
+names one disruption: `gateway-restart` restarts the gateway, and `upgrade`
+installs the candidate package over the latest published release: the Debian package on Ubuntu and Docker, and the
 RPM packages on Fedora and Podman. Each upgrade row downloads that release's
 packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
 that `select` resolves once, so a failed download affects only that row. Callers run
@@ -277,10 +284,10 @@ JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 ### Run a subset of the conformance tests
 
 The conformance lanes run the `conformance` crate in `tests/suites/conformance`
-through `.github/workflows/e2e-suites.yml`, which keeps the list of
-environments. To run one suite in one environment from a checkout, build the
-candidate inputs (see [TESTING.md](TESTING.md)) and narrow the tests with a
-nextest filterset:
+through `.github/workflows/e2e-suites.yml`, in the environments that
+`tests/suites/ci-matrix.yaml` lists. To run one suite in one environment from
+a checkout, build the candidate inputs (see [TESTING.md](TESTING.md)) and
+narrow the tests with a nextest filterset:
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -290,26 +297,6 @@ nix run .#openshell-test-runner -- run \
 ```
 
 A local run does not replace the required PR E2E gate.
-
-### Run only the GitHub App provider regression
-
-The GitHub App sandbox regression runs in the curated `e2e:podman:ci` suite
-used by the branch Podman E2E job. It is also independently selectable:
-
-```shell
-OPENSHELL_E2E_PODMAN_TEST=provider_github_app mise run e2e:podman
-```
-
-It builds a tool image with `gh` and Git, then uses a local installation-token
-issuer and authenticated HTTPS API/Git fixture. It checks both clients across
-12 rotations, revocation after reconfiguration, and a fresh process using the
-replacement handle. No live GitHub app or installation is required. It needs
-the wrapper-managed gateway so it can temporarily trust the fixture CA; the
-original gateway configuration is restored afterward. The OAuth counterpart
-remains separately selectable as `provider_refresh_handles`. It uses an HTTP
-fixture and the standard workload image, and supports both wrapper-managed
-gateways and existing gateways selected with `OPENSHELL_GATEWAY_ENDPOINT`.
-It does not install CA trust or restart the gateway.
 
 ## Informational security reports
 

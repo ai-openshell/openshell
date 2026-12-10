@@ -19,7 +19,21 @@
 //!   it to run (not stopped, suspended, completed, failed, or deleting). While
 //!   a stop or suspend is in flight the generation gets no new assignment,
 //!   keeps the one it has, and is not reported stale, because a failed
-//!   transition may restore it.
+//!   transition may restore it. A delete that this gateway owns
+//!   ([`SupervisionFence::begin_delete`]) gets the same answers while it is
+//!   in flight. The pool's sweep of ended generations may still withdraw a
+//!   `Deleting` record's assignment, and the driver's next recovery pass
+//!   records it again if the delete fails.
+//! - What a `Deleting` record with no such delete means depends on who else
+//!   writes the store. When only this gateway does, the record is stale:
+//!   nothing restores it. When gateway replicas share the store, another
+//!   replica's delete holds no mark here, so the record is never stale, and
+//!   its generation becomes stale when the record is removed. A `Deleting`
+//!   record that outlives its delete, as after a gateway restart, then stays
+//!   unsettled until it is removed.
+//! - An `Error` record whose runtime went away underneath it still intends
+//!   its generation to run: gateway startup restarts such a sandbox with the
+//!   generation it has.
 //! - A per-sandbox lock orders local launches with [`SupervisionFence::retire_generation`].
 //!   The pool also checks the durable sandbox version when it publishes an assignment,
 //!   so a stop committed by another replica fences that generation.
@@ -29,7 +43,7 @@
 //!   replacement stream began. Withdrawals check the epoch as well so an old
 //!   stream cannot remove an assignment renewed by its replacement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -95,10 +109,32 @@ struct FenceInner {
     permits: Arc<Semaphore>,
     recovery_passes: Arc<Semaphore>,
     sandboxes: Mutex<SandboxLocks>,
+    /// Sandboxes whose delete this gateway owns and has not settled. The
+    /// sandbox's lifecycle gate admits one such delete at a time.
+    deletes_in_flight: Mutex<HashSet<String>>,
     /// Epoch of the current bridge stream. Held while an assignment or a
     /// recovery publication is applied and while a new stream begins.
     stream: tokio::sync::Mutex<u64>,
     epoch_changes: watch::Sender<u64>,
+}
+
+/// A delete this gateway owns whose driver call may still fail and restore
+/// the record the delete replaced. Dropping it settles the delete for the
+/// bridge, whether the delete completed, rolled back, or was abandoned.
+pub struct DeleteInFlight {
+    fence: SupervisionFence,
+    sandbox_id: String,
+}
+
+impl Drop for DeleteInFlight {
+    fn drop(&mut self) {
+        self.fence
+            .inner
+            .deletes_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.sandbox_id);
+    }
 }
 
 struct SandboxLocks {
@@ -118,6 +154,7 @@ impl SupervisionFence {
                     entries: HashMap::new(),
                     sweep_above: 64,
                 }),
+                deletes_in_flight: Mutex::new(HashSet::new()),
                 stream: tokio::sync::Mutex::new(0),
                 epoch_changes: watch::Sender::new(0),
             }),
@@ -147,6 +184,32 @@ impl SupervisionFence {
             .entries
             .insert(sandbox_id.to_string(), Arc::downgrade(&lock));
         lock
+    }
+
+    /// Mark a delete of `sandbox_id` that this gateway is about to commit.
+    /// Take the mark before the record becomes `Deleting` and hold it until
+    /// the delete has completed or restored the record: while it is held the
+    /// bridge answers that the sandbox's generation is unsettled, not stale.
+    #[must_use]
+    pub fn begin_delete(&self, sandbox_id: &str) -> DeleteInFlight {
+        self.inner
+            .deletes_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(sandbox_id.to_string());
+        DeleteInFlight {
+            fence: self.clone(),
+            sandbox_id: sandbox_id.to_string(),
+        }
+    }
+
+    /// Whether a delete of `sandbox_id` holds its [`Self::begin_delete`] mark.
+    pub(super) fn delete_in_flight(&self, sandbox_id: &str) -> bool {
+        self.inner
+            .deletes_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(sandbox_id)
     }
 
     /// Withdraw the stopped generation from the durable pool and this replica.
@@ -248,13 +311,24 @@ pub fn spawn(
 pub enum GenerationIntent {
     /// The record names this generation and intends it to run.
     Runnable(String),
-    /// A stop or suspend of this generation is in flight. The gateway may
-    /// restore the record it replaced when the driver call fails, so the
+    /// A stop or suspend of this generation is in flight, or a delete that
+    /// this gateway owns or that another gateway replica may own. The gateway
+    /// may restore the record it replaced when the driver call fails, so the
     /// generation is neither assignable nor stale until the transition
     /// settles.
     Unsettled(String),
+    /// The record is `Deleting` at this resource version. The delete that
+    /// committed it restores the record it replaced when its driver call
+    /// fails, so whether the generation is gone depends on whether that
+    /// delete is still in flight. The record alone does not say: `Deleting`
+    /// also outlasts an accepted delete and one a gateway restart interrupted.
+    Deleting {
+        generation: String,
+        resource_version: u64,
+    },
     /// The sandbox does not exist, has no generation, or is in a phase that
-    /// runs none (stopped, suspended, completed, failed, or deleting).
+    /// runs none (stopped, suspended, completed, or failed with no restart
+    /// to come).
     Absent,
 }
 
@@ -265,6 +339,13 @@ pub trait GenerationAuthority: Send + Sync + 'static {
     /// of `sandbox_id`. One read answers it, so the generation and the phase
     /// come from the same version of the record.
     async fn generation_intent(&self, sandbox_id: &str) -> Result<GenerationIntent, String>;
+
+    /// Whether another gateway replica can delete the sandboxes this
+    /// authority reads. Such a delete holds no
+    /// [`SupervisionFence::begin_delete`] mark in this gateway.
+    fn shared_with_other_gateways(&self) -> bool {
+        false
+    }
 }
 
 /// The gateway store as the authority: the persisted generation annotation
@@ -305,20 +386,31 @@ pub fn generation_intent(sandbox: &Sandbox) -> GenerationIntent {
         Ok(SandboxPhase::Stopping | SandboxPhase::Suspending) => {
             GenerationIntent::Unsettled(generation)
         }
-        // `Deleting` reads as absent although a failed delete may also restore
-        // the record: the phase outlasts an accepted delete and an interrupted
-        // one, so waiting for it to settle could keep recovery from finishing.
+        Ok(SandboxPhase::Deleting) => GenerationIntent::Deleting {
+            generation,
+            resource_version: metadata.resource_version,
+        },
+        // Gateway startup restarts a sandbox whose runtime went away
+        // underneath it, and starts it with the generation the record has.
+        // Reading that record as absent would refuse the restart's own launch
+        // and tell the driver to retire what the restart needs.
+        Ok(SandboxPhase::Error) if super::is_recoverable_error_reason(sandbox) => {
+            GenerationIntent::Runnable(generation)
+        }
         _ => GenerationIntent::Absent,
     }
 }
 
 /// The generation `sandbox` intends to run, from its persisted record. `None`
-/// while a stop or suspend is in flight, so nothing new is placed for it.
+/// while a stop, suspend or delete is in flight, so nothing new is placed
+/// for it.
 #[must_use]
 pub fn runnable_generation(sandbox: &Sandbox) -> Option<String> {
     match generation_intent(sandbox) {
         GenerationIntent::Runnable(generation) => Some(generation),
-        GenerationIntent::Unsettled(_) | GenerationIntent::Absent => None,
+        GenerationIntent::Unsettled(_)
+        | GenerationIntent::Deleting { .. }
+        | GenerationIntent::Absent => None,
     }
 }
 
@@ -333,6 +425,10 @@ impl GenerationAuthority for StoreGenerationAuthority {
         Ok(sandbox
             .as_ref()
             .map_or(GenerationIntent::Absent, generation_intent))
+    }
+
+    fn shared_with_other_gateways(&self) -> bool {
+        !self.store.is_single_replica()
     }
 }
 
@@ -829,18 +925,55 @@ impl Bridge {
             .map_err(|error| bridge_error(SharedSupervisionErrorCode::Unavailable, error))
     }
 
+    /// The gateway's intent for `sandbox_id`, with a `Deleting` record
+    /// resolved against the deletes this gateway has in flight. Never returns
+    /// [`GenerationIntent::Deleting`].
+    async fn settled_intent(&self, sandbox_id: &str) -> Result<GenerationIntent, String> {
+        let intent = self.authority.generation_intent(sandbox_id).await?;
+        let GenerationIntent::Deleting {
+            generation,
+            resource_version,
+        } = intent
+        else {
+            return Ok(intent);
+        };
+        // The delete that owns the record may still fail and restore it.
+        if self.fence.delete_in_flight(sandbox_id) {
+            return Ok(GenerationIntent::Unsettled(generation));
+        }
+        // Another replica's delete holds no mark here, and the record does not
+        // say whether its delete can still be undone. The generation is stale
+        // once that record is removed.
+        if self.authority.shared_with_other_gateways() {
+            return Ok(GenerationIntent::Unsettled(generation));
+        }
+        // No delete is marked now, but one may have settled between the read
+        // above and that check, and then the record it restored or removed is
+        // no longer the one read. A delete takes its mark before it commits
+        // `Deleting` and drops it only after it settles, so a record still at
+        // the same version belongs to no delete this gateway can undo.
+        match self.authority.generation_intent(sandbox_id).await? {
+            GenerationIntent::Deleting {
+                resource_version: current,
+                ..
+            } if current == resource_version => Ok(GenerationIntent::Absent),
+            // The driver's retry reads what the delete settled to.
+            _ => Ok(GenerationIntent::Unsettled(generation)),
+        }
+    }
+
     async fn require_runnable_generation(
         &self,
         sandbox_id: &str,
         generation: &str,
     ) -> BridgeResult<()> {
-        match self.authority.generation_intent(sandbox_id).await {
+        match self.settled_intent(sandbox_id).await {
             Ok(GenerationIntent::Runnable(current)) if current == generation => Ok(()),
             // A failed transition may restore this generation, so the driver
             // must neither start a new instance of it nor retire it yet.
             Ok(GenerationIntent::Unsettled(current)) if current == generation => Err(bridge_error(
                 SharedSupervisionErrorCode::Unavailable,
-                "a stop or suspend of this generation is in flight; retry after it settles",
+                "a stop, suspend or delete of this generation is in flight; retry after it settles",
             )),
             Ok(_) => Err(bridge_error(
                 SharedSupervisionErrorCode::StaleGeneration,
@@ -1033,17 +1166,15 @@ impl Bridge {
             let mut unsettled = false;
             let spool = recovery.spool.clone();
             for candidate in recovery.candidates {
-                match self
-                    .authority
-                    .generation_intent(&candidate.sandbox_id)
-                    .await
-                {
+                match self.settled_intent(&candidate.sandbox_id).await {
                     Ok(GenerationIntent::Runnable(current)) if current == candidate.generation => {
                         recoverable.push(RecoverableInstance {
                             route: candidate.route,
                             sandbox_id: candidate.sandbox_id,
                             generation: candidate.generation,
                             record: candidate.material,
+                            // The bridge contract names no pool member.
+                            member: None,
                         });
                     }
                     // A failed transition may restore this generation. List it
@@ -1056,6 +1187,7 @@ impl Bridge {
                             sandbox_id: candidate.sandbox_id,
                             generation: candidate.generation,
                             record: None,
+                            member: None,
                         });
                     }
                     Ok(_) => retired.push(SharedInstanceGeneration {

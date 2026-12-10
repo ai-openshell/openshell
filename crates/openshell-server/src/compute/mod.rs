@@ -1361,12 +1361,10 @@ impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::Co
     async fn resolve_supervisor_app_endpoint(
         &self,
         request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
+    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
         self.app_endpoints_client.clone().resolve_supervisor_app_endpoint(request).await
     }
+
 }
 
 type LifecycleChanged = Box<dyn Fn(&str) + Send + Sync>;
@@ -4179,6 +4177,15 @@ impl ComputeRuntime {
                 "sandbox resource version changed before delete mutation",
             ));
         }
+
+        // A driver failure below restores the record this delete replaces.
+        // Held from before the `Deleting` commit until this function returns,
+        // the mark keeps the shared-supervision bridge from telling an
+        // external driver to retire a generation the rollback then restores.
+        let _delete_in_flight = self
+            .shared_supervision_fence
+            .as_ref()
+            .map(|fence| fence.begin_delete(&target.sandbox_id));
 
         // `Started` carries both sides of the CAS transition: the durable
         // `Deleting` row used to fence recovery, and the prior row used only
@@ -7684,21 +7691,21 @@ impl ComputeRuntime {
     /// Resolve app endpoints independently of ordinary sandbox observation.
     pub(crate) async fn supervisor_app_endpoint(
         &self,
-        sandbox: &Sandbox,
+        member_id: &str,
+        runtime_address: &str,
     ) -> Result<Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>, Status> {
         let Some(resolver) = self.app_endpoint_resolver.clone() else {
             return Ok(None);
         };
-        let id = sandbox.object_id().to_string();
         let request = openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-            sandbox_id: id.clone(),
-            name: sandbox.object_name().to_string(),
+            member_id: member_id.to_string(),
+            runtime_address: runtime_address.to_string(),
         };
         let response = match self
             .driver
             .call(
                 openshell_otel::rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT,
-                Some(&id),
+                None,
                 |_driver| async move {
                     resolver
                         .resolve_supervisor_app_endpoint(Request::new(request))
@@ -7711,12 +7718,12 @@ impl ComputeRuntime {
             Err(status) if status.code() == Code::Unimplemented => return Ok(None),
             Err(status) => return Err(status),
         };
-        if response.sandbox_id != id {
+        if response.member_id != member_id || response.runtime_address != runtime_address {
             return Err(Status::failed_precondition(
-                "driver returned a different sandbox",
+                "driver returned a different supervisor host",
             ));
         }
-        Ok(response.supervisor_app_endpoint)
+        Ok(response.endpoint)
     }
 
     async fn get_driver_sandbox(
@@ -9659,17 +9666,14 @@ impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::Co
     async fn resolve_supervisor_app_endpoint(
         &self,
         request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
-        Ok(tonic::Response::new(
-            openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse {
-                sandbox_id: request.into_inner().sandbox_id,
-                supervisor_app_endpoint: self.app_endpoint.clone(),
-            },
-        ))
+    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
+        let request = request.into_inner();
+        Ok(tonic::Response::new(openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse {
+            member_id: request.member_id, runtime_address: request.runtime_address,
+            endpoint: self.app_endpoint.as_ref().map(|endpoint| openshell_core::proto::compute::v1::SupervisorAppEndpoint { host: endpoint.host.clone(), port: endpoint.port }),
+        }))
     }
+
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -10554,15 +10558,8 @@ mod tests {
     impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for TestDriver {
         async fn resolve_supervisor_app_endpoint(
             &self,
-            _request: Request<
-                openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest,
-            >,
-        ) -> Result<
-            tonic::Response<
-                openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse,
-            >,
-            Status,
-        > {
+            _request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
+        ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
             match self.endpoint_resolution.clone() {
                 Some(Ok(response)) => Ok(tonic::Response::new(response)),
                 Some(Err(code)) => Err(Status::new(code, "endpoint lookup failed")),
@@ -10591,32 +10588,32 @@ mod tests {
         let endpoint = SupervisorAppEndpoint {
             host: "10.0.0.7".into(),
             port: 9443,
-            runtime_identity: "runtime-a".into(),
-            ..Default::default()
         };
-        let sandbox = sandbox_record("sandbox", "demo", SandboxPhase::Ready);
         let cases = [
             (None, Ok(None)),
             (Some(Err(Code::Unimplemented)), Ok(None)),
             (Some(Err(Code::Unavailable)), Err(Code::Unavailable)),
             (
                 Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "sandbox".into(),
-                    supervisor_app_endpoint: None,
+                    member_id: "member".into(),
+                    runtime_address: "10.0.9.9:5500".into(),
+                    endpoint: None,
                 })),
                 Ok(None),
             ),
             (
                 Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "other-sandbox".into(),
-                    supervisor_app_endpoint: Some(endpoint.clone()),
+                    member_id: "other-member".into(),
+                    runtime_address: "10.0.9.9:5500".into(),
+                    endpoint: Some(endpoint.clone()),
                 })),
                 Err(Code::FailedPrecondition),
             ),
             (
                 Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "sandbox".into(),
-                    supervisor_app_endpoint: Some(endpoint.clone()),
+                    member_id: "member".into(),
+                    runtime_address: "10.0.9.9:5500".into(),
+                    endpoint: Some(endpoint.clone()),
                 })),
                 Ok(Some(endpoint)),
             ),
@@ -10636,7 +10633,7 @@ mod tests {
                 .with_app_endpoint_resolver(Some(driver));
             assert_eq!(
                 runtime
-                    .supervisor_app_endpoint(&sandbox)
+                    .supervisor_app_endpoint("member", "10.0.9.9:5500")
                     .await
                     .map_err(|s| s.code()),
                 expected
@@ -17616,6 +17613,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_marks_the_supervision_fence_until_a_failed_delete_restores_the_record() {
+        let driver = ControlledDriver::new();
+        driver.block_delete();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Error("delete failed"));
+        driver.set_get_outcome(ControlledGetOutcome::Error("lookup failed"));
+        let mut runtime = test_runtime(driver.clone()).await;
+        let fence = shared_supervision_bridge::SupervisionFence::new(
+            openshell_supervisor_control::SharedSupervision::new(),
+        );
+        runtime.shared_supervision_fence = Some(fence.clone());
+        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let delete_runtime = runtime.clone();
+        let delete =
+            tokio::spawn(
+                async move { delete_runtime.delete_sandbox("default", "sandbox-a").await },
+            );
+        tokio::time::timeout(Duration::from_secs(1), driver.delete_started.notified())
+            .await
+            .expect("delete did not reach the driver");
+
+        // The record is `Deleting` and the driver call can still fail, so the
+        // bridge must not yet report the sandbox's generation stale.
+        let deleting = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleting.phase(), SandboxPhase::Deleting as i32);
+        assert!(fence.delete_in_flight("sb-1"));
+
+        driver.release_delete();
+        tokio::time::timeout(Duration::from_secs(1), delete)
+            .await
+            .expect("delete did not finish")
+            .unwrap()
+            .unwrap_err();
+
+        // The failed delete restored the record and only then dropped its mark.
+        let restored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.phase(), SandboxPhase::Ready as i32);
+        assert!(!fence.delete_in_flight("sb-1"));
+    }
+
+    #[tokio::test]
     async fn delete_error_cleans_local_state_after_another_replica_removes_row() {
         let driver = ControlledDriver::new();
         driver.block_delete();
@@ -20198,8 +20247,8 @@ mod tests {
             let error = remote
                 .resolve_supervisor_app_endpoint(Request::new(
                     openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-                        sandbox_id: sandbox.id.clone(),
-                        name: sandbox.name.clone(),
+                        member_id: "member".into(),
+                        runtime_address: "10.0.9.9:5500".into(),
                     },
                 ))
                 .await
