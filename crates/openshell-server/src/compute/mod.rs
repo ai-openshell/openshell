@@ -6573,6 +6573,9 @@ impl ComputeRuntime {
                     terminal_delivery_finalized,
                 } => (false, None, None, terminal_delivery_finalized, false),
             };
+        if runtime_ready {
+            self.forget_runtime_termination(sandbox_id);
+        }
         for attempt in 1..=SUPERVISOR_SESSION_CAS_RETRY_LIMIT {
             let Some(current) = existing else {
                 return Ok(());
@@ -7837,7 +7840,7 @@ fn has_specific_infrastructure_error(sandbox: &Sandbox) -> bool {
 /// Ready reasons a platform reports when the runtime itself stopped, rather
 /// than an infrastructure failure. A main-process result supersedes them.
 fn is_runtime_exit_reason(reason: &str) -> bool {
-    matches!(reason, "ContainerExited" | "PodFailed")
+    matches!(reason, "ContainerExited" | "PodFailed" | "PodSucceeded")
 }
 
 fn terminal_stop_exit_code(sandbox: &Sandbox) -> Option<i32> {
@@ -8770,13 +8773,16 @@ fn apply_driver_snapshot(
 }
 
 /// Whether the canonical main process was running and has no result yet, so a
-/// confirmed runtime termination may stand in for it.
+/// confirmed runtime termination may stand in for it. A start clears the
+/// running time and keeps the prior instance ID until the new supervisor
+/// connects, so the prior runtime's termination cannot apply meanwhile.
 fn awaits_runtime_termination_result(sandbox: &Sandbox) -> bool {
     let Some(status) = sandbox.status.as_ref() else {
         return false;
     };
     if status.exit_code.is_some()
         || status.main_process_instance_id.is_empty()
+        || main_process_started_at_ms(status) == 0
         || sandbox.spec.is_none()
         || provisioning_deadline::timed_out(sandbox)
         || provisioning_deadline::driver_operation_pending(sandbox)
@@ -10045,6 +10051,7 @@ mod tests {
         });
         let status = sandbox.status.as_mut().unwrap();
         status.main_process_instance_id = "instance-1".to_string();
+        set_main_process_started_at_ms(status, openshell_core::time::now_ms());
         sandbox
     }
 
@@ -10176,6 +10183,25 @@ mod tests {
             .main_process_instance_id
             .clear();
         assert!(!awaits_runtime_termination_result(&never_started));
+
+        // A start keeps the prior instance ID until the new supervisor connects.
+        let mut starting = running_sandbox(SandboxRestartPolicy::Always);
+        set_main_process_started_at_ms(starting.status.as_mut().unwrap(), 0);
+        starting.set_phase(SandboxPhase::Provisioning as i32);
+        assert!(!awaits_runtime_termination_result(&starting));
+
+        let mut succeeded = running_sandbox(SandboxRestartPolicy::Always);
+        succeeded.set_phase(SandboxPhase::Error as i32);
+        upsert_ready_condition(
+            &mut succeeded.status,
+            SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: "PodSucceeded".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(awaits_runtime_termination_result(&succeeded));
 
         let mut reported = running_sandbox(SandboxRestartPolicy::Always);
         apply_main_process_exit(&mut reported, "instance-1", 3);
@@ -10364,6 +10390,19 @@ mod tests {
                     .unwrap()
                     .contains("sb-1"),
                 !connected
+            );
+
+            // A connecting supervisor discards the observation.
+            runtime
+                .supervisor_session_connected("sb-1", "instance-2")
+                .await
+                .unwrap();
+            assert!(
+                runtime
+                    .observed_runtime_terminations
+                    .lock()
+                    .unwrap()
+                    .is_empty()
             );
         }
     }
