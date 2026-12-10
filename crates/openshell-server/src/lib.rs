@@ -2703,12 +2703,8 @@ async fn build_compute_runtime(
         .unwrap_or_default();
     let supervisor_recovery_timeout_secs =
         supervisor_pool.and_then(|pool| pool.recovery_timeout_secs);
-        let external_shared_supervision = driver_startup
-        .file
-        .and_then(|file| file.openshell.gateway.external_shared_supervision.as_ref())
-        .map(|external| compute::ExternalSharedSupervisionOptions {
-            supervisor_authority: external.supervisor_authority.clone(),
-            supervisor_endpoints: external.supervisor_endpoints.clone(),
+    let external_shared_supervision = (config.tls.is_some() && config.gateway_jwt.is_some())
+        .then_some(compute::ExternalSharedSupervisionOptions {
             pool_limits: supervisor_pool_limits,
             recovery_timeout_secs: supervisor_recovery_timeout_secs,
         });
@@ -2908,9 +2904,8 @@ const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tu
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
 
-/// Refuse `[openshell.gateway.supervisor_pool]` or
-/// `[openshell.gateway.external_shared_supervision]` unless the selected
-/// driver and gateway settings can serve the shared supervisor pool.
+/// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver and
+/// gateway settings can serve the shared supervisor pool.
 fn validate_supervisor_pool_consumer(
     driver: &ConfiguredComputeDriver,
     gateway_name: &str,
@@ -2922,8 +2917,7 @@ fn validate_supervisor_pool_consumer(
     let Some(gateway) = driver_startup.file.map(|file| &file.openshell.gateway) else {
         return Ok(());
     };
-    let external_configured = gateway.external_shared_supervision.is_some();
-    if gateway.supervisor_pool.is_none() && !external_configured {
+    if gateway.supervisor_pool.is_none() {
         return Ok(());
     }
     let uses_pool = match driver {
@@ -2939,27 +2933,19 @@ fn validate_supervisor_pool_consumer(
         ConfiguredComputeDriver::Remote { .. } => None,
     };
     if let Some(in_process_uses_pool) = uses_pool {
-        if external_configured {
-            return Err(Error::config(
-                "openshell.gateway.external_shared_supervision applies only to external compute drivers",
-            ));
-        }
         if !in_process_uses_pool {
             return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
         }
         return Ok(());
     }
-    if !external_configured {
-        return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
-    }
     if !driver_startup.gateway_tls_enabled {
         return Err(Error::config(
-            "openshell.gateway.external_shared_supervision requires gateway TLS",
+            "an external shared supervisor pool requires gateway TLS",
         ));
     }
     if !gateway_jwt_configured {
         return Err(Error::config(
-            "openshell.gateway.external_shared_supervision requires gateway launch signing",
+            "an external shared supervisor pool requires gateway launch signing",
         ));
     }
     Ok(())
