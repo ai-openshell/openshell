@@ -1613,6 +1613,13 @@ enum SandboxCommands {
         #[arg(long, value_name = "JSON")]
         driver_config_json: Option<String>,
 
+        /// Named runtime profile configured on the gateway compute driver
+        /// (for example `gvisor`, `gpu`, or a `kubevirt` profile) that should
+        /// run this sandbox. Omit it to use the driver's `default_runtime`.
+        /// Only the gateway administrator defines profiles.
+        #[arg(long, value_name = "NAME")]
+        runtime: Option<String>,
+
         /// Attach a configured credential provider to the sandbox.
         /// Use providers for API keys, tokens, and other secrets so commands in
         /// the sandbox do not receive the real credential values. Repeatable.
@@ -3680,6 +3687,7 @@ async fn run_async() -> Result<()> {
                     cpu,
                     memory,
                     driver_config_json,
+                    runtime,
                     providers,
                     policy,
                     forward,
@@ -3779,6 +3787,7 @@ async fn run_async() -> Result<()> {
                             cpu: cpu.as_deref(),
                             memory: memory.as_deref(),
                             driver_config_json: driver_config_json.as_deref(),
+                            runtime: runtime.as_deref(),
                             editor,
                             providers: &providers,
                             policy: policy.as_deref(),
