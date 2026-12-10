@@ -8488,6 +8488,84 @@ network_policies:
         assert_eq!(denied.len(), 2);
     }
 
+    /// A Cedar guardrail that denies only a later combination of repeated
+    /// query values, after an audit forbid denies the first, still blocks
+    /// the request on an audit endpoint.
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn audit_endpoint_blocks_a_cedar_guardrail_in_a_later_query_combination() {
+        let (config, _, ctx) =
+            middleware_relay_context_with_enforcement("openshell/regex", "fail_closed", "audit");
+        let cedar = Arc::new(
+            crate::cedar_only::CedarOnlyEngine::from_policy_str(
+                r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080");
+@enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080");
+@enforcement("audit")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "first" };
+@guardrail
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "evil" };
+"#,
+            )
+            .expect("Cedar policy parses"),
+        );
+        let tunnel_engine = PolicyEngine::from(Arc::clone(&cedar))
+            .tunnel_engine(cedar.current_generation())
+            .expect("tunnel engine");
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_inspection(
+                &config,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /v1/items?tag=first&tag=evil HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut client_response = [0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            app.read(&mut client_response),
+        )
+        .await
+        .expect("a denial should reach the client")
+        .unwrap();
+        let response = String::from_utf8_lossy(&client_response[..n]).to_string();
+        assert!(response.contains("403"), "{response}");
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+            .unwrap();
+        let mut upstream_request = [0u8; 64];
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            upstream.read(&mut upstream_request),
+        )
+        .await;
+        assert!(
+            !matches!(forwarded, Ok(Ok(n)) if n > 0),
+            "a guardrail denial must not reach the upstream"
+        );
+    }
+
     #[tokio::test]
     async fn audit_endpoint_blocks_an_engine_hard_denial() {
         // Unlike an ordinary policy denial, which an audit endpoint forwards

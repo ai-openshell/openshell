@@ -352,6 +352,8 @@ pub struct CedarEngine {
     http_deciding_policies: PolicySet,
     /// Every policy that can apply to `HttpRequest`, staged ones included.
     http_policies: PolicySet,
+    /// The guardrail forbids among [`Self::http_deciding_policies`].
+    http_guardrails: PolicySet,
     /// The policies that decide a connection before its host is resolved:
     /// the deciding policies, with permits stripped of their
     /// `destination_ip` conditions. Forbids are kept as written; with the
@@ -452,6 +454,13 @@ impl CedarEngine {
         };
         let http_deciding_policies = http_subset(&deciding_policies)?;
         let http_policies = http_subset(&policies)?;
+        let http_guardrails = PolicySet::from_policies(
+            http_deciding_policies
+                .policies()
+                .filter(|policy| policy.annotation(GUARDRAIL_ANNOTATION).is_some())
+                .cloned(),
+        )
+        .map_err(|e| CedarEngineError::PolicySet(Box::new(e)))?;
         let unresolved_policies =
             PolicySet::from_policies(deciding_policies.policies().map(|policy| {
                 analysis
@@ -467,6 +476,7 @@ impl CedarEngine {
             deciding_policies,
             http_deciding_policies,
             http_policies,
+            http_guardrails,
             unresolved_policies,
             graphql_exclusions,
             analysis,
@@ -858,8 +868,13 @@ impl CedarEngine {
     /// A denied combination denies the request with its determining
     /// policies. When every combination is allowed but no single `permit`
     /// allows them all, the request is denied with no determining policy.
-    /// The flag is set when a determining policy of the denial is a
-    /// guardrail.
+    ///
+    /// The flag is set when a guardrail denies some combination. A denial
+    /// ends the decision before every combination is evaluated, so when the
+    /// denial is not a guardrail's, the remaining combinations are checked
+    /// against the guardrails alone, and the first a guardrail denies
+    /// decides the request instead: a guardrail blocks on an audit path, so
+    /// it must not hide behind an earlier denial that would only be logged.
     fn decide_l7(
         &self,
         policies: &PolicySet,
@@ -896,11 +911,24 @@ impl CedarEngine {
                         .policy(id)
                         .is_some_and(|policy| policy.annotation(GUARDRAIL_ANNOTATION).is_some())
                 });
+                if !guardrail
+                    && let Some(guardrail) =
+                        self.later_guardrail(request, protocol, query, index + 1)?
+                {
+                    return Ok((guardrail, true));
+                }
                 return Ok((outcome.into_decision(policies), guardrail));
             }
             let permits = common_permits.get_or_insert_with(|| outcome.reasons.clone());
             permits.retain(|id| outcome.reasons.contains(id));
             if permits.is_empty() {
+                // Denied with no determining policy; a later combination may
+                // still be one a guardrail denies.
+                if let Some(guardrail) =
+                    self.later_guardrail(request, protocol, query, index + 1)?
+                {
+                    return Ok((guardrail, true));
+                }
                 break;
             }
         }
@@ -916,6 +944,49 @@ impl CedarEngine {
             },
         };
         Ok((decision, false))
+    }
+
+    /// Returns the denial of the first combination from `start` on that a
+    /// guardrail forbids, evaluated against the guardrails alone, if any.
+    ///
+    /// Bounded by the same combination budget as the full evaluation, and
+    /// cheaper: only guardrail forbids are evaluated, and a policy set with
+    /// no guardrail evaluates nothing.
+    fn later_guardrail(
+        &self,
+        request: &HttpRequestInput,
+        protocol: &str,
+        query: &QueryCombinations<'_>,
+        start: usize,
+    ) -> Result<Option<Decision>, CedarEngineError> {
+        if self.http_guardrails.is_empty() {
+            return Ok(None);
+        }
+        let context = self.evaluator.l7_context(request);
+        for index in start..query.count {
+            let query_entity = self.evaluator.query_entity(query.combination(index))?;
+            let outcome = self.evaluator.authorize(
+                &self.http_guardrails,
+                &self.evaluator.uids.http_request,
+                &Subject {
+                    principal: Principal {
+                        user: &request.user,
+                        group: &request.group,
+                    },
+                    host: &request.host,
+                    port: request.port,
+                    protocol,
+                },
+                context.clone(),
+                Some(query_entity),
+                &|_| false,
+            )?;
+            // A set of forbids never allows; a satisfied one is a reason.
+            if !outcome.reasons.is_empty() {
+                return Ok(Some(outcome.into_decision(&self.http_guardrails)));
+            }
+        }
+        Ok(None)
     }
 }
 

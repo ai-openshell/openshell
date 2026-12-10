@@ -180,3 +180,51 @@ fn marking_leaves_permits_audit_staged_and_marked_forbids_as_written() {
     );
     CedarEngine::from_policy_str(&marked).expect("the marked layer loads");
 }
+
+/// `request` with the repeated query key `tag`.
+fn with_tags(values: &[&str]) -> HttpRequestInput {
+    HttpRequestInput {
+        query: std::collections::BTreeMap::from([(
+            "tag".to_string(),
+            values.iter().map(ToString::to_string).collect(),
+        )]),
+        ..request("GET", "/items", "")
+    }
+}
+
+fn tag_is(value: &str) -> String {
+    format!(r#"context.query.hasTag("tag") && context.query.getTag("tag") == "{value}""#)
+}
+
+#[test]
+fn a_guardrail_in_a_later_query_combination_decides_the_denial() {
+    let policy = format!(
+        "{}{}{}{}",
+        http_policy(r#"@id("a")"#, "permit", &tag_is("a")),
+        http_policy(r#"@id("b")"#, "permit", &tag_is("b")),
+        http_policy(r#"@id("no-c")"#, "forbid", &tag_is("c")),
+        http_policy(
+            r#"@guardrail @id("fleet/no-evil")"#,
+            "forbid",
+            &tag_is("evil")
+        ),
+    );
+    let engine = CedarEngine::from_policy_str(&policy).expect("loads");
+    let evaluate = |values: &[&str]| engine.evaluate_l7(&with_tags(values)).expect("evaluates");
+
+    // An earlier denial by an ordinary forbid.
+    let after_forbid = evaluate(&["c", "evil"]);
+    assert!(after_forbid.guardrail);
+    assert!(
+        matches!(&after_forbid.decision, Decision::Deny { matched_policies } if matched_policies == &["fleet/no-evil"]),
+        "{after_forbid:?}"
+    );
+
+    // Combinations allowed by no common permit.
+    let no_common = evaluate(&["a", "b", "evil"]);
+    assert!(no_common.guardrail, "{no_common:?}");
+
+    let without = evaluate(&["a", "b", "c"]);
+    assert!(!without.is_allow());
+    assert!(!without.guardrail);
+}

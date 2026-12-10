@@ -291,7 +291,11 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   path beside enforced policies is reported as a warning.
 - `@guardrail` (no value) marks an enforced `forbid` whose denials block on
   every path: `L7Evaluation::guardrail` reports one, and the supervisor makes
-  it a hard denial, so an audit path does not forward it. The gateway marks
+  it a hard denial, so an audit path does not forward it. A denial ends
+  evaluation before every query combination is decided, so when an earlier
+  combination's denial is not a guardrail's, the rest are checked against
+  the guardrails alone. Across a request's GraphQL operations, any hard
+  denial makes the request's denial hard. The gateway marks
   each enforced `forbid` of the gateway-wide layer with
   `composition::mark_guardrails` before composing, so a sandbox's own audit
   path cannot weaken a gateway-wide forbid.
