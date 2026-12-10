@@ -1,24 +1,33 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Policy advisor: the sandbox's `policy.local` API, and the draft rule a denied
-//! connection produces.
+//! Policy advisor: the sandbox's `policy.local` API, the draft rule a denied
+//! connection produces, and how a reviewed or auto-approved rule reaches the
+//! sandbox.
 //!
-//! Ported from the policy-advisor scenarios of the old `conformance/cli` suite.
-//! Adapted from the `policy-advisor` suite in ai-openshell/openshell#4629 by Evan
-//! Lezar. Requests to `policy.local` run inside the sandbox; settings and drafts
-//! go through the gateway's gRPC API.
+//! Ported from the policy-advisor scenarios of the old `conformance/cli` suite
+//! and the `e2e/policy-advisor` scripts. Adapted from the `policy-advisor`
+//! suite in ai-openshell/openshell#4629 by Evan Lezar. Requests to
+//! `policy.local` and upstream run inside the sandbox; settings and drafts go
+//! through the gateway's gRPC API, and reviews through the CLI. The upstream
+//! server runs on the test host ([`host_server_support`]).
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use host_server_support::{HttpRecorder, TEST_HOST};
+use sandbox_clients_support::{self as clients, http};
+use serde_json::{Value, json};
 use testkit::sdk::raw::proto;
-use testkit::{Context, Error, ResultExt as _, Sandbox};
+use testkit::{Context, Error, PYTHON_BINARIES, ResultExt as _, Sandbox, policy};
 
 const READY_TIMEOUT: Duration = Duration::from_mins(4);
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(90);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long `/wait` may block for a review, in seconds.
+const WAIT_SECS: u32 = 60;
 const PROPOSALS_ENABLED: &str = "agent_policy_proposals_enabled";
+const APPROVAL_MODE: &str = "proposal_approval_mode";
 
 /// With proposals enabled, `policy.local` serves the current policy and
 /// recent denials, accepts a proposed rule, reports its state, and the rule
@@ -28,35 +37,7 @@ async fn policy_local_accepts_proposals(cx: &mut Context) -> testkit::Result {
     let sandbox = create(cx, "pl", None).await?;
     enable_proposals(&sandbox).await?;
     let binary = bash_path(&sandbox).await?;
-
-    // The current-policy route is local; proposal lookup also needs the
-    // supervisor's session with the gateway, so wait for both.
-    let started = Instant::now();
-    let readiness = format!("/v1/proposals/test-{}-readiness", cx.run_id());
-    loop {
-        let ready = async {
-            let current = policy_local(&sandbox, "GET", "/v1/policy/current", "", 200).await?;
-            testkit::ensure!(
-                current["format"] == "yaml"
-                    && current["policy_yaml"]
-                        .as_str()
-                        .is_some_and(|yaml| yaml.contains("version: 1")),
-                "policy.local returned an invalid current policy: {current}"
-            );
-            let lookup = policy_local(&sandbox, "GET", &readiness, "", 404).await?;
-            testkit::ensure!(
-                lookup["error"] == "chunk_not_found",
-                "policy.local proposal lookup returned {lookup}"
-            );
-            Ok(())
-        }
-        .await;
-        match ready {
-            Ok(()) => break,
-            Err(error) if started.elapsed() >= READY_TIMEOUT => return Err(error),
-            Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
-        }
-    }
+    wait_policy_local(cx, &sandbox).await?;
 
     let denials = policy_local(&sandbox, "GET", "/v1/denials?last=1", "", 200).await?;
     testkit::ensure!(
@@ -85,24 +66,7 @@ async fn policy_local_accepts_proposals(cx: &mut Context) -> testkit::Result {
         }]
     })
     .to_string();
-    let submitted = policy_local(&sandbox, "POST", "/v1/proposals", &payload, 202).await?;
-    let chunk_id = submitted["accepted_chunk_ids"]
-        .as_array()
-        .filter(|ids| ids.len() == 1)
-        .and_then(|ids| ids[0].as_str())
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "policy.local did not accept one proposal: {submitted}"
-            ))
-        })?
-        .to_string();
-    testkit::ensure!(
-        submitted["status"] == "submitted"
-            && submitted["accepted_chunks"] == 1
-            && submitted["rejected_chunks"] == 0,
-        "policy.local did not submit one rule: {submitted}"
-    );
+    let chunk_id = submit(&sandbox, &payload).await?;
 
     let state = policy_local(
         &sandbox,
@@ -132,6 +96,201 @@ async fn policy_local_accepts_proposals(cx: &mut Context) -> testkit::Result {
             .iter()
             .map(|chunk| (&chunk.id, &chunk.rule_name))
             .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// An L7 denial tells the agent what was denied. A proposal for it blocks on
+/// `/wait` until the reviewer decides: approved, `/wait` returns once the
+/// sandbox has loaded the rule, and the retried request reaches upstream;
+/// rejected, it returns the reviewer's reason.
+#[testkit::test]
+async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
+    let server = HttpRecorder::start("ok").await?;
+    let sandbox = cx
+        .python_sandbox(
+            "rv",
+            read_only_policy("notes", server.port, PYTHON_BINARIES)?,
+        )
+        .create_ready()
+        .await?;
+    enable_proposals(&sandbox).await?;
+    wait_policy_local(cx, &sandbox).await?;
+
+    let path = format!("/notes/{}", cx.run_id());
+    let put = clients::Request::new("PUT", &path).body("note");
+    let denied = http(&sandbox, TEST_HOST, server.port, &put).await?;
+    let body = json_body(&denied);
+    testkit::ensure!(
+        denied.status() == Some(403)
+            && body["error"] == "policy_denied"
+            && body["layer"] == "l7"
+            && body["protocol"] == "rest"
+            && body["method"] == "PUT"
+            && body["next_steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()),
+        "expected a structured L7 denial with next steps; got {denied:?}"
+    );
+    let binary = body["binary"]
+        .as_str()
+        .filter(|binary| binary.starts_with('/'))
+        .ok_or_else(|| Error::msg(format!("the denial names no binary: {body}")))?
+        .to_string();
+
+    let approved = submit(
+        &sandbox,
+        &write_proposal(
+            &format!("notes_write_{}", cx.run_id()),
+            server.port,
+            &path,
+            &binary,
+        ),
+    )
+    .await?;
+    // A short wait times out on a pending proposal, so the wait below blocks
+    // until the review rather than seeing a decision already made.
+    let pending = wait_for(&sandbox, &approved, 1).await?;
+    testkit::ensure!(
+        pending["status"] == "pending" && pending["timed_out"] == true,
+        "expected /wait to time out on the pending proposal; got {pending}"
+    );
+    let (waited, reviewed) = tokio::join!(
+        wait_for(&sandbox, &approved, WAIT_SECS),
+        review(cx, &sandbox, &approved, None),
+    );
+    reviewed?;
+    let waited = waited?;
+    testkit::ensure!(
+        waited["status"] == "approved"
+            && waited["rejection_reason"] == ""
+            && waited["policy_reloaded"] == true,
+        "expected /wait to return approved with the policy reloaded; got {waited}"
+    );
+    let retried = http(&sandbox, TEST_HOST, server.port, &put).await?;
+    testkit::ensure!(
+        retried.status() == Some(200),
+        "expected the approved PUT to reach upstream; got {retried:?}"
+    );
+    let upstream: Vec<String> = server
+        .requests()
+        .iter()
+        .map(|request| format!("{} {}", request.method(), request.path()))
+        .collect();
+    testkit::ensure!(
+        upstream == [format!("PUT {path}")],
+        "expected only the approved PUT upstream; got {upstream:?}"
+    );
+
+    let rejected = submit(
+        &sandbox,
+        &write_proposal(
+            &format!("notes_all_{}", cx.run_id()),
+            server.port,
+            "/**",
+            &binary,
+        ),
+    )
+    .await?;
+    let reason = "scope to the note path only, not every path";
+    let (waited, reviewed) = tokio::join!(
+        wait_for(&sandbox, &rejected, WAIT_SECS),
+        review(cx, &sandbox, &rejected, Some(reason)),
+    );
+    reviewed?;
+    let waited = waited?;
+    testkit::ensure!(
+        waited["status"] == "rejected" && waited["rejection_reason"] == reason,
+        "expected /wait to return rejected with the reviewer's reason; got {waited}"
+    );
+    Ok(())
+}
+
+/// Regression for #2821: with auto approval, a binary denied on an endpoint
+/// that another binary already reaches through a read-only REST rule gets a
+/// draft that adds it to that rule. The draft approves itself, the sandbox
+/// loads it, and the endpoint still enforces read-only REST.
+#[testkit::test]
+async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> testkit::Result {
+    const RULE: &str = "registry";
+    const OTHER_BINARY: &str = "/usr/bin/cargo";
+    let server = HttpRecorder::start("ok").await?;
+    let sandbox = cx
+        .python_sandbox("ee", read_only_policy(RULE, server.port, &[OTHER_BINARY])?)
+        .create_ready()
+        .await?;
+    sandbox
+        .set_setting(
+            APPROVAL_MODE,
+            proto::setting_value::Value::StringValue("auto".to_string()),
+        )
+        .await?;
+
+    let get = clients::Request::get("/config.json");
+    let denied = http(&sandbox, TEST_HOST, server.port, &get).await?;
+    testkit::ensure!(
+        denied.status() != Some(200) && server.requests().is_empty(),
+        "expected the GET from a binary outside the rule to be denied; got {denied:?}"
+    );
+
+    let started = Instant::now();
+    let chunk = loop {
+        let chunks = sandbox.draft_policy().await?.chunks;
+        if let Some(chunk) = chunks.iter().find(|chunk| chunk.status == "approved") {
+            break chunk.clone();
+        }
+        testkit::ensure!(
+            started.elapsed() < PROPOSAL_TIMEOUT,
+            "no approved draft rule after {PROPOSAL_TIMEOUT:?}; check for a global \
+             {APPROVAL_MODE} override. Drafts: {chunks:#?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    testkit::ensure!(
+        chunk.rule_name == RULE
+            && chunk.validation_result.contains("no new findings")
+            && chunk.application_error.is_empty()
+            && chunk.binary.starts_with('/'),
+        "expected a clean binary expansion of {RULE}; got {chunk:#?}"
+    );
+
+    let config = sandbox.config().await?;
+    let rule = config
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.network_policies.get(RULE))
+        .ok_or_else(|| Error::msg(format!("the effective policy has no {RULE} rule")))?;
+    let binaries: Vec<&str> = rule.binaries.iter().map(|b| b.path.as_str()).collect();
+    let read_only = proto::NetworkAccessPreset::ReadOnly as i32;
+    testkit::ensure!(
+        binaries.contains(&OTHER_BINARY)
+            && binaries.contains(&chunk.binary.as_str())
+            && !rule.endpoints.is_empty()
+            && rule
+                .endpoints
+                .iter()
+                .all(|endpoint| endpoint.protocol == "rest" && endpoint.access == read_only),
+        "expected {RULE} to stay read-only REST and allow both binaries; got {rule:#?}"
+    );
+
+    let started = Instant::now();
+    loop {
+        let reply = http(&sandbox, TEST_HOST, server.port, &get).await?;
+        if reply.status() == Some(200) {
+            break;
+        }
+        testkit::ensure!(
+            started.elapsed() < RELOAD_TIMEOUT,
+            "the approved rule did not reach the sandbox after {RELOAD_TIMEOUT:?}; \
+             last reply {reply:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    let put = clients::Request::new("PUT", "/config.json").body("{}");
+    let write = http(&sandbox, TEST_HOST, server.port, &put).await?;
+    testkit::ensure!(
+        write.status() == Some(403) && json_body(&write)["error"] == "policy_denied",
+        "expected the read-only endpoint to deny a PUT; got {write:?}"
     );
     Ok(())
 }
@@ -347,6 +506,142 @@ async fn policy_local(
             "{method} http://policy.local{path} returned invalid JSON ({error}): {json}"
         ))
     })
+}
+
+/// Wait until `policy.local` serves the current policy, which is local, and
+/// answers a proposal lookup, which also needs the supervisor's session with
+/// the gateway.
+async fn wait_policy_local(cx: &Context, sandbox: &Sandbox) -> testkit::Result {
+    let started = Instant::now();
+    let readiness = format!("/v1/proposals/test-{}-readiness", cx.run_id());
+    loop {
+        let ready = async {
+            let current = policy_local(sandbox, "GET", "/v1/policy/current", "", 200).await?;
+            testkit::ensure!(
+                current["format"] == "yaml"
+                    && current["policy_yaml"]
+                        .as_str()
+                        .is_some_and(|yaml| yaml.contains("version: 1")),
+                "policy.local returned an invalid current policy: {current}"
+            );
+            let lookup = policy_local(sandbox, "GET", &readiness, "", 404).await?;
+            testkit::ensure!(
+                lookup["error"] == "chunk_not_found",
+                "policy.local proposal lookup returned {lookup}"
+            );
+            Ok(())
+        }
+        .await;
+        match ready {
+            Ok(()) => return Ok(()),
+            Err(error) if started.elapsed() >= READY_TIMEOUT => return Err(error),
+            Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
+        }
+    }
+}
+
+/// Submit a proposal of one rule through `policy.local` and return its
+/// chunk ID.
+async fn submit(sandbox: &Sandbox, payload: &str) -> testkit::Result<String> {
+    let submitted = policy_local(sandbox, "POST", "/v1/proposals", payload, 202).await?;
+    let chunk_id = submitted["accepted_chunk_ids"]
+        .as_array()
+        .filter(|ids| ids.len() == 1)
+        .and_then(|ids| ids[0].as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            Error::msg(format!(
+                "policy.local did not accept one proposal: {submitted}"
+            ))
+        })?
+        .to_string();
+    testkit::ensure!(
+        submitted["status"] == "submitted"
+            && submitted["accepted_chunks"] == 1
+            && submitted["rejected_chunks"] == 0,
+        "policy.local did not submit one rule: {submitted}"
+    );
+    Ok(chunk_id)
+}
+
+/// A proposal of a rule `name` that lets `binary` send `PUT path` to `port`
+/// on the test host.
+fn write_proposal(name: &str, port: u16, path: &str, binary: &str) -> String {
+    json!({
+        "intent_summary": format!("Allow the test client to write {path}."),
+        "operations": [{
+            "addRule": {
+                "ruleName": name,
+                "rule": {
+                    "name": name,
+                    "endpoints": [{
+                        "host": TEST_HOST,
+                        "port": port,
+                        "protocol": "rest",
+                        "enforcement": "enforce",
+                        "rules": [{"allow": {"method": "PUT", "path": path}}]
+                    }],
+                    "binaries": [{"path": binary}]
+                }
+            }
+        }]
+    })
+    .to_string()
+}
+
+/// `GET /v1/proposals/{chunk_id}/wait` with `timeout` seconds.
+async fn wait_for(sandbox: &Sandbox, chunk_id: &str, timeout: u32) -> testkit::Result<Value> {
+    let path = format!("/v1/proposals/{chunk_id}/wait?timeout={timeout}");
+    policy_local(sandbox, "GET", &path, "", 200).await
+}
+
+/// Review a draft rule of `sandbox` with the CLI, as a reviewer does:
+/// approve it, or reject it with `rejection`'s reason.
+async fn review(
+    cx: &Context,
+    sandbox: &Sandbox,
+    chunk_id: &str,
+    rejection: Option<&str>,
+) -> testkit::Result {
+    let mut args = vec!["rule", "approve", sandbox.name(), "--chunk-id", chunk_id];
+    if let Some(reason) = rejection {
+        args[1] = "reject";
+        args.extend(["--reason", reason]);
+    }
+    cx.cli(args).await?.success()?;
+    Ok(())
+}
+
+/// A policy whose rule `name` lets `binaries` read, but not write, the test
+/// host at `port` over REST.
+fn read_only_policy(
+    name: &str,
+    port: u16,
+    binaries: &[&str],
+) -> testkit::Result<proto::SandboxPolicy> {
+    policy::base_with(&format!(
+        r"network_policies:
+  {name}:
+    name: {name}
+    endpoints:
+      - host: {TEST_HOST}
+        port: {port}
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries: {binaries}
+",
+        binaries = policy::binaries_yaml(binaries),
+    ))
+}
+
+/// The JSON body of `reply`'s response, or `null`.
+fn json_body(reply: &clients::Http) -> Value {
+    reply
+        .response
+        .as_ref()
+        .and_then(|response| serde_json::from_slice(&response.body).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Wait for the draft policy to contain a chunk, then require exactly one:

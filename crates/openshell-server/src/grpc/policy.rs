@@ -21592,7 +21592,7 @@ mod tests {
     /// (`host|port|binary`) is wrong for agent intent: the redraft loop
     /// relies on the second submission landing as its own chunk so the
     /// reviewer can decide on it independently. Regression test for the bug
-    /// where Flow B of `e2e/policy-advisor/wait-smoke.sh` saw a fresh
+    /// where the reject flow of the `/wait` smoke test saw a fresh
     /// `chunk_id` returned from submit but `RejectDraftChunk` could not
     /// find it because the SQL ON CONFLICT had silently kept the prior row.
     #[tokio::test]
