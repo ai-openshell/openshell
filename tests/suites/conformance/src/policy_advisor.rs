@@ -208,8 +208,9 @@ async fn reviewed_proposals_wake_wait(cx: &mut Context) -> testkit::Result {
 
 /// Regression for #2821: with auto approval, a binary denied on an endpoint
 /// that another binary already reaches through a read-only REST rule gets a
-/// draft that adds it to that rule. The draft approves itself, the sandbox
-/// loads it, and the endpoint still enforces read-only REST.
+/// draft rule with the same endpoint contract, not an L4 one. The draft
+/// approves itself, the sandbox loads it, the other binary's rule is
+/// unchanged, and the endpoint still enforces read-only REST.
 #[testkit::test]
 async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> testkit::Result {
     const RULE: &str = "registry";
@@ -247,30 +248,37 @@ async fn existing_endpoint_denial_auto_approves_binary(cx: &mut Context) -> test
         tokio::time::sleep(POLL_INTERVAL).await;
     };
     testkit::ensure!(
-        chunk.rule_name == RULE
-            && chunk.validation_result.contains("no new findings")
+        chunk.validation_result.contains("no new findings")
             && chunk.application_error.is_empty()
             && chunk.binary.starts_with('/'),
-        "expected a clean binary expansion of {RULE}; got {chunk:#?}"
+        "expected a clean auto-approved draft; got {chunk:#?}"
     );
 
     let config = sandbox.config().await?;
-    let rule = config
+    let rules = config
         .policy
-        .as_ref()
-        .and_then(|policy| policy.network_policies.get(RULE))
-        .ok_or_else(|| Error::msg(format!("the effective policy has no {RULE} rule")))?;
-    let binaries: Vec<&str> = rule.binaries.iter().map(|b| b.path.as_str()).collect();
+        .map(|policy| policy.network_policies)
+        .unwrap_or_default();
+    let binaries = |name: &str| -> Option<Vec<String>> {
+        let rule = rules.get(name)?;
+        Some(rule.binaries.iter().map(|b| b.path.clone()).collect())
+    };
     let read_only = proto::NetworkAccessPreset::ReadOnly as i32;
+    let on_server: Vec<_> = rules
+        .values()
+        .flat_map(|rule| &rule.endpoints)
+        .filter(|endpoint| endpoint.host == TEST_HOST && endpoint.port == u32::from(server.port))
+        .collect();
     testkit::ensure!(
-        binaries.contains(&OTHER_BINARY)
-            && binaries.contains(&chunk.binary.as_str())
-            && !rule.endpoints.is_empty()
-            && rule
-                .endpoints
+        binaries(RULE) == Some(vec![OTHER_BINARY.to_string()])
+            && binaries(&chunk.rule_name) == Some(vec![chunk.binary.clone()])
+            && on_server.len() == 2
+            && on_server
                 .iter()
                 .all(|endpoint| endpoint.protocol == "rest" && endpoint.access == read_only),
-        "expected {RULE} to stay read-only REST and allow both binaries; got {rule:#?}"
+        "expected {RULE} unchanged and a read-only REST rule {} for {}; got {rules:#?}",
+        chunk.rule_name,
+        chunk.binary
     );
 
     let started = Instant::now();
