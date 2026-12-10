@@ -1969,6 +1969,15 @@ error; the last installed route set remains until explicit invalidation or
 attachment shutdown.
 
 Both discovery RPCs return `FAILED_PRECONDITION` while the app listener is disabled.
+
+Experimental service discovery supports only shared supervisors
+(`supervisor_topology = "gateway"`); dedicated-topology discovery is unsupported.
+When upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
+restarting gateways or supervisors does not add the required assignment lookups.
+During an HA rolling upgrade, sandboxes created by old gateway replicas also lack
+those lookups. Finish upgrading every gateway replica, then recreate affected
+sandboxes before diagnosing missing routes as listener-registration failures.
+
 Use `openshell.v1.ServiceDiscovery` with `sandbox:read` and an explicit workspace
 or reader grant. Successful responses are complete replacements. Remove absent
 routes, preserve the hostname as TLS SNI/HTTP authority, and choose cache retention
