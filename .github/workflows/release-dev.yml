@@ -374,10 +374,7 @@ jobs:
               (
                 name.endsWith('.tar.gz') ||
                 name.endsWith('.txt') ||
-                name.endsWith('.whl') ||
-                name.endsWith('.deb') ||
-                name.endsWith('.rpm') ||
-                name.endsWith('.snap')
+                name.endsWith('.whl')
               )
             );
 
