@@ -33,9 +33,12 @@ inputs. Docker and Podman builds use the gateway's engine; an explicit
 ## VM image delivery
 
 A VM gateway resolves the built image from the Docker or Podman engine on the
-gateway host, so a local build needs one of them there. `CONTAINER_ENGINE`
-selects the build engine; otherwise the launcher detects one. `--image` with a
-digest-pinned registry reference needs no local engine. The VM guest must
+gateway host. The driver reads Docker when it responds and Podman otherwise, so
+the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
+names the other one, because the driver would not find the image. When the
+gateway host cannot share a local engine with the builder, use `--image` with a
+digest-pinned registry reference, or `--publish-image`. Neither needs a local
+engine to match. The VM guest must
 provide `/dev/stdin`. VM drivers that predate
 [ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48) omit
 it, so the in-sandbox supervisor falls back to `/proc/self/fd/0` as a
