@@ -7,6 +7,8 @@
 //! again, so that sandbox's processes start after `seed`, with the same SSH
 //! host key. It leaves the stopped sandbox stopped.
 
+use std::time::Duration;
+
 use testkit::sdk::{SandboxPhase, SandboxRef};
 use testkit::{Context, ResultExt as _};
 
@@ -19,7 +21,8 @@ const MARKER: &str = "/sandbox/.continuity-intent";
 /// How much later than `seed` the restarted sandbox's first process must
 /// have started. Both times are whole seconds, and the kernel's boot time,
 /// from which the start time is computed, can move by a second when the
-/// clock is adjusted. A restart takes longer than this.
+/// clock is adjusted. `seed` waits this long after recording its time, so a
+/// restart that follows is always later than this.
 const RESTART_MARGIN_SECS: u64 = 2;
 
 /// Creates a running sandbox that records when `seed` ran and its host key,
@@ -42,6 +45,9 @@ async fn seed(cx: &mut Context) -> testkit::Result {
         .await?
         .success()
         .context("record the seed time and host key")?;
+    // The disruption starts as soon as `seed` returns, and a restart can land
+    // within a second of it. Wait out the margin plus a second for rounding.
+    tokio::time::sleep(Duration::from_secs(RESTART_MARGIN_SECS + 1)).await;
     Ok(())
 }
 
