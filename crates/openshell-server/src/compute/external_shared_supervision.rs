@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gateway-owned shared supervision for external compute drivers.
+//!
+//! When `[openshell.gateway.external_shared_supervision]` is configured and a
+//! remote compute driver negotiates `openshell.compute.shared-supervision`,
+//! the gateway owns supervisor selection, launch material, and lifecycle:
+//!
+//! - Before `CreateSandbox` / `StartSandbox`, the gateway mints the route,
+//!   per-generation TLS identity, proxy CA, and workload-only auth bundle.
+//!   Supervisor bearer tokens and the proxy CA private key stay on the gateway.
+//! - After the driver provisions the workload and returns its resolved
+//!   identity and outer-fence evidence, the gateway builds
+//!   [`SandboxInstanceRegistration`] in-process and publishes it to the shared
+//!   supervisor pool.
+//! - On stop, suspend, delete, or restart, the gateway withdraws the sandbox's
+//!   routes directly.
+
+use crate::persistence::{ObjectId, ObjectName};
+use openshell_core::jwt::SandboxLaunchAuthentication;
+use openshell_core::proto::Sandbox;
+use openshell_core::proto::compute::v1::{
+    DriverSandbox, SharedSupervisionLaunch, SharedSupervisionRuntime, WorkloadVerificationKey,
+};
+use openshell_core::sandbox_env::MainProcessConfig;
+use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+use openshell_sandbox_backend::boundary_protocol::{
+    SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
+    generate_sandbox_tls_material,
+};
+use openshell_sandbox_backend::runtime_routed::new_route_handle;
+use openshell_supervisor_control::{
+    LaunchError, PoolLimits, ProxyCaMaterial, RegistrationTraceContext,
+    SandboxInstanceRegistration, SecretPem, SharedSupervision, SupervisorHostController,
+};
+use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
+use tonic::Status;
+
+/// Gateway configuration passed into `ComputeRuntime::new_remote_driver`.
+#[derive(Clone, Debug)]
+pub struct ExternalSharedSupervisionOptions {
+    pub(crate) supervisor_authority: String,
+    pub(crate) supervisor_endpoints: Vec<String>,
+    pub(crate) pool_limits: PoolLimits,
+    pub(crate) recovery_timeout_secs: Option<u32>,
+}
+
+/// Gateway-side shared supervision coordinator for an external compute driver.
+#[derive(Clone, Debug)]
+pub struct ExternalSharedSupervision {
+    supervision: SharedSupervision,
+    supervisor_authority: String,
+    supervisor_endpoints: Vec<String>,
+}
+
+/// Gateway-side secrets and metadata prepared before calling the driver.
+pub struct PreparedSharedLaunch {
+    route: String,
+    sandbox_id: String,
+    sandbox_name: String,
+    generation: String,
+    container_image: String,
+    main_process_spec: String,
+    auth: openshell_core::jwt::SupervisorAuthBundle,
+    tls: SandboxTlsClientConfig,
+    proxy_ca: ProxyCaMaterial,
+    proto: SharedSupervisionLaunch,
+}
+
+impl PreparedSharedLaunch {
+    pub(crate) fn proto(&self) -> SharedSupervisionLaunch {
+        self.proto.clone()
+    }
+}
+
+impl ExternalSharedSupervision {
+    pub(crate) fn new(options: ExternalSharedSupervisionOptions) -> Self {
+        let supervision = SharedSupervision::new();
+        supervision.set_pool_limits(options.pool_limits);
+        if let Some(timeout) = options.recovery_timeout_secs {
+            supervision.set_recovery_timeout_secs(timeout);
+        }
+        Self {
+            supervision,
+            supervisor_authority: options.supervisor_authority,
+            supervisor_endpoints: options.supervisor_endpoints,
+        }
+    }
+
+    pub(crate) fn controller(&self) -> &SupervisorHostController {
+        self.supervision.controller()
+    }
+
+    /// Mint the route, TLS material, proxy CA, and workload-only auth inputs
+    /// for one launch. Supervisor bearer tokens and the proxy CA private key
+    /// remain inside the returned [`PreparedSharedLaunch`].
+    pub(crate) fn prepare_launch(
+        &self,
+        sandbox: &Sandbox,
+        driver_sandbox: &DriverSandbox,
+        authentication: SandboxLaunchAuthentication,
+    ) -> Result<PreparedSharedLaunch, Status> {
+        authentication
+            .validate()
+            .map_err(|error| Status::internal(format!("invalid launch authentication: {error}")))?;
+        let route = new_route_handle();
+        let session_id = authentication.supervisor.session_id;
+        let generation = authentication.supervisor.runtime_generation.to_string();
+        let tls = generate_sandbox_tls_material(session_id)
+            .map_err(|error| Status::internal(format!("generate sandbox TLS material: {error}")))?;
+        let proxy_ca = generate_proxy_ca_material()
+            .map_err(|error| Status::internal(format!("generate proxy CA material: {error}")))?;
+        let main_process_spec = MainProcessConfig::encode_driver_spec(driver_sandbox.spec.as_ref())
+            .map_err(|error| {
+                Status::invalid_argument(format!("encode main process spec: {error}"))
+            })?;
+        let container_image = driver_sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .map(|template| template.image.clone())
+            .unwrap_or_default();
+
+        let proto = SharedSupervisionLaunch {
+            route: route.clone(),
+            supervisor_authority: self.supervisor_authority.clone(),
+            supervisor_endpoints: self.supervisor_endpoints.clone(),
+            proxy_ca_certificate_pem: proxy_ca.certificate_pem.clone(),
+            workload_tls_cert_pem: tls.certificate_chain_pem,
+            workload_tls_key_pem: tls.private_key_pem,
+            gateway_id: authentication.gateway_id,
+            session_id: session_id.to_string(),
+            session_rotation: authentication.supervisor.session_rotation.get(),
+            auth_epoch: authentication.supervisor.auth_epoch.get(),
+            verification_keys: authentication
+                .verification_keys
+                .into_iter()
+                .map(|key| WorkloadVerificationKey {
+                    key_id: key.key_id,
+                    public_key_pem: key.public_key_pem,
+                })
+                .collect(),
+        };
+
+        Ok(PreparedSharedLaunch {
+            route,
+            sandbox_id: sandbox.object_id().to_string(),
+            sandbox_name: sandbox.object_name().to_string(),
+            generation,
+            container_image,
+            main_process_spec,
+            auth: authentication.supervisor,
+            tls: SandboxTlsClientConfig {
+                server_name: tls.server_name,
+                trust_anchor_pem: tls.trust_anchor_pem,
+            },
+            proxy_ca,
+            proto,
+        })
+    }
+
+    /// Assemble [`SandboxInstanceRegistration`] from the gateway's prepared
+    /// launch and the driver's returned runtime coordinates, then publish it
+    /// to the shared supervisor pool.
+    pub(crate) async fn publish_launch(
+        &self,
+        prepared: PreparedSharedLaunch,
+        runtime: SharedSupervisionRuntime,
+    ) -> Result<(), Status> {
+        let identity = runtime.resolved_identity.ok_or_else(|| {
+            Status::internal("compute driver omitted resolved_identity for shared supervision")
+        })?;
+        let workload_identity = ResolvedWorkloadIdentity::new(
+            identity.uid,
+            identity.gid,
+            identity.supplementary_gids,
+            identity.source,
+            identity.resource_digest,
+        )
+        .map_err(|error| {
+            Status::internal(format!(
+                "compute driver returned invalid workload identity: {error}"
+            ))
+        })?;
+        let provisioning_evidence: ProvisioningEvidence =
+            serde_json::from_slice(&runtime.provisioning_evidence).map_err(|error| {
+                Status::internal(format!(
+                    "compute driver returned invalid provisioning evidence: {error}"
+                ))
+            })?;
+        let preferred_member = (!runtime.preferred_member.trim().is_empty())
+            .then_some(runtime.preferred_member.as_str());
+
+        let runtime_descriptor = SandboxRuntimeDescriptor {
+            boundary_id: prepared.sandbox_id.clone(),
+            generation: prepared.generation,
+            session_id: prepared.auth.session_id,
+            workload_identity,
+            transport: SandboxTransport::RuntimeInitiatedRouted {
+                authority: self.supervisor_authority.clone(),
+                route: prepared.route.clone(),
+            },
+            tls: prepared.tls,
+            host_gateway_ip: None,
+            resource_claims: runtime.resource_claims.into_iter().collect(),
+            provisioning_evidence,
+        };
+        let registration = SandboxInstanceRegistration {
+            route: prepared.route,
+            sandbox_id: prepared.sandbox_id,
+            sandbox_name: prepared.sandbox_name,
+            runtime_descriptor,
+            auth: prepared.auth,
+            main_process_spec: prepared.main_process_spec,
+            workdir: None,
+            container_image: prepared.container_image,
+            proxy_ca: prepared.proxy_ca,
+            trace_context: RegistrationTraceContext::current(),
+        };
+
+        // `SupervisorPool::place_launch` persists the sealed launch material
+        // in the gateway's own store, so no external persistence callback is needed.
+        self.supervision
+            .launch(
+                &registration,
+                preferred_member,
+                None,
+                |_| async { Ok::<(), std::convert::Infallible>(()) },
+            )
+            .await
+            .map_err(|error| match error {
+                LaunchError::Persist(never) => match never {},
+                LaunchError::Invalid(err) => {
+                    Status::internal(format!("invalid shared supervision registration: {err}"))
+                }
+                LaunchError::Refused(err) => Status::resource_exhausted(err.to_string()),
+                LaunchError::Unplaced(reason) => Status::unavailable(reason),
+            })
+    }
+
+    /// Withdraw every shared-supervisor route currently assigned to `sandbox_id`.
+    pub(crate) fn withdraw_sandbox(&self, sandbox_id: &str) {
+        let controller = self.supervision.controller();
+        for assignment in controller.assignments() {
+            if assignment.sandbox_id == sandbox_id {
+                controller.unassign(&assignment.route);
+            }
+        }
+    }
+}
+
+fn generate_proxy_ca_material() -> Result<ProxyCaMaterial, String> {
+    let key = openshell_crypto::pki::generate_keypair()
+        .map_err(|error| format!("generate proxy CA key: {error}"))?;
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "OpenShell Sandbox CA");
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "OpenShell");
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let certificate = openshell_crypto::pki::self_signed(params, &key)
+        .map_err(|error| format!("generate proxy CA certificate: {error}"))?;
+    Ok(ProxyCaMaterial {
+        certificate_pem: certificate.pem(),
+        private_key_pem: SecretPem::new(
+            key.serialize_pem()
+                .map_err(|error| format!("export proxy CA key: {error}"))?,
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::sandbox_jwt::SandboxSessionJwtAuthority;
+    use openshell_core::proto::compute::v1::{
+        DriverSandboxSpec, DriverSandboxTemplate, ResolvedWorkloadIdentity as ProtoWorkloadIdentity,
+    };
+    use openshell_core::proto::{ObjectMeta, Sandbox};
+    use openshell_supervisor_control::{
+        ActivationRequest, InstancePlacement, PlacementFuture, PlacementRequest,
+        PreparationRelease, PreparationRequest, PreparationRetirement, PreparationRevision,
+        PreparedRuntime,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct StubPlacement {
+        placed: Mutex<Vec<PlacementRequest>>,
+    }
+
+    impl InstancePlacement for StubPlacement {
+        fn place_launch(&self, request: PlacementRequest) -> PlacementFuture {
+            self.placed.lock().unwrap().push(request);
+            Box::pin(async { Ok(()) })
+        }
+        fn prepare_runtime(&self, _request: PreparationRequest) -> PlacementFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn prepared_runtimes(
+            &self,
+            _workspace: String,
+            _routes: Vec<String>,
+        ) -> PlacementFuture<Vec<PreparedRuntime>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn release_preparation(
+            &self,
+            _revision: PreparationRevision,
+        ) -> PlacementFuture<PreparationRelease> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn retire_preparation(
+            &self,
+            _retirement: PreparationRetirement,
+        ) -> PlacementFuture<PreparationRelease> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn activate_runtime(
+            &self,
+            _request: ActivationRequest,
+        ) -> PlacementFuture<openshell_supervisor_control::proto::SandboxInstanceAssignment> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
+            Box::pin(async { Ok(BTreeMap::new()) })
+        }
+        fn record_recovered(
+            &self,
+            _assignment: openshell_supervisor_control::proto::SandboxInstanceAssignment,
+            _member: Option<String>,
+        ) -> PlacementFuture {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_prepares_publishes_and_withdraws_without_exposing_supervisor_secrets() {
+        let material = openshell_bootstrap::jwt::generate_jwt_key().unwrap();
+        let authority = SandboxSessionJwtAuthority::from_pem(
+            material.signing_key_pem.as_bytes(),
+            material.public_key_pem.as_bytes(),
+            material.kid,
+            "gw-test",
+            Some(std::time::Duration::from_mins(5)),
+        )
+        .unwrap();
+        let auth = authority
+            .mint_launch(
+                "sb-1",
+                openshell_core::sandbox_generation::SandboxGenerationId::from_start_resource_version(
+                    1,
+                ),
+                openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+        let generation = auth.supervisor.runtime_generation.to_string();
+
+        let supervision = ExternalSharedSupervision::new(ExternalSharedSupervisionOptions {
+            supervisor_authority: "openshell-supervisor.openshell.svc".into(),
+            supervisor_endpoints: vec!["10.96.0.10:50052".into()],
+            pool_limits: PoolLimits::default(),
+            recovery_timeout_secs: None,
+        });
+        let placement = Arc::new(StubPlacement::default());
+        supervision.controller().install_placement(placement.clone());
+
+        let sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "sb-1".into(),
+                name: "demo".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let driver_sandbox = DriverSandbox {
+            id: "sb-1".into(),
+            name: "demo".into(),
+            spec: Some(DriverSandboxSpec {
+                template: Some(DriverSandboxTemplate {
+                    image: "ghcr.io/example/sandbox:latest".into(),
+                    ..Default::default()
+                }),
+                command: vec!["/bin/sh".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let prepared = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, auth)
+            .unwrap();
+        let proto = prepared.proto();
+        assert_eq!(proto.supervisor_authority, "openshell-supervisor.openshell.svc");
+        assert_eq!(proto.supervisor_endpoints, vec!["10.96.0.10:50052"]);
+        assert!(proto.proxy_ca_certificate_pem.contains("BEGIN CERTIFICATE"));
+        assert!(!proto.proxy_ca_certificate_pem.contains("PRIVATE KEY"));
+        assert!(proto.workload_tls_cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(proto.workload_tls_key_pem.contains("BEGIN PRIVATE KEY"));
+        assert_eq!(proto.gateway_id, "gw-test");
+        assert!(!proto.verification_keys.is_empty());
+
+        let evidence = ProvisioningEvidence::from_enforcement_evidence(&generation, b"fence-proof")
+            .unwrap();
+        let runtime = SharedSupervisionRuntime {
+            resolved_identity: Some(ProtoWorkloadIdentity {
+                uid: 1000,
+                gid: 1000,
+                supplementary_gids: Vec::new(),
+                source: "image".into(),
+                resource_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            }),
+            provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
+            resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
+            preferred_member: "node-a".into(),
+        };
+
+        supervision.publish_launch(prepared, runtime).await.unwrap();
+
+        let placed = placement.placed.lock().unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].member.as_deref(), Some("node-a"));
+        assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
+        assert_eq!(placed[0].assignment.route, proto.route);
+        drop(placed);
+
+        assert_eq!(supervision.controller().assignments().len(), 1);
+        supervision.withdraw_sandbox("sb-1");
+        assert!(supervision.controller().assignments().is_empty());
+    }
+}

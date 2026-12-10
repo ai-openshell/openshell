@@ -264,6 +264,10 @@ pub struct GatewayFileSection {
     /// Tuning of the shared supervisor pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pool: Option<SupervisorPoolConfig>,
+    /// Gateway-owned shared supervision for external compute drivers.
+    /// Presence opts in and advertises `openshell.compute.shared-supervision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_shared_supervision: Option<ExternalSharedSupervisionConfig>,
 
     // ── Disallowed-in-file fields ────────────────────────────────────────
     //
@@ -305,6 +309,17 @@ pub struct SupervisorPoolConfig {
     /// [`openshell_supervisor_control::MAX_POOL_INSTANCES_CEILING`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_members_per_gateway: Option<u32>,
+}
+
+/// `[openshell.gateway.external_shared_supervision]`: gateway-owned shared
+/// supervision for external compute drivers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSharedSupervisionConfig {
+    /// Logical TLS authority workloads use when dialing the shared supervisor.
+    pub supervisor_authority: String,
+    /// Shared supervisor addresses workloads may dial (`host:port`).
+    pub supervisor_endpoints: Vec<String>,
 }
 
 impl SupervisorPoolConfig {
@@ -1753,6 +1768,30 @@ fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
             ),
         };
         return Err(ConfigFileError::InvalidValue { field, message });
+    }
+    if let Some(external) = file
+        .openshell
+        .gateway
+        .external_shared_supervision
+        .as_ref()
+    {
+        if external.supervisor_authority.trim().is_empty() {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.external_shared_supervision.supervisor_authority",
+                message: "must not be empty",
+            });
+        }
+        if external.supervisor_endpoints.is_empty()
+            || external
+                .supervisor_endpoints
+                .iter()
+                .any(|endpoint| endpoint.trim().is_empty())
+        {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.external_shared_supervision.supervisor_endpoints",
+                message: "must list at least one non-empty supervisor endpoint",
+            });
+        }
     }
     if let Some((name, _)) = file
         .openshell

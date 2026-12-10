@@ -275,6 +275,52 @@ message DriverSandboxSpec {
   // public sandbox spec or workload environment. Omitted for the built-in
   // runtime. Requires openshell.compute.isolation-backend.
   IsolationBackendRegistration isolation_backend = 17;
+  // Gateway-owned shared supervision parameters. Present only when
+  // openshell.compute.shared-supervision is negotiated; when set,
+  // launch_authentication is omitted so supervisor secrets stay on the gateway.
+  SharedSupervisionLaunch shared_supervision = 18;
+}
+
+// Gateway-owned shared supervision parameters supplied to an external compute
+// driver. The gateway keeps the proxy CA private key and supervisor bearer
+// tokens; the driver passes only these workload-facing values to the runtime.
+message SharedSupervisionLaunch {
+  // Opaque route handle the workload presents to the shared supervisor.
+  string route = 1;
+  // Logical TLS authority the workload uses when dialing the supervisor.
+  string supervisor_authority = 2;
+  // Supervisor addresses the workload may dial (host:port).
+  repeated string supervisor_endpoints = 3;
+  // Public proxy CA certificate PEM trusted inside the workload.
+  string proxy_ca_certificate_pem = 4;
+  // Per-generation TLS server certificate chain PEM for the workload boundary.
+  string workload_tls_cert_pem = 5;
+  // Per-generation TLS server private key PEM for the workload boundary.
+  string workload_tls_key_pem = 6 [(openshell.options.v1.secret) = true];
+  // Gateway identity and public verification keys for workload session auth.
+  string gateway_id = 7;
+  string session_id = 8;
+  uint64 session_rotation = 9;
+  uint64 auth_epoch = 10;
+  repeated WorkloadVerificationKey verification_keys = 11;
+}
+
+message WorkloadVerificationKey {
+  string key_id = 1;
+  bytes public_key_pem = 2;
+}
+
+// Workload-side runtime metadata returned by an external compute driver for
+// gateway-owned shared supervision.
+message SharedSupervisionRuntime {
+  // Exact immutable workload identity applied to the sandbox.
+  ResolvedWorkloadIdentity resolved_identity = 1;
+  // Backend-neutral outer network fence evidence (JSON-encoded ProvisioningEvidence).
+  bytes provisioning_evidence = 2;
+  // Driver-specific immutable resource coordinates bound at attach.
+  map<string, string> resource_claims = 3;
+  // Optional supervisor pool member affinity hint (for example a node name).
+  string preferred_member = 4;
 }
 
 // Trusted operator registration delivered to the compute driver on every
@@ -516,6 +562,8 @@ message CreateSandboxResponse {
   // Opaque, stable identity of the compute resource created for the sandbox.
   // Required when the driver advertises sandbox authentication support.
   string runtime_identity = 1;
+  // Workload runtime metadata for gateway-owned shared supervision.
+  SharedSupervisionRuntime shared_supervision = 2;
 }
 
 message SandboxUpdatePreconditions {
@@ -583,6 +631,8 @@ message StartSandboxRequest {
   // output. Older gateways omit the field, preserving the original start
   // contract on the wire.
   optional DriverSandbox sandbox = 9;
+  // Gateway-owned shared supervision parameters for this new generation.
+  SharedSupervisionLaunch shared_supervision = 10;
 }
 
 message SuspendSandboxRequest {
@@ -597,6 +647,8 @@ message StartSandboxResponse {
   // Updated opaque runtime identity after a successful start. Required when
   // the driver advertises sandbox authentication support.
   string runtime_identity = 1;
+  // Workload runtime metadata for gateway-owned shared supervision.
+  SharedSupervisionRuntime shared_supervision = 2;
 }
 
 message DeleteSandboxRequest {

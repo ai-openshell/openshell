@@ -47,6 +47,12 @@ pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
 
+/// External compute driver provisions workloads for gateway-owned shared supervision.
+///
+/// The gateway advertises this capability only when the operator configures
+/// `[openshell.gateway.external_shared_supervision]`.
+pub const COMPUTE_SHARED_SUPERVISION: &str = "openshell.compute.shared-supervision";
+
 /// Capability for supervisor middleware that implements HTTP hooks.
 ///
 /// A service selects HTTP hooks for all of its HTTP bindings by
@@ -176,6 +182,19 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
         supported_capabilities,
         required_capabilities: vec![contract],
     }
+}
+
+/// Gateway metadata for the compute extension family, optionally advertising
+/// [`COMPUTE_SHARED_SUPERVISION`] when the operator opted in.
+#[must_use]
+pub fn compute_gateway_metadata(external_shared_supervision: bool) -> PeerMetadata {
+    let mut metadata = gateway_metadata(ExtensionFamily::Compute);
+    if external_shared_supervision {
+        metadata
+            .supported_capabilities
+            .push(COMPUTE_SHARED_SUPERVISION.to_string());
+    }
+    metadata
 }
 
 #[must_use]
