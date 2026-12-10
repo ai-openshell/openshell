@@ -593,6 +593,9 @@ const RESTART_STABILITY_WINDOW_MS: i64 = 10_000;
 const RESTART_DRIVER_RETRY_DELAY_MS: i64 = 10_000;
 const RESTART_TERMINAL_DELIVERY_GRACE_MS: i64 = 10_000;
 const RUNTIME_TERMINATION_RESOLUTION_DELAY: Duration = Duration::from_secs(30);
+/// Clock skew between the platform and the gateway, and the platform's
+/// whole-second timestamps, tolerated when comparing their times.
+const RUNTIME_TERMINATION_CLOCK_SKEW_MS: i64 = 5_000;
 const LAST_TERMINATION_CONDITION: &str = "LastTermination";
 const MAIN_PROCESS_EXITED_REASON: &str = "MainProcessExited";
 const RESTART_READINESS_TIMEOUT_MS: i64 = 120_000;
@@ -6379,6 +6382,7 @@ impl ComputeRuntime {
             .as_ref()
             .and_then(|status| status.runtime_termination.clone())
             && awaits_runtime_termination_result(&sandbox)
+            && termination_follows_main_process_start(&sandbox, &termination)
         {
             let instance_id = sandbox
                 .status
@@ -6832,7 +6836,7 @@ impl ComputeRuntime {
             .store
             .update_message_cas::<Sandbox, _>(sandbox_id, expected_resource_version, |sandbox| {
                 if restart {
-                    apply_main_process_restart(sandbox, instance_id, exit_code, now_ms);
+                    apply_main_process_restart(sandbox, instance_id, exit_code, now_ms, now_ms);
                 } else {
                     apply_main_process_exit(sandbox, instance_id, exit_code);
                 }
@@ -7021,7 +7025,9 @@ impl ComputeRuntime {
                 .and_then(|live| live.status)
                 .and_then(|status| status.runtime_termination),
         };
-        let Some(termination) = termination else {
+        let Some(termination) = termination
+            .filter(|termination| termination_follows_main_process_start(&sandbox, termination))
+        else {
             return Ok(());
         };
 
@@ -7043,6 +7049,7 @@ impl ComputeRuntime {
             });
         if !same_instance
             || !awaits_runtime_termination_result(&current)
+            || !termination_follows_main_process_start(&current, &termination)
             || self.supervisor_session_ready(sandbox_id).await?
         {
             return Ok(());
@@ -8021,11 +8028,13 @@ fn apply_main_process_restart(
     sandbox: &mut Sandbox,
     instance_id: &str,
     exit_code: i32,
+    exited_at_ms: i64,
     now_ms: i64,
 ) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     let stable_run = main_process_started_at_ms(status) > 0
-        && now_ms.saturating_sub(main_process_started_at_ms(status)) >= RESTART_STABILITY_WINDOW_MS;
+        && exited_at_ms.saturating_sub(main_process_started_at_ms(status))
+            >= RESTART_STABILITY_WINDOW_MS;
     status.restart_count = if stable_run || status.restart_count == 0 {
         1
     } else {
@@ -8828,7 +8837,13 @@ fn apply_runtime_termination(
         .map(|status| status.main_process_instance_id.clone())
         .unwrap_or_default();
     if restart {
-        apply_main_process_restart(sandbox, &instance_id, exit_code, now_ms);
+        apply_main_process_restart(
+            sandbox,
+            &instance_id,
+            exit_code,
+            runtime_termination_finished_at_ms(termination).unwrap_or(now_ms),
+            now_ms,
+        );
         // The runtime is gone, so no terminal delivery remains to drain.
         let restart_count = sandbox
             .status
@@ -8854,6 +8869,29 @@ fn apply_runtime_termination(
         }
     }
     record_last_termination(sandbox, runtime_termination_reason(termination), detail);
+}
+
+fn runtime_termination_finished_at_ms(termination: &DriverRuntimeTermination) -> Option<i64> {
+    termination
+        .finished_at
+        .as_ref()
+        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
+}
+
+/// Whether the termination can have ended the recorded main process. A
+/// runtime that finished before that process started belonged to an earlier
+/// generation.
+fn termination_follows_main_process_start(
+    sandbox: &Sandbox,
+    termination: &DriverRuntimeTermination,
+) -> bool {
+    let started_at_ms = sandbox
+        .status
+        .as_ref()
+        .map_or(0, main_process_started_at_ms);
+    runtime_termination_finished_at_ms(termination).is_none_or(|finished_at_ms| {
+        finished_at_ms.saturating_add(RUNTIME_TERMINATION_CLOCK_SKEW_MS) >= started_at_ms
+    })
 }
 
 fn runtime_termination_reason(termination: &DriverRuntimeTermination) -> &'static str {
@@ -10070,6 +10108,7 @@ mod tests {
             cause: cause as i32,
             exit_code: 137,
             reason: "OOMKilled".to_string(),
+            finished_at: None,
         });
         DriverSandbox {
             id: "sb-1".to_string(),
@@ -10154,6 +10193,33 @@ mod tests {
         assert_eq!(sandbox.phase(), SandboxPhase::Completed as i32);
         assert_eq!(sandbox.status.as_ref().unwrap().exit_code, Some(0));
         assert_eq!(last_termination(&sandbox).reason, "RuntimeExited");
+    }
+
+    #[test]
+    fn runtime_termination_uses_the_platform_finish_time() {
+        let now_ms = openshell_core::time::now_ms();
+        let mut sandbox = running_sandbox(SandboxRestartPolicy::Always);
+        let status = sandbox.status.as_mut().unwrap();
+        status.restart_count = 1;
+        set_main_process_started_at_ms(status, now_ms - 60_000);
+        let mut termination = oom_termination();
+
+        // An earlier generation's termination cannot end this process.
+        termination.finished_at = openshell_core::time::timestamp_from_millis(now_ms - 90_000).ok();
+        assert!(!termination_follows_main_process_start(
+            &sandbox,
+            &termination
+        ));
+
+        // A process that died one second after starting was not stable, even
+        // though it is resolved later.
+        termination.finished_at = openshell_core::time::timestamp_from_millis(now_ms - 59_000).ok();
+        assert!(termination_follows_main_process_start(
+            &sandbox,
+            &termination
+        ));
+        apply_runtime_termination(&mut sandbox, &termination, now_ms);
+        assert_eq!(sandbox.status.as_ref().unwrap().restart_count, 2);
     }
 
     #[test]
@@ -13239,7 +13305,7 @@ mod tests {
             ..Default::default()
         });
 
-        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms);
+        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms, now_ms);
 
         let status = sandbox.status.unwrap();
         assert_eq!(status.restart_count, 1);
@@ -13256,7 +13322,7 @@ mod tests {
             ..Default::default()
         });
 
-        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms);
+        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms, now_ms);
 
         let status = sandbox.status.unwrap();
         assert_eq!(status.restart_count, 6);

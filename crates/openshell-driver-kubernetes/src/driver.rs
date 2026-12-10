@@ -7434,6 +7434,10 @@ fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
         cause: cause as i32,
         exit_code: terminated.exit_code,
         reason: reason.to_string(),
+        finished_at: terminated
+            .finished_at
+            .as_ref()
+            .and_then(|time| time.0.to_string().parse().ok()),
     })
 }
 
@@ -15079,7 +15083,9 @@ mod tests {
             "phase": "Failed",
             "containerStatuses": [{
                 "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
-                "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
+                "state": {"terminated": {
+                    "exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-10T12:00:05Z"
+                }}
             }]
         }));
         let termination = workload_runtime_termination(&pod).expect("termination");
@@ -15089,6 +15095,10 @@ mod tests {
         );
         assert_eq!(termination.exit_code, 137);
         assert_eq!(termination.reason, "OOMKilled");
+        assert_eq!(
+            termination.finished_at.map(|time| time.seconds),
+            Some(1_796_904_005)
+        );
     }
 
     #[test]

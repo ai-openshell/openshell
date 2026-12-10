@@ -438,6 +438,8 @@ message DriverRuntimeTermination {
   int32 exit_code = 2;
   // Platform reason, for example the Kubernetes container reason `OOMKilled`.
   string reason = 3;
+  // When the platform recorded the runtime's termination, when known.
+  google.protobuf.Timestamp finished_at = 4;
 }
 
 enum DriverRuntimeTerminationCause {
