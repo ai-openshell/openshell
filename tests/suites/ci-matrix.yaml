@@ -68,6 +68,7 @@ suites:
   features/routable-host-ip:          { family: features, package: routable-host-ip }
   features/service-exposure:          { family: features, package: service-exposure }
   features/transparent-tcp:           { family: features, package: transparent-tcp }
+  workloads:                          { family: workloads }
 
 rows:
   # Docker.
@@ -96,6 +97,7 @@ rows:
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: deb }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: deb }
   - { suite: features/oidc-auth,                 environment: ubuntu-docker-rootful-oidc,                  installer: deb }
+  - { suite: workloads,                          environment: ubuntu-docker-rootful-workloads,             installer: deb }
   # Podman.
   - { suite: conformance,                        environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: continuity/gateway-restart,         environment: fedora-podman-rootful,                       installer: rpm }

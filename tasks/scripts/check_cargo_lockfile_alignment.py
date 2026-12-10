@@ -43,6 +43,7 @@ ALIGNED_WORKSPACES = (
     "tests/suites/drivers/kubernetes",
     "tests/suites/drivers/podman",
     "tests/suites/features",
+    "tests/suites/workloads",
 )
 
 

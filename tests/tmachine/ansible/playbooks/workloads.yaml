@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Build the workloads suite's images (tests/suites/workloads) into the
+# environment's container engine and publish their names. Environment setup
+# applies this once and caches the disk, keyed on the Dockerfiles, so the tests
+# need no network.
+---
+- name: Workload images for tests
+  hosts: all
+  gather_facts: false
+  vars:
+    workloads:
+      - name: make
+        dockerfile: "{{ workload_make_dockerfile }}"
+        image: localhost/openshell/workload-make:dev
+        env: OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Read the container engine command
+      ansible.builtin.slurp:
+        src: /etc/openshell-test/env.d/container-engine.env
+      register: container_engine_env
+
+    - name: Parse the container engine command
+      ansible.builtin.set_fact:
+        container_engine: >-
+          {{ (container_engine_env.content | b64decode
+             | regex_search('^OPENSHELL_TEST_CONTAINER_ENGINE=(.+)$', '\1', multiline=True)
+             | first | trim) | split }}
+
+    - name: Create workload build directories
+      become: true
+      ansible.builtin.file:
+        path: "/var/lib/openshell-test/workloads/{{ item.name }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ workloads }}"
+
+    - name: Copy workload Dockerfiles
+      become: true
+      ansible.builtin.copy:
+        src: "{{ item.dockerfile }}"
+        dest: "/var/lib/openshell-test/workloads/{{ item.name }}/Dockerfile"
+        mode: "0644"
+      loop: "{{ workloads }}"
+
+    # Docker runs with become so setup works even if the SSH ControlMaster
+    # predates adding tmachine to the docker group; rootless Podman must run as
+    # tmachine, and rootful Podman already prefixes sudo -n.
+    - name: Build workload images
+      become: "{{ container_engine == ['docker'] }}"
+      ansible.builtin.command:
+        argv: "{{ container_engine + ['build', '--tag', item.image, '/var/lib/openshell-test/workloads/' ~ item.name] }}"
+      loop: "{{ workloads }}"
+      changed_when: true
+
+    - name: Publish the workload image variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: workloads
+        test_env_vars: "{{ workloads | items2dict(key_name='env', value_name='image') }}"
