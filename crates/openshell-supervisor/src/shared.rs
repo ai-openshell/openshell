@@ -167,7 +167,7 @@ from sandbox runtimes)",
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,
                 instance_root,
-                runtime_listen,
+                runtime_listen: runtime_listen.into(),
                 removal_grace: openshell_supervisor_control::INSTANCE_REMOVAL_GRACE,
                 attach_request_timeout: std::time::Duration::from_secs(
                     args.attach_request_timeout_seconds,
@@ -183,7 +183,7 @@ from sandbox runtimes)",
             .into_diagnostic()
             .wrap_err("bind health listener")?;
         tracing::info!(
-            runtime = %host.runtime_addr(),
+            runtime = %host.runtime_endpoint(),
             health = %address,
             pool_member = %host.pool().member_id,
             max_instances = args.pool_max_instances,
