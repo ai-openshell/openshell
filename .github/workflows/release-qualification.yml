@@ -77,8 +77,6 @@ jobs:
     uses: ./.github/workflows/prepare-integration-inputs.yml
     with:
       source-sha: ${{ inputs.source-sha }}
-      deb-artifact-name: deb-linux-amd64
-      rpm-artifact-name: rpm-linux-x86_64
 
   conformance-integration:
     needs: prepare-integration
@@ -103,7 +101,6 @@ jobs:
     uses: ./.github/workflows/e2e-suites.yml
     with:
       family: continuity
-      upgrade-source: true
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
