@@ -286,18 +286,6 @@ jobs:
           triple: ${{ matrix.triple }}
           cargo-version: ${{ needs.version.outputs.cargo }}
 
-  build-vm-driver-linux:
-    needs: [pr_metadata, version, build-binaries-linux]
-    if: needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build-vm-driver-linux.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      cargo-version: ${{ needs.version.outputs.cargo }}
-    secrets:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
   build-images:
     needs: [pr_metadata, build-binaries-linux]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_any_e2e == 'true'
@@ -409,6 +397,23 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
+  # Run the testkit driver suites (tests/suites/drivers) on tmachine. The
+  # environments and suites are listed in tests/suites/ci-matrix.yaml.
+  driver-specific-integration:
+    needs: [prepare-integration, build-e2e-bundles]
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-suites.yml
+    with:
+      family: drivers
+      prebuilt: true
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
   # Run the continuity suites (tests/suites/continuity) on tmachine: state
   # seeded before a disruption, such as a gateway restart or an upgrade from the
   # latest release, must survive it. The label adds to test:e2e, whose builds it
@@ -427,112 +432,6 @@ jobs:
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-  # Run the Podman e2e suite on tmachine against the installed gateway binary.
-  podman-e2e-integration:
-    needs: prepare-integration
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/integration-runner.yml
-    with:
-      category: driver-specific
-      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
-      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
-      test-matrix: >-
-        [
-          {"environment":"fedora-podman-rootless","installer":"binaries","testsuite":"e2e-podman"}
-        ]
-
-  docker-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-docker-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      external-driver-binary: openshell-driver-docker
-      runner: ubuntu-24.04-arm
-
-  podman-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-podman-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      external-driver-binary: openshell-driver-podman
-      suite-matrix: >-
-        [{"suite":"ci","runner":"ubuntu-26.04","podman_major":"5","podman_package_version":"5.7.0+ds2-3build1","conmon_package_version":"2.1.13+ds1-2","cmd":"mise run --no-deps --skip-deps e2e:podman:ci"}]
-
-  vm-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-vm-driver-linux]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-vm-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-
-  vm-additional-ca-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-vm-driver-linux]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-vm-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      suite-name: additional-ca
-      test-name: additional_ca
-
-  podman-external-driver-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-gateway-plain, build-external-drivers, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-podman-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      gateway-artifact: openshell-gateway-plain-x86_64-unknown-linux-gnu
-      external-driver-binary: openshell-driver-podman
-      suite-matrix: >-
-        [{"suite":"external-driver","runner":"ubuntu-26.04","podman_major":"5","podman_package_version":"5.7.0+ds2-3build1","conmon_package_version":"2.1.13+ds1-2","cmd":"mise run --no-deps --skip-deps e2e:podman:external-driver"}]
-
-  vm-external-driver-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-gateway-plain, build-vm-driver-linux]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-vm-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      gateway-artifact: openshell-gateway-plain-x86_64-unknown-linux-gnu
-      suite-name: external-driver
-      e2e-task: e2e:vm:external-driver
 
   kubernetes-e2e:
     needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
@@ -680,13 +579,7 @@ jobs:
       - pr_metadata
       - conformance-integration
       - feature-specific-integration
-      - podman-e2e-integration
-      - docker-e2e
-      - podman-e2e
-      - vm-e2e
-      - vm-additional-ca-e2e
-      - podman-external-driver-e2e
-      - vm-external-driver-e2e
+      - driver-specific-integration
       - kubernetes-e2e
       - kubernetes-app-listener-e2e
       - kubernetes-external-driver-e2e
