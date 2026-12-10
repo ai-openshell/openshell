@@ -741,23 +741,24 @@ which takes a name and the tables to change, such as `[openshell.gateway]` or
       config_delivery_mode = "push"
 ```
 
-The role writes each name as its own marked block in
-`/etc/openshell-test/gateway-overrides.toml`, so writers keep each other's
-settings, and `gateway_overrides_state: absent` removes a name's block.
+The role writes each name as its own file in
+`/etc/openshell-test/gateway-overrides.d/<name>.toml`, so writers keep each
+other's settings, and `gateway_overrides_state: absent` removes a name's file.
 The role also writes the `[openshell] version = 2` header the gateway requires,
-so callers leave it out. Two blocks must not declare the same table. Don't write
-the file directly. Each installer installs it as the drop-in config
-`gateway.d/90-test-overrides.toml` next to the gateway's own `gateway.toml`, and
-the gateway merges it over that file. The base file is never edited:
+so callers leave it out. Don't write files directly. Each installer installs
+them as drop-in configs `gateway.d/90-test-overrides-<name>.toml` next to the
+gateway's own `gateway.toml`, and the gateway merges them over that file in
+lexical order (including different keys within the same table). The base file
+is never edited:
 
-- `binaries` installs it beside the `/etc/openshell/gateway.toml` it generates.
-- `deb` and `rpm` install it beside the service user's
+- `binaries` installs them beside the `/etc/openshell/gateway.toml` it generates.
+- `deb` and `rpm` install them beside the service user's
   `~/.config/openshell/gateway.toml`, the file the packaged service reads. The
   rpm still seeds that file from
   `/usr/share/openshell-gateway/gateway.toml.default` on first start. A package
-  with no default runs on the drop-in config alone. An environment with no
+  with no default runs on the drop-in configs alone. An environment with no
   overrides leaves the packaged configuration untouched.
-- `k3s` installers ignore the file.
+- `k3s` installers ignore the directory.
 
 A key in the drop-in config replaces the same key in the base file's table, or is
 added to it, and a table the base lacks is added. Arrays replace the base
@@ -1003,6 +1004,7 @@ Available task variants:
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
 | `e2e:kubernetes:shared-supervisor-ha` | Two-replica shared supervisor pool behind two gateway replicas on PostgreSQL: kills the member that owns a sandbox and checks the sandbox is adopted, not restarted; crashes and restarts gateways and checks each sandbox's session stays on its supervisor's gateway |
 | `e2e:kubernetes:shared-supervisor-scaling` | One-member shared supervisor pool: scales it to two members and back with `helm upgrade`, checking sandboxes stay running and the removed member hands its sandboxes off |
+| `e2e:kubernetes:shared-supervisor-node` | One shared supervisor per node on two schedulable nodes: checks each sandbox runs under its node's supervisor, a replaced supervisor re-adopts its node's sandboxes, and a supervisor claiming another node is refused |
 | `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
 Kubernetes e2e environment variables:

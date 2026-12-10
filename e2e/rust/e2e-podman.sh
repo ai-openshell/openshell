@@ -10,7 +10,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 E2E_TEST="${OPENSHELL_E2E_PODMAN_TEST:-}"
-E2E_TEST_SET="${OPENSHELL_E2E_PODMAN_TEST_SET:-}"
 # Unset or empty selects Rust defaults; e2e-conformance-only skips Rust tests.
 E2E_FEATURES="${OPENSHELL_E2E_PODMAN_FEATURES:-e2e-podman}"
 DEFAULT_WORKLOAD_MANIFEST="${ROOT}/e2e/gpu/images/.build/workloads.yaml"
@@ -18,31 +17,7 @@ RUN_WITH_GATEWAY_COMMAND="__openshell_run_podman_e2e"
 # shellcheck source=e2e/support/conformance.sh
 source "${ROOT}/e2e/support/conformance.sh"
 
-# Keep required branch CI on the Podman targets that are known to pass. The
-# unfiltered e2e:podman task remains available while the omitted targets are
-# stabilized and can be added here.
-PODMAN_CI_TESTS=(
-  provider_github_app
-)
-
-if [ -n "${E2E_TEST}" ] && [ -n "${E2E_TEST_SET}" ]; then
-  echo "error: OPENSHELL_E2E_PODMAN_TEST and OPENSHELL_E2E_PODMAN_TEST_SET cannot both be set" >&2
-  exit 2
-fi
-
-case "${E2E_TEST_SET}" in
-  "")
-    SELECTED_TESTS=()
-    ;;
-  ci)
-    SELECTED_TESTS=("${PODMAN_CI_TESTS[@]}")
-    ;;
-  *)
-    echo "error: unknown Podman E2E test set '${E2E_TEST_SET}' (expected 'ci')" >&2
-    exit 2
-    ;;
-esac
-
+SELECTED_TESTS=()
 if [ -n "${E2E_TEST}" ]; then
   SELECTED_TESTS=("${E2E_TEST}")
 fi
