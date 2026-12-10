@@ -19,6 +19,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use tar::{Archive, EntryType};
 
+/// bsdtar and mkfs.ext4 (both libarchive) convert names through the locale
+/// and fail on non-ASCII ones, such as CA certificate links, in the C locale
+/// Nix builds run in.
+const UTF8_LOCALE: &str = "C.UTF-8";
+
 /// Default virtual size of the sparse ext4 setup disks.
 pub const DEFAULT_DISK_SIZE: &str = "16G";
 
@@ -140,9 +145,7 @@ pub fn assemble_ext4(
     ensure!(!layers.is_empty(), "at least one layer archive is required");
 
     let mut bsdtar_cmd = Command::new("bsdtar");
-    // bsdtar converts names through the locale and fails on non-ASCII ones
-    // (e.g. CA certificate links) in the C locale Nix builds run in.
-    bsdtar_cmd.env("LC_ALL", "C.UTF-8");
+    bsdtar_cmd.env("LC_ALL", UTF8_LOCALE);
     bsdtar_cmd.args(["--format=pax", "-cf", "-"]);
     for layer in layers {
         let mut arg = OsString::from("@");
@@ -159,6 +162,7 @@ pub fn assemble_ext4(
 
     let (mkfs_stderr, mkfs_log) = stderr_file()?;
     let mut mkfs = Command::new("mkfs.ext4")
+        .env("LC_ALL", UTF8_LOCALE)
         .args(["-q", "-F", "-I", "256", "-L", label, "-d", "-"])
         .arg(output)
         .arg(size)
