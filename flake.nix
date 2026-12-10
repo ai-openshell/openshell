@@ -51,8 +51,6 @@
           cargo-auditable
           cargo-deny
           cargo-nextest
-          # Assemble Debian artifacts on macOS and Linux.
-          dpkg
           # Build and inspect ext4 images in VM driver tests.
           e2fsprogs
           git
@@ -157,14 +155,6 @@
           build-artifacts-binaries = {
             type = "app";
             program = "${artifacts.binaries}/bin/build-artifacts-binaries";
-          };
-          build-artifacts-deb = {
-            type = "app";
-            program = "${artifacts.deb}/bin/build-artifacts-deb";
-          };
-          build-artifacts-rpm = {
-            type = "app";
-            program = "${artifacts.rpm}/bin/build-artifacts-rpm";
           };
           build-artifacts-test-archives = {
             type = "app";

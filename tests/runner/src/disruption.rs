@@ -42,7 +42,7 @@ const ALL: &[Disruption] = &[
     },
     Disruption {
         name: "upgrade",
-        description: "upgrade to the candidate the installer staged (see deb-upgrade-source)",
+        description: "upgrade to the candidate the installer staged",
     },
 ];
 

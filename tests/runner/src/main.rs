@@ -156,9 +156,6 @@ struct MatrixArgs {
     /// Include the rows whose installer runs an external compute driver.
     #[arg(long)]
     external_drivers: bool,
-    /// Include the rows whose installer upgrades from a released package.
-    #[arg(long)]
-    upgrade_source: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -205,7 +202,6 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     let select = matrix::Select {
         family: args.family.as_deref(),
         external_drivers: args.external_drivers,
-        upgrade_source: args.upgrade_source,
     };
     let jobs = matrix.jobs(&select)?;
     println!("{}", serde_json::json!({ "include": jobs }));

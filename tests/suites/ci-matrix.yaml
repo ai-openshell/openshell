@@ -8,10 +8,9 @@
 #     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
-#   `external_driver: true` runs the compute driver as an external service,
-#   and `upgrade_package: deb` upgrades from the latest released deb. Rows
-#   with either need inputs not every caller builds, so they run only when
-#   the caller asks for them. No row uses either setting today.
+#   `external_driver: true` runs the compute driver as an external service.
+#   Its rows need inputs not every caller builds, so they run only when the
+#   caller asks for them. No row uses it today.
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.
