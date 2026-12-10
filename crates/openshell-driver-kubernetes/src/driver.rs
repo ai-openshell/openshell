@@ -7438,6 +7438,7 @@ fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
             .finished_at
             .as_ref()
             .and_then(|time| time.0.to_string().parse().ok()),
+        generation: String::new(),
     })
 }
 
@@ -7520,8 +7521,15 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
         if let Some(status) = sandbox.status.as_mut() {
-            status.runtime_termination =
-                workload_pod.as_ref().and_then(workload_runtime_termination);
+            status.runtime_termination = workload_pod
+                .as_ref()
+                .and_then(workload_runtime_termination)
+                .map(|termination| DriverRuntimeTermination {
+                    generation: sandbox_runtime_generation(&obj)
+                        .unwrap_or_default()
+                        .to_string(),
+                    ..termination
+                });
         }
         // A transient API read failure is not evidence that the running
         // boundary disappeared. Preserve the CR's published readiness for

@@ -593,9 +593,6 @@ const RESTART_STABILITY_WINDOW_MS: i64 = 10_000;
 const RESTART_DRIVER_RETRY_DELAY_MS: i64 = 10_000;
 const RESTART_TERMINAL_DELIVERY_GRACE_MS: i64 = 10_000;
 const RUNTIME_TERMINATION_RESOLUTION_DELAY: Duration = Duration::from_secs(30);
-/// Clock skew between the platform and the gateway, and the platform's
-/// whole-second timestamps, tolerated when comparing their times.
-const RUNTIME_TERMINATION_CLOCK_SKEW_MS: i64 = 5_000;
 const LAST_TERMINATION_CONDITION: &str = "LastTermination";
 const MAIN_PROCESS_EXITED_REASON: &str = "MainProcessExited";
 const RESTART_READINESS_TIMEOUT_MS: i64 = 120_000;
@@ -6382,7 +6379,7 @@ impl ComputeRuntime {
             .as_ref()
             .and_then(|status| status.runtime_termination.clone())
             && awaits_runtime_termination_result(&sandbox)
-            && termination_follows_main_process_start(&sandbox, &termination)
+            && termination_matches_runtime_generation(&sandbox, &termination)
         {
             let instance_id = sandbox
                 .status
@@ -7026,7 +7023,7 @@ impl ComputeRuntime {
                 .and_then(|status| status.runtime_termination),
         };
         let Some(termination) = termination
-            .filter(|termination| termination_follows_main_process_start(&sandbox, termination))
+            .filter(|termination| termination_matches_runtime_generation(&sandbox, termination))
         else {
             return Ok(());
         };
@@ -7049,7 +7046,7 @@ impl ComputeRuntime {
             });
         if !same_instance
             || !awaits_runtime_termination_result(&current)
-            || !termination_follows_main_process_start(&current, &termination)
+            || !termination_matches_runtime_generation(&current, &termination)
             || self.supervisor_session_ready(sandbox_id).await?
         {
             return Ok(());
@@ -8878,20 +8875,23 @@ fn runtime_termination_finished_at_ms(termination: &DriverRuntimeTermination) ->
         .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
 }
 
-/// Whether the termination can have ended the recorded main process. A
-/// runtime that finished before that process started belonged to an earlier
-/// generation.
-fn termination_follows_main_process_start(
+/// Whether the termination belongs to the sandbox's current runtime
+/// generation. Every start replaces the generation, so an earlier runtime's
+/// termination never matches.
+fn termination_matches_runtime_generation(
     sandbox: &Sandbox,
     termination: &DriverRuntimeTermination,
 ) -> bool {
-    let started_at_ms = sandbox
-        .status
-        .as_ref()
-        .map_or(0, main_process_started_at_ms);
-    runtime_termination_finished_at_ms(termination).is_none_or(|finished_at_ms| {
-        finished_at_ms.saturating_add(RUNTIME_TERMINATION_CLOCK_SKEW_MS) >= started_at_ms
-    })
+    !termination.generation.is_empty()
+        && sandbox
+            .metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata
+                    .annotations
+                    .get(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION)
+            })
+            .is_some_and(|generation| *generation == termination.generation)
 }
 
 fn runtime_termination_reason(termination: &DriverRuntimeTermination) -> &'static str {
@@ -10109,6 +10109,7 @@ mod tests {
             exit_code: 137,
             reason: "OOMKilled".to_string(),
             finished_at: None,
+            generation: "test-sb-1".to_string(),
         });
         DriverSandbox {
             id: "sb-1".to_string(),
@@ -10204,20 +10205,9 @@ mod tests {
         set_main_process_started_at_ms(status, now_ms - 60_000);
         let mut termination = oom_termination();
 
-        // An earlier generation's termination cannot end this process.
-        termination.finished_at = openshell_core::time::timestamp_from_millis(now_ms - 90_000).ok();
-        assert!(!termination_follows_main_process_start(
-            &sandbox,
-            &termination
-        ));
-
         // A process that died one second after starting was not stable, even
         // though it is resolved later.
         termination.finished_at = openshell_core::time::timestamp_from_millis(now_ms - 59_000).ok();
-        assert!(termination_follows_main_process_start(
-            &sandbox,
-            &termination
-        ));
         apply_runtime_termination(&mut sandbox, &termination, now_ms);
         assert_eq!(sandbox.status.as_ref().unwrap().restart_count, 2);
     }
@@ -10414,6 +10404,45 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn earlier_generation_termination_does_not_restart_its_replacement() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let mut replacement = running_sandbox(SandboxRestartPolicy::OnFailure);
+        replacement.metadata.as_mut().unwrap().annotations.insert(
+            crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION.to_string(),
+            "test-sb-1-replacement".to_string(),
+        );
+        replacement
+            .status
+            .as_mut()
+            .unwrap()
+            .main_process_instance_id = "instance-2".to_string();
+        runtime.store.put_message(&replacement).await.unwrap();
+        register_test_supervisor_session(&runtime, "sb-1");
+
+        // The old Pod's termination arrives after the replacement is Ready.
+        let stale = terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(stale.clone())));
+        runtime.apply_sandbox_update(stale).await.unwrap();
+        assert!(
+            runtime
+                .observed_runtime_terminations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        runtime
+            .supervisor_sessions
+            .remove_if_current("sb-1", "session-1");
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let status = stored_sandbox(&runtime).await.status.unwrap();
+        assert_eq!(status.exit_code, None);
+        assert_eq!(status.restart_count, 0);
+        assert_eq!(next_restart_at_ms(&status), 0);
     }
 
     #[tokio::test]
