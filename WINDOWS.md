@@ -100,23 +100,29 @@ or publish a release.
 
 ## Prepare and run MXC
 
-Use MXC 1.0.0 and a host that passes the native ProcessContainer capability
-probe. Place `wxc-exec.exe` outside `WindowsApps` or an MSIX package directory
-and configure its absolute path.
+Use the signed [MXC 1.2.0 release](https://github.com/microsoft/mxc/releases/tag/v1.2.0)
+for your host architecture. Place `wxc-exec.exe` outside `WindowsApps` or an MSIX
+package directory and configure its absolute path.
+
+Before upgrading an existing gateway, finish or delete its running sandboxes
+and stop the gateway. Replace the executor or update `wxc_exec_path` to point
+to the signed 1.2.0 executable, then restart the gateway.
 
 ```powershell
 & "C:\mxc\wxc-exec.exe" --probe
 ```
 
 `probes.baseContainerSupportsIngressHostLoopbackAllow` must be `true`.
-A Windows version number alone does not establish runtime compatibility.
+MXC 1.2.0 requires native ProcessContainer (PSEC) support. Check the probe on
+each target host.
 Configure `compute_driver = "mxc"` and use the matching
 [Windows gateway configuration](https://github.com/NVIDIA/OpenShell/blob/windows/docs/how-it-works/gateways/configuration.mdx#configure-mxc)
 and [example gateway TOML](https://github.com/NVIDIA/OpenShell/blob/windows/crates/openshell-driver-mxc/examples/mxc-gateway.toml).
 Command-based sandbox creation requires administrator opt-in with
 `allow_driver_config = true`, a workload command and working directory, and
-`--detach`. Use a sandbox policy to grant the required filesystem and network
-access.
+`--detach`. Use fully qualified Windows paths such as `C:/work/project` in
+filesystem policy and MXC `denied_paths`. Resolve relative paths before
+submitting the policy. OpenShell uses the stable MXC 1.0.0 wire schema.
 
 ## Run additional commands and restart a sandbox
 

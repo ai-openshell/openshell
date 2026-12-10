@@ -3493,7 +3493,7 @@ async fn stream_exec_over_relay(
     } else {
         (tx.clone(), None)
     };
-    let exec = run_exec_with_russh(
+    let exec = Box::pin(run_exec_with_russh(
         local_proxy_port,
         command,
         stdin_payload,
@@ -3501,7 +3501,7 @@ async fn stream_exec_over_relay(
         no_login_shell,
         (cols, rows),
         exec_tx,
-    );
+    ));
 
     let exec_result =
         wait_for_exec_relay(exec, &tx, execution_timeout, completion, coalescer).await;
@@ -3577,7 +3577,7 @@ async fn stream_interactive_exec_over_relay(
     } else {
         (tx.clone(), None)
     };
-    let exec = run_interactive_exec_with_russh(
+    let exec = Box::pin(run_interactive_exec_with_russh(
         local_proxy_port,
         command,
         input_stream,
@@ -3586,7 +3586,7 @@ async fn stream_interactive_exec_over_relay(
         cols,
         rows,
         exec_tx,
-    );
+    ));
 
     let exec_result =
         wait_for_exec_relay(exec, &tx, execution_timeout, completion, coalescer).await;
