@@ -7,10 +7,7 @@
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 #     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
-# - installers: every installer a row uses, `{}` when it has no settings.
-#   `external_driver: true` runs the compute driver as an external service.
-#   Its rows need inputs not every caller builds, so they run only when the
-#   caller asks for them. No row uses it today.
+# - installers: every installer a row uses, as `{}`.
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.

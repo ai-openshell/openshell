@@ -24,14 +24,11 @@ pub struct Matrix {
     rows: Vec<Row>,
 }
 
-/// The settings of a tmachine installer that the workflow needs.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-struct Installer {
-    /// The installer runs a compute driver as an external service, which needs
-    /// inputs that only some callers build.
-    external_driver: bool,
-}
+/// A tmachine installer the rows use. It has no settings yet; listing it
+/// catches a mistyped installer name before any job starts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Installer {}
 
 /// What a row runs: the `run` flags of the same names.
 #[derive(Debug, Deserialize)]
@@ -75,7 +72,6 @@ struct Row {
 pub struct Select<'a> {
     /// Only suites whose path is this workspace or under it.
     pub family: Option<&'a str>,
-    pub external_drivers: bool,
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
@@ -143,12 +139,10 @@ impl Matrix {
             .iter()
             .filter_map(|row| {
                 let suite = &self.suites[&row.suite];
-                let installer = &self.installers[&row.installer];
                 let in_family = select.family.is_none_or(|family| {
                     suite.family == family || suite.family.starts_with(&format!("{family}/"))
                 });
-                let wanted = in_family && (!installer.external_driver || select.external_drivers);
-                wanted.then(|| Job {
+                in_family.then(|| Job {
                     suite: &row.suite,
                     family: &suite.family,
                     environment: &row.environment,

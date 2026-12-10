@@ -153,9 +153,6 @@ struct MatrixArgs {
     /// `drivers` for `drivers/kubernetes`.
     #[arg(long)]
     family: Option<String>,
-    /// Include the rows whose installer runs an external compute driver.
-    #[arg(long)]
-    external_drivers: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -201,7 +198,6 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     check_suites(&matrix)?;
     let select = matrix::Select {
         family: args.family.as_deref(),
-        external_drivers: args.external_drivers,
     };
     let jobs = matrix.jobs(&select)?;
     println!("{}", serde_json::json!({ "include": jobs }));
