@@ -161,7 +161,75 @@ impl KubernetesSandboxRuntimeConfig {
     }
 }
 
-/// How workspaces map to Kubernetes namespaces.
+/// Settings for one `type = "kubevirt"` runtime profile under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+///
+/// The profile provisions sandboxes as `kubevirt.io/v1` `VirtualMachine`
+/// objects reconciled by the `KubeVirt` controller instead of
+/// `agents.x-k8s.io` Sandbox CRs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KubeVirtConfig {
+    /// containerDisk image providing the guest **boot** artifacts only: the
+    /// kernel, the initramfs (which carries the static `openshell-sandbox`
+    /// boundary binary and the guest init) and the containerDisk helper.
+    ///
+    /// It does not carry a workload userland: the workload's root filesystem
+    /// comes from the sandbox's own OCI image (`template.image`), which the
+    /// driver materializes into a read-only ext4 disk (see
+    /// `image_prep_image`). Only the operator picks what boots — kernel, init
+    /// and boundary — so a workload can never substitute a modified sandbox
+    /// binary. See `e2e/kubevirt/` for the purpose-built image build.
+    pub guest_image: String,
+    /// Kubernetes `imagePullPolicy` for the guest containerDisk.
+    /// Empty string omits the field, using the Kubernetes default.
+    pub guest_image_pull_policy: String,
+    /// vCPU cores allocated to each guest.
+    pub cpu_cores: u32,
+    /// Guest memory request, e.g. `"1Gi"`.
+    pub memory: String,
+    /// Attach a per-sandbox PVC at `/sandbox` so the workspace survives
+    /// stop/start (mirrors the pod path's PVC-backed workspace).
+    pub workspace_pvc: bool,
+    /// Workload image used when a sandbox request carries no
+    /// `template.image`. Empty (the default) means the request must name one:
+    /// in `KubeVirt` mode the guest userland *is* the workload image.
+    pub default_workload_image: String,
+    /// Image the per-digest prep Job runs. It must provide `skopeo`, `umoci`,
+    /// `mke2fs` and the entrypoint
+    /// `deploy/kubevirt/image-prep/kubevirt-image-prep.sh` installs. Empty
+    /// disables workload images: every create fails with a clear precondition
+    /// instead of booting a guest without a root filesystem.
+    pub image_prep_image: String,
+    /// Kubernetes `imagePullPolicy` for the image prep Job's container.
+    /// Empty string omits the field, using the Kubernetes default.
+    pub image_prep_image_pull_policy: String,
+    /// Size of the read-only ext4 disk built from one workload image, e.g.
+    /// `"8Gi"`. The cache holds one block PVC per prepared image reference.
+    pub image_cache_size: String,
+    /// Size of the guest's writable overlay disk (a `KubeVirt` `emptyDisk`):
+    /// the workload root's upper layer, created empty on every boot and
+    /// discarded when the VM stops.
+    pub writable_disk_size: String,
+}
+
+impl Default for KubeVirtConfig {
+    fn default() -> Self {
+        Self {
+            guest_image: String::new(),
+            guest_image_pull_policy: String::new(),
+            cpu_cores: 1,
+            memory: "1Gi".to_string(),
+            workspace_pvc: true,
+            default_workload_image: String::new(),
+            image_prep_image: String::new(),
+            image_prep_image_pull_policy: String::new(),
+            image_cache_size: "8Gi".to_string(),
+            writable_disk_size: "4Gi".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
@@ -252,6 +320,14 @@ pub struct PodRuntimeConfig {
 pub enum KubernetesRuntimeConfig {
     /// Agent Sandbox CR / Pod runtime with optional Kubernetes `RuntimeClass`.
     Pod(PodRuntimeConfig),
+    /// `KubeVirt` `VirtualMachine` runtime.
+    ///
+    /// The profile renders one `VirtualMachine` per sandbox: the operator's
+    /// boot-only `guest_image` provides the kernel, initramfs, guest init and
+    /// the `openshell-sandbox` boundary, and the sandbox's own OCI image
+    /// provides the workload's root filesystem.
+    #[serde(rename = "kubevirt", alias = "kube-virt")]
+    KubeVirt(KubeVirtConfig),
 }
 
 /// Runtime selected for a single sandbox.
@@ -764,6 +840,9 @@ impl KubernetesComputeConfig {
             }
             match (self.scheduler, runtime) {
                 (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Pod(_)) => {}
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::KubeVirt(kubevirt)) => {
+                    self.validate_kubevirt_runtime(name, kubevirt)?;
+                }
             }
         }
         if let Some(default_name) = &self.default_runtime {
@@ -937,6 +1016,145 @@ impl KubernetesComputeConfig {
         validate_provider_spiffe_workload_api_socket_path_value(
             &self.provider_spiffe_workload_api_socket_path,
         )
+    }
+
+    /// Validate one `type = "kubevirt"` runtime profile.
+    ///
+    /// The `KubeVirt` runtime supports one supervisor topology: a dedicated
+    /// supervisor Pod per sandbox, which is what an unset
+    /// `supervisor_topology` selects. The gateway-shared supervisor is
+    /// refused: it has never run against a `KubeVirt` guest, and the runtime
+    /// is not a place to start.
+    ///
+    /// `grpc_endpoint` is therefore required — the dedicated supervisor Pod
+    /// must reach the gateway, exactly as the pod path's supervisor Pods do.
+    /// Any scheme is accepted: a dedicated supervisor carries client TLS
+    /// material, so an `https://` endpoint is as valid as an `http://` one.
+    ///
+    /// The checks the profile inherits from the deployment (`workspace_mode`,
+    /// `supervisor_topology`, `grpc_endpoint`) are deployment-wide, so they
+    /// are reported with the profile name that made them matter.
+    pub fn validate_kubevirt_runtime(
+        &self,
+        name: &str,
+        kubevirt: &KubeVirtConfig,
+    ) -> Result<(), String> {
+        if self.supervisor_topology.is_none() && self.grpc_endpoint.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name} (kubevirt) runs a dedicated supervisor Pod and \
+                 requires grpc_endpoint: the supervisor Pod must be able to reach the gateway"
+            ));
+        }
+        if kubevirt.guest_image.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name}.guest_image must be set to a bootable containerDisk \
+                 image"
+            ));
+        }
+        if kubevirt.cpu_cores == 0 {
+            return Err(format!(
+                "kubernetes.runtimes.{name}.cpu_cores must be at least 1"
+            ));
+        }
+        if kubevirt.memory.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name}.memory must be set (e.g. \"1Gi\")"
+            ));
+        }
+        if kubevirt.image_prep_image.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name} (kubevirt) requires image_prep_image: the sandbox's \
+                 own OCI image is materialized into a read-only ext4 disk by a prep Job, so the \
+                 driver cannot boot a guest without knowing which image runs it"
+            ));
+        }
+        if kubevirt.image_cache_size.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name}.image_cache_size must be set (e.g. \"8Gi\")"
+            ));
+        }
+        if kubevirt.writable_disk_size.trim().is_empty() {
+            return Err(format!(
+                "kubernetes.runtimes.{name}.writable_disk_size must be set (e.g. \"4Gi\")"
+            ));
+        }
+        if !matches!(
+            self.workspace_mode,
+            WorkspaceMode::Shared | WorkspaceMode::Managed
+        ) {
+            return Err(format!(
+                "kubernetes.runtimes.{name} (kubevirt) supports the shared and managed workspace \
+                 modes; configured mode is {}",
+                self.workspace_mode
+            ));
+        }
+        // One supervisor per sandbox: the gateway-shared supervisor has
+        // never run against a KubeVirt guest, and only the dedicated Pod has
+        // ever been exercised end to end.
+        if self.supervisor_topology.is_some() {
+            return Err(format!(
+                "kubernetes.runtimes.{name} (kubevirt) requires the dedicated supervisor \
+                 topology (supervisor_topology unset); the gateway-shared supervisor is not \
+                 supported for KubeVirt VMs"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this deployment can own pod-path sandboxes: the default runtime
+    /// resolves to the pod path, or any `type = "pod"` profile is configured.
+    ///
+    /// Only a `kubevirt`-only deployment can skip the Agent Sandbox API
+    /// entirely, so every pod-side query is gated on this.
+    #[must_use]
+    pub fn any_pod_runtime(&self) -> bool {
+        match self.resolve_runtime(None) {
+            Ok(ResolvedRuntime::DefaultPod) => true,
+            Ok(ResolvedRuntime::Named {
+                config: KubernetesRuntimeConfig::Pod(_),
+                ..
+            }) => true,
+            // `resolve_runtime(None)` only fails for an invalid configured
+            // default, which validation rejects before the driver runs.
+            Ok(ResolvedRuntime::Named { .. }) | Err(_) => self
+                .runtimes
+                .values()
+                .any(|runtime| matches!(runtime, KubernetesRuntimeConfig::Pod(_))),
+        }
+    }
+
+    /// Whether any configured runtime profile provisions `KubeVirt` VMs.
+    ///
+    /// A deployment that configures no `kubevirt` profile must never issue a
+    /// `KubeVirt` API request, so every VM-side query is gated on this.
+    #[must_use]
+    pub fn any_kubevirt_runtime(&self) -> bool {
+        self.runtimes
+            .values()
+            .any(|runtime| matches!(runtime, KubernetesRuntimeConfig::KubeVirt(_)))
+    }
+
+    /// The `KubeVirt` profile a stored sandbox was created with, identified by
+    /// the runtime name stamped on its `VirtualMachine` (`openshell.ai/runtime`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the stamp names no configured profile, or names
+    /// a profile that is not a `kubevirt` runtime.
+    pub fn kubevirt_runtime_by_name(&self, name: &str) -> Result<(&str, &KubeVirtConfig), String> {
+        match self.runtimes.get_key_value(name) {
+            Some((key, KubernetesRuntimeConfig::KubeVirt(kubevirt))) => {
+                Ok((key.as_str(), kubevirt))
+            }
+            Some((key, KubernetesRuntimeConfig::Pod(_))) => Err(format!(
+                "kubernetes.runtimes.{key} is a pod runtime, but a sandbox stamped with it is a \
+                 KubeVirt VirtualMachine"
+            )),
+            None => Err(format!(
+                "sandbox was stamped with runtime '{name}', which is no longer configured under \
+                 [openshell.drivers.kubernetes.runtimes]"
+            )),
+        }
     }
 
     pub fn validate_proxy_uid(&self) -> Result<(), String> {
@@ -1438,8 +1656,9 @@ fn validate_provider_spiffe_workload_api_socket_path_value(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    use std::collections::BTreeMap as HashMap;
+    use BTreeMap as HashMap;
 
     #[test]
     fn app_endpoint_configuration_has_one_port_source_and_explicit_enablement() {

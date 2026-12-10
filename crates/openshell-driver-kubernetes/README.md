@@ -487,6 +487,7 @@ When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
 
+<<<<<<< HEAD
 #### Node topology
 
 `supervisor_topology = "node"` runs the same shared pool with one supervisor
@@ -521,6 +522,59 @@ scheduled on the node it claims as its pool member ID.
   of a pinned instance only consider its own member, so a lost node
   supervisor's instances wait for it to return. A restart clears the
   annotation, and the new generation records its own node.
+=======
+## KubeVirt Runtime Mode
+
+`runtime = "kubevirt"` in `[openshell.drivers.kubernetes]` provisions
+`kubevirt.io/v1` `VirtualMachine` objects instead of Agent Sandbox CRs: the
+KubeVirt controller owns the VM and its virt-launcher Pod, and the driver owns
+everything the gateway needs around it. It is an alternative substrate, not an
+alternative product surface — the compute-driver RPCs, the sandbox API, and the
+policy model are the same.
+
+- **The guest is an ordinary sandbox.** The driver renders the same boundary
+  artifacts the pod path uses (`render_boundary_bootstrap`) into a
+  shell-sourceable cloud-init `userData`: the boundary config plus session TLS,
+  base64-encoded, with no gateway endpoint and no gateway token. The guest init
+  stages them on a tmpfs, removes the config disk's backing PCI function, and
+  runs `openshell-sandbox launch-capability-free <uid> <gid> <config>`. The
+  workload therefore keeps the container posture: capability drop,
+  `no_new_privs`, Landlock, and child seccomp, behind a per-sandbox egress
+  fence. The workload identity is `KUBEVIRT_WORKLOAD_UID`/`KUBEVIRT_WORKLOAD_GID`
+  (10001:10001), which the guest image provisions as its `sandbox` account.
+- **One supervisor per sandbox.** A dedicated supervisor Pod per sandbox,
+  reusing the pod path's supervisor Pod, boundary Service, bootstrap Secret,
+  and control-policy renderers with `VirtualMachine` owner references.
+  `supervisor_topology = "gateway"` is rejected for this runtime.
+- **Objects per generation.** Each create/start generation renders a fresh
+  bootstrap Secret (`<vm>-boot-<generation>`, immutable) and a supervisor
+  generation whose Pod UID is claimed back by the guest. Stop/start keeps the
+  VM UID and fence UID and rotates the supervisor Pod.
+- **Fence.** A per-sandbox `NetworkPolicy` selects the virt-launcher Pod and
+  admits only that sandbox's supervisor; a namespace-wide default-deny policy
+  selects every virt-launcher Pod as the floor. The driver persists the
+  expected fence (UID + rendered spec) on the VM, verifies it on every start,
+  and a 30-second reconciler re-renders and restores a drifted, replaced, or
+  deleted fence. A VM whose generation ends while the guest keeps running is
+  halted.
+- **Images.** `guest_image` is a bootable containerDisk (a guest rootfs plus a
+  kernel and initramfs), not an arbitrary sandbox OCI image. Once the launcher
+  Pod has pulled it, the driver pins the VM spec to the resolved
+  `repo@sha256:` digest on the reconcile tick, so a tag move cannot change what
+  a later start boots.
+- **Workspace.** A per-sandbox PVC is attached over virtio-fs at `/sandbox`.
+  The guest idmaps the share to the workload uid because virtiofsd runs as the
+  launcher's fsGroup and cannot switch to the guest workload identity.
+- **Acceptance lane.** `e2e/kubevirt/` is a manual lane: it needs a cluster
+  with nested KVM, a KubeVirt install, and a purpose-built guest image, so
+  nothing in CI or `e2e/rust` schedules it.
+
+The implementation lives in `src/kubevirt.rs` (VirtualMachine rendering,
+lifecycle state machine, resource mapping), `src/kubevirt_boundary.rs`
+(bootstrap, fence, workspace PVC, supervisor Pod), and the `KubeVirt` branches
+in `src/driver.rs`. `tests/` on the crate cover the rendering and the state
+machine.
+>>>>>>> origin/kubevirt-compute-driver
 
 ## Sandbox Resource
 

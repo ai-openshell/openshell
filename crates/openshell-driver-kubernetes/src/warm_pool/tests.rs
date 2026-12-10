@@ -3346,6 +3346,7 @@ async fn restarted_warm_sandbox_authenticates_its_new_dedicated_supervisor() {
             &sandbox.id,
             &sandbox.name,
             sandbox_runtime_sandbox_owner_reference(
+                "Sandbox",
                 &prepared.resource.name,
                 &prepared.resource.uid,
                 &api.resource.api_version,

@@ -1930,6 +1930,46 @@ Runtime names must be valid Kubernetes DNS labels, and `default_runtime` must
 match an entry in `runtimes`. When a `pod` runtime sets `runtime_class_name`,
 requests that also pass a conflicting `runtime_class_name` are rejected.
 
+A `type = "kubevirt"` profile runs each sandbox as a `kubevirt.io/v1`
+`VirtualMachine` instead of an Agent Sandbox CR. The KubeVirt controller
+replaces the Agent Sandbox controller, the profile's boot-only `guest_image`
+provides the kernel, initramfs, guest init and the `openshell-sandbox`
+boundary, and the sandbox's own OCI image (`template.image`, or
+`default_workload_image` when the request names none) becomes the guest's root
+filesystem. The guest keeps the pod path's in-guest posture (capability drop,
+`no_new_privs`, Landlock, seccomp) behind a per-sandbox egress fence, and no
+gateway token or endpoint reaches it.
+
+```toml
+[openshell.drivers.kubernetes]
+default_runtime = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.gvisor]
+type = "pod"
+runtime_class_name = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.vm]
+type = "kubevirt"
+guest_image = "registry.example.com/openshell/sandbox-vm@sha256:..."
+image_prep_image = "registry.example.com/openshell/kubevirt-image-prep:1.2.3"
+cpu_cores = 2
+memory = "4Gi"
+```
+
+Select one with `template.runtime`; a mix of `pod` and `kubevirt` profiles in
+one deployment is supported, so a single gateway can run both kinds of sandbox.
+`openshell sandbox` requests that omit `template.runtime` use `default_runtime`.
+
+A `kubevirt` profile requires a dedicated supervisor Pod per sandbox (leave
+`supervisor_topology` unset), a reachable `grpc_endpoint`, the `shared` or
+`managed` workspace mode, and `guest_image` plus `image_prep_image`: a prep Job
+pulls the sandbox image and renders a fresh read-only ext4 disk, cached per
+image reference. GPU requests are rejected for `kubevirt` runtimes; use a `pod`
+runtime for them. A deployment whose profiles are all `kubevirt` needs no Agent
+Sandbox controller, and a deployment with no `kubevirt` profile never calls the
+KubeVirt API. Build the guest image with `e2e/kubevirt/build-guest-image.sh`;
+see `e2e/kubevirt/README.md` for the acceptance lane and current limits.
+
 ### Sandbox identity through the SPIFFE Broker API
 
 For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
