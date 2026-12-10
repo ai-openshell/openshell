@@ -10,6 +10,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The compute drivers ship as standalone binaries with no facade selecting a
+# backend for them, and their manifests are frozen while they move to
+# ai-openshell/desktop (#5200, #6167); they inherit their executable backend
+# here. Every consumer of this crate is an executable, so no embedder's
+# selection is overridden.
+default = ["openshell-crypto/aws-lc"]
+
 [dependencies]
 http = { workspace = true }
 libc = "0.2"

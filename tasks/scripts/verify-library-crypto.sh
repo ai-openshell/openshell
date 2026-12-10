@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 set -euo pipefail
@@ -40,15 +39,15 @@ for feature in core-aws-lc sdk-aws-lc; do
   fi
 done
 
-# The desktop compute drivers (docker, podman, vm) are frozen in this repository
-# while they move to ai-openshell/desktop (#5200, #6167). Their manifests cannot
-# change here, so their executable AWS-LC defaults are asserted in that
-# repository instead. The minimal VM special case (guest init performs no
-# crypto) moves with them.
-desktop_drivers='^(openshell-driver-docker|openshell-driver-podman|openshell-driver-vm)$'
-products=$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg drivers "$desktop_drivers" '.workspace_members as $members | .packages[] | select(.id as $id | $members | index($id)) | select(any(.targets[]; .kind | index("bin"))) | select(.name | test($drivers) | not) | .name')
+# Every executable must resolve an executable backend by default. The desktop
+# compute drivers take it from openshell-driver-sdk's defaults while their
+# manifests are frozen (moving to ai-openshell/desktop, #5200, #6167). The
+# minimal VM build is guest-init only and performs no crypto, so it carries no
+# backend by design.
+products=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.workspace_members as $members | .packages[] | select(.id as $id | $members | index($id)) | select(any(.targets[]; .kind | index("bin"))) | .name')
 for product in $products; do
   for mode in default minimal; do
+    if [[ "$product" == openshell-driver-vm && "$mode" == minimal ]]; then continue; fi
     args=(--locked -p "$product")
     if [[ "$mode" == minimal ]]; then args+=(--no-default-features); fi
     tree=$(cargo tree "${args[@]}" --edges normal,build --target all --prefix none --format '{p} {f}')
