@@ -41,40 +41,46 @@ let
       distro = "fedora";
       spec = {
         dirs = fixture.dirs ++ [
-          {
-            path = "var/lib/openshell-test/otlp";
-            mode = "0777";
-            uid = 1000;
-            gid = 1000;
-          }
+          (
+            {
+              path = "var/lib/openshell-test/otlp";
+              mode = "0777";
+              uid = 1000;
+              gid = 1000;
+            }
+            // layers.containerFile
+          )
         ];
         files = fixture.files ++ [
-          {
-            path = "var/lib/openshell-test/otlp/config.yaml";
-            content = ''
-              receivers:
-                otlp:
-                  protocols:
-                    grpc:
-                      endpoint: 0.0.0.0:4317
-              exporters:
-                file:
-                  path: /otlp/traces.jsonl
-                  append: true
-                  flush_interval: 10ms
-              extensions:
-                health_check:
-                  endpoint: 0.0.0.0:13133
-              service:
-                extensions: [health_check]
-                pipelines:
-                  traces:
-                    receivers: [otlp]
-                    exporters: [file]
-            '';
-            uid = 1000;
-            gid = 1000;
-          }
+          (
+            {
+              path = "var/lib/openshell-test/otlp/config.yaml";
+              content = ''
+                receivers:
+                  otlp:
+                    protocols:
+                      grpc:
+                        endpoint: 0.0.0.0:4317
+                exporters:
+                  file:
+                    path: /otlp/traces.jsonl
+                    append: true
+                    flush_interval: 10ms
+                extensions:
+                  health_check:
+                    endpoint: 0.0.0.0:13133
+                service:
+                  extensions: [health_check]
+                  pipelines:
+                    traces:
+                      receivers: [otlp]
+                      exporters: [file]
+              '';
+              uid = 1000;
+              gid = 1000;
+            }
+            // layers.containerFile
+          )
           (layers.gatewayOverrideFile "otlp" ''
             [openshell.gateway.otlp]
             endpoint = "http://host.containers.internal:4317"

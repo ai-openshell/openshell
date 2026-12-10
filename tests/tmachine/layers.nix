@@ -188,8 +188,6 @@ let
               [Container]
               ContainerName=${name}
               Image=${name}.image
-              # Fixtures read files from the host's /etc and /var.
-              SecurityLabelDisable=true
               ${container}
               [Service]
               ExecStartPost=${ready}
@@ -240,6 +238,19 @@ let
     path = "etc/openshell-test/gateway-overrides.d/${name}.toml";
     content = "[openshell]\nversion = 2\n\n${body}";
     mode = "0644";
+  };
+
+  # The container runtime a base layer provides, as an Ansible local fact
+  # (ansible_local.tmachine) for the Layer 2 installers.
+  runtimeFact = runtime: {
+    path = "etc/ansible/facts.d/tmachine.fact";
+    content = builtins.toJSON runtime + "\n";
+  };
+
+  # Lets a fixture container use a host path the layer ships. Layer paths
+  # with a label keep it; the boot-time relabel skips them.
+  containerFile = {
+    xattrs."security.selinux" = "system_u:object_r:container_file_t:s0";
   };
 
   testEnvFile = name: vars: {
@@ -440,6 +451,11 @@ let
           path = "etc/systemd/system/tmachine-ready.target.d/docker.conf";
           content = "[Unit]\nRequires=docker.service\nAfter=docker.service\n";
         }
+        (runtimeFact {
+          name = "docker";
+          rootless = false;
+          socket = "/var/run/docker.sock";
+        })
         (testEnvFile "container-engine" {
           OPENSHELL_TEST_CONTAINER_ENGINE = "docker";
         })
@@ -595,6 +611,11 @@ let
           path = "etc/systemd/system/tmachine-ready.target.d/podman.conf";
           content = "[Unit]\nRequires=podman.socket\nAfter=podman.socket\n";
         }
+        (runtimeFact {
+          name = "podman";
+          rootless = false;
+          socket = "/run/podman/podman.sock";
+        })
         (testEnvFile "container-engine" {
           OPENSHELL_TEST_CONTAINER_ENGINE = "sudo -n podman";
         })
@@ -625,6 +646,11 @@ let
           path = "etc/systemd/system/tmachine-ready.target.d/podman-rootless.conf";
           content = "[Unit]\nRequires=user@1000.service\nAfter=user@1000.service\n";
         }
+        (runtimeFact {
+          name = "podman";
+          rootless = true;
+          socket = "/run/user/1000/podman/podman.sock";
+        })
         (testEnvFile "container-engine" {
           OPENSHELL_TEST_CONTAINER_ENGINE = "podman";
         })
@@ -646,6 +672,7 @@ in
     mkInputsDisk
     homeDirs
     podmanFixture
+    containerFile
     gatewayOverrideFile
     testEnvFile
     unit

@@ -84,6 +84,24 @@ let
       };
       units = [
         (layers.unit {
+          name = "openshell-cdi-device.service";
+          requiredBy = [ "tmachine-ready.target" ];
+          text = ''
+            [Unit]
+            Description=Label the OpenShell tmachine CDI device node like /dev/null
+            # tmpfiles.d creates the node with the generic device_t label,
+            # which container policy may not let a workload open.
+            ConditionSecurity=selinux
+            After=systemd-tmpfiles-setup-dev.service
+            Before=tmachine-ready.target
+
+            [Service]
+            Type=oneshot
+            RemainAfterExit=yes
+            ExecStart=/usr/bin/chcon --type=null_device_t /dev/tmachine-cdi-null
+          '';
+        })
+        (layers.unit {
           name = "openshell-cdi-echo.service";
           wantedBy = [ "multi-user.target" ];
           requiredBy = [ "tmachine-ready.target" ];

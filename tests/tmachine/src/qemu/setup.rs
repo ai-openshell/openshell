@@ -64,7 +64,7 @@ pub async fn setup(machine: &Machine, environment: &Environment) -> Result<PathB
 ///
 /// Keyed solely by the assembler version, virtual disk size, and Nix store
 /// paths of the layer tarballs (which are already content-addressed by Nix).
-pub fn setup_layer_key(machine: &Machine, environment: &Environment) -> Result<String> {
+pub(super) fn setup_layer_key(machine: &Machine, environment: &Environment) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(ASSEMBLER_VERSION.as_bytes());
     hasher.update(b"\0");

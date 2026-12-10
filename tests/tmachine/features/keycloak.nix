@@ -26,7 +26,8 @@ let
   realmFile = {
     path = "etc/openshell-test/keycloak/realm.json";
     src = "${../../../scripts/keycloak-realm.json}";
-  };
+  }
+  // layers.containerFile;
   testEnv = layers.testEnvFile "keycloak" {
     OPENSHELL_TEST_KEYCLOAK_ISSUER = "http://127.0.0.1:8180/realms/openshell";
     OPENSHELL_TEST_KEYCLOAK_CLIENT_ID = "openshell-cli";

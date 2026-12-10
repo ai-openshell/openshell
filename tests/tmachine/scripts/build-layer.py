@@ -198,6 +198,8 @@ def main() -> None:
         ti.gid = gid
         ti.mtime = 0
         ti.size = len(data)
+        if "xattrs" in f:
+            ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in f["xattrs"].items()}
         entries[name] = (ti, data)
 
     # 5. Explicit symlinks
