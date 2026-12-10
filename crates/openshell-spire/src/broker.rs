@@ -348,8 +348,7 @@ pub async fn fetch(
         .map_err(|_| identity_rejected())?;
         let mut set = spiffe::JwtBundleSet::new();
         set.add_bundle(bundle);
-        openshell_crypto::install_jwt_provider();
-        let verified = spiffe::JwtSvid::parse_and_validate(&svid.svid, &set, &[audience])
+        let verified = openshell_crypto::jwt::validate_svid(&svid.svid, &set, &[audience])
             .map_err(|_| identity_rejected())?;
         if verified.spiffe_id().to_string() != expected {
             return Err(identity_rejected());

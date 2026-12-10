@@ -218,8 +218,11 @@ rotation constraints still apply. Authentication failures expose no plaintext or
 distinction between wrong keys, AAD, nonce, ciphertext, or tags.
 
 Coverage excludes dependency-owned SSH/russh primitives, AWS SigV4 signing,
-SPIFFE JWT verification, and non-Rust client runtimes. SPIFFE uses its AWS-LC
-backend directly, outside the facade. AWS SDK HTTPS also
+and non-Rust client runtimes. JWT-SVID validation goes through
+`jwt::validate_svid`: the OpenSSL backend verifies the signature through the
+system OpenSSL per spiffe's verifier contract, and other backends keep
+spiffe's compiled-in verification, with claims and trust-domain checks in
+spiffe either way. AWS SDK HTTPS also
 retains its dependency-owned selection. Non-security content hashes and ordinary
 scheduling randomness are not migrated. No SSH or PQC capability is asserted by
 the primitive capability report. Application-wide OpenSSL integration, strict
