@@ -5113,6 +5113,8 @@ mod trace_tests {
 
 #[cfg(test)]
 mod tests {
+    mod protocol_fields;
+
     use super::*;
     use crate::opa::OpaEngine;
     use crate::policy_types::NetworkInput;
@@ -7203,7 +7205,8 @@ network_policies:
     }
 
     fn graphql_test_relay_context() -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
-        let data = r"
+        graphql_relay_context_from_data(
+            r"
 network_policies:
   graphql_api:
     name: graphql_api
@@ -7219,7 +7222,13 @@ network_policies:
               fields: [viewer]
     binaries:
       - { path: /usr/bin/python3 }
-";
+",
+        )
+    }
+
+    fn graphql_relay_context_from_data(
+        data: &str,
+    ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
         let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
         let input = NetworkInput {
             host: "graphql.example.test".into(),
@@ -9355,11 +9364,12 @@ network_policies:
         assert!(upstream_seen.is_none(), "upstream must not see the request");
     }
 
-    #[tokio::test]
-    async fn transformed_graphql_body_is_reevaluated_and_denied() {
-        // GraphQL counterpart: policy allows query { viewer }; the middleware
-        // rewrites the body into a denied mutation.
-        let data = r#"
+    fn graphql_transforming_relay_parts(
+        enforcement: &str,
+        replacement: &'static [u8],
+    ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
+        let data = format!(
+            r#"
 network_middlewares:
   rewriter:
     middleware: test/rewriter
@@ -9373,19 +9383,18 @@ network_policies:
       - host: api.example.test
         port: 443
         protocol: graphql
-        enforcement: enforce
+        enforcement: {enforcement}
         rules:
           - allow:
               operation_type: query
               fields: [viewer]
     binaries:
-      - { path: /usr/bin/node }
-"#;
-        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+      - {{ path: /usr/bin/node }}
+"#
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &data).unwrap();
         engine.set_middleware_runner_for_tests(openshell_supervisor_middleware::ChainRunner::new(
-            Arc::new(BodyReplacingService {
-                replacement: br#"{"query":"mutation { deleteRepository }"}"#,
-            }),
+            Arc::new(BodyReplacingService { replacement }),
         ));
         let input = NetworkInput {
             host: "api.example.test".into(),
@@ -9412,52 +9421,51 @@ network_policies:
             secret_resolver: None,
             ..Default::default()
         };
-        let (mut app, mut relay_client) = tokio::io::duplex(8192);
-        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
-        let relay = tokio::spawn(async move {
-            relay_graphql(
-                &config,
-                &tunnel_engine,
-                &mut relay_client,
-                &mut relay_upstream,
-                &ctx,
-            )
-            .await
-        });
+        (config, tunnel_engine, ctx)
+    }
 
-        let body = br#"{"query":"query { viewer }"}"#;
-        let request = format!(
-            "POST /graphql HTTP/1.1\r\nHost: api.example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).unwrap()
-        );
-        app.write_all(request.as_bytes()).await.unwrap();
-
-        let mut response = [0u8; 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(1), app.read(&mut response))
-            .await
-            .expect("denial should reach client")
-            .unwrap();
-        let response = String::from_utf8_lossy(&response[..n]);
-        assert_middleware_failure_response(&response, "graphql_api");
-
-        let mut upstream_request = [0u8; 32];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            upstream.read(&mut upstream_request),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(_) | Ok(Ok(0))),
-            "upstream should not receive request bytes"
-        );
-
-        drop(app);
-        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
-            .await
-            .expect("relay should finish")
-            .unwrap()
-            .unwrap();
+    #[tokio::test]
+    async fn transformed_graphql_body_is_reevaluated_before_forwarding() {
+        let query = br#"{"query":"query Allowed { viewer }"}"#;
+        let mutation = br#"{"query":"mutation { deleteRepository }"}"#;
+        let alias = br#"{"query":"{ viewer }","Query":"mutation { deleteRepository }"}"#;
+        let competing = br#"{"query":"{ viewer }","documentId":"other"}"#;
+        for (enforcement, replacement, should_forward) in [
+            ("enforce", query.as_slice(), true),
+            ("enforce", mutation.as_slice(), false),
+            ("audit", mutation.as_slice(), true),
+            ("enforce", alias.as_slice(), false),
+            ("audit", alias.as_slice(), false),
+            ("enforce", competing.as_slice(), false),
+            ("audit", competing.as_slice(), false),
+        ] {
+            for route_selected in [false, true] {
+                let (response, forwarded) = run_http_method_relay_case(
+                    graphql_transforming_relay_parts(enforcement, replacement),
+                    route_selected,
+                    "POST",
+                    "/graphql",
+                    "",
+                    r#"{"query":"{ viewer }"}"#,
+                    NO_CONTENT_RESPONSE,
+                )
+                .await;
+                if should_forward {
+                    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+                    let (_, body) = std::str::from_utf8(&forwarded)
+                        .unwrap()
+                        .split_once("\r\n\r\n")
+                        .expect("forwarded HTTP request");
+                    assert_eq!(body.as_bytes(), replacement);
+                } else {
+                    assert_middleware_failure_response(&response, "graphql_api");
+                    assert!(
+                        forwarded.is_empty(),
+                        "middleware replacement reached upstream"
+                    );
+                }
+            }
+        }
     }
 
     fn sql_middleware_relay_context(
@@ -14697,6 +14705,9 @@ network_policies:
         }
     }
 
+    const NO_CONTENT_RESPONSE: &str =
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     async fn run_mcp_relay_case(
         context: (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
         route_selected: bool,
@@ -14704,10 +14715,11 @@ network_policies:
         body: &str,
         upstream_response: &str,
     ) -> (String, Vec<u8>) {
-        run_mcp_method_relay_case(
+        run_http_method_relay_case(
             context,
             route_selected,
             "POST",
+            "/mcp",
             headers,
             body,
             upstream_response,
@@ -14715,14 +14727,21 @@ network_policies:
         .await
     }
 
-    async fn run_mcp_method_relay_case(
+    async fn run_http_method_relay_case(
         (config, tunnel_engine, ctx): (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
         route_selected: bool,
         method: &str,
+        target: &str,
         headers: &str,
         body: &str,
         upstream_response: &str,
     ) -> (String, Vec<u8>) {
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            ctx.host,
+            ctx.port,
+            body.len()
+        );
         let (mut app, mut relay_client) = tokio::io::duplex(8192);
         let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
         let relay = tokio::spawn(async move {
@@ -14770,7 +14789,7 @@ network_policies:
                             name.eq_ignore_ascii_case("content-length")
                                 .then(|| value.trim().parse::<usize>().unwrap())
                         })
-                        .expect("MCP fixture requests include Content-Length");
+                        .expect("HTTP fixture requests include Content-Length");
                     if forwarded.len() < header_end + 4 + body_len {
                         continue;
                     }
@@ -14782,10 +14801,6 @@ network_policies:
                 }
             }
         });
-        let request = format!(
-            "{method} /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
         app.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         // A relayed SSE response can leave the client half of the duplex
@@ -14863,10 +14878,11 @@ network_policies:
                 ("GET", allowed_tool_body, "403 Forbidden"),
                 ("DELETE", "", "400 Bad Request"),
             ] {
-                let (response, forwarded) = run_mcp_method_relay_case(
+                let (response, forwarded) = run_http_method_relay_case(
                     mcp_relay_context_from_data(data),
                     route_selected,
                     method,
+                    "/mcp",
                     "MCP-Protocol-Version: 2025-11-25\r\n",
                     body,
                     &upstream_response,
@@ -16031,7 +16047,7 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn mcp_version_2_tool_rewrites_check_the_name_mirror_after_late_mutations() {
+    async fn ghsa_l7_mcp_tool_rewrites_revalidate_names_and_header_mirrors() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let body_for = |name, arguments| {
@@ -16049,18 +16065,28 @@ network_policies:
             McpNameMirror::Preflight,
             McpNameMirror::Missing,
         ] {
-            for (route_selected, enforcement, tool_name) in [
-                (false, "enforce", "read_status"),
-                (true, "enforce", "read_status"),
-                (false, "enforce", "delete_resource"),
-                (false, "audit", "delete_resource"),
-                (true, "audit", "delete_resource"),
+            for (route_selected, enforcement) in [
+                (false, "enforce"),
+                (true, "enforce"),
+                (false, "audit"),
+                (true, "audit"),
             ] {
-                {
+                // The alias keeps the canonical name aligned with the original header.
+                for (tool_name, name_alias) in [
+                    ("read_status", None),
+                    ("delete_resource", None),
+                    ("read_status", Some("delete_resource")),
+                ] {
                     let case = format!(
-                        "mirror={mirror:?}, route_selected={route_selected}, enforcement={enforcement}, tool={tool_name}"
+                        "mirror={mirror:?}, route_selected={route_selected}, enforcement={enforcement}, tool={tool_name}, alias={name_alias:?}"
                     );
-                    let replacement = body_for(tool_name, serde_json::json!({"rewritten": true}));
+                    let replacement = name_alias.map_or_else(
+                        || body_for(tool_name, serde_json::json!({"rewritten": true})),
+                        |alias| sessionless_mcp_body(
+                            "tools/call",
+                            serde_json::json!({"name": tool_name, "NAME": alias, "arguments": {}}),
+                        ),
+                    );
                     let invocations = Arc::new(AtomicUsize::new(0));
                     let data = format!(
                         r#"
@@ -16112,7 +16138,9 @@ network_policies:
                     )
                     .await;
                     assert_eq!(invocations.load(Ordering::SeqCst), 1, "{case}");
-                    if tool_name == "delete_resource" && enforcement == "enforce" {
+                    if name_alias.is_some()
+                        || (tool_name == "delete_resource" && enforcement == "enforce")
+                    {
                         assert_middleware_failure_response(&response, "mcp_api");
                         assert!(forwarded.is_empty(), "{case}: denied tool reached upstream");
                         continue;
