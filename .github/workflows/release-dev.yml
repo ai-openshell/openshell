@@ -413,13 +413,7 @@ jobs:
 
             > **NOTE**: This is a development build, not a tagged release, and may be unstable.
 
-            ### Quick install
-
-            ```
-            curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=dev sh
-            ```
-
-            This release no longer includes Debian or RPM packages, so the command above works on macOS and with `OPENSHELL_INSTALL_METHOD=snap` on Linux. On other Linux hosts, use the tarball binaries below.
+            For desktop development installs, see [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
           files: |
             release/openshell-x86_64-unknown-linux-musl.tar.gz
