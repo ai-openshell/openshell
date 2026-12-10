@@ -41,21 +41,13 @@
   environments:
     - vm
 
-# Cleanup deletes the stopped sandbox while the restarted gateway is still in
-# its startup sweep, before it watches driver events, so the delete never
-# completes (#6242).
-- test: continuity::sandbox_intent::verify
-  issue: https://github.com/ai-openshell/openshell/issues/6242
-  environments:
-    - fedora-podman-rootless/rpm-upgrade-source
-
 # Rootless Podman can't relabel the root-owned proxy CA that the driver
 # bind-mounts, so sandbox creation fails (#5795).
 - test: corporate_proxy::approved_egress_uses_authenticated_proxy
   issue: https://github.com/ai-openshell/openshell/issues/5795
   environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
+    - fedora-podman-rootless-corporate-proxy/binaries
 - test: corporate_proxy::intercepting_proxy_ca_is_trusted_by_supervisor_and_workload
   issue: https://github.com/ai-openshell/openshell/issues/5795
   environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
+    - fedora-podman-rootless-corporate-proxy/binaries

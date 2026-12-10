@@ -516,40 +516,6 @@ jobs:
             buf push proto --label "${RELEASE_TAG}" \
             --source-control-url "${SOURCE_CONTROL_URL}"
 
-  publish-snap:
-    name: Publish Snap
-    needs: release
-    # TODO: Move stable snap publishing to the upcoming packages repository under
-    # ai-openshell. Keep disabled here until that migration.
-    if: ${{ !inputs.is-prerelease && inputs.make-latest && false }}
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/snap-publish.yml
-    with:
-      upload-channel: latest/stable
-      github-environment: latest/stable
-      release-tag: ${{ inputs.release-tag }}
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
-  publish-prerelease-snap:
-    name: Publish Prerelease Snap
-    needs: release
-    # TODO: Move prerelease snap publishing to the upcoming packages repository
-    # under ai-openshell. Keep disabled here until that migration.
-    if: ${{ inputs.is-prerelease && false }}
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/snap-publish.yml
-    with:
-      upload-channel: latest/beta
-      release-tag: ${{ inputs.release-tag }}
-      github-environment: latest/beta
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
   # GitHub treats skipped jobs as passing, so a publisher that never ran would
   # leave the run green. Fail when any publisher expected for this release kind
   # did not succeed, so callers' failure notifications fire.
@@ -560,8 +526,6 @@ jobs:
       - tag-ghcr-release
       - release-helm
       - release
-      - publish-snap
-      - publish-prerelease-snap
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

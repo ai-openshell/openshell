@@ -217,20 +217,21 @@ minor-release break, or investigate an uncertain result. Enabling a blocking
 agent gate is separate work after calibration.
 
 `Branch E2E Checks` builds binaries and images only when an E2E suite is
-selected. DEB and RPM packages build only when integration qualification is selected. Core integration qualification builds and installs
-the DEB on Ubuntu with Docker and installs the CLI and gateway RPMs on Fedora with
-rootful and rootless Podman. These lanes run conformance using the matching runtime
-images. Release Dev, Release, and Pre-release use the same package installers.
-The feature suites (`tests/suites/features`) and the Docker and Podman driver
-suites (`tests/suites/drivers/{docker,podman}`) run the same way, on the package
-installers; the Podman driver suite's environments merge their Podman settings
-into the packaged gateway's configuration (see `TESTING.md`). The Kubernetes
-driver suite (`tests/suites/drivers/kubernetes`) runs each package on the k3s
-installers that configure the chart the way it needs, such as
-`k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`). The `e2e-podman` lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
-only in `Branch E2E Checks`. The manual Integration Tests workflow runs the
-remaining tmachine testsuites, such as `e2e-podman`, and downloads the packages
-selected by its matrix.
+selected. Core integration qualification installs the prebuilt CLI and gateway
+binaries with tmachine's `binaries` installer on Ubuntu with Docker and on
+Fedora with rootful and rootless Podman, and runs conformance using the matching
+runtime images. Release Dev, Release, and Pre-release use the same installer.
+CI builds no deb, rpm, or snap packages. The feature suites
+(`tests/suites/features`) and the Docker and Podman driver suites
+(`tests/suites/drivers/{docker,podman}`) run the same way; the Podman driver
+suite's environments merge their Podman settings into the gateway's
+configuration (see `TESTING.md`). The Kubernetes driver suite
+(`tests/suites/drivers/kubernetes`) runs each package on the k3s installers that
+configure the chart the way it needs, such as `k3s-workspace-managed` or
+`k3s-credentials-vault` (see `TESTING.md`). The `e2e-podman` lane uses the `binaries`
+installer as well. The driver suites and `e2e-podman` run only in
+`Branch E2E Checks`. The manual Integration Tests workflow runs the remaining
+tmachine testsuites, such as `e2e-podman`.
 
 Three opt-in labels enable the long-running E2E suites:
 
@@ -250,12 +251,8 @@ The `OpenShell / E2E` required status is evaluated from the `Core E2E result` jo
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
-names one disruption: `gateway-restart` restarts the gateway, and `upgrade`
-installs the candidate package over the latest published release: the Debian package on Ubuntu and Docker, and the
-RPM packages on Fedora and Podman. Each upgrade row downloads that release's
-packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
-that `select` resolves once, so a failed download affects only that row. Callers run
-the row with `upgrade-source`. Release Dev and Pre-release run them.
+names one disruption. CI runs `gateway-restart`, which restarts the gateway. The
+`upgrade` disruption has no CI rows while package builds are out of CI.
 
 The GitHub ruleset should require the `OpenShell / ...` statuses published by
 `Required CI Gates` plus the direct `OpenShell / Trivy Changes` result, not the
@@ -291,7 +288,7 @@ narrow the tests with a nextest filterset:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-docker-rootful --installer binaries \
   --family conformance --package conformance \
   --filter 'test(/^policy_advisor::/)'
 ```
@@ -814,8 +811,6 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases, and call the npm publisher. The Python SDK is released from [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), so no GitHub Release carries a wheel. |
 | `.github/workflows/release-notes.yml` | Shared prompt-driven release notes generation through Inference Hub, used by prerelease previews, notes-only previews, and stable releases. Stable releases reuse the promoted prerelease's preview when available. |
 | `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, and feature integration, Docker and VM E2E, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
-| `.github/workflows/snap-package.yml` | Builds snap and component artifacts for Release Dev, Release, and Pre-release without Store credentials or publication. |
-| `.github/workflows/snap-publish.yml` | Uploads existing snap and component artifacts directly to a Store channel without rebuilding. Automatic publishing to `latest/edge`, `latest/beta`, and `latest/stable` is disabled pending migration to the upcoming packages repository under `ai-openshell`. Uploads queue per channel and architecture, so tagged beta and stable jobs recheck repository tags after earlier publication finishes and before updating their floating channels. Manual dispatch uploads the `snap-linux-*` artifacts from `artifact-run-id`. |
 | `.github/workflows/release-canary.yml` | Smoke-tests published dev artifacts in the `macos`, `ubuntu-deb`, `ubuntu-snap-system-docker`, `fedora`, and `kubernetes` (kind + Helm) jobs. Each job reaches its gateway and creates, exercises, and deletes a sandbox. The `ubuntu-snap-system-docker` job verifies a compatible system Docker lifecycle, while `ubuntu-snap-docker-preflight` tests fail-fast behavior when Docker is absent or supplied by the Docker snap. The positive snap lane also runs a local policy containment check with the packaged prover. It runs automatically after `Release Dev` succeeds and supports manual dispatch (`gh workflow run release-canary.yml --ref <branch>`). See the `test-release-canary` skill for the playbook and local kind reproduction. |
 
 ## Required status contexts

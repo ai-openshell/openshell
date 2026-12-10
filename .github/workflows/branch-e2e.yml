@@ -90,9 +90,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       cargo: ${{ steps.version.outputs.cargo }}
-      deb_version: ${{ steps.version.outputs.deb_version }}
-      rpm_version: ${{ steps.version.outputs.rpm_version }}
-      rpm_release: ${{ steps.version.outputs.rpm_release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,14 +101,8 @@ jobs:
         id: version
         run: |
           cargo="$(python3 tasks/scripts/release.py get-version --cargo)"
-          deb_version="$(python3 tasks/scripts/release.py get-version --dev --deb)"
-          rpm_version="$(python3 tasks/scripts/release.py get-version --dev --rpm-version)"
-          rpm_release="$(python3 tasks/scripts/release.py get-version --dev --rpm-release)"
           {
             echo "cargo=$cargo"
-            echo "deb_version=$deb_version"
-            echo "rpm_version=$rpm_version"
-            echo "rpm_release=$rpm_release"
           } >> "$GITHUB_OUTPUT"
 
   build-binaries-linux:
@@ -331,33 +322,8 @@ jobs:
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       push-images: false
 
-  build-deb:
-    name: Build Debian packages
-    needs: [pr_metadata, version, build-binaries-linux, build-vm-driver-linux]
-    if: needs.pr_metadata.outputs.run_integration == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/deb-package.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      deb-version: ${{ needs.version.outputs.deb_version }}
-
-  build-rpm:
-    name: Build RPM packages
-    needs: [pr_metadata, version, build-binaries-linux]
-    if: needs.pr_metadata.outputs.run_integration == 'true'
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/rpm-package.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      rpm-version: ${{ needs.version.outputs.rpm_version }}
-      rpm-release: ${{ needs.version.outputs.rpm_release }}
-      cargo-version: ${{ needs.version.outputs.cargo }}
-
-  # Test inputs don't depend on the packages, so build them while the packages
-  # build instead of in prepare-integration.
+  # Built here, in parallel with the other builds, instead of in
+  # prepare-integration.
   build-tmachine-test-inputs:
     name: Build tmachine test inputs
     needs: [pr_metadata]
@@ -397,7 +363,7 @@ jobs:
           if-no-files-found: error
 
   prepare-integration:
-    needs: [pr_metadata, build-binaries-linux, build-images, build-deb, build-rpm, build-tmachine-test-inputs, build-external-drivers]
+    needs: [pr_metadata, build-binaries-linux, build-images, build-tmachine-test-inputs]
     if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
@@ -406,10 +372,7 @@ jobs:
     uses: ./.github/workflows/prepare-integration-inputs.yml
     with:
       source-sha: ${{ needs.pr_metadata.outputs.sha }}
-      deb-artifact-name: deb-linux-amd64
-      rpm-artifact-name: rpm-linux-x86_64
       test-inputs-artifact-name: openshell-tmachine-test-inputs
-      external-drivers: true
 
   # Publish this commit's test inputs to ghcr (see publish-test-inputs.yml) so
   # downstream repositories can test a fix from any branch. The token of a fork
@@ -436,7 +399,6 @@ jobs:
     with:
       family: conformance
       prebuilt: true
-      external-drivers: true
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
@@ -490,13 +452,12 @@ jobs:
     uses: ./.github/workflows/e2e-suites.yml
     with:
       family: continuity
-      upgrade-source: true
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  # Run the Podman e2e suite on tmachine against the packaged gateway.
+  # Run the Podman e2e suite on tmachine against the installed gateway binary.
   podman-e2e-integration:
     needs: prepare-integration
     permissions:
@@ -510,7 +471,7 @@ jobs:
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
       test-matrix: >-
         [
-          {"environment":"fedora-podman-rootless","installer":"rpm","testsuite":"e2e-podman"}
+          {"environment":"fedora-podman-rootless","installer":"binaries","testsuite":"e2e-podman"}
         ]
 
   docker-e2e:

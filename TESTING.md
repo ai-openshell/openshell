@@ -63,11 +63,11 @@ On a host with virtualization support, build the installer inputs once with
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-keycloak --installer deb \
+  --environment ubuntu-docker-rootful-keycloak --installer binaries \
   --family features --package keycloak-provider-refresh
 
 nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootful-userns-default --installer rpm \
+  --environment fedora-podman-rootful-userns-default --installer binaries \
   --family drivers/podman
 ```
 
@@ -75,7 +75,7 @@ To run a suite with the settings CI uses, name it in the CI matrix instead:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
+  --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer binaries
 ```
 
 Results and logs go to `artifacts/test-results/` by default. See
@@ -292,7 +292,7 @@ selects all the driver suites.
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-docker-rootful --installer binaries \
   --family conformance --package conformance
 ```
 
@@ -407,7 +407,7 @@ with:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-keycloak --installer deb \
+  --environment ubuntu-docker-rootful-keycloak --installer binaries \
   --family features --package keycloak-provider-refresh
 ```
 
@@ -416,7 +416,7 @@ that trusts the Keycloak realm and gives testkit an operator client certificate:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-oidc --installer deb \
+  --environment ubuntu-docker-rootful-oidc --installer binaries \
   --family features --package oidc-auth
 ```
 
@@ -459,7 +459,7 @@ before seeding if the installer doesn't provide the one you ask for.
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-docker-rootful --installer binaries \
   --family continuity --disruption gateway-restart
 ```
 
@@ -480,7 +480,7 @@ and `artifacts/upgrade/rpm/source/openshell-gateway.rpm`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb-upgrade-source \
+  --environment ubuntu-docker-rootful --installer binaries-upgrade-source \
   --family continuity --disruption upgrade
 ```
 
@@ -655,7 +655,7 @@ rebuilds only the RPMs. Run conformance against the installed RPMs:
 ```shell
 nix run .#build-artifacts
 nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootful --installer rpm \
+  --environment fedora-podman-rootful --installer binaries \
   --family conformance --package conformance
 ```
 
@@ -663,7 +663,7 @@ Run the portable subset in a disposable rootless Podman guest:
 
 ```shell
 nix run .#build-artifacts
-nix run .#tmachine -- test fedora-podman-rootless rpm e2e-podman
+nix run .#tmachine -- test fedora-podman-rootless binaries e2e-podman
 ```
 
 Print the exact tmachine archive selection as a shell `PODMAN_CI_TESTS` array:
@@ -716,11 +716,11 @@ nix run .#openshell-test-runner -- run \
 
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
 the gateway with one mode (`default`, `auto`, `keep-id` or `private`) and works
-with every installer; CI runs it with `rpm`:
+with every installer; CI runs it with `binaries`:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootless-userns-keep-id --installer rpm \
+  --environment fedora-podman-rootless-userns-keep-id --installer binaries \
   --family drivers/podman
 ```
 
@@ -767,12 +767,12 @@ from `gateway.env` instead of the TOML are not covered.
 
 The `oci-image` feature suite (`tests/suites/features/oci-image`) checks OCI
 image identity and working-directory behavior shared by the Docker and Podman
-drivers against installed deb packages on Ubuntu and rpm packages on Fedora.
+drivers against the installed gateway on Ubuntu and Fedora.
 CI runs it on Docker rootful, Podman rootful, and Podman rootless guests:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-docker-rootful --installer binaries \
   --family features --package oci-image
 ```
 
@@ -825,12 +825,12 @@ need a Linux test host. CI runs them on Docker rootful.
 The `gateway-mtls` feature suite (`tests/suites/features/gateway-mtls`) checks
 an mTLS gateway's user boundary: a client certificate from the gateway's CA
 authenticates a user, a CA-only client reaches only Health, and a foreign
-certificate or plaintext connection is refused. CI runs it against the deb
+certificate or plaintext connection is refused. CI runs it against the
 gateway on Docker rootful:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-docker-rootful --installer binaries \
   --family features --package gateway-mtls
 ```
 
