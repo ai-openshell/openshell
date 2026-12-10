@@ -537,6 +537,8 @@ struct TestHooks {
     fail_give_up: Mutex<Option<()>>,
     /// Fails the next read of an owner's member record before a takeover.
     fail_member_read: Mutex<Option<()>>,
+    /// Fails one capacity read while collecting stale registrations.
+    fail_capacity_read: Mutex<Option<()>>,
     /// Pauses the next reconciliation pass before it does anything.
     reconcile_gate: Mutex<Option<Gate>>,
     /// Replaces the members whose streams the controller serves.
@@ -1385,12 +1387,14 @@ impl SupervisorPool {
                         serde_json::from_slice::<MemberPayload>(&record.payload)
                         && member.app_endpoint.is_some()
                     {
-                        !self
-                            .capacity(&member.member_id)
-                            .await?
-                            .payload
-                            .routes
-                            .is_empty()
+                        match self.capacity(&member.member_id).await {
+                            Ok(capacity) => !capacity.payload.routes.is_empty(),
+                            Err(error) => {
+                                warn!(member = %member.member_id, %error,
+                                    "could not confirm stale supervisor registration is unused; retaining it");
+                                true
+                            }
+                        }
                     } else {
                         false
                     };
@@ -1448,6 +1452,12 @@ impl SupervisorPool {
     }
 
     async fn capacity(&self, member_id: &str) -> Result<Capacity, PersistenceError> {
+        #[cfg(test)]
+        if lock(&self.hooks.fail_capacity_read).take().is_some() {
+            return Err(PersistenceError::Database(
+                "test: capacity read failed".into(),
+            ));
+        }
         Ok(self
             .store
             .get(CAPACITY_OBJECT_TYPE, &capacity_object_id(member_id))
@@ -6060,6 +6070,41 @@ mod tests {
         assert_eq!((owner.member_id.as_str(), owner.auth_epoch), ("m2", 2));
         stop_lost.send_replace(true);
         stop_peer.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn stale_registration_capacity_error_keeps_live_member_listing_available() {
+        let fixture = Fixture::new().await;
+        fixture.member("stale", "p1", false).await;
+        let stale_id = member_object_id("stale");
+        fixture.store.backdate(&stale_id, 0).await.unwrap();
+        fixture.member("live", "p2", false).await;
+        let pool = fixture.replica("gw-a");
+        *lock(&pool.hooks.fail_capacity_read) = Some(());
+        let members = pool.live_members().await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].member_id, "live");
+        assert!(
+            fixture
+                .store
+                .get(MEMBER_OBJECT_TYPE, &stale_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A later successful read confirms that the stale registration is
+        // unused, allowing cleanup without changing the live listing.
+        let members = pool.live_members().await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].member_id, "live");
+        assert!(
+            fixture
+                .store
+                .get(MEMBER_OBJECT_TYPE, &stale_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
