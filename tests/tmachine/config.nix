@@ -231,7 +231,7 @@ let
   ) (builtins.attrNames features);
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
   # gateway's user-namespace mode, for the Podman driver suite. Every installer
-  # applies the mode through /etc/openshell-test/gateway-overrides.toml. They
+  # applies the mode through /etc/openshell-test/gateway-overrides.d. They
   # also configure an additional destination CA, whose delivery the Podman
   # driver suite in ai-openshell/desktop checks in each mode.
   podmanUsernsEnvironments = pkgs.lib.concatMap (
@@ -298,6 +298,12 @@ let
       (k3sInstaller {
         name = "k3s-shared-supervisor-scaling";
         values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
+        tls = true;
+      })
+      # One shared supervisor per node. Its tests need two nodes or more.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-node";
+        values = [ (chartValues "values-supervisor-node.yaml") ];
         tls = true;
       })
       # Warm pools, with dedicated and with shared supervisors.

@@ -67,6 +67,17 @@
   environments:
     - ubuntu-k3s/k3s-spire-node-local
 
+# One supervisor per node needs two nodes or more to show that each sandbox
+# stays on its own node's supervisor.
+- test: kubernetes_shared_supervisor_node::each_workload_is_served_by_its_own_nodes_supervisor
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
+- test: kubernetes_shared_supervisor_node::a_supervisor_claiming_another_nodes_member_id_is_refused
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
+
 # A direct SSH relay cut off by a gateway Pod roll is treated as a refusal, so
 # sandbox download stops instead of retrying.
 - test: kubernetes_ha::sandbox_file_sync_survives_gateway_pod_rolls

@@ -142,6 +142,11 @@ identities, and a node alias distributes Sandbox registrations to all eligible
 agents. Exact-ID mode remains available for a fixed endpoint. The installed
 SPIRE version and operator must expose the experimental Broker API.
 
+The destructive `kubernetes-shared-supervisor-node` package (installer
+`k3s-shared-supervisor-node`, `ci/values-supervisor-node.yaml`) covers
+`supervisor_topology: node`. It needs two nodes or more, so CI skips it until
+the tmachine k3s environments run several nodes (#6249).
+
 ### Shared supervisor high availability
 
 The destructive `kubernetes-spire-node-local` package (installer

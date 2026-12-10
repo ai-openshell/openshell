@@ -1970,6 +1970,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-shared-supervisor-node"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+]
+
+[[package]]
 name = "kubernetes-shared-supervisor-scaling"
 version = "0.0.0"
 dependencies = [

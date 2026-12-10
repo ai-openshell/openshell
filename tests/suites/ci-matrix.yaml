@@ -34,6 +34,7 @@ installers:
   k3s-credentials-vault:      {}
   k3s-ha:                     {}
   k3s-shared-supervisor-ha:   {}
+  k3s-shared-supervisor-node: {}
   k3s-shared-supervisor-scaling: {}
   k3s-spire:                  {}
   k3s-spire-node-local:       {}
@@ -49,6 +50,7 @@ suites:
   destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
   destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
   destructive/kubernetes-shared-supervisor-scaling: { family: destructive, package: kubernetes-shared-supervisor-scaling, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-spire:       { family: destructive, package: kubernetes-spire, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-spire-node-local: { family: destructive, package: kubernetes-spire-node-local, test_threads: 1, test_timeout: 300 }
@@ -95,7 +97,6 @@ rows:
   - { suite: features/oci-image,                 environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/ocsf,                      environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/otlp-relay-inactive,       environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/provider-refresh,          environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/resource-limits,           environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/routable-host-ip,          environment: ubuntu-docker-rootful,                       installer: deb }
   - { suite: features/service-exposure,          environment: ubuntu-docker-rootful,                       installer: deb }
@@ -103,6 +104,7 @@ rows:
   - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: deb-external-docker-driver }
   - { suite: continuity/upgrade,                 environment: ubuntu-docker-rootful,                       installer: deb-upgrade-source }
   - { suite: features/additional-ca,             environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
+  - { suite: features/provider-refresh,          environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
   - { suite: features/provider-rotation,         environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
   - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: deb }
   - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: deb }
@@ -117,13 +119,13 @@ rows:
   - { suite: features/host-gateway,              environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/oci-image,                 environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/ocsf,                      environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/provider-refresh,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/resource-limits,           environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/routable-host-ip,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/service-exposure,          environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: features/transparent-tcp,           environment: fedora-podman-rootful,                       installer: rpm }
   - { suite: continuity/upgrade,                 environment: fedora-podman-rootful,                       installer: rpm-upgrade-source }
   - { suite: features/additional-ca,             environment: fedora-podman-rootful-additional-ca,         installer: rpm }
+  - { suite: features/provider-refresh,          environment: fedora-podman-rootful-additional-ca,         installer: rpm }
   - { suite: features/provider-rotation,         environment: fedora-podman-rootful-additional-ca,         installer: rpm }
   - { suite: features/cdi,                       environment: fedora-podman-rootful-cdi,                   installer: rpm }
   - { suite: features/corporate-proxy,           environment: fedora-podman-rootful-corporate-proxy,       installer: rpm }
@@ -137,12 +139,12 @@ rows:
   - { suite: features/host-gateway,              environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/oci-image,                 environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/ocsf,                      environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/provider-refresh,          environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/resource-limits,           environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/service-exposure,          environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: features/transparent-tcp,           environment: fedora-podman-rootless,                      installer: rpm }
   - { suite: continuity/upgrade,                 environment: fedora-podman-rootless,                      installer: rpm-upgrade-source }
   - { suite: features/additional-ca,             environment: fedora-podman-rootless-additional-ca,        installer: rpm }
+  - { suite: features/provider-refresh,          environment: fedora-podman-rootless-additional-ca,        installer: rpm }
   - { suite: features/cdi,                       environment: fedora-podman-rootless-cdi,                  installer: rpm }
   - { suite: features/corporate-proxy,           environment: fedora-podman-rootless-corporate-proxy,      installer: rpm }
   - { suite: features/driver-config,             environment: fedora-podman-rootless-driver-config,        installer: rpm }
@@ -167,13 +169,14 @@ rows:
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
+  # The k3s-shared-supervisor-node, k3s-spire-node-local and k3s-warm-pool
+  # rows run no tests until #6249 (several nodes) and #6324 are fixed, because
+  # unsupported.yaml skips their tests. They stay so each installer still has
+  # to come up, and fixing an issue only means dropping its skips.
+  - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
   - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
   - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
   - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire }
-  # The k3s-spire-node-local and k3s-warm-pool rows run no tests until #6249
-  # and #6324 are fixed, because unsupported.yaml skips their only test. They
-  # stay so each installer still has to come up, and fixing an issue only
-  # means dropping its skip.
   - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s,                             installer: k3s-spire-node-local }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
