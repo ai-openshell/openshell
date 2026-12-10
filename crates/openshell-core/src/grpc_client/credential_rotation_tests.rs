@@ -23,6 +23,7 @@ struct Authentication {
 #[derive(Clone)]
 struct Gateway {
     active: Arc<RwLock<String>>,
+    replay: Arc<std::sync::Mutex<Option<(String, tokio::time::Instant)>>>,
     requests: mpsc::UnboundedSender<Authentication>,
     shapes: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
 }
@@ -69,14 +70,21 @@ impl Service<http::Request<Body>> for Gateway {
                 return Ok(Status::cancelled("test request cancelled").into_http());
             }
             let replay = path.ends_with("/RefreshSandboxToken")
-                && bearer == "Bearer old"
-                && *gateway.active.read().unwrap() == "Bearer next";
+                && gateway.replay.lock().unwrap().as_ref().is_some_and(
+                    |(predecessor, deadline)| {
+                        bearer == *predecessor && tokio::time::Instant::now() < *deadline
+                    },
+                );
             let valid = bearer == *gateway.active.read().unwrap() || replay;
             let _ = checked.send(valid);
             if !valid {
                 return Ok(Status::unauthenticated("inactive sandbox identity").into_http());
             }
-            if path.ends_with("/RefreshSandboxToken") {
+            if path.ends_with("/RefreshSandboxToken") && !replay {
+                *gateway.replay.lock().unwrap() = Some((
+                    bearer,
+                    tokio::time::Instant::now() + Duration::from_secs(30),
+                ));
                 *gateway.active.write().unwrap() = "Bearer next".to_owned();
             }
             if path.ends_with("/RefreshSandboxToken") {
@@ -211,6 +219,7 @@ impl Fixture {
             tonic::transport::Server::builder()
                 .add_service(Gateway {
                     active,
+                    replay: Arc::default(),
                     requests,
                     shapes: observed,
                 })
@@ -379,6 +388,8 @@ async fn failed_refresh_releases_waiting_requests() {
     let renewal = tokio::spawn(async move { refresh(&cached).await });
     // Reject before token rotation, as for a failed refresh authentication.
     drop(fixture.request().await);
+    // Ambiguous transport errors get one bounded immediate replay.
+    drop(fixture.request().await);
     assert!(within(renewal).await.unwrap().is_err());
     let mut client = fixture.client.raw_client();
     let relay = tokio::spawn(async move {
@@ -447,6 +458,81 @@ async fn expire_refresh_deadline() {
     tokio::time::resume();
 }
 
+async fn expire_first_refresh_attempt() {
+    tokio::time::pause();
+    tokio::time::advance(CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+async fn assert_committed_refresh_replays_before_gateway_cutoff(periodic: bool) {
+    use base64::Engine as _;
+    let mut fixture = if periodic {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":1}"#);
+        Fixture::with_token(&format!("h.{payload}.sig")).await
+    } else {
+        Fixture::new().await
+    };
+    let renewal = if periodic {
+        None
+    } else {
+        let cached = fixture.client.clone();
+        Some(tokio::spawn(async move { refresh(&cached).await }))
+    };
+    let first = fixture.request().await;
+    let predecessor = first.bearer.clone();
+    first.authenticate.send(()).unwrap();
+    assert!(within(first.authenticated).await.unwrap());
+    within(async {
+        while fixture.shapes.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    // Rotation committed, but response headers never arrive. The server accepts
+    // a predecessor only within 30 seconds of that first commit, not each retry.
+    expire_first_refresh_attempt().await;
+    let recovery = fixture.request().await;
+    assert!(recovery.path.ends_with("/RefreshSandboxToken"));
+    assert_eq!(recovery.bearer, predecessor);
+    authenticate(recovery).await;
+    if let Some(renewal) = renewal {
+        within(renewal).await.unwrap().unwrap();
+    }
+    drop(first.respond);
+
+    let mut client = fixture.client.raw_client();
+    let relay = tokio::spawn(async move {
+        client
+            .relay_stream(tokio_stream::pending::<crate::proto::RelayFrame>())
+            .await
+    });
+    let ordinary = fixture.request().await;
+    assert!(ordinary.path.ends_with("/RelayStream"));
+    assert_eq!(ordinary.bearer, "Bearer next");
+    authenticate(ordinary).await;
+    within(relay).await.unwrap().unwrap();
+    let expected = if periodic {
+        vec![]
+    } else {
+        vec!["extension".to_owned()]
+    };
+    assert_eq!(
+        *fixture.shapes.lock().unwrap(),
+        vec![expected.clone(), expected]
+    );
+}
+
+#[tokio::test]
+async fn extension_refresh_replays_a_committed_rotation_before_the_gateway_cutoff() {
+    assert_committed_refresh_replays_before_gateway_cutoff(false).await;
+}
+
+#[tokio::test]
+async fn periodic_refresh_replays_a_committed_rotation_before_the_gateway_cutoff() {
+    assert_committed_refresh_replays_before_gateway_cutoff(true).await;
+}
+
 #[tokio::test]
 async fn revocation_wakes_existing_and_new_callers_behind_a_stalled_refresh() {
     let mut fixture = Fixture::new().await;
@@ -487,9 +573,12 @@ async fn extension_refresh_deadline_releases_waiters_with_the_unchanged_bearer()
     let mut relay =
         std::pin::pin!(client.relay_stream(tokio_stream::pending::<crate::proto::RelayFrame>()));
     pending(relay.as_mut()).await;
-    expire_refresh_deadline().await;
+    expire_first_refresh_attempt().await;
+    let retry = fixture.request().await;
+    expire_first_refresh_attempt().await;
     assert!(within(renewal).await.unwrap().is_err());
     drop(stalled);
+    drop(retry);
     let request = within(async {
         tokio::select! {
             request = fixture.requests.recv() => request.unwrap(),
@@ -513,8 +602,11 @@ async fn periodic_refresh_deadline_releases_waiters() {
     let mut relay =
         std::pin::pin!(client.relay_stream(tokio_stream::pending::<crate::proto::RelayFrame>()));
     pending(relay.as_mut()).await;
-    expire_refresh_deadline().await;
+    expire_first_refresh_attempt().await;
+    let retry = fixture.request().await;
+    expire_first_refresh_attempt().await;
     drop(stalled);
+    drop(retry);
     let request = within(async {
         tokio::select! {
             request = fixture.requests.recv() => request.unwrap(),
@@ -584,8 +676,8 @@ async fn ambiguous_refresh_replays_original_shape_before_a_changed_selection() {
     })
     .await;
     // The server rotated the token but has not delivered response headers.
-    expire_refresh_deadline().await;
-    assert!(within(renewal).await.unwrap().is_err());
+    renewal.abort();
+    assert!(within(renewal).await.unwrap_err().is_cancelled());
     drop(first.respond);
     let cached = fixture.client.clone();
     let changed = tokio::spawn(async move {
