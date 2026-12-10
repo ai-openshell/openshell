@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 // Separate test executable so another test cannot initialize the global context.
@@ -7,6 +6,26 @@ async fn crypto_use_without_a_context_returns_errors() {
     use openshell_crypto::{CryptoError, tls};
     assert!(matches!(
         openshell_crypto::try_default_context(),
+        Err(CryptoError::MissingContext)
+    ));
+    assert!(matches!(
+        openshell_crypto::sha256(b""),
+        Err(CryptoError::MissingContext)
+    ));
+    assert!(matches!(
+        openshell_crypto::sha256_digest(),
+        Err(CryptoError::MissingContext)
+    ));
+    assert!(matches!(
+        openshell_crypto::fill_random(&mut [0u8; 4]),
+        Err(CryptoError::MissingContext)
+    ));
+    assert!(matches!(
+        openshell_crypto::random_bytes::<4>(),
+        Err(CryptoError::MissingContext)
+    ));
+    assert!(matches!(
+        openshell_crypto::aead::seal(&[0u8; 32], b"aad", b"plaintext"),
         Err(CryptoError::MissingContext)
     ));
     assert!(matches!(
