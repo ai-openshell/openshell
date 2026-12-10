@@ -133,6 +133,8 @@ pub(super) trait Mutation: Message + Default + Send + Sync + 'static {
         store: &Store,
         success: Success,
     ) -> impl Future<Output = Result<Self::Output, Status>> + Send;
+    fn redact_for_caller(_state: &ServerState, _principal: &Principal, _output: &mut Self::Output) {
+    }
 }
 
 /// Empty IDs preserve the existing RPC contract, including cancellation.
@@ -320,7 +322,9 @@ async fn execute_owned<M: Mutation>(
                 return Err(replay_unavailable());
             }
             let success = previous.success.ok_or_else(uncertain)?;
-            let output = M::restore(&state.store, success).await?;
+            let mut output = M::restore(&state.store, success).await?;
+            let principal = super::extract_principal(&request)?;
+            M::redact_for_caller(state, &principal, &mut output);
             let mut response = Response::new(output);
             response
                 .metadata_mut()

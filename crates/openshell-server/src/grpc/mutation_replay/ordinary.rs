@@ -350,7 +350,7 @@ async fn profile_scope(
 }
 
 macro_rules! mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr $(, redact = $redact:expr)? $(, replay_method = $replay_method:literal)?) => {
         impl Mutation for $req {
             type Output = $resp;
             const METHOD: &'static str = $method;
@@ -378,12 +378,21 @@ macro_rules! mutation {
             async fn restore(store: &Store, success: Success) -> Result<Self::Output, Status> {
                 ($restore)(store, outcome(success)?).await
             }
+            $(
+                fn redact_for_caller(
+                    state: &ServerState,
+                    principal: &Principal,
+                    output: &mut Self::Output,
+                ) {
+                    ($redact)(state, principal, output);
+                }
+            )?
         }
     };
 }
 
 macro_rules! scoped_mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, redact = $redact:expr)?) => {
         mutation!(
             $req,
             $resp,
@@ -400,12 +409,13 @@ macro_rules! scoped_mutation {
             },
             $capture,
             $restore
+            $(, redact = $redact)?
         );
     };
 }
 
 macro_rules! sandbox_scoped_mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, redact = $redact:expr)? $(, replay_method = $replay_method:literal)?) => {
         mutation!(
             $req,
             $resp,
@@ -422,6 +432,7 @@ macro_rules! sandbox_scoped_mutation {
             },
             $capture,
             $restore
+            $(, redact = $redact)?
             $(, replay_method = $replay_method)?
         );
     };
@@ -473,6 +484,18 @@ async fn restore_sandbox_response(
     })
 }
 
+fn redact_sandbox_response(
+    state: &ServerState,
+    principal: &Principal,
+    response: &mut SandboxResponse,
+) {
+    if !sandbox::can_view_raw_scheduling_diagnostics(state, principal)
+        && let Some(sandbox_obj) = response.sandbox.as_mut()
+    {
+        sandbox::redact_sandbox_scheduling_diagnostics(sandbox_obj);
+    }
+}
+
 macro_rules! sandbox_mutation {
     ($req:ty, $method:literal, $handler:path $(, $replay_method:literal)?) => {
         sandbox_scoped_mutation!(
@@ -482,7 +505,8 @@ macro_rules! sandbox_mutation {
             $handler,
             User,
             |response: &Response<SandboxResponse>| sandbox_receipt(response.get_ref(), false),
-            restore_sandbox_response
+            restore_sandbox_response,
+            redact = redact_sandbox_response
             $(, replay_method = $replay_method)?
         );
     };
@@ -494,7 +518,8 @@ scoped_mutation!(
     sandbox::handle_create_sandbox,
     User,
     |response: &Response<SandboxResponse>| sandbox_receipt(response.get_ref(), false),
-    restore_sandbox_response
+    restore_sandbox_response,
+    redact = redact_sandbox_response
 );
 sandbox_mutation!(
     openshell_core::proto::UpdateSandboxRequest,
@@ -550,6 +575,13 @@ macro_rules! attachment_mutation {
                     $field: changed,
                     receipt: Some(receipt.restore(store).await?),
                 })
+            },
+            redact = |state: &ServerState, principal: &Principal, response: &mut $resp| {
+                if !sandbox::can_view_raw_scheduling_diagnostics(state, principal)
+                    && let Some(sandbox_obj) = response.sandbox.as_mut()
+                {
+                    sandbox::redact_sandbox_scheduling_diagnostics(sandbox_obj);
+                }
             }
         );
     };

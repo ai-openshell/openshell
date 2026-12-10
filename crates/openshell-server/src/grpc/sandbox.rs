@@ -26,8 +26,14 @@ use crate::persistence::{
 use crate::tracing_bus::CursoredEvent;
 use crate::watch_cursor::WatchCursor;
 use futures::future;
+use openshell_core::driver_utils::{
+    CONDITION_POD_SCHEDULED, CONDITION_REASON_UNSCHEDULABLE, WAITING_FOR_CAPACITY_MESSAGE,
+};
 use openshell_core::forward::{DIRECT_SSH_HEADER, validate_ssh_sandbox_id};
 use openshell_core::net::set_tcp_nodelay_best_effort;
+use openshell_core::progress::{
+    PROGRESS_ACTIVE_DETAIL_KEY, PROGRESS_ACTIVE_STEP_KEY, PROGRESS_STEP_WAITING_TO_SCHEDULE,
+};
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::{
     AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateSandboxRequest,
@@ -367,6 +373,7 @@ pub(super) async fn handle_update_sandbox(
             .update_sandbox_configuration(sandbox.object_id(), &request),
     )
     .await?;
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -906,6 +913,7 @@ async fn handle_create_sandbox_inner(
         sandbox_name = %name,
         "CreateSandbox request completed successfully"
     );
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls,
         gateway_service_urls,
@@ -1093,6 +1101,94 @@ fn direct_ssh_available(
         })
 }
 
+pub(super) fn can_view_raw_scheduling_diagnostics(
+    state: &ServerState,
+    principal: &crate::auth::principal::Principal,
+) -> bool {
+    match principal {
+        crate::auth::principal::Principal::Operator(_) => true,
+        crate::auth::principal::Principal::User(user) => {
+            if state.admin_role.is_empty() {
+                state.config.auth.allow_unauthenticated_users
+                    && user.identity.provider == IdentityProvider::LocalDev
+            } else {
+                user.identity.roles.iter().any(|r| r == &state.admin_role)
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn redact_sandbox_scheduling_diagnostics(sandbox: &mut Sandbox) {
+    let gpu_requested = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.resource_requirements.as_ref())
+        .is_some_and(|requirements| openshell_core::gpu::sandbox_gpu_requested(Some(requirements)));
+    let Some(status) = sandbox.status.as_mut() else {
+        return;
+    };
+    for condition in &mut status.conditions {
+        let is_pod_scheduled_false = condition.r#type == CONDITION_POD_SCHEDULED
+            && condition.status.eq_ignore_ascii_case("false");
+        let is_non_gpu_ready_unschedulable = !gpu_requested
+            && condition.r#type == "Ready"
+            && condition.status.eq_ignore_ascii_case("false")
+            && condition
+                .reason
+                .eq_ignore_ascii_case(CONDITION_REASON_UNSCHEDULABLE);
+        if is_pod_scheduled_false || is_non_gpu_ready_unschedulable {
+            condition.message = WAITING_FOR_CAPACITY_MESSAGE.to_string();
+        }
+    }
+}
+
+fn redact_sandbox_for_caller(
+    state: &ServerState,
+    principal: &crate::auth::principal::Principal,
+    mut sandbox: Sandbox,
+) -> Sandbox {
+    if !can_view_raw_scheduling_diagnostics(state, principal) {
+        redact_sandbox_scheduling_diagnostics(&mut sandbox);
+    }
+    sandbox
+}
+
+fn redact_platform_event_scheduling_diagnostics(event: &mut openshell_core::proto::PlatformEvent) {
+    let is_scheduling_failure = event.reason == "FailedScheduling"
+        || event
+            .metadata
+            .get(PROGRESS_ACTIVE_STEP_KEY)
+            .is_some_and(|step| step == PROGRESS_STEP_WAITING_TO_SCHEDULE);
+    if !is_scheduling_failure {
+        return;
+    }
+    event.message = WAITING_FOR_CAPACITY_MESSAGE.to_string();
+    event.metadata.insert(
+        PROGRESS_ACTIVE_DETAIL_KEY.to_string(),
+        WAITING_FOR_CAPACITY_MESSAGE.to_string(),
+    );
+}
+
+fn redact_stream_event_for_caller(
+    mut event: SandboxStreamEvent,
+    include_raw_scheduling: bool,
+) -> SandboxStreamEvent {
+    if include_raw_scheduling {
+        return event;
+    }
+    match event.payload.as_mut() {
+        Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox)) => {
+            redact_sandbox_scheduling_diagnostics(sandbox);
+        }
+        Some(openshell_core::proto::sandbox_stream_event::Payload::Event(platform_event)) => {
+            redact_platform_event_scheduling_diagnostics(platform_event);
+        }
+        _ => {}
+    }
+    event
+}
+
 pub(super) async fn handle_get_sandbox(
     state: &Arc<ServerState>,
     request: Request<GetSandboxRequest>,
@@ -1113,6 +1209,7 @@ pub(super) async fn handle_get_sandbox(
     } else {
         None
     };
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     let mut response = Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -1178,11 +1275,16 @@ pub(super) async fn handle_list_sandboxes(
             label_selector: selector,
         },
     };
-    let page = state
+    let mut page = state
         .store
         .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
         .await
         .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+    if !can_view_raw_scheduling_diagnostics(state, &principal) {
+        for sandbox in &mut page.messages {
+            redact_sandbox_scheduling_diagnostics(sandbox);
+        }
+    }
     let next_page_token = pagination.next_object_token(page.next_cursor.as_ref());
     Ok(Response::new(ListSandboxesResponse {
         sandboxes: page.messages,
@@ -1709,6 +1811,7 @@ pub(super) async fn handle_attach_sandbox_provider(
         "AttachSandboxProvider request completed successfully"
     );
 
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(AttachSandboxProviderResponse {
         sandbox: Some(sandbox),
         attached,
@@ -1837,6 +1940,7 @@ pub(super) async fn handle_detach_sandbox_provider(
         "DetachSandboxProvider request completed successfully"
     );
 
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(DetachSandboxProviderResponse {
         sandbox: Some(sandbox),
         detached,
@@ -1967,6 +2071,7 @@ async fn handle_stop_sandbox_inner(
     let name = resolved.object_name();
     let sandbox = state.compute.stop_sandbox(workspace, name).await?;
     info!(sandbox_name = %name, "StopSandbox request completed successfully");
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -2037,6 +2142,7 @@ async fn handle_start_sandbox_inner(
         .supervisor_sessions
         .project_endpoint_status(&mut sandbox, remote_authority);
     info!(sandbox_name = %name, "StartSandbox request completed successfully");
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -2090,6 +2196,7 @@ async fn handle_suspend_sandbox_inner(
     let name = resolved.object_name();
     let sandbox = state.compute.suspend_sandbox(workspace, name).await?;
     info!(sandbox_name = %name, "SuspendSandbox request completed successfully");
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -2161,6 +2268,7 @@ async fn handle_resume_sandbox_inner(
         .supervisor_sessions
         .project_endpoint_status(&mut sandbox, remote_authority);
     info!(sandbox_name = %name, "ResumeSandbox request completed successfully");
+    let sandbox = redact_sandbox_for_caller(state, &principal, sandbox);
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
@@ -2277,6 +2385,7 @@ pub(super) async fn handle_watch_sandbox(
     )
     .await?;
     let sandbox_id = sandbox.object_id().to_string();
+    let include_raw_scheduling = can_view_raw_scheduling_diagnostics(state, &principal);
 
     let follow_status = req.follow_status;
     let follow_logs = req.follow_logs;
@@ -2359,15 +2468,18 @@ pub(super) async fn handle_watch_sandbox(
                 Ok(Some(sandbox)) => {
                     state.sandbox_index.update_from_sandbox(&sandbox);
                     let _ = tx
-                        .send(Ok(SandboxStreamEvent {
-                            payload: Some(
-                                openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
-                                    sandbox.clone(),
+                        .send(Ok(redact_stream_event_for_caller(
+                            SandboxStreamEvent {
+                                payload: Some(
+                                    openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
+                                        sandbox.clone(),
+                                    ),
                                 ),
-                            ),
-                            // Status snapshots are re-read, not resumed by cursor.
-                            cursor: String::new(),
-                        }))
+                                // Status snapshots are re-read, not resumed by cursor.
+                                cursor: String::new(),
+                            },
+                            include_raw_scheduling,
+                        )))
                         .await;
 
                     if stop_on_terminal {
@@ -2546,7 +2658,14 @@ pub(super) async fn handle_watch_sandbox(
                             continue;
                         }
                     }
-                    if tx.send(Ok(cursored.event)).await.is_err() {
+                    if tx
+                        .send(Ok(redact_stream_event_for_caller(
+                            cursored.event,
+                            include_raw_scheduling,
+                        )))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -2610,7 +2729,14 @@ pub(super) async fn handle_watch_sandbox(
                             continue;
                         }
                     }
-                    if tx.send(Ok(cursored.event)).await.is_err() {
+                    if tx
+                        .send(Ok(redact_stream_event_for_caller(
+                            cursored.event,
+                            include_raw_scheduling,
+                        )))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -2642,7 +2768,17 @@ pub(super) async fn handle_watch_sandbox(
                                 match state.store.get_message::<Sandbox>(&sandbox_id).await {
                                     Ok(Some(sandbox)) => {
                                         state.sandbox_index.update_from_sandbox(&sandbox);
-                                        if tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox.clone())), cursor: String::new() })).await.is_err() {
+                                        if tx
+                                            .send(Ok(redact_stream_event_for_caller(
+                                                SandboxStreamEvent {
+                                                    payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox.clone())),
+                                                    cursor: String::new(),
+                                                },
+                                                include_raw_scheduling,
+                                            )))
+                                            .await
+                                            .is_err()
+                                        {
                                             return;
                                         }
                                         if stop_on_terminal {
@@ -2809,7 +2945,10 @@ pub(super) async fn handle_watch_sandbox(
                         }
                     }
                     if tx
-                        .send(Ok(Arc::unwrap_or_clone(cursored).event))
+                        .send(Ok(redact_stream_event_for_caller(
+                            Arc::unwrap_or_clone(cursored).event,
+                            include_raw_scheduling,
+                        )))
                         .await
                         .is_err()
                     {
@@ -11311,6 +11450,503 @@ mod tests {
         assert!(!supervisor_supports_no_login_shell(
             b"SSH-2.0-Russh_0.62.5 OpenShell_0.1.0"
         ));
+    }
+
+    // ---- scheduling diagnostic visibility boundary ----
+
+    #[tokio::test]
+    async fn scheduling_diagnostic_visibility_enforces_admin_boundary() {
+        use crate::auth::identity::{Identity, IdentityProvider};
+        use crate::auth::principal::{
+            OperatorPrincipal, Principal, SandboxIdentitySource, SandboxPrincipal, UserPrincipal,
+        };
+
+        let oidc_admin = Principal::User(UserPrincipal {
+            identity: Identity {
+                subject: "admin@example.com".to_string(),
+                display_name: None,
+                roles: vec!["openshell-admin".to_string()],
+                scopes: vec![],
+                provider: IdentityProvider::Oidc,
+            },
+        });
+        let oidc_user = Principal::User(UserPrincipal {
+            identity: Identity {
+                subject: "user@example.com".to_string(),
+                display_name: None,
+                roles: vec!["openshell-user".to_string()],
+                scopes: vec![],
+                provider: IdentityProvider::Oidc,
+            },
+        });
+        let local_dev = Principal::User(UserPrincipal {
+            identity: Identity {
+                subject: "local-dev".to_string(),
+                display_name: None,
+                roles: vec![],
+                scopes: vec![],
+                provider: IdentityProvider::LocalDev,
+            },
+        });
+        let operator = Principal::Operator(OperatorPrincipal {
+            identity: Identity {
+                subject: "operator".to_string(),
+                display_name: None,
+                roles: vec![],
+                scopes: vec![],
+                provider: IdentityProvider::Mtls,
+            },
+            certificate_sha256: "00".repeat(32),
+        });
+        let sandbox_principal = Principal::Sandbox(SandboxPrincipal {
+            sandbox_id: "sb-1".to_string(),
+            source: SandboxIdentitySource::BootstrapJwt {
+                issuer: "gateway".to_string(),
+                auth_epoch: None,
+            },
+            trust_domain: None,
+        });
+
+        // RBAC mode (admin_role configured): only Operator and OIDC admin_role see raw diagnostics.
+        let mut rbac_state = test_server_state().await;
+        {
+            let state_mut = Arc::get_mut(&mut rbac_state).unwrap();
+            state_mut.admin_role = "openshell-admin".to_string();
+            state_mut.config.auth.allow_unauthenticated_users = false;
+        }
+        assert!(can_view_raw_scheduling_diagnostics(&rbac_state, &operator));
+        assert!(can_view_raw_scheduling_diagnostics(
+            &rbac_state,
+            &oidc_admin
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &rbac_state,
+            &oidc_user
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &rbac_state,
+            &local_dev
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &rbac_state,
+            &sandbox_principal
+        ));
+
+        // OIDC auth-only mode (empty admin_role, allow_unauthenticated_users=false):
+        // OIDC users are end users, not admins; only Operator sees raw diagnostics.
+        let mut auth_only_state = test_server_state().await;
+        {
+            let state_mut = Arc::get_mut(&mut auth_only_state).unwrap();
+            state_mut.admin_role.clear();
+            state_mut.config.auth.allow_unauthenticated_users = false;
+        }
+        assert!(can_view_raw_scheduling_diagnostics(
+            &auth_only_state,
+            &operator
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &auth_only_state,
+            &oidc_user
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &auth_only_state,
+            &local_dev
+        ));
+
+        // Explicit local-dev mode (allow_unauthenticated_users=true, empty admin_role):
+        // LocalDev sees raw diagnostics, while OIDC users without admin_role do not.
+        let mut local_dev_state = test_server_state().await;
+        {
+            let state_mut = Arc::get_mut(&mut local_dev_state).unwrap();
+            state_mut.admin_role.clear();
+            state_mut.config.auth.allow_unauthenticated_users = true;
+        }
+        assert!(can_view_raw_scheduling_diagnostics(
+            &local_dev_state,
+            &local_dev
+        ));
+        assert!(!can_view_raw_scheduling_diagnostics(
+            &local_dev_state,
+            &oidc_user
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_list_and_watch_redact_raw_scheduling_diagnostics_for_non_admins() {
+        use crate::auth::identity::{Identity, IdentityProvider};
+        use crate::auth::principal::{Principal, UserPrincipal};
+        use openshell_core::proto::{
+            PlatformEvent, SandboxCondition, SandboxStatus, WorkspaceMember,
+            WorkspaceRole as ProtoWorkspaceRole,
+        };
+        use tokio_stream::StreamExt as _;
+
+        fn request_as<T>(inner: T, subject: &str, roles: &[&str]) -> Request<T> {
+            let mut req = Request::new(inner);
+            req.extensions_mut().insert(Principal::User(UserPrincipal {
+                identity: Identity {
+                    subject: subject.to_string(),
+                    display_name: None,
+                    roles: roles.iter().map(|r| (*r).to_string()).collect(),
+                    scopes: vec![],
+                    provider: IdentityProvider::Oidc,
+                },
+            }));
+            req
+        }
+
+        let raw_message =
+            "0/3 nodes are available: 2 Insufficient memory, 1 node(s) had untolerated taint.";
+
+        let mut state = test_server_state().await;
+        {
+            let state_mut = Arc::get_mut(&mut state).unwrap();
+            state_mut.admin_role = "openshell-admin".to_string();
+            state_mut.config.auth.allow_unauthenticated_users = false;
+        }
+
+        // Grant regular user membership on the default workspace.
+        let member = WorkspaceMember {
+            metadata: Some(ObjectMeta {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "regular-user".to_string(),
+                created_time: openshell_core::time::timestamp_from_millis(1_000_000).ok(),
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                resource_version: 0,
+                workspace: "default".to_string(),
+                deletion_time: None,
+            }),
+            principal_subject: "regular-user".to_string(),
+            role: ProtoWorkspaceRole::User.into(),
+        };
+        state.store.put_message(&member).await.unwrap();
+
+        let mut sandbox = test_sandbox("pending-box", Vec::new());
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Provisioning as i32,
+            conditions: vec![
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "DependenciesNotReady".to_string(),
+                    message: "Pod exists with phase: Pending".to_string(),
+                    transition_time: None,
+                },
+                SandboxCondition {
+                    r#type: CONDITION_POD_SCHEDULED.to_string(),
+                    status: "False".to_string(),
+                    reason: CONDITION_REASON_UNSCHEDULABLE.to_string(),
+                    message: raw_message.to_string(),
+                    transition_time: None,
+                },
+            ],
+            ..Default::default()
+        });
+        let sandbox_id = sandbox.object_id().to_string();
+        state.store.put_message(&sandbox).await.unwrap();
+
+        let pod_scheduled_msg = |sb: &Sandbox| -> String {
+            sb.status
+                .as_ref()
+                .unwrap()
+                .conditions
+                .iter()
+                .find(|c| c.r#type == CONDITION_POD_SCHEDULED)
+                .unwrap()
+                .message
+                .clone()
+        };
+
+        // GetSandbox: admin sees raw diagnostic, non-admin sees generic capacity message.
+        let admin_get = handle_get_sandbox(
+            &state,
+            request_as(
+                GetSandboxRequest {
+                    name: "pending-box".to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                },
+                "platform-admin",
+                &["openshell-admin"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+        assert_eq!(pod_scheduled_msg(&admin_get), raw_message);
+
+        let user_get = handle_get_sandbox(
+            &state,
+            request_as(
+                GetSandboxRequest {
+                    name: "pending-box".to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                },
+                "regular-user",
+                &["openshell-user"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+        assert_eq!(pod_scheduled_msg(&user_get), WAITING_FOR_CAPACITY_MESSAGE);
+
+        // ListSandboxes: same visibility boundary.
+        let admin_list = handle_list_sandboxes(
+            &state,
+            request_as(
+                ListSandboxesRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..Default::default()
+                },
+                "platform-admin",
+                &["openshell-admin"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandboxes;
+        assert_eq!(pod_scheduled_msg(&admin_list[0]), raw_message);
+
+        let user_list = handle_list_sandboxes(
+            &state,
+            request_as(
+                ListSandboxesRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..Default::default()
+                },
+                "regular-user",
+                &["openshell-user"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandboxes;
+        assert_eq!(
+            pod_scheduled_msg(&user_list[0]),
+            WAITING_FOR_CAPACITY_MESSAGE
+        );
+
+        // Seed a FailedScheduling platform event into the event bus.
+        let mut metadata = HashMap::new();
+        openshell_core::progress::mark_progress_active(
+            &mut metadata,
+            PROGRESS_STEP_WAITING_TO_SCHEDULE,
+        );
+        openshell_core::progress::mark_progress_detail(&mut metadata, raw_message);
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            SandboxStreamEvent {
+                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
+                    PlatformEvent {
+                        event_time: openshell_core::time::timestamp_from_millis(1_000_000).ok(),
+                        source: "kubernetes".to_string(),
+                        r#type: "Warning".to_string(),
+                        reason: "FailedScheduling".to_string(),
+                        message: raw_message.to_string(),
+                        metadata: metadata.clone(),
+                    },
+                )),
+                cursor: String::new(),
+            },
+        );
+
+        // WatchSandbox: admin receives raw snapshot + raw tail + raw live event.
+        let mut admin_stream = handle_watch_sandbox(
+            &state,
+            request_as(
+                WatchSandboxRequest {
+                    sandbox: "pending-box".to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    follow_status: true,
+                    follow_events: true,
+                    event_tail: 10,
+                    ..Default::default()
+                },
+                "platform-admin",
+                &["openshell-admin"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        let admin_snap = admin_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sb)) =
+            admin_snap.payload
+        else {
+            panic!("expected initial Sandbox snapshot");
+        };
+        assert_eq!(pod_scheduled_msg(&sb), raw_message);
+
+        let admin_tail = admin_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) =
+            admin_tail.payload
+        else {
+            panic!("expected tailed FailedScheduling event");
+        };
+        assert_eq!(ev.message, raw_message);
+        assert_eq!(
+            ev.metadata
+                .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                .map(String::as_str),
+            Some(raw_message)
+        );
+
+        // WatchSandbox: non-admin receives redacted snapshot + redacted tail + redacted live event.
+        let mut user_stream = handle_watch_sandbox(
+            &state,
+            request_as(
+                WatchSandboxRequest {
+                    sandbox: "pending-box".to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    follow_status: true,
+                    follow_events: true,
+                    event_tail: 10,
+                    ..Default::default()
+                },
+                "regular-user",
+                &["openshell-user"],
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        let user_snap = user_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sb)) =
+            user_snap.payload
+        else {
+            panic!("expected initial Sandbox snapshot");
+        };
+        assert_eq!(pod_scheduled_msg(&sb), WAITING_FOR_CAPACITY_MESSAGE);
+
+        let user_tail = user_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) =
+            user_tail.payload
+        else {
+            panic!("expected tailed FailedScheduling event");
+        };
+        assert_eq!(ev.message, WAITING_FOR_CAPACITY_MESSAGE);
+        assert_eq!(
+            ev.metadata
+                .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                .map(String::as_str),
+            Some(WAITING_FOR_CAPACITY_MESSAGE)
+        );
+
+        // Publish a live FailedScheduling event and verify both streams enforce the boundary.
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            SandboxStreamEvent {
+                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
+                    PlatformEvent {
+                        event_time: openshell_core::time::timestamp_from_millis(1_005_000).ok(),
+                        source: "kubernetes".to_string(),
+                        r#type: "Warning".to_string(),
+                        reason: "FailedScheduling".to_string(),
+                        message: raw_message.to_string(),
+                        metadata,
+                    },
+                )),
+                cursor: String::new(),
+            },
+        );
+
+        let admin_live = admin_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) =
+            admin_live.payload
+        else {
+            panic!("expected live FailedScheduling event for admin");
+        };
+        assert_eq!(ev.message, raw_message);
+        assert_eq!(
+            ev.metadata
+                .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                .map(String::as_str),
+            Some(raw_message)
+        );
+
+        let user_live = user_stream.next().await.unwrap().unwrap();
+        let Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) =
+            user_live.payload
+        else {
+            panic!("expected live FailedScheduling event for user");
+        };
+        assert_eq!(ev.message, WAITING_FOR_CAPACITY_MESSAGE);
+        assert_eq!(
+            ev.metadata
+                .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                .map(String::as_str),
+            Some(WAITING_FOR_CAPACITY_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn redact_sandbox_scheduling_diagnostics_preserves_gpu_guidance_and_non_scheduling_events() {
+        use openshell_core::proto::{
+            GpuResourceRequirements, PlatformEvent, SandboxCondition, SandboxStatus,
+        };
+
+        let gpu_message = "GPU sandbox could not be scheduled on the active gateway.";
+        let mut gpu_sandbox = test_sandbox("gpu-box", Vec::new());
+        gpu_sandbox.spec.as_mut().unwrap().resource_requirements = Some(ResourceRequirements {
+            gpu: Some(GpuResourceRequirements { count: Some(1) }),
+        });
+        gpu_sandbox.status = Some(SandboxStatus {
+            conditions: vec![
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: CONDITION_REASON_UNSCHEDULABLE.to_string(),
+                    message: gpu_message.to_string(),
+                    transition_time: None,
+                },
+                SandboxCondition {
+                    r#type: CONDITION_POD_SCHEDULED.to_string(),
+                    status: "False".to_string(),
+                    reason: CONDITION_REASON_UNSCHEDULABLE.to_string(),
+                    message: "0/2 nodes are available: 2 Insufficient nvidia.com/gpu.".to_string(),
+                    transition_time: None,
+                },
+            ],
+            ..Default::default()
+        });
+
+        redact_sandbox_scheduling_diagnostics(&mut gpu_sandbox);
+        let conditions = &gpu_sandbox.status.as_ref().unwrap().conditions;
+        assert_eq!(conditions[0].message, gpu_message);
+        assert_eq!(conditions[1].message, WAITING_FOR_CAPACITY_MESSAGE);
+
+        let mut pulling_event = PlatformEvent {
+            source: "kubernetes".to_string(),
+            r#type: "Normal".to_string(),
+            reason: "Pulling".to_string(),
+            message: "Pulling image \"ghcr.io/acme/sandbox:latest\"".to_string(),
+            metadata: HashMap::from([(
+                PROGRESS_ACTIVE_DETAIL_KEY.to_string(),
+                "ghcr.io/acme/sandbox:latest".to_string(),
+            )]),
+            ..Default::default()
+        };
+        redact_platform_event_scheduling_diagnostics(&mut pulling_event);
+        assert_eq!(
+            pulling_event.message,
+            "Pulling image \"ghcr.io/acme/sandbox:latest\""
+        );
+        assert_eq!(
+            pulling_event
+                .metadata
+                .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                .map(String::as_str),
+            Some("ghcr.io/acme/sandbox:latest")
+        );
     }
 }
 
