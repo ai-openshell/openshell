@@ -39,6 +39,8 @@ async fn host_registration_reads_only_the_supervisor_pod_and_service() {
             service_namespace: "openshell".into(),
             runtime_port: 5500,
             token_secret_name: "token".into(),
+            service_account_name: None,
+            require_identity_token: false,
         },
         SharedSupervision::new(),
     ));
