@@ -1,28 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! HTTP transport shared by OTLP/HTTP exporters, and the TCP settings that
-//! every `OpenShell` collector connection uses.
+//! Connections to OTLP collectors: the HTTP client OTLP/HTTP exporters use,
+//! the gRPC channel OTLP/gRPC exporters use, and the TCP and TLS settings
+//! they share.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::uri::PathAndQuery;
+use http::Uri;
+use http::uri::{PathAndQuery, Scheme};
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use opentelemetry_http::{HttpClient, HttpError};
+use tonic::transport::{Channel, Endpoint};
 
 /// TCP connect deadline for a collector, applied per resolved address.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// TCP keepalive idle time, probe interval, and probe count, so a collector
 /// that vanished without a FIN is noticed on an idle connection, in about 30
 /// seconds on Linux.
-pub const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
-pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-pub const TCP_KEEPALIVE_RETRIES: u32 = 3;
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
 /// Largest collector response body read.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -47,15 +51,128 @@ fn export_timeout_from(signal_var: &str, var: impl Fn(&str) -> Option<String>) -
 /// The URL of `signal_path` (such as `v1/traces`) under `endpoint`, treated
 /// as a base URL the way SDKs treat `OTEL_EXPORTER_OTLP_ENDPOINT`. A query
 /// string is dropped.
-pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<http::Uri, http::Error> {
-    let mut parts = endpoint.parse::<http::Uri>()?.into_parts();
+pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<Uri, http::Error> {
+    let mut parts = endpoint.parse::<Uri>()?.into_parts();
     let base = parts
         .path_and_query
         .as_ref()
         .map_or("", PathAndQuery::path)
         .trim_end_matches('/');
     parts.path_and_query = Some(format!("{base}/{signal_path}").parse()?);
-    Ok(http::Uri::from_parts(parts)?)
+    Ok(Uri::from_parts(parts)?)
+}
+
+/// Connects to a collector over TCP, and over TLS for an `https://` one.
+#[derive(Clone, Debug)]
+pub struct CollectorConnector {
+    tcp: HttpConnector,
+    tls: Arc<rustls::ClientConfig>,
+    alpn: &'static [u8],
+    /// Use TLS whatever the scheme of the URI being dialed, which tonic
+    /// gives as `http://` so that it does not add TLS of its own.
+    always_tls: bool,
+}
+
+impl CollectorConnector {
+    fn new(
+        tls: Option<&crate::OtlpTls>,
+        alpn: &'static [u8],
+        always_tls: bool,
+    ) -> Result<Self, crate::TlsError> {
+        let mut config = crate::OtlpTls::http_config_for(tls)?;
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let mut tcp = HttpConnector::new();
+        tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        tcp.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
+        tcp.set_keepalive_interval(Some(TCP_KEEPALIVE_INTERVAL));
+        tcp.set_keepalive_retries(Some(TCP_KEEPALIVE_RETRIES));
+        tcp.set_nodelay(true);
+        tcp.enforce_http(false);
+        Ok(Self {
+            tcp,
+            tls: Arc::new(config),
+            alpn,
+            always_tls,
+        })
+    }
+}
+
+type Connection = MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>;
+type ConnectError = Box<dyn std::error::Error + Send + Sync>;
+type ConnectFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
+
+impl tower_service::Service<Uri> for CollectorConnector {
+    type Response = Connection;
+    type Error = ConnectError;
+    type Future = ConnectFuture;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let uri = if self.always_tls {
+            let mut parts = uri.into_parts();
+            parts.scheme = Some(Scheme::HTTPS);
+            match Uri::from_parts(parts) {
+                Ok(uri) => uri,
+                Err(error) => return Box::pin(async move { Err(error.into()) }),
+            }
+        } else {
+            uri
+        };
+        let connect = HttpsConnector::from((self.tcp.clone(), Arc::clone(&self.tls))).call(uri);
+        if self.alpn != b"h2" {
+            return connect;
+        }
+        // HTTP/2 needs the collector to select h2 over TLS, as tonic's own
+        // TLS connector requires; plaintext gRPC uses prior knowledge.
+        Box::pin(async move {
+            let connection = connect.await?;
+            if let MaybeHttpsStream::Https(tls) = &connection
+                && tls.inner().get_ref().1.alpn_protocol() != Some(b"h2")
+            {
+                return Err("the collector did not select HTTP/2 (ALPN h2) for gRPC".into());
+            }
+            Ok(connection)
+        })
+    }
+}
+
+/// A gRPC channel to `endpoint` that connects on first use.
+///
+/// It uses TLS with `tls` for an `https://` endpoint. Connecting, TLS
+/// handshake included, gives up after two seconds. `configure` adjusts
+/// the channel's HTTP/2 settings; its TCP settings are the ones every
+/// collector connection uses. Fails outside a tokio runtime.
+pub fn grpc_channel(
+    endpoint: &str,
+    tls: Option<&crate::OtlpTls>,
+    configure: impl FnOnce(Endpoint) -> Endpoint,
+) -> Result<Channel, crate::SetupError> {
+    let invalid = |source| crate::SetupError::InvalidEndpoint {
+        endpoint: endpoint.to_string(),
+        source,
+    };
+    let origin = endpoint.parse::<Uri>().map_err(invalid)?;
+    tokio::runtime::Handle::try_current().map_err(|_| crate::SetupError::NoRuntime)?;
+    let https = origin.scheme() == Some(&Scheme::HTTPS);
+    let mut dialed = origin.clone().into_parts();
+    dialed.scheme = Some(Scheme::HTTP);
+    let dialed = Uri::from_parts(dialed).map_err(|error| crate::SetupError::InvalidSignalUrl {
+        endpoint: endpoint.to_string(),
+        source: error.into(),
+    })?;
+    let default = crate::OtlpTls::default();
+    let connector = CollectorConnector::new(https.then(|| tls.unwrap_or(&default)), b"h2", https)?;
+    let endpoint = Endpoint::from(dialed)
+        .origin(origin)
+        .connect_timeout(CONNECT_TIMEOUT);
+    Ok(configure(endpoint).connect_with_connector_lazy(connector))
 }
 
 /// HTTP client for OTLP/HTTP collectors.
@@ -64,7 +181,7 @@ pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<http::Uri, http::
 /// exporters can use it from their own export threads.
 #[derive(Clone, Debug)]
 pub struct OtlpHttpClient {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: Client<CollectorConnector, Full<Bytes>>,
     runtime: tokio::runtime::Handle,
     timeout: Duration,
 }
@@ -76,18 +193,7 @@ impl OtlpHttpClient {
     pub fn new(tls: Option<&crate::OtlpTls>, timeout: Duration) -> Result<Self, crate::SetupError> {
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| crate::SetupError::NoRuntime)?;
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        connector.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
-        connector.set_keepalive_interval(Some(TCP_KEEPALIVE_INTERVAL));
-        connector.set_keepalive_retries(Some(TCP_KEEPALIVE_RETRIES));
-        connector.set_nodelay(true);
-        connector.enforce_http(false);
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(crate::OtlpTls::http_config_for(tls)?)
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(connector);
+        let connector = CollectorConnector::new(tls, b"http/1.1", false)?;
         Ok(Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
             runtime,
@@ -141,7 +247,9 @@ impl HttpClient for OtlpHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestServer, ServerTls, TestPki};
+    use openshell_otel_test_support::{
+        AlpnRecorder, OtlpHttpTestServer, OtlpTestServer, ServerTls, SilentTlsListener, TestPki,
+    };
     use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _};
     use opentelemetry::trace::{Tracer as _, TracerProvider as _};
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -363,6 +471,84 @@ mod tests {
         );
         let endpoint = by_address(http.endpoint());
         assert!(!delivered(tls_target(&endpoint, Protocol::HttpProtobuf, tls)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collector_connections_offer_the_alpn_protocol_of_their_transport() {
+        let pki = TestPki::generate();
+        let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
+        let mut collector = AlpnRecorder::start().await;
+
+        let next_offer = async |collector: &mut AlpnRecorder| {
+            tokio::time::timeout(Duration::from_secs(10), collector.next_offer())
+                .await
+                .expect("the collector sees a TLS handshake")
+        };
+
+        let channel = grpc_channel(collector.endpoint(), Some(&tls), |endpoint| endpoint).unwrap();
+        let grpc = tokio::spawn(async move {
+            use tower_service::Service as _;
+            let mut channel = channel;
+            std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
+            channel
+                .call(http::Request::new(tonic::body::Body::empty()))
+                .await
+        });
+        assert_eq!(next_offer(&mut collector).await, [b"h2".to_vec()]);
+        grpc.abort();
+
+        let client = OtlpHttpClient::new(Some(&tls), Duration::from_secs(5)).unwrap();
+        let request = post(collector.endpoint());
+        let http = tokio::spawn(async move { client.send(request).await });
+        assert_eq!(next_offer(&mut collector).await, [b"http/1.1".to_vec()]);
+        http.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grpc_connections_need_the_collector_to_select_h2() {
+        let pki = TestPki::generate();
+        let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
+        for (transport, alpn, selected, connects) in [
+            (b"h2".as_slice(), [b"h2".as_slice()].as_slice(), true, true),
+            (b"h2", &[], false, false),
+            (b"http/1.1", &[], false, true),
+        ] {
+            let collector = SilentTlsListener::start(&ServerTls::server_only(&pki), alpn).await;
+            let mut connector = CollectorConnector::new(Some(&tls), transport, true).unwrap();
+            let dialed = collector.endpoint().replace("https://", "http://");
+            let connected = tokio::time::timeout(
+                Duration::from_secs(10),
+                tower_service::Service::call(&mut connector, dialed.parse().unwrap()),
+            )
+            .await
+            .expect("the handshake completes");
+            assert_eq!(
+                connected.is_ok(),
+                connects,
+                "{} with the collector selecting h2: {selected}",
+                String::from_utf8_lossy(transport)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grpc_connections_give_up_on_a_stalled_tls_handshake() {
+        let (endpoint, collector) = silent_collector().await;
+        let endpoint = endpoint.replace("http://", "https://");
+        let channel = grpc_channel(&endpoint, None, |endpoint| endpoint).unwrap();
+        let call = tokio::spawn(async move {
+            use tower_service::Service as _;
+            let mut channel = channel;
+            std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
+            channel
+                .call(http::Request::new(tonic::body::Body::empty()))
+                .await
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the connection attempt gives up on its own");
+        assert!(result.unwrap().is_err());
+        collector.abort();
     }
 
     #[test]

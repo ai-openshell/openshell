@@ -77,10 +77,7 @@ pub use otlp_recorder::{HistogramBuckets, OtlpRecorder};
 #[cfg(feature = "export")]
 pub use tls::{MAX_TLS_FILE_BYTES, OtlpTls, TlsError, TlsFileError};
 #[cfg(feature = "export")]
-pub use transport::{
-    CONNECT_TIMEOUT, OtlpHttpClient, TCP_KEEPALIVE_IDLE, TCP_KEEPALIVE_INTERVAL,
-    TCP_KEEPALIVE_RETRIES, signal_url,
-};
+pub use transport::{OtlpHttpClient, grpc_channel, signal_url};
 
 #[cfg(feature = "export")]
 pub use setup::*;

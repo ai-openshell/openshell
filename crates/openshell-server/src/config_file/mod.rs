@@ -1124,6 +1124,8 @@ impl RawCollector {
                 "{table} endpoint has a query string, which OTLP export does not send; set collector parameters with headers"
             ));
         }
+        openshell_otel::validated_endpoint(&endpoint)
+            .map_err(|error| format!("{table}: {error}"))?;
         let mut collector = OtlpCollectorConfig::new(endpoint, self.protocol.unwrap_or_default());
         collector = collector.read_tls_files(table, self.ca_file, self.cert_file, self.key_file)?;
         collector.headers =
@@ -2593,9 +2595,17 @@ service_name = "openshell-gateway-dev"
                 "[openshell.gateway.otlp]\nendpoint = 'http://shared:4317/?api_key=secret'\n",
                 "otlp endpoint has a query string",
             ),
+            (
+                "[openshell.gateway.otlp.traces]\nendpoint = 'https://user:secret@traces:4317'\n",
+                "otlp.traces: OTLP endpoint has a user name or password",
+            ),
+            (
+                "[openshell.gateway.otlp]\nendpoint = 'collector:4317'\n",
+                "otlp: OTLP endpoint \"collector:4317\" needs an http:// or https:// scheme",
+            ),
         ] {
             let tmp = write_tmp(table);
-            let error = load(tmp.path()).expect_err("a query string is not supported");
+            let error = load(tmp.path()).expect_err("the endpoint is not supported");
             let message = format!("{error:#}");
             assert!(message.contains(expected), "{table}: {message}");
             assert!(!message.contains("secret"), "{table}: {message}");

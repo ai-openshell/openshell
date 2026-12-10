@@ -164,6 +164,12 @@ pub enum SetupError {
         source: http::uri::InvalidUri,
     },
 
+    #[error("OTLP endpoint {endpoint:?} needs an http:// or https:// scheme")]
+    EndpointScheme { endpoint: String },
+
+    #[error("OTLP endpoint has a user name or password; send credentials with headers")]
+    EndpointUserinfo,
+
     #[error("failed to build the OTLP exporter: {0}")]
     Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
 
@@ -182,7 +188,7 @@ pub enum SetupError {
     #[error("invalid OTLP TLS files: {0}")]
     TlsFiles(#[from] TlsFileError),
 
-    #[error("OTLP/HTTP export needs a tokio runtime")]
+    #[error("OTLP export needs a tokio runtime")]
     NoRuntime,
 }
 
@@ -241,6 +247,19 @@ pub fn validated_endpoint(endpoint: &str) -> Result<(&str, http::Uri), SetupErro
             endpoint: endpoint.to_string(),
             source,
         })?;
+    if uri.scheme() != Some(&http::uri::Scheme::HTTP)
+        && uri.scheme() != Some(&http::uri::Scheme::HTTPS)
+    {
+        return Err(SetupError::EndpointScheme {
+            endpoint: endpoint.to_string(),
+        });
+    }
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(SetupError::EndpointUserinfo);
+    }
     Ok((endpoint, uri))
 }
 
@@ -326,18 +345,20 @@ impl OtlpTarget {
     }
 
     /// Point an exporter builder at this target, over TLS for `https://`.
-    pub(crate) fn configure<B>(&self, builder: B) -> B
+    /// Each RPC ends after the timeout `timeout_var` resolves to, since the
+    /// SDK applies it only to channels it builds itself.
+    pub(crate) fn configure<B>(&self, builder: B, timeout_var: &str) -> Result<B, SetupError>
     where
-        B: WithExportConfig + WithTonicConfig,
+        B: WithTonicConfig,
     {
-        let builder = builder
-            .with_endpoint(self.endpoint.clone())
-            .with_metadata(MetadataMap::from_headers(self.headers.clone()));
-        if self.tls {
-            builder.with_tls_config(self.tls_settings.grpc_config())
-        } else {
-            builder
-        }
+        let timeout = transport::export_timeout(timeout_var);
+        Ok(builder
+            .with_channel(transport::grpc_channel(
+                &self.endpoint,
+                Some(&self.tls_settings),
+                |endpoint| endpoint.timeout(timeout),
+            )?)
+            .with_metadata(MetadataMap::from_headers(self.headers.clone())))
     }
 
     /// Point an OTLP/HTTP exporter builder at `signal_path` under this
@@ -395,7 +416,10 @@ impl OtlpTarget {
         self.check_tls()?;
         let exporter = match self.protocol {
             Protocol::Grpc => self
-                .configure(SpanExporter::builder().with_tonic())
+                .configure(
+                    SpanExporter::builder().with_tonic(),
+                    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+                )?
                 .build()?,
             Protocol::HttpProtobuf => self
                 .configure_http(
@@ -781,6 +805,54 @@ mod tests {
                 assert_eq!(collector.received().trace_authorizations, ["Bearer token"]);
             })
             .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grpc_export_the_collector_never_answers_ends_at_the_signal_timeout() {
+        crate::test_environment::Environment::new()
+            .set("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "200")
+            .remove("OTEL_EXPORTER_OTLP_TIMEOUT")
+            .run_async(async {
+                use opentelemetry::trace::Tracer as _;
+
+                let collector = openshell_otel_test_support::UnansweringCollector::start().await;
+                let provider = OtlpTarget::new(&OtlpExportConfig {
+                    endpoint: collector.endpoint(),
+                    service_name: ServiceName::Fixed("test-service"),
+                    service_version: None,
+                    resource_attributes: Vec::new(),
+                })
+                .unwrap()
+                .tracer_provider()
+                .unwrap();
+                provider.tracer("test").in_span("pending-span", |_| {});
+                let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+
+                let flushed = tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+                    .await
+                    .expect("the export ends at its timeout");
+                assert!(flushed.unwrap().is_err(), "the export failed");
+            })
+            .await;
+    }
+
+    #[test]
+    fn endpoints_need_an_http_scheme_and_no_credentials() {
+        for endpoint in ["http://collector:4317", "https://collector:4318/otlp"] {
+            assert!(validated_endpoint(endpoint).is_ok(), "{endpoint}");
+        }
+        for endpoint in ["collector:4317", "grpc://collector:4317"] {
+            assert!(
+                matches!(
+                    validated_endpoint(endpoint),
+                    Err(SetupError::EndpointScheme { .. })
+                ),
+                "{endpoint}"
+            );
+        }
+        let error = validated_endpoint("https://user:secret@collector:4318").unwrap_err();
+        assert!(matches!(error, SetupError::EndpointUserinfo));
+        assert!(!error.to_string().contains("secret"));
     }
 
     #[tokio::test]
