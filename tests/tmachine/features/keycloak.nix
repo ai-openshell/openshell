@@ -86,6 +86,9 @@ let
           RemainAfterExit=yes
           TimeoutStartSec=300
           ExecStart=docker load -i /mnt/tmachine-inputs/keycloak.tar
+          # The container persists from an earlier boot (the install step
+          # boots once before the test session).
+          ExecStart=-docker rm --force --volumes openshell-keycloak
           ExecStart=docker run --detach --name openshell-keycloak \
             --publish 127.0.0.1:8180:8080 \
             --env KEYCLOAK_ADMIN=admin --env KEYCLOAK_ADMIN_PASSWORD=admin \
