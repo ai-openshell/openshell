@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Default)]
 struct EndpointProbe {
     unavailable: AtomicBool,
+    absent: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -34,7 +35,7 @@ impl ComputeDriverAppEndpoints for EndpointProbe {
         Ok(Response::new(ResolveSupervisorAppEndpointResponse {
             member_id: request.member_id,
             runtime_address: request.runtime_address,
-            endpoint: Some(SupervisorAppEndpoint {
+            endpoint: (!self.absent.load(Ordering::SeqCst)).then(|| SupervisorAppEndpoint {
                 host: "10.0.0.7".into(),
                 port: 9443,
             }),
@@ -103,6 +104,25 @@ async fn first_publication_requires_successful_host_registration() {
     assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     probe.unavailable.store(false, Ordering::SeqCst);
+    register_host(&state).await;
+    accept(&state, &owner, &report).await.unwrap();
+    assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 1);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn missing_listener_remains_retryable_and_does_not_publish() {
+    let (state, owner, report, probe) = fixture().await;
+    probe.absent.store(true, Ordering::SeqCst);
+    assert_eq!(
+        crate::supervisor_pool::app_registration::register(&state, &hello())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
+    probe.absent.store(false, Ordering::SeqCst);
     register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
     assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 1);

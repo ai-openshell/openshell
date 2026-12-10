@@ -98,9 +98,10 @@ The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` RPC accept
 a shared supervisor member ID and runtime address, and returns those coordinates
 with a trusted application listener's host and port. The runtime address locates
 the host for driver validation; it is not the ingress listener. Drivers without
-support return `UNIMPLEMENTED`; an absent endpoint prevents registration.
+support return `UNIMPLEMENTED`; an absent endpoint prevents application
+publication while the host remains attached for sandbox assignments.
 
-The gateway calls this RPC during authenticated host attachment, persists the
+The gateway retries this RPC for the authenticated host session, persists the
 listener binding with the host process, and reuses it across reconnects while
 the member retains assignments. The authenticated sandbox identity and runtime
 generation select a durable gateway assignment lookup. Installation reports

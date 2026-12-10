@@ -456,6 +456,7 @@ pub struct SupervisorPool {
     pub(crate) registrations: Arc<registration_watch::RegistrationWatch>,
     store: Arc<Store>,
     controller: SupervisorHostController,
+    app_listener_port: Option<u16>,
     authority: Arc<SandboxSessionJwtAuthority>,
     /// Keeps the pool's launch material.
     credentials: CredentialRuntime,
@@ -929,6 +930,7 @@ impl SupervisorPool {
             credentials,
             replica_id,
             Arc::default(),
+            None,
         );
         Arc::get_mut(&mut pool)
             .expect("new pool is uniquely owned")
@@ -944,6 +946,7 @@ impl SupervisorPool {
         credentials: CredentialRuntime,
         replica_id: String,
         spread: Arc<SupervisorSpread>,
+        app_listener_port: Option<u16>,
     ) -> Arc<Self> {
         Arc::new(Self {
             reconcile_requested: tokio::sync::Notify::new(),
@@ -951,6 +954,7 @@ impl SupervisorPool {
             registrations: Arc::default(),
             store,
             controller,
+            app_listener_port,
             authority,
             credentials,
             replica_id,
@@ -1197,20 +1201,36 @@ impl SupervisorPool {
     async fn write_member(&self, member: &ConnectedMember) -> Result<(), PersistenceError> {
         let id = member_object_id(&member.member_id);
         let existing = self.store.get(MEMBER_OBJECT_TYPE, &id).await?;
+        let previous = existing
+            .as_ref()
+            .and_then(|record| serde_json::from_slice::<MemberPayload>(&record.payload).ok());
         // A newer stream of the member, from its process or a new one, wrote
         // the record; this replica's older stream is stale.
         if let Some(record) = &existing
-            && let Ok(current) = serde_json::from_slice::<MemberPayload>(&record.payload)
+            && let Some(current) = previous.as_ref()
             && current.connected_at_ms > member.connected_at_ms
             && self.fresh(record)
         {
             return Ok(());
         }
+        // A cache-read failure must not erase a verified binding before the
+        // registration retry can recover it. Replacement processes revalidate.
+        let preserved_endpoint = previous
+            .filter(|previous| {
+                previous.member_id == member.member_id
+                    && previous.process_id == member.process_id
+                    && previous.runtime_address == member.runtime_address
+            })
+            .and_then(|previous| previous.app_endpoint)
+            .filter(|endpoint| {
+                self.app_listener_port.map(u32::from) == Some(endpoint.port)
+                    && endpoint.host.parse::<std::net::IpAddr>().is_ok()
+            });
         let payload = MemberPayload {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
             runtime_address: member.runtime_address.clone(),
-            app_endpoint: member.app_endpoint.clone(),
+            app_endpoint: member.app_endpoint.clone().or(preserved_endpoint),
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
@@ -3764,6 +3784,7 @@ mod tests {
                 self.credentials.clone(),
                 replica_id.to_string(),
                 Arc::default(),
+                Some(9443),
             );
             let unique = Arc::get_mut(&mut pool).expect("unique");
             unique.unowned_grace = Duration::ZERO;
@@ -3797,6 +3818,7 @@ mod tests {
                 self.credentials.clone(),
                 replica_id.to_string(),
                 Arc::default(),
+                Some(9443),
             )
         }
 
@@ -5873,6 +5895,45 @@ mod tests {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         pool.start(stopped);
         stop
+    }
+
+    #[tokio::test]
+    async fn membership_refresh_preserves_only_matching_listener_registrations() {
+        let fixture = Fixture::new().await;
+        for (index, (process, address, port, preserved)) in [
+            ("process", "10.0.0.1:5500", Some(9443), true),
+            ("replacement", "10.0.0.1:5500", Some(9443), false),
+            ("process", "10.0.0.2:5500", Some(9443), false),
+            ("process", "10.0.0.1:5500", Some(9555), false),
+            ("process", "10.0.0.1:5500", None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut pool = fixture.replica("replica");
+            Arc::get_mut(&mut pool).unwrap().app_listener_port = port;
+            let mut member = ConnectedMember {
+                member_id: format!("host-{index}"),
+                process_id: "process".into(),
+                runtime_address: "10.0.0.1:5500".into(),
+                app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
+                    host: "10.0.0.1".into(),
+                    port: 9443,
+                }),
+                leaving: false,
+                connected_at_ms: 1,
+            };
+            pool.write_member(&member).await.unwrap();
+            // A failed initial cache read supplies None until the retry reads
+            // the durable binding. Refresh must not erase it in that interval.
+            member.app_endpoint = None;
+            member.connected_at_ms += 1;
+            member.process_id = process.into();
+            member.runtime_address = address.into();
+            pool.write_member(&member).await.unwrap();
+            let record = member_record(&fixture, &member.member_id).await;
+            assert_eq!(record.app_endpoint.is_some(), preserved, "case {index}");
+        }
     }
 
     async fn member_record(fixture: &Fixture, member_id: &str) -> MemberPayload {

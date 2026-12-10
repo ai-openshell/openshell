@@ -420,11 +420,12 @@ under the sandbox mutation guard before acknowledging durable acceptance.
 
 The private `ComputeDriverAppEndpoints` extension resolves application endpoints
 separately from ordinary `GetSandbox` observation. A shared host registers its
-listener through `ResolveSupervisorAppEndpoint` before its assignment stream
+listener through `ResolveSupervisorAppEndpoint` after its assignment stream
 is accepted. The gateway persists the driver-validated address with the member's
 process identity and reuses it on reconnects from that process. A replacement
-process must register again. Registration failure prevents a new host session;
-it does not withdraw an already accepted installation.
+process must register again. Registration failure leaves host capacity available
+and delays application publication while the gateway retries. Retries end with
+the host session, and late results cannot update a replacement session.
 Expired membership records retain their registration while assignments still
 charge that member; unused records remain eligible for normal pool cleanup.
 
@@ -440,7 +441,7 @@ listener against the supervisor Pod and Service during host registration.
 The endpoint RPC accepts a member ID and runtime address, and returns the
 trusted listener's host and port with those coordinates echoed. Assignment and
 sandbox authority are established by the gateway. Unsupported drivers return
-`UNIMPLEMENTED`; an absent endpoint prevents registration.
+`UNIMPLEMENTED`; an absent endpoint prevents application publication.
 In-process factories register the extension with
 `ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
 it on their existing endpoint. Supervisors cannot supply backend addresses.

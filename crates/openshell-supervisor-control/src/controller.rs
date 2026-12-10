@@ -63,6 +63,10 @@ pub const POOL_HEARTBEAT_INTERVAL: Duration = crate::pool_timing::HEARTBEAT_INTE
 const POOL_SILENCE_TIMEOUT: Duration = crate::pool_timing::GATEWAY_SILENCE_TIMEOUT;
 /// Bound on the host sending its hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+// Leave room for authentication and delivery within the host's reconnect budget.
+const APP_ENDPOINT_CACHE_TIMEOUT: Duration = Duration::from_millis(250);
+const APP_ENDPOINT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_ENDPOINT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Bound on queueing one gateway-to-host message. A member's served stream
 /// keeps its membership record alive, so a member that stops reading is
 /// dropped as soon as one that stops writing.
@@ -975,18 +979,42 @@ impl SupervisorHostController {
         inbound: Streaming<HostMessage>,
         home: impl FnOnce(&str, bool) -> Option<String>,
     ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
-        self.attach_with_app_endpoint(identity, inbound, home, |_| async { Ok(None) })
-            .await
+        self.attach_with_app_endpoint(
+            identity,
+            inbound,
+            home,
+            |_| async { Ok(None) },
+            |_| async { Ok(None) },
+        )
+        .await
     }
 
     pub async fn attach_with_app_endpoint<
-        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+        C: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
     >(
         &self,
         identity: HostIdentity,
-        mut inbound: Streaming<HostMessage>,
+        inbound: Streaming<HostMessage>,
         home: impl FnOnce(&str, bool) -> Option<String>,
-        register: impl FnOnce(HostHello) -> F,
+        cached: impl FnOnce(HostHello) -> C,
+        register: impl FnMut(HostHello) -> F + Send + 'static,
+    ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
+        self.attach_stream_with_app_endpoint(identity, inbound, home, cached, register)
+            .await
+    }
+
+    async fn attach_stream_with_app_endpoint<
+        S: tokio_stream::Stream<Item = Result<HostMessage, Status>> + Unpin + Send + 'static,
+        C: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
+    >(
+        &self,
+        identity: HostIdentity,
+        mut inbound: S,
+        home: impl FnOnce(&str, bool) -> Option<String>,
+        cached: impl FnOnce(HostHello) -> C,
+        register: impl FnMut(HostHello) -> F + Send + 'static,
     ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
         let hello = match tokio::time::timeout(HELLO_TIMEOUT, inbound.next()).await {
             Ok(Some(Ok(HostMessage {
@@ -1033,10 +1061,16 @@ impl SupervisorHostController {
         }
         let heartbeat = POOL_HEARTBEAT_INTERVAL;
         let expires_at = identity.expires_at;
-        let app_endpoint = register(hello.clone()).await?;
+        // Reuse durable registration before membership refresh can overwrite it.
+        // Neither cache availability nor driver resolution gates host capacity.
+        let app_endpoint =
+            match tokio::time::timeout(APP_ENDPOINT_CACHE_TIMEOUT, cached(hello.clone())).await {
+                Ok(Ok(endpoint)) => endpoint,
+                _ => None,
+            };
         if credential_remaining(expires_at).is_zero() {
             return Err(Status::unauthenticated(
-                "supervisor token expired during registration",
+                "supervisor token expired before attachment",
             ));
         }
         let (session_id, superseded) =
@@ -1057,12 +1091,68 @@ impl SupervisorHostController {
         .map_err(|_| Status::unavailable("supervisor host stream closed"))?;
         let controller = self.clone();
         tokio::spawn(async move {
-            controller
-                .run_session(session_id, expires_at, inbound, tx, superseded)
-                .await;
+            let session = controller.run_session(session_id, expires_at, inbound, tx, superseded);
+            tokio::pin!(session);
+            tokio::select! {
+                () = &mut session => {},
+                () = controller.register_app_endpoint(session_id, hello, register) => session.await,
+            }
             controller.end_session(session_id);
         });
         Ok((member_id, ReceiverStream::new(rx)))
+    }
+
+    async fn register_app_endpoint<
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+    >(
+        &self,
+        session_id: u64,
+        hello: HostHello,
+        mut register: impl FnMut(HostHello) -> F,
+    ) {
+        loop {
+            let pending = lock(&self.inner.observed)
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.app_endpoint.is_none());
+            if !pending {
+                return;
+            }
+            match tokio::time::timeout(APP_ENDPOINT_REGISTRATION_TIMEOUT, register(hello.clone()))
+                .await
+            {
+                Ok(Ok(Some(endpoint))) => {
+                    self.set_app_endpoint(session_id, endpoint);
+                    return;
+                }
+                // No listener configured: no registration work is needed.
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => tracing::warn!(
+                    session_id,
+                    %error,
+                    "supervisor listener registration pending; host capacity remains available"
+                ),
+                Err(_) => tracing::warn!(
+                    session_id,
+                    "supervisor listener registration timed out; host capacity remains available"
+                ),
+            }
+            tokio::time::sleep(APP_ENDPOINT_RETRY_INTERVAL).await;
+        }
+    }
+
+    fn set_app_endpoint(&self, session_id: u64, endpoint: AppListenerEndpoint) -> bool {
+        let mut observed = lock(&self.inner.observed);
+        let Some(session) = observed.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if credential_remaining(session.identity.expires_at).is_zero() {
+            return false;
+        }
+        session.app_endpoint = Some(endpoint);
+        drop(observed);
+        self.membership_changed();
+        true
     }
 
     /// Start a session for `hello`, superseding the same member's session. A
@@ -1384,7 +1474,7 @@ impl SupervisorHostController {
         &self,
         session_id: u64,
         expires_at: i64,
-        mut inbound: Streaming<HostMessage>,
+        mut inbound: impl tokio_stream::Stream<Item = Result<HostMessage, Status>> + Unpin,
         tx: mpsc::Sender<Result<HostGatewayMessage, Status>>,
         mut superseded: watch::Receiver<bool>,
     ) {
@@ -1448,6 +1538,7 @@ impl SupervisorHostController {
                 processed_revision = current;
             }
             tokio::select! {
+                () = tx.closed() => return,
                 changed = revision.changed() => {
                     if changed.is_err() {
                         return;
@@ -1631,6 +1722,282 @@ mod tests {
             controller.assign(assignment("rt-one-too-many", b"x")),
             Ok(())
         );
+    }
+
+    mod app_registration {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        fn endpoint() -> AppListenerEndpoint {
+            AppListenerEndpoint {
+                host: "10.0.0.7".into(),
+                port: 9443,
+            }
+        }
+
+        async fn until(condition: impl Fn() -> bool + Send + Sync) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("host state converges");
+        }
+
+        async fn attach<
+            F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
+        >(
+            controller: &SupervisorHostController,
+            identity: HostIdentity,
+            register: impl FnMut(HostHello) -> F + Send + 'static,
+        ) -> (
+            mpsc::Sender<Result<HostMessage, Status>>,
+            ReceiverStream<Result<HostGatewayMessage, Status>>,
+        ) {
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 1,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let (_, mut outbound) = tokio::time::timeout(
+                Duration::from_millis(500),
+                controller.attach_stream_with_app_endpoint(
+                    identity,
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| async { Ok(None) },
+                    register,
+                ),
+            )
+            .await
+            .expect("registration must not delay host acceptance")
+            .unwrap();
+            assert!(matches!(
+                outbound.next().await.unwrap().unwrap().payload,
+                Some(host_gateway_message::Payload::Accepted(_))
+            ));
+            (tx, outbound)
+        }
+
+        #[tokio::test]
+        async fn failures_keep_assignments_available_and_retry_without_reconnecting() {
+            let controller = SupervisorHostController::new();
+            controller.update_pool(
+                loaded_view(
+                    vec![member_view("host", "process")],
+                    [("rt-a", owner("host", "process", 1))],
+                ),
+                tokio::time::Instant::now(),
+            );
+            let ready = Arc::new(AtomicBool::new(false));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (tx, mut outbound) = attach(&controller, identity(), {
+                let ready = ready.clone();
+                let attempts = attempts.clone();
+                move |_| {
+                    let ready = ready.clone();
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        if ready.load(Ordering::SeqCst) {
+                            Ok(Some(endpoint()))
+                        } else {
+                            Err(Status::unavailable("driver unavailable"))
+                        }
+                    }
+                }
+            })
+            .await;
+            let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(host_gateway_message::Payload::Assignments(snapshot)) =
+                        outbound.next().await.unwrap().unwrap().payload
+                    {
+                        break snapshot;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(routes(&snapshot), ["rt-a"]);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Status(status(
+                    snapshot.revision,
+                    &["rt-a"],
+                ))),
+            }))
+            .await
+            .unwrap();
+            until(|| matches!(controller.observed("rt-a"), ObservedInstance::Reported(report) if report.ready)).await;
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            until(|| attempts.load(Ordering::SeqCst) > 0).await;
+            let mut changes = controller.membership_changes();
+            ready.store(true, Ordering::SeqCst);
+            until(|| controller.connected_members()[0].app_endpoint == Some(endpoint())).await;
+            assert!(changes.has_changed().unwrap());
+            changes.borrow_and_update();
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
+
+        #[tokio::test]
+        async fn stalled_resolution_retries_without_closing_the_host() {
+            let controller = SupervisorHostController::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (tx, outbound) = attach(&controller, identity(), {
+                let attempts = attempts.clone();
+                move |_| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending()
+                }
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while attempts.load(Ordering::SeqCst) < 2 {
+                    tx.send(Ok(HostMessage {
+                        payload: Some(host_message::Payload::Heartbeat(
+                            crate::proto::HostHeartbeat::default(),
+                        )),
+                    }))
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(POOL_HEARTBEAT_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(controller.host_connected());
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[tokio::test]
+        async fn ending_or_expiring_a_session_cancels_pending_registration() {
+            for expiry in [false, true] {
+                let controller = SupervisorHostController::new();
+                let started = Arc::new(AtomicBool::new(false));
+                let dropped = Arc::new(AtomicBool::new(false));
+                let mut credentials = identity();
+                if expiry {
+                    credentials.expires_at = unix_millis() / 1000 + 2;
+                }
+                let (_tx, outbound) = attach(&controller, credentials, {
+                    let started = started.clone();
+                    let dropped = dropped.clone();
+                    move |_| {
+                        let started = started.clone();
+                        let dropped = dropped.clone();
+                        async move {
+                            let _guard = Dropped(dropped);
+                            started.store(true, Ordering::SeqCst);
+                            std::future::pending().await
+                        }
+                    }
+                })
+                .await;
+                until(|| started.load(Ordering::SeqCst)).await;
+                if expiry {
+                    until(|| !controller.host_connected()).await;
+                    drop(outbound);
+                } else {
+                    drop(outbound);
+                    until(|| !controller.host_connected()).await;
+                }
+                until(|| dropped.load(Ordering::SeqCst)).await;
+            }
+        }
+
+        #[test]
+        fn late_results_cannot_modify_replacement_or_expired_sessions() {
+            for (process, epoch) in [("replacement", 1), ("process", 2)] {
+                let controller = SupervisorHostController::new();
+                let (old, _) = controller
+                    .begin_session(identity(), &member_hello("host", "process", 1))
+                    .unwrap();
+                let (current, _) = controller
+                    .begin_session(identity(), &member_hello("host", process, epoch))
+                    .unwrap();
+                assert!(!controller.set_app_endpoint(old, endpoint()));
+                assert!(controller.connected_members()[0].app_endpoint.is_none());
+                assert!(controller.set_app_endpoint(current, endpoint()));
+                controller.end_session(current);
+                assert!(!controller.set_app_endpoint(current, endpoint()));
+            }
+            let controller = SupervisorHostController::new();
+            let mut expired = identity();
+            expired.expires_at = 0;
+            let (id, _) = controller
+                .begin_session(expired, &member_hello("host", "process", 1))
+                .unwrap();
+            assert!(!controller.set_app_endpoint(id, endpoint()));
+        }
+
+        #[tokio::test]
+        async fn cached_or_disabled_listeners_finish_without_retrying() {
+            for cached in [None, Some(endpoint())] {
+                let controller = SupervisorHostController::new();
+                let hello = member_hello("host", "process", 1);
+                let expected_calls = usize::from(cached.is_none());
+                let (id, _) = controller
+                    .begin_registered_session(identity(), &hello, cached)
+                    .unwrap();
+                let mut calls = 0;
+                controller
+                    .register_app_endpoint(id, hello, |_| {
+                        calls += 1;
+                        std::future::ready(Ok(None))
+                    })
+                    .await;
+                assert_eq!(calls, expected_calls);
+                assert!(controller.host_connected());
+            }
+        }
+
+        #[tokio::test]
+        async fn unavailable_cache_does_not_block_host_admission() {
+            let controller = SupervisorHostController::new();
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 1,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let (_, mut outbound) = tokio::time::timeout(
+                crate::pool_timing::HOST_ATTEMPT_TIMEOUT,
+                controller.attach_stream_with_app_endpoint(
+                    identity(),
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| std::future::pending::<Result<Option<AppListenerEndpoint>, Status>>(),
+                    |_| async { Ok(None) },
+                ),
+            )
+            .await
+            .expect("cache timeout stays inside the host reconnect budget")
+            .unwrap();
+            assert!(matches!(
+                outbound.next().await.unwrap().unwrap().payload,
+                Some(host_gateway_message::Payload::Accepted(_))
+            ));
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
     }
 
     #[test]

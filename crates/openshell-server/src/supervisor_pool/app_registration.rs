@@ -21,6 +21,42 @@ pub async fn register(
     state: &ServerState,
     hello: &HostHello,
 ) -> Result<Option<AppListenerEndpoint>, Status> {
+    if let Some(endpoint) = cached(state, hello).await? {
+        return Ok(Some(endpoint));
+    }
+    if !state.config.supervisor_app_listener.enabled {
+        return Ok(None);
+    }
+    let member = hello
+        .member
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("pool member missing"))?;
+    let endpoint = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state
+            .compute
+            .supervisor_app_endpoint(&member.member_id, &member.runtime_address),
+    )
+    .await
+    .map_err(|_| Status::deadline_exceeded("supervisor listener registration timed out"))??
+    .ok_or_else(|| Status::failed_precondition("trusted supervisor listener unavailable"))?;
+    if endpoint.port != u32::from(state.config.supervisor_app_listener.port)
+        || endpoint.host.parse::<std::net::IpAddr>().is_err()
+    {
+        return Err(Status::failed_precondition(
+            "invalid supervisor listener registration",
+        ));
+    }
+    Ok(Some(AppListenerEndpoint {
+        host: endpoint.host,
+        port: endpoint.port,
+    }))
+}
+
+pub async fn cached(
+    state: &ServerState,
+    hello: &HostHello,
+) -> Result<Option<AppListenerEndpoint>, Status> {
     if !state.config.supervisor_app_listener.enabled {
         return Ok(None);
     }
@@ -49,26 +85,7 @@ pub async fn register(
             }
         }
     }
-    let endpoint = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state
-            .compute
-            .supervisor_app_endpoint(&member.member_id, &member.runtime_address),
-    )
-    .await
-    .map_err(|_| Status::deadline_exceeded("supervisor listener registration timed out"))??
-    .ok_or_else(|| Status::failed_precondition("trusted supervisor listener unavailable"))?;
-    if endpoint.port != u32::from(state.config.supervisor_app_listener.port)
-        || endpoint.host.parse::<std::net::IpAddr>().is_err()
-    {
-        return Err(Status::failed_precondition(
-            "invalid supervisor listener registration",
-        ));
-    }
-    Ok(Some(AppListenerEndpoint {
-        host: endpoint.host,
-        port: endpoint.port,
-    }))
+    Ok(None)
 }
 
 pub async fn endpoint(

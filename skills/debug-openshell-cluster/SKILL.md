@@ -1989,9 +1989,11 @@ registration. Installation reports then validate against gateway assignment and
 attachment records without looking up individual Kubernetes Sandbox resources.
 The gateway selects the assignment through a durable lookup by immutable sandbox
 ID and runtime generation; the supervisor report supplies no assignment handle.
-For a host that cannot attach, check the Pod's app port, listener environment,
+For a host missing application discovery, check the Pod's app port, listener environment,
 runtime address and configured Service selector. Kubernetes API availability is
-required for a new process registration, not for each installed service.
+required to register a new process's listener, not to attach the host or accept
+sandbox assignments. The gateway retries listener registration in the background;
+the endpoint becomes publishable after verification.
 A confirmed takeover fences previous-owner boundary connections; sockets are not
 migrated. Verify unchanged workload identity and successful reconnection.
 
