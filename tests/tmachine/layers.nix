@@ -85,8 +85,6 @@ let
       units ? [ ],
       nativeBuildInputs ? [ ],
       extraBuild ? "",
-      # A spec JSON written by extraBuild instead of `spec`.
-      specPath ? null,
       distro ? null,
       onBootCommon ? true,
     }:
@@ -95,11 +93,7 @@ let
         files = (spec.files or [ ]) ++ lib.concatMap (u: u.files or [ ]) units;
         symlinks = (spec.symlinks or [ ]) ++ lib.concatMap (u: u.symlinks or [ ]) units;
       };
-      specFile =
-        if specPath != null then
-          specPath
-        else
-          pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON mergedSpec);
+      specFile = pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON mergedSpec);
       lowerDirs = [
         (if distro == null then sharedDirs else distroDirs.${distro})
       ]
@@ -137,6 +131,110 @@ let
         size_mb=$(( $(du -sm staging | cut -f1) + 64 ))
         mkfs.ext4 -q -F -L TMACHINE_IN -d staging "$out" "''${size_mb}M"
       '';
+
+  # A container fixture on a Podman base, as Podman Quadlet units: an `.image`
+  # unit loads the image from the inputs disk and a `.container` unit runs it.
+  # `ready` is a host command that succeeds once the fixture is usable; it runs
+  # as ExecStartPost, so the unit is active only then. tmachine-ready.target
+  # waits for the unit (for rootless, through a system unit that starts the
+  # user unit, since system units can't depend on user units).
+  podmanFixture =
+    {
+      base,
+      name,
+      image,
+      archive,
+      container,
+      ready,
+    }:
+    let
+      rootless = base.rootless or false;
+      dir = if rootless then "home/tmachine/.config/containers/systemd" else "etc/containers/systemd";
+      owner = lib.optionalAttrs rootless {
+        uid = 1000;
+        gid = 1000;
+      };
+      # The rootful image unit can wait for the inputs mount directly; the
+      # rootless user manager is ordered after it instead (see below).
+      inputsDeps = lib.optionalString (!rootless) ''
+        Requires=tmachine-inputs.service
+        After=tmachine-inputs.service
+      '';
+    in
+    {
+      dirs = lib.optionals rootless (homeDirs "home/tmachine/.config/containers/systemd");
+      files = [
+        (
+          {
+            path = "${dir}/${name}.image";
+            content = ''
+              [Unit]
+              Description=Load the ${name} fixture image
+              ${inputsDeps}
+              [Image]
+              Image=docker-archive:/mnt/tmachine-inputs/${archive}
+              ImageTag=${image}
+            '';
+          }
+          // owner
+        )
+        (
+          {
+            path = "${dir}/${name}.container";
+            content = ''
+              [Unit]
+              Description=OpenShell test ${name} fixture
+
+              [Container]
+              ContainerName=${name}
+              Image=${name}.image
+              # Fixtures read files from the host's /etc and /var.
+              SecurityLabelDisable=true
+              ${container}
+              [Service]
+              ExecStartPost=${ready}
+              TimeoutStartSec=300
+
+              [Install]
+              WantedBy=${if rootless then "default.target" else "multi-user.target"}
+            '';
+          }
+          // owner
+        )
+      ]
+      ++ (
+        if rootless then
+          [
+            {
+              path = "etc/systemd/system/user@1000.service.d/tmachine-inputs.conf";
+              content = "[Unit]\nWants=tmachine-inputs.service\nAfter=tmachine-inputs.service\n";
+            }
+          ]
+        else
+          [
+            {
+              path = "etc/systemd/system/tmachine-ready.target.d/${name}.conf";
+              content = "[Unit]\nRequires=${name}.service\nAfter=${name}.service\n";
+            }
+          ]
+      );
+      units = lib.optional rootless (unit {
+        name = "tmachine-ready-${name}.service";
+        requiredBy = [ "tmachine-ready.target" ];
+        text = ''
+          [Unit]
+          Description=Wait for the rootless ${name} fixture
+          Requires=user@1000.service
+          After=user@1000.service
+          Before=tmachine-ready.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=systemctl --user --machine=tmachine@ start ${name}.service
+        '';
+      });
+    };
 
   gatewayOverrideFile = name: body: {
     path = "etc/openshell-test/gateway-overrides.d/${name}.toml";
@@ -237,11 +335,6 @@ let
         {
           path = "usr/local/libexec/openshell-test/mount-inputs.sh";
           content = inputsMountScript;
-          mode = "0755";
-        }
-        {
-          path = "usr/local/libexec/openshell-test/wait-for";
-          src = "${./fixtures/wait-for.py}";
           mode = "0755";
         }
         {
@@ -526,6 +619,12 @@ let
           path = "var/lib/systemd/linger/tmachine";
           content = "";
         }
+        {
+          # The user manager reports started only once it reaches
+          # default.target, which pulls in sockets.target and podman.socket.
+          path = "etc/systemd/system/tmachine-ready.target.d/podman-rootless.conf";
+          content = "[Unit]\nRequires=user@1000.service\nAfter=user@1000.service\n";
+        }
         (testEnvFile "container-engine" {
           OPENSHELL_TEST_CONTAINER_ENGINE = "podman";
         })
@@ -539,24 +638,6 @@ let
         }
       ];
     };
-    units = [
-      (unit {
-        name = "tmachine-ready-podman-rootless.service";
-        requiredBy = [ "tmachine-ready.target" ];
-        text = ''
-          [Unit]
-          Description=Wait for rootless Podman socket readiness
-          After=systemd-user-sessions.service user@1000.service
-          Wants=user@1000.service
-          Before=tmachine-ready.target
-
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          ExecStart=/usr/local/libexec/openshell-test/wait-for socket /run/user/1000/podman/podman.sock --timeout 30
-        '';
-      })
-    ];
   };
 in
 {
@@ -564,6 +645,7 @@ in
     mkLayer
     mkInputsDisk
     homeDirs
+    podmanFixture
     gatewayOverrideFile
     testEnvFile
     unit

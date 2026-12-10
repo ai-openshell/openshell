@@ -19,6 +19,7 @@ import argparse
 import base64
 import json
 import os
+import socket
 import time
 from concurrent import futures
 from pathlib import Path
@@ -192,6 +193,18 @@ def serve(api, address):
     return server
 
 
+
+def notify_ready():
+    """Tell systemd the fixture is listening, for a Type=notify unit."""
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(path)
+        sock.sendall(b"READY=1")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--key", required=True, help="signing key, created if missing")
@@ -219,6 +232,7 @@ def main():
     # The gateway may run as another user.
     Path(args.gateway_socket).chmod(0o777)
     print(f"serving {args.gateway_socket} and {args.supervisor_address}", flush=True)
+    notify_ready()
     for server in servers:
         server.wait_for_termination()
 

@@ -3,11 +3,10 @@
 
 //! Scenario support for the CDI injection tests.
 //!
-//! The `feature-cdi` Nix layer in `tests/tmachine/layers.nix` (built from
-//! `tests/tmachine/fixtures/cdi-scenarios.yaml` by
-//! `tests/tmachine/scripts/build-cdi-spec.py`) creates one CDI device per
-//! scenario, together with the host files it references, and publishes each
-//! scenario's expectations as `scenarios.json`. The document names the device kind
+//! The `feature-cdi` tmachine layer (`tests/tmachine/features/cdi.nix`, from
+//! the scenarios in `tests/tmachine/fixtures/cdi-scenarios.nix`) creates one
+//! CDI device per scenario, together with the host files it references, and
+//! publishes each scenario's expectations as `scenarios.json`. The document names the device kind
 //! the devices belong to, so the suite assumes no kind of its own. [`scenario`]
 //! creates a sandbox that selects one scenario device, runs a probe in it, and
 //! compares what the workload observed with the published expectations. The
@@ -94,7 +93,7 @@ enum Check {
 }
 
 impl Check {
-    /// Parse a check as written in `scenarios.yaml`.
+    /// Parse a check as written in `cdi-scenarios.nix`.
     fn from_json(value: &Value) -> Result<Self> {
         let text = |key: &str| {
             value[key]

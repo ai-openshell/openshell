@@ -50,29 +50,14 @@ let
 
           KVER="$(uname -r)"
 
-          if [ -f "/boot/vmlinuz-''${KVER}" ]; then
-            cp "/boot/vmlinuz-''${KVER}" /mnt/out/vmlinuz
-          elif [ -f /boot/vmlinuz ]; then
-            cp -L /boot/vmlinuz /mnt/out/vmlinuz
+          # A failure here skips the DONE marker, which fails the build.
+          cp "/boot/vmlinuz-''${KVER}" /mnt/out/vmlinuz || exit 1
+          if [ -f /etc/fedora-release ]; then
+            # Fedora's host-only initramfs has the btrfs root's drivers, not
+            # the ext4-on-virtio root tmachine boots.
+            dracut --force --no-hostonly --add-drivers "ext4 virtio_blk virtio_pci virtio_net" --kver "$KVER" /mnt/out/initrd || exit 1
           else
-            VMLINUZ="$(find /boot -maxdepth 2 -name 'vmlinuz*' -type f | head -n1)"
-            cp "$VMLINUZ" /mnt/out/vmlinuz
-          fi
-
-          if command -v dracut >/dev/null 2>&1; then
-            INITRD_SRC="/boot/initramfs-''${KVER}.img"
-            if [ -f "$INITRD_SRC" ] && command -v lsinitrd >/dev/null 2>&1 && lsinitrd "$INITRD_SRC" | grep -q 'ext4\.ko'; then
-              cp "$INITRD_SRC" /mnt/out/initrd
-            else
-              dracut --force --no-hostonly --add-drivers "ext4 virtio_blk virtio_pci virtio_net" --kver "$KVER" /mnt/out/initrd
-            fi
-          elif [ -f "/boot/initrd.img-''${KVER}" ]; then
-            cp "/boot/initrd.img-''${KVER}" /mnt/out/initrd
-          elif [ -f /boot/initrd.img ]; then
-            cp -L /boot/initrd.img /mnt/out/initrd
-          else
-            INITRD_SRC="$(find /boot -maxdepth 2 \( -name 'initrd*' -o -name 'initramfs*' \) -type f | head -n1)"
-            cp "$INITRD_SRC" /mnt/out/initrd
+            cp "/boot/initrd.img-''${KVER}" /mnt/out/initrd || exit 1
           fi
 
           for _ in $(seq 1 10); do

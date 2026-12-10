@@ -52,35 +52,21 @@ let
       (layers.unit {
         name = "openshell-test-spiffe.service";
         wantedBy = [ "multi-user.target" ];
+        requiredBy = [ "tmachine-ready.target" ];
         text = ''
           [Unit]
           Description=SPIFFE Workload APIs for OpenShell tests
           After=network.target
 
           [Service]
+          # Ready once both endpoints listen; see notify_ready().
+          Type=notify
           User=tmachine
           ExecStart=/usr/local/libexec/openshell-test/spiffe-workload-api --key /var/lib/openshell-test/spiffe/key.pem --jwks /var/lib/openshell-test/spiffe/jwks.json --issuer https://spiffe.openshell-e2e.test --trust-domain openshell-e2e.test --gateway-socket /var/lib/openshell-test/spiffe/gateway.sock --gateway-id spiffe://openshell-e2e.test/openshell/gateway --supervisor-address 127.0.0.1:17690 --supervisor-id spiffe://openshell-e2e.test/openshell/sandbox/e2e
           Restart=always
 
           [Install]
           WantedBy=multi-user.target
-        '';
-      })
-      (layers.unit {
-        name = "tmachine-ready-spiffe.service";
-        requiredBy = [ "tmachine-ready.target" ];
-        text = ''
-          [Unit]
-          Description=Wait for OpenShell test SPIFFE Workload APIs
-          After=openshell-test-spiffe.service
-          Wants=openshell-test-spiffe.service
-          Before=tmachine-ready.target
-
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          ExecStart=/usr/local/libexec/openshell-test/wait-for socket /var/lib/openshell-test/spiffe/gateway.sock --timeout 60
-          ExecStart=/usr/local/libexec/openshell-test/wait-for tcp 127.0.0.1:17690 --timeout 60
         '';
       })
     ];

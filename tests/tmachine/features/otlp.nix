@@ -21,31 +21,26 @@ let
   layerFor =
     base:
     let
-      isRootless = base.rootless or false;
-      variant = if isRootless then "podman-rootless" else "podman-rootful";
-      afterUnit = if isRootless then "tmachine-ready-podman-rootless.service" else "podman.socket";
-      runRtDef =
-        if isRootless then
-          ''
-            run_rt() {
-              runuser -u tmachine -- env \
-                HOME=/home/tmachine \
-                XDG_RUNTIME_DIR=/run/user/1000 \
-                DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
-                podman "$@"
-            }
-          ''
-        else
-          ''
-            run_rt() {
-              podman "$@"
-            }
-          '';
+      fixture = layers.podmanFixture {
+        inherit base;
+        name = "openshell-otlp-collector";
+        image = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0";
+        archive = "otlp.tar";
+        container = ''
+          PublishPort=4317:4317
+          PublishPort=127.0.0.1:13133:13133
+          Volume=/var/lib/openshell-test/otlp:/otlp
+          Exec=--config /otlp/config.yaml
+        '';
+        # The health_check extension reports ready once the pipelines run.
+        ready = "curl -fsS -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:13133/";
+      };
     in
     layers.mkLayer {
-      name = "feature-otlp-${variant}";
+      name = "feature-otlp-podman-${if base.rootless then "rootless" else "rootful"}";
+      distro = "fedora";
       spec = {
-        dirs = [
+        dirs = fixture.dirs ++ [
           {
             path = "var/lib/openshell-test/otlp";
             mode = "0777";
@@ -53,7 +48,7 @@ let
             gid = 1000;
           }
         ];
-        files = [
+        files = fixture.files ++ [
           {
             path = "var/lib/openshell-test/otlp/config.yaml";
             content = ''
@@ -67,7 +62,11 @@ let
                   path: /otlp/traces.jsonl
                   append: true
                   flush_interval: 10ms
+              extensions:
+                health_check:
+                  endpoint: 0.0.0.0:13133
               service:
+                extensions: [health_check]
                 pipelines:
                   traces:
                     receivers: [otlp]
@@ -75,36 +74,6 @@ let
             '';
             uid = 1000;
             gid = 1000;
-          }
-          {
-            path = "usr/local/libexec/openshell-test/start-otlp.sh";
-            content = ''
-              #!/bin/sh
-              set -eu
-              IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0"
-              NAME="openshell-otlp-collector"
-
-              ${runRtDef}
-
-              if ! run_rt image inspect "$IMAGE" >/dev/null 2>&1; then
-                run_rt load -i /mnt/tmachine-inputs/otlp.tar
-              fi
-
-              if run_rt container inspect "$NAME" >/dev/null 2>&1; then
-                run_rt start "$NAME"
-              else
-                run_rt run \
-                  --detach \
-                  --name "$NAME" \
-                  --publish 4317:4317 \
-                  --volume /var/lib/openshell-test/otlp:/otlp:z \
-                  "$IMAGE" \
-                  --config /otlp/config.yaml
-              fi
-
-              exec /usr/local/libexec/openshell-test/wait-for tcp 127.0.0.1:4317 --timeout 60
-            '';
-            mode = "0755";
           }
           (layers.gatewayOverrideFile "otlp" ''
             [openshell.gateway.otlp]
@@ -119,26 +88,7 @@ let
           })
         ];
       };
-      units = [
-        (layers.unit {
-          name = "tmachine-otlp.service";
-          requiredBy = [ "tmachine-ready.target" ];
-          text = ''
-            [Unit]
-            Description=Start OpenShell test OTLP collector
-            After=tmachine-inputs.service ${afterUnit}
-            Wants=tmachine-inputs.service ${afterUnit}
-            Before=tmachine-ready.target
-
-            [Service]
-            Type=oneshot
-            RemainAfterExit=yes
-            KillMode=none
-            TimeoutStartSec=120
-            ExecStart=/usr/local/libexec/openshell-test/start-otlp.sh
-          '';
-        })
-      ];
+      inherit (fixture) units;
     };
 in
 {

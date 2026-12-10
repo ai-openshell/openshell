@@ -39,8 +39,8 @@ Large static container tarballs (K3s airgap images + `agent-sandbox`/`postgres`/
 | `layers.nix` | Layer helpers (`mkLayer`, `mkInputsDisk`, `unit`, `gatewayOverrideFile`, `testEnvFile`), `boot*`/`base*` layers, and `inputsDisks.k3s` |
 | `config.nix` | Composes machines, base environments, features, installers, testsuites, and the `tmachine` / `openshell-test-runner` wrappers |
 | `features/*.nix` | Self-contained feature modules (each defines `bases`, `layers = base: [...]`, and optional `inputsDisk` or Layer 2 `install`) |
-| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), and `build-cdi-spec.py` (CDI spec/fixture generator) |
-| `fixtures/` | Static guest helper scripts and specs (`wait-for.py`, `corporate-proxy.py`, `spiffe-workload-api.py`, `cdi-scenarios.yaml`, `operator-client-cert.sh`) |
+| `scripts/` | `build-layer.py` (PAX tar layer builder) and `list-dirs.py` (directories below a layer) |
+| `fixtures/` | Static guest helper scripts and specs (`corporate-proxy.py`, `spiffe-workload-api.py`, `cdi-scenarios.nix`, `operator-client-cert.sh`) |
 | `src/` | Rust `tmachine` crate: `assemble.rs`, QEMU lifecycle, `Session` API, and Layer 2/3 Ansible runner |
 | `ansible/` | Layer 2 OpenShell installers (`openshell*.yaml`, `gateway.yaml`, `content-guard.yaml`, `upgrade/*`) and Layer 3 testsuites (`shell.yaml`, `drivers/podman/e2e.yaml`) |
 
@@ -50,18 +50,17 @@ Large static container tarballs (K3s airgap images + `agent-sandbox`/`postgres`/
    - Build the `.tar.zst` layer with `layers.mkLayer` and systemd units with `layers.unit`.
    - Publish `OPENSHELL_TEST_<SERVICE>_*` variables via `layers.testEnvFile "<name>" { ... }` (writes `/etc/openshell-test/env.d/<name>.env`).
    - Place fixed gateway overrides via `layers.gatewayOverrideFile "<name>" ...` (writes `/etc/openshell-test/gateway-overrides.d/<name>.toml`).
-   - Wire runtime daemons or readiness checks into `tmachine-ready.target` (`requiredBy = [ "tmachine-ready.target" ]`, using `/usr/local/libexec/openshell-test/wait-for` for TCP/HTTP/socket probes).
+   - Wire runtime daemons or readiness checks into `tmachine-ready.target` (`requiredBy = [ "tmachine-ready.target" ]`). Make the unit active only once the fixture is usable: `Type=notify` for the repo's own daemons, a `.socket` unit for sockets, `layers.podmanFixture` (Podman Quadlet) for containers on Podman bases, or an `ExecStart=`/`ExecStartPost=` with `curl --retry` for HTTP endpoints.
    - If the feature needs a large static container image, build a read-only ext4 disk with `layers.mkInputsDisk` and return it as `inputsDisk`.
    - Run `git add` on new files so Nix flakes can see them.
 2. Reference `<base>-<feature>` in `tests/suites/ci-matrix.yaml`.
 
 ## When a layer isn't enough
 
-Setup layers only add files: `.deb`/`.rpm` payloads are unpacked without running maintainer scripts or triggers, and `dpkg`/`rpm` don't list those packages. If a feature needs something to run, use the cheapest of:
+Setup layers only add files: `.deb`/`.rpm` payloads are unpacked without running maintainer scripts or triggers, and `dpkg`/`rpm` don't list those packages. If a feature needs something to run, use one of:
 
 1. **Boot-time unit in a layer.** Ship the package or script as a file and run it from a oneshot unit with `requiredBy = [ "tmachine-ready.target" ]`. It runs on every boot (session disks are discarded), so keep it fast and idempotent.
-2. **Environment `install` hook.** Return `install = { playbooks = [ ... ]; inputs = { ... }; }` from the feature, as `features/middleware-http-hooks.nix` does. The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change.
-3. **Cached VM-provisioned setup step.** If that work is slow and doesn't depend on the commit, add an optional per-environment setup playbook step using `cached_layer` (`src/qemu/layer.rs`, which already provisions install disks), keyed by `tmachine layer-key` plus the playbooks. Like the pre-Nix setup layers, it is cached per machine, not in Cachix.
+2. **Environment `install` hook.** Return `install = { playbooks = [ ... ]; inputs = { ... }; }` from the feature, as `features/middleware-http-hooks.nix` does. The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change. There is no cached equivalent for setup layers: work that must run in a VM is redone for each new build under test.
 
 Packages installed by these steps are registered with `dpkg`/`rpm`; packages unpacked in layers are not. If an installed package depends on one from a layer, install both in the same step.
 

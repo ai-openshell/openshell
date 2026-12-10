@@ -94,6 +94,7 @@ let
         (layers.unit {
           name = "openshell-corporate-proxy.service";
           wantedBy = [ "multi-user.target" ];
+          requiredBy = [ "tmachine-ready.target" ];
           text = ''
             [Unit]
             Description=OpenShell test corporate proxy
@@ -101,27 +102,13 @@ let
             Wants=network-online.target
 
             [Service]
+            # Ready once it listens; see notify_ready().
+            Type=notify
             ExecStart=/usr/bin/python3 /usr/local/libexec/openshell-test/corporate-proxy.py --port 3128 --cert /etc/openshell-test/corporate-proxy/proxy-chain.pem --key /etc/openshell-test/corporate-proxy/private/proxy-key.pem --auth-file /etc/openshell-test/corporate-proxy/auth --log /var/log/openshell-test/corporate-proxy.jsonl
             Restart=always
 
             [Install]
             WantedBy=multi-user.target
-          '';
-        })
-        (layers.unit {
-          name = "tmachine-ready-corporate-proxy.service";
-          requiredBy = [ "tmachine-ready.target" ];
-          text = ''
-            [Unit]
-            Description=Wait for OpenShell test corporate proxy
-            After=openshell-corporate-proxy.service
-            Wants=openshell-corporate-proxy.service
-            Before=tmachine-ready.target
-
-            [Service]
-            Type=oneshot
-            RemainAfterExit=yes
-            ExecStart=/usr/local/libexec/openshell-test/wait-for tcp 127.0.0.1:3128 --timeout 30
           '';
         })
       ];

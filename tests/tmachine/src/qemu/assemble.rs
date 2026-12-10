@@ -11,7 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -115,6 +116,20 @@ fn entry_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<BTreeMap<S
     Ok(xattrs)
 }
 
+/// A temporary file for a child's stderr. A pipe that is only read after the
+/// child exits blocks the child once it fills (about 64 KiB of warnings).
+fn stderr_file() -> Result<(Stdio, File)> {
+    let file = tempfile::tempfile().context("create a temporary file for stderr")?;
+    Ok((Stdio::from(file.try_clone()?), file))
+}
+
+fn read_stderr(mut file: File) -> String {
+    let mut text = String::new();
+    let _ = file.rewind();
+    let _ = file.read_to_string(&mut text);
+    text.trim().to_string()
+}
+
 /// Assemble an ordered stack of `.tar` / `.tar.zst` layer archives into a sparse
 /// ext4 image at `output`.
 ///
@@ -134,20 +149,22 @@ pub fn assemble_ext4(
         arg.push(layer.as_os_str());
         bsdtar_cmd.arg(arg);
     }
+    let (bsdtar_stderr, bsdtar_log) = stderr_file()?;
     let mut bsdtar = bsdtar_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(bsdtar_stderr)
         .spawn()
         .context("spawn bsdtar to concatenate layers")?;
 
+    let (mkfs_stderr, mkfs_log) = stderr_file()?;
     let mut mkfs = Command::new("mkfs.ext4")
         .args(["-q", "-F", "-I", "256", "-L", label, "-d", "-"])
         .arg(output)
         .arg(size)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(mkfs_stderr)
         .spawn()
         .context("spawn mkfs.ext4")?;
 
@@ -217,33 +234,32 @@ pub fn assemble_ext4(
         Ok(())
     })();
 
-    let mkfs_out = mkfs.wait_with_output().context("wait for mkfs.ext4")?;
-    let bsdtar_out = bsdtar.wait_with_output().context("wait for bsdtar")?;
+    let mkfs_status = mkfs.wait().context("wait for mkfs.ext4")?;
+    let bsdtar_status = bsdtar.wait().context("wait for bsdtar")?;
 
-    if !mkfs_out.status.success() {
+    if !mkfs_status.success() {
         bail!(
-            "mkfs.ext4 failed ({}): {}",
-            mkfs_out.status,
-            String::from_utf8_lossy(&mkfs_out.stderr).trim()
+            "mkfs.ext4 failed ({mkfs_status}): {}",
+            read_stderr(mkfs_log)
         );
     }
     stream_result?;
-    if !bsdtar_out.status.success() {
+    if !bsdtar_status.success() {
         bail!(
-            "bsdtar failed ({}): {}",
-            bsdtar_out.status,
-            String::from_utf8_lossy(&bsdtar_out.stderr).trim()
+            "bsdtar failed ({bsdtar_status}): {}",
+            read_stderr(bsdtar_log)
         );
     }
 
     let total_xattrs: usize = collected_xattrs.values().map(BTreeMap::len).sum();
     if total_xattrs > 0 {
+        let (dbg_stderr, dbg_log) = stderr_file()?;
         let mut dbg = Command::new("debugfs")
             .args(["-w", "-f", "/dev/stdin"])
             .arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(dbg_stderr)
             .spawn()
             .context("spawn debugfs to apply xattrs")?;
 
@@ -273,14 +289,10 @@ pub fn assemble_ext4(
             Ok(())
         })();
 
-        let dbg_out = dbg.wait_with_output().context("wait for debugfs")?;
+        let dbg_status = dbg.wait().context("wait for debugfs")?;
         write_result?;
-        if !dbg_out.status.success() {
-            bail!(
-                "debugfs failed ({}): {}",
-                dbg_out.status,
-                String::from_utf8_lossy(&dbg_out.stderr).trim()
-            );
+        if !dbg_status.success() {
+            bail!("debugfs failed ({dbg_status}): {}", read_stderr(dbg_log));
         }
         summary.xattrs_applied = total_xattrs;
     }
