@@ -454,6 +454,9 @@ pub struct SandboxCreateConfig<'a> {
     pub cpu: Option<&'a str>,
     pub memory: Option<&'a str>,
     pub driver_config_json: Option<&'a str>,
+    /// Named runtime profile requested from the compute driver
+    /// (`SandboxTemplate.runtime`). Empty uses the driver's `default_runtime`.
+    pub runtime: Option<&'a str>,
     pub editor: Option<Editor>,
     pub providers: &'a [String],
     pub policy: Option<&'a str>,
@@ -490,6 +493,7 @@ impl Default for SandboxCreateConfig<'_> {
             cpu: None,
             memory: None,
             driver_config_json: None,
+            runtime: None,
             editor: None,
             providers: &[],
             policy: None,
@@ -1036,6 +1040,7 @@ pub async fn sandbox_create(
         cpu,
         memory,
         driver_config_json,
+        runtime,
         editor,
         providers,
         policy,
@@ -1113,6 +1118,7 @@ pub async fn sandbox_create(
             || cpu.is_some()
             || memory.is_some()
             || driver_config_json.is_some()
+            || runtime.is_some()
             || !environment.is_empty())
     {
         return Err(miette::miette!(
@@ -1167,11 +1173,13 @@ pub async fn sandbox_create(
         || resource_limits.is_some()
         || driver_config.is_some()
         || rootfs_tar_token.is_some()
+        || runtime.is_some()
     {
         Some(SandboxTemplate {
             image: image.unwrap_or_default(),
             resources: resource_limits,
             driver_config,
+            runtime: runtime.unwrap_or_default().to_string(),
             ..SandboxTemplate::default()
         })
     } else {
