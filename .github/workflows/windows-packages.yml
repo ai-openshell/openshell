@@ -48,11 +48,10 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           path: source
           persist-credentials: false
-      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
-        with:
-          install: false
-          experimental: true
-          working_directory: source
+      - name: Install checksum-pinned mise with native Windows extraction
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: ../automation/packaging/windows/setup-mise.ps1 -Architecture ${{ matrix.arch }}
       - name: Install pinned Rust toolchain
         run: |
           $env:RUSTUP_HOME = "$env:RUNNER_TEMP/openshell-rustup"
