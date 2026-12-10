@@ -161,7 +161,7 @@ fn rsa_parameters(algorithm: Algorithm) -> Option<(MessageDigest, Padding)> {
     }
 }
 
-fn check_rsa_key<T: openssl::pkey::HasPublic>(key: &PKey<T>) -> Result<()> {
+pub(super) fn check_rsa_key<T: openssl::pkey::HasPublic>(key: &PKey<T>) -> Result<()> {
     if key.id() != openssl::pkey::Id::RSA || !(2048..=8192).contains(&key.bits()) {
         return Err(ErrorKind::InvalidKeyFormat.into());
     }

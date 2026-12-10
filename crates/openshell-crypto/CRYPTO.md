@@ -13,7 +13,9 @@ Application code owns protocol choices, authorization policy, and persisted
 formats. The backend owns cryptographic implementations and key resources.
 `CryptoBackend` provides randomness, incremental SHA-256, and AES-256-GCM;
 `ProtocolBackend` adapts Rustls, certificate signing, key import/generation, and
-JWT operations. Backend neutrality preserves explicit algorithm choices required
+JWT operations, and can carry its own JWT-SVID signature verifier (spiffe's
+verifier contract) so backend-selected validation runs through the backend's
+module. Backend neutrality preserves explicit algorithm choices required
 by existing protocols and stored data.
 
 Signing keys retain backend ownership and may refuse private-key export.
@@ -38,6 +40,10 @@ Explicit context selection controls first-party TLS builders even when a
 dependency initialized Rustls first. Without explicit selection, those builders
 preserve an embedder's installed provider. JWT adapters retain jsonwebtoken's
 process-global provider constraints; that provider cannot be replaced safely.
+JWT-SVID validation goes through `jwt::validate_svid`: a backend implementing
+the spiffe verifier contract runs the signature operation itself, and other
+backends keep spiffe's compiled-in verification path with the installed
+jsonwebtoken provider.
 Neither behavior redirects dependency-owned cryptography automatically. Enabling
 OpenSSL does not replace the AWS-LC default; an embedder must install its context
 explicitly. System libraries and provider configuration belong to the deployment;

@@ -20,6 +20,7 @@ use openssl::{
 use zeroize::Zeroizing;
 
 mod jwt;
+mod jwt_svid;
 
 /// System-OpenSSL backend for explicit [`crate::CryptoContext`] selection.
 ///
@@ -320,6 +321,9 @@ impl ProtocolBackend for OpenSsl {
     }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         jwt::provider()
+    }
+    fn jwt_svid_verifier(&self) -> Option<&'static dyn spiffe::svid::jwt::JwtSignatureVerifier> {
+        Some(&jwt_svid::OpenSslVerifier)
     }
 }
 
