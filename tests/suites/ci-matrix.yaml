@@ -5,7 +5,7 @@
 # `openshell-test-runner run --matrix` runs a suite the way CI does:
 #
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-#     --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer binaries
+#     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
 #   `external_driver: true` runs the compute driver as an external service,
@@ -36,12 +36,10 @@ suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
   continuity/upgrade:                 { family: continuity, disruption: upgrade }
-  drivers/docker:                     { family: drivers/docker }
   drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
   drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime }
   drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
   drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
-  drivers/podman:                     { family: drivers/podman }
   features/additional-ca:             { family: features, package: additional-ca }
   features/cdi:                       { family: features, package: cdi }
   features/connect-ssh-supervision:   { family: features, package: connect-ssh-supervision }
@@ -66,68 +64,6 @@ suites:
   features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
-  # Docker.
-  - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: continuity/gateway-restart,         environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: drivers/docker,                     environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/connect-ssh-supervision,   environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/host-gateway,              environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/oci-image,                 environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/ocsf,                      environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/otlp-relay-inactive,       environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/resource-limits,           environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/routable-host-ip,          environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/service-exposure,          environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/transparent-tcp,           environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/additional-ca,             environment: ubuntu-docker-rootful-additional-ca,         installer: binaries }
-  - { suite: features/provider-refresh,          environment: ubuntu-docker-rootful-additional-ca,         installer: binaries }
-  - { suite: features/provider-rotation,         environment: ubuntu-docker-rootful-additional-ca,         installer: binaries }
-  - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: binaries }
-  - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: binaries }
-  - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: binaries }
-  - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: binaries }
-  - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: binaries }
-  - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: binaries }
-  # Podman.
-  - { suite: conformance,                        environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: continuity/gateway-restart,         environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/host-gateway,              environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/oci-image,                 environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/ocsf,                      environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/resource-limits,           environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/routable-host-ip,          environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/service-exposure,          environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/transparent-tcp,           environment: fedora-podman-rootful,                       installer: binaries }
-  - { suite: features/additional-ca,             environment: fedora-podman-rootful-additional-ca,         installer: binaries }
-  - { suite: features/provider-refresh,          environment: fedora-podman-rootful-additional-ca,         installer: binaries }
-  - { suite: features/provider-rotation,         environment: fedora-podman-rootful-additional-ca,         installer: binaries }
-  - { suite: features/cdi,                       environment: fedora-podman-rootful-cdi,                   installer: binaries }
-  - { suite: features/corporate-proxy,           environment: fedora-podman-rootful-corporate-proxy,       installer: binaries }
-  - { suite: features/driver-config,             environment: fedora-podman-rootful-driver-config,         installer: binaries }
-  - { suite: features/keycloak-provider-refresh, environment: fedora-podman-rootful-keycloak,              installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-auto,           installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-default,        installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-keep-id,        installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-private,        installer: binaries }
-  - { suite: conformance,                        environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/host-gateway,              environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/oci-image,                 environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/ocsf,                      environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/resource-limits,           environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/service-exposure,          environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/transparent-tcp,           environment: fedora-podman-rootless,                      installer: binaries }
-  - { suite: features/additional-ca,             environment: fedora-podman-rootless-additional-ca,        installer: binaries }
-  - { suite: features/provider-refresh,          environment: fedora-podman-rootless-additional-ca,        installer: binaries }
-  - { suite: features/cdi,                       environment: fedora-podman-rootless-cdi,                  installer: binaries }
-  - { suite: features/corporate-proxy,           environment: fedora-podman-rootless-corporate-proxy,      installer: binaries }
-  - { suite: features/driver-config,             environment: fedora-podman-rootless-driver-config,        installer: binaries }
-  - { suite: features/keycloak-provider-refresh, environment: fedora-podman-rootless-keycloak,             installer: binaries }
-  - { suite: features/otlp-relay,                environment: fedora-podman-rootless-otlp,                 installer: binaries }
-  - { suite: features/provider-token-exchange,   environment: fedora-podman-rootless-spiffe,               installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-auto,          installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-default,       installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-keep-id,       installer: binaries }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-private,       installer: binaries }
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }

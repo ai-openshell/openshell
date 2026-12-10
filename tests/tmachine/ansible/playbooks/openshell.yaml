@@ -22,14 +22,3 @@
         src: "{{ openshell_gateway_binary }}"
         dest: /usr/local/bin/openshell-gateway
         mode: "0755"
-
-    # The gateway launches the compute driver for its environment from PATH.
-    - name: Install OpenShell compute drivers
-      become: true
-      ansible.builtin.copy:
-        src: "{{ item }}"
-        dest: "/usr/local/bin/{{ item | basename }}"
-        mode: "0755"
-      loop:
-        - "{{ openshell_driver_docker_binary }}"
-        - "{{ openshell_driver_podman_binary }}"
