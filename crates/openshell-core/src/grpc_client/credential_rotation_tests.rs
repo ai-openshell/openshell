@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Exercise real gRPC request establishment with authentication and refresh
+//! response delivery paused independently. No token overlap is accepted.
+
+use super::*;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::StreamExt;
+use tonic::body::Body;
+use tonic::codegen::{Service, http};
+
+struct Authentication {
+    path: String,
+    bearer: String,
+    authenticate: oneshot::Sender<()>,
+    authenticated: oneshot::Receiver<bool>,
+    respond: oneshot::Sender<()>,
+}
+
+#[derive(Clone)]
+struct Gateway {
+    active: Arc<RwLock<String>>,
+    requests: mpsc::UnboundedSender<Authentication>,
+}
+
+impl tonic::server::NamedService for Gateway {
+    const NAME: &'static str = "openshell.v1.OpenShell";
+}
+
+impl Service<http::Request<Body>> for Gateway {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let gateway = self.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            let bearer = request
+                .headers()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let (authenticate, ready) = oneshot::channel();
+            let (checked, authenticated) = oneshot::channel();
+            let (respond, response_ready) = oneshot::channel();
+            gateway
+                .requests
+                .send(Authentication {
+                    path: path.clone(),
+                    bearer: bearer.clone(),
+                    authenticate,
+                    authenticated,
+                    respond,
+                })
+                .unwrap();
+            if ready.await.is_err() {
+                return Ok(Status::cancelled("test request cancelled").into_http());
+            }
+            let valid = bearer == *gateway.active.read().unwrap();
+            let _ = checked.send(valid);
+            if !valid {
+                return Ok(Status::unauthenticated("inactive sandbox identity").into_http());
+            }
+            if path.ends_with("/RefreshSandboxToken") {
+                *gateway.active.write().unwrap() = "Bearer next".to_owned();
+            }
+            if response_ready.await.is_err() {
+                return Ok(Status::cancelled("test response cancelled").into_http());
+            }
+            if path.ends_with("/RefreshSandboxToken") {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(Refresh, request)
+                    .await)
+            } else {
+                assert!(path.ends_with("/RelayStream"));
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .streaming(Relay, request)
+                    .await)
+            }
+        })
+    }
+}
+
+struct Refresh;
+
+impl tonic::server::UnaryService<RefreshSandboxTokenRequest> for Refresh {
+    type Response = crate::proto::RefreshSandboxTokenResponse;
+    type Future = std::future::Ready<std::result::Result<tonic::Response<Self::Response>, Status>>;
+
+    fn call(&mut self, _: tonic::Request<RefreshSandboxTokenRequest>) -> Self::Future {
+        std::future::ready(Ok(tonic::Response::new(
+            crate::proto::RefreshSandboxTokenResponse {
+                token: "next".into(),
+                sandbox_token: "sandbox-next".into(),
+                credential_epoch: 2,
+                extension_credentials: vec![crate::proto::ExtensionServiceCredential {
+                    service_name: "extension".into(),
+                    token: "extension-next".into(),
+                    expiration_time: Some(prost_types::Timestamp {
+                        seconds: now_ms() / 1000 + 3600,
+                        nanos: 0,
+                    }),
+                }],
+                ..Default::default()
+            },
+        )))
+    }
+}
+
+struct Relay;
+
+impl tonic::server::StreamingService<crate::proto::RelayFrame> for Relay {
+    type Response = crate::proto::RelayFrame;
+    type ResponseStream = tokio_stream::Pending<std::result::Result<Self::Response, Status>>;
+    type Future =
+        std::future::Ready<std::result::Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+    fn call(
+        &mut self,
+        _: tonic::Request<tonic::Streaming<crate::proto::RelayFrame>>,
+    ) -> Self::Future {
+        std::future::ready(Ok(tonic::Response::new(tokio_stream::pending())))
+    }
+}
+
+struct Fixture {
+    credentials: GatewayCredentials,
+    client: CachedOpenShellClient,
+    requests: mpsc::UnboundedReceiver<Authentication>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_token("old").await
+    }
+
+    async fn with_token(token: &str) -> Self {
+        let (requests, received) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let active = Arc::new(RwLock::new(format!("Bearer {token}")));
+        let server = tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(|stream| {
+                if let Ok(stream) = &stream {
+                    crate::net::set_tcp_nodelay_best_effort(stream);
+                }
+                stream
+            });
+            tonic::transport::Server::builder()
+                .add_service(Gateway { active, requests })
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let credentials = GatewayCredentials::from_gateway_token(token).unwrap();
+        let gateway = GatewayEndpoint::new(endpoint, credentials.clone());
+        let client = CachedOpenShellClient::connect(&gateway).await.unwrap();
+        Self {
+            credentials,
+            client,
+            requests: received,
+            server,
+        }
+    }
+
+    async fn request(&mut self) -> Authentication {
+        within(self.requests.recv()).await.unwrap()
+    }
+}
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("test timed out")
+}
+
+async fn pending(mut future: Pin<&mut impl Future>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+async fn refresh(client: &CachedOpenShellClient) -> Result<HashMap<String, BearerTokenSlot>> {
+    client
+        .refresh_extension_credentials(&[crate::proto::SupervisorMiddlewareService {
+            name: "extension".into(),
+            ..Default::default()
+        }])
+        .await
+}
+
+async fn authenticate(request: Authentication) {
+    request.authenticate.send(()).unwrap();
+    assert!(within(request.authenticated).await.unwrap());
+    request.respond.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn renewal_waits_for_relay_authentication_but_not_stream_lifetime() {
+    let mut fixture = Fixture::new().await;
+    let mut client = fixture.client.raw_client();
+    let relay = tokio::spawn(async move {
+        client
+            .relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()]))
+            .await
+    });
+    let request = fixture.request().await;
+    assert!(request.path.ends_with("/RelayStream"));
+    assert_eq!(request.bearer, "Bearer old");
+    assert!(
+        fixture.credentials.inner.rotation.try_write().is_err(),
+        "relay must hold off rotation until authentication completes"
+    );
+
+    let cached = fixture.client.clone();
+    let mut renewal = std::pin::pin!(refresh(&cached));
+    pending(renewal.as_mut()).await;
+    assert!(
+        fixture.credentials.inner.rotation.try_read().is_err(),
+        "refresh must queue exclusively"
+    );
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "rotation passed an authenticating relay"
+    );
+
+    authenticate(request).await;
+    let mut stream = within(relay).await.unwrap().unwrap().into_inner();
+    let request = within(async {
+        tokio::select! {
+            request = fixture.requests.recv() => request.unwrap(),
+            result = &mut renewal => panic!("refresh completed before authentication: {result:?}"),
+        }
+    })
+    .await;
+    assert!(request.path.ends_with("/RefreshSandboxToken"));
+    authenticate(request).await;
+    within(renewal).await.unwrap();
+    // The established stream remains open across renewal.
+    pending(std::pin::pin!(stream.message())).await;
+}
+
+#[tokio::test]
+async fn relay_waits_until_rotated_credentials_are_installed() {
+    let mut fixture = Fixture::new().await;
+    let cached = fixture.client.clone();
+    let renewal = tokio::spawn(async move { refresh(&cached).await });
+    let request = fixture.request().await;
+    request.authenticate.send(()).unwrap();
+    assert!(within(request.authenticated).await.unwrap());
+
+    let mut client = fixture.client.raw_client();
+    let mut relay = std::pin::pin!(
+        client.relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()]))
+    );
+    pending(relay.as_mut()).await;
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "relay used a token before refresh installation"
+    );
+
+    request.respond.send(()).unwrap();
+    within(renewal).await.unwrap().unwrap();
+    let request = within(async {
+        tokio::select! {
+            request = fixture.requests.recv() => request.unwrap(),
+            result = &mut relay => panic!("relay completed before authentication: {result:?}"),
+        }
+    })
+    .await;
+    assert_eq!(request.bearer, "Bearer next");
+    authenticate(request).await;
+    within(relay).await.unwrap();
+}
+
+#[tokio::test]
+async fn periodic_renewal_also_holds_requests_until_installation() {
+    use base64::Engine as _;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":1}"#);
+    let mut fixture = Fixture::with_token(&format!("h.{payload}.sig")).await;
+    let request = fixture.request().await;
+    assert!(request.path.ends_with("/RefreshSandboxToken"));
+    request.authenticate.send(()).unwrap();
+    assert!(within(request.authenticated).await.unwrap());
+
+    let mut client = fixture.client.raw_client();
+    let mut relay = std::pin::pin!(
+        client.relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()]))
+    );
+    pending(relay.as_mut()).await;
+    assert!(fixture.requests.try_recv().is_err());
+    request.respond.send(()).unwrap();
+    let request = within(async {
+        tokio::select! {
+            request = fixture.requests.recv() => request.unwrap(),
+            result = &mut relay => panic!("relay completed before authentication: {result:?}"),
+        }
+    })
+    .await;
+    assert_eq!(request.bearer, "Bearer next");
+    authenticate(request).await;
+    within(relay).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_refresh_releases_waiting_requests() {
+    let mut fixture = Fixture::new().await;
+    let cached = fixture.client.clone();
+    let renewal = tokio::spawn(async move { refresh(&cached).await });
+    // Reject before token rotation, as for a failed refresh authentication.
+    drop(fixture.request().await);
+    assert!(within(renewal).await.unwrap().is_err());
+    let mut client = fixture.client.raw_client();
+    let relay = tokio::spawn(async move {
+        client
+            .relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()]))
+            .await
+    });
+    let request = fixture.request().await;
+    assert_eq!(request.bearer, "Bearer old");
+    authenticate(request).await;
+    within(relay).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn revoked_credentials_cannot_be_restored_by_refresh_response() {
+    let mut fixture = Fixture::new().await;
+    let cached = fixture.client.clone();
+    let renewal = tokio::spawn(async move { refresh(&cached).await });
+    let request = fixture.request().await;
+    request.authenticate.send(()).unwrap();
+    assert!(within(request.authenticated).await.unwrap());
+    fixture.credentials.revoke();
+    request.respond.send(()).unwrap();
+    within(renewal).await.unwrap().unwrap();
+
+    let status = within(
+        fixture
+            .client
+            .raw_client()
+            .relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "revoked request reached gateway"
+    );
+    assert!(fixture.credentials.inner.bearer.read().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancelled_relay_setup_does_not_block_renewal() {
+    let mut fixture = Fixture::new().await;
+    let mut client = fixture.client.raw_client();
+    let relay = tokio::spawn(async move {
+        client
+            .relay_stream(tokio_stream::iter([crate::proto::RelayFrame::default()]))
+            .await
+    });
+    let _cancelled_request = fixture.request().await;
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+
+    let cached = fixture.client.clone();
+    let renewal = tokio::spawn(async move { refresh(&cached).await });
+    let request = fixture.request().await;
+    assert!(request.path.ends_with("/RefreshSandboxToken"));
+    authenticate(request).await;
+    within(renewal).await.unwrap().unwrap();
+}
