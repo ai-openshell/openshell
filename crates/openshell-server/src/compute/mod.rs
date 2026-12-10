@@ -1386,7 +1386,7 @@ pub struct ComputeRuntime {
         Arc<OnceLock<Option<Arc<crate::auth::sandbox_jwt::SandboxSessionJwtAuthority>>>>,
     restart_notify: Arc<Notify>,
     /// Sandboxes with a scheduled runtime termination resolution.
-    pending_runtime_terminations: Arc<StdMutex<HashSet<String>>>,
+    pending_runtime_terminations: Arc<StdMutex<HashMap<String, tokio::time::Instant>>>,
     /// The last driver-observed runtime termination per sandbox, keyed to
     /// the main-process instance it ended. The driver may remove the
     /// terminated runtime before the resolution runs.
@@ -6390,7 +6390,7 @@ impl ComputeRuntime {
                 .expect("observed runtime terminations lock poisoned")
                 .insert(sandbox.object_id().to_string(), (instance_id, termination));
             if !session_connected {
-                self.schedule_runtime_termination_resolution(sandbox.object_id());
+                self.schedule_runtime_termination_resolution(sandbox.object_id(), false);
             }
         }
         if existing_phase != SandboxPhase::Stopped
@@ -6475,7 +6475,7 @@ impl ComputeRuntime {
             .as_ref()
             .is_some_and(awaits_runtime_termination_result)
         {
-            self.schedule_runtime_termination_resolution(sandbox_id);
+            self.schedule_runtime_termination_resolution(sandbox_id, true);
         } else {
             self.forget_runtime_termination(sandbox_id);
         }
@@ -6942,26 +6942,35 @@ impl ComputeRuntime {
     }
 
     /// Give a main-process report time to arrive, then resolve the sandbox
-    /// once from a live driver read. A report still in flight retries for a
-    /// few seconds at most.
-    fn schedule_runtime_termination_resolution(&self, sandbox_id: &str) {
-        if !self
-            .pending_runtime_terminations
-            .lock()
-            .expect("pending runtime terminations lock poisoned")
-            .insert(sandbox_id.to_string())
+    /// once. A report still in flight retries for a few seconds at most.
+    /// Each disconnect restarts the wait; a driver observation joins a
+    /// pending one so periodic reconciliation cannot postpone it.
+    fn schedule_runtime_termination_resolution(&self, sandbox_id: &str, restart_wait: bool) {
+        let token = tokio::time::Instant::now();
         {
-            return;
+            let mut pending = self
+                .pending_runtime_terminations
+                .lock()
+                .expect("pending runtime terminations lock poisoned");
+            if !restart_wait && pending.contains_key(sandbox_id) {
+                return;
+            }
+            pending.insert(sandbox_id.to_string(), token);
         }
         let runtime = self.clone();
         let sandbox_id = sandbox_id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(RUNTIME_TERMINATION_RESOLUTION_DELAY).await;
-            runtime
-                .pending_runtime_terminations
-                .lock()
-                .expect("pending runtime terminations lock poisoned")
-                .remove(&sandbox_id);
+            {
+                let mut pending = runtime
+                    .pending_runtime_terminations
+                    .lock()
+                    .expect("pending runtime terminations lock poisoned");
+                if pending.get(&sandbox_id) != Some(&token) {
+                    return;
+                }
+                pending.remove(&sandbox_id);
+            }
             if let Err(error) = runtime.resolve_runtime_termination(&sandbox_id).await {
                 warn!(sandbox_id, %error, "Failed to resolve sandbox runtime termination");
             }
@@ -10342,6 +10351,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_restarts_the_runtime_termination_wait() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let token = |runtime: &ComputeRuntime| {
+            runtime
+                .pending_runtime_terminations
+                .lock()
+                .unwrap()
+                .get("sb-1")
+                .copied()
+        };
+        runtime.schedule_runtime_termination_resolution("sb-1", true);
+        let first = token(&runtime);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        runtime.schedule_runtime_termination_resolution("sb-1", false);
+        assert_eq!(token(&runtime), first);
+        runtime.schedule_runtime_termination_resolution("sb-1", true);
+        assert_ne!(token(&runtime), first);
+    }
+
+    #[tokio::test]
     async fn main_process_report_resolves_a_failed_pod() {
         let runtime = test_runtime(Arc::new(TestDriver::default())).await;
         runtime
@@ -10388,7 +10418,7 @@ mod tests {
                     .pending_runtime_terminations
                     .lock()
                     .unwrap()
-                    .contains("sb-1"),
+                    .contains_key("sb-1"),
                 !connected
             );
 
