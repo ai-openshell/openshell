@@ -197,12 +197,6 @@ supervisor:
   sandboxRuntime:
     # -- Workload boundary TLS listener port.
     boundaryPort: 5500
-  service:
-    # -- Optional fixed IPv4 ClusterIP for the shared supervisor Service.
-    # Leave empty to let Kubernetes allocate one. Used by openshell-sandboxd so
-    # host nftables fences and node-scheduler endpoints share one stable IP.
-    clusterIP: ""
-
 sandbox:
   image:
     # -- Default standalone sandbox image repository.

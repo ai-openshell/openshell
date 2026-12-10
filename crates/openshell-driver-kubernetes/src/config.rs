@@ -248,6 +248,12 @@ pub struct PodRuntimeConfig {
     pub runtime_class_name: String,
 }
 
+/// Configuration for a `openshell-sandboxd` runtime profile under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxdRuntimeConfig {}
+
 /// Named runtime profile configured under
 /// `[openshell.drivers.kubernetes.runtimes.<name>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +261,8 @@ pub struct PodRuntimeConfig {
 pub enum KubernetesRuntimeConfig {
     /// Agent Sandbox CR / Pod runtime with optional Kubernetes `RuntimeClass`.
     Pod(PodRuntimeConfig),
+    /// Firecracker microVM runtime hosted by `openshell-sandboxd`.
+    Firecracker(SandboxdRuntimeConfig),
 }
 
 /// Runtime selected for a single sandbox.
@@ -526,12 +534,6 @@ pub struct KubernetesComputeConfig {
     /// Shared supervisor connection rendered by Helm with the gateway topology.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_supervisor: Option<SharedSupervisorConfig>,
-    /// Sandbox scheduler backend (`kubernetes` default, or `sandboxd` for
-    /// `openshell-sandboxd` host daemons).
-    pub scheduler: KubernetesScheduler,
-    /// Sandboxd-scheduler settings required when `scheduler = "sandboxd"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandboxd: Option<KubernetesSandboxdConfig>,
     /// Permit caller-supplied driver JSON. Does not waive resource admission.
     pub allow_driver_config: bool,
     /// Operator-owned external attachment approval policy.
@@ -705,8 +707,12 @@ pub struct KubernetesComputeConfig {
     /// When empty and `sandbox_uid` is set, defaults to the resolved UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_gid: Option<u32>,
-    /// Sandbox scheduler backend (`kubernetes` default).
+    /// Sandbox scheduler backend (`kubernetes` default, or `sandboxd` for
+    /// `openshell-sandboxd` host daemons).
     pub scheduler: KubernetesScheduler,
+    /// Sandboxd-scheduler settings required when `scheduler = "sandboxd"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandboxd: Option<KubernetesSandboxdConfig>,
     /// Default runtime name from `runtimes` used when a sandbox request omits
     /// `template.runtime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -753,8 +759,6 @@ impl Default for KubernetesComputeConfig {
             warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
-            scheduler: KubernetesScheduler::Kubernetes,
-            sandboxd: None,
             workspace_mode: WorkspaceMode::default(),
             allow_driver_config: false,
             resource_admission:
@@ -806,6 +810,7 @@ impl Default for KubernetesComputeConfig {
             sandbox_uid: None,
             sandbox_gid: None,
             scheduler: KubernetesScheduler::Kubernetes,
+            sandboxd: None,
             default_runtime: None,
             runtimes: BTreeMap::new(),
         }
@@ -860,7 +865,18 @@ impl KubernetesComputeConfig {
                 ));
             }
             match (self.scheduler, runtime) {
-                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Pod(_)) => {}
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Pod(_))
+                | (KubernetesScheduler::Sandboxd, KubernetesRuntimeConfig::Firecracker(_)) => {}
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Firecracker(_)) => {
+                    return Err(format!(
+                        "kubernetes.runtimes.{name} (type = \"firecracker\") requires scheduler = \"sandboxd\""
+                    ));
+                }
+                (KubernetesScheduler::Sandboxd, KubernetesRuntimeConfig::Pod(_)) => {
+                    return Err(format!(
+                        "kubernetes.runtimes.{name} (type = \"pod\") requires scheduler = \"kubernetes\""
+                    ));
+                }
             }
         }
         if let Some(default_name) = &self.default_runtime {

@@ -866,7 +866,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.requireIdentityToken | bool | `false` | Refuse gateway-topology supervisors that attach without their pod-bound identity token. The node topology always requires it. |
 | supervisor.resources | object | `{}` | Resources of each shared supervisor container, unset by default. Memory grows with the sandboxes a supervisor runs; for the default of 128 sandboxes, request 250m CPU and 768Mi memory, and allow for failover. Refer to Size Sandbox Capacity in the High Availability guide. |
 | supervisor.sandboxRuntime.boundaryPort | int | `5500` | Workload boundary TLS listener port. |
-| supervisor.service.clusterIP | string | `""` | Optional fixed IPv4 ClusterIP for the shared supervisor Service. Leave empty to let Kubernetes allocate one. Used by openshell-sandboxd so host nftables fences and node-scheduler endpoints share one stable IP. |
+| supervisor.service.clusterIP | string | `""` | Optional fixed IPv4 ClusterIP for the shared supervisor Service. Leave empty for automatic allocation. Set a fixed IP when node fences (such as openshell-sandboxd) allowlist the supervisor Service endpoint. |
 | supervisor.tolerations | list | `[]` | Tolerations for the shared supervisor pod. With supervisor_topology = "node", tolerate every taint sandboxes tolerate. |
 | supervisor.updateStrategy.maxUnavailable | int | `1` | Most node supervisors replaced at once during a rollout, used only with supervisor_topology = "node": an integer or a percentage such as "10%". Sandboxes on a node pause while its supervisor is replaced. |
 | tolerations | list | `[]` | Tolerations for the gateway pod. |

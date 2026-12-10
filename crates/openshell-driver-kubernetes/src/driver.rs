@@ -8763,6 +8763,12 @@ fn resolve_pod_runtime_selection<'a>(
             };
             Ok((Some(name), effective_class))
         }
+        crate::ResolvedRuntime::Named {
+            name,
+            config: crate::KubernetesRuntimeConfig::Firecracker(_),
+        } => Err(format!(
+            "runtime '{name}' (type = \"firecracker\") requires scheduler = \"sandboxd\""
+        )),
     }
 }
 

@@ -703,7 +703,7 @@ impl NodeSchedulerDriver {
         let gen_for_persist = generation.clone();
         let route_for_persist = route.clone();
         self.supervision
-            .launch(&registration, move |material| async move {
+            .launch(&registration, None, None, move |material| async move {
                 store
                     .put_launch_material(&StoredLaunchMaterial {
                         sandbox_id,
@@ -1120,6 +1120,7 @@ impl NodeSchedulerDriver {
                 Some(RecoverableInstance {
                     route: record.route?,
                     sandbox_id: record.sandbox_id.clone(),
+                    member: None,
                     record: record.sandbox_id,
                 })
             })
