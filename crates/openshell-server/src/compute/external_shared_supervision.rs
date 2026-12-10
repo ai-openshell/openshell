@@ -2,11 +2,13 @@
 
 //! Gateway-owned shared supervision for external compute drivers.
 //!
-//! When `[openshell.gateway.external_shared_supervision]` is configured and a
-//! remote compute driver negotiates `openshell.compute.shared-supervision`,
-//! the gateway owns supervisor selection, launch material, and lifecycle:
+//! Whenever gateway TLS and launch signing are enabled, the gateway advertises
+//! `openshell.compute.shared-supervision` to remote compute drivers. If the
+//! driver negotiates it, the gateway owns supervisor selection, launch
+//! material, and lifecycle automatically:
 //!
-//! - Before `CreateSandbox` / `StartSandbox`, the gateway mints the route,
+//! - Before `CreateSandbox` / `StartSandbox`, the gateway reads live
+//!   supervisor endpoints from the connected pool members and mints the route,
 //!   per-generation TLS identity, proxy CA, and workload-only auth bundle.
 //!   Supervisor bearer tokens and the proxy CA private key stay on the gateway.
 //! - After the driver provisions the workload and returns its resolved
@@ -15,6 +17,8 @@
 //!   supervisor pool.
 //! - On stop, suspend, delete, or restart, the gateway withdraws the sandbox's
 //!   routes directly.
+
+use std::collections::BTreeSet;
 
 use crate::persistence::{ObjectId, ObjectName};
 use openshell_core::jwt::SandboxLaunchAuthentication;
@@ -36,11 +40,11 @@ use openshell_supervisor_control::{
 use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
 use tonic::Status;
 
-/// Gateway configuration passed into `ComputeRuntime::new_remote_driver`.
+const SUPERVISOR_AUTHORITY: &str = "openshell-supervisor.internal";
+
+/// Gateway configuration passed into `ComputeRuntime::new_remote_driver_with_shared_supervision`.
 #[derive(Clone, Debug)]
 pub struct ExternalSharedSupervisionOptions {
-    pub(crate) supervisor_authority: String,
-    pub(crate) supervisor_endpoints: Vec<String>,
     pub(crate) pool_limits: PoolLimits,
     pub(crate) recovery_timeout_secs: Option<u32>,
 }
@@ -49,8 +53,6 @@ pub struct ExternalSharedSupervisionOptions {
 #[derive(Clone, Debug)]
 pub struct ExternalSharedSupervision {
     supervision: SharedSupervision,
-    supervisor_authority: String,
-    supervisor_endpoints: Vec<String>,
 }
 
 /// Gateway-side secrets and metadata prepared before calling the driver.
@@ -80,15 +82,30 @@ impl ExternalSharedSupervision {
         if let Some(timeout) = options.recovery_timeout_secs {
             supervision.set_recovery_timeout_secs(timeout);
         }
-        Self {
-            supervision,
-            supervisor_authority: options.supervisor_authority,
-            supervisor_endpoints: options.supervisor_endpoints,
-        }
+        Self { supervision }
     }
 
     pub(crate) fn controller(&self) -> &SupervisorHostController {
         self.supervision.controller()
+    }
+
+    fn live_supervisor_endpoints(&self) -> Result<Vec<String>, Status> {
+        let endpoints: Vec<String> = self
+            .supervision
+            .controller()
+            .connected_members()
+            .into_iter()
+            .map(|member| member.runtime_address)
+            .filter(|address| !address.trim().is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if endpoints.is_empty() {
+            return Err(Status::unavailable(
+                "no shared supervisor replica is attached to the gateway",
+            ));
+        }
+        Ok(endpoints)
     }
 
     /// Mint the route, TLS material, proxy CA, and workload-only auth inputs
@@ -99,6 +116,21 @@ impl ExternalSharedSupervision {
         sandbox: &Sandbox,
         driver_sandbox: &DriverSandbox,
         authentication: SandboxLaunchAuthentication,
+    ) -> Result<PreparedSharedLaunch, Status> {
+        let supervisor_endpoints = self.live_supervisor_endpoints()?;
+        Self::prepare_launch_with_endpoints(
+            sandbox,
+            driver_sandbox,
+            authentication,
+            supervisor_endpoints,
+        )
+    }
+
+    fn prepare_launch_with_endpoints(
+        sandbox: &Sandbox,
+        driver_sandbox: &DriverSandbox,
+        authentication: SandboxLaunchAuthentication,
+        supervisor_endpoints: Vec<String>,
     ) -> Result<PreparedSharedLaunch, Status> {
         authentication
             .validate()
@@ -123,8 +155,8 @@ impl ExternalSharedSupervision {
 
         let proto = SharedSupervisionLaunch {
             route: route.clone(),
-            supervisor_authority: self.supervisor_authority.clone(),
-            supervisor_endpoints: self.supervisor_endpoints.clone(),
+            supervisor_authority: SUPERVISOR_AUTHORITY.to_string(),
+            supervisor_endpoints,
             proxy_ca_certificate_pem: proxy_ca.certificate_pem.clone(),
             workload_tls_cert_pem: tls.certificate_chain_pem,
             workload_tls_key_pem: tls.private_key_pem,
@@ -197,7 +229,7 @@ impl ExternalSharedSupervision {
             session_id: prepared.auth.session_id,
             workload_identity,
             transport: SandboxTransport::RuntimeInitiatedRouted {
-                authority: self.supervisor_authority.clone(),
+                authority: SUPERVISOR_AUTHORITY.to_string(),
                 route: prepared.route.clone(),
             },
             tls: prepared.tls,
@@ -362,8 +394,6 @@ mod tests {
         let generation = auth.supervisor.runtime_generation.to_string();
 
         let supervision = ExternalSharedSupervision::new(ExternalSharedSupervisionOptions {
-            supervisor_authority: "openshell-supervisor.openshell.svc".into(),
-            supervisor_endpoints: vec!["10.96.0.10:50052".into()],
             pool_limits: PoolLimits::default(),
             recovery_timeout_secs: None,
         });
@@ -392,11 +422,21 @@ mod tests {
             ..Default::default()
         };
 
-        let prepared = supervision
-            .prepare_launch(&sandbox, &driver_sandbox, auth)
-            .unwrap();
+        let no_member = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, auth.clone())
+            .err()
+            .expect("launch requires an attached supervisor");
+        assert_eq!(no_member.code(), tonic::Code::Unavailable);
+
+        let prepared = ExternalSharedSupervision::prepare_launch_with_endpoints(
+            &sandbox,
+            &driver_sandbox,
+            auth,
+            vec!["10.96.0.10:50052".into()],
+        )
+        .unwrap();
         let proto = prepared.proto();
-        assert_eq!(proto.supervisor_authority, "openshell-supervisor.openshell.svc");
+        assert_eq!(proto.supervisor_authority, SUPERVISOR_AUTHORITY);
         assert_eq!(proto.supervisor_endpoints, vec!["10.96.0.10:50052"]);
         assert!(proto.proxy_ca_certificate_pem.contains("BEGIN CERTIFICATE"));
         assert!(!proto.proxy_ca_certificate_pem.contains("PRIVATE KEY"));

@@ -49,8 +49,7 @@ pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
 
 /// External compute driver provisions workloads for gateway-owned shared supervision.
 ///
-/// The gateway advertises this capability only when the operator configures
-/// `[openshell.gateway.external_shared_supervision]`.
+/// Advertised automatically whenever gateway TLS and launch signing are enabled.
 pub const COMPUTE_SHARED_SUPERVISION: &str = "openshell.compute.shared-supervision";
 
 /// Capability for supervisor middleware that implements HTTP hooks.

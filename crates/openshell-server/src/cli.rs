@@ -1426,16 +1426,6 @@ fn run_effective_config_preflight(
                     "openshell.gateway.supervisor_pool requires an explicit compute driver for config preflight"
                 ));
             }
-            if semantic_file
-                .openshell
-                .gateway
-                .external_shared_supervision
-                .is_some()
-            {
-                return Err(miette::miette!(
-                    "openshell.gateway.external_shared_supervision requires an explicit compute driver for config preflight"
-                ));
-            }
             // Runtime auto-detection may connect local API sockets or launch a
             // bounded discovery command. Preflight must not perform those
             // side effects, so validate every configured table that could be
