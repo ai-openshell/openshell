@@ -1727,6 +1727,21 @@ LIMIT $2 OFFSET $3
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let mut sql = Self::object_page_query(object_type, query, after, limit)?;
+        let rows = sql
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) fn object_page_query(
+        object_type: &str,
+        query: ObjectListQuery<'_>,
+        after: Option<&ObjectCursor>,
+        limit: u32,
+    ) -> PersistenceResult<QueryBuilder<Postgres>> {
         use super::parse_label_selector;
 
         let mut sql = QueryBuilder::<Postgres>::new(
@@ -1818,12 +1833,7 @@ LIMIT $2 OFFSET $3
         )
         .push_bind(i64::from(limit));
 
-        let rows = sql
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| map_db_error(&e))?;
-        Ok(rows.into_iter().map(row_to_object_record).collect())
+        Ok(sql)
     }
 
     pub async fn list_with_membership(

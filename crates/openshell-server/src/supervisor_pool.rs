@@ -3725,6 +3725,7 @@ impl InstancePlacement for PoolPlacement {
 
 #[cfg(test)]
 mod tests {
+    mod app_registration_tests;
     mod reconnect_tests;
 
     use super::*;
@@ -5922,6 +5923,7 @@ mod tests {
                 }),
                 leaving: false,
                 connected_at_ms: 1,
+                node: None,
             };
             pool.write_member(&member).await.unwrap();
             // A failed initial cache read supplies None until the retry reads
@@ -6501,7 +6503,10 @@ mod tests {
             .await;
         let pool = fixture.replica("gw-a");
         let recording = pool
-            .record_admitting(&assignment("rt-route", "sandbox", "generation-1"))
+            .record_assignment_as(
+                &assignment("rt-route", "sandbox", "generation-1"),
+                RecordPhase::Admitting,
+            )
             .await
             .unwrap();
         assert!(

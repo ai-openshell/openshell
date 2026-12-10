@@ -153,20 +153,18 @@ FROM generate_series(0, 7999) AS i
 
     // SQLx reuses prepared statements: the index must work for generic plans,
     // where the object type and JSON selector are parameters rather than constants.
-    sqlx::raw_sql(
-        r"
-SET plan_cache_mode = force_generic_plan;
-PREPARE sandbox_services(text, text, text, jsonb, bigint) AS
-SELECT o.object_type, o.id, o.name, o.workspace, o.payload,
-       o.created_at_ms, o.updated_at_ms, o.labels, o.resource_version
-FROM objects o
-WHERE o.object_type = $1 AND o.workspace = $2
-  AND jsonb_typeof(o.labels -> 'sandbox') = 'string'
-  AND o.labels ->> 'sandbox' = $3 AND o.labels @> $4
-ORDER BY o.created_at_ms, COALESCE(o.name, ''), o.workspace, o.id
-LIMIT $5;
-",
-    )
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let builder =
+        super::postgres::PostgresStore::object_page_query("service_endpoint", query, None, 1025)
+            .unwrap();
+    // The SQL comes only from the production builder; values remain parameters.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE sandbox_services AS {}",
+        builder.sql().as_str()
+    )))
     .execute(&mut connection)
     .await
     .unwrap();
