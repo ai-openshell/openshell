@@ -6,6 +6,7 @@
 //! and how the combined decision interacts with audit and staged policies.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use openshell_policy_cedar::{
     CedarEngine, CedarEngineError, Decision, HttpRequestInput, MAX_QUERY_COMBINATIONS,
@@ -272,6 +273,39 @@ fn larger_policy_sets_get_fewer_combinations() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn policies_that_cannot_apply_to_http_requests_leave_the_budget_unchanged() {
+    // 256 connection forbids, as a sandbox's network denials compile to, and
+    // a filesystem permit cannot match an HttpRequest: they are not
+    // evaluated, so the one HttpRequest permit keeps the full budget.
+    let mut policy = http_policy("", "permit", &tag_like("a", "*"));
+    for index in 0..256 {
+        let _ = write!(
+            policy,
+            r#"forbid (
+    principal,
+    action == Sandbox::Action::"NetworkConnect",
+    resource == Sandbox::NetworkEndpoint::"denied-{index}.example.com:443"
+);
+"#
+        );
+    }
+    policy.push_str(
+        r#"permit (
+    principal,
+    action == Sandbox::Action::"ReadFile",
+    resource in Sandbox::FilesystemPath::"/data"
+);
+"#,
+    );
+    let engine = engine(&policy);
+    let values: Vec<String> = (0..MAX_QUERY_COMBINATIONS)
+        .map(|value| value.to_string())
+        .collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    assert!(allows(&engine, &[("a", &values)]));
 }
 
 #[test]

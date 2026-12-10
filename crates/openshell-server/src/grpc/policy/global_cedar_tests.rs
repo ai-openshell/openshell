@@ -269,3 +269,65 @@ async fn removing_a_global_filesystem_grant_from_existing_sandboxes_is_rejected(
         "the rejected delete leaves the global policy in force"
     );
 }
+
+#[tokio::test]
+async fn replacing_the_global_policy_with_the_other_format_is_rejected() {
+    let state = test_server_state().await;
+    let yaml = tests::test_policy_with_rule("global", "global.example.com");
+    set_global(&state, yaml.clone())
+        .await
+        .expect("global YAML accepted");
+
+    let error = set_global(&state, cedar(GLOBAL_PYPI))
+        .await
+        .expect_err("a Cedar policy does not replace a YAML one");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(
+        error.message().contains("Delete it first"),
+        "{}",
+        error.message()
+    );
+
+    delete_global(&state).await.expect("deleted");
+    set_global(&state, cedar(GLOBAL_PYPI))
+        .await
+        .expect("accepted once the YAML policy is deleted");
+
+    let error = set_global(&state, yaml)
+        .await
+        .expect_err("a YAML policy does not replace a Cedar one");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    set_global(&state, cedar(GLOBAL_OPT))
+        .await
+        .expect("a Cedar policy replaces a Cedar one");
+}
+
+#[tokio::test]
+async fn global_forbids_are_delivered_as_guardrails() {
+    let state = test_server_state().await;
+    add_sandbox(&state, "sb-cedar", "cedar", cedar(SANDBOX_GITHUB)).await;
+    let global = format!(
+        r#"{GLOBAL_PYPI}
+
+@id("fleet/no-hooks")
+forbid (
+    principal,
+    action == Sandbox::Action::"HttpRequest",
+    resource == Sandbox::NetworkEndpoint::"api.github.com:443"
+) when {{ context.path like("/repos/*/*/hooks/**", "/") }};"#
+    );
+    set_global(&state, cedar(&global))
+        .await
+        .expect("global Cedar accepted");
+
+    let source = delivered(&state, "sb-cedar", "cedar")
+        .await
+        .cedar_source()
+        .to_string();
+    assert_eq!(source.matches("@guardrail").count(), 1, "{source}");
+    assert!(
+        source.contains("@guardrail\n@id(\"fleet/no-hooks\")"),
+        "{source}"
+    );
+    assert!(source.contains("github/connect"), "{source}");
+}

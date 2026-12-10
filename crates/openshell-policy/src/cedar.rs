@@ -62,7 +62,8 @@ pub fn policy_entries(source: &str) -> Result<Vec<CedarPolicyEntry>, PolicyViola
 }
 
 pub fn compose(global: &str, local: &str) -> Result<String, PolicyViolation> {
-    composition::compose(&[global, local]).map_err(invalid)
+    let global = composition::mark_guardrails(global).map_err(invalid)?;
+    composition::compose(&[&global, local]).map_err(invalid)
 }
 
 pub fn compose_layers(layers: &[&str]) -> Result<String, PolicyViolation> {

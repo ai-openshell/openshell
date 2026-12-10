@@ -320,7 +320,8 @@ impl CedarL7TunnelEngine {
     /// A query with too many value combinations to evaluate, or a request
     /// field over the engine's length cap, is a hard denial with that reason:
     /// networking blocks it in both enforcement modes, as it blocks a
-    /// malformed request, rather than forwarding it on an audit path.
+    /// malformed request, rather than forwarding it on an audit path. So is
+    /// a denial by a guardrail `forbid`.
     fn evaluate_one(
         cedar: &CedarEngine,
         ctx: &crate::L7PolicyContext,
@@ -350,6 +351,11 @@ impl CedarL7TunnelEngine {
         }
         Ok(match evaluation.decision {
             Decision::Allow { matched_policies } => L7Decision::allow(matched_policies),
+            // A guardrail forbid blocks on every path, an audit path included.
+            Decision::Deny { matched_policies } if evaluation.guardrail => L7Decision {
+                hard: true,
+                ..L7Decision::deny("denied by Cedar guardrail policy", matched_policies)
+            },
             Decision::Deny { matched_policies } => {
                 L7Decision::deny("denied by Cedar HttpRequest policy", matched_policies)
             }

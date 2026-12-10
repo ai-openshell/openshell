@@ -121,9 +121,10 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   receives an opaque `PolicyEngine` handle. A Cedar sandbox builds no OPA engine and evaluates no Rego.
   `CedarOnlyEngine` owns the policy's `network_middlewares`, the connected
   middleware services, and a middleware generation; middleware is selected in
-  Rust with the same code YAML sandboxes use on their Rego data. Inspected
-  tunnels are pinned to Cedar's policy generation, delegate L7 decisions to
-  Cedar, and keep the middleware in effect when they started.
+  Rust with the same code YAML sandboxes use on their Rego data. Every
+  tunnel, inspected, raw CONNECT, or native TCP, is pinned to Cedar's policy
+  generation and closes when it advances. Inspected tunnels delegate L7
+  decisions to Cedar and keep the middleware in effect when they started.
 - The supervisor chooses the engine once at startup. On reload it rejects a
   format switch, stages the Cedar policy, and validates the candidate with
   the checks YAML policies get (including middleware and endpoint settings).
@@ -131,7 +132,7 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   generation, commits the Cedar policy, installs provider credentials, and
   publishes the new middleware, so a rejected policy leaves the policy,
   middleware, and credentials on the previous revision. A middleware-only
-  API change advances Cedar's generation and closes inspected tunnels; registry
+  API change advances Cedar's generation and closes pinned tunnels; registry
   reconciliation keeps the generation. A rejected revision quarantines or retains
   the Cedar engine according to
   `policy_validation_failure_mode`, as for YAML.
@@ -190,11 +191,14 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   keys separately for deciding policies (all but staged) and for the staged
   comparison (all policies). Only keys the relevant policies name literally
   enter the entity, so other keys' values do not multiply evaluations, unless
-  a policy computes a key. Each combination evaluates every policy, so more
-  than `MAX_QUERY_COMBINATIONS` (4096) combinations, or more than
-  `MAX_QUERY_POLICY_EVALUATIONS` (16,384) divided by the number of deciding
-  policies, is an error, which the supervisor turns into a denial with that
-  reason. Audit paths use the same combined decision.
+  a policy computes a key. A request is evaluated only against the policies
+  that can apply to `HttpRequest`, and each combination evaluates each of
+  them, so more than `MAX_QUERY_COMBINATIONS` (4096) combinations, or more
+  than `MAX_QUERY_POLICY_EVALUATIONS` (16,384) divided by the number of
+  deciding policies that can apply to `HttpRequest`, is an error, which the
+  supervisor turns into a hard denial with that reason. `NetworkConnect` and
+  filesystem policies, such as the gateway's denials, do not count. Audit
+  paths use the same combined decision.
   Staged comparisons use a separate combination budget; exceeding it or
   encountering an evaluation error skips the comparison and preserves the
   enforcing decision.
@@ -285,6 +289,12 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   endpoint, as YAML applies the rules of every matching endpoint while the
   selected endpoint's enforcement decides whether a denial blocks; an audit
   path beside enforced policies is reported as a warning.
+- `@guardrail` (no value) marks an enforced `forbid` whose denials block on
+  every path: `L7Evaluation::guardrail` reports one, and the supervisor makes
+  it a hard denial, so an audit path does not forward it. The gateway marks
+  each enforced `forbid` of the gateway-wide layer with
+  `composition::mark_guardrails` before composing, so a sandbox's own audit
+  path cannot weaken a gateway-wide forbid.
   `@enforcement("staged")` marks a policy that never changes a path's mode
   and never decides: `CedarEngine` decides with the deciding policies (all
   but staged), and reports a staged decision only when adding the staged

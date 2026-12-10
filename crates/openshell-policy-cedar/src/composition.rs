@@ -76,6 +76,54 @@ fn positional_index(id: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Marks every enforced `forbid` of `src` as a guardrail.
+///
+/// A guardrail blocks requests on every path, audit paths included; see
+/// [`crate::GUARDRAIL_ANNOTATION`]. Staged and audit forbids, and forbids
+/// already marked, are left as written. Text with nothing to mark is returned
+/// unchanged; otherwise each policy keeps its own text, and comments between
+/// policies are dropped.
+///
+/// The gateway marks the gateway-wide layer before composing it, so a
+/// sandbox's own audit path cannot turn a gateway-wide forbid into a logged
+/// denial.
+///
+/// # Errors
+///
+/// Returns an error if `src` exceeds the source bounds or does not parse.
+pub fn mark_guardrails(src: &str) -> Result<String, CedarEngineError> {
+    let shape = check_policy_source(src)?;
+    with_stack(shape.load_stack(), || {
+        let set =
+            PolicySet::from_str(src).map_err(|e| CedarEngineError::PolicyParse(Box::new(e)))?;
+        let mut policies: Vec<&Policy> = set.policies().collect();
+        policies.sort_by_key(|policy| positional_index(policy.id().as_ref()));
+        let unmarked = |policy: &Policy| {
+            policy.effect() == Effect::Forbid
+                && policy.annotation(crate::GUARDRAIL_ANNOTATION).is_none()
+                && policy
+                    .annotation("enforcement")
+                    .is_none_or(|enforcement| enforcement == "enforce")
+        };
+        if !policies.iter().any(|policy| unmarked(policy)) {
+            return Ok(src.to_string());
+        }
+        let mut text = policies
+            .iter()
+            .map(|policy| {
+                if unmarked(policy) {
+                    format!("@{}\n{policy}", crate::GUARDRAIL_ANNOTATION)
+                } else {
+                    policy.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(LAYER_SEPARATOR);
+        text.push('\n');
+        Ok(text)
+    })
+}
+
 /// Composes the union of policy-set `layers`, in the order given.
 ///
 /// Layers that hold no policy are left out, so composing one non-empty

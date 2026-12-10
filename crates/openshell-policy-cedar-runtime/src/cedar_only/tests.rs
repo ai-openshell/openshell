@@ -2256,6 +2256,44 @@ fn query_over_the_combination_cap_is_a_hard_denial_with_a_reason() {
     assert!(allowed, "the cap itself is evaluated");
 }
 
+#[test]
+fn a_guardrail_denial_is_hard_and_names_its_policy() {
+    let engine = CedarOnlyEngine::from_policy_str(
+        r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@guardrail @id("fleet/no-delete")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "DELETE" };
+@enforcement("audit") @id("own/no-put")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "PUT" };
+"#,
+    )
+    .expect("policy parses");
+    let tunnel = engine.l7_handle(engine.current_generation());
+    let decide = |method| {
+        tunnel
+            .evaluate_request(&ctx(), &request(method, "/download"))
+            .expect("request evaluates")
+    };
+
+    let delete = decide("DELETE");
+    assert!(!delete.allowed);
+    assert!(delete.hard, "blocked on the audit endpoint too");
+    assert_eq!(delete.matched_policies, ["fleet/no-delete"]);
+
+    let put = decide("PUT");
+    assert!(!put.allowed);
+    assert!(!put.hard, "an audit forbid is logged on the audit endpoint");
+    assert!(decide("GET").allowed);
+}
+
 /// A connect permit and an HTTP forbid that name `/usr/bin/python3`
 /// through its symlink aliases only.
 const ALIAS_POLICY: &str = r#"

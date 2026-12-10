@@ -1854,7 +1854,10 @@ pub fn cedar_policy_entries(
 /// Composes a Cedar sandbox's effective source from the gateway-wide layer
 /// and its own layer: the union of their policies.
 ///
-/// With an empty gateway-wide layer the result is `local` unchanged.
+/// Each enforced `forbid` of the gateway-wide layer is marked `@guardrail`,
+/// so it blocks on every path, audit paths the sandbox's own policy declares
+/// included. With an empty gateway-wide layer the result is `local`
+/// unchanged.
 ///
 /// # Errors
 ///

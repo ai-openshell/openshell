@@ -128,8 +128,9 @@ pub struct L7Decision {
     /// those whose deny rules matched. Empty when no policy decided it.
     pub matched_policies: Vec<String>,
     /// The request is refused in every enforcement mode, as a malformed
-    /// request is: under audit it is blocked, not forwarded. Set only by
-    /// [`Self::hard_deny`].
+    /// request is: under audit it is blocked, not forwarded. Set by
+    /// [`Self::hard_deny`], or by an engine whose policy requires the denial
+    /// in every mode.
     pub hard: bool,
 }
 

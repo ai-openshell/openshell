@@ -2569,6 +2569,34 @@ const GLOBAL_CEDAR_FAILURES_REPORTED: usize = 5;
 ///
 /// Middleware, endpoint settings, process identity, and Landlock settings
 /// stay with each sandbox, so a gateway-wide Cedar policy is Cedar text only.
+/// Rejects replacing the gateway-wide policy with one of the other format.
+///
+/// The gateway holds one gateway-wide policy, and each format's applies only
+/// to sandboxes of that format, so such a replacement would silently remove
+/// the gateway-wide policy from every sandbox of the previous format. The
+/// operator deletes it first. A stored Cedar policy a gateway without Cedar
+/// support cannot apply serves no sandbox, so it may be replaced.
+fn reject_cross_format_global_replacement(
+    previous: &ProtoSandboxPolicy,
+    next: &ProtoSandboxPolicy,
+) -> Result<(), Status> {
+    if previous.is_cedar() == next.is_cedar()
+        || (previous.is_cedar() && require_gateway_cedar_support(previous).is_err())
+    {
+        return Ok(());
+    }
+    let (current, proposed) = if previous.is_cedar() {
+        ("Cedar", "YAML")
+    } else {
+        ("YAML", "Cedar")
+    };
+    Err(Status::failed_precondition(format!(
+        "the gateway-wide policy is {current}, and it applies only to {current} sandboxes; \
+         replacing it with a {proposed} policy would remove it from them. Delete it first \
+         with `openshell policy delete --global`"
+    )))
+}
+
 fn validate_global_cedar_fields(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
     let extra = [
         ("filesystem", policy.filesystem.is_some()),
@@ -4593,21 +4621,15 @@ async fn handle_update_config_inner(
             let previous_global = decode_policy_from_global_settings(
                 &load_global_settings(state.store.as_ref()).await?,
             )?;
+            if let Some(previous) = previous_global.as_ref() {
+                reject_cross_format_global_replacement(previous, &new_policy)?;
+            }
             validate_global_change_for_cedar_sandboxes(
                 state,
                 previous_global.as_ref(),
                 Some(&new_policy),
             )
             .await?;
-            if previous_global
-                .as_ref()
-                .is_some_and(|previous| !previous.is_cedar())
-                && new_policy.is_cedar()
-            {
-                // YAML sandboxes compose provider rules again once a
-                // gateway-wide YAML policy stops replacing their policies.
-                validate_provider_composition_for_existing_sandboxes(state).await?;
-            }
 
             let payload = new_policy.encode_to_vec();
             let hash = deterministic_policy_hash(&new_policy);
