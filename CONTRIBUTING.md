@@ -342,15 +342,12 @@ For native Windows, use the [Windows build and runtime instructions](WINDOWS.md)
 ```bash
 # One-time trust
 mise trust
-
-# Run a standalone gateway for local development
-mise run gateway
 ```
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
-`experimental` feature flag. Standalone launchers such as `mise run gateway`
-and direct Cargo builds leave it off unless you pass `--features experimental`;
+`experimental` feature flag. Direct Cargo builds leave it off unless you pass
+`--features experimental`;
 prerelease and stable builds leave it off as well.
 
 Workspace builds select the Cedar runtime member and unify its shared policy
@@ -435,10 +432,9 @@ These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
-| `mise run gateway`   | Run a standalone gateway for local development          |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
-| `mise run e2e`       | Default end-to-end test lane                            |
+| `mise run e2e:kubernetes` | End-to-end tests against a Helm-deployed gateway   |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
 | `mise run docs`      | Validate Fern docs locally                              |
 | `mise run helm:docs` | Regenerate the Helm chart README                        |

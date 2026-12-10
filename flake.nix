@@ -51,7 +51,7 @@
           cargo-auditable
           cargo-deny
           cargo-nextest
-          # Build and inspect ext4 images in VM driver tests.
+          # The gateway's e2fsprogs preflight (openshell_core::e2fsprogs).
           e2fsprogs
           git
           # Required to find packages.

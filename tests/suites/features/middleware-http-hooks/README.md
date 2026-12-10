@@ -6,7 +6,7 @@ inputs, including the guard binary, with `nix run .#build-artifacts`, then run:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-middleware-http-hooks --installer deb \
+  --environment ubuntu-docker-rootful-middleware-http-hooks --installer binaries \
   --family features --package middleware-http-hooks
 ```
 

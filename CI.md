@@ -18,30 +18,27 @@ workflow families:
 | Nix and `tmachine` validation | Release Dev builds exact-revision artifacts and test archives, then runs the suites in disposable guests |
 | Windows compatibility | Opt-in Windows MSVC x64 and ARM64 jobs; main and manual runs also build release binaries |
 | Integrated revision validation | Required statuses on merge-group SHAs before `main` advances |
-| Published artifact validation | Release workflows and post-publish release canaries |
+| Published artifact validation | Release workflows |
 | Security analysis | Required dependency and deployment gates plus informational reports described below |
 
 This is not yet the full target state. The project is migrating integration and
 Linux installation testing from `mise` tasks and workflow-local shell harnesses
 to Nix-built artifacts and `tmachine` wherever the runner can represent the
-environment. Today that path is limited to release conformance. `TESTING.md`
+environment. `TESTING.md`
 defines the desired gates, matrices, migration phases, and deferred decisions.
 This document should describe a migration step as complete only after the
 workflow enforces it.
 
 ### Current tmachine implementation
 
-`.github/workflows/conformance.yml` is the first implementation of this model.
-It downloads exact-revision binaries and OCI image artifacts, uses
-`nix run .#build-artifacts-test-archives` to package the test suite, and fans out
-`nix run .#tmachine -- test <scenario> <testsuite>` on KVM-enabled runners. The
-workflow caches prepared disks, while `tmachine` gives each test a fresh writable
-overlay. The Docker and Podman scenarios no longer run here: they live in
-`ai-openshell/desktop`.
-
-This workflow is not a required pull-request
-or merge-queue gate. Branch E2E, Kubernetes, and Windows
-workflows continue to provide the coverage that has not migrated to tmachine.
+`.github/workflows/e2e-suites.yml` implements this model. It downloads
+exact-revision binaries and OCI image artifacts and runs one job per row of
+`tests/suites/ci-matrix.yaml` on KVM-enabled runners, through
+`openshell-test-runner run --matrix`. The workflow caches prepared disks, while
+`tmachine` gives each run a fresh writable overlay. Core's rows use the k3s
+environments; the Docker and Podman rows live in `ai-openshell/desktop`.
+The Kubernetes and Windows workflows provide the coverage that has not migrated
+to tmachine.
 
 The desired merge matrix, release-validation model, and migration sequence are
 defined in [TESTING.md](TESTING.md). They describe target behavior and do not
@@ -235,8 +232,8 @@ The `OpenShell / E2E` required status is evaluated from the `Core E2E result` jo
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
-names one disruption. CI runs `gateway-restart`, which restarts the gateway. The
-`upgrade` disruption has no CI rows while package builds are out of CI.
+names one disruption. `continuity/gateway-restart`, which restarts the
+gateway, has no CI row: only the `binaries` installer provides its disruption.
 
 The GitHub ruleset should require the `OpenShell / ...` statuses published by
 `Required CI Gates` plus the direct `OpenShell / Trivy Changes` result, not the
@@ -400,8 +397,9 @@ Set `needs: security` on a downstream promotion job to require successful scans.
 `Release` and `Pre-release` share `release-build.yml` and `release-publish.yml`.
 Pre-release builds, then publishes and calls `release-qualification.yml` in
 parallel within the same run, using native job dependencies.
-Its platform package artifacts are uploaded after versioned images and the chart,
-so the installer can use them while qualification runs or after it fails.
+Its release assets (binaries, checksums and the Homebrew formula) are uploaded
+after versioned images and the chart, so the installer can use them while
+qualification runs or after it fails.
 Stable release publication pushes the public `proto/` module to
 `buf.build/openshell/core`, labeled with the release tag (for example,
 `v0.1.7`) and linked to the release source commit. Prereleases do not publish
