@@ -76,6 +76,8 @@ The local gateway auto-detects an available runtime. To pin one, set `compute_dr
 | MicroVM | Host virtualization: Hypervisor.framework on macOS or KVM on Linux. |
 | [Windows MXC](#windows) | Native Windows x64 or ARM64 with MXC 1.0.0 and a host that passes the ProcessContainer capability probe. Development; not production-qualified. |
 
+The Debian, RPM, and snap packages do not include the Docker, Podman, or MicroVM compute drivers. The gateway launches these drivers from `/usr/libexec/openshell`, `/usr/local/libexec/openshell`, or the `driver_dir` set in `[openshell.gateway]`, so install the driver binary for your runtime into one of those locations before you create a sandbox.
+
 ## Windows
 
 Build native Windows x64 or ARM64 binaries from the
