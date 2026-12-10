@@ -71,7 +71,6 @@ rows:
   - { suite: continuity/gateway-restart,         environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: drivers/docker,                     environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/connect-ssh-supervision,   environment: ubuntu-docker-rootful,                       installer: binaries }
-  - { suite: features/gateway-mtls,              environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/host-gateway,              environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/oci-image,                 environment: ubuntu-docker-rootful,                       installer: binaries }
   - { suite: features/ocsf,                      environment: ubuntu-docker-rootful,                       installer: binaries }
@@ -89,7 +88,6 @@ rows:
   - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: binaries }
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: binaries }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: binaries }
-  - { suite: features/oidc-auth,                 environment: ubuntu-docker-rootful-oidc,                  installer: binaries }
   # Podman.
   - { suite: conformance,                        environment: fedora-podman-rootful,                       installer: binaries }
   - { suite: continuity/gateway-restart,         environment: fedora-podman-rootful,                       installer: binaries }

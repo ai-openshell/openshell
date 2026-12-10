@@ -378,7 +378,7 @@ jobs:
   # downstream repositories can test a fix from any branch. The token of a fork
   # PR cannot write packages, so those runs keep the Actions artifacts only.
   publish-test-inputs:
-    needs: [pr_metadata, prepare-integration, build-conformance]
+    needs: [pr_metadata, prepare-integration, build-conformance, build-external-drivers]
     if: needs.pr_metadata.outputs.run_integration == 'true' && github.event.pull_request.head.repo.fork != true
     permissions:
       actions: read
