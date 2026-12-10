@@ -156,3 +156,24 @@ type = "firecracker"
   resolves the supervisor endpoint automatically.
 - See [`docs/how-it-works/gateways/configuration.mdx`](../../docs/how-it-works/gateways/configuration.mdx)
   for the full gateway configuration reference.
+
+## Scheduling
+
+Placement runs in memory over the scheduler's live node view
+(`openshell-sandboxd-scheduler`) before making any RPC:
+
+1. **Filter** to connected, non-draining nodes with a supported runtime backend
+   and enough free instance slots, vCPUs, CPU millis, memory (plus 32 MiB host
+   overhead), and disk.
+2. **Rank** candidates in order:
+   1. **Image cache hit** — nodes that already have the workload image digest
+      cached.
+   2. **Workspace fair share** — nodes where the workspace holds fewer than
+      `ceil(max_instances / active_workspaces)` slots.
+   3. **Tightest fit** — least remaining free memory, then least remaining free
+      CPU millis (bin-packing).
+   4. **Node name** — deterministic tie-breaker.
+3. **Reserve** — the scheduler tries ranked nodes in order. Each
+   `openshell-sandboxd` daemon atomically reserves capacity and remains
+   authoritative; if a node refuses, placement falls through to the next ranked
+   candidate.
