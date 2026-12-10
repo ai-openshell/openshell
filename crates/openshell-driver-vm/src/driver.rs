@@ -20,11 +20,11 @@ use crate::lifecycle::{
 };
 use crate::rootfs::{
     clone_or_copy_sparse_file, create_ext4_image_from_dir_with_size, create_rootfs_image_from_dir,
-    ext4_image_has_directory, extract_host_supervisor, extract_rootfs_archive_to,
-    prepare_sandbox_rootfs_from_image_root, recover_rootfs_image, remove_rootfs_image_file,
-    sandbox_guest_init_path, sandbox_guest_runtime_identity, sandbox_guest_user_ids_from_image,
-    sandbox_guest_user_ids_from_overlay_image, set_rootfs_image_file_mode,
-    validate_host_supervisor, write_rootfs_image_file,
+    ext4_filesystem_size_bytes, ext4_image_has_directory, extract_host_supervisor,
+    extract_rootfs_archive_to, prepare_sandbox_rootfs_from_image_root, recover_rootfs_image,
+    remove_rootfs_image_file, sandbox_guest_init_path, sandbox_guest_runtime_identity,
+    sandbox_guest_user_ids_from_image, sandbox_guest_user_ids_from_overlay_image,
+    set_rootfs_image_file_mode, validate_host_supervisor, write_rootfs_image_file,
 };
 use crate::runtime::VmBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -3674,20 +3674,10 @@ impl VmDriver {
                 // metadata errors still go through the preservation checks.
                 fs::create_dir_all(&staging_dir).map_err(|error| error.to_string())?;
                 let staging_overlay = staging_dir.join(SANDBOX_OVERLAY_IMAGE);
-                prepare_sandbox_overlay_image(
-                    &template_path,
-                    &staging_overlay,
-                    preparation,
-                    overlay_size_bytes,
-                )?;
+                prepare_sandbox_overlay_image(&template_path, &staging_overlay, preparation)?;
                 fs::rename(&staging_overlay, &overlay_disk).map_err(|error| error.to_string())
             } else {
-                prepare_sandbox_overlay_image(
-                    &template_path,
-                    &overlay_disk,
-                    preparation,
-                    overlay_size_bytes,
-                )
+                prepare_sandbox_overlay_image(&template_path, &overlay_disk, preparation)
             }
         })
         .await
@@ -7572,24 +7562,35 @@ fn create_sandbox_overlay_image_from_template(
     clone_or_copy_sparse_file(template_path, overlay_disk)
 }
 
+/// Create the sandbox's overlay from the template, or keep the existing one.
+///
+/// The configured `overlay_disk_mib` sizes only a new overlay. A preserved
+/// overlay is checked against its own filesystem, so changing the configured
+/// size does not stop existing sandboxes from starting, and an operator can
+/// grow a stopped sandbox's disk offline (`truncate`, then `resize2fs`). The
+/// check rejects a file that cannot hold the filesystem it carries, such as a
+/// truncated or half-copied disk; `recover_rootfs_image` then checks the
+/// filesystem itself before the driver touches it.
 fn prepare_sandbox_overlay_image(
     template_path: &Path,
     overlay_disk: &Path,
     preparation: OverlayPreparation,
-    expected_size_bytes: u64,
 ) -> Result<(), String> {
     if preparation == OverlayPreparation::PreserveExisting {
         match fs::metadata(overlay_disk) {
-            Ok(metadata) if metadata.is_file() && metadata.len() == expected_size_bytes => {
-                return Ok(());
-            }
             Ok(metadata) if metadata.is_file() => {
-                return Err(format!(
-                    "existing overlay disk '{}' has size {}, expected {}",
-                    overlay_disk.display(),
-                    metadata.len(),
-                    expected_size_bytes
-                ));
+                let filesystem_bytes = ext4_filesystem_size_bytes(overlay_disk)
+                    .map_err(|err| format!("existing overlay disk is unusable: {err}"))?;
+                if metadata.len() < filesystem_bytes {
+                    return Err(format!(
+                        "existing overlay disk '{}' is {} bytes, smaller than the {} bytes \
+                         its ext4 filesystem needs",
+                        overlay_disk.display(),
+                        metadata.len(),
+                        filesystem_bytes
+                    ));
+                }
+                return Ok(());
             }
             Ok(_) => {
                 return Err(format!(
@@ -11314,22 +11315,148 @@ mod tests {
 
     #[test]
     fn prepare_sandbox_overlay_preserves_existing_overlay_on_start() {
+        // A preserved overlay must now carry an ext4 superblock, so this uses
+        // a disk that holds one rather than arbitrary bytes.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, created, created);
+
+        result.expect("preserve existing overlay");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    const FAKE_EXT4_BLOCK_SIZE: u64 = 4096;
+
+    /// Write a sparse file of `file_len` bytes holding just an ext4 superblock
+    /// for a filesystem of `filesystem_blocks` 4 KiB blocks, then a marker
+    /// so a test can tell this disk from the template.
+    fn write_fake_ext4_disk(path: &Path, filesystem_blocks: u32, file_len: u64) {
+        let mut superblock = [0_u8; 1024];
+        superblock[0x04..0x08].copy_from_slice(&filesystem_blocks.to_le_bytes());
+        superblock[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+        superblock[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+        let mut bytes = vec![0_u8; 1024];
+        bytes.extend_from_slice(&superblock);
+        bytes.extend_from_slice(b"saved-overlay");
+        std::fs::write(path, &bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(file_len)
+            .unwrap();
+    }
+
+    /// Resume a sandbox whose overlay holds a filesystem of
+    /// `filesystem_blocks` in a file of `file_len` bytes, while the driver is
+    /// configured with an `overlay_disk_mib` of `configured_bytes`. The
+    /// configured size no longer reaches the check for a preserved overlay;
+    /// the tests keep it to show which configuration each case covers.
+    fn resume_fake_overlay(
+        filesystem_blocks: u32,
+        file_len: u64,
+        _configured_bytes: u64,
+    ) -> (PathBuf, Result<(), String>) {
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
         let template = base.join("template.ext4");
         let overlay = base.join("overlay.ext4");
         std::fs::write(&template, b"fresh-overlay").unwrap();
-        std::fs::write(&overlay, b"saved-overlay").unwrap();
-
-        prepare_sandbox_overlay_image(
+        write_fake_ext4_disk(&overlay, filesystem_blocks, file_len);
+        let result = prepare_sandbox_overlay_image(
             &template,
             &overlay,
             OverlayPreparation::PreserveExisting,
-            "saved-overlay".len() as u64,
-        )
-        .expect("preserve existing overlay");
+        );
+        (base, result)
+    }
 
-        assert_eq!(std::fs::read(&overlay).unwrap(), b"saved-overlay");
+    fn assert_overlay_kept(base: &Path, file_len: u64) {
+        let overlay = std::fs::read(base.join("overlay.ext4")).unwrap();
+        assert_eq!(overlay.len() as u64, file_len);
+        assert_eq!(
+            &overlay[2048..2048 + "saved-overlay".len()],
+            b"saved-overlay"
+        );
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_after_the_driver_default_grows() {
+        // Created under a 1 MiB default; the operator has since raised it.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, created, 2 * created);
+
+        result.expect("an existing sandbox must still start after the default changes");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_after_the_driver_default_shrinks() {
+        // Created under a 4 MiB default; the operator has since lowered it.
+        let created = 1024 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(1024, created, created / 4);
+
+        result.expect("an existing sandbox must still start after the default changes");
+        assert_overlay_kept(&base, created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_keeps_an_overlay_grown_offline() {
+        // The operator grew the stopped sandbox's file. Whether or not the
+        // filesystem has been resized to fill it yet, the disk is sound.
+        let created = 256 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, 4 * created, created);
+
+        result.expect("a disk larger than its filesystem is kept");
+        assert_overlay_kept(&base, 4 * created);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_rejects_a_disk_smaller_than_its_filesystem() {
+        // A truncated or half-copied disk: the filesystem runs past the end,
+        // even though the file happens to match the configured size.
+        let truncated = 128 * FAKE_EXT4_BLOCK_SIZE;
+        let (base, result) = resume_fake_overlay(256, truncated, truncated);
+
+        let error = result.expect_err("a truncated overlay must not be used");
+        assert!(error.contains(&truncated.to_string()), "{error}");
+        assert!(
+            error.contains(&(256 * FAKE_EXT4_BLOCK_SIZE).to_string()),
+            "{error}"
+        );
+        assert_overlay_kept(&base, truncated);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn prepare_sandbox_overlay_rejects_a_disk_without_an_ext4_filesystem() {
+        let base = unique_temp_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let template = base.join("template.ext4");
+        let overlay = base.join("overlay.ext4");
+        std::fs::write(&template, b"fresh-overlay").unwrap();
+        std::fs::write(&overlay, b"unreadable partial overlay").unwrap();
+
+        let error = prepare_sandbox_overlay_image(
+            &template,
+            &overlay,
+            OverlayPreparation::PreserveExisting,
+        )
+        .expect_err("a disk without an ext4 superblock must not be used");
+
+        assert!(error.contains("not an ext4 filesystem"), "{error}");
+        assert_eq!(
+            std::fs::read(&overlay).unwrap(),
+            b"unreadable partial overlay"
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }
@@ -11342,13 +11469,8 @@ mod tests {
         let overlay = base.join("overlay.ext4");
         std::fs::write(&template, b"fresh-overlay").unwrap();
 
-        prepare_sandbox_overlay_image(
-            &template,
-            &overlay,
-            OverlayPreparation::PreserveExisting,
-            "fresh-overlay".len() as u64,
-        )
-        .expect("create missing overlay");
+        prepare_sandbox_overlay_image(&template, &overlay, OverlayPreparation::PreserveExisting)
+            .expect("create missing overlay");
 
         assert_eq!(std::fs::read(&overlay).unwrap(), b"fresh-overlay");
 

@@ -367,6 +367,66 @@ pub fn set_rootfs_image_file_mode(
     )
 }
 
+const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
+const EXT4_SUPERBLOCK_SIZE: usize = 1024;
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x80;
+/// ext4 block sizes run from 1 KiB (`s_log_block_size` 0) to 64 KiB (6).
+const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
+
+/// Read the size of the ext4 filesystem in `image_path` from its superblock.
+///
+/// This is the filesystem's own size, which can be smaller than the image file
+/// once the file has been grown and before the filesystem is resized to fill it.
+pub fn ext4_filesystem_size_bytes(image_path: &Path) -> Result<u64, String> {
+    let mut file =
+        File::open(image_path).map_err(|e| format!("open {}: {e}", image_path.display()))?;
+    file.seek(SeekFrom::Start(EXT4_SUPERBLOCK_OFFSET))
+        .map_err(|e| format!("seek {}: {e}", image_path.display()))?;
+    let mut superblock = [0_u8; EXT4_SUPERBLOCK_SIZE];
+    file.read_exact(&mut superblock).map_err(|e| {
+        format!(
+            "{} is too short to hold an ext4 superblock: {e}",
+            image_path.display()
+        )
+    })?;
+
+    let le_u16 = |offset: usize| u16::from_le_bytes([superblock[offset], superblock[offset + 1]]);
+    let le_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            superblock[offset],
+            superblock[offset + 1],
+            superblock[offset + 2],
+            superblock[offset + 3],
+        ])
+    };
+
+    if le_u16(0x38) != EXT4_SUPER_MAGIC {
+        return Err(format!(
+            "{} is not an ext4 filesystem",
+            image_path.display()
+        ));
+    }
+    let log_block_size = le_u32(0x18);
+    if log_block_size > EXT4_MAX_LOG_BLOCK_SIZE {
+        return Err(format!(
+            "{} has an invalid ext4 block size (s_log_block_size {log_block_size})",
+            image_path.display()
+        ));
+    }
+    let block_size = 1024_u64 << log_block_size;
+    let mut block_count = u64::from(le_u32(0x04));
+    if le_u32(0x60) & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
+        block_count |= u64::from(le_u32(0x150)) << 32;
+    }
+    block_count.checked_mul(block_size).ok_or_else(|| {
+        format!(
+            "{} has an ext4 size that overflows ({block_count} blocks of {block_size} bytes)",
+            image_path.display()
+        )
+    })
+}
+
 /// Replay the ext4 journal and repair automatically correctable filesystem
 /// state before the driver mutates a preserved guest disk offline.
 pub fn recover_rootfs_image(image_path: &Path) -> Result<(), String> {
@@ -1632,6 +1692,97 @@ mod tests {
             .expect("create ext4 image");
 
         recover_rootfs_image(&image).expect("recover clean ext4 image");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext4_filesystem_size_matches_a_formatted_image_and_survives_growing_the_file() {
+        if e2fs_command("mke2fs").is_err() {
+            return;
+        }
+
+        let dir = unique_temp_dir();
+        let source = dir.join("source");
+        let image = dir.join("overlay.ext4");
+        fs::create_dir_all(source.join("upper")).expect("create source upperdir");
+        create_ext4_image_from_dir_with_size(&source, &image, 64 * 1024 * 1024)
+            .expect("create ext4 image");
+
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            64 * 1024 * 1024
+        );
+
+        // Growing the file leaves the filesystem's own size alone.
+        File::options()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            64 * 1024 * 1024
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_superblock(path: &Path, edit: impl FnOnce(&mut [u8; 1024])) {
+        let mut superblock = [0_u8; 1024];
+        superblock[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+        edit(&mut superblock);
+        let mut bytes = vec![0_u8; 1024];
+        bytes.extend_from_slice(&superblock);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn ext4_filesystem_size_reads_the_high_block_count_only_for_64bit_filesystems() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.ext4");
+        let with_high_word = |superblock: &mut [u8; 1024]| {
+            superblock[0x04..0x08].copy_from_slice(&5_u32.to_le_bytes());
+            superblock[0x18..0x1c].copy_from_slice(&2_u32.to_le_bytes());
+            superblock[0x150..0x154].copy_from_slice(&1_u32.to_le_bytes());
+        };
+
+        write_superblock(&image, with_high_word);
+        assert_eq!(ext4_filesystem_size_bytes(&image).unwrap(), 5 * 4096);
+
+        write_superblock(&image, |superblock| {
+            with_high_word(superblock);
+            superblock[0x60..0x64].copy_from_slice(&0x80_u32.to_le_bytes());
+        });
+        assert_eq!(
+            ext4_filesystem_size_bytes(&image).unwrap(),
+            ((1_u64 << 32) + 5) * 4096
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext4_filesystem_size_rejects_images_that_are_not_ext4() {
+        let dir = unique_temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.ext4");
+
+        fs::write(&image, b"short").unwrap();
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("too short"), "{error}");
+
+        fs::write(&image, vec![0_u8; 4096]).unwrap();
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("not an ext4 filesystem"), "{error}");
+
+        write_superblock(&image, |superblock| {
+            superblock[0x18..0x1c].copy_from_slice(&7_u32.to_le_bytes());
+        });
+        let error = ext4_filesystem_size_bytes(&image).unwrap_err();
+        assert!(error.contains("invalid ext4 block size"), "{error}");
 
         let _ = fs::remove_dir_all(&dir);
     }
