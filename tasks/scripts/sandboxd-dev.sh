@@ -38,9 +38,13 @@ ensure_kernel() {
   local kernel
   kernel="$(find "${KERNEL_DIR}" -maxdepth 1 -name "vmlinux-openshell-*-${arch}" 2>/dev/null | head -n 1 || true)"
   if [[ -z "${kernel}" ]]; then
-    echo "==> Building pinned guest kernel for ${arch}..."
-    "${ROOT}/crates/openshell-sandboxd-backend-firecracker/guest/kernel/build-kernel.sh"
+    echo "==> Building pinned guest kernel for ${arch}..." >&2
+    "${ROOT}/crates/openshell-sandboxd-backend-firecracker/guest/kernel/build-kernel.sh" >&2
     kernel="$(find "${KERNEL_DIR}" -maxdepth 1 -name "vmlinux-openshell-*-${arch}" | head -n 1)"
+  fi
+  if [[ -z "${kernel}" ]]; then
+    echo "Error: guest kernel build did not produce ${KERNEL_DIR}/vmlinux-openshell-*-${arch}" >&2
+    exit 1
   fi
   echo "${kernel}"
 }
