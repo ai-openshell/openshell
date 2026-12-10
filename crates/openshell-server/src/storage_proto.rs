@@ -255,12 +255,16 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // Named sandbox runtime profiles add `SandboxTemplate.runtime` to the
+    // public schema and `DriverSandboxTemplate.runtime` to the driver schema
+    // the durable roots reach; both are additive fields on existing messages
+    // with their prior wire tags intact, so stored payloads keep decoding.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "2f980a92c00081b0166a8f157d859256f0d98777cc17d14cba93f40006c0d065";
+        "0988bf39639487c1632d3df5d9932e18b99ced2448109219c96a366025303b6d";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "00f10c91b6d0e531cdcba03e09540fa5725be22eb5573ff1fa71c0fae411238f";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these
