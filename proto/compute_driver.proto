@@ -378,6 +378,9 @@ message DriverSandboxTemplate {
   // map this portable intent to their compute platform; when unset, the
   // driver's configured default applies.
   optional bool user_namespaces = 13;
+  // Optional named runtime profile requested by the caller. When unset, the
+  // driver's configured default_runtime (or implicit default) applies.
+  string runtime = 14;
 }
 
 // Typed compute-resource requirements.

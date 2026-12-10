@@ -226,6 +226,57 @@ pub enum SupervisorTopology {
     Workspace,
 }
 
+/// Which scheduler places sandboxes for the Kubernetes compute driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesScheduler {
+    /// Standard Kubernetes scheduling (Pods / CRDs).
+    #[default]
+    Kubernetes,
+}
+
+/// Configuration for a `type = "pod"` runtime profile under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodRuntimeConfig {
+    /// Optional Kubernetes `runtimeClassName` applied to sandbox pods using
+    /// this runtime. Empty string falls back to `default_runtime_class_name`.
+    pub runtime_class_name: String,
+}
+
+/// Named runtime profile configured under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum KubernetesRuntimeConfig {
+    /// Agent Sandbox CR / Pod runtime with optional Kubernetes `RuntimeClass`.
+    Pod(PodRuntimeConfig),
+}
+
+/// Runtime selected for a single sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedRuntime<'a> {
+    /// No named runtime was requested or configured as `default_runtime`; use
+    /// the implicit default Pod path.
+    DefaultPod,
+    /// A named runtime from `[openshell.drivers.kubernetes.runtimes]`.
+    Named {
+        name: &'a str,
+        config: &'a KubernetesRuntimeConfig,
+    },
+}
+
+impl<'a> ResolvedRuntime<'a> {
+    #[must_use]
+    pub fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::DefaultPod => None,
+            Self::Named { name, .. } => Some(name),
+        }
+    }
+}
+
 /// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -560,6 +611,15 @@ pub struct KubernetesComputeConfig {
     /// When empty and `sandbox_uid` is set, defaults to the resolved UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_gid: Option<u32>,
+    /// Sandbox scheduler backend (`kubernetes` default).
+    pub scheduler: KubernetesScheduler,
+    /// Default runtime name from `runtimes` used when a sandbox request omits
+    /// `template.runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runtime: Option<String>,
+    /// Named runtime profiles available in this deployment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtimes: BTreeMap<String, KubernetesRuntimeConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -649,6 +709,9 @@ impl Default for KubernetesComputeConfig {
             provider_spiffe_workload_api_socket_path: String::new(),
             sandbox_uid: None,
             sandbox_gid: None,
+            scheduler: KubernetesScheduler::Kubernetes,
+            default_runtime: None,
+            runtimes: BTreeMap::new(),
         }
     }
 }
@@ -687,7 +750,67 @@ impl KubernetesComputeConfig {
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
+        self.validate_scheduler_and_runtimes()?;
         self.ipv6_egress_config().validate()
+    }
+
+    /// Validate `scheduler`, `default_runtime`, and `runtimes`.
+    pub fn validate_scheduler_and_runtimes(&self) -> Result<(), String> {
+        for (name, runtime) in &self.runtimes {
+            if !is_dns_label(name) {
+                return Err(format!(
+                    "kubernetes.runtimes key '{name}' must be a valid Kubernetes DNS label"
+                ));
+            }
+            match (self.scheduler, runtime) {
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Pod(_)) => {}
+            }
+        }
+        if let Some(default_name) = &self.default_runtime {
+            if default_name.trim().is_empty() {
+                return Err("kubernetes.default_runtime must not be empty".into());
+            }
+            if !self.runtimes.contains_key(default_name) {
+                return Err(format!(
+                    "kubernetes.default_runtime '{default_name}' is not defined in [openshell.drivers.kubernetes.runtimes]"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the runtime profile for a sandbox request.
+    pub fn resolve_runtime<'a>(
+        &'a self,
+        requested: Option<&str>,
+    ) -> Result<ResolvedRuntime<'a>, String> {
+        let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+        if let Some(name) = requested {
+            let Some((key, config)) = self.runtimes.get_key_value(name) else {
+                if self.runtimes.is_empty() {
+                    return Err(format!(
+                        "unknown runtime '{name}': no runtimes are configured under [openshell.drivers.kubernetes.runtimes]"
+                    ));
+                }
+                let available = self.runtimes.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "unknown runtime '{name}'; configured runtimes: {available}"
+                ));
+            };
+            return Ok(ResolvedRuntime::Named {
+                name: key.as_str(),
+                config,
+            });
+        }
+        if let Some(default_name) = &self.default_runtime
+            && let Some((key, config)) = self.runtimes.get_key_value(default_name)
+        {
+            return Ok(ResolvedRuntime::Named {
+                name: key.as_str(),
+                config,
+            });
+        }
+        Ok(ResolvedRuntime::DefaultPod)
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -2543,5 +2666,65 @@ mod tests {
         assert!(al.insert("ns2".to_string()));
         assert!(al.read().contains("ns2"));
         assert!(al.remove("ns1"));
+    }
+
+    #[test]
+    fn scheduler_and_runtimes_validation_and_resolution() {
+        let mut cfg = KubernetesComputeConfig::default();
+        assert_eq!(cfg.scheduler, KubernetesScheduler::Kubernetes);
+        assert_eq!(
+            cfg.resolve_runtime(None).unwrap(),
+            ResolvedRuntime::DefaultPod
+        );
+        assert!(cfg.resolve_runtime(Some("gvisor")).is_err());
+
+        // default_runtime must exist in runtimes.
+        cfg.default_runtime = Some("gvisor".into());
+        assert!(cfg.validate_configuration().is_err());
+
+        // Valid pod runtimes pass and resolve by name or default.
+        cfg.runtimes.insert(
+            "gvisor".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig {
+                runtime_class_name: "gvisor".into(),
+            }),
+        );
+        cfg.runtimes.insert(
+            "gpu".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig {
+                runtime_class_name: "nvidia".into(),
+            }),
+        );
+        assert!(cfg.validate_configuration().is_ok());
+
+        let resolved_default = cfg.resolve_runtime(None).unwrap();
+        assert_eq!(resolved_default.name(), Some("gvisor"));
+        let resolved_gpu = cfg.resolve_runtime(Some("gpu")).unwrap();
+        assert_eq!(resolved_gpu.name(), Some("gpu"));
+        assert!(cfg.resolve_runtime(Some("missing")).is_err());
+
+        // Invalid runtime key name is rejected.
+        cfg.runtimes.insert(
+            "Bad_Name".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig::default()),
+        );
+        assert!(cfg.validate_configuration().is_err());
+    }
+
+    #[test]
+    fn serde_round_trip_scheduler_and_runtimes() {
+        let raw = serde_json::json!({
+            "scheduler": "kubernetes",
+            "default_runtime": "gvisor",
+            "runtimes": {
+                "gvisor": { "type": "pod", "runtime_class_name": "gvisor" },
+                "default": { "type": "pod" }
+            }
+        });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(cfg.scheduler, KubernetesScheduler::Kubernetes);
+        assert_eq!(cfg.default_runtime.as_deref(), Some("gvisor"));
+        assert_eq!(cfg.runtimes.len(), 2);
+        assert!(cfg.validate_configuration().is_ok());
     }
 }

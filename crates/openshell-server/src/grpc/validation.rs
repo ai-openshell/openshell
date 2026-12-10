@@ -327,6 +327,7 @@ fn validate_sandbox_template(tmpl: &SandboxTemplate) -> Result<(), Status> {
     // String fields.
     for (field, value) in [
         ("spec.template.image", &tmpl.image),
+        ("spec.template.runtime", &tmpl.runtime),
         ("spec.template.runtime_class_name", &tmpl.runtime_class_name),
         ("spec.template.agent_socket", &tmpl.agent_socket),
     ] {

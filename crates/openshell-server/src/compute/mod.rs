@@ -8076,6 +8076,7 @@ fn driver_sandbox_template_from_public(
         platform_config: build_platform_config(template),
         driver_config: select_driver_config(&template.driver_config, driver_name)?,
         user_namespaces: template.user_namespaces,
+        runtime: template.runtime.clone(),
     })
 }
 
@@ -19777,12 +19778,14 @@ mod tests {
     fn driver_template_preserves_user_namespace_intent() {
         let template = SandboxTemplate {
             user_namespaces: Some(true),
+            runtime: "gvisor".to_string(),
             ..SandboxTemplate::default()
         };
         let driver_template = driver_sandbox_template_from_public(&template, "test")
             .expect("template conversion should succeed");
 
         assert_eq!(driver_template.user_namespaces, Some(true));
+        assert_eq!(driver_template.runtime, "gvisor");
         assert!(driver_template.platform_config.is_none());
     }
 
