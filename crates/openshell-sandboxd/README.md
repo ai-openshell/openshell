@@ -18,7 +18,7 @@ Requires a Linux host with `/dev/kvm`, `/dev/net/tun`, Docker, and `kind`
 kernel build toolchain for the first run).
 
 Create the `kind` cluster (builds/caches the pinned guest kernel under
-`.work/guest-kernel/` and creates ephemeral node-control mTLS Secrets):
+`.work/guest-kernel/`):
 
 ```shell
 mise run sandboxd:dev:up
@@ -88,57 +88,11 @@ IMAGE_REGISTRY=ghcr.io/<org>/openshell IMAGE_TAG=<tag> DOCKER_PUSH=1 mise run do
 IMAGE_REGISTRY=ghcr.io/<org>/openshell IMAGE_TAG=<tag> DOCKER_PUSH=1 mise run docker:build:sandboxd
 ```
 
-### 3. Provision node-control mTLS Secrets
+### 3. Install the Helm chart
 
-Create two Secrets from a dedicated node-control CA in your release namespace:
-
-- `openshell-sandboxd-server-tls` (`tls.crt`, `tls.key`, `ca.crt`, SAN `DNS:openshell-sandboxd`)
-- `openshell-sandboxd-client-tls` (`tls.crt`, `tls.key`, `ca.crt`, SAN `DNS:openshell-gateway`)
-
-```shell
-NAMESPACE=openshell
-mkdir -p .work/node-tls
-
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout .work/node-tls/ca.key -out .work/node-tls/ca.crt -days 365 \
-  -subj "/CN=openshell-sandboxd-ca"
-
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout .work/node-tls/server.key -out .work/node-tls/server.csr \
-  -subj "/CN=openshell-sandboxd"
-openssl x509 -req -in .work/node-tls/server.csr \
-  -CA .work/node-tls/ca.crt -CAkey .work/node-tls/ca.key -CAcreateserial \
-  -out .work/node-tls/server.crt -days 365 \
-  -extfile <(printf "subjectAltName=DNS:openshell-sandboxd\nextendedKeyUsage=serverAuth\n")
-
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout .work/node-tls/client.key -out .work/node-tls/client.csr \
-  -subj "/CN=openshell-gateway"
-openssl x509 -req -in .work/node-tls/client.csr \
-  -CA .work/node-tls/ca.crt -CAkey .work/node-tls/ca.key -CAcreateserial \
-  -out .work/node-tls/client.crt -days 365 \
-  -extfile <(printf "subjectAltName=DNS:openshell-gateway\nextendedKeyUsage=clientAuth\n")
-
-kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n "${NAMESPACE}" create secret generic openshell-sandboxd-server-tls \
-  --from-file=tls.crt=.work/node-tls/server.crt \
-  --from-file=tls.key=.work/node-tls/server.key \
-  --from-file=ca.crt=.work/node-tls/ca.crt
-kubectl -n "${NAMESPACE}" create secret generic openshell-sandboxd-client-tls \
-  --from-file=tls.crt=.work/node-tls/client.crt \
-  --from-file=tls.key=.work/node-tls/client.key \
-  --from-file=ca.crt=.work/node-tls/ca.crt
-```
-
-### 4. Install the Helm chart
-
-Pick a free IPv4 address in your cluster Service CIDR for
-`supervisor.clusterIP` and set it identically across `values-remote.yaml`:
+Create `values-remote.yaml` pointing at your pushed images:
 
 ```yaml
-supervisor:
-  clusterIP: "10.96.239.10"
-
 node:
   image:
     registry: "ghcr.io"
@@ -162,13 +116,6 @@ openshell:
       registry: "ghcr.io"
       repository: "<org>/openshell/supervisor"
       tag: "<tag>"
-    service:
-      clusterIP: "10.96.239.10"
-  gatewayConfig:
-    openshell.drivers.kubernetes:
-      sandboxd:
-        supervisor_endpoints:
-          - "10.96.239.10:5500"
 ```
 
 ```shell
