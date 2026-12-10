@@ -330,6 +330,23 @@ pub trait ObjectType {
     fn object_type() -> &'static str;
 }
 
+/// `data_migrations` marker for the legacy time payload rewrite.
+const LEGACY_TIME_MIGRATION: &str = "legacy_time_payloads";
+
+/// Rewrite one stored record, returning the new payload only when it changed.
+fn rewrite_legacy_record(
+    id: &str,
+    object_type: &str,
+    payload: &[u8],
+) -> PersistenceResult<Option<Vec<u8>>> {
+    let migrated = legacy_time_wire::migrate(object_type, payload).map_err(|error| {
+        PersistenceError::Migration(format!(
+            "failed to migrate {object_type} record {id}: {error}"
+        ))
+    })?;
+    Ok((migrated != payload).then_some(migrated))
+}
+
 pub fn migrate_legacy_time_fields(object_type: &str, payload: &[u8]) -> PersistenceResult<Vec<u8>> {
     legacy_time_wire::migrate(object_type, payload)
 }
