@@ -206,6 +206,64 @@ pub async fn oidc_browser_auth_flow(
 ) -> Result<OidcTokenBundle> {
     let discovery = discover(issuer, insecure).await?;
 
+    let tokens = browser_auth(
+        discovery,
+        client_id,
+        build_scopes(scopes),
+        insecure,
+        interactive_authorization_params(audience, force_fresh_login),
+    )
+    .await?;
+    Ok(bundle_from_oauth2_response(&tokens, issuer, client_id))
+}
+
+/// Authorize a public client for a provider without accessing the gateway login cache.
+pub(crate) async fn provider_browser_auth(
+    issuer: &str,
+    client_id: &str,
+    scopes: &[String],
+    profile_token_url: &str,
+) -> Result<String> {
+    use openshell_core::token_endpoint::normalize_token_endpoint;
+
+    let endpoint = |url, field| {
+        normalize_token_endpoint(url).map_err(|reason| miette::miette!("OIDC {field} {reason}"))
+    };
+    endpoint(issuer, "issuer")?;
+    let discovery = discover(issuer, false).await?;
+    let mut authorization_url =
+        parse_oidc_url(&discovery.authorization_endpoint, "authorization endpoint")?;
+    // An authorization endpoint may include fixed query parameters (RFC 6749 §3.1).
+    authorization_url.set_query(None);
+    endpoint(authorization_url.as_str(), "authorization endpoint")?;
+    if endpoint(&discovery.token_endpoint, "discovered token endpoint")?
+        != endpoint(profile_token_url, "profile refresh token endpoint")?
+    {
+        return Err(miette::miette!(
+            "the issuer's discovered token endpoint does not match the profile refresh token URL"
+        ));
+    }
+    let tokens = browser_auth(
+        discovery,
+        client_id,
+        scopes.iter().cloned().map(Scope::new).collect(),
+        false,
+        Vec::new(),
+    )
+    .await?;
+    tokens.refresh_token()
+        .filter(|token| !token.secret().trim().is_empty())
+        .map(|token| token.secret().clone())
+        .ok_or_else(|| miette::miette!("the issuer returned no refresh token. Check the client's scopes and consent settings and authorize again"))
+}
+
+async fn browser_auth(
+    discovery: OidcDiscovery,
+    client_id: &str,
+    scopes: Vec<Scope>,
+    insecure: bool,
+    params: Vec<(&str, String)>,
+) -> Result<BasicTokenResponse> {
     let listener = crate::callback::bind_callback_listener().await?;
     let redirect_uri = callback_redirect_uri(&listener)?;
 
@@ -223,15 +281,12 @@ pub async fn oidc_browser_auth_flow(
         .authorize_url(CsrfToken::new_random)
         .set_pkce_challenge(pkce_challenge);
 
-    for scope in build_scopes(scopes) {
+    for scope in scopes {
         auth_request = auth_request.add_scope(scope);
     }
 
     let (mut auth_url, csrf_token) = auth_request.url();
 
-    // After `gateway logout`, ask the IdP for a fresh login prompt so the user
-    // can switch browser identity. Ordinary repeated logins may reuse SSO.
-    let params = interactive_authorization_params(audience, force_fresh_login);
     {
         let mut query = auth_url.query_pairs_mut();
         for (key, value) in &params {
@@ -255,34 +310,26 @@ pub async fn oidc_browser_auth_flow(
         eprintln!("  Browser opened. Waiting for authentication...");
     }
 
-    let code = tokio::select! {
-        result = rx => {
-            result.map_err(|_| miette::miette!("OIDC callback channel closed unexpectedly"))?
-        }
-        () = tokio::time::sleep(AUTH_TIMEOUT) => {
-            return Err(miette::miette!(
-                "OIDC authentication timed out after {} seconds.\n\
-                 Try again with: openshell gateway login",
-                AUTH_TIMEOUT.as_secs()
-            ));
-        }
-    };
-
+    let result = tokio::time::timeout(AUTH_TIMEOUT, rx).await;
     server_handle.abort();
+    let code = result
+        .map_err(|_| {
+            miette::miette!(
+                "Browser authorization timed out after {} seconds",
+                AUTH_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|_| {
+            miette::miette!("Browser authorization was cancelled or the callback was invalid")
+        })?;
 
     let http = http_client(insecure);
-    let token_response = client
+    client
         .exchange_code(AuthorizationCode::new(code))
         .set_pkce_verifier(pkce_verifier)
         .request_async(&http)
         .await
-        .map_err(|e| miette::miette!("token exchange failed: {e}"))?;
-
-    Ok(bundle_from_oauth2_response(
-        &token_response,
-        issuer,
-        client_id,
-    ))
+        .map_err(|e| miette::miette!("token exchange failed: {e}"))
 }
 
 /// Run the OIDC Client Credentials flow (for CI/automation).
@@ -740,31 +787,22 @@ fn handle_oidc_callback(
         })
         .collect();
 
-    // Check for error response from the IdP.
-    if let Some(error) = params.get("error") {
-        let desc = params.get("error_description").map_or("", String::as_str);
-        debug!(error = %error, description = %desc, "OIDC auth error");
+    if params.get("state") != Some(&state.expected_state) {
+        return html_response(StatusCode::FORBIDDEN, "State parameter mismatch.");
+    }
+
+    if params.contains_key("error") {
         let _ = state.take_sender();
         return html_response(
             StatusCode::BAD_REQUEST,
-            &format!("Authentication failed: {error}. {desc}"),
+            "Authorization was declined or failed.",
         );
     }
 
-    let code = match params.get("code") {
-        Some(c) if !c.is_empty() => c,
-        _ => {
-            let _ = state.take_sender();
-            return html_response(StatusCode::BAD_REQUEST, "Missing authorization code.");
-        }
-    };
-
-    let received_state = params.get("state").map_or("", String::as_str);
-    if received_state != state.expected_state {
-        debug!("OIDC state mismatch");
+    let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
         let _ = state.take_sender();
-        return html_response(StatusCode::FORBIDDEN, "State parameter mismatch.");
-    }
+        return html_response(StatusCode::BAD_REQUEST, "Missing authorization code.");
+    };
 
     if let Some(sender) = state.take_sender() {
         let _ = sender.send(code.clone());
@@ -907,6 +945,25 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(async { client.get("https://127.0.0.1:1").send().await });
         assert!(result.is_err(), "connection to closed port should fail");
+    }
+
+    #[tokio::test]
+    async fn provider_authorization_rejects_mismatched_refresh_endpoint_before_sign_in() {
+        let server = MockServer::start().await;
+        let issuer = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+            })))
+            .mount(&server)
+            .await;
+        let error = provider_browser_auth(&issuer, "client", &[], &format!("{issuer}/different"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not match"));
     }
 
     #[tokio::test]
