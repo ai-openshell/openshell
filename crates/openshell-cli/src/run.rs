@@ -8,13 +8,14 @@ pub use crate::commands::common::{
     parse_key_value_pairs, parse_secret_material_env_pairs, warn_credential_env_vars,
 };
 use crate::commands::common::{
-    ProvisioningDisplay, ProvisioningStep, confirm_global_setting_delete,
+    ProvisioningDisplay, ProvisioningStep, SchedulingProgress, confirm_global_setting_delete,
     confirm_global_setting_takeover, format_epoch_ms, format_optional_epoch_ms,
     format_setting_value, format_timestamp, handle_platform_progress_event,
     is_provisioning_progress_event, non_empty_or, parse_cli_setting_value, parse_duration_to_ms,
-    phase_name, print_policy_merge_warnings, print_sandbox_header, print_sandbox_policy,
-    provisioning_blocker_message, provisioning_timeout_message, scrub_git_env, short_hash,
-    truncate_status_field,
+    phase_name, print_plain_step, print_policy_merge_warnings, print_sandbox_header,
+    print_sandbox_policy, provisioning_blocker_message, provisioning_timeout_message,
+    scrub_git_env, short_hash, truncate_status_field, unscheduled_condition_summary,
+    unscheduled_pod_condition,
 };
 pub use crate::commands::gateway::{
     gateway_add, gateway_info, gateway_info_not_configured, gateway_list, gateway_login,
@@ -150,6 +151,14 @@ impl ProgressOutput {
 
     fn is_plain(&self) -> bool {
         matches!(self, Self::Plain)
+    }
+}
+
+fn update_provisioning_blocker(last: &mut Option<String>, previous: &Sandbox, current: &Sandbox) {
+    let message = provisioning_blocker_message(current.status.as_ref());
+    // Keep the last diagnostic across sparse updates, except for a resolved scheduling wait.
+    if message.is_some() || unscheduled_pod_condition(previous).is_some() {
+        *last = message;
     }
 }
 
@@ -1441,6 +1450,7 @@ async fn sandbox_create_boxed(
     let mut provisional_container_exit_deadline: Option<Instant> = None;
     // Track whether we saw the gateway become ready (from log messages).
     let mut saw_gateway_ready = false;
+    let mut scheduling = SchedulingProgress::default();
 
     loop {
         // Timeout only when provisioning goes idle. VM first-create can spend
@@ -1498,10 +1508,8 @@ async fn sandbox_create_boxed(
             Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(s)) => {
                 let phase = SandboxPhase::try_from(s.phase()).unwrap_or(SandboxPhase::Unknown);
                 last_phase = s.phase();
+                update_provisioning_blocker(&mut last_condition_message, &last_sandbox, &s);
                 last_sandbox = s.clone();
-                if let Some(message) = provisioning_blocker_message(s.status.as_ref()) {
-                    last_condition_message = Some(message);
-                }
 
                 let main_process_result = has_main_process_result(&s);
                 if matches!(
@@ -1546,6 +1554,21 @@ async fn sandbox_create_boxed(
                     }
                     break;
                 }
+
+                let notice = unscheduled_pod_condition(&s).map(|condition| {
+                    let message = condition.message.trim();
+                    if message.is_empty() {
+                        condition.reason.trim()
+                    } else {
+                        message
+                    }
+                });
+                if let Some(d) = display.as_interactive_mut() {
+                    d.set_scheduling_notice(notice);
+                } else if display.is_plain() && scheduling.update_notice(notice) && notice.is_some()
+                {
+                    print_plain_step(provision_start, ProvisioningStep::WaitingToSchedule, notice);
+                }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Log(line)) => {
                 // Detect gateway readiness from log messages.
@@ -1554,6 +1577,9 @@ async fn sandbox_create_boxed(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) => {
+                if scheduling.skip_event(&ev, display.is_plain()) {
+                    continue;
+                }
                 let extends_timeout = is_provisioning_progress_event(&ev);
                 // Silent mode suppresses all progress output; only update
                 // the deadline when applicable.
@@ -2313,6 +2339,9 @@ where
     println!("  {} {}", "Id:".dimmed(), id);
     println!("  {} {}", "Name:".dimmed(), name);
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
+    if let Some(scheduling) = unscheduled_condition_summary(&sandbox) {
+        println!("  {} {}", "Scheduling:".dimmed(), scheduling);
+    }
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
             if !condition.status.eq_ignore_ascii_case("false") {
@@ -3645,6 +3674,7 @@ pub async fn sandbox_list(
             Ok(SandboxPhase::Deleting | SandboxPhase::Suspended) => phase.dimmed().to_string(),
             _ => phase.to_string(),
         };
+        let phase_display = format_sandbox_list_phase(phase_colored, sandbox);
         let created = format_epoch_ms(
             sandbox
                 .metadata
@@ -3665,11 +3695,19 @@ pub async fn sandbox_list(
             "{ws_cell}{:<name_width$}  {parent_cell}{:<created_width$}  {}",
             sandbox.object_name(),
             created,
-            phase_colored,
+            phase_display,
         );
     }
 
     Ok(())
+}
+
+fn format_sandbox_list_phase(phase_colored: String, sandbox: &Sandbox) -> String {
+    if let Some(summary) = unscheduled_condition_summary(sandbox) {
+        format!("{phase_colored} {}", format!("({summary})").dimmed())
+    } else {
+        phase_colored
+    }
 }
 
 fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
@@ -8153,6 +8191,7 @@ mod tests {
         service_endpoint_to_json, service_status_error, service_url_for_gateway,
         workspace_member_to_json,
     };
+    use crate::commands::common::pending_sandbox;
     use openshell_core::proto::TcpForwardFrame;
 
     /// A Cedar policy with every field the policy API sets alongside it.
@@ -9805,6 +9844,34 @@ mod tests {
             err.to_string(),
             "Unschedulable: 0/5 nodes are available: 1 Too many pods while waiting for Ready"
         );
+    }
+
+    #[test]
+    fn format_sandbox_list_phase_surfaces_unschedulable_reason() {
+        let mut sandbox = pending_sandbox("Waiting for cluster capacity or a compatible node");
+        let render = |sb: &Sandbox| {
+            super::format_sandbox_list_phase(super::phase_name(sb.phase()).to_string(), sb)
+        };
+        let rendered = render(&sandbox);
+        assert!(rendered.contains("Provisioning"));
+        assert!(
+            rendered.contains("(Unschedulable: Waiting for cluster capacity or a compatible node)"),
+            "expected unschedulable summary in rendered phase: {rendered}"
+        );
+
+        sandbox.status.as_mut().unwrap().conditions.clear();
+        assert_eq!(render(&sandbox), "Provisioning");
+    }
+
+    #[test]
+    fn cleared_scheduling_wait_is_not_reported_on_a_later_timeout() {
+        let sandbox = pending_sandbox("insufficient memory");
+        let mut bound = sandbox.clone();
+        bound.status.as_mut().unwrap().conditions.clear();
+        let mut last = provisioning_blocker_message(sandbox.status.as_ref());
+        assert!(last.is_some());
+        super::update_provisioning_blocker(&mut last, &sandbox, &bound);
+        assert!(last.is_none());
     }
 
     #[test]

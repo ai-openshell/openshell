@@ -53,13 +53,15 @@ use kube::{Client, Error as KubeError};
 use openshell_core::NetworkSupervisorTrustBundle;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
-    LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID,
-    LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE, openshell_sandbox_label_selector,
+    CONDITION_EXITED, CONDITION_POD_SCHEDULED, CONDITION_REASON_UNSCHEDULABLE, LABEL_GATEWAY_ID,
+    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME,
+    LABEL_SANDBOX_WORKSPACE, openshell_sandbox_label_selector,
 };
 use openshell_core::gpu::{driver_gpu_requirements, effective_driver_gpu_count};
 use openshell_core::progress::{
     PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX, PROGRESS_STEP_STARTING_SANDBOX,
-    format_bytes, mark_progress_active, mark_progress_complete, mark_progress_detail,
+    PROGRESS_STEP_WAITING_TO_SCHEDULE, format_bytes, mark_progress_active, mark_progress_complete,
+    mark_progress_detail,
 };
 use openshell_core::proto::compute::v1::{
     CpuResourceCapabilities, DriverCondition as SandboxCondition,
@@ -726,6 +728,8 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
 /// This prevents gRPC handlers from blocking indefinitely when the k8s
 /// API server is unreachable or slow.
 const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+// Each snapshot can issue several concurrent control-plane requests.
+const MAX_IN_FLIGHT_SNAPSHOTS: usize = 4;
 /// How long an operator-mode workspace check waits for the namespace label
 /// watcher's first full listing before reporting the driver unavailable.
 const OPERATOR_ALLOWLIST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2699,17 +2703,12 @@ impl KubernetesComputeDriver {
                     debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes");
                     return Ok(None);
                 };
-                let ns = obj
-                    .metadata
-                    .namespace
-                    .clone()
-                    .unwrap_or_else(|| self.config.namespace.clone());
-                Ok(sandbox_from_object_with_sandbox_runtime_readiness(
+                Ok(Box::pin(sandbox_from_object_with_sandbox_runtime_readiness(
                     &self.client,
                     self.shared_supervisor.as_ref(),
-                    &ns,
-                    obj,
-                )
+                    &self.config.namespace,
+                    &obj,
+                ))
                 .await
                 .ok()
                 .map(|(_, sandbox)| sandbox))
@@ -2755,28 +2754,21 @@ impl KubernetesComputeDriver {
         .await
         {
             Ok(Ok(list)) => {
-                let mut sandboxes = Vec::new();
-                for obj in list.items {
-                    let name = obj.metadata.name.clone().unwrap_or_default();
-                    let ns = obj
-                        .metadata
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| self.config.namespace.clone());
-                    match sandbox_from_object_with_sandbox_runtime_readiness(
-                        &self.client,
-                        self.shared_supervisor.as_ref(),
-                        &ns,
-                        obj,
-                    )
-                    .await
-                    {
-                        Ok((_, sandbox)) => sandboxes.push(sandbox),
-                        Err(err) => {
-                            warn!(object_name = %name, error = %err, "skipping unrecognized Sandbox in list");
+                let mut sandboxes: Vec<_> = futures::stream::iter(list.items)
+                    .map(|obj| async move {
+                        match sandbox_from_object_with_sandbox_runtime_readiness(
+                            &self.client, self.shared_supervisor.as_ref(), &self.config.namespace, &obj,
+                        ).await {
+                            Ok((_, sandbox)) => Some(sandbox),
+                            Err(err) => {
+                                warn!(object_name = ?obj.metadata.name, error = %err, "skipping unrecognized Sandbox in list");
+                                None
+                            }
                         }
-                    }
-                }
+                    })
+                    .buffered(MAX_IN_FLIGHT_SNAPSHOTS)
+                    .filter_map(futures::future::ready)
+                    .collect().await;
                 sandboxes.sort_by(|left, right| {
                     left.name
                         .cmp(&right.name)
@@ -6497,37 +6489,6 @@ impl KubernetesComputeDriver {
         .await
     }
 
-    fn spawn_sandbox_runtime_periodic_reconcile(
-        &self,
-        tx: mpsc::Sender<Result<WatchSandboxesEvent, KubernetesDriverError>>,
-    ) {
-        let driver = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        driver.reconcile_sandbox_runtime_resources().await;
-                        if let Ok(sandboxes) = driver.list_sandboxes().await {
-                            for sandbox in sandboxes {
-                                if tx.send(Ok(WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) },
-                                    )),
-                                })).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    () = tx.closed() => return,
-                }
-            }
-        });
-    }
-
     // Kept `async` to match the gRPC handler signature in `grpc.rs`, which awaits this method.
     #[allow(clippy::unused_async)]
     pub async fn watch_sandboxes(&self) -> Result<WatchStream, String> {
@@ -6545,82 +6506,211 @@ impl KubernetesComputeDriver {
             .supported_agent_sandbox_api(self.watch_client.clone(), &self.config.namespace)
             .await?;
         let event_api: Api<KubeEventObj> = Api::namespaced(self.watch_client.clone(), &namespace);
+        let sandbox_refresh_api = agent_sandbox_api.api.clone();
         let watcher_config = watcher::Config::default().labels(&openshell_sandbox_label_selector());
-        let mut sandbox_stream = recovering_watcher_stream(
+        let sandbox_stream = recovering_watcher_stream(
             watcher::watcher(agent_sandbox_api.api, watcher_config),
             "sandbox-resource",
         )
         .boxed();
-        let mut event_stream = recovering_watcher_stream(
+        let event_stream = recovering_watcher_stream(
             watcher::watcher(event_api, watcher::Config::default()),
             "kubernetes-event",
         )
         .boxed();
+        Ok(self.sandbox_watch_stream(sandbox_stream, event_stream, Some(sandbox_refresh_api)))
+    }
+
+    fn sandbox_watch_stream(
+        &self,
+        mut sandbox_stream: impl Stream<Item = Event<DynamicObject>> + Send + Unpin + 'static,
+        mut event_stream: impl Stream<Item = Event<KubeEventObj>> + Send + Unpin + 'static,
+        refresh_api: Option<Api<DynamicObject>>,
+    ) -> WatchStream {
+        use watch_sandboxes_event::Payload;
         let (tx, rx) = mpsc::channel(256);
-        self.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
-        let readiness_client = self.watch_client.clone();
-        let readiness_shared = self.shared_supervisor.clone();
+        let driver = self.clone();
+        let client = self.watch_client.clone();
+        let shared = self.shared_supervisor.clone();
+        let namespace = self.config.namespace.clone();
 
         tokio::spawn(async move {
             let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
             let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
-
+            let mut watch_targets = std::collections::HashMap::new();
+            let mut last_scheduling_notice = std::collections::HashMap::<String, String>::new();
+            let mut scheduling_refreshes =
+                std::collections::HashMap::<String, futures::future::AbortHandle>::new();
+            let snapshot =
+                |obj, name, sandbox| watch_snapshot(&client, shared.as_ref(), obj, name, sandbox);
+            // Read snapshots concurrently but publish in receive order, including deletions.
+            let mut pending = futures::stream::FuturesOrdered::<
+                futures::future::BoxFuture<'_, Option<Payload>>,
+            >::new();
+            let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            let mut periodic = tokio::task::JoinSet::new();
+            let mut listed = std::collections::VecDeque::<Sandbox>::new();
+            let mut before_list = 0;
+            let mut superseded = HashSet::new();
+            let mut ended = None;
             loop {
+                if pending.is_empty()
+                    && let Some(message) = ended
+                {
+                    let _ = tx.send(Err(KubernetesDriverError::Message(message))).await;
+                    break;
+                }
+                let can_read = ended.is_none() && pending.len() < MAX_IN_FLIGHT_SNAPSHOTS;
+                // Publish the live backlog from before the tick first. Later updates and
+                // deletions can overtake a slow list and supersede its entries by ID.
+                let listing = !periodic.is_empty() || !listed.is_empty();
                 tokio::select! {
-                    event = sandbox_stream.next() => match event {
+                    _ = interval.tick(), if !listing && ended.is_none() => {
+                        before_list = pending.len();
+                        superseded.clear();
+                        let driver = driver.clone();
+                        periodic.spawn(async move {
+                            driver.reconcile_sandbox_runtime_resources().await;
+                            driver.list_sandboxes().await
+                        });
+                    },
+                    Some(result) = periodic.join_next(), if !periodic.is_empty() => {
+                        if let Ok(Ok(sandboxes)) = result {
+                            listed = sandboxes.into();
+                        }
+                    },
+                    Some(sandbox) = async { listed.pop_front() }, if before_list == 0 && !listed.is_empty() => {
+                        if !superseded.contains(&sandbox.id) {
+                            let payload = Some(sandbox_watch_payload(sandbox));
+                            if tx.send(Ok(WatchSandboxesEvent { payload })).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Some(payload) = pending.next(), if !pending.is_empty() => {
+                        let newer = listing && before_list == 0;
+                        before_list = before_list.saturating_sub(1);
+                        if let Some(Payload::Sandbox(event)) = &payload
+                            && let Some(sandbox) = &event.sandbox
+                        {
+                            if newer {
+                                superseded.insert(sandbox.id.clone());
+                            }
+                            if has_condition_with_status(sandbox, "Ready", "true") {
+                                last_scheduling_notice.remove(&sandbox.id);
+                            }
+                        } else if newer && let Some(Payload::Deleted(event)) = &payload {
+                            superseded.insert(event.sandbox_id.clone());
+                        }
+                        if payload.is_some() && tx.send(Ok(WatchSandboxesEvent { payload })).await.is_err() {
+                            break;
+                        }
+                    },
+                    event = sandbox_stream.next(), if can_read => match event {
                         Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &namespace, obj).await {
-                                update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
+                            if let Ok(sandbox_id) = sandbox_id_from_object(&obj)
+                                && let Some(handle) = scheduling_refreshes.remove(&sandbox_id)
+                            {
+                                handle.abort();
+                            }
+                            if let Ok((name, sandbox)) = sandbox_from_object_with_bootstrap_state(&namespace, &obj) {
+                                if refresh_api.is_some() {
+                                    update_indexes(
+                                        &mut sandbox_name_to_id,
+                                        &mut agent_pod_to_id,
+                                        &mut watch_targets,
+                                        &name,
+                                        annotated_workload_pod_name(&obj),
+                                        recorded_workload_uid(&obj).map(str::to_owned),
+                                        &sandbox,
+                                    );
                                 }
+                                pending.push_back(Box::pin(snapshot(obj, name, sandbox)));
                             }
                         }
                         Some(Event::Delete(obj)) => {
                             if is_openshell_managed(&obj)
                                 && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
                             {
-                                remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                        WatchSandboxesDeletedEvent { sandbox_id }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
+                                remove_indexes(
+                                    &mut sandbox_name_to_id,
+                                    &mut agent_pod_to_id,
+                                    &mut watch_targets,
+                                    &sandbox_id,
+                                );
+                                last_scheduling_notice.remove(&sandbox_id);
+                                if let Some(handle) = scheduling_refreshes.remove(&sandbox_id) {
+                                    handle.abort();
                                 }
+                                pending.push_back(Box::pin(futures::future::ready(Some(
+                                    Payload::Deleted(WatchSandboxesDeletedEvent { sandbox_id })
+                                ))));
                             }
                         }
                         Some(Event::Init) => {}
                         Some(Event::InitDone) => {
                             info!(namespace = %namespace, "Kubernetes sandbox watcher listed sandboxes");
                         }
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "sandbox watcher stream ended unexpectedly".to_string()
-                            ))).await;
-                            break;
-                        }
+                        None => ended = Some("sandbox watcher stream ended unexpectedly".to_string()),
                     },
-                    event = event_stream.next() => match event {
-                        Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Some((sandbox_id, event)) = map_kube_event_to_platform(
+                    event = event_stream.next(), if can_read => match event {
+                        Some(event @ (Event::Apply(_) | Event::InitApply(_))) => {
+                            let is_live = matches!(event, Event::Apply(_));
+                            let (Event::Apply(obj) | Event::InitApply(obj)) = event else {
+                                unreachable!()
+                            };
+                            if let Some((sandbox_id, platform_event)) = map_kube_event_to_platform(
                                 &sandbox_name_to_id,
                                 &agent_pod_to_id,
+                                &watch_targets,
                                 &obj,
                             ) {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
-                                        WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
+                                let should_refresh = is_live
+                                    && match platform_event.reason.as_str() {
+                                        "FailedScheduling" => {
+                                            let notice = platform_event.message.trim();
+                                            let changed = last_scheduling_notice
+                                                .get(&sandbox_id)
+                                                .is_none_or(|prev| prev != notice);
+                                            if changed {
+                                                last_scheduling_notice
+                                                    .insert(sandbox_id.clone(), notice.to_string());
+                                            }
+                                            changed
+                                        }
+                                        "Scheduled" => {
+                                            last_scheduling_notice.remove(&sandbox_id);
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                pending.push_back(Box::pin(futures::future::ready(Some(
+                                    Payload::PlatformEvent(WatchSandboxesPlatformEvent {
+                                        sandbox_id: sandbox_id.clone(), event: Some(platform_event),
+                                    })
+                                ))));
+                                // Pod changes need not touch the Sandbox CR.
+                                if should_refresh
+                                    && let Some(api) = &refresh_api
+                                    && let Some(target) = watch_targets.get(&sandbox_id)
+                                {
+                                    let name = target.kube_name.clone();
+                                    let ns = &namespace;
+                                    let (refresh, handle) = futures::future::abortable(async move {
+                                        let Ok(Ok(Some(obj))) = tokio::time::timeout(KUBE_API_TIMEOUT, api.get_opt(&name)).await else {
+                                            return None;
+                                        };
+                                        let (name, sandbox) = sandbox_from_object_with_bootstrap_state(ns, &obj).ok()?;
+                                        snapshot(obj, name, sandbox).await
+                                    });
+                                    pending.push_back(Box::pin(async move { refresh.await.ok().flatten() }));
+                                    if let Some(prev) =
+                                        scheduling_refreshes.insert(sandbox_id, handle)
+                                    {
+                                        prev.abort();
+                                    }
                                 }
                             }
                         }
@@ -6628,19 +6718,14 @@ impl KubernetesComputeDriver {
                         Some(Event::Init | Event::InitDone) => {
                             debug!(namespace = %namespace, "Kubernetes event watcher restarted");
                         }
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "kubernetes event watcher stream ended".to_string()
-                            ))).await;
-                            break;
-                        }
+                        None => ended = Some("kubernetes event watcher stream ended".to_string()),
                     },
                     () = tx.closed() => break,
                 }
             }
         });
 
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Box::pin(ReceiverStream::new(rx))
     }
 
     async fn watch_sandboxes_cluster_wide(&self) -> Result<WatchStream, String> {
@@ -6657,13 +6742,25 @@ impl KubernetesComputeDriver {
         )
         .boxed();
 
-        Ok(cluster_wide_watch_stream(
-            sandbox_stream,
-            self.config.namespace.clone(),
-            self.watch_client.clone(),
-            self.clone(),
-        ))
+        Ok(self.sandbox_watch_stream(sandbox_stream, futures::stream::pending(), None))
     }
+}
+
+async fn watch_snapshot(
+    client: &Client,
+    shared: Option<&SharedSupervisor>,
+    obj: DynamicObject,
+    name: String,
+    mut sandbox: Sandbox,
+) -> Option<watch_sandboxes_event::Payload> {
+    populate_sandbox_snapshot(client, shared, &obj, &name, &mut sandbox).await;
+    Some(sandbox_watch_payload(sandbox))
+}
+
+fn sandbox_watch_payload(sandbox: Sandbox) -> watch_sandboxes_event::Payload {
+    watch_sandboxes_event::Payload::Sandbox(WatchSandboxesSandboxEvent {
+        sandbox: Some(sandbox),
+    })
 }
 
 /// Placement to release before a stop. An unreadable record must not block
@@ -7098,70 +7195,6 @@ fn sandbox_runtime_readiness_transition_patch(
             "annotations": { ANNOTATION_SANDBOX_RUNTIME_READINESS: state },
         }
     })
-}
-
-fn cluster_wide_watch_stream<S>(
-    mut sandbox_stream: S,
-    default_namespace: String,
-    readiness_client: Client,
-    driver: KubernetesComputeDriver,
-) -> WatchStream
-where
-    S: Stream<Item = Event<DynamicObject>> + Send + Unpin + 'static,
-{
-    let (tx, rx) = mpsc::channel(256);
-    driver.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
-    let readiness_shared = driver.shared_supervisor;
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                event = sandbox_stream.next() => match event {
-                    Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                        let ns = obj.metadata.namespace.clone()
-                            .unwrap_or_else(|| default_namespace.clone());
-                        if let Ok((_kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &ns, obj).await {
-                            let event = WatchSandboxesEvent {
-                                payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                    WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                )),
-                            };
-                            if tx.send(Ok(event)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Event::Delete(obj)) => {
-                        if is_openshell_managed(&obj)
-                            && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                        {
-                            let event = WatchSandboxesEvent {
-                                payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                    WatchSandboxesDeletedEvent { sandbox_id }
-                                )),
-                            };
-                            if tx.send(Ok(event)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Event::Init) => {}
-                    Some(Event::InitDone) => {
-                        info!("Kubernetes sandbox watcher listed sandboxes");
-                    }
-                    None => {
-                        let _ = tx.send(Err(KubernetesDriverError::Message(
-                            "sandbox watcher stream ended unexpectedly".to_string()
-                        ))).await;
-                        break;
-                    }
-                },
-                () = tx.closed() => break,
-            }
-        }
-    });
-
-    Box::pin(ReceiverStream::new(rx))
 }
 
 fn recovering_watcher_stream<S, T, E>(
@@ -7808,7 +7841,7 @@ async fn sandbox_runtime_control_availability(
     client: &Client,
     namespace: &str,
     sandbox_id: &str,
-) -> SandboxRuntimeControlAvailability {
+) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
     let names = SandboxRuntimeNames::new(sandbox_id);
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     let services = Api::<Service>::namespaced(client.clone(), namespace);
@@ -7831,8 +7864,8 @@ async fn sandbox_runtime_control_availability(
     ));
     let (supervisor, service, fence, supervisor_fence) =
         tokio::join!(supervisor, service, fence, supervisor_fence);
-    let control = match supervisor {
-        Ok(Ok(Some(pod))) => sandbox_runtime_control_availability_from_pod(&pod),
+    let control = match &supervisor {
+        Ok(Ok(Some(pod))) => sandbox_runtime_control_availability_from_pod(pod),
         Ok(Ok(None)) => SandboxRuntimeControlAvailability::Unavailable,
         Ok(Err(error)) => {
             warn!(sandbox_id, %error, "could not determine sandbox-runtime control availability");
@@ -7895,7 +7928,9 @@ async fn sandbox_runtime_control_availability(
             SandboxRuntimeControlAvailability::Unknown
         }
     };
-    combine_sandbox_runtime_control_availability([control, service, fence, supervisor_fence])
+    let availability =
+        combine_sandbox_runtime_control_availability([control, service, fence, supervisor_fence]);
+    (availability, supervisor.ok().and_then(Result::ok).flatten())
 }
 
 /// Availability of a generation's supervision, by its recorded placement.
@@ -7906,6 +7941,18 @@ async fn generation_control_availability(
     sandbox_id: &str,
     object: &DynamicObject,
 ) -> SandboxRuntimeControlAvailability {
+    generation_control_snapshot(client, shared, namespace, sandbox_id, object)
+        .await
+        .0
+}
+
+async fn generation_control_snapshot(
+    client: &Client,
+    shared: Option<&SharedSupervisor>,
+    namespace: &str,
+    sandbox_id: &str,
+    object: &DynamicObject,
+) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
     match supervisor_placement(object) {
         Ok(SupervisorPlacement::Dedicated) => {
             sandbox_runtime_control_availability(
@@ -7916,7 +7963,7 @@ async fn generation_control_availability(
             .await
         }
         Ok(SupervisorPlacement::Shared { route }) => {
-            shared_instance_control_availability(
+            let availability = shared_instance_control_availability(
                 client,
                 shared,
                 namespace,
@@ -7924,11 +7971,12 @@ async fn generation_control_availability(
                 &warm_pool::physical_resource_id(object, sandbox_id),
                 &route,
             )
-            .await
+            .await;
+            (availability, None)
         }
         Err(error) => {
             warn!(sandbox_id, %error, "sandbox-runtime supervisor placement is invalid");
-            SandboxRuntimeControlAvailability::Unavailable
+            (SandboxRuntimeControlAvailability::Unavailable, None)
         }
     }
 }
@@ -8043,17 +8091,12 @@ async fn sandbox_runtime_workload_pod(
     pod_name: &str,
     sandbox: &DynamicObject,
 ) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
-    let Some(expected_uid) = sandbox
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
-    else {
+    let Some(expected_uid) = recorded_workload_uid(sandbox) else {
         return (SandboxRuntimeControlAvailability::Unavailable, None);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
-        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
+        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid) => {
             (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
         Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
@@ -8191,37 +8234,31 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
     client: &Client,
     shared: Option<&SharedSupervisor>,
     namespace: &str,
-    obj: DynamicObject,
+    obj: &DynamicObject,
 ) -> Result<(String, Sandbox), String> {
-    let sandbox_id = sandbox_id_from_object(&obj).unwrap_or_default();
-    let object_namespace = obj
-        .metadata
-        .namespace
-        .clone()
-        .unwrap_or_else(|| namespace.to_string());
-    let (name, mut sandbox) = sandbox_from_object_with_bootstrap_state(namespace, &obj)?;
-    if !sandbox_id.is_empty() && sandbox_runtime_launch_failure(&obj).is_none() {
-        let dependencies = Box::pin(generation_control_availability(
-            client,
-            shared,
-            &object_namespace,
-            &sandbox_id,
-            &obj,
-        ));
-        let workload_generation = Box::pin(sandbox_runtime_workload_pod(
-            client,
-            &object_namespace,
-            &name,
-            &obj,
-        ));
-        let supervisor_generation = Box::pin(sandbox_runtime_supervisor_generation_matches(
-            client,
-            &object_namespace,
-            &sandbox_id,
-            &obj,
-        ));
-        let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
-            tokio::join!(dependencies, workload_generation, supervisor_generation);
+    let (name, mut sandbox) = sandbox_from_object_with_bootstrap_state(namespace, obj)?;
+    populate_sandbox_snapshot(client, shared, obj, &name, &mut sandbox).await;
+    Ok((name, sandbox))
+}
+
+async fn populate_sandbox_snapshot(
+    client: &Client,
+    shared: Option<&SharedSupervisor>,
+    obj: &DynamicObject,
+    name: &str,
+    sandbox: &mut Sandbox,
+) {
+    let mut workload = None;
+    let mut supervisor = None;
+    let mut workload_read = false;
+    if !sandbox.id.is_empty() && sandbox_runtime_launch_failure(obj).is_none() {
+        let ((dependencies, control_pod), (workload_generation, workload_pod)) = Box::pin(async {
+            tokio::join!(
+                generation_control_snapshot(client, shared, &sandbox.namespace, &sandbox.id, obj),
+                sandbox_runtime_workload_pod(client, &sandbox.namespace, name, obj),
+            )
+        })
+        .await;
         if let Some(status) = sandbox.status.as_mut() {
             status.runtime_termination = workload_pod
                 .as_ref()
@@ -8239,26 +8276,212 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
                     ..termination
                 });
         }
-        // A transient API read failure is not evidence that the running
-        // boundary disappeared. Preserve the CR's published readiness for
-        // Unknown and let periodic reconciliation retry.
+        let uid = obj
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID));
+        let dedicated = matches!(
+            supervisor_placement(obj),
+            Ok(SupervisorPlacement::Dedicated)
+        );
+        let replaced = control_pod
+            .as_ref()
+            .is_some_and(|pod| uid.is_some() && pod.metadata.uid.as_ref() != uid);
+        if !replaced {
+            supervisor = control_pod;
+        }
+        // A transient read failure is not evidence that the running boundary disappeared.
         if matches!(
             dependencies,
             SandboxRuntimeControlAvailability::Unavailable
                 | SandboxRuntimeControlAvailability::Degraded
         ) || workload_generation == SandboxRuntimeControlAvailability::Unavailable
-            || supervisor_generation == SandboxRuntimeControlAvailability::Unavailable
+            || (dedicated && uid.is_none())
+            || replaced
         {
-            mark_sandbox_runtime_control_unavailable(&mut sandbox);
+            mark_sandbox_runtime_control_unavailable(sandbox);
         }
-        if sandbox_runtime_bootstrap_in_progress(&obj)
-            && sandbox_runtime_bootstrap_operation(&obj) != Some("stop")
+        if sandbox_runtime_bootstrap_in_progress(obj)
+            && sandbox_runtime_bootstrap_operation(obj) != Some("stop")
             && let Some(message) = workload_pod.as_ref().and_then(workspace_seed_failure)
         {
-            mark_sandbox_not_ready(&mut sandbox, "WorkspaceInitFailed", &message);
+            mark_sandbox_not_ready(sandbox, "WorkspaceInitFailed", &message);
+        }
+        // Never retry a missing, mismatched or unknown generation by name.
+        if workload_pod_name(obj, name, sandbox) == name && recorded_workload_uid(obj).is_some() {
+            workload_read = true;
+            workload = workload_pod;
         }
     }
-    Ok((name, sandbox))
+    if should_check_pod_scheduling(obj, sandbox) {
+        if !workload_read {
+            let pods = Api::<Pod>::namespaced(client.clone(), &sandbox.namespace);
+            workload = fetch_pod_best_effort(&pods, workload_pod_name(obj, name, sandbox))
+                .await
+                .filter(|pod| {
+                    recorded_workload_uid(obj)
+                        .is_none_or(|uid| pod.metadata.uid.as_deref() == Some(uid))
+                });
+        }
+        apply_pod_scheduling_conditions(sandbox, workload.as_ref(), supervisor.as_ref());
+    } else if has_condition_with_status(sandbox, "Ready", "true") {
+        clear_scheduling_wait(sandbox);
+    }
+}
+
+fn recorded_workload_uid(obj: &DynamicObject) -> Option<&str> {
+    obj.metadata
+        .annotations
+        .as_ref()?
+        .get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID)
+        .map(String::as_str)
+}
+
+fn annotated_workload_pod_name(obj: &DynamicObject) -> Option<&str> {
+    obj.metadata
+        .annotations
+        .as_ref()?
+        .get(SANDBOX_POD_NAME_ANNOTATION)
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn workload_pod_name<'a>(
+    obj: &'a DynamicObject,
+    kube_name: &'a str,
+    sandbox: &'a Sandbox,
+) -> &'a str {
+    annotated_workload_pod_name(obj)
+        .or_else(|| {
+            sandbox
+                .status
+                .as_ref()
+                .map(|status| status.instance_id.as_str())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or(kube_name)
+}
+
+fn has_condition_with_status(sandbox: &Sandbox, condition_type: &str, status: &str) -> bool {
+    sandbox.status.as_ref().is_some_and(|sandbox_status| {
+        sandbox_status.conditions.iter().any(|condition| {
+            condition.r#type == condition_type && condition.status.eq_ignore_ascii_case(status)
+        })
+    })
+}
+
+fn should_check_pod_scheduling(obj: &DynamicObject, sandbox: &Sandbox) -> bool {
+    if obj.metadata.deletion_timestamp.is_some() || sandbox_runtime_launch_failure(obj).is_some() {
+        return false;
+    }
+    !(has_condition_with_status(sandbox, "Ready", "true")
+        || has_condition_with_status(sandbox, SANDBOX_SUSPENDED_CONDITION, "true")
+        || has_condition_with_status(sandbox, CONDITION_EXITED, "true"))
+}
+
+fn pod_is_scheduled(pod: &Pod) -> bool {
+    if pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.node_name.as_deref())
+        .is_some_and(|node| !node.is_empty())
+    {
+        return true;
+    }
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.type_ == CONDITION_POD_SCHEDULED
+                    && condition.status.eq_ignore_ascii_case("true")
+            })
+        })
+}
+
+fn pod_unschedulable_condition(pod: &Pod) -> Option<SandboxCondition> {
+    if pod_is_scheduled(pod) {
+        return None;
+    }
+    if let Some(phase) = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        && !phase.is_empty()
+        && !phase.eq_ignore_ascii_case("Pending")
+    {
+        return None;
+    }
+    let condition = pod
+        .status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|condition| {
+            condition.type_ == CONDITION_POD_SCHEDULED
+                && condition.status.eq_ignore_ascii_case("false")
+                && condition.reason.as_deref() == Some(CONDITION_REASON_UNSCHEDULABLE)
+        })?;
+    let raw_message = condition.message.as_deref().unwrap_or_default().trim();
+    debug!(
+        pod = pod.metadata.name.as_deref().unwrap_or_default(),
+        message = raw_message,
+        "Sandbox pod is unschedulable"
+    );
+    Some(SandboxCondition {
+        r#type: CONDITION_POD_SCHEDULED.to_string(),
+        status: "False".to_string(),
+        reason: CONDITION_REASON_UNSCHEDULABLE.to_string(),
+        message: raw_message.to_string(),
+        transition_time: condition.last_transition_time.as_ref().and_then(|time| {
+            openshell_core::time::timestamp_from_millis(time.0.as_millisecond()).ok()
+        }),
+    })
+}
+
+fn apply_pod_scheduling_conditions(
+    sandbox: &mut Sandbox,
+    workload: Option<&Pod>,
+    supervisor: Option<&Pod>,
+) {
+    let mut pods = [workload, supervisor].into_iter().flatten();
+    if let Some(condition) = pods.clone().find_map(pod_unschedulable_condition) {
+        let status = sandbox.status.get_or_insert_with(Default::default);
+        status
+            .conditions
+            .retain(|existing| existing.r#type != CONDITION_POD_SCHEDULED);
+        status.conditions.push(condition);
+    } else if pods.any(pod_is_scheduled) {
+        clear_scheduling_wait(sandbox);
+    }
+}
+
+fn clear_scheduling_wait(sandbox: &mut Sandbox) {
+    // A missing status tells the gateway to keep the previous scheduling wait.
+    let status = sandbox.status.get_or_insert_with(Default::default);
+    status.conditions.retain(|existing| {
+        !(existing.r#type == CONDITION_POD_SCHEDULED
+            && existing.status.eq_ignore_ascii_case("false"))
+    });
+}
+
+async fn fetch_pod_best_effort(pods: &Api<Pod>, pod_name: &str) -> Option<Pod> {
+    if pod_name.is_empty() {
+        return None;
+    }
+    match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
+        Ok(Ok(pod)) => pod,
+        Ok(Err(error)) => {
+            debug!(pod = pod_name, %error, "could not read pod scheduling status");
+            None
+        }
+        Err(_) => {
+            debug!(pod = pod_name, "timed out reading pod scheduling status");
+            None
+        }
+    }
 }
 
 fn sandbox_from_object_with_bootstrap_state(
@@ -8364,14 +8587,32 @@ fn sandbox_runtime_should_run(obj: &DynamicObject) -> bool {
         .is_none_or(|replicas| replicas > 0)
 }
 
+struct SandboxWatchTarget {
+    kube_name: String,
+    workload_uid: Option<String>,
+}
+
 fn update_indexes(
     sandbox_name_to_id: &mut std::collections::HashMap<String, String>,
     agent_pod_to_id: &mut std::collections::HashMap<String, String>,
+    watch_targets: &mut std::collections::HashMap<String, SandboxWatchTarget>,
     kube_name: &str,
+    annotated_pod_name: Option<&str>,
+    workload_uid: Option<String>,
     sandbox: &Sandbox,
 ) {
     if !kube_name.is_empty() {
         sandbox_name_to_id.insert(kube_name.to_string(), sandbox.id.clone());
+        watch_targets.insert(
+            sandbox.id.clone(),
+            SandboxWatchTarget {
+                kube_name: kube_name.to_string(),
+                workload_uid,
+            },
+        );
+    }
+    if let Some(pod_name) = annotated_pod_name {
+        agent_pod_to_id.insert(pod_name.to_string(), sandbox.id.clone());
     }
     if let Some(status) = sandbox.status.as_ref()
         && !status.instance_id.is_empty()
@@ -8383,15 +8624,18 @@ fn update_indexes(
 fn remove_indexes(
     sandbox_name_to_id: &mut std::collections::HashMap<String, String>,
     agent_pod_to_id: &mut std::collections::HashMap<String, String>,
+    watch_targets: &mut std::collections::HashMap<String, SandboxWatchTarget>,
     sandbox_id: &str,
 ) {
     sandbox_name_to_id.retain(|_, value| value != sandbox_id);
     agent_pod_to_id.retain(|_, value| value != sandbox_id);
+    watch_targets.remove(sandbox_id);
 }
 
 fn map_kube_event_to_platform(
     sandbox_name_to_id: &std::collections::HashMap<String, String>,
     agent_pod_to_id: &std::collections::HashMap<String, String>,
+    watch_targets: &std::collections::HashMap<String, SandboxWatchTarget>,
     obj: &KubeEventObj,
 ) -> Option<(String, PlatformEvent)> {
     let involved = obj.involved_object.clone();
@@ -8406,6 +8650,20 @@ fn map_kube_event_to_platform(
             .or_else(|| agent_pod_to_id.get(&involved_name).cloned())?,
         _ => return None,
     };
+
+    // Pod names can be reused, and the event watch can replay old generations.
+    if involved_kind == "Pod"
+        && matches!(
+            obj.reason.as_deref(),
+            Some("FailedScheduling" | "Scheduled" | "Pulling" | "Pulled")
+        )
+        && let Some(uid) = watch_targets
+            .get(&sandbox_id)
+            .and_then(|target| target.workload_uid.as_ref())
+        && involved.uid.as_ref() != Some(uid)
+    {
+        return None;
+    }
 
     let ts = obj
         .last_timestamp
@@ -8447,6 +8705,13 @@ fn attach_kube_progress_metadata(
     message: &str,
 ) {
     match reason {
+        "FailedScheduling" => {
+            mark_progress_active(metadata, PROGRESS_STEP_WAITING_TO_SCHEDULE);
+            let detail = message.trim();
+            if !detail.is_empty() {
+                mark_progress_detail(metadata, detail);
+            }
+        }
         "Scheduled" => {
             mark_progress_complete(
                 metadata,
@@ -13038,12 +13303,8 @@ mod tests {
                 .chain(futures::stream::pending());
         let sandbox_stream = recovering_watcher_stream(source, "sandbox-resource").boxed();
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
-        let mut outward = cluster_wide_watch_stream(
-            sandbox_stream,
-            "default".to_string(),
-            driver.watch_client.clone(),
-            driver,
-        );
+        let mut outward =
+            driver.sandbox_watch_stream(sandbox_stream, futures::stream::pending(), None);
 
         let event = outward
             .next()
@@ -15228,6 +15489,528 @@ mod tests {
             seeder["securityContext"]["capabilities"],
             serde_json::json!({"drop": ["ALL"]})
         );
+    }
+
+    #[test]
+    fn kube_failed_scheduling_event_adds_waiting_progress_metadata() {
+        let mut metadata = std::collections::HashMap::new();
+        attach_kube_progress_metadata(
+            &mut metadata,
+            "FailedScheduling",
+            "  0/3 nodes are available: 3 Insufficient memory.  ",
+        );
+        assert_eq!(
+            metadata.get(PROGRESS_ACTIVE_STEP_KEY).map(String::as_str),
+            Some(PROGRESS_STEP_WAITING_TO_SCHEDULE)
+        );
+        assert_eq!(
+            metadata.get(PROGRESS_ACTIVE_DETAIL_KEY).map(String::as_str),
+            Some("0/3 nodes are available: 3 Insufficient memory.")
+        );
+        assert!(!metadata.contains_key(PROGRESS_COMPLETE_STEP_KEY));
+
+        let mut empty = std::collections::HashMap::new();
+        attach_kube_progress_metadata(&mut empty, "FailedScheduling", "   ");
+        assert_eq!(
+            empty.get(PROGRESS_ACTIVE_STEP_KEY).map(String::as_str),
+            Some(PROGRESS_STEP_WAITING_TO_SCHEDULE)
+        );
+        assert!(!empty.contains_key(PROGRESS_ACTIVE_DETAIL_KEY));
+    }
+
+    #[test]
+    fn map_kube_event_to_platform_matches_annotated_workload_pod_name() {
+        let (mut names, mut pods, mut targets) = (
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        let sandbox = Sandbox {
+            id: "sb-123".to_string(),
+            ..Default::default()
+        };
+        update_indexes(
+            &mut names,
+            &mut pods,
+            &mut targets,
+            "sb-cr-name",
+            Some("annotated-workload-pod"),
+            None,
+            &sandbox,
+        );
+
+        let kube_event: KubeEventObj = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "evt-1", "namespace": "default" },
+            "involvedObject": { "kind": "Pod", "name": "annotated-workload-pod", "namespace": "default" },
+            "type": "Warning",
+            "reason": "FailedScheduling",
+            "message": "0/2 nodes are available: 2 Insufficient cpu."
+        }))
+        .expect("valid kube event");
+
+        let (sandbox_id, ev) = map_kube_event_to_platform(&names, &pods, &targets, &kube_event)
+            .expect("event should map");
+        assert_eq!(sandbox_id, "sb-123");
+        assert_eq!(ev.reason, "FailedScheduling");
+        assert_eq!(ev.message, "0/2 nodes are available: 2 Insufficient cpu.");
+        assert_eq!(
+            targets
+                .get("sb-123")
+                .map(|target| target.kube_name.as_str()),
+            Some("sb-cr-name")
+        );
+
+        let mut obj = sandbox_cr("sb-cr-name");
+        obj.metadata.annotations = Some(BTreeMap::from([
+            (
+                SANDBOX_POD_NAME_ANNOTATION.into(),
+                "annotated-workload-pod".into(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                "current".into(),
+            ),
+        ]));
+        update_indexes(
+            &mut names,
+            &mut pods,
+            &mut targets,
+            "sb-cr-name",
+            annotated_workload_pod_name(&obj),
+            recorded_workload_uid(&obj).map(str::to_owned),
+            &sandbox,
+        );
+        let mut event = kube_event;
+        for reason in ["FailedScheduling", "Scheduled", "Pulling", "Pulled"] {
+            event.reason = Some(reason.into());
+            for name in ["annotated-workload-pod", "sb-cr-name"] {
+                event.involved_object.name = Some(name.into());
+                for (uid, expected) in [
+                    (Some("other"), false),
+                    (None, false),
+                    (Some("current"), true),
+                ] {
+                    event.involved_object.uid = uid.map(str::to_string);
+                    assert_eq!(
+                        map_kube_event_to_platform(&names, &pods, &targets, &event).is_some(),
+                        expected,
+                        "{reason} for {name} with UID {uid:?}"
+                    );
+                }
+            }
+        }
+
+        remove_indexes(&mut names, &mut pods, &mut targets, "sb-123");
+        assert!(names.is_empty() && pods.is_empty() && targets.is_empty());
+    }
+
+    fn pod_with(
+        name: &str,
+        node: Option<&str>,
+        phase: &str,
+        status: &str,
+        reason_msg: Option<(&str, &str)>,
+    ) -> Pod {
+        let (reason, message, transition_time) = match reason_msg {
+            Some((r, m)) => (Some(r), Some(m), Some("2026-12-10T08:30:00Z")),
+            None => (None, None, None),
+        };
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": name },
+            "spec": node.map(|n| serde_json::json!({ "nodeName": n })),
+            "status": {
+                "phase": phase,
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": status,
+                    "reason": reason,
+                    "message": message,
+                    "lastTransitionTime": transition_time
+                }]
+            }
+        }))
+        .expect("valid test pod")
+    }
+
+    fn sandbox_cr(name: &str) -> DynamicObject {
+        DynamicObject::new(
+            name,
+            &ApiResource::from_gvk(&GroupVersionKind::gvk(
+                "agents.x-k8s.io",
+                "v1alpha1",
+                "Sandbox",
+            )),
+        )
+    }
+
+    fn pending_pod(name: &str, message: &str) -> Pod {
+        pod_with(
+            name,
+            None,
+            "Pending",
+            "False",
+            Some(("Unschedulable", message)),
+        )
+    }
+
+    fn scheduling_client() -> Client {
+        Client::new(
+            tower::service_fn(|request: http::Request<kube::client::Body>| async move {
+                let name = request.uri().path().rsplit('/').next().unwrap();
+                let mut pod = pending_pod(name, "Insufficient memory");
+                pod.metadata.uid = Some("current".into());
+                Ok::<_, std::convert::Infallible>(kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::to_value(pod).unwrap(),
+                ))
+            }),
+            "openshell",
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_snapshots_respect_live_bindings_and_deletions() {
+        use watch_sandboxes_event::Payload;
+
+        fn object(id: &str) -> DynamicObject {
+            let mut obj = sandbox_cr(id);
+            obj.metadata.labels = Some(BTreeMap::from([
+                (LABEL_SANDBOX_ID.into(), id.into()),
+                (LABEL_SANDBOX_NAME.into(), id.into()),
+                (LABEL_SANDBOX_WORKSPACE.into(), "default".into()),
+                (LABEL_MANAGED_BY.into(), LABEL_MANAGED_BY_VALUE.into()),
+            ]));
+            obj
+        }
+
+        enum Change {
+            LiveBinding,
+            LiveDeletion,
+            PeriodicBinding,
+        }
+
+        for change in [
+            Change::LiveBinding,
+            Change::LiveDeletion,
+            Change::PeriodicBinding,
+        ] {
+            let slow_watch = matches!(change, Change::PeriodicBinding);
+            let listed = Arc::new(tokio::sync::Notify::new());
+            let read = listed.clone();
+            let mut reconciled = false;
+            let mut bound = false;
+            let client = Client::new(
+                tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                    let path = req.uri().path();
+                    let body = if path.ends_with("/sandboxes") {
+                        // Reconciliation lists first. Only the subsequent snapshot list races the watch.
+                        let items = match (reconciled, slow_watch) {
+                            (false, _) => vec![],
+                            (true, true) => vec![object("alpha")],
+                            (true, false) => vec![object("alpha"), object("beta")],
+                        };
+                        reconciled = true;
+                        bound = slow_watch;
+                        serde_json::json!({"kind":"SandboxList","apiVersion":"agents.x-k8s.io/v1beta1","metadata":{}, "items":items})
+                    } else if path.ends_with("/sandboxes/alpha") {
+                        bound = true;
+                        serde_json::to_value(object("alpha")).unwrap()
+                    } else if path.ends_with("/pods/alpha") {
+                        if reconciled && !bound {
+                            read.notify_one();
+                        }
+                        let pod = if bound {
+                            pod_with("alpha", Some("node"), "Pending", "True", None)
+                        } else {
+                            pending_pod("alpha", "Insufficient memory")
+                        };
+                        serde_json::to_value(pod).unwrap()
+                    } else {
+                        serde_json::json!({"metadata":{"name":path.rsplit('/').next().unwrap()}})
+                    };
+                    let slow = path.ends_with("/pods/beta");
+                    async move {
+                        if slow {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        Ok::<_, std::convert::Infallible>(kube_test_response(
+                            http::StatusCode::OK,
+                            body,
+                        ))
+                    }
+                }),
+                "default",
+            );
+            let mut driver =
+                KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
+            driver.sandbox_api_version.set("v1beta1").unwrap();
+            driver.client = client.clone();
+            driver.watch_client = client.clone();
+            let api = KubernetesComputeDriver::agent_sandbox_api(client, "v1beta1", "default");
+            let (resources, objects) = mpsc::channel(1);
+            let (events, notices) = mpsc::channel(1);
+            let mut output = driver.sandbox_watch_stream(
+                ReceiverStream::new(objects),
+                ReceiverStream::new(notices),
+                (!slow_watch).then_some(api.api),
+            );
+            let mut next_update = async || {
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(10), output.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    match event.payload.unwrap() {
+                        Payload::Sandbox(event) => {
+                            let s = event.sandbox.unwrap();
+                            let waiting =
+                                has_condition_with_status(&s, CONDITION_POD_SCHEDULED, "False");
+                            break (s.id, Some(waiting));
+                        }
+                        Payload::Deleted(event) => break (event.sandbox_id, None),
+                        Payload::PlatformEvent(_) => {}
+                    }
+                }
+            };
+            if slow_watch {
+                // Beta holds the old alpha snapshot in the ordered watch queue across the tick.
+                tokio::time::sleep(
+                    SANDBOX_RUNTIME_RECONCILE_INTERVAL
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap(),
+                )
+                .await;
+                for name in ["beta", "alpha"] {
+                    resources.send(Event::Apply(object(name))).await.unwrap();
+                }
+                assert_eq!(next_update().await, ("beta".into(), Some(false)));
+                assert_eq!(next_update().await, ("alpha".into(), Some(true)));
+                assert_eq!(next_update().await, ("alpha".into(), Some(false)));
+                continue;
+            }
+            resources
+                .send(Event::InitApply(object("alpha")))
+                .await
+                .unwrap();
+            assert_eq!(next_update().await, ("alpha".into(), Some(true)));
+            tokio::time::timeout(Duration::from_secs(35), listed.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let delete = matches!(change, Change::LiveDeletion);
+            if delete {
+                resources
+                    .send(Event::Delete(object("alpha")))
+                    .await
+                    .unwrap();
+            } else {
+                let scheduled: KubeEventObj = serde_json::from_value(serde_json::json!({
+                    "metadata":{"name":"event"}, "involvedObject":{"kind":"Pod","name":"alpha"},
+                    "type":"Normal", "reason":"Scheduled", "message":"Successfully assigned alpha"
+                }))
+                .unwrap();
+                events.send(Event::Apply(scheduled)).await.unwrap();
+            }
+            let live = tokio::time::timeout(Duration::from_secs(1), next_update())
+                .await
+                .expect("the live watch must not wait for beta");
+            assert_eq!(live, ("alpha".into(), (!delete).then_some(false)));
+            assert_eq!(
+                next_update().await.0,
+                "beta",
+                "stale periodic snapshot for alpha"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduling_checks_annotated_workload_and_supervisor_uids() {
+        let client = scheduling_client();
+        for (uid, expected) in [
+            (None, true),
+            (Some("current"), true),
+            (Some("previous"), false),
+        ] {
+            for key in [
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+                ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
+            ] {
+                let mut obj = sandbox_cr("sandbox");
+                let mut annotations =
+                    BTreeMap::from([(SANDBOX_POD_NAME_ANNOTATION.into(), "workload".into())]);
+                if let Some(uid) = uid {
+                    annotations.insert(key.into(), uid.into());
+                }
+                let mut sandbox = Sandbox {
+                    namespace: "openshell".into(),
+                    ..Default::default()
+                };
+                if key == ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID {
+                    sandbox.id = "sandbox".into();
+                    annotations.insert(
+                        ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                        "other".into(),
+                    );
+                }
+                obj.metadata.annotations = Some(annotations);
+                populate_sandbox_snapshot(&client, None, &obj, "sandbox", &mut sandbox).await;
+                assert_eq!(
+                    has_condition_with_status(&sandbox, CONDITION_POD_SCHEDULED, "False"),
+                    expected,
+                    "{key}: {uid:?}"
+                );
+                if key == ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID && uid.is_some() {
+                    assert_eq!(
+                        sandbox_runtime_supervisor_generation_matches(
+                            &client,
+                            "openshell",
+                            "sandbox",
+                            &obj
+                        )
+                        .await
+                            == SandboxRuntimeControlAvailability::Available,
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pod_unschedulable_condition_handles_pending_gated_and_scheduled_pods() {
+        let unsched = pending_pod(
+            "sandbox-pod",
+            "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.",
+        );
+        let cond = pod_unschedulable_condition(&unsched).expect("unschedulable condition");
+        assert_eq!(
+            (
+                cond.r#type.as_str(),
+                cond.status.as_str(),
+                cond.reason.as_str(),
+                cond.message.as_str()
+            ),
+            (
+                CONDITION_POD_SCHEDULED,
+                "False",
+                CONDITION_REASON_UNSCHEDULABLE,
+                "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.",
+            )
+        );
+        assert!(cond.transition_time.is_some());
+
+        let gated = pod_with(
+            "gated-pod",
+            None,
+            "Pending",
+            "False",
+            Some(("SchedulingGated", "Scheduling is blocked")),
+        );
+        assert!(pod_unschedulable_condition(&gated).is_none());
+
+        let bound = pod_with(
+            "bound-pod",
+            Some("worker-1"),
+            "Pending",
+            "False",
+            Some(("Unschedulable", "stale")),
+        );
+        assert!(pod_is_scheduled(&bound) && pod_unschedulable_condition(&bound).is_none());
+
+        let running = pod_with("running-pod", None, "Running", "True", None);
+        assert!(pod_is_scheduled(&running) && pod_unschedulable_condition(&running).is_none());
+    }
+
+    #[test]
+    fn apply_pod_scheduling_conditions_upserts_and_clears_when_scheduled() {
+        let workload = pending_pod(
+            "workload-pod",
+            "0/4 nodes are available: 4 node(s) had untolerated taint.",
+        );
+        let supervisor = pending_pod(
+            "supervisor-pod",
+            "0/4 nodes are available: 4 Insufficient cpu.",
+        );
+        let bound = pod_with("workload-pod", Some("node-a"), "Pending", "True", None);
+        let mut sandbox = Sandbox::default();
+
+        for (pod, expected) in [(&workload, &workload), (&bound, &supervisor)] {
+            apply_pod_scheduling_conditions(&mut sandbox, Some(pod), Some(&supervisor));
+            assert_eq!(
+                sandbox.status.as_ref().unwrap().conditions,
+                [pod_unschedulable_condition(expected).unwrap()]
+            );
+        }
+
+        // A new CR snapshot may have no status even after the workload binds.
+        for mut snapshot in [sandbox, Sandbox::default()] {
+            apply_pod_scheduling_conditions(&mut snapshot, Some(&bound), None);
+            assert!(
+                snapshot
+                    .status
+                    .expect("explicit status after binding")
+                    .conditions
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn workload_pod_name_prefers_annotation_then_instance_id_then_kube_name() {
+        let mut obj = sandbox_cr("cr-name");
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                instance_id: "status-pod".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(workload_pod_name(&obj, "cr-name", &sandbox), "status-pod");
+        obj.metadata.annotations = Some(BTreeMap::from([(
+            SANDBOX_POD_NAME_ANNOTATION.to_string(),
+            "annotated-pod".to_string(),
+        )]));
+        assert_eq!(
+            workload_pod_name(&obj, "cr-name", &sandbox),
+            "annotated-pod"
+        );
+        obj.metadata.annotations = None;
+        sandbox.status = None;
+        assert_eq!(workload_pod_name(&obj, "cr-name", &sandbox), "cr-name");
+    }
+
+    #[test]
+    fn should_check_pod_scheduling_skips_ready_deleting_suspended_and_exited_sandboxes() {
+        let with_cond = |ty: &str, status: &str| Sandbox {
+            status: Some(SandboxStatus {
+                conditions: vec![SandboxCondition {
+                    r#type: ty.to_string(),
+                    status: status.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut obj = sandbox_cr("cr-name");
+        let provisioning = with_cond("Ready", "False");
+        assert!(should_check_pod_scheduling(&obj, &provisioning));
+
+        for ty in ["Ready", SANDBOX_SUSPENDED_CONDITION, CONDITION_EXITED] {
+            assert!(
+                !should_check_pod_scheduling(&obj, &with_cond(ty, "True")),
+                "expected {ty}=True to skip pod scheduling check"
+            );
+        }
+
+        obj.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(1_700_000_000).expect("timestamp"),
+            ));
+        assert!(!should_check_pod_scheduling(&obj, &provisioning));
     }
 
     #[test]

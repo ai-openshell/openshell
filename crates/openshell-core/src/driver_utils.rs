@@ -57,6 +57,16 @@ pub const CONDITION_EXITED: &str = "ContainerExited";
 /// working directory because the sandbox identity lacks the required access.
 pub const CONDITION_WORKSPACE_VALIDATION_FAILED: &str = "WorkspaceValidationFailed";
 
+/// Sandbox condition type reflecting pod scheduling state.
+pub const CONDITION_POD_SCHEDULED: &str = "PodScheduled";
+
+/// Condition reason when a pod cannot currently be scheduled onto any node.
+pub const CONDITION_REASON_UNSCHEDULABLE: &str = "Unschedulable";
+
+/// Generic scheduling message shown to non-admin callers instead of raw
+/// Kubernetes scheduler diagnostics that can reveal cluster topology.
+pub const WAITING_FOR_CAPACITY_MESSAGE: &str = "Waiting for cluster capacity or a compatible node";
+
 /// Supervisor exit status reserved for OCI workspace validation failures.
 ///
 /// Local container drivers translate a supervisor exit with this status into
