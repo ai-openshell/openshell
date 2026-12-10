@@ -177,3 +177,28 @@ Placement runs in memory over the scheduler's live node view
    `openshell-sandboxd` daemon atomically reserves capacity and remains
    authoritative; if a node refuses, placement falls through to the next ranked
    candidate.
+
+## TODO
+
+Local digest-addressed OCI image caching (read-only ext4 disks shared across
+instances, with cache-aware placement) is already implemented. Notable remaining
+work:
+
+- **Control plane & auth**: switch `openshell-sandboxd` to an outbound
+  bidirectional control stream using gateway-minted token Secrets and projected
+  Kubernetes ServiceAccount JWTs (matching `shared_supervisor`), and resolve
+  supervisor endpoints dynamically from the gateway instead of pinning a static
+  `ClusterIP`.
+- **Pause, resume, and fork**: VM snapshot/restore and copy-on-write
+  memory/disk cloning for fast resume and branching rollouts.
+- **Lazy image streaming**: support
+  [OverlayBD](https://github.com/containerd/overlaybd) for on-demand
+  block-level image loading without full layer download and ext4
+  materialization on cold starts, plus image cache eviction/pre-warming.
+- **Additional backends**: implement `NodeBackend` adapters for **Cloud
+  Hypervisor**, **QEMU**, and **gVisor**, and wire per-sandbox runtime backend
+  filtering in `openshell-sandboxd-scheduler`.
+- **GPU / VFIO passthrough**: PCIe device assignment for GPU workloads
+  (alongside Cloud Hypervisor / QEMU).
+- **Node draining & multi-replica gateway HA**: graceful drain during
+  DaemonSet rollouts and multi-replica scheduler coordination.
