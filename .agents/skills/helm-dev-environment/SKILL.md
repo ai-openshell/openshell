@@ -91,10 +91,15 @@ key (`server.disableTls` is rejected; the gateway refuses to start without
 `gateway_jwt`). New sandbox generations run as sandbox instances in that
 process. The chart starts `--mode=shared`, sets `--gateway-endpoint` to the
 gateway gRPC URL, mounts the token at `--token-file`, and binds `--address`
-(5501) to a plain TCP health listener for the `tcpSocket` probes; nothing
-dials the supervisor but sandbox runtimes (5500) and the kubelet. Build the gateway, supervisor, and sandbox
-images from the same branch: all three must support the routed runtime
-connection and the assignment stream. `workspace` is reserved and rejected.
+(5501) to a plain TCP health listener for the `tcpSocket` probes. Sandbox
+runtimes connect on port 5500.
+Enable `supervisor.metrics.enabled` and allow the scraper through NetworkPolicy
+to collect shared supervisor metrics. The chart sets `OPENSHELL_METRICS_PORT`
+and the listener uses the IP address from `--runtime-listen`. Set
+`OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
+Build the gateway, supervisor, and sandbox images from the same branch so all
+three support the routed runtime connection and the assignment stream.
+`workspace` is reserved and rejected.
 Omit the field to disable it. `mise run
 e2e:kubernetes:shared-supervisor` runs the focused e2e
 (`ci/values-supervisor.yaml`). The task prepends that overlay to any
@@ -142,6 +147,10 @@ adds an unprivileged process-control sidecar and enables the supervisor Pod's
 shared process namespace. The sidecar sends SIGKILL to the supervisor as the
 same UID; it needs no host PID namespace, capabilities, or runtime socket.
 The default k3d/kind test continues to kill through the node container runtime.
+
+`mise run e2e:kubernetes:shared-supervisor-node` runs the
+`supervisor_topology: node` e2e (`ci/values-supervisor-node.yaml`) on a
+two-node k3d cluster.
 
 ### Shared supervisor high availability
 
@@ -356,7 +365,7 @@ KUBECONFIG=../../../kubeconfig skaffold run -p high-availability
 The `high-availability` profile expects a Secret named `openshell-ha-pg` in the `openshell`
 namespace with a `uri` key. For local manual testing, either create your own
 PostgreSQL Secret or use the e2e PostgreSQL fixture manifest in
-`e2e/kubernetes/postgres-fixture.yaml`.
+`tests/support/kube/fixtures/postgres.yaml`.
 
 For the `high-availability` profile, return to the repository root and apply the
 GatewayClass and BackendTrafficPolicy manifest after Skaffold has installed
@@ -505,24 +514,15 @@ The separate `docker-updates` testkit suite qualifies the full Docker path
 through an owned mTLS gateway, including SSH exec, image replacement, restart,
 credential-publication repair and deletion. Follow
 `tests/suites/features/docker-updates/README.md`; the wrapper's
-`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` opts in only its fresh gateway and refuses
-an existing endpoint. On Docker Desktop without host networking, select the
-documented bridge override rather than changing engine settings.
+`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` configures a fresh gateway with Docker
+workspace persistence and refuses an existing endpoint. On Docker Desktop without
+host networking, select the documented bridge override rather than changing
+engine settings.
 
-Image updates default to disabled outside test fixtures. The e2e wrapper opts
-in only for a fresh gateway fixture that it owns; set
-`OPENSHELL_E2E_KUBE_IMAGE_UPDATES=0` to prevent that opt-in. Do not propagate
-activation to an existing shared gateway or enable it during a mixed-version
-rollout. For manual testing, follow the retirement and activation checklist in
-`docs/kubernetes/high-availability.mdx` before setting
-`gatewayConfig: {"openshell.gateway": {enable_sandbox_updates: true}}`.
-The gateway process equivalents are `--enable-sandbox-updates true` and
-`OPENSHELL_ENABLE_SANDBOX_UPDATES=true`. Retire every old process and Job,
-settle outstanding driver work, prevent old binaries returning, and do not
-treat PostgreSQL connection markers or membership TTL expiry as retirement
-proof. SQLite testing supports one gateway process only. Image-update clients
-must call the separate `SandboxUpdates` service on the existing gateway
-listener, not add a method to the baseline `OpenShell` service or inspect new
+Sandbox updates do not require a gateway setting. For mixed-version deployments,
+follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
+Image-update clients must call the separate `SandboxUpdates` service on the
+existing gateway listener, not add a method to the baseline `OpenShell` service or inspect new
 public `SandboxStatus` image fields. Resume a pending operation with
 `SandboxUpdates.UpdateSandbox`, the current resource version, and no selected
 fields, following the documented request-ID semantics.
@@ -652,8 +652,9 @@ durable sandbox record.
 The `credential-driver-vault` Skaffold profile applies
 `ci/values-credential-driver-vault.yaml`. Its external OpenBao/Vault backend
 must expose HTTPS at the configured service DNS name and publish the issuing CA
-certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. Local e2e uses
-OpenBao dev TLS and an `openbao-0` DNS alias matching its generated certificate.
+certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. The e2e fixture
+(`tests/tmachine/ansible/playbooks/k3s-openbao.yaml`) generates that CA and an
+`openbao-0` DNS alias its certificate covers.
 The Helm value
 `server.credentialDrivers.vault.caConfigMapName` mounts that key into the
 gateway and renders the driver's `ca_bundle` setting. Non-loopback HTTP
