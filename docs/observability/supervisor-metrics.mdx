@@ -150,6 +150,7 @@ These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`
 | `log_mirror_total{outcome}` | Counter | Mirror attempts classified as `written` or `failed`. |
 | `log_directories_collected_total` | Counter | Expired log directories collected. |
 | `log_collection_errors_total` | Counter | Log directory collection failures. |
+| `log_startup_failures_total` | Counter | Journals that could not be opened; supervision continues without structured history and preserves the existing files. |
 
 `log_records_total{origin="capture"}` counts successful native capture appends; `origin="forwarded"` counts successful gateway log/event appends. Received records can be rejected by the bounded queue (`forward_queue_full` or `forward_queue_closed`) or validation (`forward_invalid`), or fail during storage. No per-record acknowledgment is sent to the gateway. Use `log_written_records_total` to measure all live log and event volume. Do not add overlapping write, drop, and forwarding counters to estimate unique lost records.
 
