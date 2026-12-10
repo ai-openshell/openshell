@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Disk-backed provider files under `/run/openshell/providers`.
@@ -153,17 +154,22 @@ impl ProviderFiles {
     }
 }
 
-fn ensure_root(state: &mut DiskState, create_if_missing: bool) -> io::Result<bool> {
+fn ensure_root(state: &mut DiskState, require_present: bool) -> io::Result<bool> {
     if state.root_fd.is_some() {
         return Ok(true);
     }
     let open_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(&state.root, open_flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) if !create_if_missing => return Ok(false),
+        Err(rustix::io::Errno::NOENT) if !require_present => return Ok(false),
         Err(rustix::io::Errno::NOENT) => {
-            std::fs::create_dir_all(&state.root)?;
-            rustix::fs::open(&state.root, open_flags, Mode::empty())?
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "provider files root {} is missing (driver must mount it before launch)",
+                    state.root.display()
+                ),
+            ));
         }
         Err(error) => return Err(error.into()),
     };
@@ -202,6 +208,9 @@ fn reconcile_locked(
             );
         }
         let provider_fd = &updated_providers[provider].fd;
+        // Restore 0700 on our pinned provider directory in case the workload
+        // called chmod(0) on it (Landlock does not mediate chmod).
+        let _ = rustix::fs::fchmod(provider_fd, DIR_MODE);
 
         let mut next_files = HashMap::with_capacity(desired_files.len());
         for (name, content) in desired_files {
@@ -278,6 +287,9 @@ fn write_atomic_file(
 }
 
 fn sweep_dir_except(dir_fd: &OwnedFd, keep: &HashSet<&[u8]>) -> io::Result<()> {
+    // Restore 0700 if owned by us so a workload `chmod 000` cannot wedge
+    // cleanup or rotation. Ignore EPERM on root-owned mounts (e.g. K8s emptyDir).
+    let _ = rustix::fs::fchmod(dir_fd, DIR_MODE);
     let dup = rustix::fs::openat(
         dir_fd,
         ".",
@@ -300,6 +312,7 @@ fn sweep_dir_except(dir_fd: &OwnedFd, keep: &HashSet<&[u8]>) -> io::Result<()> {
 
     for (name, is_dir) in to_remove {
         if is_dir {
+            let _ = rustix::fs::chmodat(dir_fd, name.as_c_str(), DIR_MODE, AtFlags::empty());
             if let Ok(child_fd) = rustix::fs::openat(
                 dir_fd,
                 name.as_c_str(),
@@ -552,6 +565,37 @@ mod tests {
 
         store.replace(HashMap::new()).unwrap();
         assert!(!root.path().join("acme").exists());
+    }
+
+    #[test]
+    fn chmod_zero_provider_dir_does_not_wedge_updates_or_detach() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderFiles::at_root(root.path().to_path_buf());
+        store.replace(files(&[(CONFIG, "v1")])).unwrap();
+
+        let acme_dir = root.path().join("acme");
+        rustix::fs::chmod(&acme_dir, Mode::from_raw_mode(0o000)).unwrap();
+
+        store.replace(files(&[(CONFIG, "v2")])).unwrap();
+        assert_eq!(std::fs::read(acme_dir.join("client.toml")).unwrap(), b"v2");
+
+        rustix::fs::chmod(&acme_dir, Mode::from_raw_mode(0o000)).unwrap();
+        store.replace(HashMap::new()).unwrap();
+        assert!(!acme_dir.exists());
+    }
+
+    #[test]
+    fn missing_root_fails_closed_for_non_empty_replace() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("does-not-exist");
+        let store = ProviderFiles::at_root(missing.clone());
+
+        store.replace(HashMap::new()).unwrap();
+        assert!(!missing.exists());
+
+        let err = store.replace(files(&[(CONFIG, "v1")])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!missing.exists());
     }
 
     #[test]

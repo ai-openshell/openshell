@@ -156,6 +156,28 @@ enum BaselineParent {
     RunOpenshell,
 }
 
+fn read_dir_names_at(dir_fd: &OwnedFd) -> Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dup = rustix::fs::openat(
+        dir_fd,
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .into_diagnostic()?;
+    let dir = rustix::fs::Dir::new(dup).into_diagnostic()?;
+    let mut names = Vec::new();
+    for entry in dir {
+        let entry = entry.into_diagnostic()?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(std::ffi::OsStr::from_bytes(bytes).to_os_string());
+    }
+    Ok(names)
+}
+
 fn prepare_capability_free_baseline_at(root: &Path) -> Result<PreparedRuleset> {
     // Unlike optional filesystem policy, self-protection must cover pathname
     // truncation as well as opens. Never silently downgrade this ABI requirement.
@@ -306,19 +328,19 @@ fn capability_free_baseline_entries(
                 name,
                 BaselineAccess::ReadOnly,
             ));
-            for run_child in std::fs::read_dir(entry.path()).into_diagnostic()? {
-                let run_child = run_child.into_diagnostic()?;
-                let child_name = run_child.file_name();
+            let pinned_run = run_fd.as_ref().expect("run_fd pinned");
+            for child_name in read_dir_names_at(pinned_run)? {
+                let child_path = entry.path().join(&child_name);
                 if child_name == OPENSHELL_SUBDIR {
-                    for openshell_child in std::fs::read_dir(run_child.path()).into_diagnostic()? {
-                        let openshell_child = openshell_child.into_diagnostic()?;
-                        let openshell_child_name = openshell_child.file_name();
+                    let pinned_openshell =
+                        run_openshell_fd.as_ref().expect("run_openshell_fd pinned");
+                    for openshell_child_name in read_dir_names_at(pinned_openshell)? {
                         if openshell_child_name == PROVIDERS_SUBDIR {
                             continue;
                         }
                         entries.push((
                             BaselineParent::RunOpenshell,
-                            openshell_child.path(),
+                            child_path.join(&openshell_child_name),
                             openshell_child_name,
                             BaselineAccess::Full,
                         ));
@@ -327,7 +349,7 @@ fn capability_free_baseline_entries(
                 }
                 entries.push((
                     BaselineParent::Run,
-                    run_child.path(),
+                    child_path,
                     child_name,
                     BaselineAccess::Full,
                 ));

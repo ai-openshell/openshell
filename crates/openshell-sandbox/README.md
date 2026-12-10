@@ -48,8 +48,8 @@ probe exercises both sides.
 Provider files are materialized as `0400` regular files beneath
 `/run/openshell/providers` on a driver-provisioned memory-backed mount.
 Read-only `open` and `openat` calls run natively in the kernel via a BPF fast
-path (`SECCOMP_RET_ALLOW`), while write opens continue to notify only for
-`/proc/*/comm` thread-name writes.
+path (`SECCOMP_RET_ALLOW`), while write opens and `openat2` notify so the
+broker can serve `/proc/*/comm` thread-name writes and continue all other calls.
 
 The runtime mutates `/run/openshell/providers` through pinned directory
 descriptors (`O_DIRECTORY | O_NOFOLLOW`), writing changed files to a
