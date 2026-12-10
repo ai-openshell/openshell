@@ -416,7 +416,7 @@ that trusts the Keycloak realm and gives testkit an operator client certificate:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-oidc --installer binaries \
+  --environment ubuntu-docker-rootful-oidc --installer deb \
   --family features --package oidc-auth
 ```
 
@@ -480,7 +480,7 @@ and `artifacts/upgrade/rpm/source/openshell-gateway.rpm`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer binaries-upgrade-source \
+  --environment ubuntu-docker-rootful --installer deb-upgrade-source \
   --family continuity --disruption upgrade
 ```
 
@@ -655,7 +655,7 @@ rebuilds only the RPMs. Run conformance against the installed RPMs:
 ```shell
 nix run .#build-artifacts
 nix run .#openshell-test-runner -- run \
-  --environment fedora-podman-rootful --installer binaries \
+  --environment fedora-podman-rootful --installer rpm \
   --family conformance --package conformance
 ```
 
@@ -663,7 +663,7 @@ Run the portable subset in a disposable rootless Podman guest:
 
 ```shell
 nix run .#build-artifacts
-nix run .#tmachine -- test fedora-podman-rootless binaries e2e-podman
+nix run .#tmachine -- test fedora-podman-rootless rpm e2e-podman
 ```
 
 Print the exact tmachine archive selection as a shell `PODMAN_CI_TESTS` array:
@@ -825,12 +825,13 @@ need a Linux test host. CI runs them on Docker rootful.
 The `gateway-mtls` feature suite (`tests/suites/features/gateway-mtls`) checks
 an mTLS gateway's user boundary: a client certificate from the gateway's CA
 authenticates a user, a CA-only client reaches only Health, and a foreign
-certificate or plaintext connection is refused. CI runs it against the
-gateway on Docker rootful:
+certificate or plaintext connection is refused. It needs the packaged,
+mTLS-enabled gateway, so CI doesn't run it while it builds no packages. Run it
+locally against the `deb` gateway on Docker rootful:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer binaries \
+  --environment ubuntu-docker-rootful --installer deb \
   --family features --package gateway-mtls
 ```
 
