@@ -23,17 +23,17 @@ A test VM is a stack of three qcow2 disks, each an overlay on the one below and 
 
 An environment is a base plus a list of layers, such as `fedora-podman-rootless-keycloak`. `config.nix` makes each one a derivation, `tmachine-envs.<name>`, which:
 
-1. runs `tmachine assemble` (`src/qemu/assemble.rs`): `bsdtar` joins the base and layers in order, `mkfs.ext4 -d -` writes them into a sparse 16 GB ext4 image, and one `debugfs` pass applies the SELinux labels;
+1. assembles the disk with standard tools (`assemble.nix`): `bsdtar` joins the base and layers in order, `mkfs.ext4 -d -` writes them into a sparse 16 GB ext4 image, `scripts/collect-xattrs.py` reads the same stream for the extended attributes `mkfs.ext4` drops, and one `debugfs` pass applies them;
 2. converts the image to `rootfs.qcow2`, which holds only the used 1-2 GB;
 3. links in the kernel, initrd and inputs disk.
 
-Building it fetches only that environment's base, layers and inputs disk. The disk itself is quick to assemble (10-20 seconds), so it is built locally (`allowSubstitutes = false`) and never pushed to Cachix (the `setup-nix` action's `pushFilter`).
+The derivation doesn't depend on tmachine itself, so editing tmachine doesn't rebuild disks or invalidate install disks. Building it fetches only that environment's base, layers and inputs disk. The disk itself is quick to assemble (10-20 seconds), so it is built locally (`allowSubstitutes = false`) and never pushed to Cachix (the `setup-nix` action's `pushFilter`).
 
 ### 3. Running an environment
 
 `nix run .#tmachine -- test <environment> <installer> <testsuite>`:
 
-1. **Setup.** tmachine runs `nix build .#tmachine-envs.<environment>` (a no-op once built).
+1. **Setup.** tmachine runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built). It builds the current checkout's flake, not the one the tmachine binary came from, just as it finds the Ansible config in the checkout.
 2. **Install** (skipped with the `none` installer). Create a qcow2 overlay of the setup disk; boot QEMU straight into the extracted kernel (HVF on macOS, KVM on Linux; no firmware or cloud-init); wait for SSH and `tmachine-ready.target`; run the installer's Ansible, where `apt`/`dnf` install the OpenShell packages with their real maintainer scripts and the gateway role reads the runtime fact; power off. The result is cached, keyed by the environment's store path plus the playbooks and their inputs.
 3. **Session.** Boot a throwaway overlay of the install disk, wait for `tmachine-ready.target`, then run the testsuite or open a shell.
 
@@ -62,7 +62,7 @@ A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` 
 - **Why layers skip `dpkg`/`rpm`.** Package managers rewrite whole shared files (the package database, `/etc/group`), so a layer built by running one would replace the copies from the layers below it and could only be reused on the exact stack it was built on. Docker is the only setup-layer package with maintainer scripts that matter; `baseDocker` follows Docker's documented [binary install](https://docs.docker.com/engine/install/binaries/) and [Linux post-install steps](https://docs.docker.com/engine/install/linux-postinstall/) (a `docker` group via `sysusers.d`, `tmachine` in it, enabled units), using the contents of Docker's pinned `.deb`s. The package databases don't list setup-layer packages, so if a package under test ever depends on one, install that dependency with the environment's `install` hook instead (see [When a layer isn't enough](#when-a-layer-isnt-enough)).
 - **Why the layer builder is custom.** Docker and buildah build each layer as a diff by running the step on the real parent root filesystem, which ties the layer to that parent. `dockerTools` and nix2container build layers from Nix store paths, not on top of a foreign distro root. So `build-layer.py` writes each tar with Python's `tarfile`, which is rootless and deterministic on Linux and macOS, and never unpacks onto macOS's case-insensitive filesystem. Package payloads come straight from `dpkg-deb --fsys-tarfile` and `bsdtar @pkg.rpm`. Not running maintainer scripts is the same trade-off Google's distroless images and Chainguard's apko make.
 - **Directories below a layer.** `mkfs.ext4 -d` resets the mode and owner of a directory a later layer repeats (Fedora's `usr/bin` is 0555), so a layer emits only directories missing below it. `scripts/list-dirs.py` lists the directories and symlinks of each extracted base and of `bootCommon`; a layer shared by both distros fails to build if it would create a directory that exists in only one base (set `mkLayer`'s `distro` for those). Missing parents are root-owned 0755; declare others, such as `layers.homeDirs` for `home/tmachine/...`, in `spec.dirs`. Layers also rewrite usrmerge paths (`bin/`, `sbin/`, `lib/`, `lib64/` to `usr/...`), since the stream can't follow the base's symlinks.
-- **SELinux labels.** `mkfs.ext4 -d` applies `security.capability` but drops `security.selinux`, so the assembler collects those labels from the tar stream and applies them with `debugfs`. Upper-layer files get labels at boot from each layer's `etc/tmpfiles.d/90-tmachine-<name>.conf` (`z` rules), except paths a layer labels itself, such as `container_file_t` fixture files (`layers.containerFile`).
+- **SELinux labels and other xattrs.** `mkfs.ext4 -d` applies `security.capability` but drops other extended attributes, so `scripts/collect-xattrs.py` collects them from the tar stream (later layers win: a repeated directory merges its attributes, any other entry replaces them) and `debugfs` applies them. That covers `security.selinux` and binary values such as POSIX ACLs, which e2fsprogs stores in ext4's on-disk format. The flake check `checks.<system>.tmachine-assemble` assembles a small two-layer stack and verifies contents, owners and attributes. Upper-layer files get labels at boot from each layer's `etc/tmpfiles.d/90-tmachine-<name>.conf` (`z` rules), except paths a layer labels itself, such as `container_file_t` fixture files (`layers.containerFile`).
 
 ## Directory layout
 
@@ -73,9 +73,10 @@ A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` 
 | `layers.nix` | Layer helpers (`mkLayer`, `mkInputsDisk`, `unit`, `gatewayOverrideFile`, `testEnvFile`, `homeDirs`, `podmanFixture`, `containerFile`), `boot*`/`base*` layers, and `inputsDisks.k3s` |
 | `config.nix` | Composes base environments, each environment's `tmachine-envs` disk derivation, features, installers, testsuites, and the `tmachine` / `openshell-test-runner` wrappers |
 | `features/*.nix` | Self-contained feature modules (each defines `bases`, `layers = base: [...]`, and optional `inputsDisk` or Layer 2 `install`) |
-| `scripts/` | `build-layer.py` (PAX tar layer builder) and `list-dirs.py` (directories below a layer) |
+| `assemble.nix` | Assembles an environment's layers into its qcow2 setup disk (`mkDisk`), and the `tmachine-assemble` check |
+| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `collect-xattrs.py` (xattrs for `debugfs`), `assemble-test-layers.py` (the check's layers) |
 | `fixtures/` | Static guest helper scripts and specs (`corporate-proxy.py`, `spiffe-workload-api.py`, `cdi-scenarios.nix`, `operator-client-cert.sh`) |
-| `src/` | Rust `tmachine` crate: `assemble.rs`, QEMU lifecycle, `Session` API, and Layer 2/3 Ansible runner |
+| `src/` | Rust `tmachine` crate: QEMU lifecycle, `Session` API, and Layer 2/3 Ansible runner |
 | `ansible/` | Layer 2 OpenShell installers (`openshell*.yaml`, `gateway.yaml`, `content-guard.yaml`, `upgrade/*`) and Layer 3 testsuites (`shell.yaml`, `drivers/podman/e2e.yaml`) |
 
 ## Adding a feature environment

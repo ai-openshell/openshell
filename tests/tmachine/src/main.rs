@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tmachine::config::{Config, Environment, Installer};
-use tmachine::{DEFAULT_DISK_SIZE, assemble_ext4, install, setup, test};
+use tmachine::{install, setup, test};
 
 #[derive(Parser)]
 #[command(name = "tmachine")]
@@ -32,19 +32,6 @@ enum Command {
         installer: String,
         testsuite: String,
     },
-    /// Stream ordered `.tar`/`.tar.zst` layers into a sparse ext4 image (used
-    /// by the Nix build of each environment's setup disk).
-    #[command(hide = true)]
-    Assemble {
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value = DEFAULT_DISK_SIZE)]
-        size: String,
-        #[arg(long, default_value = "tmachine-root")]
-        label: String,
-        #[arg(required = true)]
-        layers: Vec<PathBuf>,
-    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -57,23 +44,6 @@ async fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Command::Assemble {
-        output,
-        size,
-        label,
-        layers,
-    } = &cli.command
-    {
-        let summary = assemble_ext4(layers, output, size, label)?;
-        eprintln!(
-            "assembled {} entries and {} xattrs into {}",
-            summary.entries,
-            summary.xattrs_applied,
-            output.display()
-        );
-        return Ok(());
-    }
-
     let config = Config::load(&cli.config)?;
     match cli.command {
         Command::Setup { environment } => {
@@ -102,7 +72,6 @@ async fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("testsuite {testsuite:?} is not defined"))?;
             test(&environment, &installer, testsuite).await?;
         }
-        Command::Assemble { .. } => unreachable!("handled above"),
     }
 
     Ok(())

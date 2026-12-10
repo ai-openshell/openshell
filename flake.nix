@@ -53,9 +53,8 @@
           cargo-nextest
           # Assemble Debian artifacts on macOS and Linux.
           dpkg
-          # Build and inspect ext4 images in VM driver and tmachine tests.
+          # Build and inspect ext4 images in VM driver tests.
           e2fsprogs
-          libarchive
           git
           # Required to find packages.
           pkg-config
@@ -216,6 +215,10 @@
         # Each tmachine environment's boot files, which tmachine builds on
         # demand (`nix build .#tmachine-envs.<environment>`).
         legacyPackages.tmachine-envs = testMachines.environments;
+
+        # Assembles a small two-layer disk the way environment disks are
+        # assembled and checks contents, owners and xattrs.
+        checks.tmachine-assemble = testMachines.assembleCheck;
 
         devShells = {
           default = pkgs.mkShellNoCC commonDevShell;

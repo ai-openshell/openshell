@@ -359,8 +359,7 @@ jobs:
   # Test inputs don't depend on the packages, so build them while the packages
   # build instead of in prepare-integration.
   # Build tmachine and the runner once and push them to Cachix, so the matrix
-  # jobs substitute them instead of each compiling tmachine (which builds
-  # every environment's setup disk) from source.
+  # jobs substitute them instead of each compiling them from source.
   build-tmachine:
     name: Build tmachine
     needs: [pr_metadata]

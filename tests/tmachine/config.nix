@@ -25,6 +25,7 @@ let
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  assemble = import ./assemble.nix { inherit pkgs qemu; };
 
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
@@ -139,13 +140,11 @@ let
     };
 
   # An environment's boot files: its setup disk, assembled from the distro
-  # base and its layers, plus the kernel, initrd and inputs disk. tmachine
-  # builds `tmachine-envs.<name>` when it starts the environment, so a job
-  # fetches only this environment's base, layers and inputs disk. The disk is
-  # stored as qcow2, which holds only the used blocks of the sparse ext4 image
-  # (Nix reads every byte of an output to hash and scan it). It is quick to
-  # assemble, so it is never substituted or pushed (see the setup-nix
-  # action's push filter).
+  # base and its layers (assemble.nix), plus links to the kernel, initrd and
+  # inputs disk. tmachine builds `tmachine-envs.<name>` when it starts the
+  # environment, so a job fetches only this environment's base, layers and
+  # inputs disk. The disk doesn't depend on tmachine itself, so tmachine
+  # changes don't rebuild disks or invalidate install disks.
   environmentDisk =
     {
       name,
@@ -153,25 +152,15 @@ let
       layers,
       inputsDisk,
     }:
-    pkgs.runCommand "tmachine-env-${name}"
-      {
-        preferLocalBuild = true;
-        allowSubstitutes = false;
-        nativeBuildInputs = [
-          tmachine
-          qemu
-          pkgs.e2fsprogs
-          pkgs.libarchive
-        ];
-      }
-      ''
-        mkdir "$out"
-        tmachine assemble --output rootfs.ext4 ${image}/rootfs.tar.zst ${pkgs.lib.escapeShellArgs layers}
-        qemu-img convert -O qcow2 rootfs.ext4 "$out/rootfs.qcow2"
+    assemble.mkDisk {
+      name = "tmachine-env-${name}";
+      layers = [ "${image}/rootfs.tar.zst" ] ++ layers;
+      extraCommands = ''
         ln -s ${image}/vmlinuz "$out/vmlinuz"
         ln -s ${image}/initrd "$out/initrd"
         ${pkgs.lib.optionalString (inputsDisk != null) ''ln -s ${inputsDisk} "$out/inputs.ext4"''}
       '';
+    };
 
   # Feature environments, <base>-<feature>, one per base the feature supports.
   # Each feature is a file, features/<feature>.nix, that returns the bases it
@@ -467,6 +456,7 @@ in
     testRunnerPrebuilt
     testRunnerUnwrapped
     ;
+  assembleCheck = assemble.check;
   environments = pkgs.lib.listToAttrs (
     map (env: pkgs.lib.nameValuePair env.name env.disk) environments
   );

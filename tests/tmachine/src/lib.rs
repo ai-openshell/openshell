@@ -12,7 +12,4 @@ pub mod ansible;
 pub mod config;
 mod qemu;
 
-pub use qemu::{
-    DEFAULT_DISK_SIZE, EnvironmentDisk, Session, assemble_ext4, install, setup, ssh_port, test,
-    until_signal,
-};
+pub use qemu::{EnvironmentDisk, Session, install, setup, ssh_port, test, until_signal};
