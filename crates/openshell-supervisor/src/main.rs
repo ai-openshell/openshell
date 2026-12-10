@@ -814,25 +814,28 @@ fn main() -> Result<()> {
     let exit_code = runtime.block_on(async move {
         openshell_crypto::tls::ensure_default_provider();
         let log_capture_state = if let Some(sandbox_id) = &args.sandbox_id {
-            let (sink, worker) =
-                openshell_supervisor_process::log_store::runtime::LogRuntime::prepare(
-                    &args.log_directory,
-                    sandbox_id,
-                )
-                .into_diagnostic()?;
-            if let Some(identity) = isolation_inputs
-                .as_ref()
-                .and_then(|(_, _, auth, _, _)| auth.ssh_host_private_key.as_ref())
-            {
-                sink.runtime
-                    .as_ref()
-                    .expect("prepared runtime")
-                    .install_integrity(identity.expose_secret())
-                    .into_diagnostic()?;
+            match openshell_supervisor_process::log_store::runtime::prepare_or_degrade(
+                &args.log_directory,
+                sandbox_id,
+            ) {
+                Some((sink, worker)) => {
+                    if let Some(identity) = isolation_inputs
+                        .as_ref()
+                        .and_then(|(_, _, auth, _, _)| auth.ssh_host_private_key.as_ref())
+                    {
+                        sink.runtime
+                            .as_ref()
+                            .expect("prepared runtime")
+                            .install_integrity(identity.expose_secret())
+                            .into_diagnostic()?;
+                    }
+                    let layer = openshell_supervisor_process::log_capture::LogLayer::from_sink(
+                        sink.clone(),
+                    );
+                    Some((sink, layer, tokio::spawn(worker.run())))
+                }
+                None => None,
             }
-            let layer =
-                openshell_supervisor_process::log_capture::LogLayer::from_sink(sink.clone());
-            Some((sink, layer, tokio::spawn(worker.run())))
         } else {
             None
         };
@@ -860,6 +863,9 @@ fn main() -> Result<()> {
                     .with_filter(openshell_otel::supervisor_span_filter(&args.log_level)),
             )
             .init();
+        if let Err(error) = openshell_supervisor_process::log_store::runtime::start_collection() {
+            warn!(%error, "Supervisor log collection unavailable; continuing supervision");
+        }
         if !file_available {
             warn!("Could not open /var/log for log rotation; using stderr-only logging");
         }

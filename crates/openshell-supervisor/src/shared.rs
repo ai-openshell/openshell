@@ -141,6 +141,10 @@ from sandbox runtimes)",
             )
             .init();
 
+        if let Err(error) = openshell_supervisor_process::log_store::runtime::start_collection() {
+            tracing::warn!(%error, "Supervisor log collection unavailable; continuing supervision");
+        }
+
         // Install shutdown handlers before the health listener starts
         // answering probes.
         let mut terminate =

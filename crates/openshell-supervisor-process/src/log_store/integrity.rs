@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_preserves_the_cursor_space_and_labels_and_escapes_imported_records() {
+    fn recovery_replaces_the_cursor_space_and_labels_and_escapes_imported_records() {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let mut source =
@@ -443,23 +443,31 @@ mod tests {
             .unwrap();
         assert_eq!(destination.import_mirror(&bytes).unwrap(), 1);
         let records = destination.tail(10);
-        assert_eq!(records[0].cursor(), last.cursor());
+        assert_ne!(records[0].epoch, last.epoch);
         assert!(records[0].recovered);
         assert!(!records[1].recovered);
         assert_eq!(records[1].sequence, last.sequence + 1);
-        assert_eq!(records[1].epoch, last.epoch);
+        assert_eq!(records[1].epoch, records[0].epoch);
         if let super::super::Entry::Log { message, .. } = &records[0].entry {
             assert!(!message.chars().any(char::is_control));
             assert!(message.contains("historical"));
         } else {
             panic!("expected recovered log");
         }
-        let continuation = destination.read_after(Some(&last.cursor()), 10).unwrap();
+        assert_eq!(
+            destination
+                .read_after(Some(&last.cursor()), 10)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let recovered_cursor = records[0].cursor();
+        let continuation = destination.read_after(Some(&recovered_cursor), 10).unwrap();
         assert_eq!(continuation.records.len(), 1);
         drop(destination);
         let reopened =
             super::super::LocalLogStore::open(new.path(), "sandbox-a", Limits::default()).unwrap();
-        assert_eq!(reopened.tail(10)[0].cursor(), last.cursor());
+        assert_eq!(reopened.tail(10)[0].cursor(), recovered_cursor);
         assert!(reopened.tail(10)[0].recovered);
         assert!(!new.path().join("sandbox-a/.recovery-pending").exists());
     }

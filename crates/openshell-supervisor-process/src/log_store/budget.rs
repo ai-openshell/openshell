@@ -80,12 +80,21 @@ impl DiskBudget {
     }
 
     pub fn start_collection(self: &Arc<Self>, root: PathBuf, retention: Duration) {
+        self.start_collection_every(root, retention, Duration::from_mins(1));
+    }
+
+    fn start_collection_every(
+        self: &Arc<Self>,
+        root: PathBuf,
+        retention: Duration,
+        period: Duration,
+    ) {
         if self.collecting.swap(true, Ordering::AcqRel) {
             return;
         }
         let budget = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(1));
+            let mut interval = tokio::time::interval(period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
@@ -206,6 +215,50 @@ fn segment_bytes(directory: &Path) -> io::Result<u64> {
 mod tests {
     use super::*;
     use crate::log_store::Limits;
+
+    #[tokio::test]
+    async fn process_collector_survives_the_first_hosted_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = DiskBudget::for_root(root.path(), 1024 * 1024 * 1024).unwrap();
+        budget.start_collection_every(
+            root.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        let second =
+            super::super::LocalLogStore::open(root.path(), "second", Limits::default()).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let instance_root = root.path().to_path_buf();
+        let instance = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (sink, worker) =
+                    super::super::runtime::LogRuntime::prepare(&instance_root, "first").unwrap();
+                let worker = tokio::spawn(worker.run());
+                ready_tx.send(()).unwrap();
+                stop_rx.await.unwrap();
+                drop(sink);
+                worker.await.unwrap();
+            });
+        });
+        ready_rx.await.unwrap();
+        assert!(root.path().join("first").exists());
+        stop_tx.send(()).unwrap();
+        instance.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while root.path().join("first").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("process collector must survive hosted runtime shutdown");
+        assert!(root.path().join("second").exists());
+        drop(second);
+    }
 
     #[test]
     fn collection_preserves_unowned_files_and_unexpected_backup_contents() {

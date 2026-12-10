@@ -133,9 +133,13 @@ impl LocalLogStore {
             self.segments.clear();
             self.memory.clear();
             self.memory_bytes = 0;
-            self.sequence = records[0].sequence - 1;
-            self.epoch.clone_from(&records[0].epoch);
-            for record in records {
+            // An authentic mirror can still be stale. Its owner may have
+            // issued later cursors, so never reuse that owner's cursor space.
+            self.sequence = 0;
+            self.epoch = uuid::Uuid::new_v4().simple().to_string();
+            for mut record in records {
+                record.epoch.clone_from(&self.epoch);
+                record.sequence = self.sequence + 1;
                 self.append_record(record)?;
             }
             // Replay all retained startup records from the backup, rather than
@@ -144,9 +148,7 @@ impl LocalLogStore {
             startup.sort_by_key(fs::DirEntry::file_name);
             for segment in startup {
                 let mut reader = BufReader::new(private_read(&segment.path())?);
-                while let Some((record, _)) =
-                    read_record(&mut reader, self.limits.max_record_bytes)?
-                {
+                while let Some((record, _)) = read_record(&mut reader, super::MAX_RECORD_BYTES)? {
                     self.append(record.entry)?;
                 }
             }
@@ -182,6 +184,42 @@ mod tests {
     use super::*;
     use crate::log_store::Limits;
     use openshell_core::proto::SandboxLogLine;
+
+    #[test]
+    fn stale_authentic_mirror_never_reuses_a_previously_observed_cursor() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let line = || SandboxLogLine {
+            sandbox_id: "sandbox-a".into(),
+            message: "record".into(),
+            ..Default::default()
+        };
+        let mut source = LocalLogStore::open(old.path(), "sandbox-a", Limits::default()).unwrap();
+        source.install_integrity("private identity").unwrap();
+        source.append_log(line(), None).unwrap();
+        let stale = source.mirror().unwrap();
+        let later = source.append_log(line(), None).unwrap();
+        let mut destination =
+            LocalLogStore::open(new.path(), "sandbox-a", Limits::default()).unwrap();
+        destination.install_integrity("private identity").unwrap();
+        destination.import_mirror(&stale).unwrap();
+        for _ in 0..4 {
+            destination.append_log(line(), None).unwrap();
+        }
+        assert!(destination.sequence > later.sequence);
+        assert!(destination.tail(10).iter().all(|r| r.epoch != later.epoch));
+        assert_eq!(
+            destination
+                .read_after(Some(&later.cursor()), 10)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let cursor = destination.tail(1)[0].cursor();
+        drop(destination);
+        let destination = LocalLogStore::open(new.path(), "sandbox-a", Limits::default()).unwrap();
+        assert_eq!(destination.tail(1)[0].cursor(), cursor);
+    }
 
     #[test]
     fn recovery_preserves_startup_records_beyond_the_memory_window() {
