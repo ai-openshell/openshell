@@ -693,9 +693,12 @@ user-namespace mappings. The Kubernetes driver suite
 sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
-and `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`. Conformance doesn't run on these installers. Every k3s
-installer publishes the cluster's kubeconfig and the release namespace for
+`credential-drivers` on `k3s-credentials-secrets` and
+`k3s-credentials-vault`, and `app-listener` on `k3s-app-listener` (dedicated
+supervisors) and `k3s-app-listener-shared` (a shared supervisor pool).
+Conformance doesn't run on these installers. `k3s-external-driver` runs
+conformance against the standalone Kubernetes driver, run on the node as the
+gateway's external compute driver. Every k3s installer publishes the cluster's kubeconfig and the release namespace for
 `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
@@ -1000,7 +1003,6 @@ Available task variants:
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
-| `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
 | `e2e:kubernetes:shared-supervisor-ha` | Two-replica shared supervisor pool behind two gateway replicas on PostgreSQL: kills the member that owns a sandbox and checks the sandbox is adopted, not restarted; crashes and restarts gateways and checks each sandbox's session stays on its supervisor's gateway |
 | `e2e:kubernetes:shared-supervisor-scaling` | One-member shared supervisor pool: scales it to two members and back with `helm upgrade`, checking sandboxes stay running and the removed member hands its sandboxes off |

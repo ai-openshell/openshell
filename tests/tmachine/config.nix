@@ -301,6 +301,31 @@ let
         values = [ (chartValues "values-credential-driver-vault.yaml") ];
         testEnv.OPENSHELL_TEST_CREDENTIAL_DRIVER = "vault";
       })
+      (k3sInstaller {
+        name = "k3s-app-listener";
+        fixtures = [ "app-listener-tls" ];
+        values = [ "ansible/playbooks/files/k3s-values-app-listener.yaml" ];
+        testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+      })
+      (k3sInstaller {
+        name = "k3s-app-listener-shared";
+        fixtures = [ "app-listener-tls" ];
+        values = [
+          "ansible/playbooks/files/k3s-values-app-listener.yaml"
+          "ansible/playbooks/files/k3s-values-app-listener-shared.yaml"
+        ];
+        # Shared supervisors receive their token only over TLS.
+        tls = true;
+        testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+      })
+      (k3sInstaller {
+        # The Kubernetes compute driver run as an external service on the
+        # node, built from the same revision as the gateway.
+        name = "k3s-external-driver";
+        fixtures = [ "external-driver" ];
+        values = [ "ansible/playbooks/files/k3s-values-external-driver.yaml" ];
+        inputs.openshell_k3s_external_driver_binary = "../../artifacts/external-drivers/${gnuTarget}/openshell-driver-kubernetes";
+      })
       {
         name = "none";
         use_galaxy = false;
