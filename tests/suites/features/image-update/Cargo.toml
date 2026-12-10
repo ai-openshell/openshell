@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "image-update"
+description = "Features suite: replacing the image of a stopped sandbox, for every driver that supports it"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "image-update"
+path = "tests/image_update.rs"
+harness = false
+
+[dependencies]
+openshell-testkit = { path = "../../../testkit/testkit" }
+tokio = { version = "1.43", features = ["time"] }
+tonic = "0.14"
+uuid = { version = "1.10", features = ["v4"] }

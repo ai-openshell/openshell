@@ -442,6 +442,17 @@ volume and bind mounts, and turn off resource admission, which blocks bind
 mounts. The driver-config suite (`tests/suites/features/driver-config`) runs
 there on Docker and Podman.
 
+The `ubuntu-docker-rootful-image-update` environment turns on the Docker
+driver's persistent workspaces, which a stopped sandbox needs to have its image
+replaced. The image-update suite (`tests/suites/features/image-update`) runs
+there. It covers what doesn't depend on the driver: a running sandbox is
+refused, and a stopped sandbox keeps its ID, SSH host identity and workspace
+across the update and runs the new image on start. The suite fails when the
+gateway doesn't report the update capability. It is the driver-agnostic part of
+the image-update feature; what a driver does with its own resources is checked
+by the driver's suite. `tests/suites/features/kubernetes-updates` also covers
+the Kubernetes resources.
+
 ### Continuity suites (`tests/suites/continuity/`)
 
 A continuity scenario checks that state created before a disruption survives it.

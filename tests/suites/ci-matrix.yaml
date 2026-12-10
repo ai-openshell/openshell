@@ -53,6 +53,7 @@ suites:
   features/driver-config:             { family: features, package: driver-config }
   features/gateway-mtls:              { family: features, package: gateway-mtls }
   features/host-gateway:              { family: features, package: host-gateway }
+  features/image-update:              { family: features, package: image-update }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
   features/oci-image:                 { family: features, package: oci-image }
@@ -93,6 +94,7 @@ rows:
   - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: deb }
   - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: deb }
   - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: deb }
+  - { suite: features/image-update,              environment: ubuntu-docker-rootful-image-update,          installer: deb }
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: deb }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: deb }
   - { suite: features/oidc-auth,                 environment: ubuntu-docker-rootful-oidc,                  installer: deb }
