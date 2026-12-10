@@ -198,15 +198,6 @@ run = "e2e/rust/e2e-docker.sh"
 description = "Run the shared OCI image feature suite against a Docker-backed gateway"
 run = "OPENSHELL_TEST_CONTAINER_ENGINE=docker e2e/with-docker-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p oci-image -- --test-threads 1 --nocapture"
 
-["e2e:oci-image:podman"]
-description = "Run the shared OCI image feature suite against a Podman-backed gateway"
-run = "OPENSHELL_TEST_CONTAINER_ENGINE=podman e2e/with-podman-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p oci-image -- --test-threads 1 --nocapture"
-
-["e2e:testkit"]
-description = "Run the testkit suites in tests/suites/conformance against a Docker-backed gateway"
-depends = ["e2e:python-image:build"]
-run = "e2e/with-docker-gateway.sh cargo nextest run --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --test-threads 1 --no-fail-fast"
-
 ["e2e:python-image:build"]
 description = "Build the E2E Python image (openshell/e2e-python:dev) for Docker"
 run = "CONTAINER_ENGINE=docker bash tasks/scripts/e2e-build-workload.sh"
@@ -329,10 +320,6 @@ run = "e2e/rust/e2e-kubernetes.sh"
 ["e2e:vm"]
 description = "Start openshell-gateway with the VM compute driver and run VM e2e tests"
 run = "e2e/rust/e2e-vm.sh"
-
-["e2e:gateway:no-compute-drivers"]
-description = "Build and launch-check openshell-gateway without compiled compute drivers"
-run = "bash e2e/no-compute-driver-gateway.sh"
 
 ["e2e:podman:external-driver"]
 description = "Run Podman conformance with a driver-free gateway and external Podman driver binary"

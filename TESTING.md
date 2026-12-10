@@ -13,12 +13,12 @@ mise run ci            # Everything: lint, compile checks, and tests
 ```text
 crates/*/src/          # Inline #[cfg(test)] modules
 crates/*/tests/        # Rust integration tests
-e2e/workload/          # E2E Python image the sandboxes run python3, curl, and git from
 e2e/rust/              # Rust CLI E2E tests
 tests/testkit/         # Support library for SDK-driven E2E suites
 tests/suites/          # E2E suites, grouped by test family
 tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
 tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
+tests/workload/        # E2E Python image the sandboxes run python3, curl, and git from
 ```
 
 ## E2E suite quickstart
@@ -39,9 +39,8 @@ See [Where a new test goes](#where-a-new-test-goes) before adding coverage.
 
 ### Run against a local gateway
 
-With Docker available, `mise run e2e:testkit` starts a gateway and runs
-conformance. To use a gateway you've already set up, select it with
-`OPENSHELL_GATEWAY` (or use the active gateway) and run conformance with nextest:
+To use a gateway you've already set up, select it with `OPENSHELL_GATEWAY`
+(or use the active gateway) and run conformance with nextest:
 
 ```shell
 cargo nextest run --locked --manifest-path tests/suites/conformance/Cargo.toml --test-threads 1
@@ -241,12 +240,7 @@ conformance suite. See
 
 Suites live under `tests/suites/`, in Cargo workspaces with their own
 lockfiles: `conformance`, `features`, and one workspace per driver suite under
-`drivers/<driver>`. Run the `conformance` suites against a local Docker
-gateway with:
-
-```shell
-mise run e2e:testkit
-```
+`drivers/<driver>`.
 
 Workspaces that build root crates through path dependencies must lock shared
 crates at the versions in the root `Cargo.lock`; otherwise CI can build against
@@ -484,10 +478,10 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption upgrade
 ```
 
-### E2E Python image (`e2e/workload/`)
+### E2E Python image (`tests/workload/`)
 
 `mise run e2e:python-image:build` builds `openshell/e2e-python:dev` from
-`e2e/workload/Dockerfile`; `testkit::python_image()` and the Rust Docker
+`tests/workload/Dockerfile`; `testkit::python_image()` and the Rust Docker
 harness select it for tests that need Python, Git, curl, openssl, or the
 `sandbox` user. This Noble-based fixture also has a writable `/sandbox/.venv`.
 Its Python version comes from `.python-version`. The production workload
@@ -783,14 +777,13 @@ and gateway plus the candidate multi-architecture sandbox and supervisor
 images through `e2e/with-docker-gateway.sh`. The tmachine lanes still use
 x86_64 artifacts; they do not replace ARM64 image coverage.
 
-Run it against a local Docker or Podman gateway:
+Run it against a local Docker gateway:
 
 ```shell
 mise run e2e:oci-image
-mise run e2e:oci-image:podman
 ```
 
-Both tasks set `OPENSHELL_TEST_CONTAINER_ENGINE`, the command that builds test
+The task sets `OPENSHELL_TEST_CONTAINER_ENGINE`, the command that builds test
 images into the gateway's image store.
 
 The `host-gateway` feature suite (`tests/suites/features/host-gateway`) checks
