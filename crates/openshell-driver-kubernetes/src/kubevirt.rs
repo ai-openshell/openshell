@@ -988,7 +988,7 @@ pub fn workspace_pvc_name(kube_name: &str) -> String {
 /// [`sandbox_from_vm_object_with_vmi`]); this convenience wrapper exists for
 /// callers with only a VM object at hand.
 #[cfg(test)]
-pub(crate) fn sandbox_from_vm_object(
+pub fn sandbox_from_vm_object(
     namespace: &str,
     obj: DynamicObject,
 ) -> Result<(String, Sandbox), String> {

@@ -145,7 +145,8 @@ grpc_endpoint = "${GRPC_ENDPOINT}"
 ${DEDICATED_KEYS}
 # The lanes' default runtime. The kubevirt profile runs each sandbox as a
 # VirtualMachine; the pod profile is the plain Agent Sandbox path, selected
-# per request with `openshell sandbox create --runtime pod` (the mixed lane).
+# per request with the create command's --runtime flag (the mixed lane).
+# (No backticks in this heredoc: it is unquoted, so they would run commands.)
 default_runtime = "${DEFAULT_RUNTIME}"
 
 [openshell.drivers.kubernetes.runtimes.pod]
