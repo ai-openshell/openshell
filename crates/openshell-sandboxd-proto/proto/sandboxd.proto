@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package openshell.sandboxd.v1;
+
+// Authenticated control API of the `openshell-sandboxd` host daemon.
+//
+// The gateway's scheduler is the only client. Every connection uses mutually
+// authenticated TLS: `openshell-sandboxd` accepts only client certificates issued
+// by the deployment's node-control CA for the gateway identity, and the
+// gateway accepts only node certificates from the same CA.
+//
+// `openshell-sandboxd` is authoritative for local resources: reservations,
+// sandbox runtime instances, disks/bundles, TAP devices, and the host network
+// fence. Mutations carry the sandbox ID, the gateway's runtime generation,
+// and an idempotency key, so a retried or delayed request can never act on a
+// different generation.
+service NodeService {
+  // Current capacity, reservations, image cache, and instance observations.
+  rpc GetNode(GetNodeRequest) returns (NodeStatus);
+  // Persistent stream: the full status immediately and after every change,
+  // and at least every heartbeat interval.
+  rpc WatchNode(WatchNodeRequest) returns (stream NodeStatus);
+  // Atomically reserve capacity for one generation. Idempotent per
+  // reservation_id. Fails with RESOURCE_EXHAUSTED when the node cannot hold
+  // it and FAILED_PRECONDITION while the node drains.
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  // Release a reservation that has not been bound to an instance. Idempotent.
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+  // Ensure an image is prepared in the node's cache. Concurrent requests for
+  // one image share a single preparation.
+  rpc PrepareImage(PrepareImageRequest) returns (PrepareImageResponse);
+  // Bind a reservation to an instance generation: prepare its image, writable
+  // storage, TAP device, and fence, and return verified fence evidence.
+  // Idempotent per (sandbox_id, generation).
+  rpc PrepareInstance(PrepareInstanceRequest) returns (PrepareInstanceResponse);
+  // Re-verify the fence, write the generation's boot bundle, and start the
+  // runtime instance. Idempotent per (instance_id, generation).
+  rpc BootInstance(BootInstanceRequest) returns (BootInstanceResponse);
+  // Terminate the sandbox's running instance, keep its writable storage, and
+  // release its capacity. Idempotent.
+  rpc StopInstance(StopInstanceRequest) returns (StopInstanceResponse);
+  // Terminate the sandbox's running instance and remove every node resource
+  // it holds, including writable storage. Idempotent.
+  rpc DeleteInstance(DeleteInstanceRequest) returns (DeleteInstanceResponse);
+  // Stop or resume admitting new reservations.
+  rpc SetDraining(SetDrainingRequest) returns (SetDrainingResponse);
+}
+
+message Resources {
+  uint32 vcpus = 1;
+  // Host CPU quota in millicores, enforced separately from vcpus.
+  uint32 cpu_millis = 2;
+  uint64 memory_mib = 3;
+  uint64 disk_mib = 4;
+}
+
+message GetNodeRequest {}
+
+message WatchNodeRequest {}
+
+message NodeStatus {
+  string node_name = 1;
+  // Changes when the `openshell-sandboxd` process restarts.
+  string manager_instance_id = 2;
+  // Increases with every status change within one node daemon instance.
+  uint64 revision = 3;
+  Resources allocatable = 4;
+  // Sum of live reservations and instances holding capacity.
+  Resources committed = 5;
+  uint32 max_instances = 6;
+  uint32 instance_count = 7;
+  bool draining = 8;
+  // Digests of images prepared in the node cache.
+  repeated string cached_images = 9;
+  repeated Reservation reservations = 10;
+  repeated InstanceObservation instances = 11;
+  string architecture = 12;
+  // Runtime backend this node runs (e.g. firecracker, cloud-hypervisor, gvisor).
+  RuntimeBackend backend = 13;
+  string guest_kernel_digest = 14;
+  string guest_runtime_digest = 15;
+  uint32 active_boots = 16;
+  uint32 active_image_preparations = 17;
+  // Image references currently known to resolve to cached digests.
+  map<string, string> image_references = 18;
+}
+
+// Identity of a node's pluggable runtime backend.
+message RuntimeBackend {
+  // Adapter name, e.g. "firecracker", "cloud-hypervisor", "gvisor".
+  string name = 1;
+  // Adapter-specific process profile, e.g. "direct" or "jailer".
+  string profile = 2;
+  // The runtime's own version string.
+  string version = 3;
+  // Capability identifiers the adapter provides, sorted.
+  repeated string capabilities = 4;
+  // Schema of the fence evidence this node's instances carry. A scheduler
+  // must refuse evidence schemas it does not validate.
+  string fence_evidence_schema = 5;
+}
+
+message Reservation {
+  string reservation_id = 1;
+  string sandbox_id = 2;
+  string generation = 3;
+  Resources resources = 4;
+  // Unix milliseconds after which an unbound reservation is reclaimed.
+  int64 expires_at_ms = 5;
+  // An instance generation holds this reservation's capacity.
+  bool bound = 6;
+  string workspace = 7;
+}
+
+message ReserveRequest {
+  string reservation_id = 1;
+  string sandbox_id = 2;
+  string generation = 3;
+  Resources resources = 4;
+  uint32 ttl_seconds = 5;
+  string workspace = 6;
+}
+
+message ReserveResponse {
+  Reservation reservation = 1;
+}
+
+message ReleaseRequest {
+  string reservation_id = 1;
+}
+
+message ReleaseResponse {}
+
+message PrepareImageRequest {
+  string image = 1;
+}
+
+message PrepareImageResponse {
+  string image_digest = 1;
+  bool cached = 2;
+}
+
+message WorkloadIdentitySelector {
+  string user = 1;
+  string group = 2;
+}
+
+message ResolvedIdentity {
+  uint32 uid = 1;
+  uint32 gid = 2;
+  repeated uint32 supplementary_gids = 3;
+  string source = 4;
+  string resource_digest = 5;
+}
+
+message GuestNetwork {
+  string tap_device = 1;
+  string guest_ipv4 = 2;
+  string host_ipv4 = 3;
+  uint32 prefix_len = 4;
+  string guest_mac = 5;
+}
+
+message PrepareInstanceRequest {
+  string reservation_id = 1;
+  string sandbox_id = 2;
+  string generation = 3;
+  string image = 4;
+  WorkloadIdentitySelector identity = 5;
+  // TCP endpoints of the shared supervisor's routed listener. The node admits
+  // only endpoints in its own configured allow list.
+  repeated string supervisor_endpoints = 6;
+  // Writable storage size; used only when the sandbox has no storage yet.
+  uint64 writable_disk_mib = 7;
+}
+
+message PrepareInstanceResponse {
+  string instance_id = 1;
+  GuestNetwork network = 2;
+  ResolvedIdentity identity = 3;
+  string image_digest = 4;
+  // Canonical backend-schema fence evidence JSON, verified by reading the
+  // fence back from the kernel.
+  bytes fence_evidence = 5;
+  string node_name = 6;
+}
+
+message BootInstanceRequest {
+  string instance_id = 1;
+  string sandbox_id = 2;
+  string generation = 3;
+  // Encoded `BootBundle` (sandbox-side launch material only: boundary
+  // configuration and the generation's TLS server identity).
+  bytes boot_bundle = 4;
+  // Evidence the scheduler bound into the launch; booting fails unless the
+  // live fence still produces exactly this evidence.
+  bytes fence_evidence = 5;
+}
+
+message BootInstanceResponse {
+  InstanceObservation instance = 1;
+}
+
+message StopInstanceRequest {
+  string sandbox_id = 1;
+  // Only stop this generation; empty stops whatever runs.
+  string generation = 2;
+}
+
+message StopInstanceResponse {
+  bool stopped = 1;
+}
+
+message DeleteInstanceRequest {
+  string sandbox_id = 1;
+}
+
+message DeleteInstanceResponse {
+  bool deleted = 1;
+}
+
+message SetDrainingRequest {
+  bool draining = 1;
+}
+
+message SetDrainingResponse {}
+
+enum InstancePhase {
+  INSTANCE_PHASE_UNSPECIFIED = 0;
+  // Resources and fence are installed; the instance has not been started.
+  INSTANCE_PHASE_PREPARED = 1;
+  // The runtime process runs.
+  INSTANCE_PHASE_RUNNING = 2;
+  INSTANCE_PHASE_STOPPING = 3;
+  // The instance is not running; its writable storage is retained.
+  INSTANCE_PHASE_STOPPED = 4;
+  // The instance failed and will not run again for this generation.
+  INSTANCE_PHASE_FAILED = 5;
+  // The runtime process is being started.
+  INSTANCE_PHASE_BOOTING = 6;
+}
+
+message InstanceObservation {
+  string instance_id = 1;
+  string sandbox_id = 2;
+  string generation = 3;
+  InstancePhase phase = 4;
+  string message = 5;
+  int64 started_at_ms = 6;
+  GuestNetwork network = 7;
+  // The live fence still matches the evidence bound into the launch.
+  bool fence_intact = 8;
+  Resources resources = 9;
+  string image_digest = 10;
+  int32 exit_code = 11;
+}

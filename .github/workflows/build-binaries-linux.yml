@@ -176,3 +176,31 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps: *build_steps
+
+  node:
+    name: ${{ matrix.binary }} (${{ matrix.triple }})
+    env:
+      PACKAGE: ${{ matrix.package }}
+      BINARY: ${{ matrix.binary }}
+    strategy:
+      matrix:
+        include:
+          - package: openshell-sandboxd
+            binary: openshell-sandboxd
+            triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - package: openshell-sandboxd
+            binary: openshell-sandboxd
+            triple: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - package: openshell-sandboxd-vm-init
+            binary: openshell-sandboxd-vm-init
+            triple: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - package: openshell-sandboxd-vm-init
+            binary: openshell-sandboxd-vm-init
+            triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps: *build_steps

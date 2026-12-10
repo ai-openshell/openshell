@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $name := include "openshell-sandboxd.fullname" . -}}
+{{- $state := .Values.node.hostStatePath -}}
+{{- if ne .Values.node.backend "firecracker" -}}
+{{- fail (printf "node.backend %q is not implemented; only \"firecracker\" is currently supported" .Values.node.backend) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell-sandboxd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+data:
+  sandboxd.toml: |
+    # node_name defaults to $NODE_NAME (the Pod's spec.nodeName).
+    listen = "0.0.0.0:{{ .Values.nodeControl.port }}"
+    state_dir = "{{ $state }}/state"
+    backend = {{ .Values.node.backend | quote }}
+
+    [tls]
+    certificate = "/etc/openshell-sandboxd/server-tls/tls.crt"
+    private_key = "/etc/openshell-sandboxd/server-tls/tls.key"
+    client_ca = "/etc/openshell-sandboxd/server-tls/ca.crt"
+    client_name = {{ .Values.nodeControl.clientName | quote }}
+
+    [firecracker]
+    binary = "/usr/local/bin/firecracker"
+    process_mode = {{ .Values.node.firecracker.processMode | quote }}
+    stop_grace_seconds = {{ .Values.node.firecracker.stopGraceSeconds | int64 }}
+    {{- if eq .Values.node.firecracker.processMode "jailer" }}
+
+    [firecracker.jailer]
+    binary = "/usr/local/bin/jailer"
+    chroot_base = "{{ $state }}/jailer"
+    uid = {{ .Values.node.firecracker.jailer.uid | int64 }}
+    gid = {{ .Values.node.firecracker.jailer.gid | int64 }}
+    {{- with .Values.node.firecracker.jailer.idRangeStart }}
+    id_range_start = {{ . | int64 }}
+    id_count = {{ $.Values.node.firecracker.jailer.idCount | int64 }}
+    {{- end }}
+    parent_cgroup = {{ .Values.node.firecracker.jailer.parentCgroup | quote }}
+    {{- end }}
+
+    [guest]
+    kernel = {{ .Values.node.guest.kernelPath | quote }}
+    init = {{ .Values.node.guest.initPath | quote }}
+    sandbox = {{ .Values.node.guest.sandboxPath | quote }}
+
+    [network]
+    guest_pool = {{ .Values.node.network.guestPool | quote }}
+    allowed_supervisor_endpoints = [{{ printf "%s:%v" .Values.supervisor.clusterIP .Values.supervisor.runtimePort | quote }}]
+    masquerade = {{ .Values.node.network.masquerade }}
+    verify_interval_seconds = {{ .Values.node.network.verifyIntervalSeconds | int64 }}
+    startup_selftest = {{ .Values.node.network.startupSelftest | quote }}
+
+    [capacity]
+    vcpus = {{ .Values.node.capacity.vcpus | int64 }}
+    cpu_millis = {{ .Values.node.capacity.cpuMillis | int64 }}
+    memory_mib = {{ .Values.node.capacity.memoryMiB | int64 }}
+    disk_mib = {{ .Values.node.capacity.diskMiB | int64 }}
+    max_instances = {{ .Values.node.capacity.maxInstances | int64 }}
+    max_concurrent_boots = {{ .Values.node.capacity.maxConcurrentBoots | int64 }}
+    max_concurrent_image_preparations = {{ .Values.node.capacity.maxConcurrentImagePreparations | int64 }}
+    runtime_overhead_mib = {{ .Values.node.capacity.runtimeOverheadMiB | int64 }}
+    default_writable_disk_mib = {{ .Values.node.capacity.defaultWritableDiskMiB | int64 }}
+
+    [images]
+    insecure_registries = {{ toJson .Values.node.images.insecureRegistries }}

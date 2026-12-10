@@ -36,6 +36,16 @@ mod workspace_secret {
 }
 pub(crate) use workspace_secret::{StoredSecretRefreshUse, StoredWorkspaceSecret};
 
+mod sandbox_placement {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/openshell.storage.placement.v1.rs"
+    ));
+}
+pub(crate) use sandbox_placement::{
+    StoredPlacementPhase, StoredSandboxLaunchMaterial, StoredSandboxPlacement,
+};
+
 pub(crate) const STORAGE_FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/storage_descriptor.bin"));
 
@@ -260,7 +270,7 @@ mod tests {
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "31f1be9e39a1917889cf4971bc2f9b124a7aa9fa2e975bf8e8ba4e0da5fa7ebf";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -324,6 +334,8 @@ mod tests {
         ".openshell.storage.v2.StoredProviderCredentialRefreshState",
         ".openshell.storage.v1.StoredProviderProfile",
         ".openshell.storage.image.v1.StoredSandboxImageState",
+        ".openshell.storage.placement.v1.StoredSandboxLaunchMaterial",
+        ".openshell.storage.placement.v1.StoredSandboxPlacement",
         ".openshell.storage.secret.v1.StoredWorkspaceSecret",
         ".openshell.v1.Sandbox",
         ".openshell.v1.SandboxWorkloadTemplate",
@@ -825,7 +837,7 @@ mod tests {
             ),
             (
                 (371, 32),
-                (104, 23),
+                (106, 24),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,

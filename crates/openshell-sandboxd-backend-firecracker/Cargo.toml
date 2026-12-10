@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-sandboxd-backend-firecracker"
+description = "Firecracker runtime backend and fence-evidence validator for openshell-sandboxd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+openshell-sandboxd-backend-interface = { path = "../openshell-sandboxd-backend-interface" }
+openshell-sandboxd-common = { path = "../openshell-sandboxd-common" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures = { workspace = true }
+nix = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

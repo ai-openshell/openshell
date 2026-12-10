@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $name := include "openshell-sandboxd.fullname" . -}}
+{{- $state := .Values.node.hostStatePath -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell-sandboxd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "openshell-sandboxd.labels" . | nindent 8 }}
+        app.kubernetes.io/component: node
+      annotations:
+        checksum/config: {{ .Values.node | toJson | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      # Host network: TAP devices and the nftables fence live in the node's
+      # network namespace. Host PID: daemonized instances outlive the node
+      # container across rolling upgrades and are adopted on restart.
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: openshell-sandboxd
+          image: {{ include "openshell-sandboxd.nodeImage" . }}
+          imagePullPolicy: {{ .Values.node.image.pullPolicy }}
+          args: ["serve", "--config", "/etc/openshell-sandboxd/sandboxd.toml"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: control
+              containerPort: {{ .Values.nodeControl.port }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.nodeControl.port }}
+          securityContext:
+            # KVM, TAP devices, nftables, and jailer chroot/mknod/cgroups.
+            privileged: true
+          {{- with .Values.node.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openshell-sandboxd/sandboxd.toml
+              subPath: sandboxd.toml
+              readOnly: true
+            - name: server-tls
+              mountPath: /etc/openshell-sandboxd/server-tls
+              readOnly: true
+            - name: state
+              mountPath: {{ $state }}
+            - name: kvm
+              mountPath: /dev/kvm
+            - name: tun
+              mountPath: /dev/net/tun
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            {{- if .Values.node.hostKernelPath }}
+            - name: guest-kernel
+              mountPath: {{ .Values.node.guest.kernelPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+        - name: server-tls
+          secret:
+            secretName: {{ .Values.nodeControl.serverSecret }}
+            defaultMode: 0400
+        - name: state
+          hostPath:
+            path: {{ $state }}
+            type: DirectoryOrCreate
+        - name: kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        {{- if .Values.node.hostKernelPath }}
+        - name: guest-kernel
+          hostPath:
+            path: {{ .Values.node.hostKernelPath }}
+            type: File
+        {{- end }}
+---
+# Headless Service selecting every `openshell-sandboxd` DaemonSet Pod so the
+# gateway's `EndpointSlice` watcher discovers nodes as they join and leave.
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-sandboxd
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell-sandboxd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: node
+  ports:
+    - name: control
+      port: {{ .Values.nodeControl.port }}
+      targetPort: control

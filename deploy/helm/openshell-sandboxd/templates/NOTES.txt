@@ -1,0 +1,11 @@
+OpenShell with `openshell-sandboxd` has been installed in namespace {{ .Release.Namespace }}.
+
+Components:
+  - Gateway & shared supervisor pool (from `openshell` subchart)
+  - Shared supervisor fixed ClusterIP: {{ .Values.supervisor.clusterIP }}:{{ .Values.supervisor.runtimePort }}
+  - `openshell-sandboxd` DaemonSet (backend: {{ .Values.node.backend }})
+  - Headless discovery Service: openshell-sandboxd.{{ .Release.Namespace }}.svc:{{ .Values.nodeControl.port }}
+
+Verify node-control mTLS Secrets exist before pods become ready:
+  - Server Secret: {{ .Values.nodeControl.serverSecret }}
+  - Client Secret: {{ .Values.nodeControl.clientSecret }}

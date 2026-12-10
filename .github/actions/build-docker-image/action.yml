@@ -14,6 +14,9 @@ inputs:
   extra-pattern:
     description: Glob of further binary artifact names staged in the Docker build context, without the architecture and target suffix
     default: ""
+  extra-musl-pattern:
+    description: Glob of further static musl binary artifact names staged in the Docker build context, without the architecture and unknown-linux-musl suffix
+    default: ""
   target-suffix:
     description: Binary artifact target suffix
     required: true
@@ -65,6 +68,22 @@ runs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
         pattern: ${{ inputs.extra-pattern }}-aarch64-${{ inputs.target-suffix }}
+        merge-multiple: true
+        path: artifact/arm64
+
+    - name: Download amd64 ${{ inputs.extra-musl-pattern }}
+      if: inputs.extra-musl-pattern != ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: ${{ inputs.extra-musl-pattern }}-x86_64-unknown-linux-musl
+        merge-multiple: true
+        path: artifact/amd64
+
+    - name: Download arm64 ${{ inputs.extra-musl-pattern }}
+      if: inputs.extra-musl-pattern != ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: ${{ inputs.extra-musl-pattern }}-aarch64-unknown-linux-musl
         merge-multiple: true
         path: artifact/arm64
 

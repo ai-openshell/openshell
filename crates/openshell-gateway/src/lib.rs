@@ -274,6 +274,28 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         // refuse the combination fail-closed rather than silently
         // supervising generations without the operator's trust bundle.
         let network_trust = context.network_trust_bundle().cloned();
+        if config.scheduler == openshell_driver_kubernetes::KubernetesScheduler::Openshell {
+            if network_trust.is_some() {
+                return Err(openshell_core::Error::execution(
+                    "the experimental shared supervisor topology does not support the \
+                     network supervisor additional destination CA"
+                        .to_string(),
+                ));
+            }
+            let service =
+                openshell_driver_kubernetes::sandboxd_scheduler::build_sandboxd_scheduler_service(
+                    config,
+                    context.shutdown_receiver(),
+                    context.shared_supervision(),
+                    context.sandbox_placement_store(),
+                )
+                .await
+                .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
+            return Ok((
+                openshell_server::ComputeDriverInstance::InProcess(service),
+                None,
+            ));
+        }
         let driver = if config.shared_supervisor.is_some() {
             if network_trust.is_some() {
                 return Err(openshell_core::Error::execution(

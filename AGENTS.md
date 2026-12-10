@@ -57,7 +57,14 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-driver-kubernetes-secrets/` | Kubernetes Secrets credential driver | In-process `CredentialDriver` backend for OpenShell-managed K8s Secret storage |
 | `crates/openshell-driver-vault/` | Vault credential driver | In-process `CredentialDriver` backend for Vault-compatible KV storage |
 | `crates/openshell-driver-db-credstore/` | Database credential driver | In-process `CredentialDriver` backend for gateway database credential storage |
-| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods |
+| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods and optional `scheduler = "openshell"` node-daemon scheduling |
+| `crates/openshell-sandboxd-common/` | Node shared types | Runtime-neutral boot bundle framing, IDs, `/30` guest IPv4 pool, resource parsing, and `NetworkFenceEvidence` |
+| `crates/openshell-sandboxd-proto/` | Node control protocol | `openshell.sandboxd.v1` `NodeService` gRPC contract, mTLS transport via `openshell-crypto`, and live TLS reload |
+| `crates/openshell-sandboxd-backend-interface/` | Node backend interface | Pluggable `NodeBackend` trait, `WorkloadKind`/`WorkloadMedia`, `FenceEvidenceValidator` + `EvidenceRegistry`, and process adoption |
+| `crates/openshell-sandboxd-backend-firecracker/` | Firecracker node backend | Firecracker (`direct` + `jailer`) adapter, vsock graceful stop, `openshell.firecracker.fence.v1` validator, and guest kernel build assets |
+| `crates/openshell-sandboxd-vm-init/` | Node VM guest init | Static Linux guest PID 1 binary for VM-backed node runtimes |
+| `crates/openshell-sandboxd/` | Node host daemon | Linux host daemon (`openshell-sandboxd`) managing OCI image cache, TAP + nftables fence, durable state, and pluggable runtime backends |
+| `crates/openshell-sandboxd-scheduler/` | Node scheduler engine | Kubernetes-free mTLS `NodePool`, cache-aware/fair-share/tight-fit scheduler, and in-process `ComputeDriver` over `SharedSupervision` + `SandboxPlacementStore` |
 | `crates/openshell-container-runtime/` | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery; moves with the drivers |
 | `crates/openshell-driver-docker/` | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
 | `crates/openshell-driver-podman/` | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |

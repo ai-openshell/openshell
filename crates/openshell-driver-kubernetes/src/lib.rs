@@ -12,14 +12,16 @@ pub mod otel_tracing;
 pub mod prepared_runtime;
 mod resource_admission;
 mod sandbox_runtime;
+pub mod sandboxd_discovery;
+pub mod sandboxd_scheduler;
 mod shared_supervisor;
 
 pub use config::{
     DEFAULT_GATEWAY_ID, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_WORKSPACE_STORAGE_SIZE,
     KubernetesComputeConfig, KubernetesControlConnection, KubernetesImagePullPolicy,
-    KubernetesRuntimeConfig, KubernetesSandboxRuntimeConfig, KubernetesScheduler,
-    ManagedSshIngressConfig, PodRuntimeConfig, ResolvedRuntime, SharedSupervisorConfig,
-    SupervisorTopology, WorkspaceMode, managed_namespace_prefix,
+    KubernetesRuntimeConfig, KubernetesSandboxRuntimeConfig, KubernetesSandboxdConfig,
+    KubernetesScheduler, ManagedSshIngressConfig, PodRuntimeConfig, ResolvedRuntime,
+    SharedSupervisorConfig, SupervisorTopology, WorkspaceMode, managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;

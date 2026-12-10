@@ -4,19 +4,21 @@
 # Helm chart tasks
 
 ["helm:docs"]
-description = "Generate the OpenShell gateway and workspace Helm chart READMEs"
+description = "Generate the OpenShell gateway, workspace, and node Helm chart READMEs"
 run = """
   helm-docs --chart-search-root deploy/helm/openshell
   helm-docs --chart-search-root deploy/helm/openshell-workspace
+  helm-docs --chart-search-root deploy/helm/openshell-sandboxd
 """
 
 ["helm:docs:check"]
-description = "Verify the openshell Helm chart README is generated and up to date"
+description = "Verify the openshell Helm chart READMEs are generated and up to date"
 run = """
   set -e
   gateway_tmp="$(mktemp)"
   workspace_tmp="$(mktemp)"
-  trap 'rm -f "$gateway_tmp" "$workspace_tmp"' EXIT
+  node_tmp="$(mktemp)"
+  trap 'rm -f "$gateway_tmp" "$workspace_tmp" "$node_tmp"' EXIT
 
   helm-docs --chart-search-root deploy/helm/openshell --dry-run > "$gateway_tmp"
   if ! diff -u deploy/helm/openshell/README.md "$gateway_tmp"; then
@@ -26,6 +28,11 @@ run = """
   helm-docs --chart-search-root deploy/helm/openshell-workspace --dry-run > "$workspace_tmp"
   if ! diff -u deploy/helm/openshell-workspace/README.md "$workspace_tmp"; then
     echo "Workspace Helm chart README is out of sync. Run: mise run helm:docs" >&2
+    exit 1
+  fi
+  helm-docs --chart-search-root deploy/helm/openshell-sandboxd --dry-run > "$node_tmp"
+  if ! diff -u deploy/helm/openshell-sandboxd/README.md "$node_tmp"; then
+    echo "Node Helm chart README is out of sync. Run: mise run helm:docs" >&2
     exit 1
   fi
 """
@@ -50,20 +57,26 @@ run = """
   done
   echo "--- helm lint: workspace defaults ---"
   helm lint deploy/helm/openshell-workspace
+  echo "--- helm lint: node umbrella defaults ---"
+  helm dependency build deploy/helm/openshell-sandboxd
+  helm lint deploy/helm/openshell-sandboxd
+  helm template openshell deploy/helm/openshell-sandboxd >/dev/null
   echo "All variants passed."
 """
 run_windows = "echo Skipping helm:lint: Helm validation is not part of the native Windows lane."
 
 ["helm:test"]
-description = "Run gateway and workspace Helm chart unit tests"
+description = "Run gateway, workspace, and node Helm chart unit tests"
 run = """
   set -e
   if ! helm plugin list | grep -q unittest; then
     helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false
   fi
   helm dependency build deploy/helm/openshell
+  helm dependency build deploy/helm/openshell-sandboxd
   helm unittest deploy/helm/openshell
   helm unittest deploy/helm/openshell-workspace
+  helm unittest deploy/helm/openshell-sandboxd
   deploy/helm/test-split-ownership.sh
   deploy/helm/test-gateway-config-parser.sh
   deploy/helm/test-gateway-resource-coherence.sh

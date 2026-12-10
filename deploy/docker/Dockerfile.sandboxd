@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.4
+
+# SPDX-License-Identifier: Apache-2.0
+
+# OpenShell Node Daemon image (`openshell-sandboxd`).
+#
+# Bundles the Linux host daemon (`openshell-sandboxd`), static guest init
+# (`openshell-sandboxd-vm-init`), static `openshell-sandbox` boundary binary, and the
+# pinned Firecracker + jailer release binaries for the Firecracker runtime
+# backend. Runs privileged on dedicated worker nodes with hostNetwork/hostPID.
+#
+# Prebuilt Rust binaries are staged under:
+#   deploy/docker/.build/prebuilt-binaries/<arch>/{openshell-sandboxd,openshell-sandboxd-vm-init,openshell-sandbox}
+# An optional guest kernel image may be mounted at runtime (default
+# `/opt/openshell-sandboxd/guest/vmlinux`) or baked into a derived image.
+
+ARG NODE_BASE_IMAGE=ubuntu:24.04
+ARG FIRECRACKER_VERSION=v1.17.0
+
+FROM ${NODE_BASE_IMAGE} AS firecracker-fetch
+ARG TARGETARCH
+ARG FIRECRACKER_VERSION
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl tar \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) fc_arch="x86_64" ;; \
+        arm64) fc_arch="aarch64" ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/fc; \
+    base="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}"; \
+    tarball="firecracker-${FIRECRACKER_VERSION}-${fc_arch}.tgz"; \
+    curl -sSfL -o "/tmp/fc/${tarball}" "${base}/${tarball}"; \
+    curl -sSfL -o "/tmp/fc/${tarball}.sha256.txt" "${base}/${tarball}.sha256.txt"; \
+    (cd /tmp/fc && sha256sum -c "${tarball}.sha256.txt"); \
+    tar -C /tmp/fc -xzf "/tmp/fc/${tarball}"; \
+    install -m 0555 "/tmp/fc/release-${FIRECRACKER_VERSION}-${fc_arch}/firecracker-${FIRECRACKER_VERSION}-${fc_arch}" /usr/local/bin/firecracker; \
+    install -m 0555 "/tmp/fc/release-${FIRECRACKER_VERSION}-${fc_arch}/jailer-${FIRECRACKER_VERSION}-${fc_arch}" /usr/local/bin/jailer; \
+    rm -rf /tmp/fc
+
+FROM ${NODE_BASE_IMAGE} AS sandboxd
+ARG TARGETARCH
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates e2fsprogs iproute2 nftables \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/openshell-sandboxd/guest /etc/openshell-sandboxd
+
+COPY --from=firecracker-fetch --chmod=0555 /usr/local/bin/firecracker /usr/local/bin/jailer /usr/local/bin/
+COPY --chmod=0555 deploy/docker/.build/prebuilt-binaries/${TARGETARCH}/openshell-sandboxd /usr/local/bin/openshell-sandboxd
+COPY --chmod=0555 deploy/docker/.build/prebuilt-binaries/${TARGETARCH}/openshell-sandboxd-vm-init /opt/openshell-sandboxd/guest/openshell-sandboxd-vm-init
+COPY --chmod=0555 deploy/docker/.build/prebuilt-binaries/${TARGETARCH}/openshell-sandbox /opt/openshell-sandboxd/guest/openshell-sandbox
+
+ENTRYPOINT ["/usr/local/bin/openshell-sandboxd"]
+CMD ["serve", "--config", "/etc/openshell-sandboxd/sandboxd.toml"]

@@ -5030,6 +5030,9 @@ dependencies = [
  "openshell-otel-test-support",
  "openshell-policy",
  "openshell-sandbox-backend",
+ "openshell-sandboxd-backend-interface",
+ "openshell-sandboxd-proto",
+ "openshell-sandboxd-scheduler",
  "openshell-supervisor-control",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5656,6 +5659,136 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "openshell-sandboxd"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "futures",
+ "hex",
+ "libc",
+ "nix 0.29.0",
+ "oci-client",
+ "openshell-crypto",
+ "openshell-sandboxd-backend-firecracker",
+ "openshell-sandboxd-backend-interface",
+ "openshell-sandboxd-common",
+ "openshell-sandboxd-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "openshell-sandboxd-backend-firecracker"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "nix 0.29.0",
+ "openshell-sandboxd-backend-interface",
+ "openshell-sandboxd-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "openshell-sandboxd-backend-interface"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "nix 0.29.0",
+ "openshell-sandboxd-common",
+ "serde",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "openshell-sandboxd-common"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "openshell-sandboxd-proto"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hyper-util",
+ "openshell-core",
+ "openshell-crypto",
+ "prost",
+ "protoc-bin-vendored",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "openshell-sandboxd-scheduler"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "openshell-core",
+ "openshell-crypto",
+ "openshell-isolation-interface",
+ "openshell-sandbox-backend",
+ "openshell-sandboxd-backend-firecracker",
+ "openshell-sandboxd-backend-interface",
+ "openshell-sandboxd-common",
+ "openshell-sandboxd-proto",
+ "openshell-supervisor-control",
+ "prost",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "openshell-sandboxd-vm-init"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "nix 0.29.0",
+ "openshell-sandboxd-common",
 ]
 
 [[package]]

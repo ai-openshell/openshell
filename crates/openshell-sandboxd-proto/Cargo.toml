@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-sandboxd-proto"
+description = "Runtime-neutral control protocol and mutually authenticated transport for openshell-sandboxd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures = { workspace = true }
+hyper-util = { workspace = true }
+openshell-core = { path = "../openshell-core", default-features = false }
+openshell-crypto = { workspace = true }
+prost = { workspace = true }
+rustls = { workspace = true }
+rustls-webpki = "0.103"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["tls-connect-info"] }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

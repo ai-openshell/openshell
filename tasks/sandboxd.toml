@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Local Kubernetes (`kind`) development loop for `openshell-sandboxd` from this checkout.
+
+["sandboxd:dev:up"]
+description = "Create a local kind cluster exposing /dev/kvm and /dev/net/tun plus node-control mTLS Secrets"
+run = "tasks/scripts/sandboxd-dev.sh up"
+
+["sandboxd:dev:deploy"]
+description = "Build gateway, supervisor, and openshell-sandboxd images from this branch, load into kind, and install deploy/helm/openshell-sandboxd"
+run = "tasks/scripts/sandboxd-dev.sh deploy"
+
+["sandboxd:dev:proxy"]
+description = "Port-forward the gateway from the local kind cluster to localhost"
+run = "tasks/scripts/sandboxd-dev.sh proxy"
+
+["sandboxd:dev:smoke"]
+description = "Create, verify, and delete a sandbox end-to-end against the local kind openshell-sandboxd deployment"
+run = "tasks/scripts/sandboxd-dev.sh smoke"
+
+["sandboxd:dev:down"]
+description = "Delete the local openshell-sandboxd kind cluster"
+run = "tasks/scripts/sandboxd-dev.sh down"

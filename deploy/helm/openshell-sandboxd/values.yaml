@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Opt-in umbrella values for deploying OpenShell with `openshell-sandboxd` host
+# daemons (DaemonSet) and the in-process `openshell` node scheduler.
+
+nodeControl:
+  # -- TCP port served by `openshell-sandboxd` over mutually authenticated TLS.
+  port: 7700
+  # -- Secret containing the server certificate (`tls.crt`, `tls.key`, `ca.crt`)
+  # mounted by the `openshell-sandboxd` DaemonSet.
+  serverSecret: openshell-sandboxd-server-tls
+  # -- Secret containing the client certificate (`tls.crt`, `tls.key`, `ca.crt`)
+  # mounted by the gateway Pod to authenticate to `openshell-sandboxd`.
+  clientSecret: openshell-sandboxd-client-tls
+  # -- DNS SAN verified on `openshell-sandboxd` server certificates.
+  serverName: openshell-sandboxd
+  # -- DNS SAN required on the gateway scheduler's client certificate.
+  clientName: openshell-gateway
+
+supervisor:
+  # -- Fixed IPv4 ClusterIP assigned to the shared supervisor Service and
+  # allowlisted in every node's nftables guest fence. Must be within the
+  # cluster's service CIDR.
+  clusterIP: "10.96.239.10"
+  # -- Routed Sandbox Protocol listener port on the shared supervisor Service.
+  runtimePort: 7443
+
+node:
+  image:
+    # -- `openshell-sandboxd` DaemonSet image registry. Empty uses `openshell.global.image.registry`.
+    registry: ""
+    # -- `openshell-sandboxd` DaemonSet image repository.
+    repository: ai-openshell/sandboxd
+    # -- `openshell-sandboxd` DaemonSet image tag. Defaults to chart `appVersion` when empty.
+    tag: ""
+    # -- `openshell-sandboxd` DaemonSet image digest. Overrides `tag` when set.
+    digest: ""
+    # -- Image pull policy for `openshell-sandboxd`.
+    pullPolicy: IfNotPresent
+  # -- Runtime backend enabled on `openshell-sandboxd` (`firecracker`).
+  backend: firecracker
+  # -- Host path where `openshell-sandboxd` stores state, image cache, writable disks, and jailer chroots.
+  hostStatePath: /var/lib/openshell-sandboxd
+  # -- Optional host path mounted at `/opt/openshell-sandboxd/guest/vmlinux` for the
+  # guest kernel image when not baked into the node image.
+  hostKernelPath: ""
+  # -- Node selector restricting the `openshell-sandboxd` DaemonSet to qualified nodes.
+  nodeSelector: {}
+  # -- Tolerations applied to the `openshell-sandboxd` DaemonSet Pods.
+  tolerations: []
+  # -- Container resource requests and limits for `openshell-sandboxd`.
+  resources: {}
+  firecracker:
+    # -- Firecracker process execution mode (`jailer` or `direct`).
+    processMode: jailer
+    # -- Graceful shutdown timeout in seconds before SIGTERM/SIGKILL.
+    stopGraceSeconds: 5
+    jailer:
+      # -- Base UID for jailed Firecracker processes.
+      uid: 100000
+      # -- Base GID for jailed Firecracker processes.
+      gid: 100000
+      # -- Optional start of per-instance UID/GID range for isolation between VMs.
+      idRangeStart: 200000
+      # -- Size of per-instance UID/GID range.
+      idCount: 4096
+      # -- Parent cgroup path for jailed Firecracker processes.
+      parentCgroup: openshell-sandboxd
+  guest:
+    # -- Path inside the node container to the uncompressed guest kernel.
+    kernelPath: /opt/openshell-sandboxd/guest/vmlinux
+    # -- Path inside the node container to the static `openshell-sandboxd-vm-init` binary.
+    initPath: /opt/openshell-sandboxd/guest/openshell-sandboxd-vm-init
+    # -- Path inside the node container to the static `openshell-sandbox` binary.
+    sandboxPath: /opt/openshell-sandboxd/guest/openshell-sandbox
+  network:
+    # -- IPv4 CIDR carved into `/30` point-to-point links (one per sandbox instance).
+    guestPool: "10.239.0.0/16"
+    # -- Masquerade guest traffic to the node IP so cluster networking routes it.
+    masquerade: true
+    # -- Seconds between live nftables fence verification sweeps.
+    verifyIntervalSeconds: 5
+    # -- Startup behavioral fence self-test mode (`denials`, `full`, or `off`).
+    startupSelftest: denials
+  capacity:
+    # -- Allocatable vCPUs per node.
+    vcpus: 16
+    # -- Allocatable CPU millicores per node.
+    cpuMillis: 16000
+    # -- Allocatable memory in MiB per node.
+    memoryMiB: 32768
+    # -- Allocatable writable disk space in MiB per node.
+    diskMiB: 102400
+    # -- Maximum concurrent sandbox instances per node.
+    maxInstances: 64
+    # -- Maximum concurrent instance boots per node.
+    maxConcurrentBoots: 16
+    # -- Maximum concurrent OCI image unpacks per node.
+    maxConcurrentImagePreparations: 2
+    # -- Host memory overhead charged per instance in MiB.
+    runtimeOverheadMiB: 32
+    # -- Default writable disk size per instance in MiB.
+    defaultWritableDiskMiB: 4096
+  images:
+    # -- Plain-HTTP registries allowed for development image pulls.
+    insecureRegistries: []
+
+# Subchart values passed to `deploy/helm/openshell`.
+# Override `openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.supervisor_endpoints`
+# and `openshell.supervisor.service.clusterIP` together if changing `supervisor.clusterIP`.
+openshell:
+  agentSandbox:
+    preflight:
+      enabled: false
+  supervisor:
+    replicas: 2
+    service:
+      clusterIP: "10.96.239.10"
+  server:
+    extraVolumeMounts:
+      - name: sandboxd-control-client-tls
+        mountPath: /etc/openshell/sandboxd-client-tls
+        readOnly: true
+    extraVolumes:
+      - name: sandboxd-control-client-tls
+        secret:
+          secretName: openshell-sandboxd-client-tls
+          defaultMode: 0400
+  gatewayConfig:
+    "openshell.drivers.kubernetes":
+      supervisor_topology: gateway
+      scheduler: openshell
+      sandboxd:
+        service_name: openshell-sandboxd
+        port: 7700
+        supervisor_endpoints:
+          - "10.96.239.10:7443"
+        tls:
+          certificate: /etc/openshell/sandboxd-client-tls/tls.crt
+          private_key: /etc/openshell/sandboxd-client-tls/tls.key
+          ca: /etc/openshell/sandboxd-client-tls/ca.crt
+          server_name: openshell-sandboxd

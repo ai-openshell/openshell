@@ -2485,6 +2485,7 @@ pub struct ComputeDriverBuildContext<'a> {
     /// (`image_preparation_timeout_seconds`).
     image_preparation_timeout: Duration,
     gateway_launch_signing_enabled: bool,
+    sandbox_placement_store: Arc<dyn openshell_core::sandbox_placement::SandboxPlacementStore>,
 }
 
 impl ComputeDriverBuildContext<'_> {
@@ -2525,6 +2526,14 @@ impl ComputeDriverBuildContext<'_> {
     #[must_use]
     pub fn gateway_launch_signing_enabled(&self) -> bool {
         self.gateway_launch_signing_enabled
+    }
+
+    /// Gateway-owned persistence for node-scheduled sandbox placements.
+    #[must_use]
+    pub fn sandbox_placement_store(
+        &self,
+    ) -> Arc<dyn openshell_core::sandbox_placement::SandboxPlacementStore> {
+        Arc::clone(&self.sandbox_placement_store)
     }
 
     /// Gateway-owned preparation and claims for dedicated warm capacity.
@@ -2717,6 +2726,11 @@ async fn build_compute_runtime(
                 image_preparation_timeout: Duration::from_secs(u64::from(
                     config.image_preparation_timeout_seconds,
                 )),
+                sandbox_placement_store: Arc::new(
+                    persistence::sandbox_placement::GatewaySandboxPlacementStore::new(Arc::clone(
+                        &store,
+                    )),
+                ),
             };
             let (instance, image_updates) = registration
                 .factory
@@ -3416,6 +3430,9 @@ mod tests {
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,
+                sandbox_placement_store: Arc::new(
+                    openshell_core::sandbox_placement::InMemorySandboxPlacementStore::new(),
+                ),
             };
             assert!(!context.gateway_launch_signing_enabled());
             // The driver asks for shared supervision as before; it is the

@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+
+// Private durable format for node-scheduled sandbox placements; frozen
+// openshell.storage.v1 remains unchanged.
+package openshell.storage.placement.v1;
+
+import "options.proto";
+
+enum StoredPlacementPhase {
+  STORED_PLACEMENT_PHASE_UNSPECIFIED = 0;
+  STORED_PLACEMENT_PHASE_PLACING = 1;
+  STORED_PLACEMENT_PHASE_LAUNCHING = 2;
+  STORED_PLACEMENT_PHASE_RUNNING = 3;
+  STORED_PLACEMENT_PHASE_STOPPING = 4;
+  STORED_PLACEMENT_PHASE_STOPPED = 5;
+  STORED_PLACEMENT_PHASE_DELETING = 6;
+  STORED_PLACEMENT_PHASE_FAILED = 7;
+}
+
+// Non-secret placement record stored per node-scheduled sandbox.
+message StoredSandboxPlacement {
+  string sandbox_id = 1;
+  string name = 2;
+  string workspace = 3;
+  // Sanitized DriverSandbox protobuf encoding.
+  bytes spec = 4;
+  StoredPlacementPhase phase = 5;
+  optional string node = 6;
+  optional string generation = 7;
+  optional string reservation_id = 8;
+  optional string instance_id = 9;
+  optional string route = 10;
+  optional bytes fence_evidence = 11;
+  optional uint32 uid = 12;
+  optional uint32 gid = 13;
+  optional string identity_source = 14;
+  optional string image_digest = 15;
+  string message = 16;
+  int64 updated_at_ms = 17;
+}
+
+// Secret launch material stored separately so listing placements never loads
+// sensitive shared-supervisor launch credentials.
+message StoredSandboxLaunchMaterial {
+  string sandbox_id = 1;
+  string workspace = 2;
+  string generation = 3;
+  string route = 4;
+  bytes launch_material = 5 [(openshell.options.v1.secret) = true];
+}

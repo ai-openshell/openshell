@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-sandboxd"
+description = "Linux host node daemon for OpenShell pluggable sandbox runtimes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "openshell_sandboxd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openshell-sandboxd"
+path = "src/main.rs"
+
+[features]
+default = ["firecracker"]
+firecracker = ["dep:openshell-sandboxd-backend-firecracker"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+flate2 = "1"
+futures = { workspace = true }
+hex = "0.4"
+libc = "0.2"
+nix = { workspace = true }
+oci-client = "0.16"
+openshell-crypto = { workspace = true }
+openshell-sandboxd-backend-firecracker = { path = "../openshell-sandboxd-backend-firecracker", optional = true }
+openshell-sandboxd-backend-interface = { path = "../openshell-sandboxd-backend-interface" }
+openshell-sandboxd-common = { path = "../openshell-sandboxd-common" }
+openshell-sandboxd-proto = { path = "../openshell-sandboxd-proto" }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = "0.4"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+toml = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

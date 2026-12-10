@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-sandboxd-vm-init"
+description = "PID 1 for OpenShell VM sandbox guests: assembles overlay root and launches openshell-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "openshell-sandboxd-vm-init"
+path = "src/main.rs"
+
+[dependencies]
+openshell-sandboxd-common = { path = "../openshell-sandboxd-common" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+nix = { version = "0.29", features = ["signal", "process", "user", "fs", "mount", "hostname", "reboot", "socket"] }
+
+[lints]
+workspace = true

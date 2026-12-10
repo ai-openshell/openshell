@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v2
+name: openshell-sandboxd
+description: Opt-in umbrella chart deploying OpenShell with openshell-sandboxd host daemons and the OpenShell node scheduler
+type: application
+version: 0.0.0
+appVersion: "0.0.0"
+
+dependencies:
+  - name: openshell
+    version: 0.0.0
+    repository: "file://../openshell"

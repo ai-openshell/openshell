@@ -15,6 +15,7 @@ mod postgres;
 #[cfg(test)]
 mod refresh_lock_tests;
 mod sandbox_image;
+pub mod sandbox_placement;
 mod sqlite;
 
 pub use crate::storage_proto::{

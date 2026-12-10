@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+
+suite: openshell-sandboxd umbrella chart
+templates:
+  - templates/sandboxd-configmap.yaml
+  - templates/sandboxd-daemonset.yaml
+  - templates/rbac.yaml
+  - charts/openshell/templates/supervisor-service.yaml
+  - charts/openshell/templates/gateway-config.yaml
+tests:
+  - it: renders the openshell-sandboxd DaemonSet, headless Service, ConfigMap, and EndpointSlice RBAC
+    release:
+      name: openshell
+      namespace: openshell
+    asserts:
+      - template: templates/sandboxd-configmap.yaml
+        isKind:
+          of: ConfigMap
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'backend = "firecracker"'
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'allowed_supervisor_endpoints = \["10.96.239.10:7443"\]'
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        isKind:
+          of: DaemonSet
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.hostPID
+          value: true
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 1
+        isKind:
+          of: Service
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 1
+        equal:
+          path: spec.clusterIP
+          value: None
+      - template: templates/rbac.yaml
+        documentIndex: 0
+        isKind:
+          of: Role
+      - template: templates/rbac.yaml
+        documentIndex: 0
+        equal:
+          path: rules[0].apiGroups[0]
+          value: discovery.k8s.io
+      - template: templates/rbac.yaml
+        documentIndex: 0
+        equal:
+          path: rules[0].resources[0]
+          value: endpointslices
+      - template: charts/openshell/templates/supervisor-service.yaml
+        equal:
+          path: spec.clusterIP
+          value: "10.96.239.10"
+      - template: charts/openshell/templates/gateway-config.yaml
+        matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'scheduler = "openshell"'
+      - template: charts/openshell/templates/gateway-config.yaml
+        matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'service_name = "openshell-sandboxd"'

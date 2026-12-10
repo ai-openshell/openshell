@@ -1,0 +1,68 @@
+# Options openshell-sandbox and the Firecracker guest init require on top of
+# Firecracker's microvm-kernel-ci 6.18 guest configuration. Every entry is
+# re-checked after `olddefconfig` by build-kernel.sh; a missing option fails
+# the build instead of producing a kernel that fails sandbox qualification.
+
+# openshell-sandbox qualification: Landlock ABI >= 3 (kernel >= 6.2), seccomp
+# user notification with ADDFD, no_new_privs.
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_SECURITY_YAMA=y
+CONFIG_LSM="landlock,lockdown,yama,integrity,bpf"
+
+# Guest init: immutable image disk + private writable disk under overlayfs.
+CONFIG_OVERLAY_FS=y
+CONFIG_EXT4_FS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_CGROUPS=y
+
+# Firecracker devices and kernel-command-line IPv4 configuration of the single
+# guest NIC (no DHCP, no guest DNS dependency for supervisor control).
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_NET=y
+CONFIG_IP_PNP=y
+CONFIG_HW_RANDOM_VIRTIO=y
+
+# Host-only control channel to the guest init (graceful, flushed stop). No
+# loopback transport, so nothing inside the guest can reach the init's
+# listener; only the host CID can connect.
+CONFIG_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS=y
+CONFIG_VSOCKETS_LOOPBACK=n
+
+# Privileged sandboxes (`openshell-sandbox --privileged`): the workload runs
+# as guest root behind a boot-once BPF LSM seal, so the kernel needs BPF LSM
+# with a JIT and BTF, the tracing support BPF_LSM depends on, and lockdown.
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
+CONFIG_PERF_EVENTS=y
+CONFIG_FTRACE=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+CONFIG_BPF_EVENTS=y
+CONFIG_BPF_LSM=y
+CONFIG_DEBUG_INFO_NONE=n
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_CGROUP_FREEZER=y
+# Paths from guest root into the kernel the seal does not mediate.
+CONFIG_KEXEC=n
+CONFIG_KEXEC_FILE=n
+CONFIG_HIBERNATION=n
+CONFIG_DEVMEM=n
+CONFIG_PROC_KCORE=n
+CONFIG_UPROBE_EVENTS=n
+CONFIG_UPROBES=n
+
+# Guests never load modules; everything above is built in.
+CONFIG_MODULES=n
