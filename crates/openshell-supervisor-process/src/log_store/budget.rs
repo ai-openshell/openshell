@@ -79,6 +79,10 @@ impl DiskBudget {
         self.used.load(Ordering::Acquire)
     }
 
+    pub(super) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub fn start_collection(self: &Arc<Self>, root: PathBuf, retention: Duration) {
         self.start_collection_every(root, retention, Duration::from_mins(1));
     }
