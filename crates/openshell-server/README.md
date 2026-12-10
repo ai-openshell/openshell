@@ -507,6 +507,11 @@ request disconnects while its lifecycle worker completes.
 
 These records establish neither application health nor external ingress readiness.
 
+PostgreSQL indexes sandbox-label selectors by object type, workspace, sandbox
+name and pagination order. The explicit sandbox-key predicate lets prepared
+configuration queries select matching endpoints without scanning all service
+declarations in the workspace.
+
 ## Workspace service discovery
 
 Application ingress, discovery, and supervisor installation reports are

@@ -1748,12 +1748,21 @@ LIMIT $2 OFFSET $3
                 workspace,
                 label_selector,
             } => {
-                let labels = serde_json::to_value(parse_label_selector(label_selector)?)
-                    .map_err(|e| PersistenceError::Encode(e.to_string()))?;
-                sql.push(" AND o.workspace = ")
-                    .push_bind(workspace)
-                    .push(" AND o.labels @> ")
-                    .push_bind(labels);
+                let labels = parse_label_selector(label_selector)?;
+                sql.push(" AND o.workspace = ").push_bind(workspace);
+                // Match the sandbox index under generic prepared plans. The
+                // containment predicate below preserves all selector terms.
+                if let Some(sandbox) = labels.get("sandbox") {
+                    sql.push(
+                        " AND jsonb_typeof(o.labels -> 'sandbox') = 'string' \
+                         AND o.labels ->> 'sandbox' = ",
+                    )
+                    .push_bind(sandbox.clone());
+                }
+                sql.push(" AND o.labels @> ").push_bind(
+                    serde_json::to_value(labels)
+                        .map_err(|e| PersistenceError::Encode(e.to_string()))?,
+                );
             }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 let labels = serde_json::to_value(parse_label_selector(label_selector)?)
