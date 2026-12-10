@@ -172,7 +172,7 @@ pub struct GatewayFileSection {
     /// Mutation replay window in seconds, between 60 and 604800.
     #[serde(default)]
     pub mutation_replay_window_seconds: Option<u32>,
-    /// Explicit activation only after the compatible deployment rollout ends.
+    /// Deprecated and ignored. Retained to accept existing configuration files.
     #[serde(default)]
     pub enable_sandbox_updates: Option<bool>,
     /// Explicit activation only after every serving gateway supports workspace secrets.
@@ -181,6 +181,9 @@ pub struct GatewayFileSection {
     /// Allow control-plane callers to read workspace secret values.
     #[serde(default)]
     pub enable_secret_reveal: Option<bool>,
+    /// Allow mTLS operators to change workspace secret token endpoints.
+    #[serde(default)]
+    pub enable_secret_endpoint_updates: Option<bool>,
     #[serde(default)]
     pub grpc_rate_limit_requests: Option<u64>,
     #[serde(default)]
@@ -196,6 +199,12 @@ pub struct GatewayFileSection {
     /// Publish gateway URLs and forward application requests. Defaults to true.
     #[serde(default)]
     pub enable_gateway_service_routing: Option<bool>,
+    /// Opt in to gateway authentication for sandbox application requests.
+    #[serde(default)]
+    pub enable_gateway_service_auth: Option<bool>,
+    /// Exact trusted HTTPS control-plane origins for browser service login.
+    #[serde(default)]
+    pub service_auth_login_origins: Option<Vec<String>>,
     /// Subject Alternative Names configured on the gateway server certificate.
     /// Wildcard DNS SANs also enable sandbox service URLs under that domain.
     #[serde(default)]

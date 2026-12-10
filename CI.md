@@ -13,7 +13,7 @@ workflow families:
 
 | Testing responsibility | Current CI implementation |
 |---|---|
-| Static, build, unit, component, and SDK checks | `Branch Checks` across Linux x86_64, Linux ARM64, and macOS ARM64, with additional language-specific jobs |
+| Static, build, unit, component, and SDK checks | `Branch Checks` across Linux x86_64 and Linux ARM64, with macOS ARM64 Rust checks in the merge queue and on manual runs |
 | Runtime and cross-component validation | Label-selected `Branch E2E Checks` for Docker, Podman, Kubernetes, VM, GPU, MCP, Python, and managed or standalone drivers |
 | Nix and `tmachine` validation | Release Dev builds exact-revision artifacts and test archives, then runs CLI conformance in disposable Ubuntu/Docker and Fedora/Podman guests |
 | Windows compatibility | Opt-in Windows MSVC x64 and ARM64 jobs; main and manual runs also build release binaries |
@@ -220,8 +220,10 @@ images. Release Dev, Release, and Pre-release use the same package installers.
 The feature suites (`tests/suites/features`) and the Docker and Podman driver
 suites (`tests/suites/drivers/{docker,podman}`) run the same way, on the package
 installers; the Podman driver suite's environments merge their Podman settings
-into the packaged gateway's configuration (see `TESTING.md`). The `e2e-podman`
-lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
+into the packaged gateway's configuration (see `TESTING.md`). The Kubernetes
+driver suite (`tests/suites/drivers/kubernetes`) runs each package on the k3s
+installers that configure the chart the way it needs, such as
+`k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`). The `e2e-podman` lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
 only in `Branch E2E Checks`. The manual Integration Tests workflow runs the
 remaining tmachine testsuites, such as `e2e-podman`, and downloads the packages
 selected by its matrix.
@@ -229,22 +231,23 @@ selected by its matrix.
 Three opt-in labels enable the long-running E2E suites:
 
 - `test:e2e` runs the Docker, rootless Podman, Kubernetes, and VM E2E suites
-  with both managed and standalone compute drivers in `Branch E2E Checks`
+  with both managed and standalone compute drivers, plus the Kubernetes
+  credential-driver suites (Kubernetes Secrets and Vault), in
+  `Branch E2E Checks`
 - `test:e2e-kubernetes` runs Kubernetes E2E with the HA Helm overlay
-  (`replicaCount: 2` and bundled PostgreSQL) and the credential-driver suite
-  (Kubernetes Secrets plus Vault) in `Branch E2E Checks`
+  (`replicaCount: 2` and bundled PostgreSQL) in `Branch E2E Checks`
 - `test:e2e:continuity` runs the continuity suites in `Branch E2E Checks`. Apply it
   with `test:e2e`, whose builds it reuses.
 
 GPU E2E is disabled because GitHub-hosted runners have no GPUs. `e2e-gpu-test.yaml` stays in the tree, but no workflow calls it.
 
 When multiple labels are present, `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Runtime-specific reusable workflows define the Docker, Podman, VM, and Kubernetes lanes. Composite actions own the replaceable Podman, KVM, kind, and mise setup. Each lane depends only on the artifact categories it consumes: VM does not wait for container-driver artifacts or supervisor images. Docker, Podman, Rust, Python, MCP, and VM E2E reuse matching prebuilt gateway and CLI binaries instead of compiling debug binaries in test jobs. Standalone-driver lanes additionally reuse driver-free gateway and compute-driver artifacts. Kubernetes managed-driver lanes consume published gateway and supervisor images, while the standalone-driver lane composes its gateway image from prebuilt binaries.
-The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA and credential-driver behavior are under active iteration: failures are visible in the workflow run but do not publish a required CI gate status. `test:e2e:continuity` is optional too.
+The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA behavior is under active iteration: failures are visible in the workflow run but do not publish a required CI gate status. `test:e2e:continuity` is optional too.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
-a disruption survives it. Each row of `e2e-suites.yml` names one disruption:
-`gateway-restart` restarts the gateway, and `upgrade` installs the candidate package
-over the latest published release: the Debian package on Ubuntu and Docker, and the
+a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
+names one disruption: `gateway-restart` restarts the gateway, and `upgrade`
+installs the candidate package over the latest published release: the Debian package on Ubuntu and Docker, and the
 RPM packages on Fedora and Podman. Each upgrade row downloads that release's
 packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
 that `select` resolves once, so a failed download affects only that row. Callers run
@@ -277,10 +280,10 @@ JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 ### Run a subset of the conformance tests
 
 The conformance lanes run the `conformance` crate in `tests/suites/conformance`
-through `.github/workflows/e2e-suites.yml`, which keeps the list of
-environments. To run one suite in one environment from a checkout, build the
-candidate inputs (see [TESTING.md](TESTING.md)) and narrow the tests with a
-nextest filterset:
+through `.github/workflows/e2e-suites.yml`, in the environments that
+`tests/suites/ci-matrix.yaml` lists. To run one suite in one environment from
+a checkout, build the candidate inputs (see [TESTING.md](TESTING.md)) and
+narrow the tests with a nextest filterset:
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -306,10 +309,7 @@ issuer and authenticated HTTPS API/Git fixture. It checks both clients across
 replacement handle. No live GitHub app or installation is required. It needs
 the wrapper-managed gateway so it can temporarily trust the fixture CA; the
 original gateway configuration is restored afterward. The OAuth counterpart
-remains separately selectable as `provider_refresh_handles`. It uses an HTTP
-fixture and the standard workload image, and supports both wrapper-managed
-gateways and existing gateways selected with `OPENSHELL_GATEWAY_ENDPOINT`.
-It does not install CA trust or restart the gateway.
+is the `features/provider-refresh` testkit suite.
 
 ## Informational security reports
 
@@ -531,6 +531,9 @@ resolve to the same qualified candidate. A retry rebuilds, then publishes only w
 is missing: it keeps published Quay version tags, Helm charts, GitHub Release assets,
 and npm versions. Automatic snap publishing is disabled pending migration to
 the upcoming packages repository under `ai-openshell`.
+`sign-oci-artifacts` signs only the images and charts its own run built. If it fails, rerun the failed
+jobs of the run that published them within five days, while its image archives last, or release the next version.
+Do not rerun all jobs of a run that has published an image or chart: the rebuild can never sign what is published.
 
 Stable image builds save multi-platform OCI archives as workflow artifacts without
 pushing them. Publication copies those archives, including their attestations,
@@ -672,8 +675,10 @@ operating-system CVEs remain the responsibility of the standalone scan.
 
 `Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
 adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM) and their support
-files, which are moving to `ai-openshell/desktop` with their git history
+paths are the desktop compute drivers (Docker, Podman, VM), their support
+files and the sources of the Docker and Podman driver suites
+(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
+aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
 ([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
 Changes landing here after the import would be lost, so driver work goes to
 `ai-openshell/desktop` instead.
@@ -685,14 +690,21 @@ and reads the changed files through the API, so a pull request cannot edit its
 own rules.
 
 `.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
-with its own failure message. It also holds the `python-sdk` freeze, which the
-`Python SDK Freeze` job in `Branch Checks` enforces through the same script
-(`--group python-sdk`); that job has no label bypass. Edit the file as moves
-are decided.
+with its own failure message. Edit the file as moves are decided.
 
 To bypass the check for a porting or removal pull request, a maintainer applies
 the `tmp:migrate` label; the check re-runs and passes. Run it
 locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
+
+The `merge_group` run does not inspect files; it passes because the check ran on
+the pull request. A pull request that passed before a path was added to a freeze
+therefore keeps that result, and updating its branch does not replace it. When a
+change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
+request that touches them out of the merge queue until the new list is on
+`main`. Then trigger a fresh run on that pull request by applying and removing
+any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
+check fails on the frozen files, or passes only with `tmp:migrate`, before
+queueing it.
 
 ## Commit signing
 
@@ -761,11 +773,13 @@ its own stable result status.
 
 Merge-group runs use the `merge_group` event. The event is distinct from `pull_request` and `push`, and GitHub will not report required checks for queued PRs unless the workflows include it. In this repository:
 
-- `Branch Checks` runs the standard non-E2E gates on the merge-group SHA.
+- `Branch Checks` runs the standard non-E2E gates on the merge-group SHA, including macOS Rust checks. The `OpenShell / Branch Checks` status follows the workflow conclusion, so a macOS failure blocks the merge.
 - `Branch E2E Checks` does not run for merge groups. E2E suites remain opt-in on PRs. `Required CI Gates` publishes successful not-applicable statuses for both E2E contexts on merge-group events and subsequent merge-group workflow completions.
 - `Helm Lint` runs for merge groups without the PR diff optimization, because the merge-group branch is the final integration state.
 - `Trivy Changes` compares the merge-group configuration with its base and rejects new High or Critical findings.
 - `Required CI Gates` posts the same `OpenShell / ...` statuses to the merge-group SHA.
+
+For macOS-specific changes, manually dispatch `Branch Checks` on the PR branch for feedback before queueing.
 
 Maintainers should add ready PRs to the queue rather than pressing a direct merge button. GitHub removes a PR from the queue if the merge-group checks fail or time out.
 
@@ -773,9 +787,9 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 
 | File | Role |
 |---|---|
-| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Triggers on `pull_request` and on `merge_group` for queued merges. Rust lint and tests run once with the development configuration (`--features experimental`). |
+| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `merge_group` and `workflow_dispatch`. Rust workspace lint and tests use `--features experimental`. |
 | `.github/workflows/branch-e2e.yml` | Standard, Kubernetes HA, Kubernetes credential-driver, and continuity E2E. PRs use the `test:e2e`, `test:e2e-kubernetes`, and `test:e2e:continuity` labels; merge groups do not run E2E. Jobs load the images this run builds from workflow artifacts, so fork PRs need no registry write access. |
-| `.github/workflows/build-binaries-{linux,macos}.yml`, `build-vm-driver-{linux,macos}.yml` | Shared per-platform binary matrices used by branch and release workflows. Each platform is its own workflow, so a consumer depends only on the platforms it needs. The VM driver remains separate because its build consumes the runtime binaries. Its build steps stay inline rather than in a local action because release builds check out the release tag, which may predate the action. `experimental: true` selects `--features experimental` for the gateway and supervisor; Release Dev and branch E2E enable it, while prerelease and stable builds use the default of `false`. |
+| `.github/workflows/build-binaries-{linux,macos}.yml`, `build-vm-driver-{linux,macos}.yml` | Per-platform binary builds. Branch E2E uses the Linux workflows; release workflows use both platforms. The VM driver remains separate because its build consumes the runtime binaries. Its build steps stay inline rather than in a local action because release builds check out the release tag, which may predate the action. `experimental: true` selects `--features experimental` for the gateway and supervisor; Release Dev and branch E2E enable it, while prerelease and stable builds use the default of `false`. |
 | `.github/workflows/build-images.yml` | Builds multi-platform images and uploads them as OCI archives plus per-platform Docker archives for E2E. Release callers also push them; Branch E2E Checks does not. |
 | `.github/actions/load-e2e-images` | Downloads the per-platform Docker archives and loads them into Docker, Podman, or kind, so E2E jobs never pull OpenShell images from a registry. |
 | `.github/workflows/package-release-binaries.yml` | Packages raw build artifacts into release tarballs without rebuilding them. |
@@ -783,13 +797,13 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | `.github/actions/setup-e2e-*` | Shared artifact, Podman, KVM, and kind setup used by the runtime lanes. |
 | `.github/workflows/helm-lint.yml` | Helm chart validation. PRs skip lint jobs unless Helm inputs changed; merge groups always validate Helm because they represent the final integration state. |
 | `.github/actions/setup-nix/action.yml` | Installs Nix and configures the OpenShell Cachix cache, using read-only cache access when no authentication token is available. |
-| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, so per-binary release build caches are saved only on `main`. |
+| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, and every branch shares the repository's 10 GB cache quota, so it saves only when a caller sets `save-cache` and the job runs on `main`. `rust-cache.yml` is the only caller that sets it. Release binary builds are not cached: their per-binary caches exceeded the quota and were evicted before the next build. |
 | `.github/workflows/rust-cache.yml` | Builds the Branch Checks test targets on each push to `main` to save the `rust-checks` cache that PRs and merge groups restore. Skips the build when the cache already matches. Also saves the mise cache that E2E jobs restore, so those jobs download mise and its tools from GitHub only when a PR changes them. |
 | `.github/workflows/required-ci-gates.yml` | Posts required PR-head and merge-group statuses for gated CI workflows, including for fork PRs. This is what branch protection and merge queue should require. |
 | `.github/workflows/review-readiness.yml` | Labels newly opened accepted-work PRs using the shared read-only acceptance library, including drafts; routes matching reviewers when a PR is ready and classified. |
 | `.github/workflows/workflow-security.yml` | Runs informational Actionlint and High-severity Zizmor reports on GitHub-hosted runners. |
 | `.github/workflows/dependency-review.yml` | Reports dependency changes when GitHub Dependency Graph is available; otherwise publishes a neutral warning. |
-| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python SDK and retains SARIF artifacts. |
+| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust, Python and JavaScript/TypeScript and retains SARIF artifacts. |
 | `.github/workflows/codex-security.yml` | Advisory scan during prerelease qualification; scans the stable-to-candidate diff and publishes train-scoped SARIF on `main`. |
 | `.github/workflows/codex-compatibility.yml` | Reviews branch and cumulative tagged-release compatibility with Codex and retains advisory findings, PR acknowledgements, and coverage; it does not gate merging or publication. |
 | `.github/workflows/trivy-changes.yml` | Blocks pull requests and merge groups that introduce new High or Critical Helm or Dockerfile misconfigurations. |
