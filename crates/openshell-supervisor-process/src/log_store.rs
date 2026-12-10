@@ -20,6 +20,10 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 1;
+// Format safety bound, independent of configurable limits for new writes.
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+const UNAVAILABLE_MARKER: &str = ".history-unavailable";
+const UNAVAILABLE_CONTENT: &[u8] = b"openshell-history-unavailable-v1\n";
 
 pub mod budget;
 pub mod integrity;
@@ -79,7 +83,7 @@ impl Limits {
             || self.segment_age.is_zero()
             || self.broadcast_capacity == 0
             || self.broadcast_capacity > 1024
-            || self.max_record_bytes > 64 * 1024
+            || self.max_record_bytes > MAX_RECORD_BYTES
             || self.memory_bytes > 64 * 1024 * 1024
         {
             return Err(invalid_input("invalid supervisor log storage limits"));
@@ -219,8 +223,9 @@ impl LocalLogStore {
         let lock = private_file(&directory.join("writer.lock"), false)?;
         lock.try_lock().map_err(io::Error::other)?;
         let owned = check_store_identity(&directory, sandbox_id)?;
-        if owned {
-            restore::repair(&directory, budget.as_ref())?;
+        if owned && let Err(error) = restore::repair(&directory, budget.as_ref()) {
+            mark_unavailable(&directory);
+            return Err(error);
         }
         let mut store = Self {
             directory,
@@ -241,8 +246,20 @@ impl LocalLogStore {
             integrity_key: None,
             _lock: lock,
         };
-        store.recover()?;
-        store.trim_disk()?;
+        if let Err(error) = store.recover().and_then(|()| store.trim_disk()) {
+            if owned {
+                mark_unavailable(&store.directory);
+            }
+            return Err(error);
+        }
+        // Only remove a marker we own after successfully reopening history.
+        if let Ok(marker) = private_read(&store.directory.join(UNAVAILABLE_MARKER)) {
+            let mut contents = Vec::new();
+            marker.take(128).read_to_end(&mut contents)?;
+            if contents == UNAVAILABLE_CONTENT {
+                fs::remove_file(store.directory.join(UNAVAILABLE_MARKER))?;
+            }
+        }
         if !owned {
             let mut marker = private_file(&store.directory.join("store.identity"), true)?;
             marker.write_all(store_identity(sandbox_id).as_bytes())?;
@@ -515,12 +532,13 @@ impl LocalLogStore {
         let mut bytes = 0;
         for segment in &self.segments {
             let mut reader = BufReader::new(private_read(&segment.path)?);
-            while let Some((record, size)) = read_record(&mut reader, self.limits.max_record_bytes)?
-            {
+            while let Some((record, size)) = read_record(&mut reader, MAX_RECORD_BYTES)? {
                 if sequence.is_some_and(|seq| record.sequence <= seq) {
                     continue;
                 }
-                if records.len() == limit || bytes + size > self.limits.memory_bytes {
+                if records.len() == limit
+                    || (!records.is_empty() && bytes + size > self.limits.memory_bytes)
+                {
                     return Ok(Page {
                         records,
                         has_more: true,
@@ -661,11 +679,8 @@ impl LocalLogStore {
         for (index, path) in paths.iter().enumerate() {
             let last = index + 1 == paths.len();
             let file = private_file(path, false)?;
-            if file.metadata()?.len() > self.limits.segment_bytes {
-                return Err(invalid_data(
-                    "existing log segment exceeds configured limit",
-                ));
-            }
+            // A reduced rotation ceiling applies to subsequent writes. Read old
+            // segments incrementally with the format's fixed record-size bound.
             let mut reader = BufReader::new(&file);
             let mut valid_bytes = 0;
             let mut first = None;
@@ -673,13 +688,13 @@ impl LocalLogStore {
             loop {
                 let mut encoded = Vec::new();
                 let size = (&mut reader)
-                    .take(self.limits.max_record_bytes as u64 + 1)
+                    .take(MAX_RECORD_BYTES as u64 + 1)
                     .read_until(b'\n', &mut encoded)?;
                 if size == 0 {
                     break;
                 }
-                if size > self.limits.max_record_bytes {
-                    return Err(invalid_data("existing log record exceeds configured limit"));
+                if size > MAX_RECORD_BYTES {
+                    return Err(invalid_data("existing log record exceeds format limit"));
                 }
                 if !encoded.ends_with(b"\n") {
                     if !last {
@@ -745,6 +760,15 @@ fn read_record(reader: &mut BufReader<File>, max: usize) -> io::Result<Option<(R
         return Err(invalid_data("incomplete or oversized log record"));
     }
     Ok(Some((serde_json::from_slice(&bytes)?, size)))
+}
+
+fn mark_unavailable(directory: &Path) {
+    // The collector preserves unexpected files, retaining failed stores for
+    // operator recovery instead of collecting them as expired inactive history.
+    if let Ok(mut marker) = private_file(&directory.join(UNAVAILABLE_MARKER), true) {
+        let _ = marker.write_all(UNAVAILABLE_CONTENT);
+        let _ = marker.sync_all();
+    }
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -874,6 +898,35 @@ mod tests {
             fields: HashMap::from([("request_id".into(), "request-1".into())]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn reopening_with_smaller_write_limits_reads_and_rotates_previous_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = LocalLogStore::open(root.path(), "sb-a", Limits::default()).unwrap();
+        let historical = store.append_log(line(&"x".repeat(4096)), None).unwrap();
+        store.sync().unwrap();
+        drop(store);
+        let limits = Limits {
+            max_record_bytes: 1024,
+            memory_bytes: 2048,
+            segment_bytes: 2048,
+            disk_bytes: 4096,
+            ..Limits::default()
+        };
+        let mut store = LocalLogStore::open(root.path(), "sb-a", limits).unwrap();
+        let page = store.read_after(None, 1).unwrap();
+        assert_eq!(page.records[0].cursor(), historical.cursor());
+        assert_eq!(page.records[0].entry, historical.entry);
+        assert!(store.memory_bytes <= store.limits.memory_bytes);
+        let next = store
+            .append_log(line("new write under reduced limits"), None)
+            .unwrap();
+        assert_eq!(next.epoch, historical.epoch);
+        assert_eq!(next.sequence, historical.sequence + 1);
+        assert_eq!(store.segments.len(), 1);
+        assert!(store.segments[0].bytes <= store.limits.segment_bytes);
+        assert_eq!(store.evicted_records, 1);
     }
 
     fn open(root: &Path, limits: Limits) -> LocalLogStore {

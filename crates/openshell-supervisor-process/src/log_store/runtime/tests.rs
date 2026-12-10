@@ -51,6 +51,50 @@ fn log_settings_are_bounded_and_reject_unknown_or_inconsistent_limits() {
     }
 }
 
+#[test]
+fn unreadable_history_degrades_logging_without_erasing_operator_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = LocalLogStore::open(root.path(), "sb-a", Limits::default()).unwrap();
+    store.append_log(line("retained history"), None).unwrap();
+    store.sync().unwrap();
+    drop(store);
+    let segment = root.path().join("sb-a/segment-00000000000000000001.jsonl");
+    let original = std::fs::read(&segment).unwrap();
+    let corrupted = b"invalid historical record\n";
+    std::fs::write(&segment, corrupted).unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        assert!(prepare_or_degrade(root.path(), "sb-a").is_none());
+        assert!(
+            handle
+                .render()
+                .contains("openshell_supervisor_log_startup_failures_total 1")
+        );
+    });
+    assert_eq!(std::fs::read(&segment).unwrap(), corrupted);
+    let budget =
+        super::super::budget::DiskBudget::for_root(root.path(), 1024 * 1024 * 1024).unwrap();
+    assert!(budget.used() >= corrupted.len() as u64);
+    assert_eq!(
+        budget
+            .collect_inactive(root.path(), std::time::Duration::ZERO)
+            .unwrap(),
+        0
+    );
+    assert_eq!(std::fs::read(&segment).unwrap(), corrupted);
+    std::fs::write(&segment, original).unwrap();
+    let logging = prepare_or_degrade(root.path(), "sb-a").expect("operator repaired history");
+    assert!(!root.path().join("sb-a/.history-unavailable").exists());
+    drop(logging);
+    assert_eq!(
+        budget
+            .collect_inactive(root.path(), std::time::Duration::ZERO)
+            .unwrap(),
+        1
+    );
+}
+
 fn line(message: &str) -> SandboxLogLine {
     SandboxLogLine {
         sandbox_id: "sb-a".into(),
@@ -120,11 +164,11 @@ async fn handoff_recovers_over_the_sandbox_protocol_and_renders_provenance() {
         logs.iter()
             .any(|line| line.message.contains("LogHistoryRecovered"))
     );
-    let page = new
+    let error = new
         .access(move |store| store.read_after(Some(&cursor), 100))
         .await
-        .unwrap();
-    assert!(!page.records.is_empty());
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::OutOfRange);
     mirror_job.abort();
     let _ = mirror_job.await;
     drop(new_sink);

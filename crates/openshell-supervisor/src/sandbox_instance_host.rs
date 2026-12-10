@@ -750,16 +750,16 @@ pub fn sandbox_instance_launch(
     // Supervision and renewal share these credentials.
     let gateway_credentials = GatewayCredentials::from_auth_bundle(&config.auth_bundle)?;
     let root = openshell_supervisor_process::log_store::runtime::directory();
-    let (log_sink, log_worker) =
-        openshell_supervisor_process::log_store::runtime::LogRuntime::prepare(
-            &root,
-            config
-                .sandbox_id
-                .as_deref()
-                .ok_or_else(|| miette::miette!("missing log identity"))?,
-        )
-        .into_diagnostic()?;
-    if let Some(identity) = config.auth_bundle.ssh_host_private_key.as_ref() {
+    let logging = openshell_supervisor_process::log_store::runtime::prepare_or_degrade(
+        &root,
+        config
+            .sandbox_id
+            .as_deref()
+            .ok_or_else(|| miette::miette!("missing log identity"))?,
+    );
+    if let Some((log_sink, _)) = logging.as_ref()
+        && let Some(identity) = config.auth_bundle.ssh_host_private_key.as_ref()
+    {
         log_sink
             .runtime
             .as_ref()
@@ -771,13 +771,13 @@ pub fn sandbox_instance_launch(
         gateway_credentials,
         event_context: Arc::new(config.event_context()),
         ocsf_json: OcsfJsonSettings::default(),
-        log_sink: Some(log_sink),
+        log_sink: logging.as_ref().map(|(sink, _)| sink.clone()),
         denial_log: DenialLogSource::SandboxInstance(SandboxInstanceDenialLog::default()),
     };
     let instance_bindings = bindings.clone();
     let body: SandboxInstanceBody = Box::new(move |controls| {
         Box::pin(async move {
-            let _log_worker = tokio::spawn(log_worker.run());
+            let _log_worker = logging.map(|(_, worker)| tokio::spawn(worker.run()));
             Box::pin(crate::run_sandbox_instance(
                 backend_setup.as_ref(),
                 config,

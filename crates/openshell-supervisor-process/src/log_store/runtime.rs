@@ -29,6 +29,11 @@ pub const LATENCY_METRICS: [&str; 3] = [
 ];
 
 pub fn describe_metrics() {
+    metrics::describe_counter!(
+        "openshell_supervisor_log_startup_failures_total",
+        metrics::Unit::Count,
+        "History stores that could not be opened; supervision continues without structured history."
+    );
     for name in LATENCY_METRICS {
         metrics::describe_histogram!(
             name,
@@ -150,6 +155,36 @@ pub fn directory() -> std::path::PathBuf {
         std::env::var_os("OPENSHELL_SUPERVISOR_LOG_DIRECTORY")
             .map_or_else(|| "/var/log/openshell-history".into(), Into::into)
     })
+}
+
+/// Start the root collector on the owning process runtime, before launching
+/// hosted instances. It must not belong to an individual sandbox's runtime.
+pub fn start_collection() -> io::Result<()> {
+    let root = directory();
+    super::private_directory(&root)?;
+    let settings = SETTINGS.get_or_init(Settings::default);
+    let budget = super::budget::DiskBudget::for_root(&root, settings.total_disk_bytes)?;
+    budget.start_collection(
+        root,
+        std::time::Duration::from_secs(settings.inactive_retention_secs),
+    );
+    Ok(())
+}
+
+/// History is optional operational telemetry; opening it must not gate a
+/// sandbox's supervision. Keep unreadable files in place for operator recovery.
+pub fn prepare_or_degrade(root: &Path, sandbox_id: &str) -> Option<(LogSink, LogWorker)> {
+    match LogRuntime::prepare(root, sandbox_id) {
+        Ok(logging) => Some(logging),
+        Err(error) => {
+            metrics::counter!("openshell_supervisor_log_startup_failures_total").increment(1);
+            // Dedicated startup prepares history before installing tracing.
+            eprintln!(
+                "Supervisor log history unavailable for {sandbox_id}: {error}; continuing supervision without structured history"
+            );
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -703,26 +738,6 @@ impl LogRuntime {
 
 impl LogWorker {
     pub async fn run(mut self) {
-        let _ = self
-            .runtime
-            .access(|store| {
-                if let Some(budget) = &store.budget {
-                    budget.start_collection(
-                        store
-                            .directory
-                            .parent()
-                            .expect("sandbox log root")
-                            .to_path_buf(),
-                        std::time::Duration::from_secs(
-                            SETTINGS
-                                .get_or_init(Settings::default)
-                                .inactive_retention_secs,
-                        ),
-                    );
-                }
-                Ok(())
-            })
-            .await;
         let mut batch = Vec::with_capacity(64);
         while self.input.recv_many(&mut batch, 64).await != 0 {
             let count = batch.len() as u64;

@@ -309,7 +309,21 @@ async fn verify_mirror_recovery(
             .any(|line| line.contains("logging-before-mirror-recovery")
                 && line.contains("[RECOVERED/UNVERIFIED]"))
     );
-    let mut resumed = watch(client, sandbox, &handoff_cursor).await;
+    let mut old_epoch = watch(client, sandbox, &handoff_cursor).await;
+    let error = timeout(Duration::from_secs(30), async {
+        loop {
+            match old_epoch.message().await {
+                Ok(Some(_)) => {},
+                Ok(None) => panic!("old cursor unexpectedly resumed after mirror recovery"),
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("old cursor was not rejected after mirror recovery");
+    assert_eq!(error.code(), tonic::Code::OutOfRange);
+    drop(old_epoch);
+    let mut resumed = watch(client, sandbox, "").await;
     timeout(Duration::from_secs(30), async {
         while let Some(event) = resumed.message().await.expect("read recovery event") {
             if let Some(Payload::Event(platform)) = event.payload
