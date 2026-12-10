@@ -257,7 +257,7 @@ grep "\[MED\]\|\[HIGH\]\|\[CRIT\]\|\[FATAL\]" ./supervisor-logs/openshell.*.log
 
 ## Where Logs Live
 
-The supervisor's files and stderr, the workload container's output, and the gateway's in-memory buffer behind `openshell logs` are not durable archives. For durable retention, collect supervisor output or files and workload container logs into an external log store, or export OCSF events with [OTLP log export](/observability/ocsf-events#otlp-log-export).
+The supervisor's files and stderr, the workload container's output, and the supervisor-owned history behind `openshell logs` are not durable archives. For durable retention, collect supervisor output or files and workload container logs into an external log store, or export OCSF events with [OTLP log export](/observability/ocsf-events#otlp-log-export).
 
 ### Supervisor Files
 
@@ -268,7 +268,7 @@ The supervisor writes shorthand and standard tracing to `/var/log/openshell.YYYY
 | Compute driver | Supervisor log location | Local storage lifetime |
 |---|---|---|
 | Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume with no size limit, removed with the pod. The driver deletes the pod when it stops the sandbox. |
-| Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, 64 MiB on Docker, lost when the container stops. The Docker driver removes the supervisor container when the sandbox stops or is deleted or when the supervisor exits. |
+| Docker / Podman | `/var/log` in the separate supervisor container; structured history in `/var/log/openshell-history` | Native shorthand/OCSF files use tmpfs, 64 MiB on Docker. Structured history uses a container-managed volume retained across in-place restarts and removed with the supervisor container. |
 | VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
 | Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-events#windows-mxc-gateways). |
 
@@ -339,7 +339,6 @@ The gateway forwards sandbox-associated gateway logs and driver events best-effo
 
 Collect supervisor output/files and workload container logs into an external log store for longer retention, or use independently configured [OTLP log export](/observability/overview#otlp-log-export). See [Supervisor Files](#supervisor-files) for collection limits.
 
-
 ## Loss and Resume
 
 The watch stream behind `openshell logs` is loss-aware. Each resumable event (log line or platform event) carries an opaque `cursor` token. Status snapshots and warnings carry an empty cursor.
@@ -356,7 +355,6 @@ A cursor is bound to the sandbox's supervisor-owned history. Reopening the same 
 `OUT_OF_RANGE` is terminal for that cursor. Restart observation with an empty resume cursor and investigate any gap in collected files or your log backend. Replaying with the same rejected cursor fails again.
 
 The supervisor orders log lines and platform events in a shared ingestion sequence, replays retained records after the supplied cursor, and then follows live delivery. This is ingestion order, not a guarantee of chronological order across event sources. Cursor continuity and live delivery do not guarantee lossless ingestion or durable retention.
-
 
 ## Console Colors
 
