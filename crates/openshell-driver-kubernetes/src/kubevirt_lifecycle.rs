@@ -59,8 +59,28 @@ fn owner_reference_matches(
 const VMI_TERMINATION_TIMEOUT: Duration = Duration::from_mins(2);
 
 impl KubernetesComputeDriver {
+    /// Boot a `KubeVirt` sandbox's VM for a new generation.
+    ///
+    /// Boxed because the start path holds the whole generation turnover
+    /// (bootstrap render, supervisor provisioning, fence verification) inline;
+    /// an unboxed future of that size is what trips `clippy::large_futures`
+    /// at every call site, including the gRPC handler.
+    pub(super) fn start_kubevirt_sandbox<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        encoded_authentication: &'a [u8],
+        encoded_expected_runtime_identity: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, KubernetesDriverError>> + Send + 'a>>
+    {
+        Box::pin(self.start_kubevirt_sandbox_inner(
+            sandbox_id,
+            encoded_authentication,
+            encoded_expected_runtime_identity,
+        ))
+    }
+
     #[allow(clippy::similar_names)]
-    pub(super) async fn start_kubevirt_sandbox(
+    async fn start_kubevirt_sandbox_inner(
         &self,
         sandbox_id: &str,
         encoded_authentication: &[u8],

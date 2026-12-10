@@ -145,13 +145,29 @@ VM_ID="$("${OPENSHELL_CLI}" sandbox exec "${VM_NAME}" -- cat /etc/os-release 2>/
 [ "${VM_ID}" = "alpine" ] || fail "vm sandbox root is not ${WORKLOAD_IMAGE} (ID=${VM_ID})"
 echo "pod sandbox and vm sandbox both run ${WORKLOAD_IMAGE}"
 
+# Deletion is asynchronous in both backends: the VM keeps a KubeVirt
+# finalizer until its VMI (and virt-launcher pod) terminate, so wait for the
+# object rather than assuming it is gone when the RPC returns.
+wait_for_object_gone() {
+    local kind="$1" name="$2" timeout_secs="${3:-180}" deadline
+    deadline=$(( $(date +%s) + timeout_secs ))
+    while [ "$(date +%s)" -lt "${deadline}" ]; do
+        if [ "${kind}" = "cr" ]; then
+            [ -z "$(cr_jsonpath "${name}" '{.items[0].metadata.name}')" ] && return 0
+        else
+            [ -z "$(vm_jsonpath "${name}" '{.items[0].metadata.name}')" ] && return 0
+        fi
+        sleep 5
+    done
+    return 1
+}
+
 step "5/5 delete removes each backend's objects"
 "${OPENSHELL_CLI}" sandbox delete "${POD_NAME}" >/dev/null || fail "pod sandbox delete failed"
 "${OPENSHELL_CLI}" sandbox delete "${VM_NAME}" >/dev/null || fail "vm sandbox delete failed"
-sleep 10
-[ -z "$(cr_jsonpath "${POD_NAME}" '{.items[0].metadata.name}')" ] \
+wait_for_object_gone cr "${POD_NAME}" \
     || fail "the pod sandbox's Agent Sandbox CR survived delete"
-[ -z "$(vm_jsonpath "${VM_NAME}" '{.items[0].metadata.name}')" ] \
+wait_for_object_gone vm "${VM_NAME}" \
     || fail "the kubevirt sandbox's VirtualMachine survived delete"
 LEFTOVERS="$(kubectl get pod,svc,secret,pvc,netpol -n "${SANDBOX_NAMESPACE}" \
     -l "openshell.ai/sandbox-name=${POD_NAME}" -o name 2>/dev/null || true)"

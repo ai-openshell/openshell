@@ -2101,11 +2101,15 @@ mod tests {
 /// is the consistency check the boundary runs at open (via
 /// `isolation_protocol::validate_open`); drivers and tests use the same
 /// function so the comparison cannot drift between implementations.
+///
+/// An empty `config.boundary_id` means the config does not pin one (the
+/// sandbox id from the session principals is the identity in that case), so
+/// the comparison is skipped rather than failed.
 pub fn descriptor_matches_config(
     descriptor: &SandboxRuntimeDescriptor,
     config: &BoundaryConfig,
 ) -> bool {
-    descriptor.boundary_id == config.boundary_id
+    (config.boundary_id.is_empty() || descriptor.boundary_id == config.boundary_id)
         && descriptor.generation == config.generation
         && descriptor.session_id == config.session_id
         && descriptor.workload_identity == config.workload_identity

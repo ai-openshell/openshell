@@ -1109,11 +1109,13 @@ impl KubernetesComputeConfig {
     #[must_use]
     pub fn any_pod_runtime(&self) -> bool {
         match self.resolve_runtime(None) {
-            Ok(ResolvedRuntime::DefaultPod) => true,
-            Ok(ResolvedRuntime::Named {
-                config: KubernetesRuntimeConfig::Pod(_),
-                ..
-            }) => true,
+            Ok(
+                ResolvedRuntime::DefaultPod
+                | ResolvedRuntime::Named {
+                    config: KubernetesRuntimeConfig::Pod(_),
+                    ..
+                },
+            ) => true,
             // `resolve_runtime(None)` only fails for an invalid configured
             // default, which validation rejects before the driver runs.
             Ok(ResolvedRuntime::Named { .. }) | Err(_) => self
