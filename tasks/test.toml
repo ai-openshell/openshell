@@ -13,7 +13,6 @@ depends = [
   "test:build-env",
   "test:postgres-runner",
   "test:e2e-image-overrides",
-  "test:packaging-assets",
   "test:qualification-summary",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
@@ -74,12 +73,6 @@ hide = true
 description = "Test E2E gateway and supervisor image override resolution"
 run = "tasks/scripts/test-e2e-image-overrides.sh"
 run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
-hide = true
-
-["test:packaging-assets"]
-description = "Run static packaging asset tests"
-run = "tasks/scripts/test-packaging-assets.sh"
-run_windows = "echo Skipping test:packaging-assets: Linux service and RPM assets do not apply on Windows."
 hide = true
 
 ["test:qualification-summary"]
@@ -171,7 +164,7 @@ hide = true
 
 ["test:python-scripts"]
 description = "Test the release, RPM, E2E gateway config, and license header tooling"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py deploy/rpm/ e2e/configs/gateway/ scripts/update_license_headers_test.py"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py e2e/configs/gateway/ scripts/update_license_headers_test.py"
 hide = true
 
 ["e2e:kubernetes"]

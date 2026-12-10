@@ -402,10 +402,6 @@ Pre-release builds, then publishes and calls `release-qualification.yml` in
 parallel within the same run, using native job dependencies.
 Its platform package artifacts are uploaded after versioned images and the chart,
 so the installer can use them while qualification runs or after it fails.
-Automatic snap publishing to `latest/edge`, `latest/beta`, and `latest/stable`
-is disabled pending migration to the upcoming packages repository under `ai-openshell`.
-Snap artifacts remain available in the GitHub Releases; manual snap publishing
-remains enabled.
 Stable release publication pushes the public `proto/` module to
 `buf.build/openshell/core`, labeled with the release tag (for example,
 `v0.1.7`) and linked to the release source commit. Prereleases do not publish
@@ -497,8 +493,7 @@ without rerunning qualification. These artifacts have different embedded version
 from the qualified prerelease. Existing stable tags are never moved; a retry must
 resolve to the same qualified candidate. A retry rebuilds, then publishes only what
 is missing: it keeps published Quay version tags, Helm charts, GitHub Release assets,
-and npm versions. Automatic snap publishing is disabled pending migration to
-the upcoming packages repository under `ai-openshell`.
+and npm versions.
 `sign-oci-artifacts` signs only the images and charts its own run built. If it fails, rerun the failed
 jobs of the run that published them within five days, while its image archives last, or release the next version.
 Do not rerun all jobs of a run that has published an image or chart: the rebuild can never sign what is published.
@@ -515,8 +510,7 @@ Quay `latest`, GitHub's latest release, and npm `latest`.
 Each publisher rechecks the current remote stable tags immediately before
 updating its shared channel, including when a past publishing job is rerun.
 This protection applies to runs created with these workflow definitions.
-Its npm package uses a `release-X.Y` dist-tag, and its snap files remain in the
-GitHub Release rather than updating a Snap Store support track.
+Its npm package uses a `release-X.Y` dist-tag.
 Docs publish an immutable version and already prevent latest from moving
 backward. Release Auto-Tag continues on `main`; support branch prereleases can
 use tag pushes or manual Pre-release dispatch from that branch.
