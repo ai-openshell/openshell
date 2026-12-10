@@ -59,6 +59,9 @@ pub fn grpc_status_error(status: Status) -> miette::Report {
 pub type AuthedChannel = CredentialChannel<InterceptedService<Channel, AuthInterceptor>>;
 
 const CREDENTIAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+// The gateway replays a committed rotation for 30 seconds. Reserve time to
+// recover a lost first response before that window closes.
+const CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const CREDENTIAL_ROTATION_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
 
 struct CredentialRotation {
@@ -81,6 +84,13 @@ impl CredentialRotation {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -196,27 +206,39 @@ async fn credential_refresh_request(
 async fn bounded_credential_refresh(
     client: &mut OpenShellClient<AuthedChannel>,
     rotation: &CredentialRotation,
-    mut request: tonic::Request<RefreshSandboxTokenRequest>,
+    request: tonic::Request<RefreshSandboxTokenRequest>,
 ) -> std::result::Result<tonic::Response<crate::proto::RefreshSandboxTokenResponse>, Status> {
-    request.set_timeout(CREDENTIAL_REFRESH_TIMEOUT);
-    let result = tokio::time::timeout(
-        CREDENTIAL_REFRESH_TIMEOUT,
-        client.refresh_sandbox_token(request),
-    )
-    .await
-    .unwrap_or_else(|_| Err(Status::deadline_exceeded("credential refresh timed out")));
-    if let Err(status) = &result
-        && matches!(
-            status.code(),
-            tonic::Code::Unauthenticated
-                | tonic::Code::PermissionDenied
-                | tonic::Code::InvalidArgument
-                | tonic::Code::FailedPrecondition
+    let body = request.into_inner();
+    for attempt in 0..2 {
+        let mut request = tonic::Request::new(body.clone());
+        request.extensions_mut().insert(CredentialRefresh);
+        request.set_timeout(CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT);
+        let result = tokio::time::timeout(
+            CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT,
+            client.refresh_sandbox_token(request),
         )
-    {
-        rotation.completed();
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("credential refresh timed out")));
+        match result {
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::InvalidArgument
+                        | tonic::Code::FailedPrecondition
+                ) =>
+            {
+                rotation.completed();
+                return Err(status);
+            }
+            // Keep the rotation guard and original request shape while replaying
+            // an ambiguous result. Ordinary calls must not use the predecessor.
+            Err(_) if attempt == 0 => {}
+            result => return result,
+        }
     }
-    result
+    unreachable!("bounded refresh returns after its second attempt")
 }
 
 /// Largest gateway message a supervisor accepts on its `ConnectSupervisor`
@@ -942,11 +964,13 @@ async fn refresh_token_loop(target: RenewalTarget) {
     } = target;
     let mut client = OpenShellClient::new(channel);
     loop {
-        let Some(sleep) = compute_refresh_delay(&slot) else {
-            debug!("gateway sandbox JWT does not expire; stopping periodic renewal");
-            return;
-        };
-        tokio::time::sleep(sleep).await;
+        if !rotation.has_pending() {
+            let Some(sleep) = compute_refresh_delay(&slot) else {
+                debug!("gateway sandbox JWT does not expire; stopping periodic renewal");
+                return;
+            };
+            tokio::time::sleep(sleep).await;
+        }
         let (rotation_guard, request) =
             match credential_refresh_request(&rotation, Vec::new()).await {
                 Ok(request) => request,
@@ -971,6 +995,8 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     Ok(refresh) => refresh,
                     Err(error) => {
                         warn!(%error, "gateway returned an invalid Sandbox Protocol credential");
+                        drop(rotation_guard);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
                         continue;
                     }
                 };
@@ -978,6 +1004,8 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     Ok(value) => value,
                     Err(error) => {
                         warn!(%error, "refreshed JWT contained invalid header bytes");
+                        drop(rotation_guard);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
                         continue;
                     }
                 };
