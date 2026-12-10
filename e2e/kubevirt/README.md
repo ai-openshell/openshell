@@ -80,9 +80,10 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
                workspace    PVC (virtio-fs, mounted at /sandbox)
 ```
 
-- **Driver** (`crates/openshell-driver-kubernetes`): a `runtime = "kubevirt"`
-  mode in `[openshell.drivers.kubernetes]` that provisions one dedicated
-  supervisor Pod per sandbox (reusing the pod path's `supervisor_pod`,
+- **Driver** (`crates/openshell-driver-kubernetes`): a `type = "kubevirt"`
+  profile under `[openshell.drivers.kubernetes.runtimes.<name>]` (this lane
+  calls it `vm`, and `demo.sh` makes it `default_runtime`) that provisions one
+  dedicated supervisor Pod per sandbox (reusing the pod path's `supervisor_pod`,
   `boundary_service`, `supervisor_bootstrap_secret`, and control-policy
   renderers with `VirtualMachine` owner references). It creates
   `VirtualMachine` objects directly — the KubeVirt controller replaces the
@@ -117,6 +118,7 @@ sandbox**. `supervisor_topology = "gateway"` is rejected for this runtime.
 | `build-guest-image.sh` | Builds the `openshell/sandbox-vm:dev` boot-only containerDisk: kernel, initramfs (boot init + guest init + static musl `openshell-sandbox` + idmap-mount + busybox + modules + `mke2fs`) and KubeVirt's `container-disk` helper. No workload userland. |
 | `guest-init.sh` | Guest PID-1 init (staged from the boot image): network setup, bootstrap staging, workspace mount, then the capability-free boundary as a child, and poweroff when it exits. |
 | `initramfs-init.sh` | Boot-stage initramfs init: formats the per-boot writable disk, loop-mounts the prepared image filesystem read-only as the overlay lower, stages the boot image's binaries into a fresh tmpfs, and switch_roots. |
+| `run-mixed-runtime.sh` | Mixed-runtime acceptance: one gateway with a `pod` default runtime and a `kubevirt` profile, one sandbox of each selected with `--runtime`, each on its own backend with the `openshell.ai/runtime` stamp, both Ready and running a workload, clean delete on both. |
 | `run-split-image.sh` | Split-image acceptance: boots a stock image (`ubuntu:24.04` by default), asserts the workload root is that image, the disk is a driver-built shared read-only cache, the boundary and init come from the boot image, the writable layer is per-boot, and the workload cannot change what boots. |
 | `idmap-mount.c` | Static-musl helper that idmaps the virtiofs workspace mount to the workload uid/gid (virtiofsd runs as the launcher's fsGroup and cannot switch credentials to the guest workload uid). Required for `/sandbox` to be writable by the workload. |
 | `demo.sh` | Starts a host gateway (TLS) against the local cluster and registers it as the CLI's mTLS gateway; `--demo` then runs `run-demo.sh` against it. Without `--demo` it holds the gateway in the foreground for hand-driven CLI runs. |
@@ -191,6 +193,14 @@ e2e/kubevirt/demo.sh --demo
 #     another shell without --demo).
 e2e/kubevirt/run-split-image.sh
 
+# 4c. The mixed-runtime acceptance: one gateway with BOTH a pod default
+#     runtime and the kubevirt profile, one sandbox of each, each landing on
+#     its own backend. Start the gateway with the pod default first:
+OPENSHELL_KUBEVIRT_DEFAULT_RUNTIME=pod e2e/kubevirt/demo.sh &
+e2e/kubevirt/run-mixed-runtime.sh
+#     The pod half needs the Agent Sandbox controller in the same cluster
+#     (e2e/support/install-agent-sandbox.sh); the kubevirt half needs KubeVirt.
+
 # 5. (Optional) prove the chart's RBAC is sufficient: render the chart's
 #    ServiceAccount and Roles for the kubevirt runtime, mint a kubeconfig
 #    from the gateway ServiceAccount token, and run the gateway on it
@@ -201,14 +211,14 @@ e2e/kubevirt/run-split-image.sh
 # document only.
 helm template openshell deploy/helm/openshell -n openshell \
     --set agentSandbox.preflight.enabled=false \
-    --set gatewayConfig."openshell\.drivers\.kubernetes"."runtime"=kubevirt \
+    --set gatewayConfig."openshell\.drivers\.kubernetes"."default_runtime"=vm \
     --set server.sandboxNamespace=kubevirt-sandboxes \
     -s templates/serviceaccount.yaml \
     | sed -n '1,/^---$/p' \
     | kubectl apply -n openshell -f -
 helm template openshell deploy/helm/openshell -n openshell \
     --set agentSandbox.preflight.enabled=false \
-    --set gatewayConfig."openshell\.drivers\.kubernetes"."runtime"=kubevirt \
+    --set gatewayConfig."openshell\.drivers\.kubernetes"."default_runtime"=vm \
     --set server.sandboxNamespace=kubevirt-sandboxes \
     -s templates/role.yaml -s templates/rolebinding.yaml \
     -s templates/clusterrole.yaml -s templates/clusterrolebinding.yaml \
