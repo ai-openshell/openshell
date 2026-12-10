@@ -997,10 +997,14 @@ openshell sandbox exec work-session -- <client-command>
 The application owns the native base URL, model, request shape, and timeout.
 Launch a new process after attachment readiness so it inherits the installed provider environment. Use the `debug-inference` skill for endpoint, policy, credential-binding, or migration failures.
 
-For an ordinary static provider update, wait for the update and launch a new
-client process to obtain the new reference. Readiness does not update an
-existing process's environment or guarantee that it uses the replacement value.
-See [Runtime Limitations](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#runtime-limitations)
+For an ordinary static provider update, wait for readiness and use
+`openshell sandbox exec` to launch a new client process with the new reference,
+or recreate the sandbox to restart its main process. The update command
+includes this reminder in default table output for credential updates with
+attached sandboxes. Readiness does not update an existing process's environment
+or guarantee that it uses the replacement value. For live value-only rotation,
+configure `stable_placeholder: true` before starting the workload, or use
+gateway-managed refresh. See [Runtime Limitations](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#runtime-limitations)
 for retained revision and stable-placeholder behavior. Acknowledged detach
 revokes retained references and removes them from future process environments.
 
