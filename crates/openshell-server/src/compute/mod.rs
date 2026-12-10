@@ -3550,8 +3550,9 @@ impl ComputeRuntime {
                 let backend_phase = derive_phase(snapshot.status.as_ref());
                 let observed_stopped = backend_phase == SandboxPhase::Stopped
                     || driver_snapshot_confirms_stopped(&snapshot);
-                let suspension_progressing =
-                    expected_stopped && driver_snapshot_confirms_stopping(&snapshot);
+                let suspension_progressing = expected_stopped
+                    && !observed_stopped
+                    && driver_snapshot_confirms_stopping(&snapshot);
                 let runtime_restart_during_stop =
                     expected_stopped && driver_snapshot_reports_runtime_restart(&snapshot);
                 // A suspended runtime looks exited or failed to the driver.
@@ -8821,15 +8822,19 @@ fn driver_snapshot_reports_runtime_restart(incoming: &DriverSandbox) -> bool {
     })
 }
 
+const TERMINATION_IN_PROGRESS_REASONS: &[&str] = &["PodTerminating", "PodNotTerminated"];
+
+fn is_termination_in_progress_reason(reason: &str) -> bool {
+    TERMINATION_IN_PROGRESS_REASONS
+        .iter()
+        .any(|candidate| reason.eq_ignore_ascii_case(candidate))
+}
+
 fn driver_snapshot_confirms_stopping(incoming: &DriverSandbox) -> bool {
     incoming.status.as_ref().is_some_and(|status| {
         status.conditions.iter().any(|condition| {
-            condition.r#type.eq_ignore_ascii_case("Suspended")
-                && condition.status.eq_ignore_ascii_case("false")
-                && matches!(
-                    condition.reason.to_ascii_lowercase().as_str(),
-                    "podterminating" | "podnotterminated"
-                )
+            condition.status.eq_ignore_ascii_case("false")
+                && is_termination_in_progress_reason(&condition.reason)
         })
     })
 }
@@ -9230,6 +9235,9 @@ fn serialize_launch_authentication(
 }
 
 fn is_terminal_failure_reason(reason: &str) -> bool {
+    if is_termination_in_progress_reason(reason) {
+        return false;
+    }
     let reason = reason.to_ascii_lowercase();
     let transient_reasons = [
         "reconcilererror",
@@ -9799,6 +9807,7 @@ mod sandbox_update_conflict_hook {
 #[cfg(test)]
 mod tests {
     mod error_recovery;
+    mod pod_termination;
     mod suspend_resume;
 
     use super::*;
@@ -13492,6 +13501,15 @@ mod tests {
         }
     }
 
+    fn suspended_condition(status: &str, reason: &str) -> DriverCondition {
+        DriverCondition {
+            r#type: "Suspended".to_string(),
+            status: status.to_string(),
+            reason: reason.to_string(),
+            ..Default::default()
+        }
+    }
+
     fn make_driver_status(condition: DriverCondition) -> DriverSandboxStatus {
         DriverSandboxStatus {
             name: "test".to_string(),
@@ -13758,6 +13776,8 @@ mod tests {
                 "Backend ready; waiting for supervisor session",
             ),
             ("Starting", "VM is starting"),
+            ("PodTerminating", "Workload pod is terminating"),
+            ("PodNotTerminated", "Workload pod has not terminated"),
             (
                 "ContainerCreated",
                 "Podman created the container before starting it",
@@ -13799,6 +13819,8 @@ mod tests {
                 "Pod exists with phase: Pending; Service Exists",
             ),
             ("Starting", "VM is starting"),
+            ("PodTerminating", "Workload pod is terminating"),
+            ("PodNotTerminated", "Workload pod has not terminated"),
             (
                 "ContainerCreated",
                 "Container exists but has not started yet",
@@ -15313,72 +15335,74 @@ mod tests {
 
     #[tokio::test]
     async fn failed_stop_retains_progress_and_watcher_completes_cleanup() {
-        let driver = ControlledDriver::new();
-        driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop timed out"));
-        let sandbox = sandbox_record(
-            "sb-stop-progressing",
-            "sandbox-stop-progressing",
-            SandboxPhase::Ready,
-        );
-        let mut progressing = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-        progressing.status = Some(DriverSandboxStatus {
-            name: sandbox.object_name().to_string(),
-            instance_id: format!("{}-pod", sandbox.object_name()),
-            conditions: vec![
-                DriverCondition {
-                    r#type: "Suspended".to_string(),
-                    status: "False".to_string(),
-                    reason: "PodTerminating".to_string(),
-                    message: "Pod is terminating. Sandbox is stopping".to_string(),
-                    transition_time: None,
-                },
-                make_driver_condition("SandboxStopped", "Sandbox is stopping"),
-            ],
-            ..Default::default()
-        });
-        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(progressing.clone())));
-        let runtime = test_runtime(driver).await;
-        runtime.store.put_message(&sandbox).await.unwrap();
-        let session = ssh_session_record("progressing-session", sandbox.object_id());
-        runtime.store.put_message(&session).await.unwrap();
-        register_test_supervisor_session(&runtime, sandbox.object_id());
+        for reason in ["PodTerminating", "PodNotTerminated"] {
+            for condition_type in ["Ready", "Suspended"] {
+                let driver = ControlledDriver::new();
+                driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop timed out"));
+                let sandbox = sandbox_record(
+                    "sb-stop-progressing",
+                    "sandbox-stop-progressing",
+                    SandboxPhase::Ready,
+                );
+                let mut progressing =
+                    ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+                let mut condition = make_driver_condition(reason, "Workload pod is terminating");
+                condition.r#type = condition_type.to_string();
+                progressing.status = Some(make_driver_status(condition));
+                driver
+                    .set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(progressing.clone())));
+                let runtime = test_runtime(driver).await;
+                runtime.store.put_message(&sandbox).await.unwrap();
+                let session = ssh_session_record("progressing-session", sandbox.object_id());
+                runtime.store.put_message(&session).await.unwrap();
+                register_test_supervisor_session(&runtime, sandbox.object_id());
 
-        let err = runtime
-            .stop_sandbox("default", sandbox.object_name())
-            .await
-            .unwrap_err();
-        assert!(err.message().contains("stop timed out"));
+                let err = runtime
+                    .stop_sandbox("default", sandbox.object_name())
+                    .await
+                    .unwrap_err();
+                assert!(err.message().contains("stop timed out"));
 
-        let stored = runtime
-            .store
-            .get_message::<Sandbox>(sandbox.object_id())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.phase(), SandboxPhase::Stopping as i32);
-        assert!(runtime.supervisor_sessions.has_session(sandbox.object_id()));
+                let stored = runtime
+                    .store
+                    .get_message::<Sandbox>(sandbox.object_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    stored.phase(),
+                    SandboxPhase::Stopping as i32,
+                    "failed stop must stay Stopping for {condition_type}=False/{reason}"
+                );
+                assert!(runtime.supervisor_sessions.has_session(sandbox.object_id()));
 
-        progressing.status.as_mut().unwrap().conditions[0].status = "True".to_string();
-        progressing.status.as_mut().unwrap().conditions[0].reason = "PodTerminated".to_string();
-        runtime.apply_sandbox_update(progressing).await.unwrap();
+                progressing.status.as_mut().unwrap().conditions =
+                    vec![suspended_condition("True", "PodTerminated")];
+                runtime.apply_sandbox_update(progressing).await.unwrap();
 
-        let stored = runtime
-            .store
-            .get_message::<Sandbox>(sandbox.object_id())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.phase(), SandboxPhase::Stopped as i32);
-        assert!(!runtime.supervisor_sessions.has_session(sandbox.object_id()));
-        assert!(
-            runtime
-                .store
-                .get_message::<SshSession>(session.object_id())
-                .await
-                .unwrap()
-                .is_none(),
-            "watcher-driven stop revokes ephemeral SSH sessions"
-        );
+                let stored = runtime
+                    .store
+                    .get_message::<Sandbox>(sandbox.object_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    stored.phase(),
+                    SandboxPhase::Stopped as i32,
+                    "watcher-driven stop must reach Stopped for {condition_type}=False/{reason}"
+                );
+                assert!(!runtime.supervisor_sessions.has_session(sandbox.object_id()));
+                assert!(
+                    runtime
+                        .store
+                        .get_message::<SshSession>(session.object_id())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "watcher-driven stop revokes ephemeral SSH sessions"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -16086,34 +16110,56 @@ mod tests {
                 register_test_supervisor_session(&runtime, sandbox.object_id());
             }
 
-            let mut in_flight = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-            in_flight.status = Some(make_driver_status(make_driver_condition(
+            let in_flight = vec![make_driver_condition(
                 "DependenciesNotReady",
                 "sandbox-runtime enforcement dependencies are not ready",
-            )));
-            let mut settled_status = make_driver_status(make_driver_condition(
-                "SandboxSuspended",
-                "Sandbox is suspended",
-            ));
-            settled_status.conditions.push(DriverCondition {
-                r#type: "Suspended".to_string(),
-                status: "True".to_string(),
-                reason: "PodTerminated".to_string(),
-                message: "Pod terminated".to_string(),
-                transition_time: None,
-            });
-            let mut settled = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-            settled.status = Some(settled_status);
+            )];
+            let terminating = vec![
+                make_driver_condition("SandboxSuspended", "Sandbox is suspended"),
+                suspended_condition("False", "PodTerminating"),
+            ];
+            let terminating_ready = vec![
+                make_driver_condition("PodTerminating", "Workload pod is terminating"),
+                suspended_condition("False", "PodTerminating"),
+            ];
+            let terminating_ready_only = vec![make_driver_condition(
+                "PodTerminating",
+                "Workload pod is terminating",
+            )];
+            let settled = vec![
+                make_driver_condition("SandboxSuspended", "Sandbox is suspended"),
+                suspended_condition("True", "PodTerminated"),
+            ];
 
-            for (step, snapshot, expected) in [
+            for (step, conditions, expected) in [
                 ("in-flight stop", &in_flight, SandboxPhase::Stopping),
+                ("terminating workload", &terminating, SandboxPhase::Stopping),
+                (
+                    "terminating readiness",
+                    &terminating_ready,
+                    SandboxPhase::Stopping,
+                ),
+                (
+                    "terminating ready only",
+                    &terminating_ready_only,
+                    SandboxPhase::Stopping,
+                ),
                 ("completed stop", &settled, SandboxPhase::Stopped),
                 ("late in-flight stop", &in_flight, SandboxPhase::Stopped),
+                (
+                    "late terminating workload",
+                    &terminating,
+                    SandboxPhase::Stopped,
+                ),
+                (
+                    "late terminating ready only",
+                    &terminating_ready_only,
+                    SandboxPhase::Stopped,
+                ),
             ] {
-                runtime
-                    .apply_sandbox_update(snapshot.clone())
-                    .await
-                    .unwrap();
+                let mut snapshot = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+                snapshot.status.as_mut().unwrap().conditions = conditions.clone();
+                runtime.apply_sandbox_update(snapshot).await.unwrap();
                 let current = runtime
                     .store
                     .get_message::<Sandbox>(sandbox.object_id())
