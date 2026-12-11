@@ -1044,7 +1044,6 @@ impl KubernetesComputeConfig {
                             .into(),
                     );
                 }
-                Ok(())
             }
             Some(
                 topology @ (SupervisorTopology::Gateway
@@ -1129,9 +1128,9 @@ impl KubernetesComputeConfig {
                         "supervisor_topology={topology_name} does not support upstream proxy settings"
                     ));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     pub fn validate_allowed_pod_annotations(&self) -> Result<(), String> {

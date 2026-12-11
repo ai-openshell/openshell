@@ -102,7 +102,7 @@ pub fn parse_workspace_member_id(member_id: &str) -> Option<(&str, &str)> {
     Some((workspace, pod_name))
 }
 
-fn is_owned_by_workspace_supervisor(
+pub fn is_owned_by_workspace_supervisor(
     labels: Option<&BTreeMap<String, String>>,
     gateway_id: &str,
     workspace: &str,
@@ -2036,6 +2036,12 @@ mod tests {
                             "metadata": {
                                 "name": "openshell-supervisor-token",
                                 "namespace": "openshell-gw1-team-a",
+                                "labels": {
+                                    "openshell.ai/managed-by": "openshell",
+                                    "openshell.ai/gateway-id": "gw1",
+                                    "openshell.ai/component": "workspace-supervisor",
+                                    "openshell.ai/sandbox-workspace": "team-a"
+                                },
                                 "annotations": {
                                     "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
                                 }
@@ -2098,5 +2104,166 @@ mod tests {
         // Second pass skips team-a while its freshly rotated token is still well before half-life.
         shared.refresh_workspace_tokens_once(&client, "gw1").await;
         assert_eq!(patched_paths.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_token_refresher_rejects_mismatched_namespace_and_unowned_secret() {
+        let (_, shared_cfg) = workspace_config();
+        let patched_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let patched_for_service = Arc::clone(&patched_paths);
+
+        let now = openshell_core::time::now_ms() / 1000;
+        let service = service_fn(move |request: Request<Body>| {
+            let patched = Arc::clone(&patched_for_service);
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                let (status, payload) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v1/namespaces") => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "NamespaceList",
+                            "items": [
+                                // Rogue namespace whose name does not match openshell-gw1-team-a,
+                                // listed ahead of the real workspace namespace.
+                                {
+                                    "metadata": {
+                                        "name": "evil-team-a",
+                                        "labels": {
+                                            "openshell.ai/managed-by": "openshell",
+                                            "openshell.ai/gateway-id": "gw1",
+                                            "openshell.ai/sandbox-workspace": "team-a"
+                                        }
+                                    },
+                                    "status": { "phase": "Active" }
+                                },
+                                // Real managed workspace namespace with an owned Secret.
+                                {
+                                    "metadata": {
+                                        "name": "openshell-gw1-team-a",
+                                        "labels": {
+                                            "openshell.ai/managed-by": "openshell",
+                                            "openshell.ai/gateway-id": "gw1",
+                                            "openshell.ai/sandbox-workspace": "team-a"
+                                        }
+                                    },
+                                    "status": { "phase": "Active" }
+                                },
+                                // Managed namespace containing an unmanaged Secret of the same name.
+                                {
+                                    "metadata": {
+                                        "name": "openshell-gw1-unowned",
+                                        "labels": {
+                                            "openshell.ai/managed-by": "openshell",
+                                            "openshell.ai/gateway-id": "gw1",
+                                            "openshell.ai/sandbox-workspace": "unowned"
+                                        }
+                                    },
+                                    "status": { "phase": "Active" }
+                                }
+                            ]
+                        }),
+                    ),
+                    (
+                        "GET",
+                        "/api/v1/namespaces/evil-team-a/secrets/openshell-supervisor-token",
+                    ) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "metadata": {
+                                "name": "openshell-supervisor-token",
+                                "namespace": "evil-team-a",
+                                "labels": {
+                                    "openshell.ai/managed-by": "openshell",
+                                    "openshell.ai/gateway-id": "gw1",
+                                    "openshell.ai/component": "workspace-supervisor",
+                                    "openshell.ai/sandbox-workspace": "team-a"
+                                },
+                                "annotations": {
+                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
+                                }
+                            }
+                        }),
+                    ),
+                    (
+                        "GET",
+                        "/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token",
+                    ) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "metadata": {
+                                "name": "openshell-supervisor-token",
+                                "namespace": "openshell-gw1-team-a",
+                                "labels": {
+                                    "openshell.ai/managed-by": "openshell",
+                                    "openshell.ai/gateway-id": "gw1",
+                                    "openshell.ai/component": "workspace-supervisor",
+                                    "openshell.ai/sandbox-workspace": "team-a"
+                                },
+                                "annotations": {
+                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
+                                }
+                            }
+                        }),
+                    ),
+                    (
+                        "GET",
+                        "/api/v1/namespaces/openshell-gw1-unowned/secrets/openshell-supervisor-token",
+                    ) => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "metadata": {
+                                "name": "openshell-supervisor-token",
+                                "namespace": "openshell-gw1-unowned",
+                                "annotations": {
+                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
+                                }
+                            }
+                        }),
+                    ),
+                    ("PATCH", _) => {
+                        patched.lock().unwrap().push(path);
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Secret",
+                                "metadata": { "name": "openshell-supervisor-token" }
+                            }),
+                        )
+                    }
+                    _ => panic!("unexpected {method} {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+
+        let supervision = SharedSupervision::new();
+        supervision
+            .controller()
+            .set_workspace_credential_minter(Arc::new(FakeMinter));
+        let shared = SharedSupervisor::new(shared_cfg, supervision);
+        let client = Client::new(service, "openshell");
+
+        shared.refresh_workspace_tokens_once(&client, "gw1").await;
+        assert_eq!(
+            patched_paths.lock().unwrap().as_slice(),
+            &["/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token"]
+        );
+        assert!(shared.workspace_token_fresh("team-a"));
+        assert!(!shared.workspace_token_fresh("unowned"));
     }
 }
