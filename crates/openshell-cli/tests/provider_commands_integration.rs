@@ -99,6 +99,7 @@ struct ProviderState {
     delete_provider_profile_requests: Arc<Mutex<Vec<String>>>,
     fail_configure_refresh_message: Arc<Mutex<Option<String>>>,
     fail_rotate_refresh_message: Arc<Mutex<Option<String>>>,
+    rotation_last_error: Arc<Mutex<Option<String>>>,
     fail_delete_provider_message: Arc<Mutex<Option<String>>>,
     fail_delete_provider_profile_message: Arc<Mutex<Option<String>>>,
     sandbox_providers: Arc<Mutex<HashMap<String, Vec<String>>>>,
@@ -1174,10 +1175,18 @@ impl OpenShell for TestOpenShell {
         if let Some(message) = rotate_failure {
             return Err(Status::internal(message));
         }
+        let rotation_error = self.state.rotation_last_error.lock().await.take();
         let mut refresh_statuses = self.state.refresh_statuses.lock().await;
         let status = refresh_statuses
             .get_mut(&(provider_name.clone(), credential_key.clone()))
             .ok_or_else(|| Status::not_found("provider refresh state not found"))?;
+        if let Some(error) = rotation_error {
+            status.status = "error".into();
+            status.last_error = error;
+            return Ok(Response::new(RotateProviderCredentialResponse {
+                status: Some(status.clone()),
+            }));
+        }
         status.status = "refreshed".to_string();
         status.last_refresh_time = openshell_core::time::timestamp_from_millis(1).ok();
         status.next_refresh_time = openshell_core::time::timestamp_from_millis(3_600_000).ok();
@@ -3562,7 +3571,14 @@ async fn provider_refresh_authorize_browser_flow() {
     .await
     .unwrap();
 
-    for outcome in ["denied", "missing", "success", "rotation failure"] {
+    for outcome in [
+        "denied",
+        "missing",
+        "success",
+        "rotation failure",
+        "issuer failure",
+        "status only",
+    ] {
         if outcome == "success" {
             // Authorize a platform-bound provider through its workspace even when
             // the workspace's effective profile points to a different issuer.
@@ -3608,6 +3624,10 @@ async fn provider_refresh_authorize_browser_flow() {
             .await;
         if outcome == "rotation failure" {
             *ts.state.fail_rotate_refresh_message.lock().await = Some("synthetic failure".into());
+        } else if outcome == "issuer failure" {
+            *ts.state.rotation_last_error.lock().await = Some("issuer unreachable".into());
+        } else if outcome == "status only" {
+            *ts.state.rotation_last_error.lock().await = Some(String::new());
         }
         ts.state.refresh_requests.lock().await.clear();
         let config = helpers::tempdir().unwrap();
@@ -3659,6 +3679,7 @@ async fn provider_refresh_authorize_browser_flow() {
             let mut stderr = String::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 stderr.push_str(&line);
+                stderr.push('\n');
             }
             (child.wait_with_output().await.unwrap(), stderr)
         })
@@ -3686,7 +3707,7 @@ async fn provider_refresh_authorize_browser_flow() {
                 stderr.contains(if outcome == "missing" {
                     "no refresh token"
                 } else {
-                    "cancelled"
+                    "access_denied"
                 }),
                 "{stderr}"
             );
@@ -3702,13 +3723,23 @@ async fn provider_refresh_authorize_browser_flow() {
                     material["refresh_token"] == "browser-refresh" && material["client_id"] == "provider-client" &&
                     secret_material_keys == &["refresh_token"]
             ));
-            if outcome == "rotation failure" {
-                assert!(stderr.contains("Refresh material was saved"));
-            } else {
+            if outcome == "success" {
                 assert_eq!(
                     ts.state.providers.lock().await["mine"].credentials["API_TOKEN"],
                     "minted-API_TOKEN"
                 );
+            } else {
+                let message = stderr
+                    .replace('│', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(message.contains("Refresh material was saved"), "{stderr}");
+                if outcome == "issuer failure" {
+                    assert!(message.contains("issuer unreachable"), "{stderr}");
+                } else if outcome == "status only" {
+                    assert!(message.contains("status: error"), "{stderr}");
+                }
             }
         }
     }

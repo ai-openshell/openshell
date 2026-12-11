@@ -2112,8 +2112,21 @@ pub async fn provider_refresh_authorize(
         .into_inner()
         .status
         .ok_or_else(|| miette!("missing initial rotation status. {retry}"))?;
-    if status.status != "refreshed" || !status.last_error.is_empty() {
-        return Err(miette!("initial rotation did not complete. {retry}"));
+    if !status.last_error.is_empty() {
+        return Err(miette!(
+            "initial rotation did not complete: {}. {retry}",
+            status.last_error
+        ));
+    }
+    if status.status != "refreshed" {
+        let state = if status.status.is_empty() {
+            "unknown"
+        } else {
+            &status.status
+        };
+        return Err(miette!(
+            "initial rotation did not complete (status: {state}). {retry}"
+        ));
     }
     println!("{} Authorized {} {}", "✓".green().bold(), args.name, key);
     Ok(())
