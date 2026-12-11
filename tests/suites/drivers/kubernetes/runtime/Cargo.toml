@@ -15,6 +15,11 @@ name = "kubernetes-reconcile"
 path = "tests/reconcile.rs"
 harness = false
 
+[[test]]
+name = "kubernetes-ephemeral-cleanup"
+path = "tests/ephemeral_cleanup.rs"
+harness = false
+
 [dependencies]
 kube-support = { path = "../../../../support/kube" }
 openshell-testkit = { path = "../../../../testkit/testkit" }

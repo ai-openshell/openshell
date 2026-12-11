@@ -602,9 +602,11 @@ sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
 `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance doesn't run on
-these installers. Every k3s installer publishes the cluster's kubeconfig and the
-release namespace for `tests/support/kube`.
+`k3s-credentials-vault`, `spire` on `k3s-spire`, `shared-supervisor` on
+`k3s-shared-supervisor`, `trace-export` on `k3s-otlp`, whose collector the
+gateway exports its traces to, and `additional-ca` on `k3s-additional-ca`.
+Conformance doesn't run on these installers. Every k3s installer publishes the
+cluster's kubeconfig and the release namespace for `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
@@ -869,8 +871,6 @@ Available task variants:
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
 | `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
-| `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
-| `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
 Kubernetes e2e environment variables:
 
@@ -881,7 +881,6 @@ Kubernetes e2e environment variables:
 | `OPENSHELL_E2E_KUBE_EXTRA_VALUES` | Colon-separated additional Helm values files |
 | `OPENSHELL_E2E_KUBE_CHART`, `OPENSHELL_E2E_KUBECONFIG` | Set by the harness for tests that upgrade the release, such as the supervisor pool scaling test: the chart it installed, and the kubeconfig passed as `--kubeconfig` to kubectl and helm. Set them yourself when running such a test directly against an existing release |
 | `OPENSHELL_E2E_KUBE_CONFORMANCE` | `0` skips the conformance suites that otherwise run before the lane's Rust tests |
-| `OPENSHELL_E2E_KUBE_JAEGER` | `1` deploys a Jaeger collector, points gateway OTLP export at it, and sets `OPENSHELL_E2E_JAEGER_QUERY_URL` to its query API. Unset, the gateway exports no traces |
 | `OPENSHELL_E2E_KUBE_TLS` | `1` reaches the gateway over mTLS through the port-forward; pair it with an overlay that keeps gateway TLS on, such as `ci/values-tls-port-forward.yaml` |
 | `OPENSHELL_E2E_KUBERNETES_FEATURES` | Cargo feature flags (default: `e2e,e2e-host-gateway,e2e-kubernetes`) |
 | `IMAGE_TAG` | Gateway/supervisor image tag (default: `latest` for existing clusters) |
