@@ -30,6 +30,7 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod legacy_logs;
 mod log_proxy;
 mod middleware;
 mod multiplex;
@@ -65,6 +66,7 @@ mod tls;
 #[cfg(test)]
 pub(crate) mod tls_test_utils;
 mod tracing_setup;
+mod watch_cursor;
 mod ws_tunnel;
 
 use axum::Router;

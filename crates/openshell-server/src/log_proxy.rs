@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authorized handlers use this stateless reverse-relay client after resolution.
+//! Authorized reads prefer deprecated gateway history, then the owning supervisor.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,10 +11,10 @@ use openshell_core::proto::{
     supervisor_log_request::Operation,
 };
 use openshell_core::supervisor_logs::read_reply;
-use tokio::io::DuplexStream;
 use tonic::Status;
 
 use crate::ServerState;
+use crate::supervisor_drain::RelayStream;
 
 #[cfg(test)]
 mod tests;
@@ -23,7 +23,17 @@ async fn open(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     operation: Operation,
-) -> Result<DuplexStream, Status> {
+) -> Result<RelayStream, Status> {
+    if let Some(stream) = state.supervisor_sessions.legacy_logs.open(
+        sandbox_id,
+        SupervisorLogRequest {
+            operation: Some(operation.clone()),
+        },
+    )? {
+        return Ok(state
+            .supervisor_sessions
+            .track_relay_stream(sandbox_id, stream));
+    }
     if !state.supervisor_sessions.has_session(sandbox_id)
         && crate::supervisor_session::remote_supervisor_owner(state, sandbox_id)
             .await?
@@ -58,6 +68,13 @@ pub async fn history(
     sandbox_id: &str,
     request: GetSandboxLogsRequest,
 ) -> Result<GetSandboxLogsResponse, Status> {
+    if let Some(response) = state
+        .supervisor_sessions
+        .legacy_logs
+        .history(sandbox_id, &request)
+    {
+        return Ok(response);
+    }
     let mut stream = open(state, sandbox_id, Operation::History(request)).await?;
     let mut response = GetSandboxLogsResponse::default();
     let mut bytes = 0;
@@ -88,6 +105,6 @@ pub async fn watch(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     request: WatchSandboxRequest,
-) -> Result<DuplexStream, Status> {
+) -> Result<RelayStream, Status> {
     open(state, sandbox_id, Operation::Watch(request)).await
 }

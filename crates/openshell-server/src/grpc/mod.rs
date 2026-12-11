@@ -1089,6 +1089,18 @@ impl OpenShell for OpenShellService {
 
     // --- Sandbox logs ---
 
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        request: Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        crate::legacy_logs::ingest(&self.state, principal, request.into_inner()).await?;
+        Ok(Response::new(
+            openshell_core::proto::PushSandboxLogsResponse {},
+        ))
+    }
+
     async fn get_sandbox_logs(
         &self,
         request: Request<GetSandboxLogsRequest>,

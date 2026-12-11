@@ -681,6 +681,16 @@ service OpenShell {
     };
   }
 
+  // Deprecated compatibility ingestion for supervisors that do not own log history.
+  // Removal is scheduled for OpenShell 0.2.0; see issue #6503.
+  // Upgrade gateways before supervisors; new supervisors do not use this RPC.
+  rpc PushSandboxLogs(stream PushSandboxLogsRequest) returns (PushSandboxLogsResponse) {
+    option deprecated = true;
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "sandbox"
+    };
+  }
+
   // Persistent supervisor-to-gateway session (bidirectional streaming).
   //
   // The supervisor opens this stream at startup and keeps it alive for the
@@ -3524,11 +3534,22 @@ message GetSandboxLogsRequest {
   string min_level = 5;
 }
 
+// Deprecated compatibility batch. Its wire identity is retained for older supervisors.
+message PushSandboxLogsRequest {
+  option deprecated = true;
+  string sandbox_id = 1;
+  repeated SandboxLogLine logs = 2;
+}
+
+message PushSandboxLogsResponse {
+  option deprecated = true;
+}
+
 // Get sandbox logs response.
 message GetSandboxLogsResponse {
   // Log lines in chronological order.
   repeated SandboxLogLine logs = 1;
-  // Number of retained supervisor log lines considered for this response.
+  // Number of retained log lines considered for this response.
   uint32 buffer_total = 2;
 }
 
@@ -3803,6 +3824,8 @@ message PeerRelayFrame {
 message PeerForwardSandboxRecordRequest {
   string sandbox_id = 1;
   SandboxStreamEvent record = 2;
+  // Authenticated peer forwarding of deprecated PushSandboxLogs ingestion.
+  bool legacy_ingestion = 3;
 }
 
 message PeerForwardSandboxRecordResponse {}
