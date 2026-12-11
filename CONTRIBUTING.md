@@ -107,9 +107,11 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Reviewing       | `watch-github-actions`    | Monitor CI pipeline status and logs                                                                 |
 | Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
 | Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
-| Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
+| Triage | `triage-submitter-profile` | Summarize a submitter’s identity, affiliation, and track record |
+| Triage          | `triage-validate-issue`            | Assess and route community-filed issues                                                  |
 | Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
 | Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
+| Triage          | `triage-recommend-actions` | Recommend acceptance, priority, labels, people, and release target for one issue                   |
 | Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
 | Platform        | `helm-dev-environment`    | Start and manage the local Kubernetes development environment                                       |
 | Platform        | `tui-development`         | Development guide for the ratatui-based terminal UI                                                 |
