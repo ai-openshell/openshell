@@ -159,6 +159,13 @@ enum GetSandboxOutcome {
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    async fn redeem_join_token(
+        &self,
+        _request: tonic::Request<openshell_core::proto::RedeemJoinTokenRequest>,
+    ) -> Result<Response<openshell_core::proto::RedeemJoinTokenResponse>, Status> {
+        Err(Status::unimplemented("unused by this test"))
+    }
+
     // The rejected-suspend test checks that this error preserves active forwards.
     async fn suspend_sandbox(
         &self,

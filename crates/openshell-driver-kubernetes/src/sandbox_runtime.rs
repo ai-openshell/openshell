@@ -48,7 +48,9 @@ pub const UPSTREAM_PROXY_CA_BUNDLE_KEY: &str = "upstream-proxy-ca.pem";
 /// JSON sandbox instance registration of a generation on the shared supervisor.
 pub const SHARED_INSTANCE_KEY: &str = "instance.json";
 pub const CLIENT_TLS_CA_KEY: &str = "client-ca.crt";
+#[cfg(test)]
 pub const SANDBOX_BOOTSTRAP_INPUT_PATH: &str = "/.openshell/bootstrap-input";
+#[cfg(test)]
 pub const BOUNDARY_CONFIG_PATH: &str = "/.openshell/state/bootstrap/boundary.json";
 pub const BOUNDARY_CERTIFICATE_PATH: &str = "/.openshell/state/bootstrap/tls.crt";
 pub const BOUNDARY_PRIVATE_KEY_PATH: &str = "/.openshell/state/bootstrap/tls.key";
@@ -651,9 +653,6 @@ pub fn sandbox_bootstrap_secret(
     namespace: &str,
     names: &SandboxRuntimeNames,
     sandbox_id: &str,
-    boundary_config: Vec<u8>,
-    boundary_certificate: Vec<u8>,
-    boundary_private_key: Vec<u8>,
     owner: OwnerReference,
 ) -> Secret {
     Secret {
@@ -664,17 +663,7 @@ pub fn sandbox_bootstrap_secret(
             labels: Some(common_labels(sandbox_id, SANDBOX_SECRET_COMPONENT)),
             ..Default::default()
         },
-        data: Some(BTreeMap::from([
-            (BOUNDARY_CONFIG_KEY.to_string(), ByteString(boundary_config)),
-            (
-                BOUNDARY_CERTIFICATE_KEY.to_string(),
-                ByteString(boundary_certificate),
-            ),
-            (
-                BOUNDARY_PRIVATE_KEY.to_string(),
-                ByteString(boundary_private_key),
-            ),
-        ])),
+        data: Some(BTreeMap::new()),
         immutable: Some(true),
         type_: Some("Opaque".to_string()),
         ..Default::default()
@@ -1571,15 +1560,7 @@ mod tests {
     #[test]
     fn bootstrap_secrets_are_immutable_and_split_by_trust_domain() {
         let names = SandboxRuntimeNames::new("pair");
-        let sandbox = sandbox_bootstrap_secret(
-            "sandbox",
-            &names,
-            "pair",
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            owner(),
-        );
+        let sandbox = sandbox_bootstrap_secret("sandbox", &names, "pair", owner());
         assert_eq!(
             sandbox.metadata.labels.as_ref().unwrap()["openshell.ai/component"],
             SANDBOX_SECRET_COMPONENT
@@ -1590,14 +1571,7 @@ mod tests {
             .unwrap()
             .into_keys()
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            sandbox_keys,
-            std::collections::BTreeSet::from([
-                BOUNDARY_CERTIFICATE_KEY.to_string(),
-                BOUNDARY_CONFIG_KEY.to_string(),
-                BOUNDARY_PRIVATE_KEY.to_string(),
-            ])
-        );
+        assert_eq!(sandbox_keys, std::collections::BTreeSet::new());
 
         let supervisor = supervisor_bootstrap_secret(
             "sandbox",
