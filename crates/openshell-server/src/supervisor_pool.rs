@@ -908,7 +908,7 @@ fn generation_runs(sandbox: Option<&Sandbox>, generation: &str) -> bool {
     sandbox.is_some_and(|sandbox| {
         !matches!(
             SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
-            SandboxPhase::Stopped | SandboxPhase::Deleting
+            SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Deleting
         ) && sandbox
             .metadata
             .as_ref()
@@ -2300,6 +2300,85 @@ impl SupervisorPool {
             .collect())
     }
 
+    /// Runtime addresses of live, non-leaving shared supervisor members across
+    /// all gateway replicas.
+    async fn live_runtime_addresses(&self) -> Result<Vec<String>, String> {
+        let members = self
+            .live_members()
+            .await
+            .map_err(|error| format!("read supervisor pool membership: {error}"))?;
+        let addresses = members
+            .into_iter()
+            .filter(|member| !member.leaving)
+            .map(|member| member.runtime_address)
+            .filter(|address| !address.trim().is_empty())
+            .collect::<BTreeSet<_>>();
+        Ok(addresses.into_iter().collect())
+    }
+
+    /// Durably retire matching non-prepared assignments for `sandbox_id` and
+    /// remove their owner records so capacity is released immediately.
+    async fn retire_sandbox_assignments(
+        &self,
+        sandbox_id: &str,
+        scope: &openshell_supervisor_control::SandboxAssignmentRetirement,
+    ) -> Result<(), String> {
+        let assignments = self
+            .assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?;
+        let owners = self
+            .owners()
+            .await
+            .map_err(|error| format!("list supervisor instance owners: {error}"))?;
+        for record in assignments.values() {
+            if record.payload.prepared
+                || record.payload.sandbox_id != sandbox_id
+                || !scope.matches(&record.payload.generation)
+            {
+                continue;
+            }
+            self.delete_assignment(record).await?;
+            self.controller.unassign(&record.payload.route);
+            if let Some(owner) = owners.get(&record.payload.route) {
+                self.remove_owner(owner)
+                    .await
+                    .map_err(|error| format!("remove supervisor instance owner: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up an already-published assignment for `(sandbox_id, generation)`
+    /// across replicas, including its launch material.
+    async fn sandbox_generation_assignment(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<Option<SandboxInstanceAssignment>, String> {
+        let assignments = self
+            .assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?;
+        let Some(record) = assignments.values().find(|record| {
+            !record.payload.prepared
+                && record.payload.phase == RecordPhase::Published
+                && record.payload.sandbox_id == sandbox_id
+                && record.payload.generation == generation
+        }) else {
+            return Ok(None);
+        };
+        let launch_material = self.load_material(&record.payload).await?;
+        Ok(Some(SandboxInstanceAssignment {
+            route: record.payload.route.clone(),
+            sandbox_id: record.payload.sandbox_id.clone(),
+            generation: record.payload.generation.clone(),
+            launch_material,
+            takeover: None,
+            prepared: false,
+        }))
+    }
+
     /// Remove the records of instances withdrawn on this replica.
     async fn remove_withdrawn(&self) {
         for route in self.controller.pool_withdrawals() {
@@ -2374,10 +2453,20 @@ impl SupervisorPool {
         if members.is_empty() {
             return Err("no shared supervisor replica is attached to the gateway".to_string());
         }
+        if !assignment.prepared {
+            let sandbox = self
+                .store
+                .get_message::<Sandbox>(&assignment.sandbox_id)
+                .await
+                .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+            if !generation_runs(sandbox.as_ref(), &assignment.generation) {
+                return Err("sandbox generation is no longer active".to_string());
+            }
+        }
         let ring = ring_of(&members);
         let pinned = request.member.as_deref();
         let max_instances = self.max_instances_per_member();
-        let targets = candidates(
+        let mut targets = candidates(
             &ring,
             &members,
             if assignment.prepared {
@@ -2391,6 +2480,11 @@ impl SupervisorPool {
             max_instances,
             pinned,
         );
+        if let Some(preferred) = request.preferred_member.as_deref() {
+            targets.sort_by_key(|member| {
+                member.member_id != preferred && member.node.as_deref() != Some(preferred)
+            });
+        }
         let no_room = || {
             if let Some(member) = pinned {
                 return openshell_supervisor_control::coordinator::pinned_member_refusal(member);
@@ -3737,6 +3831,34 @@ impl InstancePlacement for PoolPlacement {
             .map(drop)
         }))
     }
+
+    fn live_runtime_addresses(&self) -> PlacementFuture<Vec<String>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.live_runtime_addresses().await })
+    }
+
+    fn retire_sandbox_assignments(
+        &self,
+        sandbox_id: String,
+        scope: openshell_supervisor_control::SandboxAssignmentRetirement,
+    ) -> PlacementFuture {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.retire_sandbox_assignments(&sandbox_id, &scope).await
+        }))
+    }
+
+    fn sandbox_generation_assignment(
+        &self,
+        sandbox_id: String,
+        generation: String,
+    ) -> PlacementFuture<Option<SandboxInstanceAssignment>> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            pool.sandbox_generation_assignment(&sandbox_id, &generation)
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -4129,6 +4251,7 @@ mod tests {
             assignment: assignment(route, sandbox_id, generation),
             auth_epoch: 1,
             member: None,
+            preferred_member: None,
         }
     }
 
@@ -6941,5 +7064,102 @@ mod tests {
         let hosted = charges["member-0"].first().unwrap();
         assert!(!capacity.has_room_for("rt-new", CAP));
         assert!(capacity.has_room_for(hosted, CAP));
+    }
+
+    #[tokio::test]
+    async fn external_assignment_ha_retirement_discovery_and_lifecycle_fence() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let gw_a = fixture.replica("gw-a");
+        let gw_b = fixture.replica("gw-b");
+
+        // Replica B discovers live member endpoints even with no local connection.
+        assert_eq!(
+            gw_b.live_runtime_addresses().await.unwrap(),
+            vec!["10.0.0.1:5500".to_string()]
+        );
+
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-gen1-0001", "sandbox-a", "generation-1"))
+            .await
+            .unwrap();
+        fixture
+            .sandbox("sandbox-a", "generation-2", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-gen2-0002", "sandbox-a", "generation-2"))
+            .await
+            .unwrap();
+
+        // Replica B has an empty local view; retiring generation-1 durably
+        // removes its assignment and releases capacity while preserving generation-2.
+        assert!(gw_b.controller.assignments().is_empty());
+        gw_b.retire_sandbox_assignments(
+            "sandbox-a",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
+                "generation-1".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-gen1-0001").await.unwrap().is_none());
+        assert!(fixture.owner("rt-gen1-0001").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-gen1-0001"));
+        assert!(gw_b.assignment("rt-gen2-0002").await.unwrap().is_some());
+        assert!(fixture.owner("rt-gen2-0002").await.is_some());
+
+        // Suspended sandboxes are fenced against new placement.
+        fixture
+            .set_phase("sandbox-a", SandboxPhase::Suspended)
+            .await;
+        assert!(
+            gw_b.place_launch(launch("rt-gen2-late", "sandbox-a", "generation-2"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_member_orders_candidates_with_fallback_and_distinct_member_id() {
+        let fixture = Fixture::new().await;
+        let writer = fixture.replica("membership-writer");
+        // m1 has a member_id distinct from its node name; m2 is another eligible member.
+        writer
+            .write_member(&ConnectedMember {
+                member_id: "sup-alpha".to_string(),
+                process_id: "p1".to_string(),
+                runtime_address: "10.0.0.1:5500".to_string(),
+                app_endpoint: None,
+                leaving: false,
+                connected_at_ms: now_ms(),
+                node: Some("host-one".to_string()),
+            })
+            .await
+            .unwrap();
+        fixture.member("m2", "p2", false).await;
+
+        let pool = fixture.replica("gw-a");
+        fixture
+            .sandbox("sandbox-pref", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut req = launch("rt-pref-0001", "sandbox-pref", "generation-1");
+        req.preferred_member = Some("sup-alpha".to_string());
+        pool.place_launch(req).await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-pref-0001").await.unwrap().member_id,
+            "sup-alpha"
+        );
+
+        // Fill sup-alpha completely; another launch with the same preference
+        // falls back to m2 instead of failing.
+        fixture.fill("sup-alpha", "p1", MEMBER_CAP - 1).await;
+        fixture
+            .sandbox("sandbox-fallback", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut fallback = launch("rt-pref-0002", "sandbox-fallback", "generation-1");
+        fallback.preferred_member = Some("sup-alpha".to_string());
+        pool.place_launch(fallback).await.unwrap();
+        assert_eq!(fixture.owner("rt-pref-0002").await.unwrap().member_id, "m2");
     }
 }

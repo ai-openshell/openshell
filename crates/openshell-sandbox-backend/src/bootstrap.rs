@@ -67,6 +67,9 @@ pub struct JoinServerConfig {
     pub token_id: String,
     pub certificate_pem: String,
     pub private_key_pem: String,
+    /// Original Join token string for idempotent same-generation retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<String>,
 }
 
 /// Supervisor-side join material minted before `BoundaryConfig` is finalized.
@@ -78,6 +81,7 @@ pub struct PendingJoinServer {
     pub certificate_pem: String,
     pub private_key_pem: String,
     pub client_tls: crate::boundary_protocol::SandboxTlsClientConfig,
+    pub join_token: String,
 }
 
 impl PendingJoinServer {
@@ -89,6 +93,7 @@ impl PendingJoinServer {
             token_id: self.token_id,
             certificate_pem: self.certificate_pem,
             private_key_pem: self.private_key_pem,
+            join_token: Some(self.join_token),
         }
     }
 }
@@ -158,7 +163,7 @@ pub fn provision_pending(
     Ok((
         Credentials {
             address,
-            join_token,
+            join_token: join_token.clone(),
         },
         PendingJoinServer {
             verification_key,
@@ -170,6 +175,7 @@ pub fn provision_pending(
                 server_name: tls.server_name,
                 trust_anchor_pem: tls.trust_anchor_pem,
             },
+            join_token,
         },
     ))
 }

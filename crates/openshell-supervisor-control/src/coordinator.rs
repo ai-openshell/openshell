@@ -80,6 +80,30 @@ pub enum LaunchError<E> {
     Unplaced(String),
 }
 
+/// Scope of a durable generation-fenced retirement for a sandbox's shared
+/// supervisor assignments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxAssignmentRetirement {
+    /// Retire every non-prepared assignment for the sandbox (e.g. deletion).
+    All,
+    /// Retire only assignments matching this exact generation (e.g. stop, suspend, rollback).
+    MatchingGeneration(String),
+    /// Retire every assignment except this generation (e.g. starting or retrying a generation).
+    ExceptGeneration(String),
+}
+
+impl SandboxAssignmentRetirement {
+    /// Whether an assignment for `generation` should be retired under this scope.
+    #[must_use]
+    pub fn matches(&self, generation: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::MatchingGeneration(target) => generation == target,
+            Self::ExceptGeneration(keep) => generation != keep,
+        }
+    }
+}
+
 /// A new pool instance to record durably before it is assigned.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlacementRequest {
@@ -90,6 +114,9 @@ pub struct PlacementRequest {
     /// The only pool member that may supervise the instance, at launch and
     /// on every takeover; `None` lets the pool choose.
     pub member: Option<String>,
+    /// Optional member affinity hint (member ID or node name) ordered ahead of
+    /// other eligible members without excluding them when full or absent.
+    pub preferred_member: Option<String>,
 }
 
 impl std::fmt::Debug for PlacementRequest {
@@ -101,6 +128,7 @@ impl std::fmt::Debug for PlacementRequest {
             .field("generation", &self.assignment.generation)
             .field("auth_epoch", &self.auth_epoch)
             .field("member", &self.member)
+            .field("preferred_member", &self.preferred_member)
             .finish_non_exhaustive()
     }
 }
@@ -414,6 +442,32 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
         assignment: crate::proto::SandboxInstanceAssignment,
         member: Option<String>,
     ) -> PlacementFuture;
+
+    /// Runtime addresses of live, non-leaving shared supervisor members across
+    /// all gateway replicas.
+    fn live_runtime_addresses(&self) -> PlacementFuture<Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Durably retire matching non-prepared assignments for `sandbox_id`,
+    /// releasing their owners and capacity immediately.
+    fn retire_sandbox_assignments(
+        &self,
+        _sandbox_id: String,
+        _scope: SandboxAssignmentRetirement,
+    ) -> PlacementFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Look up an already-published assignment for `(sandbox_id, generation)`
+    /// across replicas, for idempotent same-generation retries.
+    fn sandbox_generation_assignment(
+        &self,
+        _sandbox_id: String,
+        _generation: String,
+    ) -> PlacementFuture<Option<crate::proto::SandboxInstanceAssignment>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// When a recovery began, read before the driver listed its durable records.
@@ -828,6 +882,25 @@ impl SharedSupervision {
         E: Send,
         F: Future<Output = Result<(), E>> + Send,
     {
+        self.launch_with_preference(registration, member, None, place_until, persist)
+            .await
+    }
+
+    /// Like [`Self::launch`], with an optional soft member affinity hint
+    /// (`preferred_member`) that orders matching members ahead of other
+    /// eligible members without excluding fallback members when full or absent.
+    pub async fn launch_with_preference<E, F>(
+        &self,
+        registration: &SandboxInstanceRegistration,
+        member: Option<&str>,
+        preferred_member: Option<&str>,
+        place_until: Option<tokio::time::Instant>,
+        persist: impl FnOnce(Vec<u8>) -> F + Send,
+    ) -> Result<(), LaunchError<E>>
+    where
+        E: Send,
+        F: Future<Output = Result<(), E>> + Send,
+    {
         registration.validate().map_err(LaunchError::Invalid)?;
         let assignment = registration.to_assignment().map_err(LaunchError::Invalid)?;
         persist(assignment.launch_material.clone())
@@ -845,6 +918,7 @@ impl SharedSupervision {
             assignment: assignment.clone(),
             auth_epoch: registration.auth.auth_epoch.get(),
             member: member.map(str::to_string),
+            preferred_member: preferred_member.map(str::to_string),
         };
         while let Err(error) = placement.place_launch(request.clone()).await {
             if is_pinned_member_refusal(&error)

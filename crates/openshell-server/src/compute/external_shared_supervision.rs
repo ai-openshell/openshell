@@ -29,7 +29,7 @@ use openshell_core::jwt::{
 };
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::compute::v1::{
-    DriverSandbox, SharedSupervisionLaunch, SharedSupervisionRuntime,
+    DriverSandbox, DriverSandboxSpec, SharedSupervisionLaunch, SharedSupervisionRuntime,
 };
 use openshell_core::sandbox_env::MainProcessConfig;
 use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
@@ -41,7 +41,8 @@ use openshell_sandbox_backend::boundary_protocol::{
 use openshell_sandbox_backend::runtime_routed::new_route_handle;
 use openshell_supervisor_control::{
     LaunchError, PoolLimits, ProxyCaMaterial, RegistrationTraceContext,
-    SandboxInstanceRegistration, SecretPem, SharedSupervision, SupervisorHostController,
+    SandboxAssignmentRetirement, SandboxInstanceRegistration, SecretPem, SharedSupervision,
+    SupervisorHostController,
 };
 use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
 use tonic::Status;
@@ -65,6 +66,18 @@ pub struct ExternalSharedSupervision {
 
 /// Gateway-side secrets and metadata prepared before calling the driver.
 pub struct PreparedSharedLaunch {
+    proto: SharedSupervisionLaunch,
+    state: PreparedSharedLaunchState,
+}
+
+enum PreparedSharedLaunchState {
+    /// Fresh launch not yet published to the shared supervisor pool.
+    Fresh(Box<FreshSharedLaunch>),
+    /// Already-published registration reused on an idempotent same-generation retry.
+    Existing,
+}
+
+struct FreshSharedLaunch {
     route: String,
     sandbox_id: String,
     sandbox_name: String,
@@ -74,10 +87,10 @@ pub struct PreparedSharedLaunch {
     supervisor_addrs: Vec<SocketAddr>,
     container_image: String,
     main_process_spec: String,
+    child_env: HashMap<String, String>,
     auth: openshell_core::jwt::SupervisorAuthBundle,
     pending_bootstrap: PendingJoinServer,
     proxy_ca: ProxyCaMaterial,
-    proto: SharedSupervisionLaunch,
 }
 
 impl PreparedSharedLaunch {
@@ -100,28 +113,116 @@ impl ExternalSharedSupervision {
         self.supervision.controller()
     }
 
-    fn live_supervisor_endpoints(&self) -> Vec<String> {
-        self.supervision
+    async fn live_supervisor_endpoints(&self) -> Result<Vec<String>, Status> {
+        let mut endpoints: BTreeSet<String> = self
+            .supervision
             .controller()
             .connected_members()
             .into_iter()
+            .filter(|member| !member.leaving)
             .map(|member| member.runtime_address)
             .filter(|address| !address.trim().is_empty())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+            .collect();
+        if let Some(placement) = self.supervision.controller().placement() {
+            let durable = placement.live_runtime_addresses().await.map_err(|error| {
+                Status::unavailable(format!("discover shared supervisor endpoints: {error}"))
+            })?;
+            endpoints.extend(
+                durable
+                    .into_iter()
+                    .filter(|address| !address.trim().is_empty()),
+            );
+        }
+        Ok(endpoints.into_iter().collect())
+    }
+
+    async fn existing_generation_registration(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<Option<SandboxInstanceRegistration>, Status> {
+        let assignment = if let Some(placement) = self.supervision.controller().placement() {
+            placement
+                .sandbox_generation_assignment(sandbox_id.to_string(), generation.to_string())
+                .await
+                .map_err(|error| {
+                    Status::unavailable(format!(
+                        "read existing shared supervision assignment: {error}"
+                    ))
+                })?
+        } else {
+            None
+        };
+        let assignment = assignment.or_else(|| {
+            self.supervision
+                .controller()
+                .assignments()
+                .into_iter()
+                .find(|entry| {
+                    !entry.prepared
+                        && entry.sandbox_id == sandbox_id
+                        && entry.generation == generation
+                })
+        });
+        let Some(assignment) = assignment else {
+            return Ok(None);
+        };
+        SandboxInstanceRegistration::from_assignment(&assignment)
+            .map(Some)
+            .map_err(|error| {
+                Status::internal(format!(
+                    "decode existing shared supervision assignment: {error}"
+                ))
+            })
     }
 
     /// Mint the route, single-use Join token, supervisor join material, and
     /// proxy CA for one launch when at least one shared supervisor is
-    /// connected. Returns `Ok(None)` when no shared supervisor is attached.
-    pub(crate) fn prepare_launch(
+    /// connected (across any gateway replica). Reuses an already-published
+    /// registration for `(sandbox_id, generation)` on idempotent retries.
+    /// Returns `Ok(None)` when no shared supervisor is attached.
+    pub(crate) async fn prepare_launch(
         &self,
         sandbox: &Sandbox,
         driver_sandbox: &DriverSandbox,
         authentication: SandboxLaunchAuthentication,
     ) -> Result<Option<PreparedSharedLaunch>, Status> {
-        let supervisor_endpoints = self.live_supervisor_endpoints();
+        let sandbox_id = sandbox.object_id();
+        let generation = authentication.supervisor.runtime_generation.to_string();
+        if let Some(existing) = self
+            .existing_generation_registration(sandbox_id, &generation)
+            .await?
+        {
+            let mut supervisor_endpoints = existing
+                .bootstrap
+                .as_ref()
+                .map(|bootstrap| match &bootstrap.config.listener {
+                    BoundaryListener::RuntimeInitiatedTlsTcp { addresses, .. } => addresses
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default();
+            if supervisor_endpoints.is_empty() {
+                supervisor_endpoints = self.live_supervisor_endpoints().await?;
+            }
+            let join_token = existing
+                .bootstrap
+                .as_ref()
+                .and_then(|bootstrap| bootstrap.join_token.clone())
+                .unwrap_or_default();
+            return Ok(Some(PreparedSharedLaunch {
+                proto: SharedSupervisionLaunch {
+                    supervisor_endpoints,
+                    join_token,
+                    proxy_ca_certificate_pem: existing.proxy_ca.certificate_pem,
+                },
+                state: PreparedSharedLaunchState::Existing,
+            }));
+        }
+
+        let supervisor_endpoints = self.live_supervisor_endpoints().await?;
         if supervisor_endpoints.is_empty() {
             return Ok(None);
         }
@@ -169,6 +270,7 @@ impl ExternalSharedSupervision {
             &authentication.gateway_id,
             supervisor_endpoints.join(","),
             route.clone(),
+            openshell_core::jwt::JOIN_TOKEN_TTL,
         )
         .map_err(|error| Status::internal(format!("provision join token: {error}")))?;
         let proxy_ca = generate_proxy_ca_material()
@@ -183,6 +285,7 @@ impl ExternalSharedSupervision {
             .and_then(|spec| spec.template.as_ref())
             .map(|template| template.image.clone())
             .unwrap_or_default();
+        let child_env = build_child_env(driver_sandbox.spec.as_ref());
 
         let proto = SharedSupervisionLaunch {
             supervisor_endpoints,
@@ -191,19 +294,22 @@ impl ExternalSharedSupervision {
         };
 
         Ok(PreparedSharedLaunch {
-            route,
-            sandbox_id,
-            sandbox_name: sandbox.object_name().to_string(),
-            generation,
-            gateway_id: authentication.gateway_id,
-            verification_keys: authentication.verification_keys,
-            supervisor_addrs,
-            container_image,
-            main_process_spec,
-            auth: authentication.supervisor,
-            pending_bootstrap,
-            proxy_ca,
             proto,
+            state: PreparedSharedLaunchState::Fresh(Box::new(FreshSharedLaunch {
+                route,
+                sandbox_id,
+                sandbox_name: sandbox.object_name().to_string(),
+                generation,
+                gateway_id: authentication.gateway_id,
+                verification_keys: authentication.verification_keys,
+                supervisor_addrs,
+                container_image,
+                main_process_spec,
+                child_env,
+                auth: authentication.supervisor,
+                pending_bootstrap,
+                proxy_ca,
+            })),
         })
     }
 
@@ -216,6 +322,9 @@ impl ExternalSharedSupervision {
         prepared: PreparedSharedLaunch,
         runtime: SharedSupervisionRuntime,
     ) -> Result<(), Status> {
+        let PreparedSharedLaunchState::Fresh(prepared) = prepared.state else {
+            return Ok(());
+        };
         let identity = runtime.resolved_identity.ok_or_else(|| {
             Status::internal("compute driver omitted resolved_identity for shared supervision")
         })?;
@@ -277,7 +386,7 @@ impl ExternalSharedSupervision {
             resource_claim_files: BTreeMap::new(),
             workload_identity: workload_identity.clone(),
             provisioning_evidence: provisioning_evidence.clone(),
-            child_env: HashMap::new(),
+            child_env: prepared.child_env,
         };
         let tls = prepared.pending_bootstrap.client_tls.clone();
         let bootstrap = prepared.pending_bootstrap.finish(boundary_config);
@@ -313,7 +422,7 @@ impl ExternalSharedSupervision {
         // `SupervisorPool::place_launch` persists the sealed launch material
         // in the gateway's own store, so no external persistence callback is needed.
         self.supervision
-            .launch(&registration, preferred_member, None, |_| async {
+            .launch_with_preference(&registration, None, preferred_member, None, |_| async {
                 Ok::<(), std::convert::Infallible>(())
             })
             .await
@@ -327,15 +436,50 @@ impl ExternalSharedSupervision {
             })
     }
 
-    /// Withdraw every shared-supervisor route currently assigned to `sandbox_id`.
-    pub(crate) fn withdraw_sandbox(&self, sandbox_id: &str) {
+    /// Durably retire matching shared-supervisor assignments for `sandbox_id`,
+    /// and unassign any matching local routes.
+    pub(crate) async fn retire_sandbox(
+        &self,
+        sandbox_id: &str,
+        scope: SandboxAssignmentRetirement,
+    ) -> Result<(), String> {
         let controller = self.supervision.controller();
+        if let Some(placement) = controller.placement() {
+            placement
+                .retire_sandbox_assignments(sandbox_id.to_string(), scope.clone())
+                .await?;
+        }
         for assignment in controller.assignments() {
-            if assignment.sandbox_id == sandbox_id {
+            if !assignment.prepared
+                && assignment.sandbox_id == sandbox_id
+                && scope.matches(&assignment.generation)
+            {
                 controller.unassign(&assignment.route);
             }
         }
+        Ok(())
     }
+}
+
+fn build_child_env(spec: Option<&DriverSandboxSpec>) -> HashMap<String, String> {
+    let Some(spec) = spec else {
+        return HashMap::new();
+    };
+    let mut env = HashMap::new();
+    let template_env = spec
+        .template
+        .as_ref()
+        .map(|template| template.environment.iter());
+    for (name, value) in template_env
+        .into_iter()
+        .flatten()
+        .chain(spec.environment.iter())
+    {
+        if !name.starts_with("OPENSHELL_") {
+            env.insert(name.clone(), value.clone());
+        }
+    }
+    env
 }
 
 fn generate_proxy_ca_material() -> Result<ProxyCaMaterial, String> {
@@ -380,6 +524,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct StubPlacement {
         placed: Mutex<Vec<PlacementRequest>>,
+        live_addresses: Mutex<Vec<String>>,
+        retired: Mutex<Vec<(String, SandboxAssignmentRetirement)>>,
     }
 
     impl InstancePlacement for StubPlacement {
@@ -426,10 +572,40 @@ mod tests {
         ) -> PlacementFuture {
             Box::pin(async { Ok(()) })
         }
+        fn live_runtime_addresses(&self) -> PlacementFuture<Vec<String>> {
+            let addresses = self.live_addresses.lock().unwrap().clone();
+            Box::pin(async move { Ok(addresses) })
+        }
+        fn retire_sandbox_assignments(
+            &self,
+            sandbox_id: String,
+            scope: SandboxAssignmentRetirement,
+        ) -> PlacementFuture {
+            self.retired.lock().unwrap().push((sandbox_id, scope));
+            Box::pin(async { Ok(()) })
+        }
+        fn sandbox_generation_assignment(
+            &self,
+            sandbox_id: String,
+            generation: String,
+        ) -> PlacementFuture<Option<openshell_supervisor_control::proto::SandboxInstanceAssignment>>
+        {
+            let found = self
+                .placed
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|req| {
+                    req.assignment.sandbox_id == sandbox_id
+                        && req.assignment.generation == generation
+                })
+                .map(|req| req.assignment.clone());
+            Box::pin(async move { Ok(found) })
+        }
     }
 
     #[tokio::test]
-    async fn gateway_prepares_publishes_and_withdraws_without_exposing_supervisor_secrets() {
+    async fn gateway_prepares_publishes_retries_and_retires_shared_launches() {
         let material = openshell_bootstrap::jwt::generate_jwt_key().unwrap();
         let authority = SandboxSessionJwtAuthority::from_pem(
             material.signing_key_pem.as_bytes(),
@@ -474,9 +650,19 @@ mod tests {
             spec: Some(DriverSandboxSpec {
                 template: Some(DriverSandboxTemplate {
                     image: "ghcr.io/example/sandbox:latest".into(),
+                    environment: HashMap::from([
+                        ("SHARED".into(), "from-template".into()),
+                        ("TEMPLATE_ONLY".into(), "yes".into()),
+                        ("OPENSHELL_SECRET".into(), "blocked".into()),
+                    ]),
                     ..Default::default()
                 }),
+                environment: HashMap::from([
+                    ("SHARED".into(), "from-sandbox".into()),
+                    ("OPENSHELL_TOKEN".into(), "blocked".into()),
+                ]),
                 command: vec!["/bin/sh".into()],
+                await_main_process_attachment: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -484,17 +670,21 @@ mod tests {
 
         let no_member = supervision
             .prepare_launch(&sandbox, &driver_sandbox, auth.clone())
+            .await
             .unwrap();
         assert!(no_member.is_none());
 
-        let prepared = ExternalSharedSupervision::prepare_launch_with_endpoints(
-            &sandbox,
-            &driver_sandbox,
-            auth,
-            vec!["10.96.0.10:50052".into()],
-        )
-        .unwrap();
-        let expected_route = prepared.route.clone();
+        // Discover supervisor endpoints across replicas even with no local connection.
+        placement
+            .live_addresses
+            .lock()
+            .unwrap()
+            .push("10.96.0.10:50052".into());
+        let prepared = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, auth.clone())
+            .await
+            .unwrap()
+            .expect("remote live member should enable shared launch");
         let proto = prepared.proto();
         assert_eq!(proto.supervisor_endpoints, vec!["10.96.0.10:50052"]);
         assert!(proto.join_token.starts_with("OSJOIN1."));
@@ -517,20 +707,58 @@ mod tests {
             preferred_member: "node-a".into(),
         };
 
-        supervision.publish_launch(prepared, runtime).await.unwrap();
+        supervision
+            .publish_launch(prepared, runtime.clone())
+            .await
+            .unwrap();
 
-        let placed = placement.placed.lock().unwrap();
-        assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].member.as_deref(), Some("node-a"));
-        assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
-        assert_eq!(placed[0].assignment.route, expected_route);
-        let decoded: SandboxInstanceRegistration =
-            serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
-        assert!(decoded.bootstrap.is_some());
-        drop(placed);
+        {
+            let placed = placement.placed.lock().unwrap();
+            assert_eq!(placed.len(), 1);
+            assert_eq!(placed[0].member, None);
+            assert_eq!(placed[0].preferred_member.as_deref(), Some("node-a"));
+            assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
+            let decoded: SandboxInstanceRegistration =
+                serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
+            let main_process = MainProcessConfig::decode(&decoded.main_process_spec).unwrap();
+            assert!(main_process.await_main_process_attachment);
+            let bootstrap = decoded.bootstrap.expect("bootstrap");
+            assert_eq!(
+                bootstrap.config.child_env,
+                HashMap::from([
+                    ("SHARED".into(), "from-sandbox".into()),
+                    ("TEMPLATE_ONLY".into(), "yes".into()),
+                ])
+            );
+        }
 
+        // Same-generation retry preserves the existing route and original Join token.
+        let retry = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, auth)
+            .await
+            .unwrap()
+            .expect("same-generation retry should reuse existing launch");
+        assert_eq!(retry.proto().join_token, proto.join_token);
+        supervision.publish_launch(retry, runtime).await.unwrap();
+        assert_eq!(placement.placed.lock().unwrap().len(), 1);
         assert_eq!(supervision.controller().assignments().len(), 1);
-        supervision.withdraw_sandbox("sb-1");
+
+        // Generation-scoped retirement preserves a different generation and retires matching ones.
+        supervision
+            .retire_sandbox(
+                "sb-1",
+                SandboxAssignmentRetirement::MatchingGeneration("other-gen".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(supervision.controller().assignments().len(), 1);
+        supervision
+            .retire_sandbox(
+                "sb-1",
+                SandboxAssignmentRetirement::MatchingGeneration(generation),
+            )
+            .await
+            .unwrap();
         assert!(supervision.controller().assignments().is_empty());
     }
 }

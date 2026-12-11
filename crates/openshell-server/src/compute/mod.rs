@@ -1854,6 +1854,71 @@ impl ComputeRuntime {
         })
     }
 
+    /// Attach gateway-owned shared supervision bootstrap to a `StartSandboxRequest`
+    /// (and optional recreate `DriverSandbox`). Retires older generations while
+    /// preserving an already-published assignment for this generation.
+    async fn prepare_shared_start_launch(
+        &self,
+        sandbox: &Sandbox,
+        request: &mut StartSandboxRequest,
+        recreate: Option<&mut DriverSandbox>,
+    ) -> Result<Option<Box<external_shared_supervision::PreparedSharedLaunch>>, Status> {
+        let Some(ext) = self.external_shared_supervision.as_ref() else {
+            return Ok(None);
+        };
+        if request.launch_authentication.is_empty() {
+            return Ok(None);
+        }
+        let authentication: openshell_core::jwt::SandboxLaunchAuthentication =
+            serde_json::from_slice(&request.launch_authentication)
+                .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
+        let generation = authentication.supervisor.runtime_generation.to_string();
+        ext.retire_sandbox(
+            sandbox.object_id(),
+            openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(generation),
+        )
+        .await
+        .map_err(Status::internal)?;
+        let driver_sandbox = request
+            .sandbox
+            .as_ref()
+            .ok_or_else(|| Status::internal("start request missing driver sandbox snapshot"))?;
+        let Some(prepared) = ext
+            .prepare_launch(sandbox, driver_sandbox, authentication)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let proto = prepared.proto();
+        request.shared_supervision = Some(proto.clone());
+        if let Some(recreate_sandbox) = recreate
+            && let Some(spec) = recreate_sandbox.spec.as_mut()
+        {
+            spec.shared_supervision = Some(Box::new(proto));
+        }
+        Ok(Some(Box::new(prepared)))
+    }
+
+    /// Publish the driver's returned `SharedSupervisionRuntime` for a prepared
+    /// shared launch, rejecting unexpected responses when no shared launch was
+    /// prepared.
+    async fn finish_shared_launch(
+        &self,
+        prepared: Option<Box<external_shared_supervision::PreparedSharedLaunch>>,
+        shared_runtime: Option<openshell_core::proto::compute::v1::SharedSupervisionRuntime>,
+    ) -> Result<(), Status> {
+        let Some(shared_runtime) = shared_runtime else {
+            return Ok(());
+        };
+        let (Some(ext), Some(prepared)) = (self.external_shared_supervision.as_ref(), prepared)
+        else {
+            return Err(Status::internal(
+                "compute driver returned shared_supervision without an active shared supervisor launch",
+            ));
+        };
+        Box::pin(ext.publish_launch(*prepared, shared_runtime)).await
+    }
+
     /// Validate the budget once at startup. Persisted attempts keep their
     /// original deadline even if the operator changes this value on restart.
     pub(crate) fn with_image_preparation_timeout(mut self, seconds: u32) -> Result<Self, String> {
@@ -2322,6 +2387,10 @@ impl ComputeRuntime {
         {
             spec.sandbox_token = token;
         }
+        if let Some(spec) = driver_sandbox.spec.as_mut() {
+            spec.await_main_process_attachment = await_main_process_attachment;
+            spec.launch_authentication = launch_authentication.clone().unwrap_or_default();
+        }
         let prepared_shared_launch = if let Some(ext) = self.external_shared_supervision.as_ref()
             && let Some(encoded) = launch_authentication.as_deref()
             && !encoded.is_empty()
@@ -2336,7 +2405,10 @@ impl ComputeRuntime {
                     )
                     .await);
             };
-            match ext.prepare_launch(&sandbox, &driver_sandbox, authentication) {
+            match ext
+                .prepare_launch(&sandbox, &driver_sandbox, authentication)
+                .await
+            {
                 Ok(Some(prepared)) => {
                     if let Some(spec) = driver_sandbox.spec.as_mut() {
                         spec.shared_supervision = Some(Box::new(prepared.proto()));
@@ -2353,10 +2425,6 @@ impl ComputeRuntime {
         } else {
             None
         };
-        if let Some(spec) = driver_sandbox.spec.as_mut() {
-            spec.await_main_process_attachment = await_main_process_attachment;
-            spec.launch_authentication = launch_authentication.unwrap_or_default();
-        }
         let result = Box::pin(self.await_provisioning_operation(
             &sandbox,
             self.driver.call_owned(
@@ -2430,33 +2498,13 @@ impl ComputeRuntime {
         }
         let create_response = response.into_inner();
         let runtime_identity = create_response.runtime_identity;
-        if let Some(shared_runtime) = create_response.shared_supervision {
-            let (Some(ext), Some(prepared)) = (
-                self.external_shared_supervision.as_ref(),
-                prepared_shared_launch,
-            ) else {
-                let status = Status::internal(
-                    "compute driver returned shared_supervision without an active shared supervisor launch",
-                );
-                return Err(self
-                    .compensate_failed_create(
-                        &sandbox,
-                        lifecycle_guard,
-                        Some(sandbox_guard),
-                        status,
-                    )
-                    .await);
-            };
-            if let Err(status) = Box::pin(ext.publish_launch(*prepared, shared_runtime)).await {
-                return Err(self
-                    .compensate_failed_create(
-                        &sandbox,
-                        lifecycle_guard,
-                        Some(sandbox_guard),
-                        status,
-                    )
-                    .await);
-            }
+        if let Err(status) = self
+            .finish_shared_launch(prepared_shared_launch, create_response.shared_supervision)
+            .await
+        {
+            return Err(self
+                .compensate_failed_create(&sandbox, lifecycle_guard, Some(sandbox_guard), status)
+                .await);
         }
         if let Some(committed) = committed_warm_binding(&sandbox) {
             if committed != runtime_identity {
@@ -3284,34 +3332,9 @@ impl ComputeRuntime {
         // provisioning input from mutable runtime inspection output.
         let mut request =
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
-        let prepared_shared_launch = if let Some(ext) = self.external_shared_supervision.as_ref() {
-            ext.withdraw_sandbox(&sandbox_id);
-            if request.launch_authentication.is_empty() {
-                None
-            } else {
-                let authentication = serde_json::from_slice(&request.launch_authentication)
-                    .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
-                let driver_sandbox = request.sandbox.as_ref().ok_or_else(|| {
-                    Status::internal("start request missing driver sandbox snapshot")
-                })?;
-                if let Some(prepared) =
-                    ext.prepare_launch(&starting, driver_sandbox, authentication)?
-                {
-                    let proto = prepared.proto();
-                    request.shared_supervision = Some(proto.clone());
-                    if let Some(recreate_sandbox) = recreate.as_mut()
-                        && let Some(spec) = recreate_sandbox.spec.as_mut()
-                    {
-                        spec.shared_supervision = Some(Box::new(proto));
-                    }
-                    Some(Box::new(prepared))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let prepared_shared_launch = self
+            .prepare_shared_start_launch(&starting, &mut request, recreate.as_mut())
+            .await?;
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
         let result = Box::pin(self.await_provisioning_operation(&starting, async move {
@@ -3354,35 +3377,13 @@ impl ComputeRuntime {
                 provisioning_operation::ensure_current_result(&starting, &starting)?;
                 let start_response = response.into_inner();
                 let runtime_identity = start_response.runtime_identity;
-                if let Some(shared_runtime) = start_response.shared_supervision {
-                    let (Some(ext), Some(prepared)) = (
-                        self.external_shared_supervision.as_ref(),
-                        prepared_shared_launch,
-                    ) else {
-                        let status = Status::internal(
-                            "compute driver returned shared_supervision without an active shared supervisor launch",
-                        );
-                        return Err(self
-                            .compensate_successful_start(
-                                &lifecycle_guard,
-                                &starting,
-                                &previous,
-                                status,
-                            )
-                            .await);
-                    };
-                    if let Err(status) =
-                        Box::pin(ext.publish_launch(*prepared, shared_runtime)).await
-                    {
-                        return Err(self
-                            .compensate_successful_start(
-                                &lifecycle_guard,
-                                &starting,
-                                &previous,
-                                status,
-                            )
-                            .await);
-                    }
+                if let Err(status) = self
+                    .finish_shared_launch(prepared_shared_launch, start_response.shared_supervision)
+                    .await
+                {
+                    return Err(self
+                        .compensate_successful_start(&lifecycle_guard, &starting, &previous, status)
+                        .await);
                 }
                 if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
                     let status =
@@ -5108,7 +5109,7 @@ impl ComputeRuntime {
             // Recovery is allowed to reconstruct provisioning inputs only
             // from the persisted gateway record (the request snapshot is
             // rebuilt by `driver_start_request`).
-            let request = match self.driver_start_request(
+            let mut request = match self.driver_start_request(
                 &sandbox,
                 launch_authentication,
                 sandbox_compute_runtime_identity(&sandbox),
@@ -5116,6 +5117,17 @@ impl ComputeRuntime {
                 Ok(request) => request,
                 Err(error) => {
                     warn!(sandbox_id, %error, "Rejected recovered sandbox launch");
+                    failed += 1;
+                    continue;
+                }
+            };
+            let prepared_shared_launch = match self
+                .prepare_shared_start_launch(&sandbox, &mut request, None)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    warn!(sandbox_id, %error, "Failed to prepare shared supervision for recovered sandbox");
                     failed += 1;
                     continue;
                 }
@@ -5133,8 +5145,24 @@ impl ComputeRuntime {
                 Ok((response, settled)) => {
                     let sandbox = settled;
                     let mut recovered_sandbox = sandbox.clone();
+                    let start_response = response.into_inner();
+                    if let Err(error) = self
+                        .finish_shared_launch(
+                            prepared_shared_launch,
+                            start_response.shared_supervision,
+                        )
+                        .await
+                    {
+                        warn!(
+                            sandbox_id = %sandbox.object_id(),
+                            %error,
+                            "Failed to publish shared supervision during startup recovery"
+                        );
+                        failed += 1;
+                        continue;
+                    }
                     if self.supports_sandbox_authentication() {
-                        let runtime_identity = response.into_inner().runtime_identity;
+                        let runtime_identity = start_response.runtime_identity;
                         if runtime_identity.is_empty() {
                             warn!(
                                 sandbox_id = %sandbox.object_id(),
@@ -5350,7 +5378,9 @@ impl ComputeRuntime {
                     }
                     let sandbox_id = sandbox.object_id().to_string();
                     let expected_runtime_identity = sandbox_compute_runtime_identity(&sandbox);
-                    let launch_authentication = if self.isolation_backend.is_some() {
+                    let launch_authentication = if self.isolation_backend.is_some()
+                        || self.external_shared_supervision.is_some()
+                    {
                         let authority = self.restart_authority.get().and_then(Option::as_deref);
                         match self
                             .encode_persisted_launch_authentication(authority, &sandbox)
@@ -5365,7 +5395,7 @@ impl ComputeRuntime {
                     } else {
                         Vec::new()
                     };
-                    let request = match self.driver_start_request(
+                    let mut request = match self.driver_start_request(
                         &sandbox,
                         launch_authentication,
                         expected_runtime_identity,
@@ -5373,6 +5403,16 @@ impl ComputeRuntime {
                         Ok(request) => request,
                         Err(error) => {
                             warn!(sandbox_id, %error, "Rejected pending sandbox launch");
+                            continue;
+                        }
+                    };
+                    let prepared_shared_launch = match self
+                        .prepare_shared_start_launch(&sandbox, &mut request, None)
+                        .await
+                    {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            warn!(sandbox_id, %error, "Failed to prepare shared supervision for pending sandbox launch");
                             continue;
                         }
                     };
@@ -5393,7 +5433,21 @@ impl ComputeRuntime {
                     )
                     .await
                     {
-                        Ok((_, settled)) => {
+                        Ok((response, settled)) => {
+                            if let Err(error) = self
+                                .finish_shared_launch(
+                                    prepared_shared_launch,
+                                    response.into_inner().shared_supervision,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    sandbox_id = %sandbox.object_id(),
+                                    %error,
+                                    "Failed to publish shared supervision for recovered sandbox start"
+                                );
+                                continue;
+                            }
                             let updated = self.clear_resume_intent(*settled).await;
                             self.sandbox_index.update_from_sandbox(&updated);
                         }
@@ -5931,11 +5985,14 @@ impl ComputeRuntime {
                 let launch_authentication = runtime
                     .encode_persisted_launch_authentication(authority, &armed)
                     .await?;
-                let request = runtime.driver_start_request(
+                let mut request = runtime.driver_start_request(
                     &armed,
                     launch_authentication,
                     expected_runtime_identity,
                 )?;
+                let prepared_shared_launch = runtime
+                    .prepare_shared_start_launch(&armed, &mut request, None)
+                    .await?;
                 let start =
                     runtime
                         .driver
@@ -5948,7 +6005,19 @@ impl ComputeRuntime {
                         )
                         .await;
                 Ok(match start {
-                    Ok(response) => RestartOutcome::Started(response.into_inner()),
+                    Ok(response) => {
+                        let start_response = response.into_inner();
+                        match runtime
+                            .finish_shared_launch(
+                                prepared_shared_launch,
+                                start_response.shared_supervision.clone(),
+                            )
+                            .await
+                        {
+                            Ok(()) => RestartOutcome::Started(start_response),
+                            Err(status) => RestartOutcome::DriverError("start", status),
+                        }
+                    }
                     Err(status) => RestartOutcome::DriverError("start", status),
                 })
             }),
@@ -7241,7 +7310,11 @@ impl ComputeRuntime {
 
     async fn cleanup_sandbox_owned_records(&self, sandbox: &Sandbox) -> Result<(), String> {
         if let Some(ext) = self.external_shared_supervision.as_ref() {
-            ext.withdraw_sandbox(sandbox.object_id());
+            ext.retire_sandbox(
+                sandbox.object_id(),
+                openshell_supervisor_control::SandboxAssignmentRetirement::All,
+            )
+            .await?;
         }
         // Keep private update intent until atomic sandbox removal: a cleanup
         // failure or CAS conflict must leave evidence for the deletion retry.
@@ -7418,7 +7491,15 @@ impl ComputeRuntime {
 
     async fn cleanup_stopped_sandbox_sessions(&self, sandbox: &Sandbox) -> Result<(), String> {
         if let Some(ext) = self.external_shared_supervision.as_ref() {
-            ext.withdraw_sandbox(sandbox.object_id());
+            let scope = sandbox_runtime_generation(sandbox).map_or(
+                openshell_supervisor_control::SandboxAssignmentRetirement::All,
+                |generation| {
+                    openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
+                        generation.into_string(),
+                    )
+                },
+            );
+            ext.retire_sandbox(sandbox.object_id(), scope).await?;
         }
         // Disconnect first so a store failure cannot leave the stopped
         // sandbox reachable through an existing supervisor stream. Both

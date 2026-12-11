@@ -139,7 +139,7 @@ impl SupervisorPool {
         workspace: &str,
         intent: WarmClaimIntent,
     ) -> Result<WarmClaimReservation, String> {
-        match self.record_warm_claim(workspace, intent.clone()).await {
+        match Box::pin(self.record_warm_claim(workspace, intent.clone())).await {
             Ok(intent) => Ok(WarmClaimReservation::Reserved(Box::new(intent))),
             Err(error) => {
                 // A missing row or failed read is not proof that a write lost.
@@ -1016,6 +1016,7 @@ impl SupervisorPool {
                 assignment,
                 auth_epoch: request.auth_epoch.get(),
                 member: request.member,
+                preferred_member: None,
             },
             Some((&request.workspace, &request.pool_id)),
         )
