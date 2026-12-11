@@ -45,6 +45,8 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | node.image.registry | string | `""` | `openshell-sandboxd` DaemonSet image registry. Empty uses `openshell.global.image.registry`. |
 | node.image.repository | string | `"ai-openshell/sandboxd"` | `openshell-sandboxd` DaemonSet image repository. |
 | node.image.tag | string | `""` | `openshell-sandboxd` DaemonSet image tag. Defaults to chart `appVersion` when empty. |
+| node.images.authSecretName | string | `""` | Optional Kubernetes Secret containing Docker registry credentials (for example a `kubernetes.io/dockerconfigjson` Secret created for `imagePullSecrets`, or an Opaque Secret containing `config.json`). Mounted read-only into `openshell-sandboxd` for pulling guest OCI images. |
+| node.images.cloudMetadataAuth | bool | `true` | Allow ambient cloud metadata credentials (for example GKE/GCE metadata `oauth2accesstoken` for `*.pkg.dev`, `gcr.io`, and `*.gcr.io`) when no explicit entry in Docker config matches the registry. |
 | node.images.insecureRegistries | list | `[]` | Plain-HTTP registries allowed for development image pulls. |
 | node.network.guestPool | string | `"10.239.0.0/16"` | IPv4 CIDR carved into `/30` point-to-point links (one per sandbox instance). |
 | node.network.masquerade | bool | `true` | Masquerade guest traffic to the node IP so cluster networking routes it. |
@@ -68,6 +70,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.tls.server_name | string | `"openshell-sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".scheduler | string | `"sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".supervisor_topology | string | `"gateway"` |  |
+| openshell.networkPolicy.enabled | bool | `false` |  |
 | openshell.server.extraVolumeMounts[0].mountPath | string | `"/etc/openshell/sandboxd-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].name | string | `"sandboxd-control-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].readOnly | bool | `true` |  |

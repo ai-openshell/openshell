@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+use crate::config::ImageConfig;
 use crate::ext4::{Ext4Tools, Ownership, OwnershipMap, image_size_mib};
+use crate::registry_auth::RegistryAuthResolver;
 
 /// Prefix of local OCI image-layout references (`oci-layout:/dir[:tag]`),
 /// used for air-gapped nodes and tests.
@@ -67,6 +69,7 @@ type PrepareFuture = Shared<BoxFuture<'static, Result<Arc<PreparedImage>, ImageE
 pub struct ImageCache {
     root: PathBuf,
     insecure_registries: Vec<String>,
+    auth: RegistryAuthResolver,
     max_image_bytes: u64,
     preparations: Arc<Semaphore>,
     inflight: Mutex<HashMap<String, PrepareFuture>>,
@@ -78,8 +81,7 @@ impl ImageCache {
     /// Open the cache under `root`, loading images prepared before a restart.
     pub fn open(
         root: PathBuf,
-        insecure_registries: Vec<String>,
-        max_image_bytes: Option<u64>,
+        config: ImageConfig,
         max_concurrent_preparations: usize,
     ) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(root.join("images"))?;
@@ -101,10 +103,12 @@ impl ImageCache {
                 _ => warn!(path = %meta.display(), "ignoring incomplete cached image"),
             }
         }
+        let auth = RegistryAuthResolver::new(&config);
         Ok(Arc::new(Self {
             root,
-            insecure_registries,
-            max_image_bytes: max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
+            insecure_registries: config.insecure_registries,
+            auth,
+            max_image_bytes: config.max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
             preparations: Arc::new(Semaphore::new(max_concurrent_preparations.max(1))),
             inflight: Mutex::new(HashMap::new()),
             prepared: Mutex::new(prepared),
@@ -190,7 +194,7 @@ impl ImageCache {
             .acquire_owned()
             .await
             .map_err(|_| ImageError::Disk("image preparation limiter closed".into()))?;
-        let source = ImageSource::open(reference, &self.insecure_registries).await?;
+        let source = ImageSource::open(reference, &self.insecure_registries, &self.auth).await?;
         let digest = source.digest().to_string();
         lock(&self.resolved).insert(reference.to_string(), (digest.clone(), Instant::now()));
         if let Some(image) = self.get(&digest) {
@@ -342,13 +346,18 @@ struct LayoutManifest {
 }
 
 impl ImageSource {
-    async fn open(reference: &str, insecure_registries: &[String]) -> Result<Self, ImageError> {
+    async fn open(
+        reference: &str,
+        insecure_registries: &[String],
+        auth_resolver: &RegistryAuthResolver,
+    ) -> Result<Self, ImageError> {
         if let Some(layout) = reference.strip_prefix(OCI_LAYOUT_PREFIX) {
             return Self::open_layout(layout);
         }
         let parsed: oci_client::Reference = reference
             .parse()
             .map_err(|error: oci_client::ParseError| ImageError::Reference(error.to_string()))?;
+        let auth = auth_resolver.resolve(&parsed).await;
         let client = oci_client::Client::new(oci_client::client::ClientConfig {
             protocol: if insecure_registries.is_empty() {
                 oci_client::client::ClientProtocol::Https
@@ -358,7 +367,7 @@ impl ImageSource {
             ..Default::default()
         });
         let (manifest, digest) = client
-            .pull_image_manifest(&parsed, &oci_client::secrets::RegistryAuth::Anonymous)
+            .pull_image_manifest(&parsed, &auth)
             .await
             .map_err(|error| ImageError::Registry(error.to_string()))?;
         if let Some(pinned) = pinned_digest(reference)
