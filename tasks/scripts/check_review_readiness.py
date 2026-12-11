@@ -331,7 +331,8 @@ def _routing_key(pr: dict):
     )
 
 
-def _add_accepted_label(repository: str, pr: dict, evidence: dict) -> None:
+def add_accepted_label(repository: str, item: dict, evidence: dict) -> None:
+    """Add state:accepted to an issue or PR with the evidence as rationale."""
     label = _api(f"repos/{repository}/labels/state%3Aaccepted")
     rationale = json.dumps(
         {"schema": "openshell-acceptance-v1", **evidence}, separators=(",", ":")
@@ -343,7 +344,7 @@ def _add_accepted_label(repository: str, pr: dict, evidence: dict) -> None:
             "query": ADD_LABEL,
             "variables": {
                 "input": {
-                    "labelableId": pr["node_id"],
+                    "labelableId": item["node_id"],
                     "labels": [{"labelId": label["node_id"], "rationale": rationale}],
                 }
             },
@@ -442,7 +443,7 @@ def check_review_readiness(
         if accepted and ACCEPTED_LABEL not in labels:
             add_labels = (ACCEPTED_LABEL,)
             if apply:
-                _add_accepted_label(repository, pr, evidence)
+                add_accepted_label(repository, pr, evidence)
     if needs_maintainer_edits(pr, repository):
         raise MaintainerEditsError(
             "Allow edits by maintainers is off, so this PR is not ready for review. "
