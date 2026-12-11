@@ -328,7 +328,7 @@ let
         name = "k3s-external-driver";
         fixtures = [ "external-driver" ];
         values = [ "ansible/playbooks/files/k3s-values-external-driver.yaml" ];
-        inputs.openshell_k3s_external_driver_binary = "../../artifacts/external-drivers/${gnuTarget}/openshell-driver-kubernetes";
+        inputs.openshell_k3s_external_driver_binary = "../../artifacts/binaries/${gnuTarget}/openshell-driver-kubernetes";
       })
       {
         name = "none";

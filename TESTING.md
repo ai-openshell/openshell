@@ -586,7 +586,9 @@ runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 supervisors) and `k3s-app-listener-shared` (a shared supervisor pool).
 Conformance doesn't run on these installers. `k3s-external-driver` runs
 conformance against the standalone Kubernetes driver, run on the node as the
-gateway's external compute driver. Every k3s installer publishes the cluster's kubeconfig and the release namespace for
+gateway's external compute driver. Its rows run only when the caller passes
+`--kubernetes-driver`, as Branch E2E does, since other callers don't build the
+driver. Every k3s installer publishes the cluster's kubeconfig and the release namespace for
 `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture

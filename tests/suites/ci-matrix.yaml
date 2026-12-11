@@ -7,7 +7,10 @@
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 #     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
-# - installers: every installer a row uses, as `{}`.
+# - installers: every installer a row uses, `{}` when it has no settings.
+#   `kubernetes_driver: true` runs the standalone Kubernetes compute driver,
+#   whose binary not every caller builds, so its rows run only when the
+#   caller asks for them (`--kubernetes-driver`).
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.
@@ -26,6 +29,7 @@ installers:
   k3s-app-listener-shared:    {}
   k3s-credentials-secrets:    {}
   k3s-credentials-vault:      {}
+  k3s-external-driver:        { kubernetes_driver: true }
   k3s-ha:                     {}
   k3s-workspace-managed:      {}
   k3s-workspace-operator:     {}
@@ -73,6 +77,7 @@ rows:
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener-shared }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-ha }
