@@ -12,24 +12,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Build auditable module
-      shell: nix develop -c bash -euo pipefail {0}
-      env:
-        PREBUILT_ARCH: ${{ inputs.arch }}
-        OPENSHELL_CARGO_VERSION: ${{ inputs.cargo-version }}
-        OPENSHELL_AUDITABLE: "1"
-      run: tasks/scripts/stage-prebuilt-binaries.sh envoy-proxy
-
-    - name: Verify Rust dependency metadata
-      shell: nix develop -c bash -euo pipefail {0}
-      env:
-        MODULE_ARCH: ${{ inputs.arch }}
-      run: |
-        SYFT_CHECK_FOR_APP_UPDATE=false syft \
-          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so" \
-          -o cyclonedx-json > module-sbom.json
-        grep -q 'pkg:cargo/openshell-envoy-proxy' module-sbom.json
-
     - name: Resolve module target
       id: target
       shell: bash
@@ -41,6 +23,34 @@ runs:
           arm64) echo "triple=aarch64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
           *) exit 1 ;;
         esac
+
+    - name: Set version
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        CARGO_VERSION: ${{ inputs.cargo-version }}
+      run: sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${CARGO_VERSION}\"/" Cargo.toml
+
+    - name: Build auditable module
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        GIT_DIR: /nonexistent
+        MODULE_TRIPLE: ${{ steps.target.outputs.triple }}
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        cargo auditable build --release --target "$MODULE_TRIPLE" -p openshell-envoy-proxy --lib
+        module="target/${MODULE_TRIPLE}/release/libopenshell_envoy_proxy.so"
+        tasks/scripts/verify-glibc-symbols.sh 2.35 "$module"
+        install -Dm0755 "$module" "deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so"
+
+    - name: Verify Rust dependency metadata
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        SYFT_CHECK_FOR_APP_UPDATE=false syft \
+          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so" \
+          -o cyclonedx-json > module-sbom.json
+        grep -q 'pkg:cargo/openshell-envoy-proxy' module-sbom.json
 
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:

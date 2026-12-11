@@ -55,7 +55,7 @@ jobs:
           DOCKER_PLATFORM: linux/${{ matrix.arch }}
           PREBUILT_AUTO_STAGE: "0"
           IMAGE_TAG: ci
-        run: mise run build:docker:envoy-proxy
+        run: tasks/scripts/docker-build-image.sh envoy-proxy
       - name: Test real Envoy image
         shell: nix develop -c bash -euo pipefail {0}
         env:
