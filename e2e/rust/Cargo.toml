@@ -19,45 +19,18 @@ publish = false
 # Selects the common E2E suite.
 e2e = []
 # Selects tests that rely on `host.openshell.internal` (the sandbox's stable
-# alias to the host running test fixtures). docker, podman, and vm wire the
-# alias unconditionally; the kube driver only does so when
+# alias to the host running test fixtures). The kube driver only wires it when
 # `gatewayConfig.openshell.drivers.kubernetes.host_gateway_ip` is set, so
 # `e2e-kubernetes` does NOT imply this and the Helm wrapper opts in explicitly
 # when it has resolved an IP.
 e2e-host-gateway = ["e2e"]
-e2e-local-container-driver = ["e2e"]
 e2e-additional-ca = ["e2e", "e2e-host-gateway"]
-e2e-docker = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-gpu = ["e2e"]
-e2e-docker-gpu = ["e2e-docker", "e2e-gpu"]
 e2e-kubernetes = ["e2e"]
 # Trace export to the Jaeger fixture that `OPENSHELL_E2E_KUBE_JAEGER=1` deploys.
 e2e-kubernetes-tracing = ["e2e-kubernetes"]
 # One supervisor process shared by the gateway's sandboxes.
 e2e-kubernetes-shared-supervisor = ["e2e-kubernetes", "e2e-host-gateway"]
-e2e-podman = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
-e2e-podman-gpu = ["e2e-podman", "e2e-gpu"]
-e2e-vm = ["e2e", "e2e-host-gateway"]
-
-[[test]]
-name = "policy_activation"
-path = "tests/policy_activation.rs"
-required-features = ["e2e-docker"]
-
-[[test]]
-name = "vm_overlay"
-path = "tests/vm_overlay.rs"
-required-features = ["e2e-vm"]
-
-[[test]]
-name = "rootfs_tar"
-path = "tests/rootfs_tar.rs"
-required-features = ["e2e-vm"]
-
-[[test]]
-name = "vm_bind_mount"
-path = "tests/vm_bind_mount.rs"
-required-features = ["e2e-vm"]
 
 [[test]]
 name = "additional_ca"
@@ -68,11 +41,6 @@ required-features = ["e2e-additional-ca"]
 name = "ephemeral_cleanup"
 path = "tests/ephemeral_cleanup.rs"
 required-features = ["e2e"]
-
-[[test]]
-name = "vm_corporate_proxy"
-path = "tests/vm_corporate_proxy.rs"
-required-features = ["e2e-vm"]
 
 [[test]]
 name = "kubernetes_corporate_proxy"
