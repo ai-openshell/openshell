@@ -431,6 +431,7 @@ mod tests {
             boundary_config,
             "127.0.0.1:18443".to_string(),
             route.clone(),
+            openshell_core::jwt::JOIN_TOKEN_TTL,
         )
         .unwrap();
         let tls =

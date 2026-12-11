@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openshell_core::jwt::{
-    JOIN_TOKEN_TTL, SandboxId, SandboxRuntimeIdentity, SessionJwtIssuer, SessionJwtVerifier,
-    SessionTokenProfile, SessionVerificationKey, SystemJwtClock,
+    MAX_SESSION_CLOCK_LEEWAY, SandboxId, SandboxRuntimeIdentity, SessionJwtIssuer,
+    SessionJwtVerifier, SessionTokenProfile, SessionVerificationKey, SystemJwtClock,
 };
 use openshell_isolation_interface::contract::BoundaryDuplexStream;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
@@ -53,6 +53,8 @@ struct JoinToken {
     ca_digest: [u8; 32],
     token: String,
     route: String,
+    /// Join token expiry (Unix seconds). The runtime retries until then.
+    expires_at: i64,
 }
 
 /// Supervisor-only immutable launch material, persisted by the compute driver.
@@ -103,8 +105,9 @@ impl Launch {
         config: BoundaryConfig,
         address: String,
         route: String,
+        join_ttl: Duration,
     ) -> Result<Self, String> {
-        let (credentials, server) = provision(config, address, route)?;
+        let (credentials, server) = provision(config, address, route, join_ttl)?;
         Ok(Self {
             credentials,
             server,
@@ -119,6 +122,7 @@ pub fn provision_pending(
     gateway_id: &str,
     address: String,
     route: String,
+    join_ttl: Duration,
 ) -> Result<(Credentials, PendingJoinServer), String> {
     let tls = generate_sandbox_tls_material(session_id).map_err(|error| error.to_string())?;
     let key = openshell_crypto::pki::generate_jwt_keypair().map_err(|error| error.to_string())?;
@@ -136,7 +140,7 @@ pub fn provision_pending(
     )
     .map_err(|error| error.to_string())?;
     let token = issuer
-        .mint_join_token(identity)
+        .mint_join_token(identity, join_ttl)
         .map_err(|error| error.to_string())?;
     let ca = CertificateDer::from_pem_slice(tls.trust_anchor_pem.as_bytes())
         .map_err(|_| "decode join trust anchor")?;
@@ -145,6 +149,7 @@ pub fn provision_pending(
         ca_digest: openshell_crypto::sha256(ca.as_ref()).map_err(|error| error.to_string())?,
         token: token.token.expose_secret().to_string(),
         route,
+        expires_at: token.expires_at,
     };
     let join_token = format!(
         "OSJOIN1.{}",
@@ -173,6 +178,7 @@ pub fn provision(
     config: BoundaryConfig,
     address: String,
     route: String,
+    join_ttl: Duration,
 ) -> Result<(Credentials, JoinServerConfig), String> {
     let runtime_identity = identity(&config)?;
     let (credentials, pending) = provision_pending(
@@ -181,6 +187,7 @@ pub fn provision(
         &config.gateway_id,
         address,
         route,
+        join_ttl,
     )?;
     Ok((credentials, pending.finish(config)))
 }
@@ -417,6 +424,15 @@ impl Client {
         }))
     }
 
+    /// Time left to join: until the Join token expires, plus clock leeway.
+    fn join_window(&self) -> Duration {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let expires_at = u64::try_from(self.credentials.expires_at).unwrap_or(0);
+        Duration::from_secs(expires_at.saturating_sub(now)) + MAX_SESSION_CLOCK_LEEWAY
+    }
+
     pub async fn authenticate(
         &self,
         raw: BoundaryDuplexStream,
@@ -481,7 +497,7 @@ impl Client {
         if candidates.is_empty() {
             return Err("missing runtime supervisor address".into());
         }
-        tokio::time::timeout(JOIN_TOKEN_TTL, async {
+        tokio::time::timeout(self.join_window(), async {
             let mut candidate_index = 0usize;
             let mut target = candidates[candidate_index].to_string();
             let mut redirects = 0;
@@ -687,7 +703,7 @@ mod tests {
         BoundaryListener, GatewayVerificationKey, SandboxTlsServerConfig,
     };
     use crate::runtime_routed::{RuntimeRouter, new_route_handle};
-    use openshell_core::jwt::{CredentialEpoch, SessionRotation};
+    use openshell_core::jwt::{CredentialEpoch, JOIN_TOKEN_TTL, SessionRotation};
     use openshell_core::sandbox_session::SandboxSessionId;
     use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
     use std::collections::BTreeMap;
@@ -740,20 +756,25 @@ mod tests {
         }
     }
 
+    /// A placement grace longer than the default Join lifetime: the driver
+    /// issues a token that outlives it, and the runtime keeps retrying until
+    /// that token expires.
     #[tokio::test(start_paused = true)]
-    async fn bootstrap_waits_for_late_route_within_default_placement_grace() {
+    async fn bootstrap_waits_for_late_route_within_issued_join_lifetime() {
         openshell_crypto::tls::ensure_default_provider();
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = router.local_addr();
         let route = new_route_handle();
         let config = sample_config(addr, &route);
         let runtime_identity = identity(&config).unwrap();
+        let placement_grace = Duration::from_mins(30);
         let (credentials, pending) = provision_pending(
             &runtime_identity,
             config.session_id,
             &config.gateway_id,
             addr.to_string(),
             route.clone(),
+            JOIN_TOKEN_TTL + placement_grace,
         )
         .unwrap();
         let client_tls = pending.client_tls.clone();
@@ -764,7 +785,7 @@ mod tests {
         let publisher = tokio::spawn({
             let route = route.clone();
             async move {
-                tokio::time::sleep(Duration::from_secs(150)).await;
+                tokio::time::sleep(JOIN_TOKEN_TTL + Duration::from_mins(10)).await;
                 let route_reg = router.register(&route, &client_tls).unwrap();
                 let _accepted = route_reg.accept(&client_tls).await.unwrap();
             }
@@ -774,6 +795,51 @@ mod tests {
         assert_eq!(received.boundary_id, config.boundary_id);
         publisher.await.unwrap();
         drop(bootstrap_reg);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_gives_up_when_join_token_expires() {
+        openshell_crypto::tls::ensure_default_provider();
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = router.local_addr();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, _pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+            Duration::from_mins(1),
+        )
+        .unwrap();
+        let client = Client::new(credentials).unwrap();
+        let started = tokio::time::Instant::now();
+
+        let Err(error) = client.bootstrap().await else {
+            panic!("bootstrap without a route must fail");
+        };
+        assert_eq!(error, "runtime bootstrap timed out");
+        assert!(started.elapsed() <= Duration::from_mins(1) + MAX_SESSION_CLOCK_LEEWAY);
+        drop(router);
+    }
+
+    #[test]
+    fn provision_rejects_join_lifetime_beyond_maximum() {
+        let addr: SocketAddr = "127.0.0.1:5500".parse().unwrap();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let result = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+            openshell_core::jwt::MAX_JOIN_TOKEN_TTL + Duration::from_secs(1),
+        );
+        assert!(result.is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -789,6 +855,7 @@ mod tests {
             &config.gateway_id,
             addr.to_string(),
             route,
+            JOIN_TOKEN_TTL,
         )
         .unwrap();
         let client_tls = pending.client_tls.clone();

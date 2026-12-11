@@ -147,7 +147,9 @@ For a 15-minute Kubernetes startup window, set both driver settings to `900`.
 `runtime_bootstrap_grace_seconds` also sets how long the Kubernetes driver
 waits before it reclaims a start abandoned by a failed gateway replica. Until
 then, the workload stays gated, and the driver checks the namespace workload
-fence but defers runtime drift checks.
+fence but defers runtime drift checks. A sandbox's Join token stays valid for
+this grace plus 15 minutes, so a runtime still joins if its supervisor becomes
+reachable before the grace ends.
 On shared supervisor deployments, set `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS=900`
 directly; the driver setting does not configure shared hosts. Directly launched
 supervisors also accept `--attach-request-timeout-seconds`.
@@ -1772,10 +1774,12 @@ gateway_pod_selector = { "app.kubernetes.io/name" = "openshell", "app.kubernetes
 boundary_port = 5500
 ```
 
-New and restarted sandboxes use a short-lived Join token to receive configuration
-from their supervisor over the existing control connection. No bootstrap setting
-or additional port is required. The token includes the supervisor trust digest;
-the sandbox receives no TLS private key or workload configuration file. Deploy
+Cold-created and restarted sandboxes use a short-lived Join token to receive
+configuration from their supervisor over the existing control connection. No
+bootstrap setting or additional port is required. The token includes the
+supervisor trust digest; these sandboxes receive no TLS private key or workload
+configuration file. Prepared warm Pods are the exception, as described in
+[Experimental warm capacity](#experimental-warm-capacity). Deploy
 matching gateway, supervisor, and sandbox images together. Recreate local
 sandboxes created with the earlier file-based runtime contract.
 
@@ -1874,6 +1878,9 @@ fails rather than starting a second workload.
 
 The gateway reserves shared-supervisor capacity, or creates a dedicated supervisor
 Pod, before releasing each runtime Pod. A dedicated spare consumes both Pods.
+A prepared runtime Pod stages its boundary configuration, TLS certificate, and
+TLS private key from a Kubernetes Secret into private, memory-backed storage
+before it is claimed; it does not use a Join token.
 Readiness requires an authenticated connection to the assigned supervisor;
 a running Pod or released scheduling gate is insufficient. Runtimes that fail
 to connect within the preparation timeout, lose their supervisor, exceed their

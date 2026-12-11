@@ -4152,6 +4152,7 @@ impl KubernetesComputeDriver {
             provisioned.boundary_config,
             bootstrap_address,
             &bootstrap_route,
+            join_token_ttl(self.config.runtime_bootstrap_grace_seconds),
         )?;
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         secrets
@@ -8241,15 +8242,30 @@ fn configure_bootstrap_container(containers: &mut serde_json::Value, secret: &st
     }
 }
 
+/// Join lifetime for a generation: the runtime placement grace, which starts
+/// once the workload Pod is scheduled, plus the default start allowance for
+/// scheduling and image pulls before it. A runtime whose route becomes
+/// available inside the configured grace can therefore still join.
+fn join_token_ttl(runtime_bootstrap_grace_seconds: u64) -> Duration {
+    openshell_core::jwt::JOIN_TOKEN_TTL
+        .saturating_add(Duration::from_secs(runtime_bootstrap_grace_seconds))
+        .min(openshell_core::jwt::MAX_JOIN_TOKEN_TTL)
+}
+
 fn prepare_wire_bootstrap(
     secret: &mut Secret,
     config: openshell_sandbox_backend::boundary_protocol::BoundaryConfig,
     address: std::net::SocketAddr,
     route: &str,
+    join_ttl: Duration,
 ) -> Result<openshell_sandbox_backend::bootstrap::JoinServerConfig, KubernetesDriverError> {
-    let (credentials, server) =
-        openshell_sandbox_backend::bootstrap::provision(config, address.to_string(), route.into())
-            .map_err(KubernetesDriverError::Message)?;
+    let (credentials, server) = openshell_sandbox_backend::bootstrap::provision(
+        config,
+        address.to_string(),
+        route.into(),
+        join_ttl,
+    )
+    .map_err(KubernetesDriverError::Message)?;
     let data = secret
         .data
         .as_mut()
@@ -10114,6 +10130,20 @@ fn spawn_namespace_file_watcher(
 mod tests {
     use super::*;
 
+    #[test]
+    fn join_token_outlives_every_supported_placement_grace() {
+        use openshell_core::jwt::{JOIN_TOKEN_TTL, MAX_JOIN_TOKEN_TTL};
+        assert_eq!(
+            join_token_ttl(KubernetesComputeConfig::default().runtime_bootstrap_grace_seconds),
+            JOIN_TOKEN_TTL + Duration::from_mins(5)
+        );
+        for grace in [1, 900, 3600, 86_400] {
+            let ttl = join_token_ttl(grace);
+            assert!(ttl >= Duration::from_secs(grace) + JOIN_TOKEN_TTL);
+            assert!(ttl <= MAX_JOIN_TOKEN_TTL);
+        }
+    }
+
     /// Serve Pod GETs over one reusable HTTP/1 connection per client,
     /// delaying a request for Pod `slow-<millis>` by that many milliseconds.
     async fn serve_delayed_pods() -> std::net::SocketAddr {
@@ -10854,6 +10884,7 @@ mod tests {
             provisioned.boundary_config,
             target.address.to_string(),
             route.clone(),
+            openshell_core::jwt::JOIN_TOKEN_TTL,
         )
         .unwrap();
         let shared = driver

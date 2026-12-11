@@ -65,8 +65,12 @@ mod session {
     pub const DEFAULT_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
     pub const MIN_SESSION_TOKEN_TTL: Duration = Duration::from_mins(1);
     pub const MAX_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
-    /// Lifetime of a single-use runtime Join capability.
+    /// Default lifetime of a single-use runtime Join capability. Drivers with
+    /// a longer runtime placement window issue Join tokens that outlive it.
     pub const JOIN_TOKEN_TTL: Duration = Duration::from_mins(15);
+    /// Longest accepted Join lifetime: the longest driver placement window
+    /// (24 hours) plus the default start allowance.
+    pub const MAX_JOIN_TOKEN_TTL: Duration = Duration::from_mins(24 * 60 + 15);
     pub const MAX_SESSION_CLOCK_LEEWAY: Duration = Duration::from_secs(30);
 
     const GATEWAY_ISSUER_PREFIX: &str = "openshell-gateway:";
@@ -844,16 +848,23 @@ mod session {
     }
 
     impl SessionJwtIssuer {
-        /// Mint a Join capability with a bounded 15-minute lifetime.
+        /// Mint a single-use Join capability. `ttl` must be between
+        /// one second and [`MAX_JOIN_TOKEN_TTL`].
         pub fn mint_join_token(
             &self,
             identity: &SandboxRuntimeIdentity,
+            ttl: Duration,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            self.mint(
+            if ttl.is_zero() || ttl > MAX_JOIN_TOKEN_TTL {
+                return Err(SessionJwtError::InvalidLifetime);
+            }
+            self.mint_with_ttl(
                 SessionTokenProfile::Join,
                 identity,
                 Uuid::new_v4(),
                 self.clock.now_unix_seconds(),
+                BTreeMap::new(),
+                Some(ttl),
             )
         }
 
@@ -1076,7 +1087,28 @@ mod session {
             issued_at: i64,
             resource_binding: BTreeMap<String, String>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            let ttl = if profile == SessionTokenProfile::Join {
+            self.mint_with_ttl(
+                profile,
+                identity,
+                token_id,
+                issued_at,
+                resource_binding,
+                None,
+            )
+        }
+
+        fn mint_with_ttl(
+            &self,
+            profile: SessionTokenProfile,
+            identity: &SandboxRuntimeIdentity,
+            token_id: Uuid,
+            issued_at: i64,
+            resource_binding: BTreeMap<String, String>,
+            ttl_override: Option<Duration>,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            let ttl = if ttl_override.is_some() {
+                ttl_override
+            } else if profile == SessionTokenProfile::Join {
                 Some(JOIN_TOKEN_TTL)
             } else if profile == SessionTokenProfile::Runtime {
                 Some(MAX_SESSION_TOKEN_TTL)
@@ -1249,7 +1281,7 @@ mod session {
             let component = match self.profile {
                 SessionTokenProfile::Join | SessionTokenProfile::Runtime => {
                     let maximum = if self.profile == SessionTokenProfile::Join {
-                        i64::try_from(JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
+                        i64::try_from(MAX_JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
                     } else {
                         i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
                     };
