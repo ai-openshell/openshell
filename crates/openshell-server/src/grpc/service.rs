@@ -206,6 +206,7 @@ pub(super) async fn expose_service_endpoint(
         backend_http_version: backend_http_version as i32,
     };
 
+    let route_mutation = state.service_route_index.begin_mutation().await;
     let route_reserved = state
         .service_route_index
         .reserve(workspace, sandbox_name, service)
@@ -236,6 +237,8 @@ pub(super) async fn expose_service_endpoint(
             return Err(super::persistence_error_to_status(error, "expose service"));
         }
     };
+
+    drop(route_mutation);
 
     if state.config.supervisor_app_listener.enabled {
         crate::config_delivery::discovery_changed(state, Some(workspace));
@@ -405,6 +408,7 @@ pub(super) async fn handle_delete_service(
         .map_err(|_| Status::unavailable("service mutation lock unavailable"))?;
     let endpoint_id = endpoint.object_id().to_string();
     let endpoint_version = endpoint.get_resource_version();
+    let _route_mutation = state.service_route_index.begin_mutation().await;
     let deleted = state
         .store
         .delete_if(
