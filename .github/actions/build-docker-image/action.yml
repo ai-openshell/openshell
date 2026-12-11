@@ -12,7 +12,7 @@ inputs:
     description: Binary staged in the Docker build context
     required: true
   extra-pattern:
-    description: Glob of further binary artifact names staged in the Docker build context, without the architecture and target suffix
+    description: Glob of further artifact names staged in the Docker build context, without the architecture and target suffix; artifacts that do not exist are skipped
     default: ""
   target-suffix:
     description: Binary artifact target suffix
