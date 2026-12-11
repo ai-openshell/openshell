@@ -1007,6 +1007,7 @@ impl SupervisorPool {
                         request.auth_epoch.get(),
                         &request.pool_id,
                     )),
+                    None,
                 )
                 .await
                 .map(drop);
@@ -1017,6 +1018,7 @@ impl SupervisorPool {
                 auth_epoch: request.auth_epoch.get(),
                 member: request.member,
                 preferred_member: None,
+                retry_join_token: None,
             },
             Some((&request.workspace, &request.pool_id)),
         )
@@ -1071,6 +1073,7 @@ impl SupervisorPool {
                     phase: RecordPhase::Retired,
                     writer: Uuid::new_v4().to_string(),
                     material_handle: Vec::new(),
+                    retry_join_token_handle: Vec::new(),
                     prepared: true,
                     prepared_epoch: retirement.auth_epoch.get(),
                     prepared_session: retirement

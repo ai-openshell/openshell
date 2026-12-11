@@ -67,9 +67,6 @@ pub struct JoinServerConfig {
     pub token_id: String,
     pub certificate_pem: String,
     pub private_key_pem: String,
-    /// Original Join token string for idempotent same-generation retries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
 }
 
 /// Supervisor-side join material minted before `BoundaryConfig` is finalized.
@@ -93,7 +90,6 @@ impl PendingJoinServer {
             token_id: self.token_id,
             certificate_pem: self.certificate_pem,
             private_key_pem: self.private_key_pem,
-            join_token: Some(self.join_token),
         }
     }
 }

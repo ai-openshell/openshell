@@ -104,6 +104,14 @@ impl SandboxAssignmentRetirement {
     }
 }
 
+/// An already-published assignment for `(sandbox_id, generation)` along with
+/// any gateway-private Join token stored in sealed persistence for retries.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublishedGenerationAssignment {
+    pub assignment: crate::proto::SandboxInstanceAssignment,
+    pub retry_join_token: Option<String>,
+}
+
 /// A new pool instance to record durably before it is assigned.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlacementRequest {
@@ -117,6 +125,10 @@ pub struct PlacementRequest {
     /// Optional member affinity hint (member ID or node name) ordered ahead of
     /// other eligible members without excluding them when full or absent.
     pub preferred_member: Option<String>,
+    /// Optional gateway-private Join token retained in sealed persistence for
+    /// idempotent same-generation retries. Never serialized into supervisor
+    /// launch material.
+    pub retry_join_token: Option<String>,
 }
 
 impl std::fmt::Debug for PlacementRequest {
@@ -465,7 +477,7 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
         &self,
         _sandbox_id: String,
         _generation: String,
-    ) -> PlacementFuture<Option<crate::proto::SandboxInstanceAssignment>> {
+    ) -> PlacementFuture<Option<PublishedGenerationAssignment>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -882,18 +894,21 @@ impl SharedSupervision {
         E: Send,
         F: Future<Output = Result<(), E>> + Send,
     {
-        self.launch_with_preference(registration, member, None, place_until, persist)
+        self.launch_with_preference(registration, member, None, None, place_until, persist)
             .await
     }
 
     /// Like [`Self::launch`], with an optional soft member affinity hint
     /// (`preferred_member`) that orders matching members ahead of other
-    /// eligible members without excluding fallback members when full or absent.
+    /// eligible members without excluding fallback members when full or absent,
+    /// and an optional gateway-private `retry_join_token` stored in sealed
+    /// persistence without altering supervisor-facing launch material.
     pub async fn launch_with_preference<E, F>(
         &self,
         registration: &SandboxInstanceRegistration,
         member: Option<&str>,
         preferred_member: Option<&str>,
+        retry_join_token: Option<String>,
         place_until: Option<tokio::time::Instant>,
         persist: impl FnOnce(Vec<u8>) -> F + Send,
     ) -> Result<(), LaunchError<E>>
@@ -919,6 +934,7 @@ impl SharedSupervision {
             auth_epoch: registration.auth.auth_epoch.get(),
             member: member.map(str::to_string),
             preferred_member: preferred_member.map(str::to_string),
+            retry_join_token,
         };
         while let Err(error) = placement.place_launch(request.clone()).await {
             if is_pinned_member_refusal(&error)

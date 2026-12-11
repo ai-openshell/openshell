@@ -140,8 +140,8 @@ impl ExternalSharedSupervision {
         &self,
         sandbox_id: &str,
         generation: &str,
-    ) -> Result<Option<SandboxInstanceRegistration>, Status> {
-        let assignment = if let Some(placement) = self.supervision.controller().placement() {
+    ) -> Result<Option<(SandboxInstanceRegistration, Option<String>)>, Status> {
+        let published = if let Some(placement) = self.supervision.controller().placement() {
             placement
                 .sandbox_generation_assignment(sandbox_id.to_string(), generation.to_string())
                 .await
@@ -153,22 +153,23 @@ impl ExternalSharedSupervision {
         } else {
             None
         };
-        let assignment = assignment.or_else(|| {
-            self.supervision
-                .controller()
-                .assignments()
-                .into_iter()
-                .find(|entry| {
-                    !entry.prepared
-                        && entry.sandbox_id == sandbox_id
-                        && entry.generation == generation
-                })
-        });
-        let Some(assignment) = assignment else {
+        let (assignment, retry_join_token) = if let Some(published) = published {
+            (published.assignment, published.retry_join_token)
+        } else if let Some(assignment) = self
+            .supervision
+            .controller()
+            .assignments()
+            .into_iter()
+            .find(|entry| {
+                !entry.prepared && entry.sandbox_id == sandbox_id && entry.generation == generation
+            })
+        {
+            (assignment, None)
+        } else {
             return Ok(None);
         };
         SandboxInstanceRegistration::from_assignment(&assignment)
-            .map(Some)
+            .map(|registration| Some((registration, retry_join_token)))
             .map_err(|error| {
                 Status::internal(format!(
                     "decode existing shared supervision assignment: {error}"
@@ -189,7 +190,7 @@ impl ExternalSharedSupervision {
     ) -> Result<Option<PreparedSharedLaunch>, Status> {
         let sandbox_id = sandbox.object_id();
         let generation = authentication.supervisor.runtime_generation.to_string();
-        if let Some(existing) = self
+        if let Some((existing, retry_join_token)) = self
             .existing_generation_registration(sandbox_id, &generation)
             .await?
         {
@@ -207,15 +208,10 @@ impl ExternalSharedSupervision {
             if supervisor_endpoints.is_empty() {
                 supervisor_endpoints = self.live_supervisor_endpoints().await?;
             }
-            let join_token = existing
-                .bootstrap
-                .as_ref()
-                .and_then(|bootstrap| bootstrap.join_token.clone())
-                .unwrap_or_default();
             return Ok(Some(PreparedSharedLaunch {
                 proto: SharedSupervisionLaunch {
                     supervisor_endpoints,
-                    join_token,
+                    join_token: retry_join_token.unwrap_or_default(),
                     proxy_ca_certificate_pem: existing.proxy_ca.certificate_pem,
                 },
                 state: PreparedSharedLaunchState::Existing,
@@ -389,6 +385,7 @@ impl ExternalSharedSupervision {
             child_env: prepared.child_env,
         };
         let tls = prepared.pending_bootstrap.client_tls.clone();
+        let retry_join_token = prepared.pending_bootstrap.join_token.clone();
         let bootstrap = prepared.pending_bootstrap.finish(boundary_config);
 
         let runtime_descriptor = SandboxRuntimeDescriptor {
@@ -422,9 +419,14 @@ impl ExternalSharedSupervision {
         // `SupervisorPool::place_launch` persists the sealed launch material
         // in the gateway's own store, so no external persistence callback is needed.
         self.supervision
-            .launch_with_preference(&registration, None, preferred_member, None, |_| async {
-                Ok::<(), std::convert::Infallible>(())
-            })
+            .launch_with_preference(
+                &registration,
+                None,
+                preferred_member,
+                Some(retry_join_token),
+                None,
+                |_| async { Ok::<(), std::convert::Infallible>(()) },
+            )
             .await
             .map_err(|error| match error {
                 LaunchError::Persist(never) => match never {},
@@ -446,8 +448,9 @@ impl ExternalSharedSupervision {
         let controller = self.supervision.controller();
         if let Some(placement) = controller.placement() {
             placement
-                .retire_sandbox_assignments(sandbox_id.to_string(), scope.clone())
+                .retire_sandbox_assignments(sandbox_id.to_string(), scope)
                 .await?;
+            return Ok(());
         }
         for assignment in controller.assignments() {
             if !assignment.prepared
@@ -521,11 +524,18 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex};
 
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct StubPlacement {
         placed: Mutex<Vec<PlacementRequest>>,
         live_addresses: Mutex<Vec<String>>,
         retired: Mutex<Vec<(String, SandboxAssignmentRetirement)>>,
+        controller: Mutex<Option<SupervisorHostController>>,
+    }
+
+    impl std::fmt::Debug for StubPlacement {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StubPlacement").finish_non_exhaustive()
+        }
     }
 
     impl InstancePlacement for StubPlacement {
@@ -581,6 +591,17 @@ mod tests {
             sandbox_id: String,
             scope: SandboxAssignmentRetirement,
         ) -> PlacementFuture {
+            let controller = self.controller.lock().unwrap().clone();
+            if let Some(controller) = controller {
+                for assignment in controller.assignments() {
+                    if !assignment.prepared
+                        && assignment.sandbox_id == sandbox_id
+                        && scope.matches(&assignment.generation)
+                    {
+                        controller.unassign(&assignment.route);
+                    }
+                }
+            }
             self.retired.lock().unwrap().push((sandbox_id, scope));
             Box::pin(async { Ok(()) })
         }
@@ -588,7 +609,7 @@ mod tests {
             &self,
             sandbox_id: String,
             generation: String,
-        ) -> PlacementFuture<Option<openshell_supervisor_control::proto::SandboxInstanceAssignment>>
+        ) -> PlacementFuture<Option<openshell_supervisor_control::PublishedGenerationAssignment>>
         {
             let found = self
                 .placed
@@ -599,9 +620,25 @@ mod tests {
                     req.assignment.sandbox_id == sandbox_id
                         && req.assignment.generation == generation
                 })
-                .map(|req| req.assignment.clone());
+                .map(
+                    |req| openshell_supervisor_control::PublishedGenerationAssignment {
+                        assignment: req.assignment.clone(),
+                        retry_join_token: req.retry_join_token.clone(),
+                    },
+                );
             Box::pin(async move { Ok(found) })
         }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousJoinServerConfig {
+        config: BoundaryConfig,
+        verification_key: SessionVerificationKey,
+        signing_key_pem: String,
+        token_id: String,
+        certificate_pem: String,
+        private_key_pem: String,
     }
 
     #[tokio::test]
@@ -632,6 +669,7 @@ mod tests {
             recovery_timeout_secs: None,
         });
         let placement = Arc::new(StubPlacement::default());
+        *placement.controller.lock().unwrap() = Some(supervision.controller().clone());
         supervision
             .controller()
             .install_placement(placement.clone());
@@ -729,6 +767,30 @@ mod tests {
                     ("SHARED".into(), "from-sandbox".into()),
                     ("TEMPLATE_ONLY".into(), "yes".into()),
                 ])
+            );
+        }
+
+        // Rolling-upgrade compatibility: the serialized supervisor-facing
+        // bootstrap payload must decode under the strict pre-PR JoinServerConfig
+        // schema (no extra gateway-only retry fields).
+        {
+            let placed = placement.placed.lock().unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
+            let bootstrap_value = raw.get("bootstrap").cloned().unwrap();
+            let decoded: PreviousJoinServerConfig =
+                serde_json::from_value(bootstrap_value).expect(
+                    "supervisor-facing JoinServerConfig must remain compatible with strict older supervisors",
+                );
+            assert_eq!(decoded.config.boundary_id, "sb-1");
+            assert!(!decoded.verification_key.key_id.is_empty());
+            assert!(!decoded.signing_key_pem.is_empty());
+            assert!(!decoded.token_id.is_empty());
+            assert!(!decoded.certificate_pem.is_empty());
+            assert!(!decoded.private_key_pem.is_empty());
+            assert_eq!(
+                placed[0].retry_join_token.as_deref(),
+                Some(proto.join_token.as_str())
             );
         }
 
