@@ -19,15 +19,21 @@ let
   guestInputs = import ./guest-inputs.nix {
     inherit pkgs isAarch64;
   };
-  layers = import ./layers.nix {
-    inherit pkgs guestInputs images;
-  };
-  tmachine = pkgs.callPackage ./. { };
-  testRunnerUnwrapped = pkgs.callPackage ../runner { };
   # Headless QEMU (no GUI, audio or USB redirection): about half the
   # download of the default build, and cached by cache.nixos.org.
   qemu = qemuPkgs.qemu_test;
   assemble = import ./assemble.nix { inherit pkgs qemu; };
+  layers = import ./layers.nix {
+    inherit
+      pkgs
+      guestInputs
+      images
+      assemble
+      qemu
+      ;
+  };
+  tmachine = pkgs.callPackage ./. { };
+  testRunnerUnwrapped = pkgs.callPackage ../runner { };
 
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
@@ -82,13 +88,23 @@ let
   # driver suites run on them with the binaries installer. Keep them while
   # desktop does.
   bases = {
+    # The stock distro and the boot layers only, with no runtime or other
+    # packages: for testing that installing OpenShell's packages pulls in
+    # their dependencies. The stock Fedora image ships Podman.
+    ubuntu = {
+      machine = "ubuntu";
+      layers = layers.bootLayers.ubuntu;
+    };
+    fedora = {
+      machine = "fedora";
+      layers = layers.bootLayers.fedora;
+    };
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       driver = "docker";
       rootless = false;
-      layers = [
-        layers.bootCommon
-        layers.bootUbuntu
+      layers = layers.bootLayers.ubuntu ++ [
+        layers.packagesUbuntuDocker
         layers.baseDocker
       ];
     };
@@ -105,9 +121,8 @@ let
       machine = "fedora";
       driver = "podman";
       rootless = false;
-      layers = [
-        layers.bootCommon
-        layers.bootFedora
+      layers = layers.bootLayers.fedora ++ [
+        layers.packagesFedora
         layers.basePodmanRootful
       ];
     };
@@ -115,9 +130,8 @@ let
       machine = "fedora";
       driver = "podman";
       rootless = true;
-      layers = [
-        layers.bootCommon
-        layers.bootFedora
+      layers = layers.bootLayers.fedora ++ [
+        layers.packagesFedora
         layers.basePodmanRootless
       ];
     };

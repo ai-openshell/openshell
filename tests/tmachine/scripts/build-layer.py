@@ -20,9 +20,6 @@ EXISTING_DIRS: frozenset[str] = frozenset()
 # Emitting one would clobber it on the other base, so that is an error.
 DISTRO_ONLY_DIRS: frozenset[str] = frozenset()
 
-USRMERGE_ROOTS = ("bin", "sbin", "lib", "lib64")
-
-
 def norm_path(raw: str) -> str:
     p = raw.lstrip("/")
     while p.startswith("./"):
@@ -31,63 +28,12 @@ def norm_path(raw: str) -> str:
     return "" if p in ("", ".") else p
 
 
-def canonicalize_usrmerge(name: str) -> str | None:
-    if name in USRMERGE_ROOTS:
-        return None
-    for root in USRMERGE_ROOTS:
-        if name.startswith(root + "/"):
-            return "usr/" + name
-    return name
-
-
 def parse_mode(val, default: int) -> int:
     if val is None:
         return default
     if isinstance(val, int):
         return val
     return int(str(val), 8)
-
-
-def add_stream_entries(entries: dict, tar_bytes: bytes) -> None:
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
-        for member in tf.getmembers():
-            raw_name = norm_path(member.name)
-            if not raw_name:
-                continue
-            name = canonicalize_usrmerge(raw_name)
-            if name is None:
-                continue
-            if member.isdir() and (name in EXISTING_DIRS or name in entries):
-                continue
-            data = b""
-            if member.isfile():
-                f = tf.extractfile(member)
-                data = f.read() if f is not None else b""
-            ti = tarfile.TarInfo(name=name)
-            ti.type = member.type
-            ti.mode = member.mode & 0o7777
-            ti.uid = member.uid
-            ti.gid = member.gid
-            ti.uname = ""
-            ti.gname = ""
-            ti.mtime = 0
-            ti.size = len(data) if member.isfile() else 0
-            if member.issym():
-                ti.linkname = member.linkname
-            elif member.islnk():
-                target = canonicalize_usrmerge(norm_path(member.linkname))
-                if target is None:
-                    continue
-                ti.linkname = target
-            if member.pax_headers:
-                xattrs = {
-                    k: v
-                    for k, v in member.pax_headers.items()
-                    if k.startswith("SCHILY.xattr.")
-                }
-                if xattrs:
-                    ti.pax_headers = xattrs
-            entries[name] = (ti, data)
 
 
 def ensure_parent_dirs(entries: dict, path: str) -> None:
@@ -164,25 +110,7 @@ def main() -> None:
             ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in d["xattrs"].items()}
         entries[name] = (ti, b"")
 
-    # 2. Unpack .deb files via dpkg-deb --fsys-tarfile
-    for deb in spec.get("debs", []):
-        res = subprocess.run(
-            ["dpkg-deb", "--fsys-tarfile", deb],
-            check=True,
-            stdout=subprocess.PIPE,
-        )
-        add_stream_entries(entries, res.stdout)
-
-    # 3. Unpack .rpm files directly via bsdtar
-    for rpm in spec.get("rpms", []):
-        res = subprocess.run(
-            ["bsdtar", "--format=pax", "-cf", "-", f"@{rpm}"],
-            check=True,
-            stdout=subprocess.PIPE,
-        )
-        add_stream_entries(entries, res.stdout)
-
-    # 4. Explicit regular files
+    # 2. Explicit regular files
     for f in spec.get("files", []):
         name = norm_path(f["path"])
         uid = int(f.get("uid", 0))
@@ -202,7 +130,7 @@ def main() -> None:
             ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in f["xattrs"].items()}
         entries[name] = (ti, data)
 
-    # 5. Explicit symlinks
+    # 3. Explicit symlinks
     for s in spec.get("symlinks", []):
         name = norm_path(s["path"])
         uid = int(s.get("uid", 0))
@@ -216,7 +144,7 @@ def main() -> None:
         ti.mtime = 0
         entries[name] = (ti, b"")
 
-    # 6. Explicit FIFOs
+    # 4. Explicit FIFOs
     for fifo in spec.get("fifos", []):
         name = norm_path(fifo["path"])
         uid = int(fifo.get("uid", 0))
@@ -232,7 +160,7 @@ def main() -> None:
     for name in list(entries):
         ensure_parent_dirs(entries, name)
 
-    # 7. Emit systemd-tmpfiles.d(5) relabel rules so SELinux-enforcing guests
+    # 5. Emit systemd-tmpfiles.d(5) relabel rules so SELinux-enforcing guests
     # (Fedora) restore real policy contexts on every path introduced by this
     # layer during early boot (no-op on non-SELinux guests).
     if entries:

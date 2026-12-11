@@ -5,8 +5,6 @@
 # provider-token-exchange suite. Supervisors reach theirs over loopback,
 # which needs Podman's host-network supervisors.
 {
-  pkgs,
-  guestInputs,
   podmanBases,
   layers,
   ...
@@ -15,9 +13,8 @@ let
   layer = layers.mkLayer {
     name = "feature-spiffe";
     distro = "fedora";
-    nativeBuildInputs = [ pkgs.libarchive ];
+    # The Workload API's Python libraries come from layers.packagesFedora.
     spec = {
-      rpms = map (p: "${p}") guestInputs.fedoraSpiffeRpms;
       dirs = [
         {
           path = "var/lib/openshell-test/spiffe";
