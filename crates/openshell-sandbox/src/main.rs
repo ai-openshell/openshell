@@ -1484,7 +1484,7 @@ fn launch_capability_free(args: &[String]) -> Result<()> {
     let log_level = std::env::var(openshell_core::sandbox_env::LOG_LEVEL)
         .unwrap_or_else(|_| "warn".to_string());
     run_boundary_source(
-        BoundaryLaunchSource::JoinFile(Path::new(bootstrap)),
+        BoundaryLaunchSource::BootstrapFile(Path::new(bootstrap)),
         &log_level,
     )
 }
@@ -1554,12 +1554,26 @@ fn copy_self(dest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stage the trusted Kubernetes runtime binary (and, for warm-pool prepared
-/// Pods, the immutable bootstrap Secret) into private memory-backed volumes.
+/// Resolve whether Kubernetes bootstrap init should stage the projected Secret
+/// bundle. `--stage-bundle` always requires `input_root`; bare `bootstrap`
+/// stages the bundle when `input_root` is mounted (pre-upgrade Pods and older
+/// gateway replicas) and stages only the binary on Join Pods where it is absent.
+#[cfg(target_os = "linux")]
+fn resolve_bootstrap_source(stage_bundle: bool, input_root: &Path) -> Option<&Path> {
+    if stage_bundle || input_root.is_dir() {
+        Some(input_root)
+    } else {
+        None
+    }
+}
+
+/// Stage the trusted Kubernetes runtime binary (and, when required or mounted,
+/// the immutable bootstrap Secret) into private memory-backed volumes.
 #[cfg(target_os = "linux")]
 fn stage_kubernetes_bootstrap(stage_bundle: bool) -> Result<()> {
+    let input_root = Path::new(BOOTSTRAP_INPUT_ROOT);
     stage_kubernetes_bootstrap_at(
-        stage_bundle.then_some(Path::new(BOOTSTRAP_INPUT_ROOT)),
+        resolve_bootstrap_source(stage_bundle, input_root),
         Path::new(SANDBOX_RUNTIME_ROOT),
         Path::new(SANDBOX_STATE_ROOT),
     )
@@ -2143,6 +2157,27 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn kubernetes_bootstrap_stages_mounted_bundle_without_flag_and_skips_when_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let mounted = root.path().join("mounted");
+        let absent = root.path().join("absent");
+        std::fs::create_dir(&mounted).unwrap();
+
+        // Bare `bootstrap` on pre-upgrade Pods sees the mounted Secret directory and stages it.
+        assert_eq!(
+            resolve_bootstrap_source(false, &mounted),
+            Some(mounted.as_path())
+        );
+        // Bare `bootstrap` on Join Pods has no Secret mount and stages only the binary.
+        assert_eq!(resolve_bootstrap_source(false, &absent), None);
+        // `--stage-bundle` always requires the Secret directory even if absent.
+        assert_eq!(
+            resolve_bootstrap_source(true, &absent),
+            Some(absent.as_path())
+        );
     }
 
     #[test]

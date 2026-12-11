@@ -308,8 +308,27 @@ mod linux {
         run_boundary_source(None, qualification)
     }
 
-    /// Launch from a staged `BoundaryConfig` file (used by warm-pool prepared
-    /// Pods that park before being claimed by a sandbox generation).
+    enum StagedLaunchFile {
+        Join(openshell_sandbox_backend::bootstrap::Credentials),
+        Config(Box<BoundaryConfig>),
+    }
+
+    fn decode_staged_launch_file(bytes: &[u8], path: &Path) -> Result<StagedLaunchFile, String> {
+        if bytes.len() <= 16384
+            && let Ok(credentials) =
+                serde_json::from_slice::<openshell_sandbox_backend::bootstrap::Credentials>(bytes)
+        {
+            return Ok(StagedLaunchFile::Join(credentials));
+        }
+        let config: BoundaryConfig = serde_json::from_slice(bytes)
+            .map_err(|error| format!("decode boundary config {}: {error}", path.display()))?;
+        Ok(StagedLaunchFile::Config(Box::new(config)))
+    }
+
+    /// Launch from a driver-staged bootstrap file. Accepts either a Join
+    /// credentials envelope (for upgraded local containers whose command still
+    /// passes `--bootstrap` or `launch-capability-free`) or a legacy
+    /// `BoundaryConfig` file (warm-pool prepared Pods and pre-Join drivers).
     pub fn run_bootstrap_boundary(
         config_path: &Path,
         qualification: crate::RuntimeQualification,
@@ -319,19 +338,25 @@ mod linux {
         disable_core_dumps()?;
         let bytes = std::fs::read(config_path)
             .map_err(|error| format!("read boundary config {}: {error}", config_path.display()))?;
-        let config: BoundaryConfig = serde_json::from_slice(&bytes).map_err(|error| {
-            format!("decode boundary config {}: {error}", config_path.display())
-        })?;
-        validate_config(&config)?;
-        validate_runtime_resource_claims(&config)?;
-        validate_running_identity(
-            &config.workload_identity,
-            allows_runtime_supplementary_groups(&config),
-        )?;
-        std::fs::remove_file(config_path).map_err(|error| {
-            format!("consume boundary config {}: {error}", config_path.display())
-        })?;
-        start_boundary_runtime(config, None, None, qualification)
+        match decode_staged_launch_file(&bytes, config_path)? {
+            StagedLaunchFile::Join(credentials) => {
+                std::fs::remove_file(config_path)
+                    .map_err(|error| format!("consume runtime launch credentials: {error}"))?;
+                run_join_credentials(credentials, qualification)
+            }
+            StagedLaunchFile::Config(config) => {
+                validate_config(&config)?;
+                validate_runtime_resource_claims(&config)?;
+                validate_running_identity(
+                    &config.workload_identity,
+                    allows_runtime_supplementary_groups(&config),
+                )?;
+                std::fs::remove_file(config_path).map_err(|error| {
+                    format!("consume boundary config {}: {error}", config_path.display())
+                })?;
+                start_boundary_runtime(*config, None, None, qualification)
+            }
+        }
     }
 
     fn run_boundary_source(
@@ -365,7 +390,14 @@ mod linux {
                 join_token: input(bootstrap::TOKEN_ENV)?,
             }
         };
-        let bootstrap = bootstrap::Client::new(credentials)?;
+        run_join_credentials(credentials, qualification)
+    }
+
+    fn run_join_credentials(
+        credentials: openshell_sandbox_backend::bootstrap::Credentials,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
+        let bootstrap = openshell_sandbox_backend::bootstrap::Client::new(credentials)?;
         let (config, connection) = {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -11438,6 +11470,84 @@ mod linux {
                 message.contains("SIGTERM")
                     && !message.contains("accept boundary control connection"),
                 "serve ended with an unexpected error: {message}"
+            );
+        }
+
+        #[test]
+        fn staged_launch_file_decodes_join_credentials_and_legacy_boundary_config() {
+            use openshell_core::sandbox_session::SandboxSessionId;
+            use openshell_isolation_interface::contract::ProvisioningEvidence;
+            use openshell_sandbox_backend::boundary_protocol::BoundaryListener;
+            use std::collections::{BTreeMap, HashMap};
+            use std::path::PathBuf;
+
+            let credentials = openshell_sandbox_backend::bootstrap::Credentials {
+                address: "127.0.0.1:5500".into(),
+                join_token: "OSJOIN1.payload".into(),
+            };
+            let join_bytes = serde_json::to_vec(&credentials).unwrap();
+            match decode_staged_launch_file(&join_bytes, Path::new("/run/openshell/boundary.json"))
+                .unwrap()
+            {
+                StagedLaunchFile::Join(decoded) => {
+                    assert_eq!(decoded.address, "127.0.0.1:5500");
+                    assert_eq!(decoded.join_token, "OSJOIN1.payload");
+                }
+                StagedLaunchFile::Config(_) => panic!("expected Join credentials"),
+            }
+
+            let config = BoundaryConfig {
+                boundary_id: "sb-legacy".into(),
+                generation: "gen-1".into(),
+                session_id: SandboxSessionId::new(),
+                session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_id: "gw-test".into(),
+                verification_keys: vec![GatewayVerificationKey {
+                    key_id: "k1".into(),
+                    public_key_pem: "pem".into(),
+                }],
+                listener: BoundaryListener::Unix {
+                    socket_path: PathBuf::from("/run/openshell/control.sock"),
+                    tls: SandboxTlsServerConfig {
+                        certificate_chain_path: PathBuf::from("/run/openshell/tls.crt"),
+                        private_key_path: PathBuf::from("/run/openshell/tls.key"),
+                    },
+                },
+                resource_claims: BTreeMap::new(),
+                resource_claim_files: BTreeMap::new(),
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    Vec::new(),
+                    "test".into(),
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .into(),
+                )
+                .unwrap(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "gen-1",
+                    b"evidence",
+                )
+                .unwrap(),
+                child_env: HashMap::new(),
+            };
+            let config_bytes = serde_json::to_vec(&config).unwrap();
+            match decode_staged_launch_file(
+                &config_bytes,
+                Path::new("/run/openshell/boundary.json"),
+            )
+            .unwrap()
+            {
+                StagedLaunchFile::Config(decoded) => {
+                    assert_eq!(decoded.boundary_id, "sb-legacy");
+                }
+                StagedLaunchFile::Join(_) => panic!("expected BoundaryConfig"),
+            }
+
+            assert!(
+                decode_staged_launch_file(b"{}", Path::new("/run/openshell/boundary.json"))
+                    .is_err()
             );
         }
     }
