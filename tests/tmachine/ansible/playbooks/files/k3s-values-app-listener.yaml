@@ -4,7 +4,8 @@
 # (tests/suites/drivers/kubernetes/app-listener), serving the TLS Secret that
 # playbooks/k3s-app-listener-tls.yaml creates. The suite expects this port and
 # base URL. Dedicated supervisors and poll delivery are the chart defaults;
-# k3s-values-app-listener-shared.yaml switches both.
+# k3s-values-app-listener-shared.yaml and k3s-values-config-push.yaml switch
+# them.
 gatewayConfig:
   openshell.supervisor.app_listener:
     enabled: true

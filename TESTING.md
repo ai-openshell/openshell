@@ -602,9 +602,11 @@ sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
 `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, `spire` on `k3s-spire`, and `app-listener` on
-`k3s-app-listener` (dedicated supervisors) and `k3s-app-listener-shared` (a
-shared supervisor pool). Conformance doesn't run on these installers.
+`k3s-credentials-vault`, `spire` on `k3s-spire`, `app-listener` on
+`k3s-app-listener` and `k3s-app-listener-push` (dedicated supervisors with poll
+and push delivery) and `k3s-app-listener-shared` (a shared supervisor pool),
+and `app-listener-disabled` on `k3s-app-listener-disabled` and
+`k3s-app-listener-disabled-shared`. Conformance doesn't run on these installers.
 `k3s-external-driver` runs conformance against the standalone Kubernetes
 driver, run on the node as the gateway's external compute driver. Its rows run
 only when the caller passes `--kubernetes-driver`, as Branch E2E does, since

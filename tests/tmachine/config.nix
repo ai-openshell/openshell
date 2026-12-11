@@ -151,11 +151,35 @@ let
             value = file;
           }) values
         )
-        // pkgs.lib.mapAttrs' (
-          name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}"
-        ) testEnv;
+        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
     };
   chartValues = file: "../../deploy/helm/openshell/ci/${file}";
+  # A k3s installer for the app-listener suites
+  # (tests/suites/drivers/kubernetes/app-listener*): the listener's TLS
+  # Secret, its settings, and `topology`'s supervisors, then `values`.
+  # Shared supervisors receive their token only over TLS.
+  appListenerInstaller =
+    {
+      name,
+      topology,
+      values ? [ ],
+    }:
+    k3sInstaller {
+      inherit name;
+      fixtures = [ "app-listener-tls" ];
+      values = [
+        "ansible/playbooks/files/k3s-values-app-listener.yaml"
+      ]
+      ++ pkgs.lib.optional (
+        topology == "shared"
+      ) "ansible/playbooks/files/k3s-values-app-listener-shared.yaml"
+      ++ values;
+      tls = topology == "shared";
+      testEnv = {
+        OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+        OPENSHELL_TEST_APP_LISTENER_TOPOLOGY = topology;
+      };
+    };
   fedoraPodman = podman: {
     machine = "fedora";
     driver = "podman";
@@ -374,22 +398,29 @@ let
         values = [ (chartValues "values-credential-driver-vault.yaml") ];
         testEnv.OPENSHELL_TEST_CREDENTIAL_DRIVER = "vault";
       })
-      (k3sInstaller {
+      (appListenerInstaller {
         name = "k3s-app-listener";
-        fixtures = [ "app-listener-tls" ];
-        values = [ "ansible/playbooks/files/k3s-values-app-listener.yaml" ];
-        testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+        topology = "dedicated";
       })
-      (k3sInstaller {
+      (appListenerInstaller {
+        name = "k3s-app-listener-push";
+        topology = "dedicated";
+        values = [ "ansible/playbooks/files/k3s-values-config-push.yaml" ];
+      })
+      (appListenerInstaller {
         name = "k3s-app-listener-shared";
-        fixtures = [ "app-listener-tls" ];
-        values = [
-          "ansible/playbooks/files/k3s-values-app-listener.yaml"
-          "ansible/playbooks/files/k3s-values-app-listener-shared.yaml"
-        ];
-        # Shared supervisors receive their token only over TLS.
-        tls = true;
-        testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+        topology = "shared";
+        values = [ "ansible/playbooks/files/k3s-values-config-push.yaml" ];
+      })
+      (appListenerInstaller {
+        name = "k3s-app-listener-disabled";
+        topology = "dedicated";
+        values = [ "ansible/playbooks/files/k3s-values-app-listener-disabled.yaml" ];
+      })
+      (appListenerInstaller {
+        name = "k3s-app-listener-disabled-shared";
+        topology = "shared";
+        values = [ "ansible/playbooks/files/k3s-values-app-listener-disabled.yaml" ];
       })
       (k3sInstaller {
         # The Kubernetes compute driver run as an external service on the

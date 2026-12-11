@@ -18,12 +18,13 @@
 //! | Variable | Meaning |
 //! |---|---|
 //! | `OPENSHELL_TEST_APP_LISTENER_CA` | A PEM file with the CA that signed the listener's certificate |
+//! | `OPENSHELL_TEST_APP_LISTENER_TOPOLOGY` | `dedicated`, or `shared` for a shared supervisor pool with metrics on port [`METRICS_PORT`] |
 //!
-//! The tmachine `k3s-app-listener` installer runs dedicated supervisors with
-//! poll configuration delivery, and `k3s-app-listener-shared` a shared
-//! supervisor with push delivery and metrics. The shared supervisor's
-//! metrics count every sandbox's services, so the suite runs one test at a
-//! time.
+//! The tmachine `k3s-app-listener` and `k3s-app-listener-push` installers
+//! run dedicated supervisors with poll and push configuration delivery, and
+//! `k3s-app-listener-shared` a shared supervisor pool with push delivery.
+//! The shared supervisor's metrics count every sandbox's services, so the
+//! suite runs one test at a time.
 //!
 //! Ported from `e2e/kubernetes/app-listener`. Its supervisor takeover and
 //! gateway outage checks restart the release's Pods, so they belong to the
@@ -54,6 +55,9 @@ const APP_PORT: u16 = 9443;
 /// The listener's base domain, which the installer configures.
 const DOMAIN: &str = "services.example.com";
 const CA_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_CA";
+const TOPOLOGY_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_TOPOLOGY";
+/// The shared supervisor's metrics port, which the installer configures.
+const METRICS_PORT: u16 = 9090;
 /// The container that runs the supervisor, in dedicated and shared Pods.
 const SUPERVISOR_CONTAINER: &str = "supervisor";
 /// How long a new or changed route may take to be served.
@@ -164,6 +168,19 @@ impl App {
             self.first
         );
         Ok(())
+    }
+}
+
+/// Whether the installer runs a shared supervisor pool rather than dedicated
+/// supervisors.
+fn shared_topology() -> Result<bool> {
+    let topology = testkit::required_env(TOPOLOGY_ENV, "the supervisor topology")?;
+    match topology.as_str() {
+        "shared" => Ok(true),
+        "dedicated" => Ok(false),
+        other => Err(Error::msg(format!(
+            "{TOPOLOGY_ENV} must be shared or dedicated, got {other:?}"
+        ))),
     }
 }
 
@@ -280,12 +297,14 @@ fn headers(answer: &Value) -> BTreeMap<String, String> {
 
 /// Both of a sandbox's services are served by the one supervisor Pod that
 /// owns it, on that Pod's IP, and the driver creates no Service for them. A
-/// shared supervisor reports both services as registered and advertised.
+/// shared supervisor exposes its metrics port and reports both services as
+/// registered and advertised.
 #[testkit::test]
 async fn exposed_services_are_served_from_the_owning_supervisor(
     cx: &mut Context,
 ) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
+    let shared = shared_topology()?;
     let cluster = Cluster::from_env().await?;
     let app = App::start(cx, &cluster, "own").await?;
 
@@ -320,14 +339,19 @@ async fn exposed_services_are_served_from_the_owning_supervisor(
         "the listener is reached by Pod IP, but the driver created app Services {app_services:?}"
     );
 
-    if let Some(port) = metrics_port(&app.owner) {
-        expect_metrics(app.listener.ip(), port, 2).await?;
+    if shared {
+        let port = metrics_port(&app.owner);
+        testkit::ensure!(
+            port == Some(METRICS_PORT),
+            "the shared supervisor {} should expose metrics on port {METRICS_PORT}, found {port:?}",
+            pod_name(&app.owner)
+        );
+        expect_metrics(app.listener.ip(), METRICS_PORT, 2).await?;
     }
     Ok(())
 }
 
-/// The supervisor container's `metrics` port, which the shared supervisor
-/// exposes when its metrics are on.
+/// The supervisor container's `metrics` port.
 fn metrics_port(pod: &Pod) -> Option<u16> {
     pod.spec
         .as_ref()?
