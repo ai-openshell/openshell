@@ -9,7 +9,7 @@ A test VM is a stack of three qcow2 disks, each an overlay on the one below and 
 | Disk | What's on it | Built by | Cached where |
 |---|---|---|---|
 | **Setup** | Distro, container runtime, test fixtures | Nix, without a VM | Cachix (pieces and, for `x86_64-linux`, finished disks) and the local Nix store |
-| **Install** | OpenShell from the commit under test (`.deb`/`.rpm`/binaries) | Ansible in a booted VM | `~/.cache/tmachine/disks/install/` |
+| **Install** | OpenShell from the commit under test (binaries, or the Helm chart on k3s) | Ansible in a booted VM | `~/.cache/tmachine/disks/install/` |
 | **Session** | Whatever the tests write | The test run | Nowhere: discarded after each run |
 
 ### 1. The pieces: Nix-built and shared through Cachix
@@ -34,7 +34,7 @@ The derivation doesn't depend on tmachine itself, so editing tmachine doesn't re
 `nix run .#tmachine -- test <environment> <installer> <testsuite>`:
 
 1. **Setup.** tmachine runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built). It builds the current checkout's flake, not the one the tmachine binary came from, just as it finds the Ansible config in the checkout.
-2. **Install** (skipped with the `none` installer). Create a qcow2 overlay of the setup disk; boot QEMU straight into the extracted kernel (HVF on macOS, KVM on Linux; no firmware or cloud-init); wait for SSH and `tmachine-ready.target`; run the installer's Ansible, where `apt`/`dnf` install the OpenShell packages with their real maintainer scripts and the gateway role reads the runtime fact; power off. The result is cached, keyed by the environment's store path plus the playbooks and their inputs.
+2. **Install** (skipped with the `none` installer). Create a qcow2 overlay of the setup disk; boot QEMU straight into the extracted kernel (HVF on macOS, KVM on Linux; no firmware or cloud-init); wait for SSH and `tmachine-ready.target`; run the installer's Ansible, which installs the OpenShell binaries (the gateway role reads the runtime fact) or deploys the Helm chart on k3s; power off. The result is cached, keyed by the environment's store path plus the playbooks and their inputs.
 3. **Session.** Boot a throwaway overlay of the install disk, wait for `tmachine-ready.target`, then run the testsuite or open a shell.
 
 `openshell-test-runner run` does the same through the `Session` API, then copies in a test bundle and runs it.
@@ -77,7 +77,7 @@ A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` 
 | `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `collect-xattrs.py` (xattrs for `debugfs`), `assemble-test-layers.py` (the check's layers) |
 | `fixtures/` | Static guest helper scripts and specs (`corporate-proxy.py`, `spiffe-workload-api.py`, `cdi-scenarios.nix`, `operator-client-cert.sh`) |
 | `src/` | Rust `tmachine` crate: QEMU lifecycle, `Session` API, and Layer 2/3 Ansible runner |
-| `ansible/` | Layer 2 OpenShell installers (`openshell*.yaml`, `gateway.yaml`, `content-guard.yaml`, `upgrade/*`) and Layer 3 testsuites (`shell.yaml`, `drivers/podman/e2e.yaml`) |
+| `ansible/` | Layer 2 OpenShell installers (`openshell*.yaml`, `gateway.yaml`, `k3s-*.yaml`, `content-guard.yaml`) and the Layer 3 `shell.yaml` testsuite |
 
 ## Adding a feature environment
 
@@ -113,6 +113,6 @@ TMACHINE_SSH_PORT=2223 nix run .#tmachine -- test ubuntu-k3s none shell
 
 # Run a testkit suite in a tmachine environment
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful --installer deb \
+  --environment ubuntu-k3s --installer k3s \
   --family conformance --package smoke
 ```

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Keycloak plus a gateway that signs users in with it, for the oidc-auth
-# suite. Needs the deb or rpm installer, whose gateway runs mTLS.
+# suite. The gateway's systemd user unit runs mTLS, which no installer in core
+# runs, so no core row uses this environment.
 args@{
   dockerBases,
   layers,

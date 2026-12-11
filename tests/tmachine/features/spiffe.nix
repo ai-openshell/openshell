@@ -32,10 +32,6 @@ let
           mode = "0755";
         }
         {
-          path = "etc/systemd/user/openshell-gateway.service.d/spiffe.conf";
-          content = "[Service]\nEnvironment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET=/var/lib/openshell-test/spiffe/gateway.sock\n";
-        }
-        {
           path = "etc/systemd/system/openshell-gateway.service.d/spiffe.conf";
           content = "[Service]\nEnvironment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET=/var/lib/openshell-test/spiffe/gateway.sock\n";
         }
