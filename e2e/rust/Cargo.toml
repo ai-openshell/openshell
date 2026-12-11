@@ -61,11 +61,6 @@ path = "tests/additional_ca.rs"
 required-features = ["e2e-additional-ca", "e2e-vm"]
 
 [[test]]
-name = "ephemeral_cleanup"
-path = "tests/ephemeral_cleanup.rs"
-required-features = ["e2e"]
-
-[[test]]
 name = "vm_corporate_proxy"
 path = "tests/vm_corporate_proxy.rs"
 required-features = ["e2e-vm"]

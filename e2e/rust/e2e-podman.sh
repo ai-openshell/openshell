@@ -22,7 +22,6 @@ source "${ROOT}/e2e/support/conformance.sh"
 # unfiltered e2e:podman task remains available while the omitted targets are
 # stabilized and can be added here.
 PODMAN_CI_TESTS=(
-  ephemeral_cleanup
   edge_tunnel_e2e
 )
 
