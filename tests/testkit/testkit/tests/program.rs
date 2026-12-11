@@ -89,7 +89,7 @@ mod unix {
         std::fs::write(pid_file, helper.id().to_string()).expect("write pid");
     }
 
-    pub static FIXTURES: [Test; 7] = [
+    pub static FIXTURES: [Test; 8] = [
         fixture("passes", || {
             Box::pin(async {
                 println!("passes: stdout");
@@ -121,6 +121,15 @@ mod unix {
                     .expect("spawn the signaller");
             })
         }),
+        fixture("stays_running", || {
+            Box::pin(async {
+                // Record this test's own pid so a test can stop it after
+                // killing the supervisor, which cannot clean up.
+                let pid_file = std::env::var(PID_FILE_ENV).expect("pid file");
+                std::fs::write(pid_file, std::process::id().to_string()).expect("write pid");
+                std::thread::sleep(Duration::from_secs(300));
+            })
+        }),
         fixture("ignores_sigterm", || {
             Box::pin(async {
                 // SAFETY: plain syscall.
@@ -137,7 +146,7 @@ mod unix {
         },
     ];
 
-    pub static CHECKS: [Test; 14] = [
+    pub static CHECKS: [Test; 15] = [
         check("nextest_interface", || {
             Box::pin(async { nextest_interface() })
         }),
@@ -162,6 +171,9 @@ mod unix {
         }),
         check("interrupt_between_tests_ends_the_run", || {
             Box::pin(async { interrupt_between_tests_ends_the_run() })
+        }),
+        check("a_killed_run_keeps_skips_and_results_so_far", || {
+            Box::pin(async { a_killed_run_keeps_skips_and_results_so_far() })
         }),
         check("a_passing_test_leaves_nothing_behind", || {
             Box::pin(async { a_passing_test_leaves_nothing_behind() })
@@ -224,7 +236,8 @@ mod unix {
             stdout(&list),
             "fixture::fails: test\nfixture::hangs: test\nfixture::ignored: test\n\
              fixture::ignores_sigterm: test\nfixture::interrupts_after_exit: test\n\
-             fixture::leaves_a_helper: test\nfixture::passes: test\n"
+             fixture::leaves_a_helper: test\nfixture::passes: test\n\
+             fixture::stays_running: test\n"
         );
         let ignored = output(program(
             "fixtures",
@@ -472,6 +485,44 @@ mod unix {
         assert!(!stdout(&run).contains("passes: stdout"));
         let xml = std::fs::read_to_string(path).expect("junit report");
         assert!(!xml.contains("fixture::passes"), "{xml}");
+    }
+
+    /// A skip finished before the in-flight test must survive a kill of the
+    /// supervisor, which cannot write a final report. Tests run in name order:
+    /// `fails`, then `ignored` (skipped), then `stays_running`.
+    fn a_killed_run_keeps_skips_and_results_so_far() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join("pid");
+        let (path, junit_arg) = junit(dir.path());
+        let mut command = program(
+            "fixtures",
+            &[
+                "run",
+                "fails",
+                "ignored",
+                "stays_running",
+                "--junit",
+                &junit_arg,
+            ],
+        );
+        command
+            .env(PID_FILE_ENV, &pid_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child: Child = command.spawn().expect("start the run");
+        let test = read_pid(&pid_file);
+        child.kill().expect("kill the supervisor");
+        child.wait().expect("reap the supervisor");
+        // SAFETY: plain syscall; the test outlived its killed supervisor.
+        unsafe {
+            libc::kill(test, libc::SIGKILL);
+        }
+        let xml = std::fs::read_to_string(path).expect("junit report");
+        assert!(xml.contains(r#"tests="2""#), "{xml}");
+        assert!(xml.contains(r#"failures="1""#), "{xml}");
+        assert!(xml.contains(r#"skipped="1""#), "{xml}");
+        assert!(xml.contains("fixture::ignored"), "{xml}");
+        assert!(!xml.contains("fixture::stays_running"), "{xml}");
     }
 
     fn a_passing_test_leaves_nothing_behind() {
