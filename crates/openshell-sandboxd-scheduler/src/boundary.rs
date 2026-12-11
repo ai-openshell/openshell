@@ -10,7 +10,7 @@
 //! expected NIC MAC address from sysfs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use openshell_isolation_interface::contract::{
@@ -52,6 +52,7 @@ pub struct NodeBoundarySpec {
     pub supervisor_tls: SandboxTlsClientConfig,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    pub host_gateway_ip: Option<IpAddr>,
 }
 
 /// Symmetrically provisioned halves of one authenticated boundary.
@@ -118,7 +119,7 @@ impl NodeBoundarySpec {
                     route: self.route,
                 },
                 tls: self.supervisor_tls,
-                host_gateway_ip: None,
+                host_gateway_ip: self.host_gateway_ip,
                 resource_claims,
                 provisioning_evidence,
             },
@@ -180,6 +181,7 @@ mod tests {
             )
             .unwrap(),
             child_env: HashMap::new(),
+            host_gateway_ip: None,
         }
     }
 

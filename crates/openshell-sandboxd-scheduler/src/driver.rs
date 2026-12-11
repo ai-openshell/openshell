@@ -662,6 +662,7 @@ impl NodeSchedulerDriver {
             },
             workload_identity,
             child_env,
+            host_gateway_ip: self.config.host_gateway_ip,
         }
         .provision()
         .map_err(|error| Status::internal(error.to_string()))?;
