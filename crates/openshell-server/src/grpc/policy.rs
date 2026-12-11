@@ -115,7 +115,7 @@ use tracing::{debug, info, warn};
 use super::validation::{
     level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
     validate_caller_annotations, validate_no_reserved_provider_policy_keys, validate_policy_safety,
-    validate_static_fields_unchanged,
+    validate_startup_ui_unchanged, validate_static_fields_unchanged,
 };
 use super::{StoredSettingValue, StoredSettings};
 use crate::persistence::current_time_ms;
@@ -4817,6 +4817,15 @@ async fn handle_update_config_inner(
     } else {
         validate_no_reserved_provider_policy_keys(&new_policy)?;
     }
+
+    // The driver applied `ui` when it launched the workload, whatever the policy
+    // state is now. Check it before the branches below: a sandbox created without a
+    // policy (backfill) and one still waiting for its first activation (startup
+    // repair) may otherwise replace static fields, but neither may add or change `ui`.
+    validate_startup_ui_unchanged(
+        spec.policy.as_ref().and_then(|policy| policy.ui),
+        new_policy.ui,
+    )?;
 
     let startup_blocked = crate::policy_store::permits_initial_static_policy_repair(&sandbox);
     let should_backfill_policy = if startup_blocked && !sandbox_caller {
@@ -26156,6 +26165,206 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A sandbox the driver already launched without any policy, so without `ui`.
+    async fn store_sandbox_without_policy(state: &Arc<ServerState>, id: &str, name: &str) -> u64 {
+        let mut sandbox = test_sandbox(id, name, ProtoSandboxPolicy::default(), Vec::new());
+        sandbox.spec.as_mut().unwrap().policy = None;
+        state.store.put_message(&sandbox).await.unwrap();
+        state
+            .store
+            .get_message_by_name::<Sandbox>("default", name)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .resource_version
+    }
+
+    async fn update_sandbox_policy(
+        state: &Arc<ServerState>,
+        name: &str,
+        policy: ProtoSandboxPolicy,
+        expected_resource_version: u64,
+    ) -> Result<Response<UpdateConfigResponse>, Status> {
+        handle_update_config(
+            state,
+            with_user(Request::new(UpdateConfigRequest {
+                sandbox: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+                policy: Some(policy),
+                expected_resource_version,
+                ..Default::default()
+            })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn update_config_cannot_add_ui_to_a_sandbox_created_without_a_policy() {
+        use openshell_core::proto::{UiClipboardAccess, UiPolicy};
+
+        let state = test_server_state().await;
+        let sandbox_id = "sb-no-policy-ui";
+        let version = store_sandbox_without_policy(&state, sandbox_id, "no-policy-ui").await;
+
+        // Presence matters, not value: a deny-only section is still a new section.
+        for ui in [
+            UiPolicy::default(),
+            UiPolicy {
+                allow_graphical_ui: true,
+                clipboard: UiClipboardAccess::Read as i32,
+                allow_input_injection: false,
+            },
+        ] {
+            let mut policy = openshell_policy::restrictive_default_policy();
+            policy.ui = Some(ui);
+            let error = update_sandbox_policy(&state, "no-policy-ui", policy, version)
+                .await
+                .expect_err("a ui section the driver never applied must not be accepted");
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert!(error.message().contains("UI policy"), "{}", error.message());
+            let unchanged = state
+                .store
+                .get_message_by_name::<Sandbox>("default", "no-policy-ui")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                unchanged.spec.as_ref().unwrap().policy.is_none(),
+                "nothing is persisted when the request is refused"
+            );
+            assert!(
+                state
+                    .store
+                    .get_latest_policy(sandbox_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no policy revision is recorded either"
+            );
+        }
+
+        // Control: the same backfill without `ui` is still accepted.
+        update_sandbox_policy(
+            &state,
+            "no-policy-ui",
+            openshell_policy::restrictive_default_policy(),
+            version,
+        )
+        .await
+        .expect("a first policy without ui still backfills");
+        let stored = state
+            .store
+            .get_message_by_name::<Sandbox>("default", "no-policy-ui")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.spec.unwrap().policy.unwrap().ui.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_repair_cannot_add_or_change_ui_but_still_repairs_other_static_fields() {
+        use openshell_core::proto::{
+            ConfigurationAdmissionState as Admission, SandboxConfigurationAdmission,
+            UiClipboardAccess, UiPolicy,
+        };
+
+        let state = test_server_state().await;
+        let startup_ui = UiPolicy {
+            allow_graphical_ui: true,
+            clipboard: UiClipboardAccess::Read as i32,
+            allow_input_injection: false,
+        };
+        for (name, startup) in [
+            ("repair-without-ui", None),
+            ("repair-with-ui", Some(startup_ui)),
+        ] {
+            let mut baseline = openshell_policy::restrictive_default_policy();
+            baseline.ui = startup;
+            let mut sandbox = test_sandbox(&format!("sb-{name}"), name, baseline, Vec::new());
+            let status = sandbox.status.as_mut().unwrap();
+            status.configuration_activated = Some(false);
+            status.configuration_admission = Some(SandboxConfigurationAdmission {
+                state: Admission::Pending.into(),
+                ..Default::default()
+            });
+            state.store.put_message(&sandbox).await.unwrap();
+            assert!(crate::policy_store::permits_initial_static_policy_repair(
+                &sandbox
+            ));
+
+            let changed_ui = [
+                Some(UiPolicy::default()),
+                Some(UiPolicy {
+                    allow_graphical_ui: true,
+                    clipboard: UiClipboardAccess::All as i32,
+                    allow_input_injection: true,
+                }),
+            ];
+            for ui in changed_ui {
+                if ui == startup {
+                    continue;
+                }
+                let mut policy = openshell_policy::restrictive_default_policy();
+                policy.ui = ui;
+                let error = update_sandbox_policy(&state, name, policy, 0)
+                    .await
+                    .expect_err("repair must not change what the driver launched with");
+                assert_eq!(error.code(), Code::InvalidArgument, "{name}");
+            }
+            // Dropping a section the driver applied is a change as well.
+            if startup.is_some() {
+                let error = update_sandbox_policy(
+                    &state,
+                    name,
+                    openshell_policy::restrictive_default_policy(),
+                    0,
+                )
+                .await
+                .expect_err("removing the startup ui section is refused");
+                assert_eq!(error.code(), Code::InvalidArgument);
+            }
+
+            // Control: a repair that keeps `ui` as it was and changes another static
+            // field is still accepted before the first activation.
+            let mut repaired = openshell_policy::restrictive_default_policy();
+            repaired.ui = startup;
+            repaired
+                .filesystem
+                .get_or_insert_with(Default::default)
+                .read_write
+                .push("/repair-only-path".to_string());
+            update_sandbox_policy(&state, name, repaired, 0)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{name}: a repair that keeps ui must pass: {error}")
+                });
+            let stored = state
+                .store
+                .get_message_by_name::<Sandbox>("default", name)
+                .await
+                .unwrap()
+                .unwrap();
+            let policy = stored.spec.unwrap().policy.unwrap();
+            assert_eq!(
+                policy.ui, startup,
+                "{name}: ui is exactly the startup value"
+            );
+            assert!(
+                policy
+                    .filesystem
+                    .unwrap()
+                    .read_write
+                    .contains(&"/repair-only-path".to_string()),
+                "{name}: other static fields are still repaired"
+            );
+        }
     }
 
     #[tokio::test]

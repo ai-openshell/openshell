@@ -291,13 +291,15 @@ ui:
 ```
 
 Treat clipboard direction from the sandbox's perspective. Warn that UI is a
-static sandbox-creation control. It is currently enforceable only by the MXC
-driver's OpenShell `process_container` backend, which emits MXC's
-`processcontainer` containment value and advertises complete support. MXC
-`isolation_session` and non-Windows drivers advertise no support, so the gateway
-rejects any explicit UI section, including `{}`, before provisioning. Omit the
-section rather than emitting deny-only UI for those drivers; omission preserves
-their existing behavior.
+static sandbox-creation control: a policy update cannot add, remove, or change
+it. A compute driver enforces it only if it advertises the
+`openshell.policy.ui.v1` capability. If the selected driver does not, the
+gateway rejects any explicit UI section, including `{}`, before provisioning.
+No driver in this repository advertises that capability yet, so an explicit
+`ui` section is rejected today; check the selected driver's advertised
+capabilities before emitting one. Omit the section rather than emitting
+deny-only UI for a driver that does not advertise support; omission preserves
+that driver's existing behavior.
 
 ### Output Format
 

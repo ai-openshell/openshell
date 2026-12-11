@@ -10,7 +10,7 @@
 
 use openshell_core::proto::{
     CredentialHandle, ExecSandboxRequest, Provider, SandboxPolicy as ProtoSandboxPolicy,
-    SandboxRestartPolicy, SandboxSpec, SandboxTemplate, UiClipboardAccess,
+    SandboxRestartPolicy, SandboxSpec, SandboxTemplate, UiClipboardAccess, UiPolicy,
 };
 use openshell_core::rpc_error::invalid_argument;
 use prost::Message;
@@ -1080,6 +1080,33 @@ pub(super) fn validate_no_reserved_provider_policy_keys(
     Ok(())
 }
 
+/// Reject a `ui` section that differs from the one the sandbox started with.
+///
+/// The compute driver enforces UI controls when it launches the workload, so a later
+/// policy write cannot add, remove or change them. A sandbox created without a policy
+/// started without a `ui` section: `baseline` is `None` for it, and adding one would be
+/// reported as effective although the driver never applied it. An unspecified clipboard
+/// value means `none`, so the two spellings of the same section compare equal.
+pub(super) fn validate_startup_ui_unchanged(
+    baseline: Option<UiPolicy>,
+    requested: Option<UiPolicy>,
+) -> Result<(), Status> {
+    let canonical = |ui: Option<UiPolicy>| {
+        ui.map(|mut ui| {
+            if ui.clipboard == UiClipboardAccess::Unspecified as i32 {
+                ui.clipboard = UiClipboardAccess::None as i32;
+            }
+            ui
+        })
+    };
+    if canonical(baseline) != canonical(requested) {
+        return Err(Status::invalid_argument(
+            "UI policy cannot be changed on a live sandbox (applied at startup)",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that static policy fields (filesystem, landlock, process, UI) haven't changed
 /// from the baseline (version 1) policy.
 pub(super) fn validate_static_fields_unchanged(
@@ -1128,18 +1155,7 @@ pub(super) fn validate_static_fields_unchanged(
             "process policy cannot be changed on a live sandbox (applied at startup)",
         ));
     }
-    let mut baseline_ui = baseline.ui;
-    let mut new_ui = new.ui;
-    for ui in [&mut baseline_ui, &mut new_ui].into_iter().flatten() {
-        if ui.clipboard == UiClipboardAccess::Unspecified as i32 {
-            ui.clipboard = UiClipboardAccess::None as i32;
-        }
-    }
-    if baseline_ui != new_ui {
-        return Err(Status::invalid_argument(
-            "UI policy cannot be changed on a live sandbox (applied at startup)",
-        ));
-    }
+    validate_startup_ui_unchanged(baseline.ui, new.ui)?;
     Ok(())
 }
 
@@ -2746,6 +2762,37 @@ mod tests {
         let result = validate_static_fields_unchanged(&baseline, &changed);
         assert!(result.is_err());
         assert!(result.unwrap_err().message().contains("include_workdir"));
+    }
+
+    #[test]
+    fn startup_ui_comparison_treats_presence_as_part_of_the_value() {
+        use openshell_core::proto::{UiClipboardAccess, UiPolicy};
+
+        let deny = UiPolicy::default();
+        let unspecified_clipboard = UiPolicy {
+            clipboard: UiClipboardAccess::Unspecified as i32,
+            ..UiPolicy::default()
+        };
+        let none_clipboard = UiPolicy {
+            clipboard: UiClipboardAccess::None as i32,
+            ..UiPolicy::default()
+        };
+        let read = UiPolicy {
+            clipboard: UiClipboardAccess::Read as i32,
+            ..UiPolicy::default()
+        };
+        // Same on both sides, including the two spellings of "no clipboard".
+        assert!(validate_startup_ui_unchanged(None, None).is_ok());
+        assert!(validate_startup_ui_unchanged(Some(deny), Some(deny)).is_ok());
+        assert!(
+            validate_startup_ui_unchanged(Some(unspecified_clipboard), Some(none_clipboard))
+                .is_ok()
+        );
+        // Absent is not the same as an explicit deny-only section, in either direction.
+        assert!(validate_startup_ui_unchanged(None, Some(deny)).is_err());
+        assert!(validate_startup_ui_unchanged(Some(deny), None).is_err());
+        // A different value is refused.
+        assert!(validate_startup_ui_unchanged(Some(deny), Some(read)).is_err());
     }
 
     #[test]
