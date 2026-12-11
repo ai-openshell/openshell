@@ -487,8 +487,9 @@ const EPHEMERAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// This checks only what the gateway shows: get and list stop returning the
 /// sandbox. Conformance can't see driver resources: the Docker and Podman
 /// driver suites (`tests/suites/drivers` in `ai-openshell/desktop`) check that the
-/// driver removed its containers. No core suite checks Kubernetes
-/// resources.
+/// driver removed its containers, and the legacy
+/// `e2e/rust/tests/ephemeral_cleanup.rs` still checks Kubernetes pods and VM
+/// state.
 #[testkit::test]
 async fn detached_no_keep_sandbox_is_removed_after_main_exits(cx: &mut Context) -> testkit::Result {
     let mut sandboxes = Vec::new();

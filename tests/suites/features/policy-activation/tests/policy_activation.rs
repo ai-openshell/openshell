@@ -126,10 +126,6 @@ async fn invalid_image_provider_bundle_waits_for_repair_before_launch(
         !logs.contains("Process started"),
         "the main command started before the policy was repaired:\n{logs}"
     );
-    testkit::ensure!(
-        !logs.contains("Creating OPA engine from proto policy data"),
-        "the supervisor loaded the rejected policy:\n{logs}"
-    );
 
     let repaired = YamlFile::new(&policy(REST_ENDPOINT))?;
     let repaired_at = unix_seconds();

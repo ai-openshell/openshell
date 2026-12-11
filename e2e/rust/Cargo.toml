@@ -48,6 +48,11 @@ path = "tests/additional_ca.rs"
 required-features = ["e2e-additional-ca"]
 
 [[test]]
+name = "ephemeral_cleanup"
+path = "tests/ephemeral_cleanup.rs"
+required-features = ["e2e"]
+
+[[test]]
 name = "kubernetes_ha_rebalancing"
 path = "tests/kubernetes_ha_rebalancing.rs"
 required-features = ["e2e-kubernetes-ha"]
