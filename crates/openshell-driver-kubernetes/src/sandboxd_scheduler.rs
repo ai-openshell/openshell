@@ -91,7 +91,11 @@ pub async fn build_sandboxd_scheduler_service(
         allow_driver_config: config.allow_driver_config,
         resource_admission: config.resource_admission.clone(),
     };
-    let scheduler_cfg = node_cfg.to_scheduler_config(config.default_image.clone(), admission);
+    let scheduler_cfg = node_cfg.to_scheduler_config(
+        config.default_image.clone(),
+        admission,
+        config.host_gateway_ip.parse().ok(),
+    );
 
     let tls = ReloadingTls::from_files(
         &node_cfg.tls.certificate,

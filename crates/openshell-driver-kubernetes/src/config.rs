@@ -350,6 +350,7 @@ impl KubernetesSandboxdConfig {
         &self,
         default_image: String,
         admission: openshell_core::resource_admission::DriverAdmissionConfig,
+        host_gateway_ip: Option<std::net::IpAddr>,
     ) -> openshell_sandboxd_scheduler::config::NodeSchedulerConfig {
         openshell_sandboxd_scheduler::config::NodeSchedulerConfig {
             default_image,
@@ -369,6 +370,7 @@ impl KubernetesSandboxdConfig {
             scheduling: self.scheduling.clone(),
             sandbox_log_level: self.sandbox_log_level.clone(),
             admission,
+            host_gateway_ip,
         }
     }
 }
@@ -1043,8 +1045,12 @@ impl KubernetesComputeConfig {
                     allow_driver_config: self.allow_driver_config,
                     resource_admission: self.resource_admission.clone(),
                 };
-                node.to_scheduler_config(self.default_image.clone(), admission)
-                    .validate(external_discovery)?;
+                node.to_scheduler_config(
+                    self.default_image.clone(),
+                    admission,
+                    self.host_gateway_ip.parse().ok(),
+                )
+                .validate(external_discovery)?;
                 Ok(())
             }
         }
