@@ -15,6 +15,7 @@ use openshell_core::proto::{
     ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
     ProviderProfileCredential, ProviderProfileDiscovery, ProviderProfileFile,
 };
+use openshell_core::resource_indicator;
 use openshell_core::secrets::uses_reserved_revision_namespace;
 use openshell_policy::{
     L7EndpointFields, L7Protocol, network_access_preset_from_str, network_access_preset_to_str,
@@ -183,6 +184,8 @@ pub struct TokenGrantProfile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audience: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jwt_svid_audience: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_assertion_type: String,
@@ -211,6 +214,7 @@ impl PartialEq for TokenGrantProfile {
         self.grant_type == other.grant_type
             && self.token_endpoint == other.token_endpoint
             && self.audience == other.audience
+            && self.resource == other.resource
             && self.jwt_svid_audience == other.jwt_svid_audience
             && self.client_assertion_type == other.client_assertion_type
             && self.scopes == other.scopes
@@ -239,7 +243,10 @@ pub struct TokenGrantAudienceOverrideProfile {
     pub port: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audience: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
 }
@@ -1550,6 +1557,7 @@ fn token_grant_from_proto(
         ),
         token_endpoint: token_grant.token_endpoint.clone(),
         audience: token_grant.audience.clone(),
+        resource: token_grant.resource.clone(),
         jwt_svid_audience: token_grant.jwt_svid_audience.clone(),
         client_assertion_type: token_grant.client_assertion_type.clone(),
         scopes: token_grant.scopes.clone(),
@@ -1575,6 +1583,7 @@ fn token_grant_to_proto(
         grant_type: token_grant.grant_type as i32,
         token_endpoint: token_grant.token_endpoint.clone(),
         audience: token_grant.audience.clone(),
+        resource: token_grant.resource.clone(),
         jwt_svid_audience: token_grant.jwt_svid_audience.clone(),
         client_assertion_type: token_grant.client_assertion_type.clone(),
         scopes: token_grant.scopes.clone(),
@@ -1623,6 +1632,7 @@ fn token_grant_audience_override_from_proto(
         port: override_config.port,
         path: override_config.path.clone(),
         audience: override_config.audience.clone(),
+        resource: override_config.resource.clone(),
         scopes: override_config.scopes.clone(),
     }
 }
@@ -1635,6 +1645,7 @@ fn token_grant_audience_override_to_proto(
         port: override_config.port,
         path: override_config.path.clone(),
         audience: override_config.audience.clone(),
+        resource: override_config.resource.clone(),
         scopes: override_config.scopes.clone(),
     }
 }
@@ -2777,6 +2788,9 @@ pub fn validate_catalog_profiles(
                 credential,
                 &credential_names,
             ));
+            diagnostics.extend(validate_token_grant_resources(
+                source, profile_id, credential,
+            ));
             diagnostics.extend(validate_token_grant_audience_overrides(
                 source,
                 profile_id,
@@ -3485,6 +3499,50 @@ fn credential_has_workload_injection_metadata(credential: &CredentialProfile) ->
         || !credential.path_template.trim().is_empty()
         || credential.refresh.is_some()
         || credential.token_grant.is_some()
+}
+
+fn validate_token_grant_resources(
+    source: &str,
+    profile_id: &str,
+    credential: &CredentialProfile,
+) -> Vec<ProfileValidationDiagnostic> {
+    let Some(token_grant) = credential.token_grant.as_ref() else {
+        return Vec::new();
+    };
+    let token_exchange = effective_token_grant_type(token_grant.grant_type)
+        == ProviderCredentialTokenGrantType::TokenExchange;
+    let resources = std::iter::once((
+        "credentials.token_grant.resource".to_string(),
+        &token_grant.resource,
+    ))
+    .chain(
+        token_grant
+            .audience_overrides
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    format!("credentials.token_grant.audience_overrides[{index}].resource"),
+                    &entry.resource,
+                )
+            }),
+    );
+    let mut diagnostics = Vec::new();
+    for (field, resource) in resources.filter(|(_, resource)| !resource.is_empty()) {
+        let message = if !token_exchange {
+            "resource requires grant_type token_exchange"
+        } else if resource != resource_indicator::UPSTREAM
+            && !resource_indicator::is_absolute_uri(resource)
+        {
+            "resource must be upstream or an absolute URI without a fragment or query"
+        } else {
+            continue;
+        };
+        diagnostics.push(ProfileValidationDiagnostic::error(
+            source, profile_id, field, message,
+        ));
+    }
+    diagnostics
 }
 
 fn validate_token_grant_audience_overrides(
@@ -5526,8 +5584,12 @@ credentials:
       jwt_svid_audience: https://keycloak.example.com/realms/openshell
       client_assertion_type: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
       audience: https://graph.example.com
+      resource: upstream
       scopes: [graph.read]
       requested_token_type: urn:ietf:params:oauth:token-type:access_token
+      audience_overrides:
+        - host: mcp.example.com
+          resource: https://mcp.example.com/mcp
 ",
         )
         .expect("profile should parse");
@@ -5564,10 +5626,76 @@ credentials:
         let exported = profile_to_yaml(&from_proto).expect("yaml");
         assert!(exported.contains("grant_type: token_exchange"));
         assert!(exported.contains("subject_token:"));
+        assert!(exported.contains("resource: upstream"));
+        assert!(exported.contains("resource: https://mcp.example.com/mcp"));
         let reparsed = parse_profile_yaml(&exported).expect("re-parse");
         assert_eq!(
             reparsed.credentials[1].token_grant,
             profile.credentials[1].token_grant
+        );
+    }
+
+    #[test]
+    fn validate_profile_set_rejects_invalid_token_grant_resources() {
+        let profile = |grant_type: &str, resource: &str, override_resource: &str| {
+            parse_profile_yaml(&format!(
+                r#"
+id: resource-profile
+display_name: Resource Profile
+credentials:
+  - name: USER_OIDC_TOKEN
+  - name: access_token
+    auth_style: bearer
+    header_name: Authorization
+    token_grant:
+      grant_type: {grant_type}
+      token_endpoint: https://keycloak.example.com/realms/openshell/protocol/openid-connect/token
+      resource: "{resource}"
+      subject_token:
+        source: provider_credential
+        credential: USER_OIDC_TOKEN
+      audience_overrides:
+        - host: mcp.example.com
+          resource: "{override_resource}"
+"#
+            ))
+            .expect("profile should parse")
+        };
+        let fields = |profile| {
+            validate_profile_set(&[("resource.yaml".to_string(), profile)])
+                .into_iter()
+                .filter(|diagnostic| diagnostic.field.ends_with("resource"))
+                .map(|diagnostic| diagnostic.field)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            fields(profile(
+                "token_exchange",
+                "upstream",
+                "https://mcp.example.com/mcp"
+            ))
+            .is_empty()
+        );
+        assert!(fields(profile("token_exchange", "", "")).is_empty());
+        assert_eq!(
+            fields(profile(
+                "token_exchange",
+                "api.example.com",
+                "https://mcp.example.com/mcp#x"
+            )),
+            [
+                "credentials.token_grant.resource",
+                "credentials.token_grant.audience_overrides[0].resource"
+            ]
+        );
+        assert_eq!(
+            fields(profile("token_exchange", "https://api.example.com?x=1", "")),
+            ["credentials.token_grant.resource"]
+        );
+        assert_eq!(
+            fields(profile("client_credentials", "upstream", "")),
+            ["credentials.token_grant.resource"]
         );
     }
 
@@ -5840,6 +5968,7 @@ endpoints:
                     },
                     port: 0,
                     audience: String::new(),
+                    resource: String::new(),
                     scopes: Vec::new(),
                 });
             let diagnostics = validate_profile_set(&[("profile.yaml".into(), profile)]);
