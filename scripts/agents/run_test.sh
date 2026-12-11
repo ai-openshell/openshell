@@ -213,3 +213,11 @@ if grep -q 'provider refresh .*fixture-app' "$tmp/openshell.calls"; then
     exit 1
 fi
 echo 'ok - options select providers, and secret refresh material stays off the command line'
+
+# `~/.codex/...` credential paths follow CODEX_HOME; other `~` paths do not.
+eval "$(sed -n '/^expand_home_path() {/,/^}/p' "$SCRIPT_DIR/run.sh")"
+HOME=/home/u
+[[ "$(unset CODEX_HOME; expand_home_path '~/.codex/auth.json')" == /home/u/.codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/.codex/auth.json')" == /x/codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/other/file')" == /home/u/other/file ]]
+echo 'ok - Codex credential paths honour CODEX_HOME'

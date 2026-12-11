@@ -35,6 +35,10 @@ set -eu
 echo "docker $*" >> "$CALLS"
 case "$1" in
     --version) echo 'Docker test stub' ;;
+    info)
+        if [[ "$(basename "$0")" == docker ]]; then exit "${TEST_DOCKER_INFO:-0}"; fi
+        exit "${TEST_PODMAN_INFO:-0}"
+        ;;
     push)
         if [[ "${2:-}" == --digestfile && "${TEST_SKIP_DIGEST:-0}" != 1 ]]; then
             printf '%s\n' "${TEST_PUSH_DIGEST:-sha256:$TEST_DIGEST}" > "$3"
@@ -125,7 +129,7 @@ TEST_PUBLISH=registry.test/team/gator:tag TEST_PUSH_STATUS=1 expect_failure run_
 TEST_PUBLISH=registry.test/team/gator:tag TEST_INSPECT_REPOSITORY=other.test/gator expect_failure run_transport
 TEST_PUBLISH='implicit-tag' expect_failure run_transport
 TEST_PUBLISH=implicit/repository:tag expect_failure run_transport
-TEST_DRIVER=vm expect_failure run_transport
+TEST_DRIVER=windows expect_failure run_transport
 echo 'ok - ambiguous targets, conflicting options, and failed delivery fail closed'
 
 TEST_DRIVER=docker run_transport > "$tmp/out"
@@ -134,3 +138,16 @@ echo 'ok - Docker delivery retains the local-engine path'
 TEST_DRIVER=podman TEST_ENGINE=podman run_transport > "$tmp/out"
 grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
 echo 'ok - Podman delivery retains the local-engine path'
+TEST_DRIVER=vm run_transport > "$tmp/out"
+grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 run_transport > "$tmp/out"
+grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
+echo 'ok - VM delivery builds into the engine the driver reads'
+TEST_DRIVER=vm TEST_ENGINE=podman expect_failure run_transport
+grep -Fq 'does not read' "$tmp/error"
+TEST_DRIVER=vm TEST_ENGINE=docker TEST_DOCKER_INFO=1 expect_failure run_transport
+TEST_DRIVER=vm TEST_DOCKER_INFO=1 TEST_PODMAN_INFO=1 expect_failure run_transport
+grep -Fq 'running Docker or Podman' "$tmp/error"
+echo 'ok - VM delivery refuses an engine whose store the driver does not read'
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_PUBLISH=registry.test/team/gator:tooling run_transport > "$tmp/out"
+echo 'ok - VM registry builds may use either engine'
