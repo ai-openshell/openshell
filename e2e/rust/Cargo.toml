@@ -64,6 +64,8 @@ required-features = ["e2e-gpu"]
 
 [dependencies]
 openshell-crypto = { path = "../../crates/openshell-crypto" }
+rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
