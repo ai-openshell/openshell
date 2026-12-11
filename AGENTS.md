@@ -211,6 +211,7 @@ Create PRs with `gh pr create`, which enables "Allow edits by maintainers" by de
 - Common types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `perf`
 - Sign off on each commit for DCO compliance. Use the `--signoff` option to `git commit` to add the `Signed-off-by` footer to ensure the user's configured email address is used.
 - Never mention Claude or any AI agent in commits, PR descriptions, or issues (no author attribution, no Co-Authored-By, no "Generated with" footers)
+- The `Commit Trailers` workflow checks the no-attribution rule on every pull request.
 
 ## Go SDK
 
