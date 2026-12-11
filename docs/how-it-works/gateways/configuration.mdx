@@ -931,8 +931,9 @@ shutdown redirects still run.
 
 `drain_timeout_secs` accepts 0–3600 seconds. It bounds the wait for existing
 relays after control-session shutdown; zero skips that wait. Streams that remain
-open at the deadline must reconnect. The Helm chart exposes this table through
-`gatewayConfig."openshell.gateway.supervisor_sessions"`. Keep
+open at the deadline must reconnect. The Helm chart omits this table by default;
+set `gatewayConfig."openshell.gateway.supervisor_sessions"` to override the
+binary's defaults. Keep
 `podLifecycle.terminationGracePeriodSeconds` longer than the drain deadline plus
 ownership cleanup. See [gateway rollouts](../../kubernetes/high-availability.mdx#failure-and-rollout-behavior).
 

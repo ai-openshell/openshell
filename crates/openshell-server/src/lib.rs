@@ -378,6 +378,7 @@ pub struct ServerState {
     /// Set once graceful gateway shutdown begins so stream handlers can
     /// distinguish expected transport closes from runtime failures.
     pub(crate) gateway_shutting_down: AtomicBool,
+    pub(crate) gateway_connections: supervisor_drain::GatewayConnections,
     /// Per-session delivery tasks for supervisor configuration.
     pub(crate) config_delivery: config_delivery::ConfigDelivery,
 
@@ -717,6 +718,7 @@ impl ServerState {
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
+            gateway_connections: supervisor_drain::GatewayConnections::default(),
             config_delivery,
             replica_id,
             peer_endpoint,
@@ -1487,13 +1489,19 @@ pub(crate) async fn run_server(
     }
     // Relays own their transport independently of the control session. Keep
     // this runtime alive while the old streams finish on the departing pod.
-    if !state
-        .supervisor_sessions
-        .drain_relays(Duration::from_secs(u64::from(
-            state.supervisor_session_config.drain_timeout_secs,
-        )))
-        .await
-    {
+    let drain_timeout = Duration::from_secs(u64::from(
+        state.supervisor_session_config.drain_timeout_secs,
+    ));
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout;
+    // Pending reverse handshakes still need an HTTP/2 stream. Send GOAWAY
+    // only after the admitted relays finish, then flush their final bytes
+    // within the same deadline.
+    let relays_drained = state.supervisor_sessions.drain_relays(drain_timeout).await;
+    let connections_drained = state
+        .gateway_connections
+        .drain(drain_deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await;
+    if !relays_drained || !connections_drained {
         warn!("Gateway relay drain deadline expired; closing remaining streams");
     }
     compute_cleanup
@@ -1680,8 +1688,11 @@ fn spawn_gateway_connection(
     tls_acceptor: Option<TlsAcceptor>,
     enable_loopback_service_http: bool,
 ) {
+    // Register before spawning so even an unfinished TLS handshake is included.
+    let connection = service.track_connection();
     if let Some(acceptor) = tls_acceptor {
         tokio::spawn(async move {
+            let _connection = connection;
             match classify_connection_protocol(&stream).await {
                 Ok(ConnectionProtocol::PlainHttp)
                     if allow_plaintext_service_http(
@@ -1755,6 +1766,7 @@ fn spawn_gateway_connection(
         });
     } else {
         tokio::spawn(async move {
+            let _connection = connection;
             if let Err(e) = service.serve(stream, ConnectionSource::Peer(addr)).await {
                 if is_benign_connection_close(e.as_ref()) {
                     debug!(error = %e, client = %addr, "Connection closed");

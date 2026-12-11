@@ -39,6 +39,7 @@ use crate::gateway_metrics::{
 };
 use crate::grpc::provider_readiness::ProviderReadinessEvidence;
 use crate::persistence::{ObjectId, ObjectWorkspace};
+use crate::supervisor_drain::{RelayStream, TrackedRelay};
 use crate::supervisor_owner::{
     OWNER_TTL, OwnerError, OwnerGuard, SupervisorOwnerIndex, can_supersede, term_order,
 };
@@ -378,7 +379,7 @@ pub(crate) enum Registration {
 
 /// Holds a oneshot sender that will deliver the upgraded relay stream or a
 /// target-open failure reported by the supervisor.
-type RelayStreamSender = oneshot::Sender<Result<tokio::io::DuplexStream, Status>>;
+type RelayStreamSender = oneshot::Sender<Result<RelayStream, Status>>;
 
 /// Registry of active supervisor sessions and pending relay channels.
 #[derive(Default)]
@@ -496,6 +497,7 @@ impl SupervisorSessionRegistry {
 
     /// Prevent existing HTTP connections from creating new owner records.
     pub(crate) fn close_admission(&self) {
+        let _sessions = self.sessions.lock().unwrap();
         self.admission_closed.store(true, Ordering::Release);
     }
 
@@ -957,13 +959,7 @@ impl SupervisorSessionRegistry {
         &self,
         sandbox_id: &str,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         self.open_relay_with_target(
             sandbox_id,
             relay_open::Target::Ssh(SshRelayTarget {}),
@@ -979,13 +975,7 @@ impl SupervisorSessionRegistry {
         target: relay_open::Target,
         service_id: String,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         let channel_id = Uuid::new_v4().to_string();
         let relay_open = RelayOpen {
             channel_id: channel_id.clone(),
@@ -1001,13 +991,7 @@ impl SupervisorSessionRegistry {
         sandbox_id: &str,
         relay_open: RelayOpen,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         self.open_relay_with_message_until(
             sandbox_id,
             relay_open,
@@ -1025,13 +1009,7 @@ impl SupervisorSessionRegistry {
         relay_open: RelayOpen,
         deadline: tokio::time::Instant,
         wait_for_missing_session: bool,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         if relay_open.channel_id.is_empty() {
             return Err(Status::invalid_argument("relay channel_id is required"));
         }
@@ -1062,6 +1040,9 @@ impl SupervisorSessionRegistry {
                 }
                 let sent = {
                     let sessions = self.sessions.lock().unwrap();
+                    if self.admission_closed.load(Ordering::Acquire) {
+                        return Err(Status::unavailable("gateway is shutting down"));
+                    }
                     if sessions
                         .get(sandbox_id)
                         .is_some_and(|session| session.session_id == session_id && session.handoff != HandoffState::InProgress)
@@ -1187,7 +1168,10 @@ impl SupervisorSessionRegistry {
         let (gateway_stream, supervisor_stream) = tokio::io::duplex(64 * 1024);
 
         // Send the gateway-side stream to the waiter (exec handler or forward handler).
-        if sender.send(Ok(gateway_stream)).is_err() {
+        if sender
+            .send(Ok(TrackedRelay::new(gateway_stream, activity.clone())))
+            .is_err()
+        {
             return Err(Status::internal("relay requester dropped"));
         }
 
@@ -1359,7 +1343,8 @@ async fn handle_relay_stream_inner(
     // Claim the pending relay. Consumes the entry — it cannot be reused.
     let claimed = registry.claim_relay(&channel_id, principal.as_ref())?;
     let inbound_activity = claimed.activity.clone();
-    let outbound_activity = claimed.activity;
+    let outbound_activity = claimed.activity.clone();
+    let response_activity = claimed.activity;
     let sandbox_id = claimed.sandbox_id;
     let supervisor_side = claimed.stream;
     info!(channel_id = %channel_id, sandbox_id = %sandbox_id, "relay stream: claimed pending relay, bridging");
@@ -1445,7 +1430,7 @@ async fn handle_relay_stream_inner(
         }
     });
 
-    let stream = ReceiverStream::new(out_rx);
+    let stream = TrackedRelay::new(ReceiverStream::new(out_rx), response_activity);
     let stream: Pin<
         Box<dyn tokio_stream::Stream<Item = Result<RelayFrame, Status>> + Send + 'static>,
     > = Box::pin(stream);
@@ -1695,13 +1680,7 @@ pub async fn open_routed_relay_with_target(
     target: relay_open::Target,
     service_id: String,
     session_wait_timeout: Duration,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let channel_id = Uuid::new_v4().to_string();
     let relay_open = RelayOpen {
         channel_id: channel_id.clone(),
@@ -1730,8 +1709,8 @@ fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
 /// drops the stream and the supervisor sees it close, as when a caller drops right after a claim.
 fn track_local_relay_claim(
     mut timer: RoutedRequestTimer,
-    mut claimed: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-) -> oneshot::Receiver<Result<tokio::io::DuplexStream, Status>> {
+    mut claimed: oneshot::Receiver<Result<RelayStream, Status>>,
+) -> oneshot::Receiver<Result<RelayStream, Status>> {
     let claim_deadline = tokio::time::Instant::now() + RELAY_PENDING_TIMEOUT;
     let unclaimed = || Status::deadline_exceeded("relay was not claimed in time");
     let (mut forward_tx, forward_rx) = oneshot::channel();
@@ -1778,13 +1757,7 @@ pub async fn open_routed_relay_with_message(
     sandbox_id: &str,
     relay_open: RelayOpen,
     session_wait_timeout: Duration,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let deadline = tokio::time::Instant::now() + session_wait_timeout;
     tokio::time::timeout_at(deadline, async {
         let mut backoff = SESSION_WAIT_INITIAL_BACKOFF;
@@ -2029,13 +2002,7 @@ async fn open_peer_relay(
     owner_peer_endpoint: String,
     sandbox_id: &str,
     relay_open: RelayOpen,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let channel_id = relay_open.channel_id.clone();
     let (relay_tx, relay_rx) = oneshot::channel();
     let stream = connect_peer_relay(state, &owner_peer_endpoint, sandbox_id, relay_open).await?;
@@ -2053,8 +2020,11 @@ async fn connect_peer_relay(
     owner_peer_endpoint: &str,
     sandbox_id: &str,
     relay_open: RelayOpen,
-) -> Result<tokio::io::DuplexStream, Status> {
+) -> Result<RelayStream, Status> {
     let activity = state.supervisor_sessions.relay_activity.track(sandbox_id);
+    if state.gateway_shutting_down.load(Ordering::Acquire) {
+        return Err(Status::unavailable("gateway is shutting down"));
+    }
     let mut timer = RoutedRequestTimer::relay(relay_kind(&relay_open), RelayRoute::Peer);
     let token = state
         .peer_routes
@@ -2083,7 +2053,12 @@ async fn connect_peer_relay(
         .map_err(|_| Status::internal("failed to initialize peer relay stream"))
         .inspect_err(|s| timer.local_error(s))?;
 
-    let result = client.peer_relay(ReceiverStream::new(out_rx)).await;
+    let result = client
+        .peer_relay(TrackedRelay::new(
+            ReceiverStream::new(out_rx),
+            activity.clone(),
+        ))
+        .await;
     // Record the owner's code before the remap below hides it as `unavailable`.
     timer.finish(&result);
     let response = result.map_err(|err| {
@@ -2097,9 +2072,9 @@ async fn connect_peer_relay(
         inbound,
         out_tx,
         sandbox_id.to_string(),
-        activity,
+        activity.clone(),
     );
-    Ok(gateway_stream)
+    Ok(TrackedRelay::new(gateway_stream, activity))
 }
 
 pub async fn handle_peer_relay(
@@ -2163,6 +2138,7 @@ pub async fn handle_peer_relay(
         Err(_) => return Err(Status::deadline_exceeded("relay open timed out")),
     };
 
+    let response_activity = supervisor_stream.lease();
     let (out_tx, out_rx) = mpsc::channel::<Result<PeerRelayFrame, Status>>(16);
     spawn_peer_owner_bridge(
         supervisor_stream,
@@ -2173,7 +2149,10 @@ pub async fn handle_peer_relay(
     );
     let stream: Pin<
         Box<dyn tokio_stream::Stream<Item = Result<PeerRelayFrame, Status>> + Send + 'static>,
-    > = Box::pin(ReceiverStream::new(out_rx));
+    > = Box::pin(TrackedRelay::new(
+        ReceiverStream::new(out_rx),
+        response_activity,
+    ));
     Ok(Response::new(stream))
 }
 
@@ -2243,7 +2222,7 @@ fn spawn_peer_bridge(
 }
 
 fn spawn_peer_owner_bridge(
-    supervisor_stream: tokio::io::DuplexStream,
+    supervisor_stream: RelayStream,
     mut inbound: tonic::Streaming<PeerRelayFrame>,
     out_tx: mpsc::Sender<Result<PeerRelayFrame, Status>>,
     sandbox_id: String,
@@ -3391,6 +3370,42 @@ async fn handle_supervisor_message(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn shutdown_rejects_fresh_relays_but_preserves_pending_claims() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, _rx) = mpsc::channel(8);
+        registry.register("sandbox".into(), "session".into(), tx, make_shutdown());
+        let (channel, consumer) = registry
+            .open_relay("sandbox", Duration::from_secs(1))
+            .await
+            .unwrap();
+        registry.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            registry
+                .open_relay("sandbox", Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        let claimed = registry
+            .claim_relay(&channel, Some(&sandbox_principal("sandbox")))
+            .unwrap();
+        let mut producer = claimed.stream;
+        let mut consumer = consumer.await.unwrap().unwrap();
+        producer.write_all(b"final").await.unwrap();
+        producer.shutdown().await.unwrap();
+        drop(producer);
+        drop(claimed.activity);
+        assert!(!registry.drain_relays(Duration::from_millis(1)).await);
+        let mut data = Vec::new();
+        consumer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"final");
+        drop(consumer);
+        assert!(registry.drain_relays(Duration::from_secs(1)).await);
+    }
+
     #[tokio::test]
     async fn idle_handoff_fences_new_relays_and_leaves_busy_sessions_alone() {
         let registry = SupervisorSessionRegistry::new();
@@ -5176,7 +5191,7 @@ mod tests {
     fn claim_relay_receiver_dropped_returns_internal() {
         let metrics = MetricsCapture::install();
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<RelayStream, Status>>();
         drop(relay_rx); // Gateway-side waiter has given up already.
         registry.pending_relays.lock().unwrap().insert(
             "ch-1".to_string(),
@@ -5197,7 +5212,7 @@ mod tests {
     #[tokio::test]
     async fn claim_relay_connects_both_ends() {
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<RelayStream, Status>>();
         registry.pending_relays.lock().unwrap().insert(
             "ch-io".to_string(),
             pending_relay("sbx-test", relay_tx, Instant::now()),
@@ -5729,7 +5744,7 @@ mod tests {
         ))
     }
 
-    type RelayClaim = Result<tokio::io::DuplexStream, Status>;
+    type RelayClaim = Result<RelayStream, Status>;
 
     fn tracked_local_relay() -> (oneshot::Sender<RelayClaim>, oneshot::Receiver<RelayClaim>) {
         let (claim_tx, claim_rx) = oneshot::channel();
@@ -5742,7 +5757,12 @@ mod tests {
         let metrics = MetricsCapture::install();
         let (claim_tx, forwarded) = tracked_local_relay();
         let (stream, _peer) = tokio::io::duplex(64);
-        claim_tx.send(Ok(stream)).unwrap();
+        claim_tx
+            .send(Ok(TrackedRelay::new(
+                stream,
+                Arc::new(crate::supervisor_drain::RelayActivity::default()).track("test"),
+            )))
+            .unwrap();
         forwarded.await.unwrap().unwrap();
         assert_eq!(local_relay_outcome(&metrics, "success", "ok"), Some(1));
         assert!(!metrics.render().contains("local_error"));

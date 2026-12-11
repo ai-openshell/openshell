@@ -663,11 +663,8 @@ for peer identity policies, multi-node registrations, and authorization.
 | gateway.image.repository | string | `"ai-openshell/gateway"` | Gateway image repository. |
 | gateway.image.tag | string | `""` | Gateway image tag. Defaults to the chart appVersion when empty. |
 | gateway.listenAddress | string | `"0.0.0.0"` | Gateway listener IP. Use `::` for IPv6. |
-| gatewayConfig | object | `{"openshell":{"version":2},"openshell.gateway":{"enable_gateway_service_routing":false},"openshell.gateway.supervisor_sessions":{"drain_timeout_secs":30,"rebalance_enabled":true,"rebalance_interval_secs":10}}` | Non-secret gateway application configuration. Top-level keys name TOML tables and are rendered into the mounted gateway.toml file. Kubernetes resource inputs remain outside this map; template expressions derive the corresponding runtime values from their resource owner. |
+| gatewayConfig | object | `{"openshell":{"version":2},"openshell.gateway":{"enable_gateway_service_routing":false}}` | Non-secret gateway application configuration. Top-level keys name TOML tables and are rendered into the mounted gateway.toml file. Kubernetes resource inputs remain outside this map; template expressions derive the corresponding runtime values from their resource owner. |
 | gatewayConfig."openshell.gateway".enable_gateway_service_routing | bool | `false` | Opt in to gateway-mediated sandbox service URLs and forwarding. Disabled for Kubernetes; configure application-listener ingress or explicitly enable this path. |
-| gatewayConfig."openshell.gateway.supervisor_sessions".drain_timeout_secs | int | `30` | Maximum relay drain time after control handoff. Leave additional pod termination time for ownership cleanup. |
-| gatewayConfig."openshell.gateway.supervisor_sessions".rebalance_enabled | bool | `true` | Gradually transfer idle supervisor sessions after gateway scale-out. |
-| gatewayConfig."openshell.gateway.supervisor_sessions".rebalance_interval_secs | int | `10` | Seconds between transfers per gateway and minimum membership stabilization time. |
 | global.image.pullPolicy | string | `"IfNotPresent"` | Shared OpenShell image pull policy. Individual image pull policies take precedence. |
 | global.image.registry | string | `"quay.io"` | Shared OpenShell image registry. Individual image registries take precedence. |
 | global.image.tag | string | `""` | Shared OpenShell image tag. Defaults to the chart appVersion when empty. |
