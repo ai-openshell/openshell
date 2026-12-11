@@ -696,7 +696,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
         SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
     };
 
-    assert!(OpenShellBackendSetup.decode(b"{}").is_err());
+    assert!(OpenShellBackendSetup::default().decode(b"{}").is_err());
     let setup = TestSetup::new();
     let mut descriptor = SandboxRuntimeDescriptor {
         boundary_id: setup.sandbox_id.clone(),
@@ -732,7 +732,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
                 .insert("vm.generation".into(), "generation-1".into());
         }
         let selected = SelectedBackend::select(
-            &OpenShellBackendSetup,
+            &OpenShellBackendSetup::default(),
             descriptor.backend_descriptor().unwrap(),
             Some(openshell_sandbox_backend::BACKEND_NAME),
             Some(&setup.sandbox_id),

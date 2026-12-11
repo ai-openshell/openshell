@@ -975,6 +975,25 @@ impl SharedHost {
         dir: &Path,
     ) -> Result<(crate::SandboxInstanceBindings, SandboxInstanceBody), ControlError> {
         let failure = |error: miette::Report| ControlError::Unavailable(error.to_string());
+        // Share one GatewayCredentials across Join redemption, supervision,
+        // log push, and renewal so renewal loops never compete on the same JWT.
+        let gateway_credentials =
+            openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&registration.auth)
+                .map_err(failure)?;
+        let bootstrap = registration
+            .bootstrap
+            .map(|config| {
+                let redemption = Arc::new(crate::JoinTokenRedemption::new(
+                    openshell_core::grpc_client::GatewayEndpoint::new(
+                        self.gateway_endpoint.as_str(),
+                        gateway_credentials.clone(),
+                    ),
+                    config.config.generation.clone(),
+                ));
+                openshell_sandbox_backend::bootstrap::Exchange::new(config, redemption)
+                    .map_err(ControlError::Invalid)
+            })
+            .transpose()?;
         let main_process =
             openshell_core::sandbox_env::MainProcessConfig::decode(&registration.main_process_spec)
                 .map_err(ControlError::Invalid)?;
@@ -1056,7 +1075,8 @@ impl SharedHost {
         let mut setup = crate::backend_setup::RoutedBackendSetup::new(
             self.router.clone(),
             registration.route.clone(),
-        );
+        )
+        .with_bootstrap(bootstrap);
         if let Some(prepared) = self
             .prepared
             .lock()
@@ -1065,8 +1085,13 @@ impl SharedHost {
         {
             setup = setup.with_prepared_route(prepared.route.clone());
         }
-        crate::sandbox_instance_host::sandbox_instance_launch(Box::new(setup), config, dir)
-            .map_err(failure)
+        crate::sandbox_instance_host::sandbox_instance_launch(
+            Box::new(setup),
+            config,
+            gateway_credentials,
+            dir,
+        )
+        .map_err(failure)
     }
 }
 

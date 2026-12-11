@@ -278,6 +278,66 @@ fn validate_sandbox_policy_size(spec: &SandboxSpec) -> Result<(), Status> {
     Ok(())
 }
 
+/// Space reserved in a shared supervisor launch record outside the workload
+/// environment/command and OTLP telemetry credentials (`BoundaryConfig` metadata,
+/// `JoinServerConfig`, proxy CA, session JWTs, and JSON framing).
+const LAUNCH_MATERIAL_FIXED_OVERHEAD_BYTES: usize = 128 * 1024;
+
+/// Maximum encoded workload bytes admitted given `otlp_auth_encoded_bytes` of
+/// configured supervisor OTLP telemetry credentials.
+pub(super) fn max_launch_workload_bytes(otlp_auth_encoded_bytes: usize) -> usize {
+    openshell_core::sandbox_env::MAX_LAUNCH_WORKLOAD_BYTES.min(
+        openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES.saturating_sub(
+            LAUNCH_MATERIAL_FIXED_OVERHEAD_BYTES.saturating_add(otlp_auth_encoded_bytes),
+        ),
+    )
+}
+
+/// Reject a merged environment and command that would not fit in a shared
+/// supervisor launch record once encoded alongside configured telemetry
+/// credentials. Called when admitting new or modified launch input so
+/// metadata-only updates and provider attachments on pre-upgrade sandboxes keep
+/// working.
+pub(super) fn validate_launch_workload_size(
+    spec: &SandboxSpec,
+    otlp_auth_encoded_bytes: usize,
+) -> Result<(), Status> {
+    use openshell_core::sandbox_env::{
+        MainProcessConfig, launch_workload_encoded_size, merged_workload_environment,
+    };
+    let no_template_environment = std::collections::HashMap::new();
+    let environment = merged_workload_environment(
+        spec.template
+            .as_ref()
+            .map_or(&no_template_environment, |template| &template.environment),
+        &spec.environment,
+    );
+    let main_process = if spec.command.is_empty() {
+        MainProcessConfig::scratch()
+    } else {
+        MainProcessConfig {
+            version: MainProcessConfig::VERSION,
+            command: spec.command.clone(),
+            tty: spec.tty,
+            // The driver may set this; `false` is the longer encoding.
+            await_main_process_attachment: false,
+        }
+    };
+    let size = launch_workload_encoded_size(&environment, &main_process)
+        .map_err(|_| Status::internal("encode sandbox launch input"))?;
+    let limit = max_launch_workload_bytes(otlp_auth_encoded_bytes);
+    if size > limit {
+        return Err(invalid_argument(
+            "spec",
+            format!(
+                "sandbox environment and command exceed the {limit} byte \
+                 launch limit once encoded ({size} bytes)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_main_process_command(command: &[String]) -> Result<(), Status> {
     if command.len() > MAX_MAIN_PROCESS_ARGS {
         return Err(invalid_argument(
@@ -1462,6 +1522,147 @@ mod tests {
         let err = validate_sandbox_spec("ok", &spec).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("value"));
+    }
+
+    /// `count` entries of `value_len` bytes each, all `fill`, named `{prefix}{i}`.
+    fn env_map(
+        prefix: &str,
+        count: usize,
+        value_len: usize,
+        fill: char,
+    ) -> HashMap<String, String> {
+        (0..count)
+            .map(|i| (format!("{prefix}{i}"), fill.to_string().repeat(value_len)))
+            .collect()
+    }
+
+    #[test]
+    fn validate_launch_workload_size_accepts_plain_template_and_request_environments_at_their_limits()
+     {
+        let spec = SandboxSpec {
+            environment: env_map("REQ_", 32, 8000, 'a'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 32, 8000, 'b'),
+                ..Default::default()
+            }),
+            command: vec!["/bin/sh".to_string(), "c".repeat(MAX_EXEC_ARG_LEN)],
+            ..Default::default()
+        };
+        assert!(validate_sandbox_spec("ok", &spec).is_ok());
+        assert!(validate_launch_workload_size(&spec, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_launch_workload_size_rejects_oversized_encoded_env_without_blocking_legacy_spec_updates()
+     {
+        // Each map passes its own size limit, but JSON escapes every control
+        // character to six bytes in the shared supervisor launch record.
+        let spec = SandboxSpec {
+            environment: env_map("REQ_", 16, 8000, '\u{1}'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 16, 8000, '\u{1}'),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Provider attachment and metadata-only updates on pre-upgrade sandboxes
+        // call `validate_sandbox_spec` without `validate_launch_workload_size`.
+        assert!(validate_sandbox_spec("ok", &spec).is_ok());
+        let err = validate_launch_workload_size(&spec, 0).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("launch limit"), "{}", err.message());
+    }
+
+    #[test]
+    fn validate_launch_workload_size_counts_request_overrides_once() {
+        // Request entries replace template entries with the same key.
+        let shared = env_map("SAME_", 12, 8000, '\u{1}');
+        let spec = SandboxSpec {
+            environment: shared.clone(),
+            template: Some(SandboxTemplate {
+                environment: shared,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_launch_workload_size(&spec, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_launch_workload_size_accounts_for_configured_telemetry_credentials() {
+        use openshell_core::jwt::{
+            OtlpClientIdentity, OtlpTlsMaterial, SecretOtlpHeaders, SecretPrivateKeyPem,
+        };
+
+        // Large supported OTLP telemetry credentials: 3 collectors with 60 KiB
+        // headers + 180 KiB of TLS PEMs (> 350 KiB once JSON-encoded).
+        let headers = crate::otel_tracing::SupervisorOtlpHeaders {
+            traces: Some(SecretOtlpHeaders::new(format!(
+                "authorization={}",
+                "t".repeat(60_000)
+            ))),
+            ocsf: Some(SecretOtlpHeaders::new(format!(
+                "authorization={}",
+                "o".repeat(60_000)
+            ))),
+            agent: Some(SecretOtlpHeaders::new(format!(
+                "authorization={}",
+                "a".repeat(60_000)
+            ))),
+        };
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            "A".repeat(60_000)
+        );
+        let tls = crate::otel_tracing::SupervisorOtlpTls {
+            materials: vec![OtlpTlsMaterial {
+                ca_pem: Some(pem.clone()),
+                client: Some(OtlpClientIdentity {
+                    cert_pem: pem.clone(),
+                    key_pem: SecretPrivateKeyPem::new(pem),
+                }),
+            }],
+            traces: Some(0),
+            ocsf: Some(0),
+            agent: Some(0),
+        };
+        let otlp_bytes = [&headers.traces, &headers.ocsf, &headers.agent]
+            .into_iter()
+            .flatten()
+            .map(|secret| serde_json::to_vec(secret.expose_secret()).unwrap().len())
+            .sum::<usize>()
+            + serde_json::to_vec(&tls.materials).unwrap().len();
+        assert!(
+            otlp_bytes > 350 * 1024,
+            "expected large OTLP credentials, got {otlp_bytes}"
+        );
+
+        // A ~570 KiB workload fits without telemetry, but is rejected once the
+        // real OTLP credentials shrink the remaining space in the 1 MiB record.
+        let over_spec = SandboxSpec {
+            environment: env_map("REQ_", 32, 8000, 'a'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 32, 8000, 'b'),
+                ..Default::default()
+            }),
+            command: vec!["/bin/sh".to_string(), "c".repeat(56_000)],
+            ..Default::default()
+        };
+        assert!(validate_launch_workload_size(&over_spec, 0).is_ok());
+        assert!(validate_launch_workload_size(&over_spec, otlp_bytes).is_err());
+
+        // A workload within the telemetry-adjusted budget is accepted and leaves
+        // room for fixed overhead + the real encoded OTLP credentials.
+        let near_spec = SandboxSpec {
+            environment: env_map("REQ_", 32, 8000, 'a'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 24, 8000, 'b'),
+                ..Default::default()
+            }),
+            command: vec!["/bin/sh".to_string(), "c".repeat(20_000)],
+            ..Default::default()
+        };
+        validate_launch_workload_size(&near_spec, otlp_bytes).unwrap();
     }
 
     #[test]

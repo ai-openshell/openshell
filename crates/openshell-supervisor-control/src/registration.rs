@@ -21,7 +21,19 @@ use serde::{Deserialize, Serialize};
 use crate::proto::SandboxInstanceAssignment;
 
 /// Largest launch material one assignment may carry.
-pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
+///
+/// The gateway admits at most `sandbox_env::MAX_LAUNCH_WORKLOAD_BYTES` of
+/// encoded environment and main-process spec; the remainder holds the
+/// boundary configuration, Join material, and credentials (up to 256 KiB of
+/// collector TLS files and headers). Matches Kubernetes' 1 MiB Secret limit
+/// and `bootstrap::MAX_CONFIG_BYTES`.
+pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 1024 * 1024;
+/// Room reserved outside the workload input for everything else in the record.
+const LAUNCH_MATERIAL_NON_WORKLOAD_BYTES: usize = 384 * 1024;
+const _: () = assert!(
+    openshell_core::sandbox_env::MAX_LAUNCH_WORKLOAD_BYTES + LAUNCH_MATERIAL_NON_WORKLOAD_BYTES
+        <= MAX_LAUNCH_MATERIAL_BYTES
+);
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
 /// stop before cancelling the instance.
 pub const INSTANCE_REMOVAL_GRACE: Duration = Duration::from_secs(20);
@@ -107,6 +119,9 @@ pub struct SandboxInstanceRegistration {
     pub sandbox_name: String,
     /// Supervisor-side launch descriptor using the routed transport.
     pub runtime_descriptor: SandboxRuntimeDescriptor,
+    /// Launch-pinned bootstrap served through this instance's routed listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<openshell_sandbox_backend::bootstrap::JoinServerConfig>,
     /// Gateway-issued credentials for exactly this generation.
     pub auth: openshell_core::jwt::SupervisorAuthBundle,
     /// Encoded `MainProcessConfig` for the canonical process.
@@ -254,6 +269,16 @@ impl SandboxInstanceRegistration {
                 "launch credentials do not match the runtime generation",
             ));
         }
+        if let Some(bootstrap) = &self.bootstrap
+            && (bootstrap.config.boundary_id != descriptor.boundary_id
+                || bootstrap.config.generation != descriptor.generation
+                || bootstrap.config.session_id != descriptor.session_id
+                || bootstrap.config.auth_epoch != self.auth.auth_epoch)
+        {
+            return Err(RegistrationError::new(
+                "bootstrap does not match the runtime generation",
+            ));
+        }
         self.auth
             .validate()
             .map_err(|error| RegistrationError::new(error.to_string()))?;
@@ -351,5 +376,176 @@ mod tests {
                 .to_string()
                 .contains("too large")
         );
+    }
+
+    #[test]
+    /// The largest workload input the gateway admits must fit in a shared
+    /// assignment alongside the Join bootstrap and credentials, and survive
+    /// the round trip. Control characters are the worst case: JSON escapes
+    /// each as six bytes, and seven inside the doubly encoded process spec.
+    fn shared_assignment_accepts_largest_admitted_workload_with_join_bootstrap() {
+        use openshell_core::sandbox_env::{
+            MAX_LAUNCH_WORKLOAD_BYTES, MainProcessConfig, launch_workload_encoded_size,
+        };
+        use openshell_sandbox_backend::boundary_protocol::{
+            BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxTlsClientConfig,
+            SandboxTlsServerConfig,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        use std::path::PathBuf;
+
+        let route = "rt-0123456789abcdef".to_string();
+        let generation = "gen-large-env".to_string();
+        let session_id = openshell_core::SandboxSessionId::new();
+        let session_rotation = openshell_core::jwt::SessionRotation::new(1).unwrap();
+        let auth_epoch = openshell_core::jwt::CredentialEpoch::new(1).unwrap();
+        let workload_identity = serde_json::from_value(serde_json::json!({
+            "uid": 1000,
+            "gid": 1000,
+            "supplementary_gids": [],
+            "source": "test",
+            "resource_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        let provisioning_evidence = serde_json::from_value(serde_json::json!({
+            "generation": generation,
+            "evidence_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        let main_process = MainProcessConfig {
+            version: MainProcessConfig::VERSION,
+            command: vec!["/bin/sh".to_string(), "\u{1}".repeat(32 * 1024)],
+            tty: false,
+            await_main_process_attachment: false,
+        };
+        let mut child_env = HashMap::from([("BIG_PAYLOAD".to_string(), String::new())]);
+        let unpadded = launch_workload_encoded_size(&child_env, &main_process).unwrap();
+        child_env.insert(
+            "BIG_PAYLOAD".to_string(),
+            "\u{1}".repeat((MAX_LAUNCH_WORKLOAD_BYTES - unpadded) / 6),
+        );
+        let workload_size = launch_workload_encoded_size(&child_env, &main_process).unwrap();
+        assert!(workload_size <= MAX_LAUNCH_WORKLOAD_BYTES);
+        assert!(workload_size > MAX_LAUNCH_WORKLOAD_BYTES - 6);
+        let boundary_config = BoundaryConfig {
+            boundary_id: "sandbox-large-env".to_string(),
+            generation: generation.clone(),
+            session_id,
+            session_rotation,
+            auth_epoch,
+            gateway_id: "gw-test".to_string(),
+            verification_keys: vec![GatewayVerificationKey {
+                key_id: "k1".to_string(),
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n"
+                    .to_string(),
+            }],
+            listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: "openshell-supervisor.internal".to_string(),
+                addresses: vec!["127.0.0.1:18443".parse().unwrap()],
+                tls: SandboxTlsServerConfig {
+                    certificate_chain_path: PathBuf::from("/.openshell/state/bootstrap/tls.crt"),
+                    private_key_path: PathBuf::from("/.openshell/state/bootstrap/tls.key"),
+                },
+                route: Some(route.clone()),
+            },
+            resource_claims: BTreeMap::new(),
+            resource_claim_files: BTreeMap::new(),
+            workload_identity,
+            provisioning_evidence,
+            child_env: child_env.clone(),
+        };
+        let (_, join_server) = openshell_sandbox_backend::bootstrap::provision(
+            boundary_config,
+            "127.0.0.1:18443".to_string(),
+            route.clone(),
+            openshell_core::jwt::JOIN_TOKEN_TTL,
+        )
+        .unwrap();
+        let tls =
+            openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(session_id)
+                .unwrap();
+        let mut auth: openshell_core::jwt::SupervisorAuthBundle =
+            serde_json::from_value(serde_json::json!({
+                "session_id": session_id,
+                "runtime_generation": generation,
+                "session_rotation": 1,
+                "auth_epoch": 1,
+                "gateway_token": "test-gateway-token",
+                "gateway_expires_at": 0,
+                "sandbox_token": "test-bound-sandbox-token",
+                "sandbox_expires_at": 0
+            }))
+            .unwrap();
+        // Include 256 KiB of real OTLP telemetry headers + TLS PEMs alongside
+        // the maximum 640 KiB worst-case workload to verify the full 1 MiB budget.
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            "A".repeat(48 * 1024)
+        );
+        auth.traces_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "t".repeat(32 * 1024)
+        )));
+        auth.ocsf_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "o".repeat(32 * 1024)
+        )));
+        auth.agent_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "a".repeat(32 * 1024)
+        )));
+        auth.otlp_tls = vec![openshell_core::jwt::OtlpTlsMaterial {
+            ca_pem: Some(pem.clone()),
+            client: Some(openshell_core::jwt::OtlpClientIdentity {
+                cert_pem: pem.clone(),
+                key_pem: openshell_core::jwt::SecretPrivateKeyPem::new(pem),
+            }),
+        }];
+        auth.traces_otlp_tls = Some(0);
+        auth.ocsf_otlp_tls = Some(0);
+        auth.agent_otlp_tls = Some(0);
+        let registration = SandboxInstanceRegistration {
+            route: route.clone(),
+            sandbox_id: "sandbox-large-env".to_string(),
+            sandbox_name: "large-env".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: "sandbox-large-env".to_string(),
+                generation,
+                session_id,
+                transport: SandboxTransport::RuntimeInitiatedRouted {
+                    authority: "openshell-supervisor.internal".to_string(),
+                    route,
+                },
+                workload_identity: join_server.config.workload_identity.clone(),
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: BTreeMap::new(),
+                provisioning_evidence: join_server.config.provisioning_evidence.clone(),
+            },
+            bootstrap: Some(join_server),
+            auth,
+            main_process_spec: serde_json::to_string(&main_process).unwrap(),
+            workdir: None,
+            container_image: "sandbox:latest".to_string(),
+            proxy_ca: ProxyCaMaterial {
+                certificate_pem: tls.certificate_chain_pem,
+                private_key_pem: SecretPem::new(tls.private_key_pem),
+            },
+            trace_context: None,
+        };
+
+        let assignment = registration.to_assignment().unwrap();
+        assert!(assignment.launch_material.len() <= MAX_LAUNCH_MATERIAL_BYTES);
+        let decoded = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        assert_eq!(
+            MainProcessConfig::decode(&decoded.main_process_spec).unwrap(),
+            main_process
+        );
+        assert_eq!(decoded.bootstrap.unwrap().config.child_env, child_env);
+        assert!(decoded.auth.traces_otlp_headers.is_some());
+        assert_eq!(decoded.auth.otlp_tls.len(), 1);
     }
 }

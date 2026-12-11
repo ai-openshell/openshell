@@ -126,6 +126,8 @@ mod linux {
     const RUNTIME_DIAL_BACKOFF_MIN: Duration = Duration::from_millis(100);
     const RUNTIME_DIAL_BACKOFF_MAX: Duration = Duration::from_secs(2);
     /// A spare that dies this quickly without being claimed counts as a failure.
+    // Refresh unused spares well before their one-hour reconnect token expires.
+    const RUNTIME_SPARE_REFRESH: Duration = Duration::from_mins(30);
     const RUNTIME_SPARE_MIN_LIFETIME: Duration = Duration::from_secs(1);
     /// How long a retired connection may take to shut down gracefully before
     /// its transport is dropped.
@@ -299,23 +301,125 @@ mod linux {
         config_path: &Path,
         qualification: crate::RuntimeQualification,
     ) -> Result<(), String> {
+        run_boundary_source(Some(config_path), qualification)
+    }
+
+    pub fn run_remote_boundary(qualification: crate::RuntimeQualification) -> Result<(), String> {
+        run_boundary_source(None, qualification)
+    }
+
+    enum StagedLaunchFile {
+        Join(openshell_sandbox_backend::bootstrap::Credentials),
+        Config(Box<BoundaryConfig>),
+    }
+
+    fn decode_staged_launch_file(bytes: &[u8], path: &Path) -> Result<StagedLaunchFile, String> {
+        if bytes.len() <= 16384
+            && let Ok(credentials) =
+                serde_json::from_slice::<openshell_sandbox_backend::bootstrap::Credentials>(bytes)
+        {
+            return Ok(StagedLaunchFile::Join(credentials));
+        }
+        let config: BoundaryConfig = serde_json::from_slice(bytes)
+            .map_err(|error| format!("decode boundary config {}: {error}", path.display()))?;
+        Ok(StagedLaunchFile::Config(Box::new(config)))
+    }
+
+    /// Launch from a driver-staged bootstrap file. Accepts either a Join
+    /// credentials envelope (for upgraded local containers whose command still
+    /// passes `--bootstrap` or `launch-capability-free`) or a legacy
+    /// `BoundaryConfig` file (warm-pool prepared Pods and pre-Join drivers).
+    pub fn run_bootstrap_boundary(
+        config_path: &Path,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
         install_boundary_signal_handlers()?;
         make_boundary_nondumpable()?;
         disable_core_dumps()?;
         let bytes = std::fs::read(config_path)
             .map_err(|error| format!("read boundary config {}: {error}", config_path.display()))?;
-        let config: BoundaryConfig = serde_json::from_slice(&bytes).map_err(|error| {
-            format!("decode boundary config {}: {error}", config_path.display())
-        })?;
+        match decode_staged_launch_file(&bytes, config_path)? {
+            StagedLaunchFile::Join(credentials) => {
+                std::fs::remove_file(config_path)
+                    .map_err(|error| format!("consume runtime launch credentials: {error}"))?;
+                run_join_credentials(credentials, qualification)
+            }
+            StagedLaunchFile::Config(config) => {
+                validate_config(&config)?;
+                validate_runtime_resource_claims(&config)?;
+                validate_running_identity(
+                    &config.workload_identity,
+                    allows_runtime_supplementary_groups(&config),
+                )?;
+                std::fs::remove_file(config_path).map_err(|error| {
+                    format!("consume boundary config {}: {error}", config_path.display())
+                })?;
+                start_boundary_runtime(*config, None, None, qualification)
+            }
+        }
+    }
+
+    fn run_boundary_source(
+        config_path: Option<&Path>,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
+        use openshell_sandbox_backend::bootstrap;
+        install_boundary_signal_handlers()?;
+        make_boundary_nondumpable()?;
+        disable_core_dumps()?;
+        let credentials = if let Some(path) = config_path {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            File::open(path)
+                .map_err(|_| "open runtime launch credentials")?
+                .take(16385)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "read runtime launch credentials")?;
+            if bytes.len() > 16384 {
+                return Err("runtime launch credentials exceed limit".into());
+            }
+            let credentials: bootstrap::Credentials =
+                serde_json::from_slice(&bytes).map_err(|_| "decode runtime launch credentials")?;
+            std::fs::remove_file(path)
+                .map_err(|error| format!("consume runtime launch credentials: {error}"))?;
+            credentials
+        } else {
+            let input = |name| std::env::var(name).map_err(|_| format!("missing {name}"));
+            bootstrap::Credentials {
+                address: input(bootstrap::ADDRESS_ENV)?,
+                join_token: input(bootstrap::TOKEN_ENV)?,
+            }
+        };
+        run_join_credentials(credentials, qualification)
+    }
+
+    fn run_join_credentials(
+        credentials: openshell_sandbox_backend::bootstrap::Credentials,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
+        let bootstrap = openshell_sandbox_backend::bootstrap::Client::new(credentials)?;
+        let (config, connection) = {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("create runtime bootstrap: {error}"))?;
+            runtime.block_on(bootstrap.bootstrap())?
+        };
         validate_config(&config)?;
         validate_runtime_resource_claims(&config)?;
         validate_running_identity(
             &config.workload_identity,
             allows_runtime_supplementary_groups(&config),
         )?;
-        std::fs::remove_file(config_path).map_err(|error| {
-            format!("consume boundary config {}: {error}", config_path.display())
-        })?;
+        start_boundary_runtime(config, Some(bootstrap), Some(connection), qualification)
+    }
+
+    fn start_boundary_runtime(
+        config: BoundaryConfig,
+        bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Client>>,
+        initial_control: Option<openshell_sandbox_backend::bootstrap::Detached>,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
         crate::process::install_boundary_user_environment(config.child_env.clone())?;
         crate::sandbox::apply_supervisor_startup_hardening()
             .map_err(|error| format!("install sandbox process prelude: {error}"))?;
@@ -347,13 +451,16 @@ mod linux {
             .enable_all()
             .build()
             .map_err(|error| format!("create boundary process runtime: {error}"))?;
-        let runtime = Arc::new(BoundaryRuntime::new(
+        let mut runtime = BoundaryRuntime::new(
             config.clone(),
             process_runtime.handle().clone(),
             network_broker,
             launcher,
             qualification,
-        )?);
+        )?;
+        runtime.bootstrap = bootstrap;
+        runtime.initial_control = Mutex::new(initial_control);
+        let runtime = Arc::new(runtime);
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
 
@@ -795,22 +902,56 @@ mod linux {
     }
 
     /// Runtime-initiated control: dial the supervisor instead of listening.
-    /// TLS server and gRPC server roles are the same as for a listener.
+    /// The joined sandbox is the TLS client and the gRPC server.
     fn serve_runtime_initiated(
         config: &BoundaryListenerConfig,
         tls: &openshell_sandbox_backend::boundary_protocol::SandboxTlsServerConfig,
         runtime: Arc<BoundaryRuntime>,
     ) -> Result<(), String> {
-        let server_config = Arc::new(
-            load_tls_server_config(tls)
-                .map_err(|error| format!("load boundary TLS identity: {error}"))?,
-        );
+        let server_config = if runtime.bootstrap.is_some() {
+            None
+        } else {
+            Some(Arc::new(load_tls_server_config(tls).map_err(|error| {
+                format!("load boundary TLS identity: {error}")
+            })?))
+        };
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let initial_control = lock(&runtime.initial_control).take();
+        if let Some(connection) = initial_control {
+            let member = connection.member;
+            let client = runtime
+                .bootstrap
+                .as_ref()
+                .ok_or("missing runtime bootstrap client")?;
+            let stream = runtime
+                .process_runtime
+                .block_on(connection.attach(client))?;
+            let established = ControlStream::Tls {
+                stream,
+                runtime: runtime.process_runtime.clone(),
+            };
+            let runtime = runtime.clone();
+            let active_connections = active_connections.clone();
+            runtime.process_runtime.clone().spawn(async move {
+                if let Err(error) = serve_authenticated_connection(
+                    established,
+                    runtime,
+                    active_connections,
+                    None,
+                    member,
+                )
+                .await
+                {
+                    tracing::debug!(%error, "Initial runtime control connection ended");
+                }
+            });
+        }
         tracing::info!(?config, "Boundary control dialer ready");
         let dialer = runtime.process_runtime.spawn(run_runtime_initiated_control(
             config.clone(),
             server_config,
             runtime.clone(),
-            Arc::new(AtomicUsize::new(0)),
+            active_connections,
         ));
         loop {
             if let Some(result) = take_termination(&runtime) {
@@ -833,7 +974,7 @@ mod linux {
     /// describes.
     async fn run_runtime_initiated_control(
         config: BoundaryListenerConfig,
-        server_config: Arc<rustls::ServerConfig>,
+        server_config: Option<Arc<rustls::ServerConfig>>,
         runtime: Arc<BoundaryRuntime>,
         active_connections: Arc<AtomicUsize>,
     ) {
@@ -867,13 +1008,9 @@ mod linux {
                             "supervisor dial timed out",
                         ))
                     }) {
-                    Ok(stream) => ControlStream::PendingTls {
-                        stream,
-                        server_config: server_config.clone(),
-                    }
-                    .establish_async(&runtime.process_runtime)
-                    .await
-                    .map_err(|error| format!("authenticate boundary transport: {error}")),
+                    Ok(stream) => authenticate_runtime_stream(stream, &server_config, &runtime)
+                        .await
+                        .map_err(|error| format!("authenticate boundary transport: {error}")),
                     Err(error) => Err(format!("dial supervisor: {error}")),
                 };
             let healthy = match established {
@@ -919,7 +1056,9 @@ mod linux {
         let now = tokio::time::Instant::now();
         if now >= *warn_at.get_or_insert(now + RUNTIME_DIAL_WARNING_INTERVAL) {
             *warn_at = Some(now + RUNTIME_DIAL_WARNING_INTERVAL);
-            tracing::warn!(%error, "Runtime-initiated control cannot reach the supervisor; retrying");
+            tracing::warn!(
+                "Runtime-initiated control cannot reach the supervisor; retrying: {error}"
+            );
         } else {
             tracing::debug!(%error, "Runtime-initiated control dial failed; retrying");
         }
@@ -1064,7 +1203,7 @@ mod linux {
     /// routing.
     async fn run_routed_runtime_control(
         pool: SupervisorRoute,
-        server_config: Arc<rustls::ServerConfig>,
+        server_config: Option<Arc<rustls::ServerConfig>>,
         runtime: Arc<BoundaryRuntime>,
         active_connections: Arc<AtomicUsize>,
         discovery_interval: Duration,
@@ -1151,7 +1290,7 @@ mod linux {
     async fn discover_route_owner(
         pool: &SupervisorRoute,
         spares: &mut RouteSpares,
-        server_config: &Arc<rustls::ServerConfig>,
+        server_config: &Option<Arc<rustls::ServerConfig>>,
         runtime: &Arc<BoundaryRuntime>,
         active_connections: &Arc<AtomicUsize>,
     ) {
@@ -1187,19 +1326,52 @@ mod linux {
         }
     }
 
+    async fn authenticate_runtime_stream(
+        stream: PlainControlStream,
+        server_config: &Option<Arc<rustls::ServerConfig>>,
+        runtime: &Arc<BoundaryRuntime>,
+    ) -> io::Result<ControlStream> {
+        if let Some(client) = &runtime.bootstrap {
+            let raw = {
+                let _guard = runtime.process_runtime.enter();
+                stream.into_tokio()?
+            };
+            let (stream, config) = client.authenticate(raw).await.map_err(io::Error::other)?;
+            if config.is_some() {
+                return Err(io::Error::other(
+                    "session reconnect returned bootstrap configuration",
+                ));
+            }
+            Ok(ControlStream::Tls {
+                stream,
+                runtime: runtime.process_runtime.clone(),
+            })
+        } else {
+            ControlStream::PendingTls {
+                stream,
+                server_config: server_config
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing control TLS identity"))?
+                    .clone(),
+            }
+            .establish_async(&runtime.process_runtime)
+            .await
+        }
+    }
+
     /// Complete the runtime's TLS handshake with a reached supervisor and
     /// serve the connection until the supervisor uses it or it closes.
     async fn start_route_spare(
         dialed: DialedMember,
-        server_config: &Arc<rustls::ServerConfig>,
+        server_config: &Option<Arc<rustls::ServerConfig>>,
         runtime: &Arc<BoundaryRuntime>,
         active_connections: &Arc<AtomicUsize>,
     ) -> io::Result<RouteSpare> {
-        let stream = ControlStream::PendingTls {
-            stream: PlainControlStream::Tcp(dialed.stream.into_std()?),
-            server_config: server_config.clone(),
-        }
-        .establish_async(&runtime.process_runtime)
+        let stream = authenticate_runtime_stream(
+            PlainControlStream::Tcp(dialed.stream.into_std()?),
+            server_config,
+            runtime,
+        )
         .await?;
         let (claimed_tx, claimed) = tokio::sync::oneshot::channel();
         let served = serve_authenticated_connection(
@@ -1385,19 +1557,14 @@ mod linux {
         target: std::net::SocketAddr,
         addresses: &[std::net::SocketAddr],
     ) -> bool {
-        let is_local = |address: std::net::SocketAddr| {
-            let ip = address.ip().to_canonical();
-            ip.is_loopback() || ip.is_unspecified()
-        };
-        addresses.iter().any(|address| {
-            address.port() == target.port() && (!is_local(target) || is_local(*address))
-        })
+        openshell_sandbox_backend::runtime_routed::route_redirect_allowed(target, addresses)
     }
 
     /// Signals once the supervisor sends its first application bytes.
     struct ClaimOnFirstRead {
         inner: openshell_isolation_interface::contract::BoundaryDuplexStream,
         claimed: Option<tokio::sync::oneshot::Sender<()>>,
+        refresh: Pin<Box<tokio::time::Sleep>>,
     }
 
     impl tokio::io::AsyncRead for ClaimOnFirstRead {
@@ -1406,6 +1573,12 @@ mod linux {
             context: &mut Context<'_>,
             buffer: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            if self.claimed.is_some() && self.refresh.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "refresh unused runtime spare",
+                )));
+            }
             let before = buffer.filled().len();
             let result = Pin::new(&mut self.inner).poll_read(context, buffer);
             if matches!(result, Poll::Ready(Ok(())))
@@ -1480,6 +1653,7 @@ mod linux {
             Some(claimed) => Box::new(ClaimOnFirstRead {
                 inner: stream,
                 claimed: Some(claimed),
+                refresh: Box::pin(tokio::time::sleep(RUNTIME_SPARE_REFRESH)),
             }),
             None => stream,
         };
@@ -2582,6 +2756,8 @@ mod linux {
     type OwnershipGuard<'a> = tokio::sync::RwLockReadGuard<'a, ()>;
 
     struct BoundaryRuntime {
+        bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Client>>,
+        initial_control: Mutex<Option<openshell_sandbox_backend::bootstrap::Detached>>,
         config: BoundaryConfig,
         routing_handle: String,
         authenticator: SandboxProtocolAuthenticator,
@@ -2934,6 +3110,8 @@ mod linux {
                 )
             };
             Ok(Self {
+                bootstrap: None,
+                initial_control: Mutex::new(None),
                 authenticator,
                 connections: SandboxConnectionRegistry::new(
                     config.session_id,
@@ -5316,11 +5494,7 @@ mod linux {
             server_config: Arc<rustls::ServerConfig>,
         },
         Tls {
-            stream: Box<
-                tokio_rustls::server::TlsStream<
-                    openshell_isolation_interface::contract::BoundaryDuplexStream,
-                >,
-            >,
+            stream: openshell_isolation_interface::contract::BoundaryDuplexStream,
             runtime: tokio::runtime::Handle,
         },
         Grpc {
@@ -7502,7 +7676,7 @@ mod linux {
                         addresses: vec![service_address],
                         route: route.clone(),
                     },
-                    server_config,
+                    Some(server_config),
                     boundary,
                     Arc::new(AtomicUsize::new(0)),
                     Duration::from_millis(100),
@@ -7583,7 +7757,7 @@ mod linux {
                         addresses: vec![supervisor.local_addr()],
                         route,
                     },
-                    server_config,
+                    Some(server_config),
                     boundary.clone(),
                     active.clone(),
                     Duration::from_millis(50),
@@ -7761,7 +7935,7 @@ mod linux {
                     addresses: vec![service_address],
                     route: route.clone(),
                 },
-                server_config,
+                Some(server_config),
                 boundary.clone(),
                 Arc::new(AtomicUsize::new(0)),
                 Duration::from_millis(200),
@@ -11292,8 +11466,89 @@ mod linux {
                 "serve ended with an unexpected error: {message}"
             );
         }
+
+        #[test]
+        fn staged_launch_file_decodes_join_credentials_and_legacy_boundary_config() {
+            use openshell_core::sandbox_session::SandboxSessionId;
+            use openshell_isolation_interface::contract::ProvisioningEvidence;
+            use openshell_sandbox_backend::boundary_protocol::BoundaryListener;
+            use std::collections::{BTreeMap, HashMap};
+            use std::path::PathBuf;
+
+            let credentials = openshell_sandbox_backend::bootstrap::Credentials {
+                address: "127.0.0.1:5500".into(),
+                join_token: "OSJOIN1.payload".into(),
+            };
+            let join_bytes = serde_json::to_vec(&credentials).unwrap();
+            match decode_staged_launch_file(&join_bytes, Path::new("/run/openshell/boundary.json"))
+                .unwrap()
+            {
+                StagedLaunchFile::Join(decoded) => {
+                    assert_eq!(decoded.address, "127.0.0.1:5500");
+                    assert_eq!(decoded.join_token, "OSJOIN1.payload");
+                }
+                StagedLaunchFile::Config(_) => panic!("expected Join credentials"),
+            }
+
+            let config = BoundaryConfig {
+                boundary_id: "sb-legacy".into(),
+                generation: "gen-1".into(),
+                session_id: SandboxSessionId::new(),
+                session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+                gateway_id: "gw-test".into(),
+                verification_keys: vec![GatewayVerificationKey {
+                    key_id: "k1".into(),
+                    public_key_pem: "pem".into(),
+                }],
+                listener: BoundaryListener::Unix {
+                    socket_path: PathBuf::from("/run/openshell/control.sock"),
+                    tls: SandboxTlsServerConfig {
+                        certificate_chain_path: PathBuf::from("/run/openshell/tls.crt"),
+                        private_key_path: PathBuf::from("/run/openshell/tls.key"),
+                    },
+                },
+                resource_claims: BTreeMap::new(),
+                resource_claim_files: BTreeMap::new(),
+                workload_identity: ResolvedWorkloadIdentity::new(
+                    1000,
+                    1000,
+                    Vec::new(),
+                    "test".into(),
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .into(),
+                )
+                .unwrap(),
+                provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                    "gen-1",
+                    b"evidence",
+                )
+                .unwrap(),
+                child_env: HashMap::new(),
+            };
+            let config_bytes = serde_json::to_vec(&config).unwrap();
+            match decode_staged_launch_file(
+                &config_bytes,
+                Path::new("/run/openshell/boundary.json"),
+            )
+            .unwrap()
+            {
+                StagedLaunchFile::Config(decoded) => {
+                    assert_eq!(decoded.boundary_id, "sb-legacy");
+                }
+                StagedLaunchFile::Join(_) => panic!("expected BoundaryConfig"),
+            }
+
+            assert!(
+                decode_staged_launch_file(b"{}", Path::new("/run/openshell/boundary.json"))
+                    .is_err()
+            );
+        }
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use linux::{run_bootstrap_boundary, run_remote_boundary};
 
 #[cfg(target_os = "linux")]
 pub fn run_boundary(

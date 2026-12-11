@@ -210,7 +210,19 @@ impl SelectedBackend {
 
 /// The standard binary selects the `OpenShell` Sandbox Protocol. Its wire schema
 /// and concrete client stay here rather than in the shared startup sequence.
-pub struct OpenShellBackendSetup;
+#[derive(Default)]
+pub struct OpenShellBackendSetup {
+    bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Exchange>>,
+}
+
+impl OpenShellBackendSetup {
+    #[must_use]
+    pub fn with_bootstrap(
+        bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Exchange>>,
+    ) -> Self {
+        Self { bootstrap }
+    }
+}
 
 impl BackendSetup for OpenShellBackendSetup {
     fn backend_name(&self) -> &str {
@@ -238,7 +250,11 @@ impl BackendSetup for OpenShellBackendSetup {
                     gid: descriptor.workload_identity.gid,
                 }),
         };
-        let transport = openshell_sandbox_backend::BoundaryTransport::for_descriptor(&descriptor)?;
+        let transport =
+            openshell_sandbox_backend::BoundaryTransport::for_descriptor_with_bootstrap(
+                &descriptor,
+                self.bootstrap.clone(),
+            )?;
         Ok((
             identity,
             Box::new(OpenShellLaunch {
@@ -259,6 +275,7 @@ pub struct RoutedBackendSetup {
     router: Arc<openshell_sandbox_backend::runtime_routed::RuntimeRouter>,
     route: String,
     prepared_route: Option<Arc<openshell_sandbox_backend::runtime_routed::RouteRegistration>>,
+    bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Exchange>>,
 }
 
 impl RoutedBackendSetup {
@@ -271,6 +288,7 @@ impl RoutedBackendSetup {
             router,
             route,
             prepared_route: None,
+            bootstrap: None,
         }
     }
 
@@ -281,6 +299,16 @@ impl RoutedBackendSetup {
         registration: Arc<openshell_sandbox_backend::runtime_routed::RouteRegistration>,
     ) -> Self {
         self.prepared_route = Some(registration);
+        self
+    }
+
+    /// Authenticate incoming routed runtime connections via Join bootstrap.
+    #[must_use]
+    pub fn with_bootstrap(
+        mut self,
+        bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Exchange>>,
+    ) -> Self {
+        self.bootstrap = bootstrap;
         self
     }
 }
@@ -306,7 +334,11 @@ impl BackendSetup for RoutedBackendSetup {
                     "prepared registration uses a different route".into(),
                 ));
             }
-            None => self.router.register(&self.route, &descriptor.tls)?,
+            None => self.router.register_with_bootstrap(
+                &self.route,
+                &descriptor.tls,
+                self.bootstrap.clone(),
+            )?,
         };
         let transport =
             openshell_sandbox_backend::BoundaryTransport::routed(&descriptor, registration)?;

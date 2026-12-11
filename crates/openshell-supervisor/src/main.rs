@@ -460,6 +460,7 @@ fn read_boundary_launch(
 fn backend_setup(
     args: &Args,
     admitted_backend: &str,
+    bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Exchange>>,
 ) -> Result<Box<dyn openshell_supervisor::backend_setup::BackendSetup>> {
     use openshell_supervisor::backend_setup::{BackendRegistrations, OpenShellBackendSetup};
     let registrations = match &args.isolation_backends_file {
@@ -482,7 +483,7 @@ fn backend_setup(
                 "--boundary-launch-file is only valid for a registered external backend"
             ));
         }
-        return Ok(Box::new(OpenShellBackendSetup));
+        return Ok(Box::new(OpenShellBackendSetup::with_bootstrap(bootstrap)));
     }
     if !registrations
         .backends
@@ -699,28 +700,72 @@ fn main() -> Result<()> {
     let warm_process = warm_claim
         .as_ref()
         .map(|(_, registration)| registration.main_process_spec.clone());
+    let runtime_launch_path = match std::env::var(openshell_sandbox_backend::bootstrap::SERVER_ENV)
+    {
+        Ok(path) => {
+            if args.mode == SupervisorMode::Shared || args.role != SupervisorRole::IsolationBackend
+            {
+                return Err(miette::miette!(
+                    "runtime launch requires a dedicated isolation-backend supervisor"
+                ));
+            }
+            Some(path)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err(miette::miette!("invalid runtime launch path")),
+    };
     let isolation_inputs = if args.role == SupervisorRole::IsolationBackend {
         let admitted_backend =
             std::env::var(openshell_core::sandbox_env::ADMITTED_ISOLATION_BACKEND)
                 .map_err(|_| miette::miette!("driver must supply an admitted isolation backend"))?;
-        let (setup, descriptor, auth) = match warm_claim {
-            Some((setup, registration)) => (
+        let (setup, descriptor, auth, credentials) = if let Some((setup, registration)) = warm_claim
+        {
+            let credentials = openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(
+                &registration.auth,
+            )?;
+            (
                 setup,
                 registration
                     .runtime_descriptor
                     .backend_descriptor()
                     .map_err(|e| miette::miette!(e.to_string()))?,
                 registration.auth,
-            ),
-            None => (
-                backend_setup(&args, &admitted_backend)?,
+                credentials,
+            )
+        } else {
+            let auth = auth_bundle(&args)?;
+            // Log push, Join redemption, and supervision share these credentials,
+            // so any renewal keeps every caller's gateway token current.
+            let credentials =
+                openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&auth)?;
+            let bootstrap = runtime_launch_path
+                .as_deref()
+                .map(|path| {
+                    openshell_crypto::tls::ensure_default_provider();
+                    let config: openshell_sandbox_backend::bootstrap::JoinServerConfig =
+                        serde_json::from_slice(&std::fs::read(path).into_diagnostic()?)
+                            .map_err(|_| miette::miette!("decode runtime launch material"))?;
+                    let endpoint = args.openshell_endpoint.as_ref().ok_or_else(|| {
+                        miette::miette!("runtime launch requires a gateway endpoint")
+                    })?;
+                    let redemption = Arc::new(openshell_supervisor::JoinTokenRedemption::new(
+                        openshell_core::grpc_client::GatewayEndpoint::new(
+                            endpoint.as_str(),
+                            credentials.clone(),
+                        ),
+                        config.config.generation.clone(),
+                    ));
+                    openshell_sandbox_backend::bootstrap::Exchange::new(config, redemption)
+                        .map_err(|error| miette::miette!(error))
+                })
+                .transpose()?;
+            (
+                backend_setup(&args, &admitted_backend, bootstrap)?,
                 backend_descriptor(&args, &admitted_backend)?,
-                auth_bundle(&args)?,
-            ),
+                auth,
+                credentials,
+            )
         };
-        // Log push and supervision share these credentials, so either one's
-        // renewal keeps the other's gateway token current.
-        let credentials = openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&auth)?;
         Some((setup, descriptor, auth, admitted_backend, credentials))
     } else {
         None
@@ -1678,13 +1723,13 @@ mod tests {
     fn external_backend_names_require_operator_registration() {
         let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
         assert_eq!(
-            backend_setup(&args, openshell_sandbox_backend::BACKEND_NAME)
+            backend_setup(&args, openshell_sandbox_backend::BACKEND_NAME, None)
                 .unwrap()
                 .backend_name(),
             openshell_sandbox_backend::BACKEND_NAME
         );
         assert!(
-            backend_setup(&args, "external")
+            backend_setup(&args, "external", None)
                 .err()
                 .unwrap()
                 .to_string()
@@ -1700,14 +1745,14 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            backend_setup(&args, "external")
+            backend_setup(&args, "external", None)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("--boundary-launch-file is required")
         );
         assert!(
-            backend_setup(&args, "External")
+            backend_setup(&args, "External", None)
                 .err()
                 .unwrap()
                 .to_string()

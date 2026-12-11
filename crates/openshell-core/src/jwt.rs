@@ -65,6 +65,12 @@ mod session {
     pub const DEFAULT_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
     pub const MIN_SESSION_TOKEN_TTL: Duration = Duration::from_mins(1);
     pub const MAX_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
+    /// Default lifetime of a single-use runtime Join capability. Drivers with
+    /// a longer runtime placement window issue Join tokens that outlive it.
+    pub const JOIN_TOKEN_TTL: Duration = Duration::from_mins(15);
+    /// Longest accepted Join lifetime: the longest driver placement window
+    /// (24 hours) plus the default start allowance.
+    pub const MAX_JOIN_TOKEN_TTL: Duration = Duration::from_mins(24 * 60 + 15);
     pub const MAX_SESSION_CLOCK_LEEWAY: Duration = Duration::from_secs(30);
 
     const GATEWAY_ISSUER_PREFIX: &str = "openshell-gateway:";
@@ -144,11 +150,13 @@ mod session {
         }
     }
 
-    /// The only component authorized by either sandbox-session token profile.
+    /// Component authorized by a supervisor session or Join token.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SessionComponent {
         #[serde(rename = "openshell-supervisor")]
         OpenShellSupervisor,
+        #[serde(rename = "openshell-sandbox")]
+        OpenShellSandbox,
     }
 
     /// Exact token profile. The profile chooses both the JOSE `typ` and JWT `aud`.
@@ -156,6 +164,8 @@ mod session {
     pub enum SessionTokenProfile {
         Gateway,
         Sandbox,
+        Join,
+        Runtime,
     }
 
     impl SessionTokenProfile {
@@ -164,6 +174,8 @@ mod session {
             match self {
                 Self::Gateway => GATEWAY_SESSION_JWT_TYPE,
                 Self::Sandbox => SANDBOX_SESSION_JWT_TYPE,
+                Self::Join => "openshell-join+jwt",
+                Self::Runtime => "openshell-runtime-session+jwt",
             }
         }
 
@@ -171,6 +183,34 @@ mod session {
             match self {
                 Self::Gateway => issuer,
                 Self::Sandbox => SANDBOX_SESSION_AUDIENCE,
+                Self::Join => "openshell-join",
+                Self::Runtime => "openshell-runtime-session",
+            }
+        }
+
+        const fn component(self) -> SessionComponent {
+            match self {
+                Self::Gateway | Self::Sandbox => SessionComponent::OpenShellSupervisor,
+                Self::Join | Self::Runtime => SessionComponent::OpenShellSandbox,
+            }
+        }
+
+        const fn max_ttl(self) -> Duration {
+            match self {
+                Self::Join => MAX_JOIN_TOKEN_TTL,
+                Self::Gateway | Self::Sandbox | Self::Runtime => MAX_SESSION_TOKEN_TTL,
+            }
+        }
+
+        const fn requires_expiration(self) -> bool {
+            matches!(self, Self::Join | Self::Runtime)
+        }
+
+        const fn default_ttl(self, configured: Option<Duration>) -> Option<Duration> {
+            match self {
+                Self::Join => Some(JOIN_TOKEN_TTL),
+                Self::Runtime => Some(MAX_SESSION_TOKEN_TTL),
+                Self::Gateway | Self::Sandbox => configured,
             }
         }
     }
@@ -813,7 +853,7 @@ mod session {
         }
     }
 
-    /// Gateway-side issuer shared by both token profiles.
+    /// Issuer shared by session, supervisor, and Join token profiles.
     pub struct SessionJwtIssuer {
         encoding_key: EncodingKey,
         key_id: String,
@@ -834,6 +874,39 @@ mod session {
     }
 
     impl SessionJwtIssuer {
+        /// Mint a single-use Join capability. `ttl` must be between
+        /// one second and [`MAX_JOIN_TOKEN_TTL`].
+        pub fn mint_join_token(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+            ttl: Duration,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            if ttl < Duration::from_secs(1) || ttl > MAX_JOIN_TOKEN_TTL {
+                return Err(SessionJwtError::InvalidLifetime);
+            }
+            self.mint_with_ttl(
+                SessionTokenProfile::Join,
+                identity,
+                Uuid::new_v4(),
+                self.clock.now_unix_seconds(),
+                BTreeMap::new(),
+                Some(ttl),
+            )
+        }
+
+        /// Mint a renewable runtime-to-supervisor control credential.
+        pub fn mint_runtime_session(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint(
+                SessionTokenProfile::Runtime,
+                identity,
+                Uuid::new_v4(),
+                self.clock.now_unix_seconds(),
+            )
+        }
+
         pub fn from_ed25519_pem(
             signing_key_pem: &[u8],
             key_id: impl Into<String>,
@@ -1040,7 +1113,27 @@ mod session {
             issued_at: i64,
             resource_binding: BTreeMap<String, String>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            let expires_at = self.ttl.map_or(0, |ttl| {
+            self.mint_with_ttl(
+                profile,
+                identity,
+                token_id,
+                issued_at,
+                resource_binding,
+                None,
+            )
+        }
+
+        fn mint_with_ttl(
+            &self,
+            profile: SessionTokenProfile,
+            identity: &SandboxRuntimeIdentity,
+            token_id: Uuid,
+            issued_at: i64,
+            resource_binding: BTreeMap<String, String>,
+            ttl_override: Option<Duration>,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            let ttl = ttl_override.or_else(|| profile.default_ttl(self.ttl));
+            let expires_at = ttl.map_or(0, |ttl| {
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX))
             });
             let claims = SessionClaims {
@@ -1053,7 +1146,7 @@ mod session {
                 sandbox_id: identity.sandbox_id.clone(),
                 runtime_generation: identity.runtime_generation.clone(),
                 auth_epoch: identity.auth_epoch,
-                component: SessionComponent::OpenShellSupervisor,
+                component: profile.component(),
                 resource_binding,
             };
             let mut header = Header::new(Algorithm::EdDSA);
@@ -1077,7 +1170,7 @@ mod session {
         pub public_key_pem: Vec<u8>,
     }
 
-    /// Strict verifier used by either the gateway or the Sandbox Protocol.
+    /// Strict verifier for gateway sessions, Sandbox Protocol sessions, and Join.
     pub struct SessionJwtVerifier {
         keys: BTreeMap<String, DecodingKey>,
         issuer: String,
@@ -1172,7 +1265,12 @@ mod session {
             {
                 return Err(SessionJwtError::InvalidLifetime);
             }
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                MAX_SESSION_TOKEN_TTL,
+            )?;
             Ok(VerifiedSupervisorTakeover {
                 takeover: SupervisorTakeover {
                     sandbox_id: claims.sandbox_id,
@@ -1196,13 +1294,24 @@ mod session {
             if claims.aud != self.profile.audience(&self.issuer) {
                 return Err(SessionJwtError::WrongAudience);
             }
+            if claims.component != self.profile.component() {
+                return Err(SessionJwtError::InvalidRuntimeIdentity);
+            }
+            if self.profile.requires_expiration() && claims.exp == 0 {
+                return Err(SessionJwtError::InvalidLifetime);
+            }
             if claims.sub != format!("{SANDBOX_SUBJECT_PREFIX}{}", claims.sandbox_id) {
                 return Err(SessionJwtError::SubjectMismatch);
             }
             SandboxGenerationId::parse(claims.runtime_generation.to_string())
                 .map_err(|_| SessionJwtError::InvalidRuntimeIdentity)?;
             let token_id = Uuid::parse_str(&claims.jti).map_err(|_| SessionJwtError::InvalidJti)?;
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                self.profile.max_ttl(),
+            )?;
             Ok(AuthenticatedSandboxSession {
                 resource_binding: claims.resource_binding,
                 sandbox_id: claims.sandbox_id,
@@ -1281,7 +1390,12 @@ mod session {
             if claims.exp == 0 {
                 return Err(SessionJwtError::InvalidLifetime);
             }
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                MAX_SESSION_TOKEN_TTL,
+            )?;
             Ok(AuthenticatedSupervisor {
                 subject: claims.sub,
                 token_id,
@@ -1339,8 +1453,13 @@ mod session {
     }
 
     /// Shared lifetime rules: not issued in the future, and when expiring,
-    /// a positive lifetime within the session bound that has not passed.
-    fn validate_lifetime(issued_at: i64, expires_at: i64, now: i64) -> Result<(), SessionJwtError> {
+    /// a positive lifetime within `max_ttl` that has not passed.
+    fn validate_lifetime(
+        issued_at: i64,
+        expires_at: i64,
+        now: i64,
+        max_ttl: Duration,
+    ) -> Result<(), SessionJwtError> {
         let leeway = i64::try_from(MAX_SESSION_CLOCK_LEEWAY.as_secs()).unwrap_or(30);
         if issued_at > now.saturating_add(leeway) {
             return Err(SessionJwtError::IssuedInFuture);
@@ -1350,7 +1469,7 @@ mod session {
                 return Err(SessionJwtError::InvalidLifetime);
             }
             let lifetime = expires_at.saturating_sub(issued_at);
-            if lifetime > i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX) {
+            if lifetime > i64::try_from(max_ttl.as_secs()).unwrap_or(i64::MAX) {
                 return Err(SessionJwtError::InvalidLifetime);
             }
             if expires_at < now.saturating_sub(leeway) {
@@ -2180,6 +2299,85 @@ mod tests {
             )
             .expect("token");
             assert_eq!(verifier.verify(&token), Err(SessionJwtError::InvalidToken));
+        }
+
+        #[test]
+        fn join_accepts_max_grace_lifetime_while_runtime_stays_capped_at_one_hour() {
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+                .expect("generate Ed25519 key");
+            let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
+            let issuer = SessionJwtIssuer::from_ed25519_pem(
+                key.serialize_pem().unwrap().as_bytes(),
+                "current",
+                "test",
+                None,
+                clock.clone(),
+            )
+            .expect("issuer");
+            let identity = SandboxRuntimeIdentity {
+                sandbox_id: SandboxId::parse("sandbox-a").expect("sandbox id"),
+                runtime_generation: SandboxGenerationId::parse("generation-1").expect("gen"),
+                auth_epoch: CredentialEpoch::new(1).expect("epoch"),
+            };
+
+            let join = issuer
+                .mint_join_token(&identity, MAX_JOIN_TOKEN_TTL)
+                .expect("mint max grace join token");
+            let join_verifier = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Join,
+                [SessionVerificationKey {
+                    key_id: "current".to_string(),
+                    public_key_pem: key.public_key_pem().into_bytes(),
+                }],
+                clock.clone(),
+            )
+            .expect("join verifier");
+            let verified = join_verifier
+                .verify(join.token.expose_secret())
+                .expect("join token at MAX_JOIN_TOKEN_TTL must verify");
+            assert_eq!(
+                verified.expires_at - verified.issued_at,
+                i64::try_from(MAX_JOIN_TOKEN_TTL.as_secs()).unwrap()
+            );
+
+            // Runtime session tokens must remain capped at MAX_SESSION_TOKEN_TTL (1 hour).
+            let runtime_verifier = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Runtime,
+                [SessionVerificationKey {
+                    key_id: "current".to_string(),
+                    public_key_pem: key.public_key_pem().into_bytes(),
+                }],
+                clock,
+            )
+            .expect("runtime verifier");
+            let overlong_claims = serde_json::json!({
+                "iss": "openshell-gateway:test",
+                "sub": "spiffe://openshell/sandbox/sandbox-a",
+                "aud": "openshell-runtime-session",
+                "iat": 1_900_000_000_i64,
+                "exp": 1_900_000_000_i64 + i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap() + 60,
+                "jti": uuid::Uuid::new_v4().to_string(),
+                "sandbox_id": identity.sandbox_id,
+                "runtime_generation": identity.runtime_generation,
+                "auth_epoch": identity.auth_epoch,
+                "component": SessionComponent::OpenShellSandbox,
+            });
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("current".to_string());
+            header.typ = Some("openshell-runtime-session+jwt".to_string());
+            let overlong_runtime = encode(
+                &header,
+                &overlong_claims,
+                &EncodingKey::from_ed_pem(key.serialize_pem().unwrap().as_bytes())
+                    .expect("encoding key"),
+            )
+            .expect("encode overlong runtime token");
+            assert_eq!(
+                runtime_verifier.verify(&overlong_runtime),
+                Err(SessionJwtError::InvalidLifetime)
+            );
         }
     }
 }

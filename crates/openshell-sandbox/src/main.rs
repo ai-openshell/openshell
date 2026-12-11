@@ -28,6 +28,7 @@ use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 /// performs the copy in pure Rust.
 const COPY_SELF_SUBCOMMAND: &str = "copy-self";
 const BOOTSTRAP_SUBCOMMAND: &str = "bootstrap";
+const BOOTSTRAP_STAGE_BUNDLE_FLAG: &str = "--stage-bundle";
 const SEED_WORKSPACE_SUBCOMMAND: &str = "seed-workspace";
 const SEED_PRIVATE_WORKSPACE_SUBCOMMAND: &str = "seed-private-workspace";
 #[cfg(target_os = "linux")]
@@ -55,10 +56,19 @@ const LINUX_SIGNAL_LIMIT: i32 = 65;
 #[command(name = "openshell-sandbox")]
 #[command(version = openshell_core::VERSION)]
 #[command(about = "OpenShell in-workload isolation boundary")]
+#[command(group(clap::ArgGroup::new("launch_mode").required(true).multiple(false)))]
 struct BoundaryArgs {
-    /// Protected one-use bootstrap configuration staged by the driver.
-    #[arg(long)]
-    bootstrap: std::path::PathBuf,
+    /// Protected one-use bootstrap configuration staged by the driver (warm-pool prepared Pods).
+    #[arg(long, group = "launch_mode")]
+    bootstrap: Option<std::path::PathBuf>,
+
+    /// Protected Join token envelope, consumed before workload execution.
+    #[arg(long, group = "launch_mode")]
+    join_file: Option<std::path::PathBuf>,
+
+    /// Join the supervisor using `OPENSHELL_JOIN_TOKEN` and `OPENSHELL_SUPERVISOR_ADDRESS`.
+    #[arg(long, group = "launch_mode")]
+    join: bool,
 
     /// Log level (trace, debug, info, warn, error).
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
@@ -1473,7 +1483,10 @@ fn launch_capability_free(args: &[String]) -> Result<()> {
     enter_capability_free_identity(uid, gid)?;
     let log_level = std::env::var(openshell_core::sandbox_env::LOG_LEVEL)
         .unwrap_or_else(|_| "warn".to_string());
-    run_boundary(Path::new(bootstrap), &log_level)
+    run_boundary_source(
+        BoundaryLaunchSource::BootstrapFile(Path::new(bootstrap)),
+        &log_level,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1541,14 +1554,26 @@ fn copy_self(dest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stage the immutable Kubernetes bootstrap Secret into private writable
-/// memory-backed volumes. The projected Secret remains mounted only in this
-/// trusted init container; the long-lived sandbox consumes and unlinks the
-/// staged configuration before it starts workload code.
+/// Resolve whether Kubernetes bootstrap init should stage the projected Secret
+/// bundle. `--stage-bundle` always requires `input_root`; bare `bootstrap`
+/// stages the bundle when `input_root` is mounted (pre-upgrade Pods and older
+/// gateway replicas) and stages only the binary on Join Pods where it is absent.
 #[cfg(target_os = "linux")]
-fn stage_kubernetes_bootstrap() -> Result<()> {
+fn resolve_bootstrap_source(stage_bundle: bool, input_root: &Path) -> Option<&Path> {
+    if stage_bundle || input_root.is_dir() {
+        Some(input_root)
+    } else {
+        None
+    }
+}
+
+/// Stage the trusted Kubernetes runtime binary (and, when required or mounted,
+/// the immutable bootstrap Secret) into private memory-backed volumes.
+#[cfg(target_os = "linux")]
+fn stage_kubernetes_bootstrap(stage_bundle: bool) -> Result<()> {
+    let input_root = Path::new(BOOTSTRAP_INPUT_ROOT);
     stage_kubernetes_bootstrap_at(
-        Path::new(BOOTSTRAP_INPUT_ROOT),
+        resolve_bootstrap_source(stage_bundle, input_root),
         Path::new(SANDBOX_RUNTIME_ROOT),
         Path::new(SANDBOX_STATE_ROOT),
     )
@@ -1558,19 +1583,23 @@ fn stage_kubernetes_bootstrap() -> Result<()> {
 /// long-lived sandbox actively qualifies its own exact admitted profile before
 /// consuming this material.
 #[cfg(target_os = "linux")]
-fn run_kubernetes_bootstrap() -> Result<()> {
-    stage_kubernetes_bootstrap()
+fn run_kubernetes_bootstrap(stage_bundle: bool) -> Result<()> {
+    stage_kubernetes_bootstrap(stage_bundle)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_kubernetes_bootstrap() -> Result<()> {
+fn run_kubernetes_bootstrap(_stage_bundle: bool) -> Result<()> {
     Err(miette::miette!(
         "Kubernetes sandbox bootstrap requires Linux"
     ))
 }
 
 #[cfg(target_os = "linux")]
-fn stage_kubernetes_bootstrap_at(source: &Path, runtime: &Path, state: &Path) -> Result<()> {
+fn stage_kubernetes_bootstrap_at(
+    source: Option<&Path>,
+    runtime: &Path,
+    state: &Path,
+) -> Result<()> {
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -1599,14 +1628,16 @@ fn stage_kubernetes_bootstrap_at(source: &Path, runtime: &Path, state: &Path) ->
     copy_regular_file(&executable, &runtime_tmp, 0o500)?;
     fs::rename(&runtime_tmp, &runtime_final).into_diagnostic()?;
 
-    let bundle_tmp = state.join(format!(".bootstrap.{nonce}"));
-    let bundle_final = state.join("bootstrap");
-    fs::create_dir(&bundle_tmp).into_diagnostic()?;
-    fs::set_permissions(&bundle_tmp, fs::Permissions::from_mode(0o700)).into_diagnostic()?;
-    for name in KUBERNETES_BOOTSTRAP_SECRET_FILES {
-        copy_projected_secret_file(source, name, &bundle_tmp.join(name), 0o600)?;
+    if let Some(source) = source {
+        let bundle_tmp = state.join(format!(".bootstrap.{nonce}"));
+        let bundle_final = state.join("bootstrap");
+        fs::create_dir(&bundle_tmp).into_diagnostic()?;
+        fs::set_permissions(&bundle_tmp, fs::Permissions::from_mode(0o700)).into_diagnostic()?;
+        for name in KUBERNETES_BOOTSTRAP_SECRET_FILES {
+            copy_projected_secret_file(source, name, &bundle_tmp.join(name), 0o600)?;
+        }
+        fs::rename(&bundle_tmp, &bundle_final).into_diagnostic()?;
     }
-    fs::rename(&bundle_tmp, &bundle_final).into_diagnostic()?;
 
     // Flush the two directory entries before the init container exits. Both
     // targets are tmpfs in production, but keeping the staging operation
@@ -1908,7 +1939,14 @@ fn seed_private_kubernetes_workspace() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+enum BoundaryLaunchSource<'a> {
+    BootstrapFile(&'a Path),
+    JoinFile(&'a Path),
+    JoinEnv,
+}
+
+#[cfg(target_os = "linux")]
+fn run_boundary_source(source: BoundaryLaunchSource<'_>, log_level: &str) -> Result<()> {
     let console_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
     let _ = tracing_subscriber::registry()
@@ -1921,12 +1959,13 @@ fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
         )
         .try_init();
     let (qualification, _) = qualify_runtime()?;
-    openshell_sandbox::run(bootstrap, qualification)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run_boundary(_bootstrap: &Path, _log_level: &str) -> Result<()> {
-    Err(miette::miette!("openshell-sandbox requires Linux"))
+    match source {
+        BoundaryLaunchSource::BootstrapFile(path) => {
+            openshell_sandbox::run_bootstrap(path, qualification)
+        }
+        BoundaryLaunchSource::JoinFile(path) => openshell_sandbox::run(path, qualification),
+        BoundaryLaunchSource::JoinEnv => openshell_sandbox::run_remote(qualification),
+    }
 }
 
 fn main() -> Result<()> {
@@ -1938,12 +1977,16 @@ fn main() -> Result<()> {
         return copy_self(dest);
     }
     if raw_args.get(1).map(String::as_str) == Some(BOOTSTRAP_SUBCOMMAND) {
-        if raw_args.len() != 2 {
-            return Err(miette::miette!(
-                "usage: openshell-sandbox {BOOTSTRAP_SUBCOMMAND}"
-            ));
-        }
-        return run_kubernetes_bootstrap();
+        let stage_bundle = match raw_args.len() {
+            2 => false,
+            3 if raw_args[2] == BOOTSTRAP_STAGE_BUNDLE_FLAG => true,
+            _ => {
+                return Err(miette::miette!(
+                    "usage: openshell-sandbox {BOOTSTRAP_SUBCOMMAND} [{BOOTSTRAP_STAGE_BUNDLE_FLAG}]"
+                ));
+            }
+        };
+        return run_kubernetes_bootstrap(stage_bundle);
     }
     if raw_args.get(1).map(String::as_str) == Some(SEED_WORKSPACE_SUBCOMMAND) {
         if raw_args.len() != 2 {
@@ -1978,7 +2021,21 @@ fn main() -> Result<()> {
     }
 
     let args = BoundaryArgs::parse();
-    run_boundary(&args.bootstrap, &args.log_level)
+    #[cfg(target_os = "linux")]
+    {
+        let source = if let Some(path) = args.bootstrap.as_deref() {
+            BoundaryLaunchSource::BootstrapFile(path)
+        } else if let Some(path) = args.join_file.as_deref() {
+            BoundaryLaunchSource::JoinFile(path)
+        } else {
+            BoundaryLaunchSource::JoinEnv
+        };
+        run_boundary_source(source, &args.log_level)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(miette::miette!("openshell-sandbox requires Linux"))
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2060,6 +2117,8 @@ mod tests {
 
     #[test]
     fn kubernetes_bootstrap_stages_private_memory_bundle() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         if nix::unistd::geteuid().is_root() || nix::unistd::getegid().as_raw() == 0 {
             return;
         }
@@ -2076,7 +2135,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(revision.file_name().unwrap(), source.join("..data")).unwrap();
 
-        stage_kubernetes_bootstrap_at(&source, &runtime, &state).unwrap();
+        stage_kubernetes_bootstrap_at(Some(&source), &runtime, &state).unwrap();
 
         assert!(runtime.join("openshell-sandbox").is_file());
         assert_eq!(
@@ -2098,6 +2157,27 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn kubernetes_bootstrap_stages_mounted_bundle_without_flag_and_skips_when_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let mounted = root.path().join("mounted");
+        let absent = root.path().join("absent");
+        std::fs::create_dir(&mounted).unwrap();
+
+        // Bare `bootstrap` on pre-upgrade Pods sees the mounted Secret directory and stages it.
+        assert_eq!(
+            resolve_bootstrap_source(false, &mounted),
+            Some(mounted.as_path())
+        );
+        // Bare `bootstrap` on Join Pods has no Secret mount and stages only the binary.
+        assert_eq!(resolve_bootstrap_source(false, &absent), None);
+        // `--stage-bundle` always requires the Secret directory even if absent.
+        assert_eq!(
+            resolve_bootstrap_source(true, &absent),
+            Some(absent.as_path())
+        );
     }
 
     #[test]

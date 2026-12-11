@@ -19,6 +19,8 @@ use crate::persistence::Store;
 pub const RUNTIME_GENERATION_ANNOTATION: &str = "internal.openshell.ai/runtime-generation";
 pub const AUTH_EPOCH_ANNOTATION: &str = "internal.openshell.ai/auth-epoch";
 pub const GATEWAY_TOKEN_ID_ANNOTATION: &str = "internal.openshell.ai/gateway-token-id";
+pub const REDEEMED_JOIN_GENERATION_ANNOTATION: &str =
+    "internal.openshell.ai/redeemed-join-generation";
 const PREVIOUS_GATEWAY_TOKEN_ID_ANNOTATION: &str =
     "internal.openshell.ai/previous-gateway-token-id";
 const REFRESH_REPLAY_UNTIL_ANNOTATION: &str = "internal.openshell.ai/refresh-replay-until";

@@ -147,7 +147,9 @@ For a 15-minute Kubernetes startup window, set both driver settings to `900`.
 `runtime_bootstrap_grace_seconds` also sets how long the Kubernetes driver
 waits before it reclaims a start abandoned by a failed gateway replica. Until
 then, the workload stays gated, and the driver checks the namespace workload
-fence but defers runtime drift checks.
+fence but defers runtime drift checks. A sandbox's Join token stays valid for
+this grace plus 15 minutes, so a runtime still joins if its supervisor becomes
+reachable before the grace ends.
 On shared supervisor deployments, set `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS=900`
 directly; the driver setting does not configure shared hosts. Directly launched
 supervisors also accept `--attach-request-timeout-seconds`.
@@ -1021,7 +1023,7 @@ protocol = "http/protobuf"
 headers  = { x-mlflow-experiment-id = "0" }
 ```
 
-Use an `https://` endpoint for TLS over either protocol. The gateway verifies the collector certificate against the system trust roots, or only against the PEM certificates in `ca_file` when it is set. Set `cert_file` and `key_file` together to present a PEM client certificate to a collector that requires one. The gateway reads these files at startup and fails to start if one is unreadable, larger than 64 KiB, or holds no usable PEM, if the key does not match the certificate, or if one is set for an `http://` endpoint. A relative path uses the gateway's working directory. Supervisors receive each distinct set of files once, however many tables share it, and the files they receive may total at most 192 KiB. A shared supervisor's launch credentials, these files and headers included, may total at most 256 KiB, so large headers alongside large TLS files can still stop sandboxes from launching on one. Compute drivers and supervisors use the same CA and client certificate for their own exports, and the agent trace relay uses its collector's. Supervisors receive the file contents with their launch credentials, never through the sandbox environment or file system, so the collector cannot tell a supervisor's exports from the gateway's by certificate. The private key is stored with each sandbox's launch credentials wherever its compute driver keeps them, such as a Kubernetes Secret. The VM driver receives the trace collector's file paths. A standalone compute driver reads its own with `--otlp-ca-file`, `--otlp-cert-file`, and `--otlp-key-file`.
+Use an `https://` endpoint for TLS over either protocol. The gateway verifies the collector certificate against the system trust roots, or only against the PEM certificates in `ca_file` when it is set. Set `cert_file` and `key_file` together to present a PEM client certificate to a collector that requires one. The gateway reads these files at startup and fails to start if one is unreadable, larger than 64 KiB, or holds no usable PEM, if the key does not match the certificate, or if one is set for an `http://` endpoint. A relative path uses the gateway's working directory. Supervisors receive each distinct set of files once, however many tables share it, and the files they receive may total at most 192 KiB. A shared supervisor's launch credentials, these files and headers included, should total at most 256 KiB: they share a 1 MiB launch record with the sandbox's environment and command, so larger credentials can stop sandboxes from launching on one. Compute drivers and supervisors use the same CA and client certificate for their own exports, and the agent trace relay uses its collector's. Supervisors receive the file contents with their launch credentials, never through the sandbox environment or file system, so the collector cannot tell a supervisor's exports from the gateway's by certificate. The private key is stored with each sandbox's launch credentials wherever its compute driver keeps them, such as a Kubernetes Secret. The VM driver receives the trace collector's file paths. A standalone compute driver reads its own with `--otlp-ca-file`, `--otlp-cert-file`, and `--otlp-key-file`.
 
 The files are read once. To rotate a certificate, restart the gateway; running sandboxes keep the previous certificate until they restart. Supervisors and external compute drivers from an earlier release than the gateway reject launch credentials that carry TLS material, and an earlier VM driver rejects the TLS file flags, so when a collector sets TLS files, upgrade them with or before the gateway. A gateway rolled back to an earlier release cannot read the stored launch credentials of sandboxes created with TLS material, so delete and recreate those sandboxes after a rollback.
 
@@ -1772,6 +1774,15 @@ gateway_pod_selector = { "app.kubernetes.io/name" = "openshell", "app.kubernetes
 boundary_port = 5500
 ```
 
+Cold-created and restarted sandboxes use a short-lived Join token to receive
+configuration from their supervisor over the existing control connection. No
+bootstrap setting or additional port is required. The token includes the
+supervisor trust digest; these sandboxes receive no TLS private key or workload
+configuration file. Prepared warm Pods are the exception, as described in
+[Experimental warm capacity](#experimental-warm-capacity). Deploy
+matching gateway, supervisor, and sandbox images together. Recreate local
+sandboxes created with the earlier file-based runtime contract.
+
 The Kubernetes driver always creates the workload `NetworkPolicy` before
 releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
@@ -1867,6 +1878,9 @@ fails rather than starting a second workload.
 
 The gateway reserves shared-supervisor capacity, or creates a dedicated supervisor
 Pod, before releasing each runtime Pod. A dedicated spare consumes both Pods.
+A prepared runtime Pod stages its boundary configuration, TLS certificate, and
+TLS private key from a Kubernetes Secret into private, memory-backed storage
+before it is claimed; it does not use a Join token.
 Readiness requires an authenticated connection to the assigned supervisor;
 a running Pod or released scheduling gate is insufficient. Runtimes that fail
 to connect within the preparation timeout, lose their supervisor, exceed their

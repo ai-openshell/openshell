@@ -65,7 +65,7 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 /// listener for every other sandbox instance.
 const MAX_PENDING_HANDSHAKES_PER_ROUTE: usize = 4;
 /// Bound on reading the preface and completing TLS for one socket.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a runtime waits on one supervisor address to connect, send its
 /// preface, and read the reply.
 pub const ROUTE_HOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -144,6 +144,20 @@ async fn read_route_preface<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Re
     let handle = String::from_utf8(handle).map_err(|_| invalid("invalid runtime route handle"))?;
     validate_route_handle(&handle).map_err(|error| invalid(&error.to_string()))?;
     Ok((version, handle))
+}
+
+/// A redirect may only lead where a configured address could: to the
+/// configured supervisor port, and to a loopback or unspecified address
+/// only when a configured address is one.
+#[must_use]
+pub fn route_redirect_allowed(target: SocketAddr, addresses: &[SocketAddr]) -> bool {
+    let is_local = |address: SocketAddr| {
+        let ip = address.ip().to_canonical();
+        ip.is_loopback() || ip.is_unspecified()
+    };
+    addresses
+        .iter()
+        .any(|address| address.port() == target.port() && (!is_local(target) || is_local(*address)))
 }
 
 /// A supervisor's answer to a version 2 routing preface.
@@ -249,6 +263,7 @@ struct Route {
     /// Distinguishes a re-registered handle from the registration it replaced.
     id: u64,
     tls: SandboxTlsClientConfig,
+    bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
     spares: std::sync::Weak<SpareQueue>,
     parked: Arc<AtomicUsize>,
     pending: Arc<Semaphore>,
@@ -284,6 +299,7 @@ struct Routes {
 /// as `own`.
 struct LocalRoute {
     tls: SandboxTlsClientConfig,
+    bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
     spares: std::sync::Weak<SpareQueue>,
     parked: Arc<AtomicUsize>,
     pending: Arc<Semaphore>,
@@ -311,6 +327,7 @@ impl Routes {
     fn destination(&self, handle: &str, follows_redirects: bool) -> Destination {
         let local = self.by_handle.get(handle).map(|route| LocalRoute {
             tls: route.tls.clone(),
+            bootstrap: route.bootstrap.clone(),
             spares: route.spares.clone(),
             parked: route.parked.clone(),
             pending: route.pending.clone(),
@@ -387,6 +404,17 @@ impl RuntimeRouter {
         handle: &str,
         tls: &SandboxTlsClientConfig,
     ) -> Result<Arc<RouteRegistration>, BackendError> {
+        self.register_with_bootstrap(handle, tls, None)
+    }
+
+    /// Accept connections for `handle`, authenticated either by an explicit
+    /// Join bootstrap [`crate::bootstrap::Exchange`] or by legacy pinned `tls`.
+    pub fn register_with_bootstrap(
+        &self,
+        handle: &str,
+        tls: &SandboxTlsClientConfig,
+        bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
+    ) -> Result<Arc<RouteRegistration>, BackendError> {
         validate_route_handle(handle)?;
         crate::runtime::validate_client_tls(tls)?;
         let mut routes = lock(&self.routes);
@@ -404,6 +432,7 @@ impl RuntimeRouter {
             Route {
                 id,
                 tls: tls.clone(),
+                bootstrap,
                 spares: Arc::downgrade(&spares),
                 parked: parked.clone(),
                 pending: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_PER_ROUTE)),
@@ -631,6 +660,7 @@ async fn route_connection(
     };
     let Some(LocalRoute {
         tls,
+        bootstrap,
         spares,
         parked,
         pending: route_pending,
@@ -655,10 +685,16 @@ async fn route_connection(
         .await?;
     }
     let stream: BoundaryDuplexStream = Box::new(stream);
-    let authenticated = tokio::time::timeout_at(
-        deadline,
-        crate::runtime::authenticate_boundary_stream(&tls, stream),
-    )
+    let authenticated = tokio::time::timeout_at(deadline, async move {
+        if let Some(bootstrap) = bootstrap {
+            bootstrap
+                .authenticate(stream)
+                .await
+                .map_err(BackendError::Denied)
+        } else {
+            crate::runtime::authenticate_boundary_stream(&tls, stream).await
+        }
+    })
     .await
     .map_err(|_| "runtime TLS handshake timed out".to_string())?
     .map_err(|error| error.to_string())?;

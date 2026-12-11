@@ -150,11 +150,22 @@ impl BoundaryTransport {
     /// descriptor binds its control listener, so call this inside the
     /// supervisor's Tokio runtime.
     pub fn for_descriptor(descriptor: &SandboxRuntimeDescriptor) -> Result<Self, BackendError> {
+        Self::for_descriptor_with_bootstrap(descriptor, None)
+    }
+
+    /// Select the transport the descriptor requires, authenticating
+    /// runtime-initiated connections through `bootstrap` when present.
+    pub fn for_descriptor_with_bootstrap(
+        descriptor: &SandboxRuntimeDescriptor,
+        bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
+    ) -> Result<Self, BackendError> {
         Ok(Self(match descriptor.transport {
             SandboxTransport::RuntimeInitiatedTcp { .. }
             | SandboxTransport::RuntimeInitiatedUnix { .. }
             | SandboxTransport::RuntimeInitiatedVsock { .. } => TransportSource::RuntimeInitiated(
-                crate::runtime_initiated::RuntimeInitiatedListener::bind(descriptor)?,
+                crate::runtime_initiated::RuntimeInitiatedListener::bind_with_bootstrap(
+                    descriptor, bootstrap,
+                )?,
             ),
             SandboxTransport::RuntimeInitiatedRouted { .. } => {
                 return Err(BackendError::Descriptor(

@@ -2094,21 +2094,21 @@ async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_
             }
         }
         for _ in 0..2 {
-            driver
-                .recover_pending_warm_claims(
-                    &request.workspace,
-                    &prepared.resource.namespace,
-                    std::slice::from_ref(&prepared.resource),
-                    false,
-                    driver
-                        .warm_supervision()
-                        .unwrap()
-                        .pool_claim_inventory(&request.workspace, &request.pool_id, None)
-                        .await
-                        .unwrap(),
-                )
+            let claims = driver
+                .warm_supervision()
+                .unwrap()
+                .pool_claim_inventory(&request.workspace, &request.pool_id, None)
                 .await
                 .unwrap();
+            Box::pin(driver.recover_pending_warm_claims(
+                &request.workspace,
+                &prepared.resource.namespace,
+                std::slice::from_ref(&prepared.resource),
+                false,
+                claims,
+            ))
+            .await
+            .unwrap();
         }
         let state = state.lock().unwrap();
         assert!(state.activated.is_empty());
@@ -3548,5 +3548,98 @@ async fn dedicated_resume_fences_missing_replaced_or_terminating_supervisor_befo
         assert!(state.cold_launches.is_empty());
         assert!(state.retired.contains_key(&record.route()));
         assert!(state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)]["metadata"]["annotations"][claim::CLAIM].is_null());
+    }
+}
+
+#[tokio::test]
+async fn prepared_warm_pods_use_file_bootstrap_and_dedicated_supervisors_omit_launch_file() {
+    for dedicated in [false, true] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let driver = if dedicated {
+            dedicated_fixture(state.clone())
+        } else {
+            fixture(state.clone())
+        };
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (_, _, record) = claim_object(&driver, &prepared.resource).await;
+        let names = record.names();
+        let state = state.lock().unwrap();
+
+        let pod_spec = &state.objects[&format!("{SANDBOXES}/{}", prepared.resource.name)]["spec"]["podTemplate"]
+            ["spec"];
+        let bootstrap_init = pod_spec["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == SANDBOX_BOOTSTRAP_CONTAINER_NAME)
+            .expect("bootstrap init container");
+        assert_eq!(
+            bootstrap_init["command"],
+            json!(["/openshell-sandbox", "bootstrap", "--stage-bundle"])
+        );
+        assert!(
+            bootstrap_init["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mount| {
+                    mount["name"] == SANDBOX_BOOTSTRAP_VOLUME_NAME
+                        && mount["mountPath"] == SANDBOX_BOOTSTRAP_INPUT_PATH
+                        && mount["readOnly"] == json!(true)
+                })
+        );
+        let bootstrap_volume = pod_spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == SANDBOX_BOOTSTRAP_VOLUME_NAME)
+            .expect("prepared bootstrap secret volume");
+        assert_eq!(bootstrap_volume["secret"]["defaultMode"], json!(0o440));
+
+        let agent = pod_spec["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == "agent")
+            .expect("agent container");
+        assert_eq!(
+            agent["command"],
+            json!([
+                format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+                "--bootstrap",
+                BOUNDARY_CONFIG_PATH,
+            ])
+        );
+        for (env_name, _) in openshell_sandbox_backend::bootstrap::ENV_KEYS {
+            assert!(
+                !agent["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["name"] == env_name),
+                "prepared warm pod must not reference cold Join Secret key {env_name}"
+            );
+        }
+
+        let secret = &state.objects[&format!("{SECRETS}/{}", names.sandbox_secret)];
+        let data = secret["data"].as_object().unwrap();
+        for key in ["boundary.json", "tls.crt", "tls.key"] {
+            assert!(data.contains_key(key), "prepared Secret missing {key}");
+        }
+        assert!(!data.contains_key("join-token"));
+        assert!(!data.contains_key("supervisor-address"));
+
+        if dedicated {
+            let supervisor = &state.objects[&format!("{PODS}/{}", names.supervisor_pod)];
+            let env = supervisor["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap();
+            assert!(
+                !env.iter()
+                    .any(|entry| entry["name"] == openshell_sandbox_backend::bootstrap::SERVER_ENV),
+                "warm dedicated supervisor Pod must not set OPENSHELL_RUNTIME_LAUNCH_FILE"
+            );
+        }
     }
 }

@@ -86,5 +86,21 @@ pub fn run(
         .map_err(|error| miette::miette!(error))
 }
 
+/// Fetch the protected configuration from the supervisor before admission.
+#[cfg(target_os = "linux")]
+pub fn run_remote(qualification: RuntimeQualification) -> miette::Result<()> {
+    boundary_server::run_remote_boundary(qualification).map_err(|error| miette::miette!(error))
+}
+
+/// Launch from a staged file-based `BoundaryConfig` (warm-pool prepared Pods).
+#[cfg(target_os = "linux")]
+pub fn run_bootstrap(
+    config_path: &std::path::Path,
+    qualification: RuntimeQualification,
+) -> miette::Result<()> {
+    boundary_server::run_bootstrap_boundary(config_path, qualification)
+        .map_err(|error| miette::miette!(error))
+}
+
 #[cfg(target_os = "linux")]
 mod native_api;

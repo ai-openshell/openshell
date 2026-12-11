@@ -525,6 +525,87 @@ async fn ensure_sandbox_exists(
         .ok_or_else(|| Status::not_found("sandbox not found"))
 }
 
+pub async fn handle_redeem_join_token(
+    state: &ServerState,
+    request: Request<openshell_core::proto::RedeemJoinTokenRequest>,
+) -> Result<Response<openshell_core::proto::RedeemJoinTokenResponse>, Status> {
+    use crate::auth::sandbox_session::{
+        REDEEMED_JOIN_GENERATION_ANNOTATION, authorize_persisted_sandbox,
+    };
+    let principal = request
+        .extensions()
+        .get::<Principal>()
+        .ok_or_else(|| Status::unauthenticated("missing supervisor principal"))?;
+    let Principal::Sandbox(principal) = principal else {
+        return Err(Status::permission_denied(
+            "Join token requires its supervisor",
+        ));
+    };
+    if !matches!(principal.source, SandboxIdentitySource::BootstrapJwt { .. }) {
+        return Err(Status::permission_denied(
+            "Join token requires a gateway session",
+        ));
+    }
+    let bearer = crate::auth::authenticator::bearer_credential(request.metadata().as_ref())
+        .ok_or_else(|| Status::unauthenticated("missing supervisor bearer"))?;
+    let verified = state
+        .sandbox_session_jwt_authority
+        .as_ref()
+        .ok_or_else(|| Status::unavailable("sandbox sessions are unavailable"))?
+        .verify_gateway_token(bearer)
+        .map_err(|_| Status::unauthenticated("invalid supervisor bearer"))?;
+    let (sandbox, identity) = authorize_persisted_sandbox(&state.store, &verified)
+        .await
+        .map_err(|rejection| rejection.status)?;
+    if principal.auth_epoch() != Some(identity.auth_epoch)
+        || verified.sandbox_id.as_str() != principal.sandbox_id
+    {
+        return Err(Status::unauthenticated("supervisor ownership changed"));
+    }
+    if !matches!(
+        openshell_core::proto::SandboxPhase::try_from(sandbox.phase()),
+        Ok(openshell_core::proto::SandboxPhase::Provisioning
+            | openshell_core::proto::SandboxPhase::Starting
+            | openshell_core::proto::SandboxPhase::Ready)
+    ) {
+        return Err(Status::failed_precondition("sandbox is not starting"));
+    }
+    let generation = &request.get_ref().generation;
+    if identity.runtime_generation.as_str() != generation {
+        return Err(Status::unauthenticated("Join token generation is stale"));
+    }
+    let metadata = sandbox
+        .metadata
+        .as_ref()
+        .ok_or_else(|| Status::unauthenticated("sandbox identity is missing"))?;
+    if metadata
+        .annotations
+        .get(REDEEMED_JOIN_GENERATION_ANNOTATION)
+        == Some(generation)
+    {
+        return Err(Status::unauthenticated("Join token was already redeemed"));
+    }
+    state
+        .store
+        .update_message_cas::<Sandbox, _>(
+            &principal.sandbox_id,
+            metadata.resource_version,
+            |sandbox| {
+                if let Some(metadata) = sandbox.metadata.as_mut() {
+                    metadata.annotations.insert(
+                        REDEEMED_JOIN_GENERATION_ANNOTATION.into(),
+                        generation.clone(),
+                    );
+                }
+            },
+        )
+        .await
+        .map_err(|_| Status::aborted("runtime changed during bootstrap redemption"))?;
+    Ok(Response::new(
+        openshell_core::proto::RedeemJoinTokenResponse {},
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

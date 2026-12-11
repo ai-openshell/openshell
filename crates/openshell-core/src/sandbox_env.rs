@@ -373,6 +373,41 @@ impl MainProcessConfig {
     }
 }
 
+/// Largest encoded workload launch input a sandbox may carry.
+///
+/// Counts its merged environment and main-process spec as the shared
+/// supervisor launch record encodes them. The rest of that 1 MiB record holds
+/// the boundary configuration, Join material, and launch credentials,
+/// including up to 256 KiB of collector TLS files and headers.
+pub const MAX_LAUNCH_WORKLOAD_BYTES: usize = 640 * 1024;
+
+/// Merge a template environment with request overrides as compute drivers
+/// do for the workload: request entries win and `OPENSHELL_*` keys are dropped.
+#[must_use]
+pub fn merged_workload_environment<S: std::hash::BuildHasher>(
+    template: &std::collections::HashMap<String, String, S>,
+    request: &std::collections::HashMap<String, String, S>,
+) -> std::collections::HashMap<String, String> {
+    template
+        .iter()
+        .chain(request.iter())
+        .filter(|(key, _)| !key.starts_with("OPENSHELL_"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Encoded size of a workload launch input in the shared supervisor launch
+/// record: the environment map as JSON, plus the main-process spec as a JSON
+/// string holding its own JSON encoding.
+pub fn launch_workload_encoded_size<S: std::hash::BuildHasher>(
+    environment: &std::collections::HashMap<String, String, S>,
+    main_process: &MainProcessConfig,
+) -> Result<usize, serde_json::Error> {
+    let environment = serde_json::to_vec(environment)?.len();
+    let main_process = serde_json::to_vec(&serde_json::to_string(main_process)?)?.len();
+    Ok(environment + main_process)
+}
+
 /// Deployment-controlled telemetry toggle propagated to the sandbox supervisor.
 pub const TELEMETRY_ENABLED: &str = "OPENSHELL_TELEMETRY_ENABLED";
 

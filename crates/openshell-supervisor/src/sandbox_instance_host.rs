@@ -728,6 +728,7 @@ fn run_hosted_sandbox_instance(
 pub fn sandbox_instance_launch(
     backend_setup: Box<dyn crate::backend_setup::BackendSetup + Send>,
     mut config: crate::SandboxInstanceConfig,
+    gateway_credentials: GatewayCredentials,
     dir: &Path,
 ) -> Result<(SandboxInstanceBindings, SandboxInstanceBody)> {
     // Instances must never share proxy trust files.
@@ -735,8 +736,7 @@ pub fn sandbox_instance_launch(
         .proxy_tls
         .directory
         .get_or_insert_with(|| dir.to_path_buf());
-    // Log push, supervision, and renewal share these credentials.
-    let gateway_credentials = GatewayCredentials::from_auth_bundle(&config.auth_bundle)?;
+    // Log push, supervision, Join redemption, and renewal share these credentials.
     let log_push = config
         .sandbox_id
         .clone()
