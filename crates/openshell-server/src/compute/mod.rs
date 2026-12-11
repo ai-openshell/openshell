@@ -1423,15 +1423,6 @@ enum SupervisorSessionStateUpdate<'a> {
 
 impl ComputeRuntime {
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(
-        name = "driver.initialize",
-        skip_all,
-        fields(
-            otel.name = "driver.initialize",
-            otel.status_code = tracing::field::Empty,
-            driver.name = %driver_name,
-        )
-    )]
     pub(crate) async fn from_driver(
         driver_name: String,
         driver: SharedComputeDriver,
@@ -1457,6 +1448,15 @@ impl ComputeRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "driver.initialize",
+        skip_all,
+        fields(
+            otel.name = "driver.initialize",
+            otel.status_code = tracing::field::Empty,
+            driver.name = %driver_name,
+        )
+    )]
     async fn from_driver_with_external_shared_supervision(
         driver_name: String,
         driver: SharedComputeDriver,
