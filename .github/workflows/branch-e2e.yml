@@ -293,10 +293,8 @@ jobs:
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       push-images: false
 
-  # Build tmachine, the runner and every environment's pieces (bases, layers,
-  # inputs disks; not the assembled disks) once and push them to Cachix, so
-  # the matrix jobs here and in ai-openshell/desktop substitute them instead
-  # of building them.
+  # Build tmachine and the runner once and push them to Cachix, so the matrix
+  # jobs substitute them instead of each compiling them from source.
   build-tmachine:
     name: Build tmachine
     needs: [pr_metadata]
@@ -310,8 +308,43 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.pr_metadata.outputs.sha }}
-      # Extracting a distro base and building a package-manager layer boot a
-      # VM. Enable KVM before installing Nix, which detects it then.
+      - uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Build tmachine and the test runner
+        run: |
+          nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
+            || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
+
+  # Boot each base environment the k3s rows don't use, without installing
+  # OpenShell: a smoke test that the machines desktop and packages run start
+  # (Fedora checks SELinux is Enforcing with no denials at boot). Building
+  # them through the normal path builds their distro bases and package-manager
+  # layers, which setup-nix pushes to Cachix. Nothing else waits on it.
+  tmachine-boot-smoke:
+    name: tmachine boot (${{ matrix.environment }})
+    needs: [pr_metadata, build-tmachine]
+    if: needs.pr_metadata.outputs.run_integration == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          - ubuntu
+          - fedora
+          - ubuntu-docker-rootful
+          - fedora-podman-rootful
+          - fedora-podman-rootless
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.pr_metadata.outputs.sha }}
+      # Before installing Nix, which detects KVM then: building a distro base
+      # or package-manager layer boots a VM, as does the test.
       - name: Enable KVM access
         run: |
           set -euo pipefail
@@ -323,24 +356,15 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - name: Build tmachine and the test runner
-        run: |
-          nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
-            || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
-      - name: Build the environments' pieces
+      - name: Boot the environment
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
         run: |
           set -euo pipefail
-          # Build only the pieces no cache has yet (setup-nix pushes each as
-          # it is built): a plain build would download the rest.
-          names=$(nix eval --raw .#tmachine-env-inputs --apply 'inputs: toString (builtins.attrNames inputs)')
-          attrs=()
-          for name in ${names}; do attrs+=(".#tmachine-env-inputs.\"${name}\""); done
-          mapfile -t missing < <(nix build --dry-run "${attrs[@]}" 2>&1 \
-            | sed -n '/will be built:/,/will be fetched/p' | grep -o '/nix/store/[^ ]*\.drv' | sort -u)
-          echo "Building ${#missing[@]} derivations: ${missing[*]##*/}"
-          if (( ${#missing[@]} )); then
-            nix build --no-link "${missing[@]/%/^*}" || nix build --no-link "${missing[@]/%/^*}"
-          fi
+          # Retry dependency preparation, then boot once.
+          nix build --no-link .#tmachine ".#tmachine-envs.${ENVIRONMENT}" \
+            || nix build --no-link .#tmachine ".#tmachine-envs.${ENVIRONMENT}"
+          nix run .#tmachine -- test "${ENVIRONMENT}" none boot
 
   # Built here, in parallel with the other builds, instead of in
   # prepare-integration.
@@ -627,6 +651,7 @@ jobs:
       - kubernetes-app-listener-e2e
       - kubernetes-external-driver-e2e
       - kubernetes-tracing-e2e
+      - tmachine-boot-smoke
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
     runs-on: ubuntu-latest
     steps:

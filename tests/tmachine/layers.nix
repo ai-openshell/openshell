@@ -426,6 +426,55 @@ let
     };
   };
 
+  # Fedora must boot with SELinux enforcing and nothing denied: the machine
+  # isn't ready otherwise, so a labelling regression fails every Fedora run.
+  bootFedora = mkLayer {
+    name = "boot-fedora";
+    distro = "fedora";
+    spec.files = [
+      {
+        path = "usr/local/libexec/openshell-test/selinux-check.sh";
+        mode = "0755";
+        content = ''
+          #!/bin/sh
+          set -u
+          mode=$(getenforce)
+          if [ "$mode" != Enforcing ]; then
+            echo "SELinux is $mode, not Enforcing" >&2
+            exit 1
+          fi
+          # ausearch exits 0 only when it finds a record.
+          if ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot; then
+            echo "SELinux denied access since boot (above)" >&2
+            exit 1
+          fi
+          echo "SELinux is Enforcing with no denials since boot"
+        '';
+      }
+    ];
+    units = [
+      (unit {
+        name = "tmachine-selinux-check.service";
+        requiredBy = [ "tmachine-ready.target" ];
+        text = ''
+          [Unit]
+          Description=Check SELinux is Enforcing with no denials since boot
+          # Not after multi-user.target, which is ordered after
+          # tmachine-ready.target (it wants it). Fixtures may still be
+          # starting; the boot testsuite checks for denials again once
+          # everything is up.
+          After=auditd.service
+          Before=tmachine-ready.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/libexec/openshell-test/selinux-check.sh
+        '';
+      })
+    ];
+  };
+
   # ---------------------------------------------------------------------------
   # Package-manager layers
   # ---------------------------------------------------------------------------
@@ -447,7 +496,10 @@ let
       bootCommon
       bootUbuntu
     ];
-    fedora = [ bootCommon ];
+    fedora = [
+      bootCommon
+      bootFedora
+    ];
   };
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
   vmConsole = if isAarch64 then "ttyAMA0" else "ttyS0";
@@ -853,6 +905,7 @@ in
     inputsDisks
     bootCommon
     bootUbuntu
+    bootFedora
     bootLayers
     packagesUbuntuDocker
     packagesFedora

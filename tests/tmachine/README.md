@@ -53,10 +53,11 @@ After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target` (
 | Keycloak on Docker | A oneshot service: load, run, `curl --retry` |
 | CDI | An echo-socket service running as `container_t`; the device node comes from `tmpfiles.d`, then gets the `null_device_t` label |
 | k3s | A unit that waits for the node to report Ready |
+| SELinux (Fedora) | `tmachine-selinux-check.service` (`bootFedora`) fails unless SELinux is `Enforcing` with no AVC denials since boot |
 
 ### 5. CI
 
-A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once and pushes them to Cachix. Each matrix job then runs `nix build .#openshell-test-runner-prebuilt`, `nix build .#tmachine-envs.<environment>` (only that environment's pieces, plus a local assembly) and `openshell-test-runner run --bundle ...`. `setup-nix` pushes everything a job builds to Cachix except the `tmachine-env-` disks. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
+A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once and pushes them to Cachix. Each matrix job then runs `nix build .#openshell-test-runner-prebuilt`, `nix build .#tmachine-envs.<environment>` (only that environment's pieces, plus a local assembly) and `openshell-test-runner run --bundle ...`. `setup-nix` pushes everything a job builds to Cachix except the `tmachine-env-` disks and the package-manager layers' builder disks. Boot smoke rows (`tmachine-boot-smoke` in `branch-e2e.yml`) boot each base the k3s rows don't use (`ubuntu`, `fedora`, `ubuntu-docker-rootful`, `fedora-podman-rootful`, `fedora-podman-rootless`) with installer `none` and the `boot` testsuite, which checks readiness and, on Fedora, SELinux again. Building them pushes their distro bases and package-manager layers to Cachix for `ai-openshell/desktop`, which reads the cache without a token. Nothing waits on them. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
 
 ## Design notes
 

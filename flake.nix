@@ -197,7 +197,6 @@
         # Each tmachine environment's boot files, which tmachine builds on
         # demand (`nix build .#tmachine-envs.<environment>`).
         legacyPackages.tmachine-envs = testMachines.environments;
-        legacyPackages.tmachine-env-inputs = testMachines.environmentInputs;
 
         # Assembles a small two-layer disk the way environment disks are
         # assembled and checks contents, owners and xattrs.
