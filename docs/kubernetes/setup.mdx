@@ -425,12 +425,13 @@ supervisor Pod names for remaining Pods.
 | `""` | `secrets` | create, delete |
 | `networking.k8s.io` | `networkpolicies` | create, get |
 
-The ClusterRole grants node inspection and token validation:
+The ClusterRole grants node and GPU device inspection and token validation:
 
 | API Group | Resource | Verbs |
 |---|---|---|
 | `authentication.k8s.io` | `tokenreviews` | create |
 | `""` | `nodes` | get, list, watch |
+| `resource.k8s.io` | `deviceclasses`, `resourceslices` | list |
 
 To use an existing ServiceAccount instead of creating one, set `serviceAccount.create=false` and supply its name:
 

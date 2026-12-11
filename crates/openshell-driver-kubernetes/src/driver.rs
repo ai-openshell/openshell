@@ -2276,12 +2276,43 @@ impl KubernetesComputeDriver {
     async fn has_gpu_capacity(&self) -> Result<bool, KubeError> {
         let nodes: Api<Node> = Api::all(self.client.clone());
         let node_list = nodes.list(&ListParams::default()).await?;
-        Ok(node_list.items.into_iter().any(|node| {
+        let device_plugin = node_list.items.into_iter().any(|node| {
             node.status
                 .and_then(|status| status.allocatable)
                 .and_then(|allocatable| allocatable.get(GPU_RESOURCE_NAME).cloned())
                 .is_some_and(|quantity| quantity.0 != "0")
-        }))
+        });
+        Ok(device_plugin || self.has_dra_gpu_capacity().await)
+    }
+
+    /// GPUs served by DRA do not appear in node allocatable. Errors count as
+    /// no capacity so older clusters and missing RBAC keep the old behavior.
+    async fn has_dra_gpu_capacity(&self) -> bool {
+        let list = |kind: &str, plural: &str| {
+            let gvk = GroupVersionKind::gvk("resource.k8s.io", "v1", kind);
+            let api: Api<DynamicObject> = Api::all_with(
+                self.client.clone(),
+                &ApiResource::from_gvk_with_plural(&gvk, plural),
+            );
+            async move { api.list(&ListParams::default()).await }
+        };
+        let classes = match list("DeviceClass", "deviceclasses").await {
+            Ok(classes) => classes.items,
+            Err(err) => {
+                tracing::debug!(error = %err, "DRA DeviceClass lookup failed");
+                return false;
+            }
+        };
+        if !classes.iter().any(serves_gpu_resource) {
+            return false;
+        }
+        match list("ResourceSlice", "resourceslices").await {
+            Ok(slices) => slices.items.iter().any(has_devices),
+            Err(err) => {
+                tracing::debug!(error = %err, "DRA ResourceSlice lookup failed");
+                false
+            }
+        }
     }
 
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
@@ -2317,7 +2348,7 @@ impl KubernetesComputeDriver {
             })?
         {
             return Err(tonic::Status::failed_precondition(
-                "GPU sandbox requested, but the active gateway has no allocatable GPUs. Please refer to documentation and use `openshell doctor` commands to inspect GPU support and gateway configuration.",
+                "GPU sandbox requested, but the active gateway has no allocatable GPUs (device plugin or DRA). Please refer to documentation and use `openshell doctor` commands to inspect GPU support and gateway configuration.",
             ));
         }
         Ok(())
@@ -9086,6 +9117,16 @@ fn container_resources(
     }
 }
 
+fn serves_gpu_resource(class: &DynamicObject) -> bool {
+    class.data["spec"]["extendedResourceName"].as_str() == Some(GPU_RESOURCE_NAME)
+}
+
+fn has_devices(slice: &DynamicObject) -> bool {
+    slice.data["spec"]["devices"]
+        .as_array()
+        .is_some_and(|devices| !devices.is_empty())
+}
+
 fn apply_gpu_limit(resources: &mut serde_json::Value, quantity: &str) {
     let Some(resources_obj) = resources.as_object_mut() else {
         *resources = serde_json::json!({});
@@ -13496,6 +13537,32 @@ mod tests {
                 "managed volume {volume_name:?} should be reserved"
             );
         }
+    }
+
+    #[test]
+    fn dra_device_class_must_serve_gpu_resource() {
+        let class = |name: Option<&str>| {
+            let mut object = DynamicObject::new("c", &ApiResource::erase::<Node>(&()));
+            object.data = serde_json::json!({"spec": {"extendedResourceName": name}});
+            object
+        };
+        assert!(serves_gpu_resource(&class(Some("nvidia.com/gpu"))));
+        assert!(!serves_gpu_resource(&class(Some("example.com/fpga"))));
+        assert!(!serves_gpu_resource(&class(None)));
+    }
+
+    #[test]
+    fn dra_resource_slice_needs_devices() {
+        let slice = |spec: serde_json::Value| {
+            let mut object = DynamicObject::new("s", &ApiResource::erase::<Node>(&()));
+            object.data = serde_json::json!({ "spec": spec });
+            object
+        };
+        assert!(has_devices(&slice(
+            serde_json::json!({"devices": [{"name": "gpu-0"}]})
+        )));
+        assert!(!has_devices(&slice(serde_json::json!({"devices": []}))));
+        assert!(!has_devices(&slice(serde_json::json!({}))));
     }
 
     #[test]
