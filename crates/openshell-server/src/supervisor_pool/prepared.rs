@@ -1081,6 +1081,7 @@ impl SupervisorPool {
                     pool_id: Some(retirement.pool_id.clone()),
                     claim_operation_id: None,
                     member_id: None,
+                    workspace_scoped: self.controller.members_bound_to_workspaces(),
                 };
                 match self
                     .store

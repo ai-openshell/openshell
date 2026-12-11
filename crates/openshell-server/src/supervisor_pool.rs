@@ -202,6 +202,9 @@ struct MemberPayload {
     /// serves its stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
+    /// The workspace this member is bound to under `supervisor_topology = "workspace"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 /// A pool member whose record is live.
@@ -214,6 +217,8 @@ pub struct LiveMember {
     pub gateway_replica: String,
     /// The node the member's identity token proved.
     pub node: Option<String>,
+    /// The workspace this member is bound to under `supervisor_topology = "workspace"`.
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +250,9 @@ struct OwnerPayload {
     phase: OwnerPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_member_id: Option<String>,
+    /// Workspace pool owning this instance under `supervisor_topology = "workspace"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +284,7 @@ enum RecordPhase {
 /// A pool instance the gateway must run, or a recording's reservation of its
 /// route. The launch material lives in the credential store; the record
 /// holds its handle. Material candidates have the same shape.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AssignmentPayload {
     #[serde(default)]
@@ -318,6 +327,10 @@ struct AssignmentPayload {
     /// The pinned member, as [`PlacementRequest::member`] describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member_id: Option<String>,
+    /// Recorded under `supervisor_topology = "workspace"`; prevents cross-topology
+    /// takeover when an operator switches between gateway/node and workspace topologies.
+    #[serde(default)]
+    workspace_scoped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -716,14 +729,17 @@ fn candidates<'a>(
     same: Option<&str>,
     max_instances: usize,
     pinned: Option<&str>,
+    workspace: Option<&str>,
 ) -> Vec<&'a LiveMember> {
     use std::hash::{Hash as _, Hasher as _};
 
     let routes_of = |member: &LiveMember| charges.get(&member.member_id);
     let has_room = |member: &&LiveMember| {
-        pinned.is_none_or(|pinned| {
-            member.member_id == pinned && member.node.as_deref() == Some(pinned)
-        }) && !member.leaving
+        workspace.is_none_or(|ws| member.workspace.as_deref() == Some(ws))
+            && pinned.is_none_or(|pinned| {
+                member.member_id == pinned && member.node.as_deref() == Some(pinned)
+            })
+            && !member.leaving
             && routes_of(member)
                 .is_none_or(|routes| routes.contains(route) || routes.len() < max_instances)
     };
@@ -1243,6 +1259,7 @@ impl SupervisorPool {
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
             node: member.node.clone(),
+            workspace: member.workspace.clone(),
         };
         let bytes = serde_json::to_vec(&payload)
             .map_err(|error| PersistenceError::Encode(error.to_string()))?;
@@ -1417,6 +1434,7 @@ impl SupervisorPool {
                 leaving: payload.leaving,
                 gateway_replica: payload.gateway_replica,
                 node: payload.node,
+                workspace: payload.workspace,
             });
         }
         members.sort_by(|left, right| left.member_id.cmp(&right.member_id));
@@ -1957,6 +1975,7 @@ impl SupervisorPool {
             pool_id: preparation.map(|(_, _, pool_id)| pool_id.to_string()),
             claim_operation_id: None,
             member_id: member.map(str::to_string),
+            workspace_scoped: self.controller.members_bound_to_workspaces(),
         };
         let id = assignment_object_id(&payload.route, &payload.writer);
         let encode = |payload: &AssignmentPayload| {
@@ -2371,15 +2390,48 @@ impl SupervisorPool {
                 .await
                 .map_err(|error| format!("read supervisor pool capacity: {error}"))?,
         );
-        if members.is_empty() {
-            return Err("no shared supervisor replica is attached to the gateway".to_string());
-        }
-        let ring = ring_of(&members);
+        let workspace_scoped = self.controller.members_bound_to_workspaces();
+        let target_workspace = if workspace_scoped {
+            if let Some((workspace, _)) = preparation {
+                Some(workspace.to_string())
+            } else {
+                let sandbox = self
+                    .store
+                    .get_message::<Sandbox>(&assignment.sandbox_id)
+                    .await
+                    .map_err(|error| format!("read sandbox for workspace placement: {error}"))?
+                    .ok_or_else(|| "the sandbox of the instance does not exist".to_string())?;
+                Some(sandbox.object_workspace().to_string())
+            }
+        } else {
+            None
+        };
+        let scoped_members: Vec<LiveMember>;
+        let candidate_members: &[LiveMember] = if let Some(workspace) = target_workspace.as_deref()
+        {
+            scoped_members = members
+                .iter()
+                .filter(|member| member.workspace.as_deref() == Some(workspace))
+                .cloned()
+                .collect();
+            if !scoped_members.iter().any(|member| !member.leaving) {
+                return Err(openshell_supervisor_control::workspace_member_refusal(
+                    workspace,
+                ));
+            }
+            &scoped_members
+        } else {
+            if members.is_empty() {
+                return Err("no shared supervisor replica is attached to the gateway".to_string());
+            }
+            &members
+        };
+        let ring = ring_of(candidate_members);
         let pinned = request.member.as_deref();
         let max_instances = self.max_instances_per_member();
         let targets = candidates(
             &ring,
-            &members,
+            candidate_members,
             if assignment.prepared {
                 &assignment.route
             } else {
@@ -2390,6 +2442,7 @@ impl SupervisorPool {
             None,
             max_instances,
             pinned,
+            target_workspace.as_deref(),
         );
         let no_room = || {
             if let Some(member) = pinned {
@@ -2429,6 +2482,7 @@ impl SupervisorPool {
                 gateway_token_id: None,
                 phase: OwnerPhase::Granted,
                 previous_member_id: None,
+                workspace: target_workspace.clone(),
             };
             match self
                 .transition_admitting(&assignment.route, None, Some(&payload), admitting)
@@ -2570,6 +2624,7 @@ impl SupervisorPool {
                     supervisor_instance_id: None,
                     takeover: None,
                     pinned_node: pinned.map(str::to_string),
+                    workspace: record.payload.workspace,
                 },
             );
         }
@@ -2669,6 +2724,7 @@ impl SupervisorPool {
                                 &members,
                                 &charges,
                                 instance.payload.member_id.as_deref(),
+                                Some(&instance.payload),
                             )
                             .await
                         }
@@ -3099,15 +3155,41 @@ impl SupervisorPool {
             );
             return Ok(Reconciled::Unchanged);
         }
+        let workspace_bound = self.controller.members_bound_to_workspaces();
+        if assignment.workspace_scoped != workspace_bound {
+            warn!(
+                route,
+                assignment_workspace_scoped = assignment.workspace_scoped,
+                pool_workspace_scoped = workspace_bound,
+                "refusing to place an instance recorded under a different supervisor topology; restart the sandbox"
+            );
+            return Ok(Reconciled::Unchanged);
+        }
+        let target_workspace = workspace_bound.then_some(assignment.workspace.as_str());
+        let scoped = target_workspace.map(|workspace| {
+            let scoped_members: Vec<LiveMember> = members
+                .iter()
+                .filter(|member| member.workspace.as_deref() == Some(workspace))
+                .cloned()
+                .collect();
+            let scoped_ring = ring_of(&scoped_members);
+            (scoped_ring, scoped_members)
+        });
+        let (active_ring, active_members) = scoped
+            .as_ref()
+            .map_or((ring, members), |(scoped_ring, scoped_members)| {
+                (scoped_ring, scoped_members.as_slice())
+            });
         let targets = candidates(
-            ring,
-            members,
+            active_ring,
+            active_members,
             &assignment.sandbox_id,
             route,
             charges,
             None,
             self.max_instances_per_member(),
             assignment.member_id.as_deref(),
+            target_workspace,
         );
         if targets.is_empty() {
             return Ok(Reconciled::Unchanged);
@@ -3139,6 +3221,7 @@ impl SupervisorPool {
                 gateway_token_id: Some(Uuid::new_v4().to_string()),
                 phase: OwnerPhase::Granting,
                 previous_member_id: None,
+                workspace: target_workspace.map(str::to_string),
             };
             match self.transition(route, None, Some(&intent)).await? {
                 Transition::Applied(Some(record)) => return self.complete_takeover(*record).await,
@@ -3179,6 +3262,7 @@ impl SupervisorPool {
                 leaving: payload.leaving,
                 gateway_replica: payload.gateway_replica,
                 node: payload.node,
+                workspace: payload.workspace,
             });
         Ok(takeover_cause(owner, member.as_ref()))
     }
@@ -3193,6 +3277,7 @@ impl SupervisorPool {
 
     /// Move an instance whose owner failed or left, for `cause`, to the
     /// ring's choice, or only to `pinned` when the instance is pinned.
+    #[allow(clippy::too_many_arguments)]
     async fn take_over(
         &self,
         record: &OwnerRecord,
@@ -3201,6 +3286,7 @@ impl SupervisorPool {
         members: &[LiveMember],
         charges: &BTreeMap<String, BTreeSet<String>>,
         pinned: Option<&str>,
+        assignment: Option<&AssignmentPayload>,
     ) -> Result<Reconciled, PersistenceError> {
         if self.refuses_unpinned(pinned) {
             warn!(
@@ -3209,17 +3295,61 @@ impl SupervisorPool {
             );
             return Ok(Reconciled::Unchanged);
         }
+        let workspace_bound = self.controller.members_bound_to_workspaces();
+        let record_workspace_scoped = assignment.map_or_else(
+            || record.payload.workspace.is_some(),
+            |payload| payload.workspace_scoped,
+        );
+        if record_workspace_scoped != workspace_bound {
+            warn!(
+                route = %record.payload.route,
+                record_workspace_scoped,
+                pool_workspace_scoped = workspace_bound,
+                "refusing to take over an instance across a supervisor topology change; restart the sandbox"
+            );
+            return Ok(Reconciled::Unchanged);
+        }
+        let target_workspace = if workspace_bound {
+            let Some(ws) = assignment
+                .map(|payload| payload.workspace.as_str())
+                .or(record.payload.workspace.as_deref())
+            else {
+                warn!(
+                    route = %record.payload.route,
+                    "refusing to take over an instance with no workspace under supervisor_topology=workspace"
+                );
+                return Ok(Reconciled::Unchanged);
+            };
+            Some(ws)
+        } else {
+            None
+        };
+        let scoped = target_workspace.map(|workspace| {
+            let scoped_members: Vec<LiveMember> = members
+                .iter()
+                .filter(|member| member.workspace.as_deref() == Some(workspace))
+                .cloned()
+                .collect();
+            let scoped_ring = ring_of(&scoped_members);
+            (scoped_ring, scoped_members)
+        });
+        let (active_ring, active_members) = scoped
+            .as_ref()
+            .map_or((ring, members), |(scoped_ring, scoped_members)| {
+                (scoped_ring, scoped_members.as_slice())
+            });
         // A member whose process restarted re-adopts its routes first: their
         // slots are already charged to it, so this needs no free capacity.
         let targets = candidates(
-            ring,
-            members,
+            active_ring,
+            active_members,
             &record.payload.sandbox_id,
             &record.payload.route,
             charges,
             Some(&record.payload.member_id),
             self.max_instances_per_member(),
             pinned,
+            target_workspace,
         );
         for target in targets {
             let intent = OwnerPayload {
@@ -3230,6 +3360,9 @@ impl SupervisorPool {
                 gateway_token_id: Some(Uuid::new_v4().to_string()),
                 phase: OwnerPhase::Granting,
                 previous_member_id: Some(record.payload.member_id.clone()),
+                workspace: target_workspace
+                    .map(str::to_string)
+                    .or_else(|| record.payload.workspace.clone()),
                 ..record.payload.clone()
             };
             match self
@@ -3352,6 +3485,7 @@ impl SupervisorPool {
                     runtime_address: member.runtime_address.clone(),
                     leaving: member.leaving,
                     node: member.node.clone(),
+                    workspace: member.workspace.clone(),
                 })
                 .collect(),
             owners: BTreeMap::new(),
@@ -3394,6 +3528,12 @@ impl SupervisorPool {
                     pinned_node: desired
                         .get(&owner.route)
                         .and_then(|record| record.payload.member_id.clone()),
+                    workspace: owner.workspace.clone().or_else(|| {
+                        desired
+                            .get(&owner.route)
+                            .filter(|record| record.payload.workspace_scoped)
+                            .map(|record| record.payload.workspace.clone())
+                    }),
                 },
             );
         }
@@ -3845,6 +3985,17 @@ mod tests {
             generation: &str,
             phase: SandboxPhase,
         ) {
+            self.sandbox_in_workspace("default", sandbox_id, generation, phase)
+                .await;
+        }
+
+        pub(super) async fn sandbox_in_workspace(
+            &self,
+            workspace: &str,
+            sandbox_id: &str,
+            generation: &str,
+            phase: SandboxPhase,
+        ) {
             let identity = PersistedSandboxIdentity {
                 runtime_generation: SandboxGenerationId::parse(generation).unwrap(),
                 auth_epoch: CredentialEpoch::new(1).unwrap(),
@@ -3855,7 +4006,7 @@ mod tests {
             let mut metadata = ObjectMeta {
                 id: sandbox_id.to_string(),
                 name: sandbox_id.to_string(),
-                workspace: "default".to_string(),
+                workspace: workspace.to_string(),
                 ..Default::default()
             };
             identity.write(&mut metadata.annotations);
@@ -3932,6 +4083,17 @@ mod tests {
         }
 
         pub(super) async fn member(&self, member_id: &str, process_id: &str, leaving: bool) {
+            self.workspace_member(None, member_id, process_id, leaving)
+                .await;
+        }
+
+        pub(super) async fn workspace_member(
+            &self,
+            workspace: Option<&str>,
+            member_id: &str,
+            process_id: &str,
+            leaving: bool,
+        ) {
             let pool = self.replica("membership-writer");
             pool.write_member(&ConnectedMember {
                 member_id: member_id.to_string(),
@@ -3944,6 +4106,7 @@ mod tests {
                 leaving,
                 connected_at_ms: now_ms(),
                 node: Some(member_id.to_string()),
+                workspace: workspace.map(str::to_string),
             })
             .await
             .unwrap();
@@ -4000,6 +4163,7 @@ mod tests {
                 pool_id: None,
                 claim_operation_id: None,
                 member_id: None,
+                workspace_scoped: false,
             };
             let mut writes = vec![AtomicWrite::Create {
                 object_type: ASSIGNMENT_OBJECT_TYPE.into(),
@@ -4032,6 +4196,7 @@ mod tests {
                         gateway_token_id: None,
                         phase: OwnerPhase::Granted,
                         previous_member_id: None,
+                        workspace: None,
                     },
                     WriteCondition::MustCreate,
                 )
@@ -4478,6 +4643,7 @@ mod tests {
                 gateway_token_id: Some(Uuid::new_v4().to_string()),
                 phase: OwnerPhase::Granting,
                 previous_member_id: Some("m0".to_string()),
+                workspace: None,
             },
             WriteCondition::MustCreate,
         )
@@ -4538,6 +4704,7 @@ mod tests {
             gateway_token_id: Some(Uuid::new_v4().to_string()),
             phase: OwnerPhase::Granting,
             previous_member_id: Some("m0".to_string()),
+            workspace: None,
         };
         // A gateway replica crashed after recording intent (b), after also
         // advancing the sandbox identity (c), and after recording intent for
@@ -5481,7 +5648,7 @@ mod tests {
         taking.pause_next_transition(barrier.clone());
         launching.pause_next_transition(barrier);
         let (taken, launched) = tokio::join!(
-            taking.take_over(&record, "expired", &ring, &members, &charges, None),
+            taking.take_over(&record, "expired", &ring, &members, &charges, None, None),
             launching.place_launch(launch("rt-route-new0", "sandbox-new", "generation-1")),
         );
         taken.unwrap();
@@ -5900,6 +6067,7 @@ mod tests {
             leaving: false,
             connected_at_ms,
             node: Some(member_id.to_string()),
+            workspace: None,
         }
     }
 
@@ -5940,6 +6108,7 @@ mod tests {
                 leaving: false,
                 connected_at_ms: 1,
                 node: None,
+                workspace: None,
             };
             pool.write_member(&member).await.unwrap();
             // A failed initial cache read supplies None until the retry reads
@@ -6603,6 +6772,7 @@ mod tests {
             gateway_token_id: None,
             phase: OwnerPhase::Granted,
             previous_member_id: None,
+            workspace: None,
         };
         assert!(matches!(
             pool.transition_admitting("rt-route", None, Some(&owner), Some(&recording.record))
@@ -6777,6 +6947,7 @@ mod tests {
             gateway_token_id: None,
             phase: OwnerPhase::Granted,
             previous_member_id: None,
+            workspace: None,
         };
         let member = |process_id: &str, leaving| LiveMember {
             member_id: "m1".to_string(),
@@ -6785,6 +6956,7 @@ mod tests {
             leaving,
             gateway_replica: String::new(),
             node: None,
+            workspace: None,
         };
         assert_eq!(takeover_cause(&owner, None), Some("expired"));
         assert_eq!(
@@ -6810,6 +6982,7 @@ mod tests {
             leaving,
             gateway_replica: String::new(),
             node: Some(id.to_string()),
+            workspace: None,
         }
     }
 
@@ -6832,7 +7005,7 @@ mod tests {
         };
         let order = |charges: BTreeMap<String, BTreeSet<String>>, route: &str, same| {
             candidates(
-                &ring, &members, &sandbox, route, &charges, same, MEMBER_CAP, None,
+                &ring, &members, &sandbox, route, &charges, same, MEMBER_CAP, None, None,
             )
             .into_iter()
             .map(|member| member.member_id.clone())
@@ -6869,6 +7042,7 @@ mod tests {
                 None,
                 MEMBER_CAP,
                 Some(member),
+                None,
             )
             .into_iter()
             .map(|member| member.member_id.clone())
@@ -6895,6 +7069,7 @@ mod tests {
                 None,
                 MEMBER_CAP,
                 Some("m2"),
+                None,
             );
             assert!(listed.is_empty());
         }
@@ -6917,6 +7092,7 @@ mod tests {
                 charges,
                 None,
                 CAP,
+                None,
                 None,
             )
             .first()
@@ -6941,5 +7117,139 @@ mod tests {
         let hosted = charges["member-0"].first().unwrap();
         assert!(!capacity.has_room_for("rt-new", CAP));
         assert!(capacity.has_room_for(hosted, CAP));
+    }
+
+    #[tokio::test]
+    async fn workspace_pool_isolates_placement_failover_and_scaling() {
+        let fixture = Fixture::new().await;
+        fixture
+            .workspace_member(Some("team-a"), "team-a/sup-0", "p-a0", false)
+            .await;
+        fixture
+            .workspace_member(Some("team-a"), "team-a/sup-1", "p-a1", false)
+            .await;
+        fixture
+            .workspace_member(Some("team-b"), "team-b/sup-0", "p-b0", false)
+            .await;
+
+        let pool = fixture.replica("gw-a");
+        pool.controller.bind_members_to_workspaces();
+
+        fixture
+            .sandbox_in_workspace("team-a", "sb-a1", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .sandbox_in_workspace("team-a", "sb-a2", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .sandbox_in_workspace("team-b", "sb-b1", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .sandbox_in_workspace("team-c", "sb-c1", "generation-1", SandboxPhase::Ready)
+            .await;
+
+        pool.place_launch(launch("rt-a1-00000000", "sb-a1", "generation-1"))
+            .await
+            .expect("place team-a sandbox 1");
+        pool.place_launch(launch("rt-a2-00000000", "sb-a2", "generation-1"))
+            .await
+            .expect("place team-a sandbox 2");
+        pool.place_launch(launch("rt-b1-00000000", "sb-b1", "generation-1"))
+            .await
+            .expect("place team-b sandbox 1");
+
+        // A workspace with no attached supervisor returns a retryable workspace refusal
+        // and never falls back to another workspace's idle supervisors.
+        let err = pool
+            .place_launch(launch("rt-c1-00000000", "sb-c1", "generation-1"))
+            .await
+            .expect_err("team-c has no supervisor");
+        assert!(
+            openshell_supervisor_control::is_workspace_member_refusal(&err),
+            "expected workspace refusal, got: {err}"
+        );
+
+        let owner_a1 = fixture.owner("rt-a1-00000000").await.unwrap();
+        let owner_a2 = fixture.owner("rt-a2-00000000").await.unwrap();
+        let team_b_owner = fixture.owner("rt-b1-00000000").await.unwrap();
+        assert!(owner_a1.member_id.starts_with("team-a/"));
+        assert!(owner_a2.member_id.starts_with("team-a/"));
+        assert_eq!(owner_a1.workspace.as_deref(), Some("team-a"));
+        assert_eq!(team_b_owner.member_id, "team-b/sup-0");
+        assert_eq!(team_b_owner.workspace.as_deref(), Some("team-b"));
+        assert_ne!(
+            owner_a1.member_id, owner_a2.member_id,
+            "least-loaded placement spreads across team-a replicas"
+        );
+
+        // Failover in team-a: remove owner_a1's supervisor Pod. Its sandbox moves
+        // ONLY to team-a's surviving supervisor, leaving team-b completely untouched.
+        let dead_member = owner_a1.member_id.clone();
+        let surviving_a = if dead_member == "team-a/sup-0" {
+            "team-a/sup-1"
+        } else {
+            "team-a/sup-0"
+        };
+        fixture.remove_member(&dead_member).await;
+        pool.reconcile_once().await.unwrap();
+
+        let moved_a1 = fixture.owner("rt-a1-00000000").await.unwrap();
+        assert_eq!(moved_a1.member_id, surviving_a);
+        assert_eq!(moved_a1.auth_epoch, 2);
+        assert_eq!(moved_a1.workspace.as_deref(), Some("team-a"));
+        assert_eq!(
+            fixture.owner("rt-b1-00000000").await.unwrap(),
+            team_b_owner,
+            "team-b owner must be unaffected by team-a failover"
+        );
+
+        // If ALL of team-a's supervisors go down, team-b's healthy supervisor must
+        // NEVER adopt team-a's sandboxes.
+        fixture.remove_member(surviving_a).await;
+        pool.reconcile_once().await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-a1-00000000").await.unwrap().member_id,
+            surviving_a,
+            "team-a sandbox must never fail over onto team-b"
+        );
+        assert_eq!(
+            fixture.owner("rt-a2-00000000").await.unwrap().member_id,
+            surviving_a,
+            "team-a sandbox 2 must never fail over onto team-b"
+        );
+        assert_eq!(fixture.owner("rt-b1-00000000").await.unwrap(), team_b_owner);
+    }
+
+    #[tokio::test]
+    async fn workspace_pool_fences_cross_topology_takeover_and_recovery() {
+        let fixture = Fixture::new().await;
+        // Launch under gateway topology (workspace_scoped = false).
+        fixture.member("gw-sup-0", "p-gw0", false).await;
+        let gw_pool = fixture.replica("gw-a");
+        fixture
+            .sandbox_in_workspace("team-a", "sb-legacy", "generation-1", SandboxPhase::Ready)
+            .await;
+        gw_pool
+            .place_launch(launch("rt-legacy-0000", "sb-legacy", "generation-1"))
+            .await
+            .unwrap();
+        let legacy_owner = fixture.owner("rt-legacy-0000").await.unwrap();
+        assert_eq!(legacy_owner.member_id, "gw-sup-0");
+        assert_eq!(legacy_owner.workspace, None);
+
+        // Switch gateway to workspace topology and remove gw-sup-0; a workspace
+        // supervisor for team-a must NOT take over the gateway-topology instance.
+        fixture.remove_member("gw-sup-0").await;
+        fixture
+            .workspace_member(Some("team-a"), "team-a/sup-0", "p-a0", false)
+            .await;
+        let ws_pool = fixture.replica("gw-b");
+        ws_pool.controller.bind_members_to_workspaces();
+        ws_pool.reconcile_once().await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-legacy-0000").await.unwrap(),
+            legacy_owner,
+            "workspace topology must fence pre-existing gateway-topology instances"
+        );
     }
 }

@@ -80,7 +80,8 @@ const POOL_STOP_RETENTION: Duration = Duration::from_mins(2);
 /// supervisor token that authenticated its stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostIdentity {
-    /// Subject of the supervisor token (`openshell-supervisor:<gateway_id>`).
+    /// Subject of the supervisor token (`openshell-supervisor:<gateway_id>`
+    /// or `openshell-supervisor:<gateway_id>:workspace:<workspace>`).
     pub subject: String,
     /// `jti` of the supervisor token.
     pub token_id: String,
@@ -90,6 +91,11 @@ pub struct HostIdentity {
     pub expires_at: i64,
     /// Node the host's identity token proves its Pod runs on.
     pub node: Option<String>,
+    /// Workspace the supervisor token and Pod identity bind this host to
+    /// under `supervisor_topology = "workspace"`.
+    pub workspace: Option<String>,
+    /// Pod name proven by the host's projected `ServiceAccount` token.
+    pub pod_name: Option<String>,
 }
 
 /// Metadata header carrying a host's pod-bound projected `ServiceAccount`
@@ -126,6 +132,12 @@ pub enum ObservedInstance {
     Reported(SandboxInstanceStatus),
 }
 
+/// Mints workspace-scoped supervisor credentials on demand when
+/// `supervisor_topology = "workspace"` is active.
+pub trait WorkspaceCredentialMinter: Send + Sync + 'static {
+    fn mint_workspace_credential(&self, workspace: &str) -> Result<SupervisorCredential, String>;
+}
+
 /// The process and ownership term that supervise one pool instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceOwner {
@@ -145,6 +157,9 @@ pub struct InstanceOwner {
     /// The node a node-pinned instance runs on. Only a session whose
     /// identity token proved that node is sent the instance.
     pub pinned_node: Option<String>,
+    /// Workspace the owning pool belongs to under `supervisor_topology = "workspace"`.
+    /// Only a session proven for that workspace is sent the instance.
+    pub workspace: Option<String>,
 }
 
 impl InstanceOwner {
@@ -178,6 +193,8 @@ pub struct MemberView {
     pub leaving: bool,
     /// The node the member's identity token proved.
     pub node: Option<String>,
+    /// The workspace the member is scoped to under `supervisor_topology = "workspace"`.
+    pub workspace: Option<String>,
 }
 
 /// The gateway's durable view of a supervisor pool, replaced as a whole by
@@ -247,6 +264,8 @@ pub struct ConnectedMember {
     pub connected_at_ms: i64,
     /// The node the stream's identity token proved its Pod runs on.
     pub node: Option<String>,
+    /// The workspace the stream's credentials proved it serves.
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -392,6 +411,10 @@ struct Inner {
     supervisor_account: Mutex<Option<HostAccount>>,
     /// Set by [`SupervisorHostController::bind_members_to_nodes`].
     members_bound_to_nodes: AtomicBool,
+    /// Set by [`SupervisorHostController::bind_members_to_workspaces`].
+    members_bound_to_workspaces: AtomicBool,
+    /// Mints workspace-scoped supervisor credentials on demand in workspace topology.
+    workspace_credential_minter: Mutex<Option<Arc<dyn WorkspaceCredentialMinter>>>,
 }
 
 /// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
@@ -402,6 +425,12 @@ pub struct HostAccount {
     pub service_account: String,
     /// Refuse a host token that arrives without an identity token.
     pub identity_required: bool,
+    /// When set, each workspace's shared supervisors run in managed namespace
+    /// `openshell-{workspace_gateway_id}-{workspace}` rather than `namespace`.
+    pub workspace_gateway_id: Option<String>,
+    /// Pod labels that a workspace supervisor Pod must carry in addition to
+    /// matching its workspace namespace and `service_account`.
+    pub required_pod_labels: Vec<(String, String)>,
 }
 
 /// Gateway-owned desired assignments and observed status of the shared
@@ -457,6 +486,8 @@ impl SupervisorHostController {
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
                 members_bound_to_nodes: AtomicBool::new(false),
+                members_bound_to_workspaces: AtomicBool::new(false),
+                workspace_credential_minter: Mutex::new(None),
             }),
         }
     }
@@ -513,6 +544,86 @@ impl SupervisorHostController {
     #[must_use]
     pub fn members_bound_to_nodes(&self) -> bool {
         self.inner.members_bound_to_nodes.load(Ordering::Relaxed)
+    }
+
+    /// Accept only workspace-scoped supervisors whose pool member ID is
+    /// `<workspace>/<pod_name>` matching the workspace and Pod proven by
+    /// their credentials, and isolate assignments, route lookups, and
+    /// failovers strictly within each workspace. Call it before any host attaches.
+    pub fn bind_members_to_workspaces(&self) {
+        self.inner
+            .members_bound_to_workspaces
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::bind_members_to_workspaces`] was called.
+    #[must_use]
+    pub fn members_bound_to_workspaces(&self) -> bool {
+        self.inner
+            .members_bound_to_workspaces
+            .load(Ordering::Relaxed)
+    }
+
+    /// Install the gateway minter used to issue workspace-scoped supervisor
+    /// credentials on demand.
+    pub fn set_workspace_credential_minter(&self, minter: Arc<dyn WorkspaceCredentialMinter>) {
+        *lock(&self.inner.workspace_credential_minter) = Some(minter);
+    }
+
+    /// Whether a workspace credential minter has been installed.
+    #[must_use]
+    pub fn has_workspace_credential_minter(&self) -> bool {
+        lock(&self.inner.workspace_credential_minter).is_some()
+    }
+
+    /// Mint a fresh workspace-scoped supervisor credential for `workspace`.
+    pub fn mint_workspace_credential(
+        &self,
+        workspace: &str,
+    ) -> Result<SupervisorCredential, String> {
+        let minter = lock(&self.inner.workspace_credential_minter)
+            .clone()
+            .ok_or_else(|| {
+                "workspace supervisor credential minter is not configured on this gateway"
+                    .to_string()
+            })?;
+        minter.mint_workspace_credential(workspace)
+    }
+
+    /// Close every active host session scoped to `workspace` immediately,
+    /// such as when a workspace is deleted. Returns how many sessions were closed.
+    pub fn disconnect_workspace(&self, workspace: &str) -> usize {
+        let removed = {
+            let mut observed = lock(&self.inner.observed);
+            let ids = observed
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.identity.workspace.as_deref() == Some(workspace))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(session) = observed.sessions.remove(&id) {
+                    removed.push(session);
+                }
+            }
+            removed
+        };
+        let count = removed.len();
+        for session in removed {
+            tracing::info!(
+                subject = %session.identity.subject,
+                instance_id = %session.instance_id,
+                member = session.member_id(),
+                workspace,
+                "disconnecting workspace supervisor host session"
+            );
+            session.superseded.send_replace(true);
+        }
+        if count > 0 {
+            self.membership_changed();
+        }
+        count
     }
 
     /// Tell attaching hosts to dial their sandbox sessions to `peer_endpoint`.
@@ -872,6 +983,7 @@ impl SupervisorHostController {
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
                 node: session.identity.node.clone(),
+                workspace: session.identity.workspace.clone(),
             })
             .collect()
     }
@@ -1032,6 +1144,17 @@ impl SupervisorHostController {
         validate_member(member).map_err(Status::invalid_argument)?;
         if self.members_bound_to_nodes() {
             validate_node(identity.node.as_deref(), &member.member_id)?;
+        }
+        if self.members_bound_to_workspaces() {
+            validate_workspace_member(
+                identity.workspace.as_deref(),
+                identity.pod_name.as_deref(),
+                &member.member_id,
+            )?;
+        } else if identity.workspace.is_some() {
+            return Err(Status::permission_denied(
+                "workspace-scoped supervisor tokens require supervisor_topology=workspace",
+            ));
         }
         let member_id = member.member_id.clone();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
@@ -1346,6 +1469,43 @@ impl SupervisorHostController {
         }
     }
 
+    /// Workspace-scoped route lookup for session `session_id`: under
+    /// `supervisor_topology = "workspace"`, never disclose route owners
+    /// belonging to another workspace.
+    fn route_owner_for_session(&self, session_id: u64, route: String) -> RouteOwner {
+        if !self.members_bound_to_workspaces() {
+            return self.route_owner(route);
+        }
+        let session_workspace = lock(&self.inner.observed)
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.identity.workspace.clone());
+        let Some(session_workspace) = session_workspace else {
+            return RouteOwner {
+                route,
+                runtime_address: String::new(),
+            };
+        };
+        let pool = lock(&self.inner.pool);
+        let runtime_address = pool
+            .view
+            .owners
+            .get(&route)
+            .filter(|owner| owner.workspace.as_deref() == Some(session_workspace.as_str()))
+            .and_then(|owner| {
+                pool.view.members.iter().find(|member| {
+                    member.member_id == owner.member_id
+                        && member.workspace.as_deref() == Some(session_workspace.as_str())
+                })
+            })
+            .map(|member| member.runtime_address.clone())
+            .unwrap_or_default();
+        RouteOwner {
+            route,
+            runtime_address,
+        }
+    }
+
     /// The snapshot for session `id`'s member: the instances its process
     /// owns and the stop list. `None` until it can be authoritative.
     fn snapshot(&self, id: u64) -> Option<AssignmentSnapshot> {
@@ -1362,6 +1522,18 @@ impl SupervisorHostController {
         let member_id = session.member_id().to_string();
         let instance_id = session.instance_id.clone();
         let proven_node = session.identity.node.clone();
+        let proven_workspace = session.identity.workspace.clone();
+        let workspace_bound = self.members_bound_to_workspaces();
+        let workspace_matches = |owner: &InstanceOwner| {
+            if workspace_bound {
+                proven_workspace.is_some() && owner.workspace == proven_workspace
+            } else {
+                owner
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|ws| proven_workspace.as_ref() == Some(ws))
+            }
+        };
         let owned_by_session = |owner: &InstanceOwner| {
             owner.member_id == member_id
                 && owner.process_id == instance_id
@@ -1369,6 +1541,7 @@ impl SupervisorHostController {
                     .pinned_node
                     .as_ref()
                     .is_none_or(|node| proven_node.as_ref() == Some(node))
+                && workspace_matches(owner)
         };
         let mut assigned_terms = BTreeMap::new();
         let instances = desired
@@ -1393,7 +1566,7 @@ impl SupervisorHostController {
         let stop_routes = desired
             .stopping
             .iter()
-            .filter(|(_, (owner, _))| owner.member_id == *member_id)
+            .filter(|(_, (owner, _))| owner.member_id == *member_id && workspace_matches(owner))
             .map(|(route, _)| route.clone())
             .chain(
                 pool.view
@@ -1401,6 +1574,7 @@ impl SupervisorHostController {
                     .iter()
                     .filter(|(route, owner)| {
                         owner.member_id == *member_id
+                            && workspace_matches(owner)
                             && !pool.view.desired.contains(*route)
                             && !desired.stopping.contains_key(*route)
                     })
@@ -1549,7 +1723,7 @@ impl SupervisorHostController {
                     }
                     Some(Ok(HostMessage { payload: Some(host_message::Payload::RouteLookup(lookup)) })) => {
                         last_heard = tokio::time::Instant::now();
-                        let owner = self.route_owner(lookup.route);
+                        let owner = self.route_owner_for_session(session_id, lookup.route);
                         if !send(host_gateway_message::Payload::RouteOwner(owner)).await {
                             return;
                         }
@@ -1615,6 +1789,39 @@ fn validate_node(node: Option<&str>, member_id: &str) -> Result<(), Status> {
             "the shared supervisor's pool member id is not the node its identity token proves",
         ))
     }
+}
+
+/// A workspace supervisor's member ID is `<workspace>/<pod_name>`, so both
+/// components must match the workspace and Pod name proven by its credentials.
+fn validate_workspace_member(
+    workspace: Option<&str>,
+    pod_name: Option<&str>,
+    member_id: &str,
+) -> Result<(), Status> {
+    let Some(expected_workspace) = workspace.filter(|ws| !ws.is_empty()) else {
+        return Err(Status::permission_denied(
+            "workspace supervisor topology requires a workspace-scoped supervisor identity",
+        ));
+    };
+    let Some(expected_pod) = pod_name.filter(|pod| !pod.is_empty()) else {
+        return Err(Status::permission_denied(
+            "workspace supervisor topology requires a pod-bound supervisor identity",
+        ));
+    };
+    let Some((member_workspace, member_pod)) = member_id.split_once('/') else {
+        return Err(Status::permission_denied(
+            "the workspace supervisor's pool member id must have the form <workspace>/<pod_name>",
+        ));
+    };
+    if member_workspace != expected_workspace
+        || member_pod != expected_pod
+        || member_pod.contains('/')
+    {
+        return Err(Status::permission_denied(
+            "the workspace supervisor's pool member id does not match the workspace and pod proven by its credentials",
+        ));
+    }
+    Ok(())
 }
 
 /// Check a pool member's identity, naming the setting that is wrong.
@@ -2185,6 +2392,7 @@ mod tests {
                 ..SandboxInstanceTakeover::default()
             }),
             pinned_node: None,
+            workspace: None,
         }
     }
 
@@ -2195,6 +2403,7 @@ mod tests {
             runtime_address: format!("10.0.0.{}:5500", member.len()),
             leaving: false,
             node: None,
+            workspace: None,
         }
     }
 
@@ -2204,6 +2413,8 @@ mod tests {
             token_id: "token".to_string(),
             expires_at: i64::MAX,
             node: None,
+            workspace: None,
+            pod_name: None,
         }
     }
 
@@ -2879,5 +3090,181 @@ mod tests {
             assert!(error.message().contains(setting), "{}", error.message());
         }
         assert!(!error.message().contains("  "), "{}", error.message());
+    }
+
+    #[test]
+    fn workspace_member_validation_enforces_workspace_and_pod_identity() {
+        validate_workspace_member(Some("team-a"), Some("sup-0"), "team-a/sup-0")
+            .expect("exact workspace/pod matches");
+        for (ws, pod, member_id) in [
+            (None, Some("sup-0"), "team-a/sup-0"),
+            (Some("team-a"), None, "team-a/sup-0"),
+            (Some("team-a"), Some("sup-0"), "sup-0"),
+            (Some("team-a"), Some("sup-0"), "team-b/sup-0"),
+            (Some("team-a"), Some("sup-0"), "team-a/sup-1"),
+            (Some("team-a"), Some("sup-0"), "team-a/sup-0/extra"),
+        ] {
+            let err = validate_workspace_member(ws, pod, member_id).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_bound_sessions_isolate_snapshots_route_lookups_and_disconnect() {
+        let controller = SupervisorHostController::new();
+        controller.bind_members_to_workspaces();
+
+        let ws_identity = |ws: &str, pod: &str| HostIdentity {
+            subject: format!("openshell-supervisor:test:workspace:{ws}"),
+            token_id: format!("tok-{ws}-{pod}"),
+            expires_at: i64::MAX,
+            node: None,
+            workspace: Some(ws.to_string()),
+            pod_name: Some(pod.to_string()),
+        };
+
+        let (session_a, mut superseded_a) = controller
+            .begin_session(
+                ws_identity("team-a", "sup-0"),
+                &member_hello("team-a/sup-0", "proc-a", 1),
+            )
+            .unwrap();
+        let (session_b, mut superseded_b) = controller
+            .begin_session(
+                ws_identity("team-b", "sup-0"),
+                &member_hello("team-b/sup-0", "proc-b", 1),
+            )
+            .unwrap();
+
+        let owner_a = InstanceOwner {
+            workspace: Some("team-a".to_string()),
+            ..owner("team-a/sup-0", "proc-a", 1)
+        };
+        let owner_b = InstanceOwner {
+            workspace: Some("team-b".to_string()),
+            ..owner("team-b/sup-0", "proc-b", 1)
+        };
+        // Defense in depth: even a corrupted owner pointing at team-a/sup-0 but
+        // tagged with team-b (or untagged) must never reach session_a.
+        let wrong_ws_owner = InstanceOwner {
+            workspace: Some("team-b".to_string()),
+            ..owner("team-a/sup-0", "proc-a", 1)
+        };
+        let untagged_owner = owner("team-a/sup-0", "proc-a", 1);
+
+        let mut member_a = member_view("team-a/sup-0", "proc-a");
+        member_a.workspace = Some("team-a".to_string());
+        member_a.runtime_address = "10.1.0.10:5500".to_string();
+        let mut member_b = member_view("team-b/sup-0", "proc-b");
+        member_b.workspace = Some("team-b".to_string());
+        member_b.runtime_address = "10.2.0.20:5500".to_string();
+
+        let view = loaded_view(
+            vec![member_a, member_b],
+            [
+                ("rt-a", owner_a),
+                ("rt-b", owner_b),
+                ("rt-wrong-ws", wrong_ws_owner),
+                ("rt-untagged", untagged_owner),
+            ],
+        );
+        controller.update_pool(view, tokio::time::Instant::now());
+
+        let snap_a = controller.snapshot(session_a).unwrap();
+        assert_eq!(routes(&snap_a), vec!["rt-a"]);
+        let snap_b = controller.snapshot(session_b).unwrap();
+        assert_eq!(routes(&snap_b), vec!["rt-b"]);
+
+        // Route lookups are strictly scoped to the caller's workspace.
+        assert_eq!(
+            controller
+                .route_owner_for_session(session_a, "rt-a".to_string())
+                .runtime_address,
+            "10.1.0.10:5500"
+        );
+        assert_eq!(
+            controller
+                .route_owner_for_session(session_a, "rt-b".to_string())
+                .runtime_address,
+            ""
+        );
+        assert_eq!(
+            controller
+                .route_owner_for_session(session_b, "rt-a".to_string())
+                .runtime_address,
+            ""
+        );
+        assert_eq!(
+            controller
+                .route_owner_for_session(session_b, "rt-b".to_string())
+                .runtime_address,
+            "10.2.0.20:5500"
+        );
+
+        // Disconnecting workspace team-a closes only team-a's sessions.
+        assert_eq!(controller.disconnect_workspace("team-a"), 1);
+        assert!(*superseded_a.borrow_and_update());
+        assert!(!*superseded_b.borrow_and_update());
+        let connected = controller.connected_members();
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].workspace.as_deref(), Some("team-b"));
+    }
+
+    #[tokio::test]
+    async fn workspace_attach_rejects_mismatched_and_cross_topology_identities() {
+        let send_hello = |member_id: &str| {
+            let (tx, rx) = mpsc::channel(2);
+            let hello = member_hello(member_id, "proc-1", 1);
+            tx.try_send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(hello)),
+            }))
+            .unwrap();
+            ReceiverStream::new(rx)
+        };
+
+        let ws_controller = SupervisorHostController::new();
+        ws_controller.bind_members_to_workspaces();
+
+        let bad_identity = HostIdentity {
+            subject: "openshell-supervisor:test:workspace:team-a".to_string(),
+            token_id: "t1".to_string(),
+            expires_at: i64::MAX,
+            node: None,
+            workspace: Some("team-a".to_string()),
+            pod_name: Some("sup-0".to_string()),
+        };
+        let err = ws_controller
+            .attach_stream_with_app_endpoint(
+                bad_identity,
+                send_hello("team-b/sup-0"),
+                |_, _| None,
+                |_| std::future::ready(Ok(None)),
+                |_| std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // A workspace-scoped identity is refused on a non-workspace controller.
+        let gateway_controller = SupervisorHostController::new();
+        let ws_identity = HostIdentity {
+            subject: "openshell-supervisor:test:workspace:team-a".to_string(),
+            token_id: "t2".to_string(),
+            expires_at: i64::MAX,
+            node: None,
+            workspace: Some("team-a".to_string()),
+            pod_name: Some("sup-0".to_string()),
+        };
+        let err = gateway_controller
+            .attach_stream_with_app_endpoint(
+                ws_identity,
+                send_hello("team-a/sup-0"),
+                |_, _| None,
+                |_| std::future::ready(Ok(None)),
+                |_| std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 }

@@ -359,10 +359,161 @@ pub enum SupervisorTopology {
     /// One shared supervisor per node, serving the sandboxes whose workload
     /// Pods run on that node.
     Node,
+    /// One shared supervisor pool (`Deployment` + `Service`) per managed
+    /// workspace namespace, serving only that workspace's sandboxes.
     Workspace,
 }
 
-/// The supervisor Helm deploys for the gateway or node topology.
+fn default_workspace_supervisor_replicas() -> i32 {
+    1
+}
+
+fn default_workspace_supervisor_max_instances_per_member() -> usize {
+    openshell_supervisor_control::DEFAULT_MAX_INSTANCES_PER_MEMBER
+}
+
+fn default_workspace_supervisor_listen_address() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A Kubernetes Pod toleration forwarded to per-workspace shared supervisor Deployments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSupervisorToleration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toleration_seconds: Option<i64>,
+}
+
+/// Settings for the per-workspace shared supervisor `Deployment`, `Service`,
+/// `PodDisruptionBudget`, and `NetworkPolicy` provisioned by the driver when
+/// `supervisor_topology = "workspace"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSupervisorPoolConfig {
+    /// Initial replica count for each newly provisioned workspace supervisor
+    /// `Deployment`. Existing Deployments keep their live replica count across
+    /// reconciliations so operators can scale individual workspaces with
+    /// `kubectl scale`.
+    #[serde(default = "default_workspace_supervisor_replicas")]
+    pub replicas: i32,
+    /// Maximum sandbox instances one workspace supervisor Pod accepts.
+    #[serde(default = "default_workspace_supervisor_max_instances_per_member")]
+    pub max_instances_per_member: usize,
+    /// Bind IP inside each workspace supervisor Pod (`0.0.0.0` or `::`).
+    #[serde(default = "default_workspace_supervisor_listen_address")]
+    pub listen_address: String,
+    /// Render a `PodDisruptionBudget` (`maxUnavailable: 1`) in each workspace.
+    #[serde(default = "default_true")]
+    pub pod_disruption_budget_enabled: bool,
+    /// Render a same-namespace `NetworkPolicy` restricting supervisor runtime
+    /// ingress to workload Pods in the same workspace namespace.
+    #[serde(default = "default_true")]
+    pub network_policy_enabled: bool,
+    /// Optional Prometheus metrics port exposed by workspace supervisor Pods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_port: Option<u16>,
+    /// Optional Kubernetes `PriorityClass` name for workspace supervisor Pods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<String>,
+    /// Require workspace supervisor containers to run as non-root.
+    #[serde(default = "default_true")]
+    pub run_as_non_root: bool,
+    /// Optional UID for the workspace supervisor Pod security context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_user: Option<i64>,
+    /// Optional GID for the workspace supervisor Pod security context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_group: Option<i64>,
+    /// Optional `fsGroup` for the workspace supervisor Pod security context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_group: Option<i64>,
+    /// Node selector applied to workspace supervisor Pods.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
+    /// Tolerations applied to workspace supervisor Pods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<WorkspaceSupervisorToleration>,
+    /// Container resource requests (e.g., `cpu`, `memory`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_requests: BTreeMap<String, String>,
+    /// Container resource limits (e.g., `cpu`, `memory`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_limits: BTreeMap<String, String>,
+}
+
+impl Default for WorkspaceSupervisorPoolConfig {
+    fn default() -> Self {
+        Self {
+            replicas: default_workspace_supervisor_replicas(),
+            max_instances_per_member: default_workspace_supervisor_max_instances_per_member(),
+            listen_address: default_workspace_supervisor_listen_address(),
+            pod_disruption_budget_enabled: true,
+            network_policy_enabled: true,
+            metrics_port: None,
+            priority_class_name: None,
+            run_as_non_root: true,
+            run_as_user: Some(65534),
+            run_as_group: Some(65534),
+            fs_group: Some(65534),
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            resource_requests: BTreeMap::new(),
+            resource_limits: BTreeMap::new(),
+        }
+    }
+}
+
+impl WorkspaceSupervisorPoolConfig {
+    pub fn validate(
+        &self,
+        runtime_port: u16,
+        app_listener_port: Option<u16>,
+    ) -> Result<(), String> {
+        if self.replicas < 1 {
+            return Err("shared_supervisor.workspace_pool.replicas must be at least 1".into());
+        }
+        if self.max_instances_per_member == 0
+            || self.max_instances_per_member
+                > openshell_supervisor_control::MAX_INSTANCES_PER_MEMBER
+        {
+            return Err(format!(
+                "shared_supervisor.workspace_pool.max_instances_per_member must be between 1 and {}",
+                openshell_supervisor_control::MAX_INSTANCES_PER_MEMBER
+            ));
+        }
+        if self.listen_address.parse::<std::net::IpAddr>().is_err() {
+            return Err(
+                "shared_supervisor.workspace_pool.listen_address must be a valid IP address".into(),
+            );
+        }
+        if let Some(metrics_port) = self.metrics_port
+            && (metrics_port < 1024
+                || metrics_port == 5501
+                || metrics_port == runtime_port
+                || app_listener_port == Some(metrics_port))
+        {
+            return Err(
+                "shared_supervisor.workspace_pool.metrics_port must be >= 1024 and differ from runtime, health (5501), and enabled app listener ports"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The supervisor configuration for the `gateway`, `node`, or `workspace` topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -371,20 +522,24 @@ pub struct SharedSupervisorConfig {
     pub service_namespace: String,
     /// Service port for runtime-initiated Sandbox Protocol connections.
     pub runtime_port: u16,
-    /// Secret in `service_namespace` the driver keeps current with the
-    /// gateway-minted supervisor token (key `token`); the supervisor Pod
-    /// mounts it and presents the token on its assignment stream.
+    /// Secret name the driver keeps current with the gateway-minted supervisor
+    /// token (key `token`); lives in `service_namespace` for `gateway`/`node`
+    /// topologies and in each managed workspace namespace for `workspace` topology.
     pub token_secret_name: String,
-    /// `ServiceAccount` in `service_namespace` the supervisor Pods run as; a
-    /// pod-bound token for it accompanies the supervisor token. Unset, the
-    /// gateway topology accepts the supervisor token alone and refuses a
-    /// pod-bound token it cannot verify.
+    /// `ServiceAccount` the supervisor Pods run as; a pod-bound token for it
+    /// accompanies the supervisor token. Required for `node` and `workspace`
+    /// topologies. In `workspace` topology it is created in each managed
+    /// workspace namespace and must differ from `service_account_name`.
     #[serde(default)]
     pub service_account_name: Option<String>,
     /// Refuse a supervisor token without the pod-bound token. A present
-    /// token is verified either way.
+    /// token is verified either way. Always enforced for `node` and `workspace`.
     #[serde(default)]
     pub require_identity_token: bool,
+    /// Per-workspace Deployment, Service, PDB, and `NetworkPolicy` settings used
+    /// only when `supervisor_topology = "workspace"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_pool: Option<WorkspaceSupervisorPoolConfig>,
 }
 
 impl SharedSupervisorConfig {
@@ -415,7 +570,19 @@ impl SharedSupervisorConfig {
     /// DNS name of the shared supervisor Service, which sandbox runtimes dial.
     #[must_use]
     pub fn service_host(&self) -> String {
-        format!("{}.{}.svc", self.service_name, self.service_namespace)
+        self.service_host_in_namespace(&self.service_namespace)
+    }
+
+    /// DNS name of the shared supervisor Service in `namespace`.
+    #[must_use]
+    pub fn service_host_in_namespace(&self, namespace: &str) -> String {
+        format!("{}.{namespace}.svc", self.service_name)
+    }
+
+    /// Effective workspace supervisor pool settings.
+    #[must_use]
+    pub fn effective_workspace_pool(&self) -> WorkspaceSupervisorPoolConfig {
+        self.workspace_pool.clone().unwrap_or_default()
     }
 }
 
@@ -873,36 +1040,86 @@ impl KubernetesComputeConfig {
             None => {
                 if self.shared_supervisor.is_some() {
                     return Err(
-                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
+                        "shared_supervisor requires supervisor_topology=gateway, node, or workspace"
+                            .into(),
                     );
                 }
                 Ok(())
             }
-            Some(SupervisorTopology::Workspace) => {
-                Err("supervisor_topology=workspace is not implemented".into())
-            }
-            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
-                let topology_name = if topology == SupervisorTopology::Node {
-                    "node"
-                } else {
-                    "gateway"
+            Some(
+                topology @ (SupervisorTopology::Gateway
+                | SupervisorTopology::Node
+                | SupervisorTopology::Workspace),
+            ) => {
+                let topology_name = match topology {
+                    SupervisorTopology::Gateway => "gateway",
+                    SupervisorTopology::Node => "node",
+                    SupervisorTopology::Workspace => "workspace",
                 };
+                if topology == SupervisorTopology::Workspace
+                    && self.workspace_mode != WorkspaceMode::Managed
+                {
+                    return Err(
+                        "supervisor_topology=workspace requires workspace_mode=managed".into(),
+                    );
+                }
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
                     format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
-                if shared.service_account_name.is_none() {
-                    if topology == SupervisorTopology::Node {
-                        return Err("supervisor_topology=node requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor's node".into());
+                if topology != SupervisorTopology::Workspace && shared.workspace_pool.is_some() {
+                    return Err(
+                        "shared_supervisor.workspace_pool is only valid with supervisor_topology=workspace"
+                            .into(),
+                    );
+                }
+                match (&shared.service_account_name, topology) {
+                    (None, SupervisorTopology::Node) => {
+                        return Err(
+                            "supervisor_topology=node requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor's node"
+                                .into(),
+                        );
                     }
-                    if shared.require_identity_token {
-                        return Err("shared_supervisor.require_identity_token requires shared_supervisor.service_account_name".into());
+                    (None, SupervisorTopology::Workspace) => {
+                        return Err(
+                            "supervisor_topology=workspace requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor Pod belongs to its workspace namespace"
+                                .into(),
+                        );
                     }
+                    (None, SupervisorTopology::Gateway) if shared.require_identity_token => {
+                        return Err(
+                            "shared_supervisor.require_identity_token requires shared_supervisor.service_account_name"
+                                .into(),
+                        );
+                    }
+                    (Some(supervisor_sa), SupervisorTopology::Workspace)
+                        if supervisor_sa == &self.service_account_name =>
+                    {
+                        return Err(
+                            "supervisor_topology=workspace requires shared_supervisor.service_account_name to differ from the sandbox service_account_name"
+                                .into(),
+                        );
+                    }
+                    _ => {}
                 }
                 if self.sandbox_runtime.app_listener.common.enabled
                     && self.sandbox_runtime.app_listener.common.port == shared.runtime_port
                 {
-                    return Err("supervisor.app_listener.port conflicts with shared_supervisor.runtime_port".into());
+                    return Err(
+                        "supervisor.app_listener.port conflicts with shared_supervisor.runtime_port"
+                            .into(),
+                    );
+                }
+                if topology == SupervisorTopology::Workspace {
+                    let app_port = self
+                        .sandbox_runtime
+                        .app_listener
+                        .common
+                        .enabled
+                        .then_some(self.sandbox_runtime.app_listener.common.port);
+                    shared
+                        .effective_workspace_pool()
+                        .validate(shared.runtime_port, app_port)?;
                 }
                 if self.https_proxy.is_some()
                     || self.proxy_auth_secret_name.is_some()
@@ -1569,6 +1786,7 @@ mod tests {
             token_secret_name: "openshell-supervisor-token".to_string(),
             service_account_name: Some("openshell-supervisor".to_string()),
             require_identity_token: false,
+            workspace_pool: None,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),
@@ -1626,7 +1844,79 @@ mod tests {
             supervisor_topology: Some(SupervisorTopology::Workspace),
             ..KubernetesComputeConfig::default()
         };
-        assert!(workspace.validate_supervisor_topology().is_err());
+        assert!(
+            workspace
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("workspace_mode=managed")
+        );
+
+        let managed_workspace = KubernetesComputeConfig {
+            workspace_mode: WorkspaceMode::Managed,
+            supervisor_topology: Some(SupervisorTopology::Workspace),
+            shared_supervisor: Some(SharedSupervisorConfig {
+                workspace_pool: Some(WorkspaceSupervisorPoolConfig {
+                    replicas: 2,
+                    ..WorkspaceSupervisorPoolConfig::default()
+                }),
+                ..shared()
+            }),
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(managed_workspace.validate_supervisor_topology().is_ok());
+
+        // Workspace topology requires a distinct supervisor ServiceAccount.
+        let same_sa = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                service_account_name: Some(managed_workspace.service_account_name.clone()),
+                ..shared()
+            }),
+            ..managed_workspace.clone()
+        };
+        assert!(
+            same_sa
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("differ from the sandbox service_account_name")
+        );
+
+        // Workspace topology rejects missing service_account_name and invalid pool settings.
+        let no_sa = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                service_account_name: None,
+                ..shared()
+            }),
+            ..managed_workspace.clone()
+        };
+        assert!(
+            no_sa
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
+        let bad_replicas = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                workspace_pool: Some(WorkspaceSupervisorPoolConfig {
+                    replicas: 0,
+                    ..WorkspaceSupervisorPoolConfig::default()
+                }),
+                ..shared()
+            }),
+            ..managed_workspace
+        };
+        assert!(bad_replicas.validate_supervisor_topology().is_err());
+
+        // Gateway topology rejects workspace_pool.
+        let gateway_with_workspace_pool = gateway(Some(SharedSupervisorConfig {
+            workspace_pool: Some(WorkspaceSupervisorPoolConfig::default()),
+            ..shared()
+        }));
+        assert!(
+            gateway_with_workspace_pool
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("workspace_pool")
+        );
     }
 
     #[test]

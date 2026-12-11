@@ -44,6 +44,7 @@ fn driver_with_pod(pod: serde_json::Value) -> (KubernetesComputeDriver, Arc<Atom
             token_secret_name: "token".into(),
             service_account_name: None,
             require_identity_token: false,
+            workspace_pool: None,
         },
         SharedSupervision::new(),
     ));
@@ -91,4 +92,88 @@ async fn host_registration_rejects_unselected_deleting_or_unexposed_pods() {
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2, "{case}");
     }
+}
+
+#[tokio::test]
+async fn workspace_host_registration_resolves_pod_and_service_in_workspace_namespace() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let pod = serde_json::json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+            "name": "sup-0",
+            "namespace": "openshell-gw1-team-a",
+            "uid": "pod-uid",
+            "labels": {
+                "openshell.ai/component": "workspace-supervisor",
+                "openshell.ai/sandbox-workspace": "team-a"
+            }
+        },
+        "spec": { "containers": [{ "name": "supervisor", "ports": [{ "name": "app", "containerPort": 9443 }], "env": [{ "name": "OPENSHELL_APP_LISTENER_ENABLED", "value": "true" }] }] },
+        "status": { "phase": "Running", "podIP": "10.0.0.9" }
+    });
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let object = match request.uri().path() {
+            "/api/v1/namespaces/openshell-gw1-team-a/pods/sup-0" => pod.clone(),
+            "/api/v1/namespaces/openshell-gw1-team-a/services/supervisor" => serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "supervisor", "namespace": "openshell-gw1-team-a" },
+                "spec": {
+                    "selector": {
+                        "openshell.ai/component": "workspace-supervisor",
+                        "openshell.ai/sandbox-workspace": "team-a"
+                    }
+                }
+            }),
+            other => panic!("unexpected Kubernetes lookup: {other}"),
+        };
+        async move {
+            Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Full::new(
+                bytes::Bytes::from(serde_json::to_vec(&object).unwrap()),
+            )))
+        }
+    });
+    let mut config = KubernetesComputeConfig {
+        gateway_id: "gw1".into(),
+        workspace_mode: WorkspaceMode::Managed,
+        supervisor_topology: Some(SupervisorTopology::Workspace),
+        ..KubernetesComputeConfig::default()
+    };
+    config.sandbox_runtime.app_listener.common.enabled = true;
+    config.sandbox_runtime.app_listener.common.port = 9443;
+    let mut driver = KubernetesComputeDriver::new_for_test(config);
+    driver.client = Client::new(service, "openshell");
+    driver.shared_supervisor = Some(SharedSupervisor::new(
+        crate::config::SharedSupervisorConfig {
+            service_name: "supervisor".into(),
+            service_namespace: "openshell".into(),
+            runtime_port: 5500,
+            token_secret_name: "token".into(),
+            service_account_name: Some("supervisor".into()),
+            require_identity_token: true,
+            workspace_pool: None,
+        },
+        SharedSupervision::new(),
+    ));
+
+    let endpoint = driver
+        .supervisor_app_endpoint("team-a/sup-0", "10.0.0.9:5500")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint.host, "10.0.0.9");
+    assert_eq!(endpoint.port, 9443);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // Malformed member IDs return None without querying Kubernetes.
+    assert!(
+        driver
+            .supervisor_app_endpoint("sup-0", "10.0.0.9:5500")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 }

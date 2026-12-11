@@ -194,7 +194,9 @@ mod session {
 
     /// Claims of the supervisor token. It names no sandbox, generation, or
     /// credential epoch: the shared supervisor acts for sandboxes only with the
-    /// per-instance credentials each assignment carries.
+    /// per-instance credentials each assignment carries. When `workspace` is
+    /// present, the token is restricted to a per-workspace shared supervisor
+    /// pool in that workspace.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SupervisorClaims {
@@ -205,6 +207,8 @@ mod session {
         exp: i64,
         jti: String,
         component: SessionComponent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     }
 
     /// Claims of a supervisor takeover grant. The subject and audience are the
@@ -937,20 +941,46 @@ mod session {
             &self,
             ttl: Duration,
         ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint_scoped_supervisor_token(None, ttl)
+        }
+
+        /// Mint a shared supervisor token scoped to a single workspace for the
+        /// `workspace` supervisor topology.
+        pub fn mint_workspace_supervisor_token(
+            &self,
+            workspace: &str,
+            ttl: Duration,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            let workspace = validate_supervisor_workspace(workspace)?;
+            self.mint_scoped_supervisor_token(Some(workspace), ttl)
+        }
+
+        fn mint_scoped_supervisor_token(
+            &self,
+            workspace: Option<&str>,
+            ttl: Duration,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
             validate_ttl(ttl)?;
             let issued_at = self.clock.now_unix_seconds();
             let expires_at =
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX));
             let token_id = Uuid::new_v4();
             let gateway_id = &self.issuer[GATEWAY_ISSUER_PREFIX.len()..];
+            let sub = workspace.map_or_else(
+                || format!("{SUPERVISOR_SUBJECT_PREFIX}{gateway_id}"),
+                |workspace| {
+                    format!("{SUPERVISOR_SUBJECT_PREFIX}{gateway_id}:workspace:{workspace}")
+                },
+            );
             let claims = SupervisorClaims {
                 iss: self.issuer.clone(),
-                sub: format!("{SUPERVISOR_SUBJECT_PREFIX}{gateway_id}"),
+                sub,
                 aud: self.issuer.clone(),
                 iat: issued_at,
                 exp: expires_at,
                 jti: token_id.to_string(),
                 component: SessionComponent::OpenShellSupervisor,
+                workspace: workspace.map(str::to_string),
             };
             let mut header = Header::new(Algorithm::EdDSA);
             header.kid = Some(self.key_id.clone());
@@ -1218,11 +1248,14 @@ mod session {
     /// A verified supervisor token.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct AuthenticatedSupervisor {
-        /// `openshell-supervisor:<gateway_id>`.
+        /// `openshell-supervisor:<gateway_id>` or
+        /// `openshell-supervisor:<gateway_id>:workspace:<workspace>`.
         pub subject: String,
         pub token_id: Uuid,
         pub issued_at: i64,
         pub expires_at: i64,
+        /// Workspace name when this token is scoped to a workspace supervisor pool.
+        pub workspace: Option<String>,
     }
 
     /// Strict gateway-side verifier of supervisor tokens. Accepts only the
@@ -1273,8 +1306,19 @@ mod session {
             if claims.aud != self.issuer {
                 return Err(SessionJwtError::WrongAudience);
             }
-            if claims.sub != self.subject {
-                return Err(SessionJwtError::SubjectMismatch);
+            match claims.workspace.as_deref() {
+                Some(workspace) => {
+                    validate_supervisor_workspace(workspace)?;
+                    let expected_subject = format!("{}:workspace:{workspace}", self.subject);
+                    if claims.sub != expected_subject {
+                        return Err(SessionJwtError::SubjectMismatch);
+                    }
+                }
+                None => {
+                    if claims.sub != self.subject {
+                        return Err(SessionJwtError::SubjectMismatch);
+                    }
+                }
             }
             let token_id = Uuid::parse_str(&claims.jti).map_err(|_| SessionJwtError::InvalidJti)?;
             // Supervisor tokens must expire; a non-expiring one is refused.
@@ -1287,6 +1331,7 @@ mod session {
                 token_id,
                 issued_at: claims.iat,
                 expires_at: claims.exp,
+                workspace: claims.workspace,
             })
         }
     }
@@ -1366,6 +1411,8 @@ mod session {
         InvalidSandboxId,
         #[error("gateway ID is invalid")]
         InvalidGatewayId,
+        #[error("workspace name is invalid")]
+        InvalidWorkspace,
         #[error("credential epoch must be positive")]
         InvalidCredentialEpoch,
         #[error("credential epoch does not advance the active credential")]
@@ -1443,6 +1490,20 @@ mod session {
             return Err(SessionJwtError::InvalidGatewayId);
         }
         Ok(gateway_id)
+    }
+
+    fn validate_supervisor_workspace(workspace: &str) -> Result<&str, SessionJwtError> {
+        let bytes = workspace.as_bytes();
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= 63
+            && is_alnum(bytes[0])
+            && is_alnum(bytes[bytes.len() - 1])
+            && bytes.iter().all(|&b| is_alnum(b) || b == b'-');
+        if !valid {
+            return Err(SessionJwtError::InvalidWorkspace);
+        }
+        Ok(workspace)
     }
 
     /// A takeover names a non-blank supervisor instance and owner without
@@ -1713,6 +1774,55 @@ mod tests {
             assert_eq!(authenticated.subject, "openshell-supervisor:gw-a");
             assert_eq!(authenticated.token_id, minted.token_id);
             assert_eq!(authenticated.expires_at, 1_900_000_900);
+            assert_eq!(authenticated.workspace, None);
+
+            // Workspace-scoped supervisor tokens bind both `sub` and `workspace`.
+            let ws_minted = issuer("gw-a", 1_900_000_000)
+                .mint_workspace_supervisor_token("team-a", std::time::Duration::from_mins(15))
+                .expect("workspace supervisor token");
+            let ws_auth = verifier("gw-a", 1_900_000_100)
+                .verify(ws_minted.token.expose_secret())
+                .expect("valid workspace supervisor token");
+            assert_eq!(
+                ws_auth.subject,
+                "openshell-supervisor:gw-a:workspace:team-a"
+            );
+            assert_eq!(ws_auth.workspace.as_deref(), Some("team-a"));
+            assert_eq!(ws_auth.token_id, ws_minted.token_id);
+
+            // Invalid workspace names cannot be minted.
+            for invalid in ["", "Team-A", "-leading", "trailing-", "has/slash"] {
+                assert_eq!(
+                    issuer("gw-a", 1_900_000_000)
+                        .mint_workspace_supervisor_token(
+                            invalid,
+                            std::time::Duration::from_mins(15),
+                        )
+                        .unwrap_err(),
+                    SessionJwtError::InvalidWorkspace
+                );
+            }
+
+            // A token whose subject does not match its workspace claim is refused.
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("current".to_string());
+            header.typ = Some(SUPERVISOR_JWT_TYPE.to_string());
+            let mismatched = serde_json::json!({
+                "iss": "openshell-gateway:gw-a",
+                "sub": "openshell-supervisor:gw-a:workspace:team-b",
+                "aud": "openshell-gateway:gw-a",
+                "iat": 1_900_000_000_i64,
+                "exp": 1_900_000_900_i64,
+                "jti": uuid::Uuid::new_v4().to_string(),
+                "component": "openshell-supervisor",
+                "workspace": "team-a",
+            });
+            let encoding_key = EncodingKey::from_ed_pem(signing_pem.as_bytes()).unwrap();
+            let mismatched_jwt = encode(&header, &mismatched, &encoding_key).unwrap();
+            assert_eq!(
+                verifier("gw-a", 1_900_000_100).verify(&mismatched_jwt),
+                Err(SessionJwtError::SubjectMismatch)
+            );
 
             // Another gateway's token is refused by issuer, audience, and subject.
             assert_eq!(

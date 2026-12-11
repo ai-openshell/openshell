@@ -1233,7 +1233,7 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology=gateway does not support upstream proxy settings
-  - it: rejects workspace until implemented
+  - it: rejects workspace topology outside managed workspace mode
     template: templates/supervisor.yaml
     set:
       gatewayConfig:
@@ -1241,7 +1241,7 @@ tests:
           supervisor_topology: workspace
     asserts:
       - failedTemplate:
-          errorMessage: supervisor_topology=workspace is not implemented
+          errorMessage: supervisor_topology=workspace requires workspace_mode=managed
   - it: rejects invalid topology
     template: templates/supervisor.yaml
     set:
@@ -1432,3 +1432,102 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology=node does not support upstream proxy settings
+  - it: renders workspace_pool in gateway.toml and omits gateway-namespace supervisor workloads in workspace topology
+    set:
+      supervisor:
+        replicas: 2
+        listenAddress: "::"
+        pool:
+          maxInstancesPerMember: 64
+          maxMembersPerGateway: 16
+        recoveryTimeoutSeconds: 90
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: workspace
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-service.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-networkpolicy.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-token-secret.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-pdb.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/supervisor-serviceaccount.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor_topology = "workspace"'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'require_identity_token = true'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'workspace_pool = \{.*listen_address = "::".*max_instances_per_member = 64.*replicas = 2'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'max_instances_per_member = 64'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'recovery_timeout_secs = 90'
+        template: templates/gateway-config.yaml
+  - it: rejects workspace topology in operator workspace mode
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: operator
+          operator_namespace_label: openshell.ai/workspace=true
+          supervisor_topology: workspace
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor_topology=workspace requires workspace_mode=managed
+  - it: rejects autoscaling in the workspace topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        autoscaling:
+          enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: workspace
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+  - it: rejects upstream proxy in the workspace topology
+    template: templates/supervisor.yaml
+    set:
+      upstreamProxy:
+        url: http://proxy.example:3128
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: workspace
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor_topology=workspace does not support upstream proxy settings
+  - it: rejects disabled TLS in the workspace topology
+    template: templates/supervisor.yaml
+    set:
+      server.disableTls: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: workspace
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor_topology=workspace requires gateway TLS; the supervisor token travels only over TLS

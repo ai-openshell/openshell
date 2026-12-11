@@ -911,7 +911,7 @@ On SQLite, writers are serialized regardless of pool size, so a larger ceiling b
 
 ## Shared Supervisor Pool
 
-`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
+`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"`, `"node"`, or `"workspace"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
 
 ```toml
 [openshell.gateway.supervisor_pool]
@@ -1567,7 +1567,7 @@ The Kubernetes, Docker, Podman, and MicroVM driver tables accept two keys that t
 - `policy_dns_ipv6_egress` sets how mediated policy DNS answers AAAA queries: `auto` (default), `enabled`, or `disabled`. `auto` answers AAAA only when the supervisor network namespace has an IPv6 default route and no IPv4 default route. `disabled` answers AAAA with an empty response so dual-stack clients fall back to IPv4.
 - `nat64_prefixes` lists the NAT64 prefixes of the sandbox network as RFC 6052 CIDRs (`/32`, `/40`, `/48`, `/56`, `/64`, or `/96`). The supervisor applies the IPv4 SSRF rules to the IPv4 address embedded in any destination inside these prefixes. It always recognizes the well-known prefix `64:ff9b::/96` and also discovers the network prefix through `ipv4only.arpa` (RFC 7050), so set this key when the network uses a prefix that discovery cannot find.
 
-With `supervisor_topology = "gateway"` or `"node"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
+With `supervisor_topology = "gateway"`, `"node"`, or `"workspace"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
 
 The gateway rejects an unknown mode or a malformed prefix at startup.
 
@@ -1762,9 +1762,10 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # operator_namespace_file      = "/etc/openshell/workspace-namespaces.json"
 
 # Shared supervisor topology for new sandbox generations: "gateway" runs a
-# replicated pool, and "node" runs one supervisor per node for the sandboxes
-# scheduled there. Omit it for a supervisor Pod per sandbox. Helm renders the
-# shared_supervisor table and refuses a hand-written one.
+# replicated pool, "node" runs one supervisor per node for the sandboxes
+# scheduled there, and "workspace" runs one replicated pool per managed
+# workspace namespace. Omit it for a supervisor Pod per sandbox. Helm renders
+# the shared_supervisor table and refuses a hand-written one.
 # supervisor_topology          = "node"
 # [openshell.drivers.kubernetes.shared_supervisor]
 # service_name                 = "openshell-supervisor"
@@ -1772,11 +1773,28 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # runtime_port                 = 5500
 # token_secret_name            = "openshell-supervisor-token"
 # The ServiceAccount the supervisors run as. The gateway verifies its
-# pod-bound token, which in the "node" topology proves each supervisor's node.
-# Without it, the "gateway" topology accepts the supervisor token alone.
+# pod-bound token, which in the "node" topology proves each supervisor's node
+# and in the "workspace" topology proves each supervisor's managed workspace
+# namespace. Without it, the "gateway" topology accepts the supervisor token
+# alone.
 # service_account_name         = "openshell-supervisor"
 # Refuse supervisors without the pod-bound token (supervisor.requireIdentityToken).
 # require_identity_token       = false
+# Required when supervisor_topology = "workspace" (managed workspace mode only).
+# Controls the per-workspace Deployment, Service, PodDisruptionBudget, and
+# same-namespace NetworkPolicy reconciled inside each managed namespace.
+# [openshell.drivers.kubernetes.shared_supervisor.workspace_pool]
+# replicas                      = 1
+# max_instances_per_member      = 128
+# listen_address                = "0.0.0.0"
+# pod_disruption_budget_enabled = true
+# network_policy_enabled        = true
+# metrics_port                  = 9090
+# priority_class_name           = "system-cluster-critical"
+# run_as_non_root               = true
+# run_as_user                   = 65534
+# run_as_group                  = 65534
+# fs_group                      = 65534
 
 [openshell.drivers.kubernetes.managed_ssh_ingress]
 enabled = true

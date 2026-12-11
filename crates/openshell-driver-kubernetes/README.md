@@ -529,6 +529,39 @@ scheduled on the node it claims as its pool member ID.
   supervisor's instances wait for it to return. A restart clears the
   annotation, and the new generation records its own node.
 
+#### Workspace topology
+
+`supervisor_topology = "workspace"` requires `workspace_mode = "managed"` and
+reconciles an isolated shared supervisor pool inside each managed workspace
+namespace (`openshell-{gateway_id}-{workspace}`). The driver binds pool members
+to workspaces (`bind_members_to_workspaces`) with member IDs of the form
+`<workspace>/<pod_name>`.
+
+- **Identity and token isolation.** Each workspace receives its own supervisor
+  `ServiceAccount`, a workspace-scoped supervisor JWT (`sub =
+  openshell-supervisor:<gateway_id>:workspace:<workspace>`) rotated into that
+  namespace's `token_secret_name` `Secret`, and copied gateway CA, app TLS, and
+  image-pull secrets. The gateway verifies the supervisor's Pod-bound token via
+  `TokenReview`, confirms the live Pod belongs to that managed namespace with
+  the required `openshell.ai/sandbox-workspace` label, and rejects cross-workspace
+  registrations or route placements.
+- **Reconciliation and isolation.** When creating a managed namespace or
+  starting a workspace-topology sandbox generation, the driver reconciles the
+  workspace's `ServiceAccount`, secrets, ClusterIP `Service`, `Deployment`
+  (`RollingUpdate` with `maxSurge=1`, `maxUnavailable=0`),
+  `PodDisruptionBudget` (`maxUnavailable: 1`, when
+  `pod_disruption_budget_enabled` is `true`), and same-namespace `NetworkPolicy`
+  (matching only workload Pods in the same namespace, with no
+  `namespaceSelector`). Reconciliation preserves manual replica counts on
+  existing Deployments and refuses to overwrite foreign resources lacking
+  OpenShell ownership metadata.
+- **Placement, takeover, and cleanup.** Workload Pods dial the local
+  `<service_name>.<workspace_namespace>.svc:<runtime_port>` service. Pool
+  placement, takeover, and ring routing only consider live members belonging to
+  the sandbox's workspace. Deleting a managed workspace namespace untracks its
+  token rotation entry and disconnects any live supervisor sessions for that
+  workspace before deleting the namespace.
+
 ## Sandbox Resource
 
 The driver works with the `agents.x-k8s.io` `Sandbox` custom resource. It

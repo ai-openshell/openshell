@@ -436,7 +436,7 @@ impl KubernetesComputeDriver {
             false,
         );
         if self.shared_supervisor.is_some() {
-            let (_, target) = self.shared_supervisor_target().await?;
+            let (_, target) = self.shared_supervisor_target(&resource.namespace).await?;
             let policy = self
                 .ensure_sandbox_runtime_shared_control_policy(
                     &resource.namespace,

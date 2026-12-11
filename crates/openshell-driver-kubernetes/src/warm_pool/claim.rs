@@ -372,7 +372,7 @@ impl KubernetesComputeDriver {
             self.verify_warm_supervisor(api, record, resource, uid)
                 .await?;
         } else {
-            let (_, target) = self.shared_supervisor_target().await?;
+            let (_, target) = self.shared_supervisor_target(&resource.namespace).await?;
             let expected = shared_control_policy(
                 &resource.namespace,
                 &record.names(),
