@@ -1406,12 +1406,15 @@ fn run_effective_config_preflight(
                 driver_startup,
                 true,
             )?;
+            let gateway_jwt_configured = semantic_file.openshell.gateway.gateway_jwt.is_some()
+                || defaults::complete_local_jwt_config()?.is_some();
             crate::validate_supervisor_pool_consumer(
                 &driver,
                 run.name.trim(),
                 SocketAddr::new(run.bind_address, run.port),
                 &run.log_level,
                 driver_startup,
+                gateway_jwt_configured,
             )?;
             selected_driver = Some(driver);
         } else if file.is_some() {
@@ -2362,8 +2365,8 @@ mod tests {
         fn uses_shared_supervision(
             &self,
             _context: crate::ComputeDriverConfigContext<'_>,
-        ) -> openshell_core::Result<bool> {
-            Ok(true)
+        ) -> openshell_core::Result<Option<bool>> {
+            Ok(Some(true))
         }
 
         async fn build(

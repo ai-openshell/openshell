@@ -139,7 +139,7 @@ impl SupervisorPool {
         workspace: &str,
         intent: WarmClaimIntent,
     ) -> Result<WarmClaimReservation, String> {
-        match self.record_warm_claim(workspace, intent.clone()).await {
+        match Box::pin(self.record_warm_claim(workspace, intent.clone())).await {
             Ok(intent) => Ok(WarmClaimReservation::Reserved(Box::new(intent))),
             Err(error) => {
                 // A missing row or failed read is not proof that a write lost.
@@ -1007,6 +1007,7 @@ impl SupervisorPool {
                         request.auth_epoch.get(),
                         &request.pool_id,
                     )),
+                    None,
                 )
                 .await
                 .map(drop);
@@ -1016,6 +1017,8 @@ impl SupervisorPool {
                 assignment,
                 auth_epoch: request.auth_epoch.get(),
                 member: request.member,
+                preferred_member: None,
+                retry_join_token: None,
             },
             Some((&request.workspace, &request.pool_id)),
         )
@@ -1070,6 +1073,7 @@ impl SupervisorPool {
                     phase: RecordPhase::Retired,
                     writer: Uuid::new_v4().to_string(),
                     material_handle: Vec::new(),
+                    retry_join_token_handle: Vec::new(),
                     prepared: true,
                     prepared_epoch: retirement.auth_epoch.get(),
                     prepared_session: retirement
@@ -1514,7 +1518,7 @@ impl SupervisorPool {
         self.commit_retirement(record, Vec::new()).await
     }
 
-    async fn commit_retirement(
+    pub(super) async fn commit_retirement(
         &self,
         record: &AssignmentRecord,
         mut writes: Vec<AtomicWrite>,

@@ -1958,9 +1958,13 @@ pub trait ComputeDriverFactory: Send + Sync {
     }
 
     /// Whether this configuration hosts sandboxes on the gateway's shared
-    /// supervisor pool. Same constraints as [`Self::validate_config`].
-    fn uses_shared_supervision(&self, _context: ComputeDriverConfigContext<'_>) -> Result<bool> {
-        Ok(false)
+    /// supervisor pool, or `None` when this is determined after connecting to
+    /// the driver. Same constraints as [`Self::validate_config`].
+    fn uses_shared_supervision(
+        &self,
+        _context: ComputeDriverConfigContext<'_>,
+    ) -> Result<Option<bool>> {
+        Ok(None)
     }
 
     async fn build(&self, context: ComputeDriverBuildContext<'_>) -> Result<ComputeDriverInstance>;
@@ -2671,6 +2675,7 @@ async fn build_compute_runtime(
         config.bind_address,
         &config.log_level,
         driver_startup,
+        config.gateway_jwt.is_some(),
     )?;
     let telemetry_compute_driver = driver.telemetry_compute_driver(registry);
     let admission = match &driver {
@@ -2696,6 +2701,13 @@ async fn build_compute_runtime(
         .transpose()
         .map_err(|error| Error::config(format!("openshell.gateway.supervisor_pool: {error}")))?
         .unwrap_or_default();
+    let supervisor_recovery_timeout_secs =
+        supervisor_pool.and_then(|pool| pool.recovery_timeout_secs);
+    let external_shared_supervision = (config.tls.is_some() && config.gateway_jwt.is_some())
+        .then_some(compute::ExternalSharedSupervisionOptions {
+            pool_limits: supervisor_pool_limits,
+            recovery_timeout_secs: supervisor_recovery_timeout_secs,
+        });
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
@@ -2729,9 +2741,6 @@ async fn build_compute_runtime(
             let supervisor_host = shared_supervision
                 .into_inner()
                 .map(|supervision| supervision.controller().clone());
-            if supervisor_pool.is_some() && supervisor_host.is_none() {
-                return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
-            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2770,6 +2779,7 @@ async fn build_compute_runtime(
                     .map_err(|error| {
                         Error::execution(format!("failed to create compute runtime: {error}"))
                     })?
+                    .with_external_shared_supervision(external_shared_supervision)
                 }
             }
         }
@@ -2794,8 +2804,12 @@ async fn build_compute_runtime(
             )
             .await
             .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?
+            .with_external_shared_supervision(external_shared_supervision)
         }
     };
+    if supervisor_pool.is_some() && runtime.supervisor_host().is_none() {
+        return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
+    }
 
     let runtime = runtime
         .with_isolation_backend(isolation_backend)
@@ -2887,43 +2901,51 @@ const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tu
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
 
-/// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
-/// hosts sandboxes on the shared supervisor pool.
+/// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver and
+/// gateway settings can serve the shared supervisor pool.
 fn validate_supervisor_pool_consumer(
     driver: &ConfiguredComputeDriver,
     gateway_name: &str,
     gateway_bind_address: SocketAddr,
     gateway_log_level: &str,
     driver_startup: compute::driver_config::DriverStartupContext<'_>,
+    gateway_jwt_configured: bool,
 ) -> Result<()> {
-    if driver_startup
-        .file
-        .is_none_or(|file| file.openshell.gateway.supervisor_pool.is_none())
-    {
+    let Some(gateway) = driver_startup.file.map(|file| &file.openshell.gateway) else {
+        return Ok(());
+    };
+    if gateway.supervisor_pool.is_none() {
         return Ok(());
     }
-    match driver {
-        ConfiguredComputeDriver::Registered(registration) => {
-            if registration
-                .factory
-                .uses_shared_supervision(ComputeDriverConfigContext {
-                    driver_name: &registration.name,
-                    gateway_name,
-                    gateway_bind_address,
-                    gateway_log_level,
-                    driver_startup,
-                })?
-            {
-                Ok(())
-            } else {
-                Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST))
-            }
+    let uses_pool = match driver {
+        ConfiguredComputeDriver::Registered(registration) => registration
+            .factory
+            .uses_shared_supervision(ComputeDriverConfigContext {
+                driver_name: &registration.name,
+                gateway_name,
+                gateway_bind_address,
+                gateway_log_level,
+                driver_startup,
+            })?,
+        ConfiguredComputeDriver::Remote { .. } => None,
+    };
+    if let Some(in_process_uses_pool) = uses_pool {
+        if !in_process_uses_pool {
+            return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
         }
-        ConfiguredComputeDriver::Remote { .. } => Err(Error::config(
-            "openshell.gateway.supervisor_pool tunes the shared supervisor pool, which only an \
-             in-process compute driver can use; remove the table",
-        )),
+        return Ok(());
     }
+    if !driver_startup.gateway_tls_enabled {
+        return Err(Error::config(
+            "an external shared supervisor pool requires gateway TLS",
+        ));
+    }
+    if !gateway_jwt_configured {
+        return Err(Error::config(
+            "an external shared supervisor pool requires gateway launch signing",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_configured_compute_driver(

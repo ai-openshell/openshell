@@ -110,6 +110,7 @@ const CAPACITY_REACHED: &str = "sandbox capacity reached; add supervisors or gat
                                 or raise the supervisor pool limits";
 /// Credential key of an instance's launch material in the credential store.
 const LAUNCH_MATERIAL_KEY: &str = "SHARED_INSTANCE_LAUNCH_MATERIAL";
+const RETRY_JOIN_TOKEN_KEY: &str = "SHARED_INSTANCE_RETRY_JOIN_TOKEN";
 
 /// How long a member's record stays live without a refresh.
 pub const MEMBER_TTL: Duration = openshell_supervisor_control::pool_timing::MEMBER_TTL;
@@ -292,6 +293,10 @@ struct AssignmentPayload {
     /// Credential handle of the launch material (encoded `CredentialHandle`);
     /// empty in a reservation.
     material_handle: Vec<u8>,
+    /// Optional gateway-private credential handle for the original Join token
+    /// used on idempotent same-generation retries. Never sent to supervisors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retry_join_token_handle: Vec<u8>,
     /// No logical Sandbox has activated; a claim intent may already reserve it.
     #[serde(default)]
     prepared: bool,
@@ -435,6 +440,8 @@ enum Transition {
     /// The admitted instance record changed or was removed before the owner
     /// was written.
     InstanceChanged,
+    /// The sandbox lifecycle state fenced admission before commit.
+    LifecycleFenced,
     /// The owner record is not what the change was based on.
     OwnerChanged,
 }
@@ -908,7 +915,7 @@ fn generation_runs(sandbox: Option<&Sandbox>, generation: &str) -> bool {
     sandbox.is_some_and(|sandbox| {
         !matches!(
             SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
-            SandboxPhase::Stopped | SandboxPhase::Deleting
+            SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Deleting
         ) && sandbox
             .metadata
             .as_ref()
@@ -1530,6 +1537,27 @@ impl SupervisorPool {
         };
         for _ in 0..TRANSITION_ATTEMPTS {
             let mut writes = Vec::new();
+            if let Some(record) = admitting
+                && !record.payload.prepared
+            {
+                let sandbox = self
+                    .store
+                    .get_message::<Sandbox>(&record.payload.sandbox_id)
+                    .await?;
+                if !generation_runs(sandbox.as_ref(), &record.payload.generation) {
+                    return Ok(Transition::LifecycleFenced);
+                }
+                let expected_version = sandbox
+                    .as_ref()
+                    .and_then(|sandbox| sandbox.metadata.as_ref())
+                    .map_or(0, |metadata| metadata.resource_version);
+                writes.push(AtomicWrite::CheckVersion {
+                    object_type: <Sandbox as crate::persistence::ObjectType>::object_type()
+                        .to_string(),
+                    id: record.payload.sandbox_id.clone(),
+                    expected_version,
+                });
+            }
             if let Some(to) = to {
                 let capacity = self.capacity(to).await?;
                 if !capacity.has_room_for(route, self.max_instances_per_member()) {
@@ -1666,7 +1694,9 @@ impl SupervisorPool {
         match transition {
             Transition::Applied(Some(record)) => Ok(Reconciled::Changed(record)),
             Transition::Applied(None) => Ok(Reconciled::Removed),
-            Transition::Full | Transition::InstanceChanged => Ok(Reconciled::Unchanged),
+            Transition::Full | Transition::InstanceChanged | Transition::LifecycleFenced => {
+                Ok(Reconciled::Unchanged)
+            }
             Transition::OwnerChanged => self.reload(route).await,
         }
     }
@@ -1717,6 +1747,7 @@ impl SupervisorPool {
 
     /// Keep `material` in the credential store under a fresh path, so a
     /// record that loses a race never overwrites or deletes the winner's.
+    #[cfg(test)]
     async fn store_material(
         &self,
         payload: &AssignmentPayload,
@@ -1733,20 +1764,32 @@ impl SupervisorPool {
         material: &[u8],
         slot: Option<CredentialHandle>,
     ) -> Result<CredentialHandle, String> {
+        self.write_material_entries(payload, object_id, material, None, slot)
+            .await
+            .map(|(launch_handle, _)| launch_handle)
+    }
+
+    async fn write_material_entries(
+        &self,
+        payload: &AssignmentPayload,
+        object_id: &str,
+        material: &[u8],
+        retry_join_token: Option<&str>,
+        slot: Option<CredentialHandle>,
+    ) -> Result<(CredentialHandle, Option<CredentialHandle>), String> {
         let existing = slot
             .into_iter()
             .map(|handle| (LAUNCH_MATERIAL_KEY.to_string(), handle))
             .collect();
         let value = std::str::from_utf8(material)
             .map_err(|_| "sandbox instance launch material is not UTF-8".to_string())?;
+        let mut secrets = HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]);
+        if let Some(token) = retry_join_token {
+            secrets.insert(RETRY_JOIN_TOKEN_KEY.to_string(), token.to_string());
+        }
         let handles = self
             .credentials
-            .store_secrets_with_object_id(
-                material_owner(payload),
-                object_id,
-                &HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]),
-                &existing,
-            )
+            .store_secrets_with_object_id(material_owner(payload), object_id, &secrets, &existing)
             .await
             .map_err(|status| {
                 format!(
@@ -1754,10 +1797,21 @@ impl SupervisorPool {
                     status.message()
                 )
             })?;
-        handles
+        let launch_handle = handles
             .get(LAUNCH_MATERIAL_KEY)
             .cloned()
-            .ok_or_else(|| "the credential store kept no launch material".to_string())
+            .ok_or_else(|| "the credential store kept no launch material".to_string())?;
+        let retry_handle = if retry_join_token.is_some() {
+            Some(
+                handles
+                    .get(RETRY_JOIN_TOKEN_KEY)
+                    .cloned()
+                    .ok_or_else(|| "the credential store kept no retry Join token".to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok((launch_handle, retry_handle))
     }
 
     async fn load_material(&self, payload: &AssignmentPayload) -> Result<Vec<u8>, String> {
@@ -1804,16 +1858,57 @@ impl SupervisorPool {
         .map_err(|_| "invalid sealed launch material".into())
     }
 
+    async fn store_material_with_retry_token(
+        &self,
+        payload: &AssignmentPayload,
+        material: &[u8],
+        retry_join_token: Option<&str>,
+    ) -> Result<(CredentialHandle, Option<CredentialHandle>), String> {
+        self.write_material_entries(
+            payload,
+            &Uuid::new_v4().to_string(),
+            material,
+            retry_join_token,
+            None,
+        )
+        .await
+    }
+
+    async fn load_retry_join_token(
+        &self,
+        payload: &AssignmentPayload,
+    ) -> Result<Option<String>, String> {
+        if payload.retry_join_token_handle.is_empty() {
+            return Ok(None);
+        }
+        let handle = CredentialHandle::decode(payload.retry_join_token_handle.as_slice())
+            .map_err(|_| "invalid retry Join token credential handle".to_string())?;
+        let mut resolved = self
+            .credentials
+            .resolve_secrets(
+                material_owner(payload),
+                &HashMap::from([(RETRY_JOIN_TOKEN_KEY.to_string(), handle)]),
+                0,
+            )
+            .await
+            .map_err(|status| format!("load retry Join token: {}", status.message()))?;
+        Ok(resolved.values.remove(RETRY_JOIN_TOKEN_KEY))
+    }
+
     async fn delete_material(
         &self,
         payload: &AssignmentPayload,
         handle: CredentialHandle,
     ) -> Result<(), String> {
+        let mut handles = HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), handle)]);
+        if !payload.retry_join_token_handle.is_empty()
+            && let Ok(retry_handle) =
+                CredentialHandle::decode(payload.retry_join_token_handle.as_slice())
+        {
+            handles.insert(RETRY_JOIN_TOKEN_KEY.to_string(), retry_handle);
+        }
         self.credentials
-            .delete_secrets(
-                material_owner(payload),
-                &HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), handle)]),
-            )
+            .delete_secrets(material_owner(payload), &handles)
             .await
             .map_err(|status| {
                 format!(
@@ -1856,7 +1951,7 @@ impl SupervisorPool {
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
     ) -> Result<Recording, String> {
-        self.record_assignment_scoped(assignment, phase, None, None)
+        self.record_assignment_scoped(assignment, phase, None, None, None)
             .await
     }
 
@@ -1866,6 +1961,7 @@ impl SupervisorPool {
         phase: RecordPhase,
         member: Option<&str>,
         preparation: Option<(&str, u64, &str)>,
+        retry_join_token: Option<&str>,
     ) -> Result<Recording, String> {
         let read = |error: PersistenceError| format!("read supervisor pool instance: {error}");
         let existing = |record: AssignmentRecord| match record.payload.phase {
@@ -1938,6 +2034,7 @@ impl SupervisorPool {
             phase: RecordPhase::Reserved,
             writer: Uuid::new_v4().to_string(),
             material_handle: Vec::new(),
+            retry_join_token_handle: Vec::new(),
             prepared: assignment.prepared,
             prepared_epoch: preparation.map_or(0, |(_, epoch, _)| epoch),
             prepared_session: if preparation.is_some() {
@@ -2002,17 +2099,24 @@ impl SupervisorPool {
                 let _ = store.delete_if(ASSIGNMENT_OBJECT_TYPE, &id, version).await;
             }
         };
-        let handle = match self
-            .store_material(&payload, &assignment.launch_material)
+        let (handle, retry_handle) = match self
+            .store_material_with_retry_token(
+                &payload,
+                &assignment.launch_material,
+                retry_join_token,
+            )
             .await
         {
-            Ok(handle) => handle,
+            Ok(handles) => handles,
             Err(error) => {
                 unreserve(reservation).await;
                 return Err(error);
             }
         };
         payload.material_handle = handle.encode_to_vec();
+        payload.retry_join_token_handle = retry_handle
+            .map(|handle| handle.encode_to_vec())
+            .unwrap_or_default();
         let candidate = Uuid::new_v4().to_string();
         if let Err(error) = self
             .store
@@ -2300,6 +2404,214 @@ impl SupervisorPool {
             .collect())
     }
 
+    /// Runtime addresses of live, non-leaving shared supervisor members across
+    /// all gateway replicas.
+    async fn live_runtime_addresses(&self) -> Result<Vec<String>, String> {
+        let members = self
+            .live_members()
+            .await
+            .map_err(|error| format!("read supervisor pool membership: {error}"))?;
+        let addresses = members
+            .into_iter()
+            .filter(|member| !member.leaving)
+            .map(|member| member.runtime_address)
+            .filter(|address| !address.trim().is_empty())
+            .collect::<BTreeSet<_>>();
+        Ok(addresses.into_iter().collect())
+    }
+
+    /// Delete or retire `record` atomically with any `extra_writes` (such as a
+    /// lifecycle `CheckVersion` fence). Returns `Ok(true)` when deleted/retired
+    /// or already retired, and `Ok(false)` on a version conflict.
+    async fn try_delete_assignment(
+        &self,
+        record: &AssignmentRecord,
+        mut extra_writes: Vec<AtomicWrite>,
+    ) -> Result<bool, String> {
+        if record.payload.phase == RecordPhase::Retired {
+            return Ok(true);
+        }
+        if record.payload.phase == RecordPhase::Published {
+            return self.commit_retirement(record, extra_writes).await;
+        }
+        let id = assignment_object_id(&record.payload.route, &record.payload.writer);
+        let result = if extra_writes.is_empty() {
+            self.store
+                .delete_if(ASSIGNMENT_OBJECT_TYPE, &id, record.resource_version)
+                .await
+                .map(|_| ())
+        } else {
+            extra_writes.push(AtomicWrite::Delete {
+                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                id,
+                expected_version: record.resource_version,
+            });
+            self.store.write_atomically(&extra_writes).await.map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                lock(&self.materials).remove(&record.payload.route);
+                Ok(true)
+            }
+            Err(PersistenceError::Conflict { .. }) => Ok(false),
+            Err(error) => Err(format!("remove supervisor pool instance: {error}")),
+        }
+    }
+
+    /// Durably retire matching non-prepared assignments for `sandbox_id`
+    /// (including `Reserved` and `Admitting` records) and remove their owner
+    /// records so capacity is released immediately.
+    ///
+    /// For [`SandboxAssignmentRetirement::ExceptGeneration`], fences every
+    /// retirement write against the durable `Sandbox` resource version so a
+    /// stale rollover snapshot can never retire a newer generation's
+    /// assignment.
+    async fn retire_sandbox_assignments(
+        &self,
+        sandbox_id: &str,
+        scope: &openshell_supervisor_control::SandboxAssignmentRetirement,
+    ) -> Result<(), String> {
+        let mut expected_sandbox_version = match scope {
+            openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(keep) => {
+                let sandbox = self
+                    .store
+                    .get_message::<Sandbox>(sandbox_id)
+                    .await
+                    .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+                if !generation_runs(sandbox.as_ref(), keep) {
+                    return Ok(());
+                }
+                Some(
+                    sandbox
+                        .as_ref()
+                        .and_then(|sandbox| sandbox.metadata.as_ref())
+                        .map_or(0, |metadata| metadata.resource_version),
+                )
+            }
+            _ => None,
+        };
+        let assignments = self
+            .all_assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?;
+        let owners = self
+            .owners()
+            .await
+            .map_err(|error| format!("list supervisor instance owners: {error}"))?;
+        for initial in assignments.values() {
+            if initial.payload.prepared
+                || initial.payload.sandbox_id != sandbox_id
+                || !scope.matches(&initial.payload.generation)
+            {
+                continue;
+            }
+            let route = initial.payload.route.clone();
+            let mut current = initial.clone();
+            let mut retired = false;
+            for _ in 0..3 {
+                let extra_writes = expected_sandbox_version
+                    .map(|expected_version| AtomicWrite::CheckVersion {
+                        object_type: <Sandbox as crate::persistence::ObjectType>::object_type()
+                            .to_string(),
+                        id: sandbox_id.to_string(),
+                        expected_version,
+                    })
+                    .into_iter()
+                    .collect();
+                if self.try_delete_assignment(&current, extra_writes).await? {
+                    retired = true;
+                    break;
+                }
+                if let openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                    keep,
+                ) = scope
+                {
+                    let sandbox = self
+                        .store
+                        .get_message::<Sandbox>(sandbox_id)
+                        .await
+                        .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+                    if !generation_runs(sandbox.as_ref(), keep) {
+                        return Ok(());
+                    }
+                    expected_sandbox_version = Some(
+                        sandbox
+                            .as_ref()
+                            .and_then(|sandbox| sandbox.metadata.as_ref())
+                            .map_or(0, |metadata| metadata.resource_version),
+                    );
+                }
+                let latest = self
+                    .assignment(&route)
+                    .await
+                    .map_err(|error| format!("read supervisor pool instance: {error}"))?;
+                match latest {
+                    None => {
+                        retired = true;
+                        break;
+                    }
+                    Some(record)
+                        if record.payload.phase == RecordPhase::Retired
+                            || record.payload.prepared
+                            || record.payload.sandbox_id != sandbox_id
+                            || !scope.matches(&record.payload.generation) =>
+                    {
+                        retired = true;
+                        break;
+                    }
+                    Some(record) => current = record,
+                }
+            }
+            if !retired {
+                return Err("the runtime assignment changed during withdrawal".into());
+            }
+            self.controller.unassign(&route);
+            if let Some(owner) = owners.get(&route) {
+                self.remove_owner(owner)
+                    .await
+                    .map_err(|error| format!("remove supervisor instance owner: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up an already-published assignment for `(sandbox_id, generation)`
+    /// across replicas, including its launch material and any gateway-private
+    /// retry Join token.
+    async fn sandbox_generation_assignment(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<Option<openshell_supervisor_control::PublishedGenerationAssignment>, String> {
+        let assignments = self
+            .assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?;
+        let Some(record) = assignments.values().find(|record| {
+            !record.payload.prepared
+                && record.payload.phase == RecordPhase::Published
+                && record.payload.sandbox_id == sandbox_id
+                && record.payload.generation == generation
+        }) else {
+            return Ok(None);
+        };
+        let launch_material = self.load_material(&record.payload).await?;
+        let retry_join_token = self.load_retry_join_token(&record.payload).await?;
+        Ok(Some(
+            openshell_supervisor_control::PublishedGenerationAssignment {
+                assignment: SandboxInstanceAssignment {
+                    route: record.payload.route.clone(),
+                    sandbox_id: record.payload.sandbox_id.clone(),
+                    generation: record.payload.generation.clone(),
+                    launch_material,
+                    takeover: None,
+                    prepared: false,
+                },
+                retry_join_token,
+            },
+        ))
+    }
+
     /// Remove the records of instances withdrawn on this replica.
     async fn remove_withdrawn(&self) {
         for route in self.controller.pool_withdrawals() {
@@ -2374,10 +2686,20 @@ impl SupervisorPool {
         if members.is_empty() {
             return Err("no shared supervisor replica is attached to the gateway".to_string());
         }
+        if !assignment.prepared {
+            let sandbox = self
+                .store
+                .get_message::<Sandbox>(&assignment.sandbox_id)
+                .await
+                .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+            if !generation_runs(sandbox.as_ref(), &assignment.generation) {
+                return Err("sandbox generation is no longer active".to_string());
+            }
+        }
         let ring = ring_of(&members);
         let pinned = request.member.as_deref();
         let max_instances = self.max_instances_per_member();
-        let targets = candidates(
+        let mut targets = candidates(
             &ring,
             &members,
             if assignment.prepared {
@@ -2391,6 +2713,11 @@ impl SupervisorPool {
             max_instances,
             pinned,
         );
+        if let Some(preferred) = request.preferred_member.as_deref() {
+            targets.sort_by_key(|member| {
+                member.member_id != preferred && member.node.as_deref() != Some(preferred)
+            });
+        }
         let no_room = || {
             if let Some(member) = pinned {
                 return openshell_supervisor_control::coordinator::pinned_member_refusal(member);
@@ -2407,6 +2734,7 @@ impl SupervisorPool {
                 RecordPhase::Admitting,
                 pinned,
                 preparation.map(|(workspace, pool)| (workspace, request.auth_epoch, pool)),
+                request.retry_join_token.as_deref(),
             )
             .await?;
         if assignment.prepared
@@ -2417,6 +2745,7 @@ impl SupervisorPool {
         let admitting =
             (recording.record.payload.phase == RecordPhase::Admitting).then_some(&recording.record);
         let mut placed = None;
+        let mut lifecycle_fenced = false;
         for target in targets {
             let payload = OwnerPayload {
                 route: assignment.route.clone(),
@@ -2440,6 +2769,10 @@ impl SupervisorPool {
                     break;
                 }
                 Transition::Full => {}
+                Transition::LifecycleFenced => {
+                    lifecycle_fenced = true;
+                    break;
+                }
                 // Another launch of the generation admitted or recorded the
                 // owner first, or the record is gone.
                 Transition::OwnerChanged | Transition::InstanceChanged => {
@@ -2451,7 +2784,11 @@ impl SupervisorPool {
         let Some(record) = placed else {
             // Another launch of the generation may have admitted it meanwhile.
             let Some(record) = self.give_up_admission(&recording, assignment).await else {
-                return Err(no_room());
+                return Err(if lifecycle_fenced {
+                    "sandbox generation is no longer active".to_string()
+                } else {
+                    no_room()
+                });
             };
             self.placed(assignment, record, pinned);
             return Ok(());
@@ -3732,10 +4069,39 @@ impl InstancePlacement for PoolPlacement {
                 RecordPhase::Published,
                 member.as_deref(),
                 None,
+                None,
             )
             .await
             .map(drop)
         }))
+    }
+
+    fn live_runtime_addresses(&self) -> PlacementFuture<Vec<String>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.live_runtime_addresses().await })
+    }
+
+    fn retire_sandbox_assignments(
+        &self,
+        sandbox_id: String,
+        scope: openshell_supervisor_control::SandboxAssignmentRetirement,
+    ) -> PlacementFuture {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.retire_sandbox_assignments(&sandbox_id, &scope).await
+        }))
+    }
+
+    fn sandbox_generation_assignment(
+        &self,
+        sandbox_id: String,
+        generation: String,
+    ) -> PlacementFuture<Option<openshell_supervisor_control::PublishedGenerationAssignment>> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            pool.sandbox_generation_assignment(&sandbox_id, &generation)
+                .await
+        })
     }
 }
 
@@ -3992,6 +4358,7 @@ mod tests {
                 phase: RecordPhase::Published,
                 writer: Uuid::new_v4().to_string(),
                 material_handle: b"handle".to_vec(),
+                retry_join_token_handle: Vec::new(),
                 prepared: false,
                 prepared_epoch: 0,
                 prepared_session: None,
@@ -4129,6 +4496,8 @@ mod tests {
             assignment: assignment(route, sandbox_id, generation),
             auth_epoch: 1,
             member: None,
+            preferred_member: None,
+            retry_join_token: None,
         }
     }
 
@@ -6941,5 +7310,241 @@ mod tests {
         let hosted = charges["member-0"].first().unwrap();
         assert!(!capacity.has_room_for("rt-new", CAP));
         assert!(capacity.has_room_for(hosted, CAP));
+    }
+
+    #[tokio::test]
+    async fn external_assignment_ha_retirement_discovery_and_lifecycle_fence() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let gw_a = fixture.replica("gw-a");
+        let gw_b = fixture.replica("gw-b");
+
+        // Replica B discovers live member endpoints even with no local connection.
+        assert_eq!(
+            gw_b.live_runtime_addresses().await.unwrap(),
+            vec!["10.0.0.1:5500".to_string()]
+        );
+
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-gen1-0001", "sandbox-a", "generation-1"))
+            .await
+            .unwrap();
+        fixture
+            .sandbox("sandbox-a", "generation-2", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-gen2-0002", "sandbox-a", "generation-2"))
+            .await
+            .unwrap();
+
+        // Replica B has an empty local view; retiring generation-1 durably
+        // removes its assignment and releases capacity while preserving generation-2.
+        assert!(gw_b.controller.assignments().is_empty());
+        gw_b.retire_sandbox_assignments(
+            "sandbox-a",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
+                "generation-1".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-gen1-0001").await.unwrap().is_none());
+        assert!(fixture.owner("rt-gen1-0001").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-gen1-0001"));
+        assert!(gw_b.assignment("rt-gen2-0002").await.unwrap().is_some());
+        assert!(fixture.owner("rt-gen2-0002").await.is_some());
+
+        // Suspended sandboxes are fenced against new placement.
+        fixture
+            .set_phase("sandbox-a", SandboxPhase::Suspended)
+            .await;
+        assert!(
+            gw_b.place_launch(launch("rt-gen2-late", "sandbox-a", "generation-2"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_member_orders_candidates_with_fallback_and_distinct_member_id() {
+        let fixture = Fixture::new().await;
+        let writer = fixture.replica("membership-writer");
+        // m1 has a member_id distinct from its node name; m2 is another eligible member.
+        writer
+            .write_member(&ConnectedMember {
+                member_id: "sup-alpha".to_string(),
+                process_id: "p1".to_string(),
+                runtime_address: "10.0.0.1:5500".to_string(),
+                app_endpoint: None,
+                leaving: false,
+                connected_at_ms: now_ms(),
+                node: Some("host-one".to_string()),
+            })
+            .await
+            .unwrap();
+        fixture.member("m2", "p2", false).await;
+
+        let pool = fixture.replica("gw-a");
+        fixture
+            .sandbox("sandbox-pref", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut req = launch("rt-pref-0001", "sandbox-pref", "generation-1");
+        req.preferred_member = Some("sup-alpha".to_string());
+        pool.place_launch(req).await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-pref-0001").await.unwrap().member_id,
+            "sup-alpha"
+        );
+
+        // Fill sup-alpha completely; another launch with the same preference
+        // falls back to m2 instead of failing.
+        fixture.fill("sup-alpha", "p1", MEMBER_CAP - 1).await;
+        fixture
+            .sandbox("sandbox-fallback", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut fallback = launch("rt-pref-0002", "sandbox-fallback", "generation-1");
+        fallback.preferred_member = Some("sup-alpha".to_string());
+        pool.place_launch(fallback).await.unwrap();
+        assert_eq!(fixture.owner("rt-pref-0002").await.unwrap().member_id, "m2");
+    }
+
+    #[tokio::test]
+    async fn admission_paused_before_commit_is_fenced_by_quiesce_and_stale_rollover_preserves_current()
+     {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let gw_a = fixture.replica("gw-a");
+        let gw_b = fixture.replica("gw-b");
+
+        // 1. Replica A reads an active generation, writes Admitting, and pauses
+        // right before commit while Replica B quiesces the sandbox and retires it.
+        fixture
+            .sandbox("sandbox-race-1", "generation-1", SandboxPhase::Ready)
+            .await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let reached = gw_a.pause_next_transition_reached(barrier.clone());
+        let placing = {
+            let gw_a = gw_a.clone();
+            tokio::spawn(async move {
+                gw_a.place_launch(launch("rt-race-0001", "sandbox-race-1", "generation-1"))
+                    .await
+            })
+        };
+        reached.await.unwrap();
+        fixture
+            .set_phase("sandbox-race-1", SandboxPhase::Suspended)
+            .await;
+        gw_b.retire_sandbox_assignments(
+            "sandbox-race-1",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
+                "generation-1".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        barrier.wait().await;
+        assert!(
+            placing.await.unwrap().is_err(),
+            "paused admission must fail once quiesce settled"
+        );
+        assert!(fixture.owner("rt-race-0001").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-race-0001"));
+        assert!(gw_b.assignment("rt-race-0001").await.unwrap().is_none());
+
+        // 2. Even without a concurrent retirement deleting the Admitting row,
+        // the atomic Sandbox CheckVersion + recheck fences commit on quiesce.
+        fixture
+            .sandbox("sandbox-race-2", "generation-1", SandboxPhase::Ready)
+            .await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let reached = gw_a.pause_next_transition_reached(barrier.clone());
+        let placing = {
+            let gw_a = gw_a.clone();
+            tokio::spawn(async move {
+                gw_a.place_launch(launch("rt-race-0002", "sandbox-race-2", "generation-1"))
+                    .await
+            })
+        };
+        reached.await.unwrap();
+        fixture
+            .set_phase("sandbox-race-2", SandboxPhase::Stopped)
+            .await;
+        barrier.wait().await;
+        let err = placing.await.unwrap().unwrap_err();
+        assert!(
+            err.contains("no longer active"),
+            "expected lifecycle fence error, got: {err}"
+        );
+        assert!(fixture.owner("rt-race-0002").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-race-0002"));
+        assert!(gw_b.assignment("rt-race-0002").await.unwrap().is_none());
+
+        // 3. Sealed retry_join_token round-trips across replicas outside
+        // AssignmentPayload and launch_material, and a stale rollover
+        // (`ExceptGeneration` for an older generation) preserves the current one.
+        fixture
+            .sandbox("sandbox-roll", "generation-1", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-roll-0001", "sandbox-roll", "generation-1"))
+            .await
+            .unwrap();
+        fixture
+            .sandbox("sandbox-roll", "generation-2", SandboxPhase::Ready)
+            .await;
+        let mut req = launch("rt-roll-0002", "sandbox-roll", "generation-2");
+        req.retry_join_token = Some("OSJOIN1.sealed-retry-token".to_string());
+        gw_a.place_launch(req).await.unwrap();
+        let persisted = gw_b.assignment("rt-roll-0002").await.unwrap().unwrap();
+        let payload_json = serde_json::to_string(&persisted.payload).unwrap();
+        assert!(!payload_json.contains("OSJOIN1.sealed-retry-token"));
+        let looked_up = gw_b
+            .sandbox_generation_assignment("sandbox-roll", "generation-2")
+            .await
+            .unwrap()
+            .expect("published generation assignment should be readable across replicas");
+        assert_eq!(
+            looked_up.retry_join_token.as_deref(),
+            Some("OSJOIN1.sealed-retry-token")
+        );
+        assert!(
+            !String::from_utf8_lossy(&looked_up.assignment.launch_material)
+                .contains("OSJOIN1.sealed-retry-token")
+        );
+
+        gw_b.retire_sandbox_assignments(
+            "sandbox-roll",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                "generation-1".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
+        assert!(fixture.owner("rt-roll-0002").await.is_some());
+        assert!(fixture.charged("m1").await.contains("rt-roll-0002"));
+
+        // `ExceptGeneration` for the active generation retires older generations
+        // under a `Sandbox` CheckVersion fence while keeping the active one, and
+        // repeating retirement after completion is idempotent.
+        gw_b.retire_sandbox_assignments(
+            "sandbox-roll",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                "generation-2".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-roll-0001").await.unwrap().is_none());
+        assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
+        gw_b.retire_sandbox_assignments(
+            "sandbox-roll",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                "generation-2".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
     }
 }
