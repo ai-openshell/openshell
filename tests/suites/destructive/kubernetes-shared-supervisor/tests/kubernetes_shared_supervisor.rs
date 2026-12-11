@@ -15,7 +15,7 @@
 //! serving its supervisor at start and after a gateway crash, a gateway
 //! rolling restart, and a supervisor crash; exec reaches every sandbox after
 //! each step. Supervisors that restart, and those of a gateway that stops,
-//! spread evenly across the gateways.
+//! spread across the gateways to within one of an even share.
 //!
 //! The tests kill and restart the release's Pods, so they run only against a
 //! disposable gateway, one at a time.
@@ -449,7 +449,9 @@ async fn wait_for_supervisor_rollout(cluster: &Cluster) -> Result {
 }
 
 /// Wait until every live supervisor streams to a live gateway and no gateway
-/// serves more than its even share.
+/// serves more than one over its even share. Gateways place supervisors
+/// without coordinating, so the spread is best effort and may leave one
+/// gateway a supervisor over (`supervisor_spread.rs`).
 async fn assert_spread(cluster: &Cluster, database: &PgPool, step: &str) -> Result {
     poll_until(
         &format!("{step}: supervisors to spread across gateways"),
@@ -465,7 +467,7 @@ async fn assert_spread(cluster: &Cluster, database: &PgPool, step: &str) -> Resu
                 .filter(|[member, _]| members.contains(member))
                 .map(|[member, gateway]| (member, gateway))
                 .collect::<BTreeMap<_, _>>();
-            let cap = members.len().div_ceil(gateways.len().max(1));
+            let cap = members.len().div_ceil(gateways.len().max(1)) + 1;
             Ok(
                 if last.len() == members.len()
                     && gateways
@@ -484,7 +486,7 @@ async fn assert_spread(cluster: &Cluster, database: &PgPool, step: &str) -> Resu
 }
 
 /// Restarted supervisors, and those of a gateway that restarts, spread
-/// evenly across the gateway replicas.
+/// across the gateway replicas to within one of an even share.
 #[testkit::test]
 async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result {
     testkit::require_disposable_gateway()?;
@@ -495,6 +497,13 @@ async fn supervisors_spread_evenly_across_gateways(_cx: &mut Context) -> Result 
     // A supervisor that restarts picks the first gateway along the ring
     // below its even share, so restarting each in turn spreads them.
     let members = supervisor_pods(&cluster).await?;
+    let gateways = gateway_pods(&cluster).await?;
+    testkit::ensure!(
+        members.len() >= 2 * gateways.len(),
+        "the spread check allows one supervisor over each gateway's share, so it needs at least two supervisors per gateway to catch a pile-up: {} supervisors, {} gateways",
+        members.len(),
+        gateways.len()
+    );
     for pod in &members {
         cluster
             .api::<Pod>()

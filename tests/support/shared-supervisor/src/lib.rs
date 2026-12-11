@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The shared supervisor pool (`supervisor_topology = "gateway"`): the
+//! The shared supervisor pool (`supervisor_topology = "gateway"` or
+//! `"node"`): the
 //! release's supervisor and gateway Pods, which pool member supervises a
 //! sandbox, and a sandbox workload whose main process counts in memory.
 //!
@@ -34,6 +35,8 @@ pub const KILL_CONTAINER_ENV: &str = "OPENSHELL_TEST_KILL_CONTAINER";
 pub const SUPERVISOR_COMPONENT: &str = "app.kubernetes.io/component=supervisor";
 const INSTANCE_ROUTE_ANNOTATION: &str = "openshell.ai/sandbox-runtime-supervisor-session";
 const GENERATION_ANNOTATION: &str = "openshell.ai/sandbox-runtime-generation";
+const TOPOLOGY_ANNOTATION: &str = "openshell.ai/sandbox-runtime-supervisor-topology";
+const NODE_ANNOTATION: &str = "openshell.ai/sandbox-runtime-node";
 const WORKLOAD_SELECTOR: &str = "openshell.ai/boundary-role=workload";
 /// The workload's main process: it records its PID once and a counter that
 /// lives only in its memory every second. A restarted process would start
@@ -53,7 +56,7 @@ const RELEASES: [&str; 3] = [
 ];
 /// What a supervisor logs when the gateway accepts its stream, and when any
 /// stream ends; the later of the two says whether it is attached now.
-const ATTACHED: &str = "gateway accepted the supervisor host";
+pub const ATTACHED: &str = "gateway accepted the supervisor host";
 const DETACHED: &str = "gateway assignment stream lost";
 /// Bound on a supervisor attaching to the gateway. A Pod is TCP-ready before
 /// it can authenticate: on a fresh install the gateway writes the supervisor
@@ -86,7 +89,7 @@ pub struct Killed {
     pub pod: String,
     pub container: String,
     pub hook: String,
-    /// When the kill started.
+    /// When the kill command finished.
     pub at: Instant,
 }
 
@@ -210,7 +213,6 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
             ))
         })?;
     let what = format!("{hook} {container} for supervisor {pod}");
-    let at = Instant::now();
     let output = with_deadline(&what, KILL_TIMEOUT, async {
         tokio::process::Command::new(&hook)
             .arg(&container)
@@ -227,6 +229,7 @@ pub async fn kill_abruptly(cluster: &Cluster, pod: &str) -> Result<Killed> {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    let at = Instant::now();
     cluster
         .api::<Pod>()
         .delete(pod, &DeleteParams::default().grace_period(0))
@@ -246,6 +249,10 @@ pub struct Generation {
     pub route: String,
     pub runtime: String,
     pub workload_pod_uid: String,
+    /// Node the workload Pod is scheduled to.
+    pub workload_node: Option<String>,
+    /// Pool member the generation is pinned to (node topology only).
+    pub member: Option<String>,
 }
 
 pub async fn generation(cluster: &Cluster, name: &str) -> Result<Generation> {
@@ -290,6 +297,13 @@ pub async fn generation(cluster: &Cluster, name: &str) -> Result<Generation> {
             .uid
             .clone()
             .ok_or_else(|| Error::msg(format!("workload Pod for {name} has no UID")))?,
+        workload_node: workload
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.clone()),
+        member: (annotations.get(TOPOLOGY_ANNOTATION).map(String::as_str) == Some("node"))
+            .then(|| annotations.get(NODE_ANNOTATION).cloned())
+            .flatten(),
     })
 }
 
@@ -395,7 +409,7 @@ pub fn supervises(logs: &str, route: &str) -> bool {
 
 /// The supervisor logs of `pod`, or `None` when they can't be read, such as
 /// from a Pod that is going away.
-async fn supervisor_logs(cluster: &Cluster, pod: &str) -> Option<String> {
+pub async fn supervisor_logs(cluster: &Cluster, pod: &str) -> Option<String> {
     cluster
         .pod_logs(cluster.namespace(), pod, Some(SUPERVISOR_CONTAINER))
         .await

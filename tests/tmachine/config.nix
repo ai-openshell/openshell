@@ -232,7 +232,7 @@ let
   ) (builtins.attrNames features);
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
   # gateway's user-namespace mode, for the Podman driver suite. Every installer
-  # applies the mode through /etc/openshell-test/gateway-overrides.toml. They
+  # applies the mode through /etc/openshell-test/gateway-overrides.d. They
   # also configure an additional destination CA, whose delivery the Podman
   # driver suite in ai-openshell/desktop checks in each mode.
   podmanUsernsEnvironments = pkgs.lib.concatMap (
@@ -283,7 +283,7 @@ let
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
       })
-      # A two-member shared supervisor pool behind the HA gateway. The shared
+      # A six-member shared supervisor pool behind the HA gateway. The shared
       # supervisor requires gateway TLS.
       (k3sInstaller {
         name = "k3s-shared-supervisor-ha";
@@ -291,6 +291,7 @@ let
         values = [
           "ansible/playbooks/files/k3s-values-ha.yaml"
           (chartValues "values-supervisor-ha.yaml")
+          "ansible/playbooks/files/k3s-values-supervisor-spread.yaml"
         ];
         tls = true;
       })
@@ -324,6 +325,12 @@ let
       (k3sInstaller {
         name = "k3s-shared-supervisor-scaling";
         values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
+        tls = true;
+      })
+      # One shared supervisor per node. Its tests need two nodes or more.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-node";
+        values = [ (chartValues "values-supervisor-node.yaml") ];
         tls = true;
       })
       # Warm pools, with dedicated and with shared supervisors.
